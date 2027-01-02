@@ -158,9 +158,7 @@ impl<'a> Spec<'a> {
         {
             let def = &self.input.program.ops[*op];
             let plan = self.facts.recursion.op(*op);
-            // a nonrecursive wrapper can build the entire function in eager
-            // mode. Only follow its result when the caller keeps it lazy
-            if !def.params.is_empty() && !def.rec_fn && self.target != FunctionTarget::KeepLazy {
+            if !self.returns_unbuilt(&def.params, def.rec_fn) {
                 return None;
             }
             let (body, outer) = self.call_frame(&Callable::Global(*op), args, env).ok()?;
@@ -169,7 +167,23 @@ impl<'a> Spec<'a> {
             let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
             return Some(Constructor { anew, ..c });
         }
+        if let ExprKind::CallLocal(slot, args) = &f.kind
+            && !args.is_empty()
+            && let (Bound::Let(def), at) = lookup(env, *slot)?
+            && !self.facts.effects.at(def.body.id()).any()
+            && self.returns_unbuilt(&def.params, def.recursive)
+        {
+            let plan = self.facts.recursion.local(def);
+            let (body, outer) = self.call_frame(&Callable::Let(def, at), args, env).ok()?;
+            return self.constructor_at(body, &outer, plan, next);
+        }
         None
+    }
+
+    /// Whether the function an operator of `params` returns is still unbuilt. A nonrecursive one
+    /// can build all of it, unless the caller asks it to keep the function lazy
+    fn returns_unbuilt(&self, params: &[u32], recursive: bool) -> bool {
+        params.is_empty() || recursive || self.target == FunctionTarget::KeepLazy
     }
 
     /// The entry of `c` at `args`, written in `env`: TLC's domains first, then the key, then

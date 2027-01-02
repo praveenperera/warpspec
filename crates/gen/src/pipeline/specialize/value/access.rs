@@ -7,7 +7,7 @@ use warpspec_value::canon::{Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::entries::Evaluated;
-use super::super::env::{Bound, Callable, Env};
+use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::varying::varies;
 use super::super::{
     Halt, R, Spec, St, decline, members, model_member, sorts, static_int, static_str, unsupported,
@@ -25,6 +25,9 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 /// the run
 pub(in crate::pipeline::specialize) const SEQ_ROOM: u32 = 64;
 
+/// How many expressions are read to find the functions a choice can return
+const CHOICES: u32 = 64;
+
 impl<'a> Spec<'a> {
     pub(super) fn application_value(
         &mut self,
@@ -36,7 +39,7 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         match application(self.input, e, Entry::Value)? {
             Application::Kept(v) => self.demanded(CoreVal::Static(v.clone()).into(), d, id),
-            Application::Function(f, args) => self.function_entry(f, args, env, st, d, id),
+            Application::Function(f, args) => self.function_entry((f, env), (args, env), st, d, id),
             Application::KeptDomain {
                 op,
                 owner,
@@ -56,25 +59,123 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// `f[args]`: the one entry of a constructor TLC holds unbuilt, or the function applied
+    /// `f[args]`: the one entry of a constructor TLC holds unbuilt, or the function applied. `f`
+    /// is written in `at` and the key in `env`
     fn function_entry(
         &mut self,
-        f: &'a Expr,
-        args: &'a [Expr],
-        env: &Env<'a>,
+        (f, at): (&'a Expr, &Env<'a>),
+        (args, env): (&'a [Expr], &Env<'a>),
         st: &St,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        match self.selected_constructor(f, env, st)? {
+        // TLC asks the function of an application to stay unbuilt, and an operator, IF or CASE
+        // passes that on to what it returns
+        if self.with_target(Entry::Value.function_target(), |s| {
+            Ok(s.chooses_unbuilt(f, at, &mut { CHOICES }))
+        })? {
+            let key = (args, env);
+            match &f.kind {
+                ExprKind::Label(x) => return self.function_entry((x, at), key, st, d, id),
+                ExprKind::Let(g, body) => {
+                    let inner = self.let_env(g, at);
+                    return self.function_entry((body, &inner), key, st, d, id);
+                }
+                ExprKind::If(test, yes, no) => {
+                    let test = self.truth(test, at, st, "an IF condition")?;
+                    return self.conditional_value(
+                        test,
+                        |s| s.function_entry((yes, at), key, st, d, id),
+                        |s| s.function_entry((no, at), key, st, d, id),
+                    );
+                }
+                ExprKind::Case(arms, other) => {
+                    return self.case(arms, other.as_deref(), at, st, f, &|s, arm| {
+                        s.function_entry((arm, at), key, st, d, id)
+                    });
+                }
+                _ => {
+                    if let Some((c, inner)) = self.plain_call(f, at) {
+                        return self.called(&c, inner, at, st, |s, body, at| {
+                            s.function_entry((body, at), key, st, d, id)
+                        });
+                    }
+                }
+            }
+        }
+        let target = Entry::Value.function_target();
+        // an entry that is itself a function is one TLC has not built either
+        if let ExprKind::App(outer, first) = &f.kind
+            && let Some(c) = self.with_target(target, |s| Ok(s.constructor(outer, at)))?
+            && matches!(c.body.kind, ExprKind::FuncCons(..))
+        {
+            let entry = self.entry(c, target, first, at, st, Some(f.id()))?;
+            return self.entered(&entry, st, |s, body, at| {
+                s.function_entry((body, at), (args, env), st, d, id)
+            });
+        }
+        match self.with_target(target, |s| s.selected_constructor(f, at, st))? {
             Some(c) => {
-                let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
+                let entry = self.entry(c, target, args, env, st, id)?;
                 self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
             }
             None => {
-                let applied = self.applied(f, args, env, st, id)?;
+                let applied = self.applied((f, at), (args, env), st, id)?;
                 self.demanded(applied.into(), d, id)
             }
+        }
+    }
+
+    /// Whether `f` is an IF or CASE that can return a function TLC holds unbuilt, here or in the
+    /// operators it calls, decided within `steps` expressions
+    fn chooses_unbuilt(&mut self, f: &'a Expr, at: &Env<'a>, steps: &mut u32) -> bool {
+        let Some(left) = steps.checked_sub(1) else {
+            return false;
+        };
+        *steps = left;
+        let mut arm =
+            |s: &mut Self, x| s.constructor(x, at).is_some() || s.chooses_unbuilt(x, at, steps);
+        match &f.kind {
+            ExprKind::Label(x) => self.chooses_unbuilt(x, at, steps),
+            ExprKind::Let(g, body) => {
+                let inner = self.let_env(g, at);
+                self.chooses_unbuilt(body, &inner, steps)
+            }
+            ExprKind::If(_, yes, no) => arm(self, yes) || arm(self, no),
+            ExprKind::Case(arms, other) => {
+                arms.iter().any(|(_, x)| arm(self, x))
+                    || other.as_deref().is_some_and(|x| arm(self, x))
+            }
+            _ => {
+                let Some((c, args)) = self.plain_call(f, at) else {
+                    return false;
+                };
+                let Ok((body, inner)) = self.call_frame(&c, args, at) else {
+                    return false;
+                };
+                self.chooses_unbuilt(body, &inner, steps)
+            }
+        }
+    }
+
+    /// The operator `f` calls afresh, where it neither recurses nor has an effect. TLC evaluates
+    /// a name without parameters once where startup or a LET keeps it
+    fn plain_call(&self, f: &'a Expr, at: &Env<'a>) -> Option<(Callable<'a>, &'a [Expr])> {
+        match &f.kind {
+            ExprKind::Call(op, args) => {
+                let def = &self.input.program.ops[*op];
+                let kept = args.is_empty()
+                    && matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
+                (!kept && !def.recursive && !def.rec_fn && !self.facts.effects.op(*op).any())
+                    .then(|| (Callable::Global(*op), args.as_slice()))
+            }
+            ExprKind::CallLocal(slot, args) if !args.is_empty() => match lookup(at, *slot)? {
+                (Bound::Let(def), outer) => (!def.recursive
+                    && !self.facts.effects.at(def.body.id()).any())
+                .then(|| (Callable::Let(def, outer), args.as_slice())),
+                (Bound::Op(_) | Bound::Lazy(..) | Bound::Val(_), _) => None,
+            },
+            _ => None,
         }
     }
 
@@ -321,25 +422,24 @@ impl<'a> Spec<'a> {
     /// `f[args]` for a function TLC has built
     pub(super) fn applied(
         &mut self,
-        f: &'a Expr,
-        args: &'a [Expr],
-        env: &Env<'a>,
+        (f, at): (&'a Expr, &Env<'a>),
+        (args, env): (&'a [Expr], &Env<'a>),
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        if let Some((items, at)) = selection(f, args) {
+        if let Some((items, nth)) = selection(f, args) {
             return self.with_target(Entry::Value.function_target(), |s| {
-                for e in &items[..at] {
-                    s.discarded(e, env, st)?;
+                for e in &items[..nth] {
+                    s.discarded(e, at, st)?;
                 }
-                let selected = s.value(items[at], env, st)?;
-                for e in &items[at + 1..] {
-                    s.discarded(e, env, st)?;
+                let selected = s.value(items[nth], at, st)?;
+                for e in &items[nth + 1..] {
+                    s.discarded(e, at, st)?;
                 }
                 Ok(selected)
             });
         }
-        let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, env, st))?;
+        let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, at, st))?;
         let fs = sorts::of(&fv);
         if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
             return unsupported("an application of a value whose sort is no function");
@@ -356,8 +456,8 @@ impl<'a> Spec<'a> {
             };
             if wide
                 && !self.with_target(Entry::Value.function_target(), |s| {
-                    Ok(s.func_kind(st, f, env).is_built()
-                        || s.form_scope(st).takes_whole_key(s.input, f, env))
+                    Ok(s.func_kind(st, f, at).is_built()
+                        || s.form_scope(st).takes_whole_key(s.input, f, at))
                 })?
             {
                 return unsupported("a tuple key that may exceed the arity of a lazy function");

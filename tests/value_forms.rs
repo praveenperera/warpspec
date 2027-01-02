@@ -73,7 +73,7 @@ fn models(models: &[Model]) {
         let cfg = dir.path().join(format!("{}.cfg", m.name));
         let text = format!(
             "---- MODULE {} ----\n\
-             EXTENDS Naturals, Sequences, FiniteSets, TLC\n\
+             EXTENDS Integers, Sequences, FiniteSets, TLC\n\
              CONSTANTS a, b\n\
              VARIABLES s, n, r\n\
              {}\n\
@@ -542,6 +542,330 @@ fn an_except_key_fails_in_every_form_or_is_looked_up() {
             init: r"s = [k \in {m \in {3} : m < 1} |-> 0]",
             next: r#"s' = [s EXCEPT ![IF n = 1 THEN "z" ELSE "y"] = 7]"#,
             test: "s = <<>>",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+    ]);
+}
+
+/// The corpus models that apply such a function
+#[test]
+fn a_function_with_a_failing_entry_is_applied_elsewhere() {
+    for (spec, cfg, want) in [
+        ("specs/regress/LazyAlias", "", (0, (1, 2, 1))),
+        ("specs/regress/LazyApply", "", (0, (4, 10, 2))),
+        ("specs/regress/MapLazy", "Holds", (0, (4, 8, 1))),
+    ] {
+        every_engine(&format!("{spec}.tla"), &format!("{spec}{cfg}.cfg"), want);
+    }
+}
+
+/// TLC builds the one entry an application reads, through the operators, LETs, IFs and CASEs that
+/// return the function. Entry 3 divides by zero, and only building the function meets it
+#[test]
+fn an_application_builds_only_the_entry_it_reads() {
+    models(&[
+        Model {
+            name: "ThroughOperator",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = {2, 3, n}",
+            test: "F(s)[2] = G(s)[2]",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "KeyThatFails",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "F(s)[n + 1] = 0",
+            inv: "n > 0",
+            cfg: "",
+            want: (255, (2, 3, 1)),
+        },
+        Model {
+            name: "KeyOutside",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "G(s)[n + 3] = 0",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "ChosenByIf",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "(IF n = 1 THEN F(s) ELSE G(s))[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "ChosenThenBuilt",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "(IF n = 1 THEN F(s) ELSE <<5, 6>>)[2] = 6",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (3, 5, 2)),
+        },
+        Model {
+            name: "ChosenInside",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "Pick(n, s)[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "ChosenInLet",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "LET H(t) == IF n = 1 THEN F(t) ELSE <<5, 6>> IN H(s)[2] = 6",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (3, 5, 2)),
+        },
+        Model {
+            name: "ChosenByCase",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "(CASE n = 1 -> F(s) [] n = 2 -> G(s))[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "ChosenInDefinition",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)
+C == CASE n = 1 -> F(s) [] n = 2 -> G(s)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: r"C[2] = 0 - n /\ C[1] < 1",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "ChosenByNone",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "(CASE n = 1 -> F(s) [] n = 3 -> G(s))[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (3, 3, 2)),
+        },
+        Model {
+            name: "ChosenThenFails",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "(IF n = 1 THEN F(s) ELSE G(s))[n + 1] = 0 - 1",
+            inv: "n > 0",
+            cfg: "",
+            want: (255, (3, 3, 2)),
+        },
+        Model {
+            name: "ChosenKeyOutside",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "Pick(n, s)[n + 2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (255, (2, 2, 1)),
+        },
+        Model {
+            name: "InLet",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: r"LET H(t) == [i \in t |-> n \div (i - 3)] IN H(s)[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "InLetTwice",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: r"LET H(t) == [i \in t |-> n \div (i - 3)] K(t) == H(t) IN K(s)[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "AsArgument",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "At(F(s)) = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "InRecord",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "[p |-> F(s)].p[2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "InTuple",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "<<1, F(s)>>[2][2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "TwoKeys",
+            defs: r"P(t) == [i \in t, j \in t |-> n \div (i - j)]",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "P(s)[2, 1] = n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "EntryOfEntry",
+            defs: r"D(t) == [i \in t |-> [j \in t |-> n \div (i - j)]]",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "D(s)[2][1] = n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "EntryOfEntryOutside",
+            defs: r"D(t) == [i \in t |-> [j \in t |-> n \div (i - j)]]",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "D(s)[2][n + 2] = 0 - n",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (3, 3, 2)),
+        },
+        Model {
+            name: "DomainBuilds",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "DOMAIN F(s) = s",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "ComparedBuilds",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: "s' = s",
+            test: "F(s) = F(s)",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "InGuard",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: "s = {1, 2, 3}",
+            next: r"G(s)[2] < 0 /\ s' = s",
+            test: r"2 \in s",
+            inv: "G(s)[1] < 1",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "InInit",
+            defs: r"F(t) == [i \in t |-> n \div (i - 3)]
+G(t) == F(t)
+At(f) == f[2]
+Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
+            init: r"s = {1, 2, 3} /\ F(s)[1] = 0 - 1",
+            next: "s' = s",
+            test: r"2 \in s",
             inv: "n > 0",
             cfg: "",
             want: (0, (4, 6, 2)),

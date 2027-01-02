@@ -1752,11 +1752,7 @@ fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
-            if matches!(name, "ByIf" | "ByCase") && forces_compiled(b) {
-                assert_declined(name, code, &v, UNBUILT);
-            } else {
-                assert_answer(name, code, &v, &Answer::passed(want));
-            }
+            assert_answer(name, code, &v, &Answer::passed(want));
         }
     }
 }

@@ -134,7 +134,9 @@ impl<'a> Spec<'a> {
                 self.evaluated(body, &env, st, d)
             }
             Entered::If(c, a, b) => self.if_value(c, [a, b], env, st, d),
-            Entered::Case(arms, other) => self.case(arms, other, env, st, e, d),
+            Entered::Case(arms, other) => self.case(arms, other, env, st, e, &|s, arm| {
+                s.evaluated(arm, env, st, d)
+            }),
             Entered::Local(slot) => self.local(slot, env, st, d),
             Entered::Prime(x) => self.primed_value(x, env, st, d),
             Entered::Application => self.application_value(e, env, st, d),

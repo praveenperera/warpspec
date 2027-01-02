@@ -381,6 +381,7 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// The CASE `e`, whose chosen arm `arm` evaluates
     pub(super) fn case(
         &mut self,
         arms: &'a [(Expr, Expr)],
@@ -388,11 +389,11 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
-        d: Demand,
+        arm: &dyn Fn(&mut Self, &'a Expr) -> R<Evaluated>,
     ) -> R<Evaluated> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
-                Some(o) => self.evaluated(o, env, st, d),
+                Some(o) => arm(self, o),
                 None => self.fail(
                     FaultCause::EvalError,
                     "Attempted to evaluate a CASE with no conditions true".into(),
@@ -401,11 +402,7 @@ impl<'a> Spec<'a> {
             };
         };
         let c = self.truth(p, env, st, "a CASE guard")?;
-        self.conditional_value(
-            c,
-            |s| s.evaluated(x, env, st, d),
-            |s| s.case(rest, other, env, st, e, d),
-        )
+        self.conditional_value(c, |s| arm(s, x), |s| s.case(rest, other, env, st, e, arm))
     }
 }
 
