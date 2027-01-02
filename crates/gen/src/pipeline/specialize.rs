@@ -494,7 +494,9 @@ impl<'a> Spec<'a> {
         match mode {
             Mode::Next | Mode::Step | Mode::Edge => true,
             Mode::Witness if self.phase == EffectPhase::Successor => true,
-            Mode::Witness if self.phase != EffectPhase::State => false,
+            Mode::Witness if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) => {
+                false
+            }
             Mode::State | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
                 self.raising == Raising::Liveness

@@ -167,6 +167,8 @@ enum Region {
     State,
     /// A liveness atom over a step, which reads both its states
     Edge,
+    /// A `[][A]_v` PROPERTY on a step, which reads both its states
+    Property,
     /// The search for an ENABLED's witness from the current state
     Witness,
 }
@@ -180,6 +182,7 @@ impl Region {
             Region::Invariant | Region::State | Region::Edge | Region::Witness => {
                 EffectPhase::State
             }
+            Region::Property => EffectPhase::Step,
         }
     }
 
@@ -190,6 +193,7 @@ impl Region {
             | Region::Invariant
             | Region::State
             | Region::Edge
+            | Region::Property
             | Region::Witness => stage == FaultStage::Next,
             Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
             Region::NextJudge => {
@@ -206,6 +210,7 @@ impl Region {
             | Region::Invariant
             | Region::State
             | Region::Edge
+            | Region::Property
             | Region::Witness => true,
         }
     }
@@ -218,6 +223,7 @@ impl Region {
             | Region::Invariant
             | Region::State
             | Region::Edge
+            | Region::Property
             | Region::Witness => Region::NextJudge,
         }
     }
@@ -299,8 +305,12 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
                 StateValue::Compound(_) => {}
             }
         }
-        for step in &live.step {
-            v.scoped(|v| v.block(&step.eval.body, &Sort::Bool, Region::Edge))?;
+        for (at, step) in live.step.iter().enumerate() {
+            let region = match at < live.first_action {
+                true => Region::Edge,
+                false => Region::Property,
+            };
+            v.scoped(|v| v.block(&step.eval.body, &Sort::Bool, region))?;
         }
     }
     drop(v);
@@ -645,7 +655,8 @@ impl Verifier<'_> {
             | Region::InitJudge(_)
             | Region::NextBody
             | Region::NextJudge
-            | Region::Invariant => Ok(()),
+            | Region::Invariant
+            | Region::Property => Ok(()),
             Region::State | Region::Edge | Region::Witness => Err(CoreVerifyError::StateEffect),
         }
     }
@@ -712,7 +723,9 @@ impl Verifier<'_> {
                         }
                         Def::ReadLevel(of) => {
                             self.calls_runtime(r)?;
-                            if *of == LevelOf::Expanded && r.phase() != EffectPhase::Successor {
+                            let expands =
+                                matches!(r.phase(), EffectPhase::Successor | EffectPhase::Step);
+                            if *of == LevelOf::Expanded && !expands {
                                 return Err(CoreVerifyError::NoExpandedState);
                             }
                             runtime_sort(*dst, sort, Sort::Int)?;
@@ -1056,7 +1069,7 @@ impl Verifier<'_> {
 
     fn expr(&self, e: &CoreExpr, r: Region) -> V {
         match e {
-            CoreExpr::ReadPrime(_) if r != Region::Edge => {
+            CoreExpr::ReadPrime(_) if !matches!(r, Region::Edge | Region::Property) => {
                 return Err(CoreVerifyError::PrimedRead);
             }
             CoreExpr::ReadVar(_) if !r.reads_state() => return Err(CoreVerifyError::StateRead),

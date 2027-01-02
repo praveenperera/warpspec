@@ -1,7 +1,7 @@
 //! Bind each walk to one startup and publish only the verified result
+use super::effects::searched;
 use super::policy::{FallbackDecision, Policy};
 use super::warm::keep::{Candidate, Cold, Searched};
-use super::effects::searched;
 use super::{
     CPU_REQUEST, CheckEffects, CpuOnly, Engine, ExecModel, Fallback, FallbackKind, MayInterpret,
     Path, Route, Run, Source, TraceWalks, TrapStage, eligibility, report,

@@ -738,7 +738,7 @@ impl<P: Spec> Expansion<'_, P> {
         }
         let fail = eval_action_props::<P>(self.state, state, &mut self.rows.bits)?;
         Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
-            Fault::from_code(P::step_fault(self.state, state))
+            Fault::from_code(crate::rt::again(|| P::step_fault(self.state, state)))
         }))
     }
 

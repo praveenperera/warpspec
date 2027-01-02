@@ -15017,7 +15017,6 @@ mod runtime_builtins {
         let (out, v) = answer("RuntimeCounter", &[]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (4, 4, 4), "{v}");
-
     }
 
     /// Models with runtime operators run --dump-dot and --coverage in TLC's order on one worker,

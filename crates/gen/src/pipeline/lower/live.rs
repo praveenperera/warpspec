@@ -36,7 +36,7 @@ use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
 use super::{U32, words_ty};
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, End, LiveProgram, Sort, StateValue,
-    Stmt, TempId, each_block_stmt,
+    Stmt, TempId, block_needs_runtime, each_block_stmt,
 };
 
 /// A sequence used only to compare a single replacement with the current or next state
@@ -737,12 +737,16 @@ fn literals(xs: &[u32]) -> Table {
 
 /// Whether the literal `lit` holds, its atom's bit already decided
 fn literal(bits: &StagedLocal, lit: u32) -> BuildResult<StagedVal> {
-    let k = u64::from(lit >> 1);
+    bit_of(bits, atom_of(lit))?.eq(StagedVal::u64(u64::from(lit & 1)))
+}
+
+/// Atom `k`'s bit, 0 or 1
+fn bit_of(bits: &StagedLocal, k: usize) -> BuildResult<StagedVal> {
+    let k = k as u64;
     bits.get()
         .index(StagedVal::u64(k / 64))?
         .shift_right(StagedVal::u64(k % 64))?
-        .bit_and(StagedVal::u64(1))?
-        .eq(StagedVal::u64(u64::from(lit & 1)))
+        .bit_and(StagedVal::u64(1))
 }
 
 fn set_bit(
@@ -771,6 +775,7 @@ pub fn build(
     let atoms = Atoms::build(out, l, live, schedule, words)?;
     let (ns, ne) = (live.state.len(), live.step.len());
     let view = l.view.is_some();
+    let effects = (live.action_properties()).any(block_needs_runtime);
     let bit_words = |n: usize| words_ty((n as u64).div_ceil(64).max(1));
     carry(|held| {
         let tables = atoms.tables(view);
@@ -812,7 +817,15 @@ pub fn build(
                         held.hold(atoms.step(b, &edge, &role, k, &|b, x| set_bit(b, &bits, k, x)))
                     };
                     match k >= atoms.live.first_action {
-                        true => b.if_then(real.get(), run)?,
+                        true => b.if_then(real.get(), |b| {
+                            run(b)?;
+                            // TLC checks no PROPERTY after the first that fails
+                            if effects {
+                                let fails = bit_of(&bits, k)?.eq(StagedVal::u64(0))?;
+                                b.if_then(fails, |b| b.ret(StagedVal::u32(0)))?;
+                            }
+                            Ok(())
+                        })?,
                         false => run(&mut b)?,
                     }
                 }

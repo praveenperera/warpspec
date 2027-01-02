@@ -38,7 +38,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let (prints, regs) = (m.output.prints.len(), m.registers.values.borrow().clone());
         let r = {
             let _deferred = m.defer_as(Deferral::Liveness);
-            m.with_levels(level, None, || self.first_of_view_in(from, &self.replay_key(to), level))
+            m.with_levels(level, None, || {
+                self.first_of_view_in(from, &self.replay_key(to), level)
+            })
         };
         m.output.prints.truncate(prints);
         *m.registers.values.borrow_mut() = regs;

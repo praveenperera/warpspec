@@ -35,8 +35,9 @@ use warpspec_host::model_abi::{
     ABI_VERSION, EmitBuild, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Extras, Fairness,
     KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions, LivenessCheck,
     LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable,
-    PRUNED_TRUNCATED, ParticleAbi, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
-    StrRef, SuccessorChunk, TableauAbi, TableauNode, U32Slice, ValueVisitor, WriteBytes,
+    PRUNED_TRUNCATED, ParticleAbi, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW,
+    SUCC_PRUNED, StrRef, SuccessorChunk, TableauAbi, TableauNode, U32Slice, ValueVisitor,
+    WriteBytes,
 };
 use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_lir::cpu::{CpuLowered, RuntimeHooks, lower_cpu_module};

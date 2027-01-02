@@ -303,11 +303,7 @@ pub(super) fn emit_meta_consts(
                     "RT_REVISITS",
                     "What decides which states TLC's temporal checks expand again",
                     "Option<(&[i64], &[(usize, bool, &[(&[u32], bool, &[u32], bool)])])>",
-                    format!(
-                        "Some((&{:?}, &[{}]))",
-                        r.counters,
-                        tableaux.join(", ")
-                    ),
+                    format!("Some((&{:?}, &[{}]))", r.counters, tableaux.join(", ")),
                 );
             }
         }

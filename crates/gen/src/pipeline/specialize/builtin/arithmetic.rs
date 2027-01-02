@@ -265,7 +265,9 @@ impl<'a> Spec<'a> {
                 Err(_) => Err(DeclineReason::IntegerWidth.into()),
             },
             Err(f) if f.is_refusal() => Err(DeclineReason::IntegerWidth.into()),
-            Err(Fault::Overflow(_)) if self.phase == EffectPhase::State => {
+            Err(Fault::Overflow(_))
+                if matches!(self.phase, EffectPhase::State | EffectPhase::Step) =>
+            {
                 Err(DeclineReason::StateArithmetic.into())
             }
             Err(f) => match f.class() {

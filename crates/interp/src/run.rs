@@ -108,9 +108,9 @@ use warpspec_value::canon::{CanonValue, MadeStrings};
 use crate::capability::{RunGrant, host_of};
 use crate::check::PrintLog;
 use crate::check::{
-    BoundEvidence, ClaimedRow, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SearchedEffects,
-    SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup,
-    conclude, settle_result, stop,
+    BoundEvidence, ClaimedRow, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput,
+    SearchedEffects, SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay,
+    after_startup, conclude, settle_result, stop,
 };
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};

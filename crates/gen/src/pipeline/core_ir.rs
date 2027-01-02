@@ -76,9 +76,12 @@ pub enum EffectPhase {
     InitCheck,
     /// An action of Next or a constraint on its successor, done once per state expanded
     Successor,
-    /// An invariant on one state, done each time the search checks it. The VIEW and the atoms of
-    /// PROPERTIES share it and have no effects, as the search evaluates them as often as it likes
+    /// An invariant on one state, done each time the search checks it. The VIEW, the atoms of
+    /// temporal checks and the PROPERTIES of an initial state share it and have no effects, as the
+    /// search evaluates them as often as it likes
     State,
+    /// A `[][A]_v` PROPERTY on one step, done each time the search checks it
+    Step,
 }
 
 /// An effect's phase and, for a [`EffectPhase::Successor`] effect, its number: effects are
@@ -1494,7 +1497,8 @@ pub(super) fn block_needs_runtime(block: &Block) -> bool {
     found
 }
 
-/// Which checks of a state print, or read or write a TLC register
+/// Which checks print, or read or write a TLC register. Those of a `[][A]_v` PROPERTY count with
+/// the invariants', which the search checks beside them
 pub(super) fn checks_with_effects(p: &CoreProgram) -> CheckUses {
     struct Judges<'f>(&'f mut dyn FnMut(&Stmt));
     impl<'a> Visit<'a> for Judges<'_> {
@@ -1518,6 +1522,9 @@ pub(super) fn checks_with_effects(p: &CoreProgram) -> CheckUses {
     }
     for inv in &p.invariants {
         each_block_stmt(&inv.body, &mut |s| found.invariants |= shared(s));
+    }
+    for property in p.live.iter().flat_map(LiveProgram::action_properties) {
+        each_block_stmt(property, &mut |s| found.invariants |= shared(s));
     }
     found
 }

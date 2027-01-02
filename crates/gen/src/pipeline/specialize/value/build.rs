@@ -713,7 +713,9 @@ impl<'a> Spec<'a> {
         self.charge_product(choices.iter().zip(sizes), id)?;
         let most = match self.phase {
             EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
+            EffectPhase::Successor | EffectPhase::State | EffectPhase::Step => {
+                super::super::MAX_UNROLL
+            }
         };
         let rows = ops::product_rows(factors, most, what);
         let rows = self.op(rows, id)?;

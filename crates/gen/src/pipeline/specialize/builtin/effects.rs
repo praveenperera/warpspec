@@ -45,7 +45,9 @@ impl RegisterOp {
 fn outside_the_search() -> Halt {
     Halt::from(DeclineReason::UnsupportedEffect {
         op: None,
-        why: "an effect in the VIEW, a PROPERTY or an ENABLED".into(),
+        why:
+            "an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED"
+                .into(),
     })
 }
 
@@ -160,14 +162,12 @@ impl<'a> Spec<'a> {
             }
             _ if matches!(
                 mode,
-                Mode::View
-                    | Mode::Atom
-                    | Mode::Edge
-                    | Mode::Post
-                    | Mode::Witness
-                    | Mode::WitnessPrime
+                Mode::View | Mode::Atom | Mode::Witness | Mode::WitnessPrime
             ) =>
             {
+                return Err(outside_the_search());
+            }
+            EffectPhase::State if matches!(mode, Mode::Edge | Mode::Post) => {
                 return Err(outside_the_search());
             }
             EffectPhase::Init | EffectPhase::InitCheck if self.loops > 0 => {
@@ -176,7 +176,8 @@ impl<'a> Spec<'a> {
             EffectPhase::Init
             | EffectPhase::InitCheck
             | EffectPhase::Successor
-            | EffectPhase::State => return Ok(()),
+            | EffectPhase::State
+            | EffectPhase::Step => return Ok(()),
         };
         Err(Halt::from(DeclineReason::UnsupportedEffect {
             op: None,
@@ -272,7 +273,7 @@ impl<'a> Spec<'a> {
         self.read_gate(&reg, mode)?;
         // an invariant can run on an initial state before a later one's Init sets the register
         let set_before = match self.phase {
-            EffectPhase::State => self
+            EffectPhase::State | EffectPhase::Step => self
                 .input
                 .startup
                 .registers
@@ -294,6 +295,8 @@ impl<'a> Spec<'a> {
         let of = match mode {
             Mode::Next | Mode::Step => LevelOf::Expanded,
             Mode::Primed | Mode::Candidate | Mode::State => LevelOf::Checked,
+            Mode::Edge if self.phase == EffectPhase::Step => LevelOf::Expanded,
+            Mode::Post if self.phase == EffectPhase::Step => LevelOf::Checked,
             // TLC gives an initial state no level until it is made
             Mode::Init => return self.int(0),
             Mode::View
@@ -318,7 +321,7 @@ impl<'a> Spec<'a> {
     fn read_gate(&self, reg: &StartupRegister, mode: Mode) -> R<()> {
         self.effect_gate(mode)?;
         match self.phase {
-            EffectPhase::State => {
+            EffectPhase::State | EffectPhase::Step => {
                 // startup can leave a value which the integer runtime cannot represent, even
                 // when Init overwrites it before Next
                 if self
@@ -331,7 +334,7 @@ impl<'a> Spec<'a> {
                     return Err(Halt::from(DeclineReason::UnsupportedEffect {
                         op: None,
                         why: format!(
-                            "an invariant reads register {reg:?}, which holds a non-integer at startup"
+                            "a check reads register {reg:?}, which holds a non-integer at startup"
                         ),
                     }));
                 }

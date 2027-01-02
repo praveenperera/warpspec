@@ -204,6 +204,7 @@ impl<'a> Spec<'a> {
             });
         }
         let first_action = step.len();
+        self.phase = EffectPhase::Step;
         for check in &search.action_properties {
             step.push(StepAtom {
                 name: check.root.source.name.clone(),

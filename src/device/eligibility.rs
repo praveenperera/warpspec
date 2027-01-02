@@ -343,7 +343,13 @@ pub(super) fn dispatch_walks<'a>(
         return ready.walk().map(report::Completion::finished);
     }
     ready
-        .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim, None)
+        .accept_walk(
+            &walked.bound,
+            &package,
+            walked.init_generated,
+            walked.claim,
+            None,
+        )
         .map(report::Completion::finished)
 }
 

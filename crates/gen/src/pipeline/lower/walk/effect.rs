@@ -143,8 +143,8 @@ impl Lowering<'_> {
 
 impl Ctx<'_> {
     /// What the runtime knows the print, register write or register read at `site` by: its number
-    /// and its place in the loops around it where a slot walk does it, and zeros in an invariant,
-    /// which the runtime does each time the search checks it
+    /// and its place in the loops around it where a slot walk does it, and zeros in an invariant or
+    /// a PROPERTY of a step, which the runtime does each time the search checks it
     fn effect_name(&self, b: &mut BlockBuilder<'_, '_>, site: &EffectSite) -> LR<[StagedVal; 2]> {
         let in_slot = matches!(
             self.role,
@@ -155,15 +155,19 @@ impl Ctx<'_> {
             (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => {
                 Ok([u64v(0), u64v(0)])
             }
+            (EffectPhase::Step, None) if !matches!(self.role, Role::Slot(_)) => {
+                Ok([u64v(0), u64v(0)])
+            }
             (
                 EffectPhase::Successor
                 | EffectPhase::Init
                 | EffectPhase::InitCheck
-                | EffectPhase::State,
+                | EffectPhase::State
+                | EffectPhase::Step,
                 Some(_) | None,
             ) => self
                 .l
-                .no_effect("a print or register access outside Next and the invariants"),
+                .no_effect("a print or register access outside Next, the invariants and the PROPERTIES of a step"),
         }
     }
 
