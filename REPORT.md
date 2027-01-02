@@ -1,109 +1,137 @@
-WORKING
-Mode: 1 "permissionMode":"auto"
+READY: 42175417012dc0573afecedc22ef15cf8e89bd3b
+Mode: 2 "permissionMode":"auto"
 
 # A storage option must not take away an answer
 
-- **The design is approved and step 2 has started.** The owner's changes are in the list below.
-- **The three ordered branches are merged** into `cloud/storage-options`: `simplify/local-reasoning` (`d152f26d5`),
-  `cloud/one-owner` (`53abcfd48`) and `cloud/cli-losses` (`bd59ad712`). The merge builds; its tests are running.
-- **Nothing is READY yet.** Every loss listed in `DESIGN.md` is still open.
+## READY
 
-## What the owner decided
+| Part | State | What it closes |
+| --- | --- | --- |
+| 1. Limits for the interpreter under `--compact`, `--spill`, `--auto-ram`, `--slots`, `--frontier` | **READY: `421754170`** | Every model the compiler does not finish answers under each option as it does without one, within that option's limit. `WideFan` is the one open loss, below |
+| 2. The typed `storage` report object, its schema, `docs/cli.md`, `docs/architecture.md`, changelog | **READY: `421754170`** | The report names the limit, the peak, and that whole states were kept |
+| 3. Specs with no search | **READY: `421754170`** | `StatelessSpec`, `StatelessSpecError`, `StatelessSpecErrorProp`, `StatelessSpecDiv`, `StatelessInit`, `BagsOverride` |
+| 4. `held()` on macOS and Windows | **Written, not proven**: `421754170` | It was never compiled or run here. Its test allocates a known amount and reads it back, and passes on Linux. CI in the integration branch has to run it on macOS and Windows |
+| 5. Checkpoints | **Open** | It saves and resumes, but its checks are not finished. See "Part 5" |
 
-1. The floor of 64 MiB is only for options that state bytes: `--spill`, `--spill-ram`, `--auto-ram`, and `--compact`
-   with `--spill`. `--compact B` alone counts states, and has the plain check's byte limit.
-2. `WideFan` under `--spill` and `--auto-ram 256M` is an **open loss**. The compiler has to take it back.
-3. `--compact` answers specs that print or write registers.
-4. `--compact` with liveness refuses where the compiler gives no answer, and keeps the answers the compiler gives.
-5. A recovered search starts again from Init only where the reason belongs to the spec. Where it is room, it stops and
-   the checkpoint stays.
-6. Memory limits come first, checkpoints second. The release needs both.
+## Open losses against v0.4.0
 
-## What this session did
+- **`WideFan`, for the compiler to take back.** It stops under `--spill`, `--auto-ram 256M` and `--compact` with `--spill`.
+  The interpreter needs 256 to 384 MiB for it. It answers under `--compact 4096`. This is open, not accepted.
+- These lose their answer with no option too, so they are not this task's: `MapClashCmpKeys`, `MapClashCmpModel`,
+  `MapClashCmpBool`, `MapClashExceptKey`, `MapTupleModelConst`, `MapTupleModelTuple`, `RuntimeTupleModelKey`, `RecCacheGuard`,
+  `RecRunaway`, `ViewMixedAtoms`, `ViewMixedAtomsRecurring`, `ViewPass`.
+- `CompactFullNoInv` under `--frontier 65536` stops, and v0.4.0 answered. v0.4.0 ignored `--frontier` on the CPU. The limit
+  is now real and documented, and a larger value answers. **The owner has to confirm this one.**
+- `LiveSlots` under `--compact 4096` is past the table's true size. v0.4.0 stopped too.
 
-- Measured how well the interpreter's memory gate keeps a small limit. It does, but only once its 256 MiB stack is
-  no longer charged in full before the start. With today's code, a limit of 128 MiB or less stops every check.
-- Found that one lost spec, `WideFan`, does not fit the proposed 64 MiB floor. It needs between 256 and 384 MiB.
-- Checked the kept states of the 211 specs lost under `--checkpoint`: none holds a value that cannot be saved.
-- Established that v0.4.0 refused a forced interpreter with each of these options except `--slots` (48 specs).
-- Read the stops left open. `AliasCfgValued` is refused because it inspects seen states. `RuntimeFcnTrace` is an ordinary
-  decline that takes the compiler 9.8 s, so it belongs to the same rule.
-- The four rows with one trace state fewer than v0.4.0 differ the same way with no option. They are not this task's.
+## Decisions
 
-## Open problem found on the way
+1. The 64 MiB floor is only for options that state bytes: `--spill`, `--spill-ram`, `--auto-ram`, and `--compact` with
+   `--spill`. `--compact B` alone counts states and has the plain check's byte limit.
+2. `--compact` answers specs that print or write registers. Prints and registers were compared with TLC, with one worker
+   and with four.
+3. `--compact` with liveness refuses where the compiler gives no answer, and keeps the compiler's answers.
+4. All workers share one starting point for memory growth. A test has four workers that cannot each use the limit.
+5. **`--slots` bounds no temporal check's graph**, which is v0.4.0's rule and was decided after the merge. `SnapshotFold --slots 3`
+   answers again (1763 generated, 860 distinct, depth 9, as TLC).
+6. The cold probe stays off under a storage option. Measured below: no cost.
 
-`--slots 3` on `specs/regress/SnapshotFold` (a temporal check with 860 states): v0.4.0 answers with exit 0, the base stops with
-`table_full`. The sweeps used 1,048,576 slots and could not see it. I have not traced it. `cloud/one-owner` changes
-which searches `--slots` bounds and may already settle it; check there first.
+## Comparison with TLC and v0.4.0
 
-## What the code does not show at a glance
-- `Policy::decide` in `src/dispatch/policy.rs` is the one place that says whether the interpreter takes over,
-  for traps, unsettled runs, encodings and limits as well as declines. `MayInterpret(())` cannot be made
-  outside `plan.rs`, except by `walks()`.
-- The interpreter's memory `Gate` (`crates/tlc-value/src/memory.rs`) reads `/proc/self/statm`, stops at 7/8 of a
-  limit and gives `Stop::Memory` with no part of an answer. It looks after each 1 MiB of admitted growth,
-  every 1024 kept states and before a table grows. **`held()` is `None` on macOS and Windows, so there is no
-  such bound there.** Each parallel worker makes its own gate with its own starting point.
-- `tier0::search_limits()` gives the fallback 3/4 of available memory, whatever the options say.
-- The interpreter already honours `--slots` as a count of states, with `Stop::TableFull`.
-- A compact table of `B` buckets holds exactly `Geo::new(B).per * B` states: 64 buckets hold 512.
-- With `--compact`, `--slots N` is per level, and per expanded state with `--spill` too.
-- `--spill` without `--spill-ram` takes half of available memory.
-- The cold interpreter probe is on only when the interpreter may answer and there is no storage option.
-- Checkpoints (`crates/host/src/checkpoint.rs`): `Session` owns the lock, manifest, atomic rename, interval and
-  pause on a signal (exit 3). Its data are `u64` words tied to the compiled model. `TLAGPU_PAUSE_AT_DEPTH` is
-  the test hook.
-- The interpreter searches level by level, so a safe saving point exists at the top of its loop. Its worker
-  wire format (`crates/interp/src/par/wire.rs`) already writes every value except `LazyFun` and `Lazy::Filter`
-  handles and strings interned after startup.
+287 models the compiler does not finish, one worker, each option:
 
-## The six tests this task owns
-All six are marked "covered in part" in the list. None has been brought back yet. All use `--compact` or `--spill`
-on specs with Init prints, level reads or lazy unions that now decline, so the fallback should answer them.
-File lines are v0.4.0's.
+| Option | Gained over v0.4.0 | Lost against v0.4.0, beyond the plain check's losses |
+| --- | --- | --- |
+| `--compact 64` | 70 | none |
+| `--compact 4096` | 75 | none |
+| `--compact 4096 --spill` | 75 | `WideFan` |
+| `--spill` | 237 | `WideFan` |
+| `--auto-ram 256M` | 31 | `WideFan` |
+| `--slots` | 13 | none |
+| `--frontier 65536` | 13 | `CompactFullNoInv` |
 
-| Test | Was in |
+- **TLC ran on all 287.** Exit, generated, distinct and every violation's trace agree, except in three models that differ
+  the same way with no option: `DeepRecursion` (Java's stack overflows), `IntOverflow` (the documented integer policy) and
+  `MapSortShapesMixed` (TLC exits 75 with an unexpected exception, both our versions pass with 6 and 4). The last one is not
+  recorded in `docs/tlc-compatibility.md`, and someone has to classify it.
+- **Four workers** under `--compact`, `--spill` and `--slots`: no difference from one worker on the 287.
+- **A random 110 of the 860 models the compiler finishes**, seven modes: the options change no answer, except for the kept
+  refusal of `--compact` under `VIEW`. The other 750 were not run on this build.
+
+## What the switched-off probe costs small specs
+
+20 models the compiler finishes and 7 it does not, 5 alternating runs against v0.4.0 with the same option, a cold cache
+each time, on an idle machine. Medians over the models where both give the same answer:
+
+| Option | v0.4.0 | This build | Slowest ratio |
+| --- | --- | --- | --- |
+| `--compact 65536` | 183 ms | 27 ms | 0.77 |
+| `--auto-ram 1G` | 189 ms | 27 ms | 0.75 |
+| `--slots 65536` (probe stays on) | 22 ms | 18 ms | 1.47 |
+
+- No model is slower where the probe is off.
+- Under `--slots`, `SubsetNested` went from 21 to 31 ms and `SeqInfer` from 41 to 56 ms. The interpreter answers both in both
+  versions, so the probe rule is not the reason. I did not look further.
+- v0.4.0 refuses `--spill` without `--compact` for a safety check, so only 3 of 20 models compare there. None is slower.
+
+## The six v0.4.0 tests
+
+| Test | State |
 | --- | --- |
-| `a_table_short_of_room_keeps_tlcs_print_order` | `effect_order.rs:229-328` |
-| `a_union_keeps_a_lazy_operand_until_its_fingerprint` | `lazy_fingerprint.rs:493-611` |
-| `compact_and_spill_print_init_invariants_once` | `print_order.rs:846-898` |
-| `init_only_prints_run_compact_and_spill_in_init_order` | `init_order.rs:119-177` |
-| `init_prints_run_compact_and_spill_and_a_refusal_prints_nothing` | `effect_order.rs:154-227` |
-| `read_only_tlcget_runs_under_compact_and_spill_on_one_worker` | `print_order.rs:768-844` |
+| `compact_and_spill_print_init_invariants_once` | back |
+| `init_only_prints_run_compact_and_spill_in_init_order` | back |
+| `init_prints_run_compact_and_spill_and_a_refusal_prints_nothing` | back |
+| `read_only_tlcget_runs_under_compact_and_spill_on_one_worker` | back |
+| `a_union_keeps_a_lazy_operand_until_its_fingerprint` | back as two tests, `…_in_init` and `…_in_membership`, over the same modes |
+| `a_table_short_of_room_keeps_tlcs_print_order` | needs part 5 for its `--checkpoint` rows. Today `each_successor_prints_in_order_or_compilation_stops_before_init` holds its other rows |
 
-## Overlap with other branches
-- `cloud/cli-losses` (reported done at `5e7762be3`) already removes `NeedsCompiled::GraphSpill` and lets a temporal
-  check under `--spill` alone fall back, with a `GraphInMemory` note but **no memory limit**. Take its change
-  in and put the budget on it. Its list of losses for the owner names `--compact`, `--compact --spill` and
-  `--frontier` on specs that read `TLCGet("level")`, which this task's rule would answer.
-- `ci/one-search-path`, `cloud/cranelift-only`, `cloud/close-seams` and `cloud/one-owner` also edit `src/dispatch/**`.
-  When last read, none changed the `NeedsCompiled` and `MayInterpret` rule. Fetch them again before step 2.
-- `feat/compiled-effects` has compiled counterparts for some of the six tests.
-
-## Checks
+## Checks at `421754170`
 
 | Check | Result |
 | --- | --- |
-| `cargo check --locked -p warpspec --tests` (first session) | passes, 52 s from an empty target |
-| Release build of the base plus the throwaway patch, without LTO | passes, 3m33s |
-| v0.4.0 binary | runs; SHA-256 `ef6fe733…` matches the release |
-| TLC source `faafd1753`, Ant 1.10.15, CommunityModules | downloaded, checksums match; the jar is not rebuilt on this machine yet |
-| Sweeps over 1147 models (first session) | complete; not repeated here |
+| `cargo fmt --all -- --check` | passes |
+| clippy `-D warnings`, workspace with all targets | passes |
+| clippy `-D warnings`, `xtask` | passes |
+| `cargo xtask check-arch` | passes |
+| `cargo xtask check-internal-ids` | passes |
+| `scripts/ci_tests.py validate` | passes |
+| `warpspec` unit tests | 209 pass |
+| `soundness_audit storage_options full_table init_order` | 51 pass |
+| `schema`, `tier0_liveness`, `live_spill` | 28, 7 and 7 pass |
+| `check` | 223 pass, 5 fail (below) |
+| `warpspec-interp`, lib and 28 integration suites | all pass but 8 tests, which read the absent corpus (below) |
 
-Not run, because there is no product code: `cargo fmt`, clippy for the workspace and `xtask`, every test suite, filtered
-`soundness_audit` modules, `cargo xtask check-arch`, `cargo xtask check-internal-ids`. All are due in step 2.
-`results/release-inventory.json` was not edited, and what it needs is not known yet.
+Run on an earlier commit of these parts and not repeated after the `--slots` change:
 
-## Files in `measure/`
+- `warpspec-host --lib` 234 pass, `warpspec-tlc-value` passes, `cli_surface` 45, `tool_frames` 72, `conform` 47, and
+  `cross_product` 18 with its rustc rows left out.
+- The `soundness_audit` modules that use dumps: 245 pass, 2 need the corpus.
+- About 30 more root suites, all passing.
 
-- `results.tsv.gz`: every sweep row (15,201). `lost.tsv`, `decl.tsv`, `rest.tsv` and `pl.tsv` name the rows in `DESIGN.md`'s tables.
-- `sweep.py`, `tlc.py`, `tlcform.py`, `next.sh`, `load.py`, `a1.py` to `a8.py`, `thr.py`, `rss.py`: the first session's scripts.
-- `gate.py` (memory limits), `save.py` (what a save would hold), `v4interp.py` (v0.4.0's forced interpreter), `fit.py` (which lost
-  rows fit a limit), `pausepar.py` (which pause rows take 4 workers): this session's.
-- `room-prototype.patch`: the throwaway build both probes use. Never commit it to the product branch.
+Failures that are not this task's:
 
-## Next steps
+- They fail the same on the merge commit: `a_model_value_key_on_an_initial_tuple_is_tlcs_error`,
+  `independent_evaluations_do_not_share_normalization`, `random_walks_check_several_temporal_properties`,
+  `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`,
+  `value_order::excessive_format_precision_is_a_refusal`,
+  `made_strings::traces_preserve_order_for_members_and_field_names`.
+- They read `corpus/`, which this machine does not have: `dump_dot_and_coverage_match_tlc`,
+  `interned_corpus_models_check_without_a_rust_toolchain`, two `view_liveness` tests, four in the interpreter's `scoped_corpus`,
+  three in its `parity`, and `trace_n_and_vector_clocks_use_the_log_read_at_startup`.
 
-1. After the answer, follow "Order of work" in `DESIGN.md`. Read the other branches again first.
-2. Build TLC's jar into `tools/` and confirm each new expectation with `cargo xtask tlc probe`.
-3. Bring back the six tests, run every check, run the sweeps again and report.
+Not run: every `_on_rustc` test and rustc row (`WARPSPEC_TEST_RUSTC=1`), the unfiltered `soundness_audit`, the corpus, macOS,
+Windows and any GPU, `kept-answers check`, and clippy for `fetch-corpus`.
+
+`results/release-inventory.json` was not edited. It names none of these tests, so parts 1 to 4 need nothing there.
+
+## Part 5: checkpoints (open)
+
+The interpreter saves between two levels and goes on from there. On the 287 models, paused at each of the first four
+levels with one worker and resumed with four, 350 interpreter and 58 JIT resumes gave the plain run's answer.
+Two models repeat their startup prints in the resumed run, as v0.4.0 did.
+
+Left to do: run its new tests, rebase it onto the commit above, and run every check on it. It is not in the commit above.
+
+## Changed on this machine
+
+Local git config `user.name` and `user.email`, set to the branch's author. Only worktrees and files I made were removed.

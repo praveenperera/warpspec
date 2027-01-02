@@ -24,7 +24,7 @@ def sig(j):
     st=j.get('stats') or {}; sb=j.get('stopped_bfs') or {}; cb=j.get('compiled_bfs') or {}
     t=j.get('trace') or []; l=lasso(j.get('lasso_trace'))
     return dict(exit=j['exit_code'],result=j['result'],gen=st.get('generated'),dist=st.get('distinct'),depth=st.get('depth'),
-      sgen=(sb or cb).get('generated'),sdist=(sb or cb).get('distinct'),viol=j.get('violation') and H(j['violation']),vt=j.get('violation'),tl=len(t),th=H(states(t)),lh=H(l),
+      sgen=(sb or cb).get('generated'),sdist=(sb or cb).get('distinct'),viol=j.get('violation') and H(j['violation']),vt=j.get('violation'),tl=len(t),tr=[[x.get('action'),x.get('tla')] for x in t][:400],th=H(states(t)),lh=H(l),
       engine=j.get('cpu_backend'),err=(j.get('error') or {}).get('kind'),msg=((j.get('error') or {}).get('message') or '')[:400],
       comp=j.get('compile'),prints=len(j.get('prints') or []),ph=H(j.get('prints')),
       notes=j.get('notes'),runner=(j.get('runner') or {}).get('index') if isinstance(j.get('runner'),dict) else None,ck=j.get('checkpoint'))
@@ -51,7 +51,7 @@ def plain(b,mode,tla,cfg):
         env=dict(os.environ,WARPSPEC_CACHE_DIR=S+'/cache-'+b,WARPSPEC_NO_GPU='1')
         extra=[x.replace('@D',d) for x in OPT[mode]]
         t0=time.time()
-        try: p=run([BIN[b],'check',REPO+'/'+tla,REPO+'/'+cfg,'--cpu','--json','--threads','1',*extra],d,env,float(os.environ.get('TMO','20')))
+        try: p=run([BIN[b],'check',REPO+'/'+tla,REPO+'/'+cfg,*([] if mode=='frontier' else ['--cpu']),'--json','--threads',os.environ.get('W','1'),*extra],d,env,float(os.environ.get('TMO','20')))
         except subprocess.TimeoutExpired: return dict(exit='timeout')
         if p is None: return dict(exit='timeout')
         try: r=sig(json.loads(p.stdout))

@@ -3,6 +3,17 @@
 Base: `7e32ce302`. No product code is written yet. Everything here was measured with `--cpu --threads 1` on Linux
 unless it says otherwise. Scripts and data are in `measure/`.
 
+## The owner's answers
+
+The design is approved with these changes, which win over the text below where the two differ:
+
+1. The 64 MiB floor is only for `--spill`, `--spill-ram`, `--auto-ram`, and `--compact` with `--spill`. `--compact B` alone counts states.
+2. `WideFan` stays an open loss for the compiler, not an accepted one.
+3. `--compact` answers specs that print or write registers.
+4. `--compact` with liveness keeps v0.4.0's refusal where the compiler gives no answer.
+5. A recovered compiled search starts again from Init only for a reason of the spec, and says so at once. For room it stops and leaves the checkpoint.
+6. Memory limits come first, checkpoints second. The release needs both.
+
 ## The proposal in short
 
 1. The compiled search still runs first under a storage option. When it gives no answer, for any reason, the
