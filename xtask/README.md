@@ -135,7 +135,8 @@ names the commit, tree and base it ran on and each step's result and test counts
 cannot see: each remote action or reusable workflow is pinned to a 40-character commit SHA,
 and a job runs `cargo` only after an earlier step, or an earlier command in the same step,
 installs a Rust toolchain (`dtolnay/rust-toolchain`, `actions-rust-lang/setup-rust-toolchain`
-or `rustup toolchain install`). `run:` scripts are split into shell commands, so cargo named
+or `rustup toolchain install`). An install with an `if:` covers only the steps whose own `if:` is
+the same or adds terms to it with `&&`. `run:` scripts are split into shell commands, so cargo named
 in a comment, a quoted argument or a heredoc's body does not count, while cargo behind a
 wrapper (`env`, `sudo`, `timeout`, `bash -c`, ...), a redirection or a command substitution
 does. It exits 1 on any violation.
