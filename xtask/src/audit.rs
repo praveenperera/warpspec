@@ -264,6 +264,7 @@ const RULES: &[(&str, &[&str])] = &[
         &[
             "assigned",
             "composition",
+            "composition_places",
             "filtered_init",
             "lazy_filter_errors",
             "multiplicity",
@@ -350,7 +351,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/gen/src/pipeline/analysis/infer",
-        &["level_bounds", "possible_dump"],
+        &["composition_places", "level_bounds", "possible_dump"],
     ),
     (
         "crates/gen/src/pipeline/symmetry",
@@ -388,6 +389,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/pipeline/specialize/value",
         &[
+            "composition_places",
             "lazy_apply",
             "argument_order",
             "lazy_filter_errors",
@@ -540,6 +542,7 @@ const RULES: &[(&str, &[&str])] = &[
         &[
             "assigned",
             "composition",
+            "composition_places",
             "multiplicity",
             "let_effects",
             "startup",
