@@ -34,7 +34,7 @@ The machine has one NVIDIA RTX 5090 (32 GB) and an Intel Core Ultra 7 270K Plus 
 2. The model doesn't fit the CPU checker's default fingerprint table, and a compact-set CPU run needs more RAM than the machine had free.
 3. Checked against a hand-written GPU model of the same spec, not against TLC. The same configuration with tighter bounds (1,566,720,292 states) matches TLC exactly.
 
-On these models the GPU runs the same generated code 20 to 49 times faster than the 24-core CPU build. The last row uses the compact visited set at 0.9 load, 5.93 bytes a state.
+On these models the GPU runs the same generated code 20 to 49 times faster than the 24-core CPU build. The last row uses the compact visited set at 0.9 load, 5.93 bytes a state. `warpspec check` now runs `--compact` on the CPU, so no current command repeats that row.
 
 The generator was written without looking at PaxosCommit. On RM = 3, GPU search took 3.65 s against 74.9 s for the 24-core generated CPU search (20.5×) and 4 h 40 min for TLC total.
 
@@ -56,7 +56,7 @@ Metal runs 1.5 to 4.6 times faster than the 14-thread CPU build on the same Mac.
 
 In v0.3.0, both Metal and CUDA check invariants on states pruned by a `CONSTRAINT` or `ACTION_CONSTRAINT` on the GPU (matching TLC), so EWD998 and LamportMutex run on `--gpu` directly; the Metal rows above are from the earlier v0.2 benchmark run.
 
-With `--compact` and `--spill`, the two largest models also match TLC exactly when the hot tier holds only half to two thirds of their states. The runs use a chunk of `2^21` states, `2^24` candidates and a level table of `2^26` slots. Each run is timed once.
+These GPU runs used a compact set and a spill tier, which `warpspec check` now selects on the CPU alone, so no current command repeats them. The two largest models also match TLC exactly when the hot tier holds only half to two thirds of their states. The runs use a chunk of `2^21` states, `2^24` candidates and a level table of `2^26` slots. Each run is timed once.
 
 | Model | Hot tier | `--spill-ram` | Search | Spilled to files | Max RSS |
 |---|---|---:|---:|---:|---:|

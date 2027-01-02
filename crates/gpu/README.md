@@ -11,12 +11,16 @@ decisions themselves.
 | To run | Call | A device implements |
 | --- | --- | --- |
 | The plain search | `bfs::run_plain` | `bfs::BfsDevice` |
-| `--compact`, frontier on the device | `compact::run_device_compact` | `compact::CompactDevice` |
-| `--compact`, frontier in host memory | `compact::run_host_compact` | `spill::SpillDevice` |
-| `--spill` | `spill::run_spill` | `spill::SpillDevice` |
+| A compact set, frontier on the device | `compact::run_device_compact` | `compact::CompactDevice` |
+| A compact set, frontier in host memory | `compact::run_host_compact` | `spill::SpillDevice` |
+| A compact set that spills | `spill::run_spill` | `spill::SpillDevice` |
 | The liveness pass | `live::run` | `live::LiveDevice` |
 | `--simulate`, `--generate` | `sim::run` | `sim::SimDevice` |
 | A counterexample | `trace::Tracer` | `trace::TraceDevice` |
+
+No command of a release binary calls the three compact entry points: `warpspec check`
+runs `--compact` and `--spill` on the CPU. Tests and
+`crates/metal/examples/compact.rs` call them.
 
 ## Who owns each rule
 

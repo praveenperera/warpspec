@@ -17,11 +17,14 @@ refuses.
   point.
   - `search/kernels.rs` binds each search kernel's arguments and refuses a
     buffer too small for its launch. No other module launches a search kernel.
-  - `search/plain.rs` and `search/compact.rs` hold the buffers of the plain and
-    `--compact` searches.
-- `crates/cuda/src/spill.rs`, `crates/cuda/src/live.rs`,
-  `crates/cuda/src/sim.rs` and `crates/cuda/src/trace.rs`: the buffers and
-  launches of `--spill`, the liveness pass, random walks and counterexamples.
+  - `search/plain.rs` holds the buffers of the search every check runs.
+  - `search/compact.rs` holds those of a compact search, which `search::verdict`
+    refuses and only tests run.
+- `crates/cuda/src/live.rs`, `crates/cuda/src/sim.rs` and
+  `crates/cuda/src/trace.rs`: the buffers and launches of the liveness pass,
+  random walks and counterexamples.
+- `crates/cuda/src/spill.rs`: those of a compact search that spills, which only
+  tests run.
 - `crates/cuda/src/compile.rs`: the kernels a compile gives and the options it
   uses.
   - `compile/cache.rs` decides which cached file is ours and still current.

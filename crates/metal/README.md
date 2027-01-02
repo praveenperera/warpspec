@@ -14,8 +14,10 @@ exists only on macOS.
 - `crates/metal/src/bfs.rs`: the plain search's options and entry point.
   `bfs/args.rs` has the argument structs and the words the kernels share with
   the host, and `bfs/device.rs` the buffers and dispatches.
-- `crates/metal/src/compact.rs`: `--compact`, and `--spill` on top of it.
-  `compact/device.rs` has the hot tier and the dispatches.
+- `crates/metal/src/compact.rs`: a search with a compact set, and a spill tier on
+  top of it. `compact/device.rs` has the hot tier and the dispatches. Only tests
+  and `crates/metal/examples/compact.rs` run it: `warpspec check` runs
+  `--compact` and `--spill` on the CPU.
 - `crates/metal/src/live.rs`: the liveness pass. `live/device.rs` has the
   recorded graph, the product's buffers and the dispatches.
 - `crates/metal/src/sim.rs` and `crates/metal/src/trace.rs`: random walks and
