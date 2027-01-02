@@ -10,21 +10,38 @@ A new session has taken over. Setup on its machine: clone, fetch and push work; 
 (tarball checksum matches the release); CommunityModules jar checksum matches; TLC was built from `faafd1753ce5`
 with Java 21; free disk 59 GB. A release build of the unmodified branch is the baseline.
 
-**In progress, compiles, no test has run on it yet, not pushed to `cloud/known-sets`:**
+**On `cloud/known-sets`** (work in progress; `warpspec-gen --lib` ran only on the first commit: 85 passed):
 - `core_ir/eval.rs`: one evaluator of compiled blocks over canonical values, used by Init's walk and by known rows.
-- `specialize/sets/each.rs`: rows of a known filter or map over more than 4,096 members are evaluated once while
-  generating, in TLC's order, up to the first failing row, whose error is raised at that program point.
+- `specialize/sets/each.rs` owns the walk. `Spec::each` visits a stream's members in TLC's order. Rows of a known
+  filter, map, `\cap` or `\` over more than 4,096 members are evaluated once while generating, in TLC's order, up to
+  the first failing row, whose error is raised at that program point.
 - Lowering: a known set over 4,096 members is a constant table; loops walk it by position, membership is a binary
   search. A contiguous integer set is walked as an interval and tested with two comparisons.
+- A filter whose test only a run decides, over a built set: a first pass runs every test and counts what is kept,
+  then a loop has the test as its guard. Products with a large factor are walked from their parts.
+- A set over 4,096 members that only a run knows is held in the arena (`Spec::produce`), not on a search thread's stack.
 
 Decision: tables are filled while generating, not at startup. The evaluator already exists at compile time, a run needs
 no startup path, and every backend reads the same rows. The cost at 1,000,000 rows is still to be measured.
 
+Results so far, forced `jit`, exact, debug build, exit/generated/distinct against TLC:
+- 62 edge specs: all that v0.4.0 answered as TLC does now answer, but for the slow ones below.
+- 27 run-time forms: 9 answer that v0.4.0 stopped on or answered otherwise.
+- **Open, slow:** a product or lazy filter with many successors from the first expanded state, where a value is held in
+  the arena (`RtLazyFilter`, `RtProdFilter`, `RtCap`, `R_RecF`, `R_FsetF`, `R_DiffM`, `HugeFIn`). Each successor of
+  that state is rebuilt by walking again from the start. Debug builds time out; release times are not measured yet.
+- v0.4.0 and this branch on `3,000,000`-member filter in Init: 2.0 s against 11.5 s before the last speed change; the
+  debug build now takes 4.7 s. Release time still to be measured.
+
+Found beside the task, not changed: forced `jit` on the unmodified branch refuses `PrintT` at any set size ("the
+compilation is granted no effects"); v0.4.0 answered it. `ToString` is the `jit-library` session's work.
+
 Overlap: `origin/cloud/jit-representation` (47dba732, WIP) also walks integer runs as intervals, and lowers large
 constants as bit masks. Merging both needs one of the two to be dropped.
 
-A survey of 333 specs (nine places a set can stand, 37 forms) against TLC and v0.4.0 is still running.
-"State in short" and everything below it is the earlier session's handover until it is replaced.
+The `soundness_audit` modules `filtered_init`, `lazy_union` and `operator_scope` are running. Clippy, `check-arch`,
+`check-internal-ids`, `pipeline_parity` and the new tests are still to do. "State in short" and everything below it is
+the earlier session's handover until it is replaced.
 
 ## State in short
 - **No source file was changed and nothing was committed to `cloud/known-sets`.** The SHA above is the commit the
