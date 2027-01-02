@@ -700,3 +700,42 @@ Next == \E k \in {{1, 3}, {2}, {5, 6}} : ks' = k /\ x' = CHOOSE f \in [1..2 -> k
         want: Want::Stops(75, "next_evaluation", (4, 4, 2), &[r#"{"ks":"{1, 2}","x":"<<1, 1>>"}"#, r#"{"ks":"{2}","x":"<<1, 2>>"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// TLC lists a powerset or a set of functions to compare it with the domain of a function
+    a_function_set_over_a_lazy_domain, agrees;
+    powerset => Case {
+        body: r#"VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' \in {Append(q, [s \in SUBSET {1, 2} |-> Len(q)]), Append(q, [s \in SUBSET {1} |-> 0])}
+Inv == \A i \in DOMAIN q : q[i] \in [SUBSET {1, 2} -> {0}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (2, 2, 2), &[r#"{"q":"<<>>"}"#, r#"{"q":"<<({} :> 0 @@ {1} :> 0)>>"}"#]),
+    },
+    functions => Case {
+        body: r#"VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' \in {Append(q, [s \in [{"a", "b"} -> {1, 2}] |-> s.a]), Append(q, [s \in [{"a"} -> {1}] |-> 0])}
+Inv == \A i \in DOMAIN q : q[i] \in [[{"a", "b"} -> {1, 2}] -> {1, 2}] \cup [[{"a"} -> {1}] -> {0}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((7, 7, 3)),
+    },
+    under_symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ \E p \in P : q' = Append(q, [s \in SUBSET P |-> p \in s])
+Inv == \A i \in DOMAIN q : q[i] \in [SUBSET P -> BOOLEAN] /\ q[i] \notin [SUBSET {} -> BOOLEAN]
+S == Permutations(P)"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S\nINVARIANT Inv",
+        want: Want::Passes((4, 5, 3)),
+    },
+    nested => Case {
+        body: r#"VARIABLES q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' = Append(q, [s \in SUBSET (SUBSET {1}) |-> Len(q)])
+Inv == \A i \in DOMAIN q : q[i] \in [SUBSET (SUBSET {1}) -> {0}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Violates("Inv", (3, 3, 3), &[r#"{"q":"<<>>"}"#, r#"{"q":"<<({} :> 0 @@ {{}} :> 0 @@ {{1}} :> 0 @@ {{}, {1}} :> 0)>>"}"#, r#"{"q":"<<({} :> 0 @@ {{}} :> 0 @@ {{1}} :> 0 @@ {{}, {1}} :> 0), ({} :> 1 @@ {{}} :> 1 @@ {{1}} :> 1 @@ {{}, {1}} :> 1)>>"}"#]),
+    },
+}

@@ -517,6 +517,9 @@ impl<'a> Spec<'a> {
                     // an interval equals the enumeration of its members
                     SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
                     SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
+                    lazy @ (SetVal::Subset(_) | SetVal::FuncSet(..)) => {
+                        self.listed_domain(&x, lazy, id)?
+                    }
                     SetVal::Opaque
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
@@ -524,8 +527,6 @@ impl<'a> Spec<'a> {
                     | SetVal::Int
                     | SetVal::Strings
                     | SetVal::Sequences(_)
-                    | SetVal::Subset(_)
-                    | SetVal::FuncSet(..)
                     | SetVal::Union(_)
                     | SetVal::Intersect(..)
                     | SetVal::Difference(..)

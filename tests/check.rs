@@ -9519,18 +9519,9 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
     // the JIT's own refusals, by the kind of error and what it says
     let unsupported = ("runner", "unsupported construct in compiled model");
     let left_to_the_interpreter = [
-        ("InternFunDomain", unsupported),
-        ("InternLazyDomain", unsupported),
         ("InternNewNames", unsupported),
         ("InternSkippedNames", unsupported),
         ("InternLoopEffects", ("generation", "unsupported effect: ")),
-        (
-            "SetMapCard",
-            (
-                "generation",
-                "a set of functions over a set known only at run time",
-            ),
-        ),
     ];
     for name in models {
         let declined = (left_to_the_interpreter.iter())
