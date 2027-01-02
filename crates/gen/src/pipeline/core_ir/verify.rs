@@ -1422,7 +1422,10 @@ fn total_on(e: &CoreExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::core_ir::{Bound, LoopPlan, Seek, WitnessPlan};
+    use crate::pipeline::core_ir::{
+        AtomEval, Bound, Effect, LiveProgram, LoopPlan, Loops, Seek, StateAtom, StepAtom,
+        WitnessPlan,
+    };
     use warpspec_value::canon::NameTable;
 
     #[test]
@@ -1470,6 +1473,73 @@ mod tests {
         assert_eq!(
             verify_program(program(CoreVal::Dynamic(TempId(0), Sort::Int))).err(),
             Some(CoreVerifyError::FactoredGuard)
+        );
+    }
+
+    /// The search evaluates a VIEW and a liveness atom as often as it likes, where a `[][A]_v`
+    /// PROPERTY is evaluated once for each step
+    #[test]
+    fn an_effect_is_refused_where_the_search_evaluates_again() {
+        let tree = Tree::new(NameTable::new([]));
+        let block = |phase| Block {
+            stmts: vec![Stmt::Effect {
+                effect: Effect::PrintT {
+                    value: CoreVal::Static(tree.int(1)).into(),
+                },
+                site: EffectSite {
+                    phase,
+                    number: None,
+                    again: false,
+                    loops: Loops::default(),
+                },
+            }],
+            end: End::Yield(CoreVal::Static(tree.bool(true))),
+        };
+        let program = |view, live| CoreProgram {
+            vars: 1,
+            init: Action::Disabled,
+            next: vec![],
+            invariants: vec![],
+            view,
+            live,
+            sites: vec![],
+            temps: vec![],
+        };
+        let eval = |phase| AtomEval {
+            source: AtomSource::Property(Expr::bool(true).id()),
+            body: block(phase),
+        };
+        let state = LiveProgram {
+            state: vec![StateAtom {
+                name: "P".into(),
+                value: StateValue::Eval(eval(EffectPhase::State)),
+            }],
+            step: vec![],
+            first_init: 1,
+            first_action: 0,
+        };
+        let step = |phase, first_action| LiveProgram {
+            state: vec![],
+            step: vec![StepAtom {
+                name: "P".into(),
+                eval: eval(phase),
+                guard: None,
+            }],
+            first_init: 0,
+            first_action,
+        };
+        for refused in [
+            program(Some(block(EffectPhase::State)), None),
+            program(None, Some(state)),
+            program(None, Some(step(EffectPhase::State, 1))),
+        ] {
+            let verified = verify_program(refused).err();
+            assert_eq!(verified, Some(CoreVerifyError::StateEffect));
+        }
+        let property = program(None, Some(step(EffectPhase::Step, 0)));
+        assert_eq!(
+            verify_program(property.clone()).unwrap().program(),
+            &property
         );
     }
 
