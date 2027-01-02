@@ -9,6 +9,8 @@ This adds a run and replaces none: the planned jobs still run every test they ho
 earlier results cannot be read, nothing runs early and the job says so.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re

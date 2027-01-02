@@ -1,5 +1,8 @@
 """Selection checks for the CI test runner"""
 
+from __future__ import annotations
+
+import ast
 import io
 import json
 import os
@@ -24,6 +27,33 @@ import ci_tests as ci
 
 def binary(suite: str, names: list[str]) -> ci.TestBinary:
     return ci.TestBinary(suite, Path("test-binary"), names)
+
+
+class Annotations(unittest.TestCase):
+    """CI runs Python 3.12 and 3.13, which evaluate an annotation where it stands. 3.14 does not"""
+
+    IMPORT = "from __future__ import annotations"
+
+    def unguarded(self, source):
+        tree = ast.parse(source)
+        annotated = any(isinstance(node, ast.AnnAssign) or getattr(node, "annotation", None)
+                        or getattr(node, "returns", None) for node in ast.walk(tree))
+        return annotated and not any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                                     and any(name.name == "annotations" for name in node.names)
+                                     for node in tree.body)
+
+    def test_every_script_with_annotations_defers_them(self):
+        paths = sorted((ci.ROOT / "scripts").rglob("*.py"))
+        self.assertIn(ci.ROOT / "scripts/ci_tests.py", paths)
+        self.assertEqual([str(path.relative_to(ci.ROOT)) for path in paths
+                          if self.unguarded(path.read_text())], [], f"add `{self.IMPORT}` to them")
+
+    def test_an_annotation_without_the_import_is_found(self):
+        for source in ("def checks() -> Check: ...\n", "def run(check: Check): ...\n",
+                       "class Plan:\n    check: Check\n", "def run(*checks: Check): ...\n"):
+            self.assertTrue(self.unguarded(source), source)
+            self.assertFalse(self.unguarded(f"{self.IMPORT}\n{source}"), source)
+        self.assertFalse(self.unguarded("def run(check): ...\n"))
 
 
 class FastLocal(unittest.TestCase):
