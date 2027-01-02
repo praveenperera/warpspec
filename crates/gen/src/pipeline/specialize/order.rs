@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::entries::Evaluated;
@@ -165,6 +165,17 @@ impl<'a> Spec<'a> {
         } else {
             WalkOrder::Unknown
         })
+    }
+
+    /// Whether TLC computed the definition `op` at startup, which sorts every set in its value.
+    /// The value of one whose body has no effects may be left for its first use here. The body
+    /// of another with no value failed at startup, so TLC evaluates it at each use
+    pub(super) fn startup_sorts(&self, op: OpId) -> bool {
+        let def = &self.input.program.ops[op];
+        matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+            || def.startup.keeps_value()
+                && !def.startup_reads_state
+                && !self.effects_of(&def.body, &None).any()
     }
 
     /// The order of `op` on two sets TLC holds built

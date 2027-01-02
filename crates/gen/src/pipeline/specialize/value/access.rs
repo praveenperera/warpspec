@@ -51,10 +51,7 @@ impl<'a> Spec<'a> {
             } => self.kept_value((op, owner), (key, body), env, st, d, id),
             Application::Operator(OperatorCall::Global(op, args)) => {
                 let value = self.call(&Callable::Global(op), args, env, st, d)?;
-                // TLC sorted every set in a value it computed at startup
-                let sorted = args.is_empty()
-                    && matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
-                Ok(match sorted {
+                Ok(match args.is_empty() && self.startup_sorts(op) {
                     true => value.walked_as(WalkOrder::Sorted),
                     false => value,
                 })
