@@ -272,7 +272,7 @@ impl<'a> Spec<'a> {
         } else {
             x
         };
-        if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Opaque) {
+        if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Opaque(_)) {
             return self.member_inner(x, s, x_kind, st, id);
         }
         if matches!(x, CoreVal::Dynamic(_, Sort::Dynamic))
@@ -346,7 +346,7 @@ impl<'a> Spec<'a> {
                 }
                 self.contains(x, set.clone(), id)
             }
-            SetVal::Opaque => mixed(
+            SetVal::Opaque(_) => mixed(
                 id,
                 "membership in a set whose lazy TLC form the syntax does not tell".into(),
             ),
@@ -418,7 +418,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Strings
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
-                    | SetVal::Opaque
+                    | SetVal::Opaque(_)
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
                     | SetVal::Sequences(_)
@@ -530,7 +530,7 @@ impl<'a> Spec<'a> {
                     // an interval equals the enumeration of its members
                     SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
                     SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
-                    SetVal::Opaque
+                    SetVal::Opaque(_)
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
                     | SetVal::Nat

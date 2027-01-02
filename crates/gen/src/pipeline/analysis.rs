@@ -41,7 +41,7 @@ pub(crate) use self::effects::EffectFacts;
 pub use self::effects::EffectSummary;
 pub(crate) use self::forms::{
     Assignment, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm,
-    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms,
+    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionForm, ValueForm, VarForms,
     WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
     lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };

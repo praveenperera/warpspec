@@ -395,6 +395,57 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
     }
 }
 
+/// A `\cup` of two sets TLC computes builds one enumeration, which compares the members of
+/// both before any test of a member. So `0 \in ({0} \cup {TRUE})` is an error, though the left
+/// operand alone holds 0, whatever picked the right operand: a CASE, an operator's argument or
+/// a field. With `SUBSET {x}` on the right the union stays lazy, and a test stops in the left
+/// operand. A right operand that is no set is never looked at there. A compiled check asked for
+/// by name may decline where the syntax does not tell which of these TLC does
+#[test]
+fn a_member_of_the_left_operand_hides_no_comparison() {
+    let flip = |body: &str| spec("x' = 1 - x", body);
+    let step = [state_json!({"x": "0"}), state_json!({"x": "1"})];
+    let pass = evaluation_order::Answer::passed((2, 3, 2));
+    let error = evaluation_order::Answer::invariant_error(76, "Inv", (2, 2, 2), &step);
+    let untold = Some(evaluation_order::Decline::Identity(
+        "a union TLC may build of sets whose members may not compare",
+    ));
+    for (what, body, want) in [
+        (
+            "case_arm",
+            r"Inv == 0 \in ({0} \cup (CASE x = 0 -> SUBSET {x} [] OTHER -> {TRUE}))",
+            error,
+        ),
+        (
+            "operator_argument",
+            "F(y) == IF y = 0 THEN SUBSET {y} ELSE {TRUE}\nInv == 0 \\in ({0} \\cup F(x))",
+            error,
+        ),
+        (
+            "local_operator",
+            "Inv == LET F(y) == IF y = 0 THEN SUBSET {y} ELSE {TRUE} IN 0 \\in ({0} \\cup F(x))",
+            error,
+        ),
+        (
+            "record_field",
+            r"Inv == 0 \in ({0} \cup [a |-> IF x = 0 THEN SUBSET {x} ELSE {TRUE}].a)",
+            error,
+        ),
+        (
+            "function_result",
+            r"Inv == 0 \in ({0} \cup [i \in 0..1 |-> IF i = 0 THEN SUBSET {x} ELSE {TRUE}][x])",
+            error,
+        ),
+        (
+            "no_set",
+            r"Inv == 0 \in ({0} \cup (IF x = 0 THEN {1} ELSE 5))",
+            pass,
+        ),
+    ] {
+        assert_union_case(what, &flip(body), &want, untold);
+    }
+}
+
 /// `\cap` of a conditional TLC holds differently in its arms is refused, as TLC compares
 /// each member of the listed arm with the other operand's, which the generator does not
 /// model there: TLC stops on `FALSE \in SUBSET {3}` (exit 76), as tier 0 does past the refusal
