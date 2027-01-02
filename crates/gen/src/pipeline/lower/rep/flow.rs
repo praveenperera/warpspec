@@ -122,6 +122,19 @@ impl Visit<'_> for Bounds<'_> {
                         }
                         (*acc, sort, info)
                     }
+                    FoldPlan::Entries { at, len, .. } => {
+                        let (min, max) = (1, i64::from(*len));
+                        self.infos.insert(*at, ValInfo::Int { min, max });
+                        let info = ValInfo::Seq {
+                            max_len: Some(*len),
+                            elem: Box::new(self.result(body)),
+                        };
+                        let sort = plan.sort();
+                        self.rooms.reserve_seq(&sort, *len);
+                        self.rooms.widen_from_info(&sort, &info);
+                        self.infos.insert(*acc, info);
+                        continue;
+                    }
                 },
                 Stmt::Witness { dst, search } => {
                     self.action(&search.body);

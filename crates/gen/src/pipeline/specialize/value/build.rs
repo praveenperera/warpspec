@@ -18,9 +18,17 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FaultSite, FoldPlan, FoldSource,
+    SetSource, SiteCause, Sort, Stmt,
 };
 use crate::pipeline::types::TrapReason;
+
+/// The longest sequence written out entry by entry whatever its entries are
+const WRITTEN: u32 = 64;
+
+/// How many entries of a longer one may have to be computed when the run is there before they
+/// run their one body in a loop
+const COMPUTED: u32 = 8;
 
 impl<'a> Spec<'a> {
     pub(super) fn set_literal(
@@ -260,13 +268,10 @@ impl<'a> Spec<'a> {
                 if n.max(0) as usize > super::super::MAX_UNROLL {
                     return unsupported("a sequence constructor too large to unroll");
                 }
-                let mut xs = Vec::new();
-                for j in 1..=n {
-                    let inner =
-                        self.push_env(env, vec![Bound::value(CoreVal::Static(self.tree.int(j)))]);
-                    xs.push(self.raising(raising, |s| s.value(body, &inner, st))?);
-                }
-                return self.make_seq(xs, id);
+                return self.positions(n.max(0) as u32, id, |s, i| {
+                    let inner = s.push_env(env, vec![Bound::value(i)]);
+                    s.raising(raising, |s| s.value(body, &inner, st))
+                });
             } else {
                 let most = self.range_of(&upper).hi.map_or(SEQ_ROOM, |hi| {
                     u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
@@ -301,6 +306,88 @@ impl<'a> Spec<'a> {
         self.function_entries(binds, body, env, st, &statics, (width, raising))
     }
 
+    /// The sequence of what `entry` gives at each position up to `len`, in order. A long one
+    /// whose entries have to be computed when the run is there runs the one body in a loop.
+    /// Otherwise its entries are written out, which keeps what is known of each
+    fn positions(
+        &mut self,
+        len: u32,
+        id: Option<ExprId>,
+        entry: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        if len > WRITTEN
+            && self.computes_most(len, &entry)?
+            && let Some(xs) = self.walked_positions(len, &entry)?
+        {
+            return Ok(xs);
+        }
+        let mut xs = Vec::new();
+        for at in 1..=len {
+            let at = self.int(at as usize)?;
+            xs.push(entry(self, at)?);
+        }
+        self.make_seq(xs, id)
+    }
+
+    /// Whether more than [`COMPUTED`] of the entries are no constants
+    fn computes_most(
+        &mut self,
+        len: u32,
+        entry: &impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<bool> {
+        let found = self.trial(|s| {
+            let mut computed = 0;
+            for at in 1..=len {
+                let at = s.int(at as usize)?;
+                computed += u32::from(matches!(entry(s, at)?, CoreVal::Dynamic(..)));
+                if computed > COMPUTED {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        match found {
+            Err(Halt::Halted(h)) => Err(Halt::Halted(h)),
+            // the entries written out fail or decline where this one does
+            found => Ok(found.unwrap_or(false)),
+        }
+    }
+
+    /// [`Self::positions`] as a loop, none where its entries have no common form, or where the
+    /// one body stops without an answer, as an entry written out may not
+    fn walked_positions(
+        &mut self,
+        len: u32,
+        entry: &impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<Option<CoreVal>> {
+        let (lo, hi) = (self.int(1)?, self.int(len as usize)?);
+        let (bound, at) = self.bound(Domain::Interval { lo, hi });
+        let trapped = |site: &FaultSite| matches!(site.cause, SiteCause::Trap { .. });
+        let form = self.trial(|s| {
+            let first = s.b.sites().len();
+            let v = s.looped(|s| entry(s, at.clone()))?;
+            let elem = sorts::of(&v);
+            let fits = !sorts::has_dynamic(&elem) && !s.b.sites()[first..].iter().any(trapped);
+            Ok(fits.then(|| (elem, s.shape(&v))))
+        });
+        let (elem, shape) = match form {
+            Err(Halt::Halted(h)) => return Err(Halt::Halted(h)),
+            Ok(None) | Err(_) => return Ok(None),
+            Ok(Some(form)) => form,
+        };
+        let body = self.looped(|s| s.block(|s| entry(s, at.clone())))?;
+        let shape = self.sequence_shape(shape, len);
+        let plan = FoldPlan::Entries {
+            elem,
+            at: bound.elem,
+            len,
+        };
+        let sort = plan.sort();
+        let acc = self.temp(sort.clone(), shape);
+        self.b.push(Stmt::Fold { acc, plan, body });
+        Ok(Some(CoreVal::Dynamic(acc, sort)))
+    }
+
     pub(super) fn function_entries(
         &mut self,
         binds: &'a [Bind],
@@ -311,6 +398,22 @@ impl<'a> Spec<'a> {
         (width, raising): (TupleWidth, super::super::Raising),
     ) -> R<CoreVal> {
         let id = Some(body.id());
+        if let ([bind], [keys]) = (binds, statics)
+            && !bind.tuple
+            && bind.n == 1
+            && let Some(len) = positions_to(keys)
+            && len > WRITTEN
+        {
+            let entry = |s: &mut Self, at| {
+                let inner = s.bind_loop(binds, vec![at], width, env, id)?;
+                s.raising(raising, |s| s.value(body, &inner, st))
+            };
+            if self.computes_most(len, &entry)?
+                && let Some(xs) = self.walked_positions(len, &entry)?
+            {
+                return Ok(xs);
+            }
+        }
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
         let base = self.entries;
         let mut largest = base;
@@ -810,6 +913,17 @@ impl<'a> Spec<'a> {
             |s| s.func_set_cases(dom, range, rest, id),
         )
     }
+}
+
+/// The `n` where `keys` is `1..n`, the keys of a sequence
+fn positions_to(keys: &CanonValue) -> Option<u32> {
+    let Node::Set(xs) = keys.node() else {
+        return None;
+    };
+    (1..)
+        .zip(xs)
+        .all(|(at, x)| matches!(x.node(), Node::Int(i) if i == at))
+        .then(|| u32::try_from(xs.len()).ok())?
 }
 
 /// The record field `name` as the key it is

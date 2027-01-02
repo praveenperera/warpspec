@@ -4392,6 +4392,45 @@ fn recursion_walking_state_data_matches_tlc() {
     }
 }
 
+/// A function of thousands of keys is answered by the JIT and by the default check in a table
+/// of fixed size, which has no other engine to turn to, and the error is the one of the first
+/// entry that fails
+#[test]
+fn a_function_of_thousands_of_keys_matches_tlc() {
+    for (spec, cfg, error, totals) in [
+        ("FixedKeys", "FixedKeys", None, (4, 4, 4)),
+        (
+            "FixedKeysFail",
+            "FixedKeysFailAssert",
+            Some(
+                "The first argument of Assert evaluated to FALSE; the second argument was:\n\"asserted\"",
+            ),
+            (3, 3, 3),
+        ),
+        (
+            "FixedKeysFail",
+            "FixedKeysFailDivide",
+            Some("The second argument of \\div is 0."),
+            (3, 3, 3),
+        ),
+    ] {
+        for engine in [&["--cpu-backend", "jit"][..], &["--compact", "1024"]] {
+            let tla = format!("tests/specs/{spec}.tla");
+            let path = format!("tests/specs/{cfg}.cfg");
+            let out = run(&[&["check", &tla, &path, "--cpu", "--json"], engine].concat());
+            let v = json(&out);
+            let code = if error.is_some() { 75 } else { 0 };
+            assert_eq!(out.status.code(), Some(code), "{cfg} with {engine:?}: {v}");
+            assert_eq!(counts(&v), totals, "{cfg} with {engine:?}: {v}");
+            assert_eq!(
+                v["error"]["message"].as_str(),
+                error,
+                "{cfg} with {engine:?}: {v}"
+            );
+        }
+    }
+}
+
 #[test]
 fn initial_errors_show_only_the_state_attached_by_tlc() {
     for (spec, cfg, totals, vars) in [

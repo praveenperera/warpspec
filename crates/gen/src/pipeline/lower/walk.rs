@@ -523,6 +523,10 @@ impl<'m> Ctx<'m> {
                 let init = self.operand_in(b, seed, &rep)?;
                 (rep, init)
             }
+            FoldPlan::Entries { at, len, .. } => {
+                let rep = Rep::of(&plan.sort(), self.u())?;
+                return self.entries(b, acc, (*at, *len), body, rep);
+            }
         };
         let local = b.let_val(&format!("v{}", acc.0), seed)?;
         self.bind(acc, local.clone(), rep.clone())?;
@@ -558,7 +562,52 @@ impl<'m> Ctx<'m> {
                     })
                 }
             },
+            FoldPlan::Entries { .. } => bug("entries lowered as an accumulator"),
         }
+    }
+
+    /// Binds `acc` to the `len` entries `body` yields where `at` is the position, each written
+    /// in its place
+    fn entries(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        acc: TempId,
+        (at, len): (TempId, u32),
+        body: &Block,
+        rep: Rep,
+    ) -> LR<()> {
+        let Rep::Seq(elem, spec) = &rep else {
+            return bug("entries of no sequence");
+        };
+        if spec.cap < len {
+            return bug("entries past the room of their sequence");
+        }
+        let pack = spec.pack.map(|id| self.u().seq_pack(id));
+        let local = b.let_val(&format!("v{}", acc.0), rep.zero(self.u())?)?;
+        carry(|k| {
+            b.for_range_val("entry", u64v(0), u64v(u64::from(len)), |b, i| {
+                let mut x = self.clone();
+                let position = i.clone().wrapping_add(u64v(1))?.cast(Int::I64)?;
+                let position = b.let_val(&format!("v{}", at.0), position)?;
+                k.hold(x.bind(at, position, Rep::Int))?;
+                k.hold(x.block_then(b, body, &|cx, b, v| {
+                    let v = cx.operand_in(b, v, elem)?;
+                    Ok(match pack {
+                        Some(pack) => {
+                            let fits =
+                                &|b: &mut BlockBuilder<'_, '_>, ok| cx.guard_fail(b, ok, None);
+                            let longer = pack.append(b, &local.get(), &v, fits)?;
+                            b.assign_local(&local, longer)?
+                        }
+                        None => b.assign(local.place().field(1)?.index(i.clone())?, v)?,
+                    })
+                }))
+            })
+        })?;
+        if pack.is_none() {
+            b.assign(local.place().field(0)?, u64v(u64::from(len)))?;
+        }
+        self.bind(acc, local, rep)
     }
 
     /// Only a yielding edge can overwrite the accumulator for the next iteration

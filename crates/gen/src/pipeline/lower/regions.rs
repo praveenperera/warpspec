@@ -248,13 +248,7 @@ fn binds(s: &Stmt) -> Option<(TempId, Sort)> {
     match s {
         Stmt::Let { dst, sort, .. } => Some((*dst, sort.clone())),
         Stmt::If { join, sort, .. } => Some((*join, sort.clone())),
-        Stmt::Fold { acc, plan, .. } => Some((
-            *acc,
-            match plan {
-                FoldPlan::Quantifier { .. } => Sort::Bool,
-                FoldPlan::Value { sort, .. } => sort.clone(),
-            },
-        )),
+        Stmt::Fold { acc, plan, .. } => Some((*acc, plan.sort())),
         Stmt::Witness { dst, search } => Some((*dst, search.seek.sort())),
         Stmt::Check { .. } | Stmt::Effect { .. } => None,
     }
@@ -485,6 +479,10 @@ impl Names<'_> {
                                 self.site(invalid);
                             }
                         }
+                    }
+                    FoldPlan::Entries { at, .. } => {
+                        self.bind(at);
+                        self.bind(acc);
                     }
                 }
                 self.block(body);

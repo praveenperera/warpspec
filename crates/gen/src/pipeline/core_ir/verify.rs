@@ -732,7 +732,7 @@ impl Verifier<'_> {
                     self.define(*join, sort)?;
                 }
                 Stmt::Fold { acc, plan, body } => {
-                    let sort = self.scoped(|v| {
+                    self.scoped(|v| {
                         let sort = match plan {
                             FoldPlan::Quantifier { plan, .. } => {
                                 v.plan(plan)?;
@@ -762,13 +762,22 @@ impl Verifier<'_> {
                                 v.scopes.last_mut().expect("fold scope").insert(*acc);
                                 sort
                             }
+                            FoldPlan::Entries { elem, at, len } => {
+                                if *len == 0 {
+                                    return Err(CoreVerifyError::Plan(
+                                        "a sequence of no entries".into(),
+                                    ));
+                                }
+                                v.define(*at, &Sort::Int)?;
+                                elem
+                            }
                         };
                         v.loops += 1;
                         let res = v.block(body, sort, r);
                         v.loops -= 1;
-                        res.map(|()| sort)
+                        res
                     })?;
-                    self.define(*acc, sort)?;
+                    self.define(*acc, &plan.sort())?;
                 }
                 Stmt::Witness { dst, search } => {
                     self.scoped(|v| v.action(&search.body, Region::Witness))?;

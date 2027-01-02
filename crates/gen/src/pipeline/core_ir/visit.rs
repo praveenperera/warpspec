@@ -183,6 +183,10 @@ pub(crate) trait Visit<'a> {
                     }
                     self.block(body);
                 }
+                FoldPlan::Entries { elem, .. } => {
+                    self.yields(body, elem);
+                    self.block(body);
+                }
             },
             Stmt::Witness { search, .. } => self.action(&search.body),
         }

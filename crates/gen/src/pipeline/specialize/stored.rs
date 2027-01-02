@@ -554,6 +554,12 @@ impl Spec<'_> {
         t
     }
 
+    /// The shape of a sequence of `len` entries of the shape `elem`
+    pub(super) fn sequence_shape(&mut self, elem: ProvenShape, len: u32) -> ProvenShape {
+        self.shapes
+            .add(Shape::Tuple((0..len).map(|_| elem).collect()))
+    }
+
     /// The shape of the members a loop over `domain` visits
     pub(super) fn member_shape(&mut self, domain: &Domain) -> ProvenShape {
         match domain {

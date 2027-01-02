@@ -203,6 +203,21 @@ pub enum FoldPlan {
         seed: CoreVal,
         source: FoldSource,
     },
+    /// A sequence of `len` entries of the sort `elem`, each what the body yields where `at`
+    /// is its position, from the first to the last. The accumulator is visible once all are
+    /// written, so no step copies the entries before it
+    Entries { elem: Sort, at: TempId, len: u32 },
+}
+
+impl FoldPlan {
+    /// The sort of the accumulator
+    pub fn sort(&self) -> Sort {
+        match self {
+            Self::Quantifier { .. } => Sort::Bool,
+            Self::Value { sort, .. } => sort.clone(),
+            Self::Entries { elem, .. } => Sort::Seq(Box::new(elem.clone())),
+        }
+    }
 }
 
 /// A value fold visits a domain or repeats the body for each copy of one bag key
