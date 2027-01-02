@@ -13,14 +13,15 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_interp::{
-    CompilerInput, FinalReport, LiveEffects, ReadyRun, Registers, Report, SeenStates, SourceDeps,
-    Verdict,
+    CheckMessages, CompilerInput, FinalReport, LiveEffects, ReadyRun, Registers, Report,
+    SeenStates, SourceDeps, StartupReport, Verdict,
 };
 
 use super::super::{CheckEffects, ExecModel, Plan, TraceWalks};
 use crate::{
-    cache::{Store, WarmStartupMeta, key::Key},
+    cache::{Store, WarmSettledMeta, WarmStartupMeta, key::Key},
     report,
+    request::Backend,
 };
 
 /// A cold compiled run whose claim is not yet bound
@@ -134,6 +135,66 @@ impl Candidate {
             store.write_warm_startup(opts, &self.image, &self.sources, self.meta);
         }
     }
+}
+
+/// Writes a standalone warm entry when startup settled cleanly with `Verdict::Passed` and no
+/// effects, prints, or run-config observations
+pub(in crate::dispatch) fn keep_settled(
+    done: &StartupReport,
+    backend: Backend,
+    effects: &CheckEffects,
+    store: &Store,
+) {
+    let StartupReport {
+        messages,
+        verdict,
+        prints,
+        notes,
+        under_symmetry,
+        ..
+    } = done;
+    if !matches!(verdict, Verdict::Passed)
+        || !prints.is_empty()
+        || done.had_effects()
+        || done.observed_run_config()
+        || !effects.is_unclaimed()
+        || !plain_settled_messages(messages)
+    {
+        return;
+    }
+    store.write_warm_settled(
+        backend,
+        done.source_deps(),
+        WarmSettledMeta {
+            modules: Vec::new(),
+            absent_shadows: Vec::new(),
+            message_modules: messages.modules.clone(),
+            constant_invariants: messages.constant_invariants.clone(),
+            state_properties: messages.state_properties.clone(),
+            temporal: messages.temporal,
+            notes: notes.clone(),
+            under_symmetry: under_symmetry.as_ref().map(|u| u.tableau.clone()),
+        },
+    );
+}
+
+fn plain_settled_messages(messages: &CheckMessages) -> bool {
+    let CheckMessages {
+        modules: _,
+        constant_invariants: _,
+        state_properties: _,
+        temporal: _,
+        diagnostic_actions,
+        initial_action,
+        evaluation,
+        warn_stuttering,
+        outdegree,
+    } = messages;
+    diagnostic_actions.is_empty()
+        && initial_action.is_none()
+        && evaluation.is_none()
+        && !warn_stuttering
+        && outdegree.is_none()
 }
 
 /// Whether `report` passed and says nothing beyond its counts and the startup facts an entry

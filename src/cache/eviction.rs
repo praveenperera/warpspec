@@ -6,7 +6,7 @@
 
 use super::{
     entry::{EntryFile, EntryTree},
-    frame::{META_MAGIC, WARM_HEADER_LEN, paired_code_key},
+    frame::{META_MAGIC, WARM_HEADER_LEN, is_settled_header, paired_code_key},
     kernel::kernel_dir,
     key::Key,
     lease::{ArtifactLease, ExclusiveLayout},
@@ -253,7 +253,16 @@ fn paired_role(dir: &CacheDir, file: EntryFile, name: &str) -> Option<Role> {
             let head = head_of(dir, name, META_MAGIC.len())?;
             (head == META_MAGIC).then_some(Role::MetaOf(key))
         }
-        EntryFile::Warm => paired_code_key(&head_of(dir, name, WARM_HEADER_LEN)?).map(Role::WarmOf),
+        EntryFile::Warm => {
+            let head = head_of(dir, name, WARM_HEADER_LEN)?;
+            if let Some(code_key) = paired_code_key(&head) {
+                Some(Role::WarmOf(code_key))
+            } else if is_settled_header(&head) {
+                Some(Role::Whole)
+            } else {
+                None
+            }
+        }
     }
 }
 

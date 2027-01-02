@@ -132,6 +132,69 @@ pub(crate) fn pre_startup_key(
     pre_startup_key_from_bytes(spec, &spec_bytes, cfg, &cfg_bytes, opts, flags)
 }
 
+/// Pre-startup cache key for a check settled during startup without compiling a model
+pub(crate) fn settled_startup_key_from_bytes(
+    spec: &Path,
+    spec_bytes: &[u8],
+    cfg: &Path,
+    cfg_bytes: &[u8],
+    opts: &Options,
+    backend: crate::request::Backend,
+) -> Key {
+    settled_startup_key_for_build(
+        spec,
+        spec_bytes,
+        cfg,
+        cfg_bytes,
+        opts,
+        backend,
+        env!("CARGO_PKG_VERSION"),
+        CODE_BUILD,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settled_startup_key_for_build(
+    spec: &Path,
+    spec_bytes: &[u8],
+    cfg: &Path,
+    cfg_bytes: &[u8],
+    opts: &Options,
+    backend: crate::request::Backend,
+    version: &str,
+    build: &str,
+) -> Key {
+    let mut hash = Sha256::new();
+    field(&mut hash, b"warpspec-warm-settled-v1");
+    field(&mut hash, spec.as_os_str().as_encoded_bytes());
+    field(&mut hash, spec_bytes);
+    field(&mut hash, cfg.as_os_str().as_encoded_bytes());
+    field(&mut hash, cfg_bytes);
+    feed_source_options(&mut hash, opts);
+    field(&mut hash, format!("{backend:?}"));
+    field(&mut hash, version);
+    finish(hash, build)
+}
+
+/// Pre-startup cache key for a settled check, reading `spec` and `cfg` directly from disk
+pub(crate) fn settled_startup_key(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    backend: crate::request::Backend,
+) -> Result<Key> {
+    let spec_bytes = ReadPolicy::RereadableOnly.read(spec)?;
+    let cfg_bytes = ReadPolicy::RereadableOnly.read(cfg)?;
+    Ok(settled_startup_key_from_bytes(
+        spec,
+        &spec_bytes,
+        cfg,
+        &cfg_bytes,
+        opts,
+        backend,
+    ))
+}
+
 /// Binds a pre-compile cache key to `package` so cached rustc runners stay cryptographically
 /// bound to the compiled package even if sources on disk change between startup and key read
 pub(crate) fn package_key(code_key: &Key, package: &CompiledPackage) -> Key {

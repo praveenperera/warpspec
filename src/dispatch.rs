@@ -168,6 +168,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             cache.as_ref(),
         );
     }
+    let may_keep_settled = warm::settled_eligible(&r, &plan, walk_plan.as_ref());
+    let backend = r.backend;
     // tier 0's probe, if any, starts before the check's own run loads the spec
     let race = tier0::Race::begin(&r, plan.probes, &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
@@ -196,6 +198,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                         &mut output,
                     ))
                 } else {
+                    if may_keep_settled && let Some(store) = cache.as_ref() {
+                        warm::keep::keep_settled(&done, backend, &effects, store);
+                    }
                     Ok(report::Completion::settled(done))
                 }
             }

@@ -25,13 +25,13 @@ use warpspec_abi::wire::claim::{
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
     CheckMessages, Draws, FinalReport, Finalized, InitCount, PackedModel, PendingWrites,
-    Postconditions, PrintLog, Report, SimStats, Simulation, Stats, Transcript, UnderSymmetry,
-    Verdict, WalkKind, WitnessOutcome,
+    Postconditions, PrintLog, Report, SimStats, Simulation, StartupReport, Stats, Transcript,
+    UnderSymmetry, Verdict, WalkKind, WitnessOutcome,
 };
 
 use crate::{
-    cache::{LoadedWarmStartup, WarmStartupMeta},
-    dispatch::{CheckEffects, Engine, Path, Plan},
+    cache::{LoadedWarmStartup, WarmSettledMeta, WarmStartupMeta},
+    dispatch::{CheckEffects, Engine, Path, Plan, tier0},
     install::Pinned,
     progress, report,
     request::{Backend, Cpu, Mode, Request},
@@ -58,6 +58,18 @@ pub(super) fn try_run(
     mut output: report::Output,
     effects: &Arc<CheckEffects>,
 ) -> WarmRun {
+    if settled_eligible(r, plan, walk_plan)
+        && let Some(settled) = crate::cache::load_warm_settled(
+            &r.spec,
+            &r.cfg,
+            &r.options,
+            r.backend,
+            &r.effects.cache,
+            pinned,
+        )
+    {
+        return finish_settled(settled, output, effects);
+    }
     if !eligible(r, plan, &output) {
         return WarmRun::Fallthrough(Box::new(output));
     }
@@ -247,6 +259,47 @@ pub(super) fn try_run(
         Vec::new(),
         effects,
     ))
+}
+
+/// Whether `r` asks for nothing a standalone settled-startup warm entry cannot answer
+pub(super) fn settled_eligible(
+    r: &Request,
+    plan: &Plan,
+    walk_plan: Option<&warpspec_interp::WalkPlan>,
+) -> bool {
+    walk_plan.is_none()
+        && r.race_policy.admits(tier0::Alone::Startup).is_ok()
+        && !matches!(r.backend, Backend::Gpu { .. })
+        && matches!(r.mode, Mode::Bfs | Mode::Continue | Mode::Dfid(_))
+        && plan.graph.is_none()
+        && r.options.command_checks.is_empty()
+        && !plan.storage.checkpoint.active()
+}
+
+fn finish_settled(
+    settled: WarmSettledMeta,
+    mut output: report::Output,
+    effects: &Arc<CheckEffects>,
+) -> WarmRun {
+    output.reached(report::Stage::Startup);
+    let report = StartupReport::cached_pass(
+        CheckMessages {
+            modules: settled.message_modules,
+            constant_invariants: settled.constant_invariants,
+            state_properties: settled.state_properties,
+            temporal: settled.temporal,
+            diagnostic_actions: BTreeMap::new(),
+            initial_action: None,
+            evaluation: None,
+            warn_stuttering: false,
+            outdegree: None,
+        },
+        settled.notes,
+        settled
+            .under_symmetry
+            .map(|tableau| UnderSymmetry { tableau }),
+    );
+    WarmRun::Done(output.show(Ok(report::Completion::settled(report)), Vec::new(), effects))
 }
 
 /// Whether `r` asks for nothing a warm run cannot give. The command's dumps, coverage and checks

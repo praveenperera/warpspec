@@ -14,14 +14,18 @@ const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
 pub(super) const WARM_HEADER_LEN: usize = HEADER_LEN + 64;
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
+const SETTLED_MAGIC: &[u8; 8] = b"WSSETT\0\n";
 const META_FORMAT: u32 = 2;
 const WARM_FORMAT: u32 = 2;
+const SETTLED_FORMAT: u32 = 1;
 
 #[derive(Clone, Copy)]
 pub(super) enum Frame<'k> {
     Meta,
     /// Holds the key of the code image the entry pairs with
     Warm(&'k Key),
+    /// Standalone warm entry for a check settled during startup without a code image
+    Settled,
 }
 
 impl<'k> Frame<'k> {
@@ -29,6 +33,7 @@ impl<'k> Frame<'k> {
         match self {
             Self::Meta => META_MAGIC,
             Self::Warm(_) => WARM_MAGIC,
+            Self::Settled => SETTLED_MAGIC,
         }
     }
 
@@ -36,6 +41,7 @@ impl<'k> Frame<'k> {
         match self {
             Self::Meta => META_FORMAT,
             Self::Warm(_) => WARM_FORMAT,
+            Self::Settled => SETTLED_FORMAT,
         }
     }
 
@@ -43,12 +49,13 @@ impl<'k> Frame<'k> {
         match self {
             Self::Meta => b"warpspec-jit-meta-v1",
             Self::Warm(_) => b"warpspec-warm-startup-v1",
+            Self::Settled => b"warpspec-warm-settled-v1",
         }
     }
 
     fn code_key(self) -> Option<&'k Key> {
         match self {
-            Self::Meta => None,
+            Self::Meta | Self::Settled => None,
             Self::Warm(key) => Some(key),
         }
     }
@@ -117,6 +124,11 @@ pub(super) fn paired_code_key(head: &[u8]) -> Option<Key> {
         .starts_with(WARM_MAGIC)
         .then(|| std::str::from_utf8(&header[HEADER_LEN..]).ok())?
         .and_then(Key::parse)
+}
+
+/// Whether `head` begins with a standalone settled-startup frame header
+pub(super) fn is_settled_header(head: &[u8]) -> bool {
+    head.len() >= HEADER_LEN && head.starts_with(SETTLED_MAGIC)
 }
 
 #[cfg(test)]
