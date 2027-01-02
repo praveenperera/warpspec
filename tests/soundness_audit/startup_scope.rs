@@ -1394,7 +1394,8 @@ fn local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc() {
 
 #[test]
 fn hidden_local_definitions_and_non_set_function_domains_match_tlc() {
-    let cases: &[(&str, &[(&str, &str)], i32, &str, &str)] = &[
+    type ErrorCase<'a> = (&'a str, &'a [(&'a str, &'a str)], i32, &'a str, &'a str);
+    let cases: &[ErrorCase] = &[
         (
             "localreduce",
             &[(
@@ -1460,8 +1461,9 @@ fn hidden_local_definitions_and_non_set_function_domains_match_tlc() {
 
 #[test]
 fn parameterized_instance_false_assumes_match_tlc() {
+    type AssumeCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
     let body = "\nVARIABLE x\nInit == x = 0\nNext == x' = x";
-    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+    let cases: &[AssumeCase] = &[
         (
             "opsubst",
             &[
