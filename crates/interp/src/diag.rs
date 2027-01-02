@@ -20,7 +20,7 @@ use crate::check::PrintAt;
 use crate::check::{CheckError, InitTotals, Stats, Trace};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::finalize::Transcript;
+use crate::finalize::{AliasedTrace, Transcript};
 use crate::host::OutputPermit;
 use crate::load::Program;
 use crate::render::show_state;
@@ -743,10 +743,44 @@ pub struct ContinueDisplay {
     /// Where the recovery's prints begin
     pub before: PrintAt,
     /// The first trace, including the prints between its rows. The trace the search stopped
-    /// at ends with what the checks after it printed
+    /// at ends with the checks after it
     pub first: Transcript,
     /// The trace TLC recovered under a second error header
     pub repeated: Option<Transcript>,
+}
+
+/// A violation TLC prints while its diagnostic pass replays the step or Init that raised
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepeatedViolation {
+    /// The false invariant
+    pub name: String,
+    pub trace: Trace,
+    /// How TLC shows it, none where no finalizer schedules that
+    pub display: Option<RepeatedDisplay>,
+}
+
+/// What TLC printed as it showed a violation again
+#[derive(Clone, Debug, PartialEq)]
+pub enum RepeatedDisplay {
+    /// An initial state, inside the error the second pass over Init reports
+    Initial {
+        alias: Option<AliasedTrace>,
+        /// What the ALIAS printed before the error. That pass's prints are not the check's, so
+        /// they are in no log
+        prints: Vec<Vec<String>>,
+    },
+    /// The trace of a successor
+    Trace(ContinueDisplay),
+}
+
+impl RepeatedDisplay {
+    /// The rows that show its states, where the cfg has an ALIAS or `-view`
+    pub fn alias(&self) -> Option<&AliasedTrace> {
+        match self {
+            Self::Initial { alias, .. } => alias.as_ref(),
+            Self::Trace(display) => display.first.alias(),
+        }
+    }
 }
 
 /// One kind of failure collected during a `--continue` search on tier 0.
@@ -756,7 +790,7 @@ pub struct ContinueFailure {
     /// Search prints before this violation and the events during its recovery
     pub display: Option<ContinueDisplay>,
     /// Violations printed only during the diagnostic pass after this stop
-    pub diagnostics: Vec<(String, Trace)>,
+    pub diagnostics: Vec<RepeatedViolation>,
     pub states: u64,
     pub depth: u64,
     pub trace: Option<Trace>,
@@ -801,7 +835,7 @@ pub(crate) struct ContinueTracker {
     every_occurrence: bool,
     entries: Vec<ContinueFailure>,
     index: HashMap<String, usize>,
-    diagnostics: Vec<(String, Trace)>,
+    diagnostics: Vec<RepeatedViolation>,
     has_fatal_stop: bool,
     seq: u64,
 }
@@ -873,10 +907,23 @@ impl ContinueTracker {
         self.every_occurrence
     }
 
-    pub(crate) fn diagnostic(&mut self, name: String, trace: Trace) {
-        if self.every_occurrence {
-            self.diagnostics.push((name, trace));
+    pub(crate) fn diagnostic(
+        &mut self,
+        name: String,
+        mut trace: Trace,
+        display: Option<RepeatedDisplay>,
+    ) {
+        if !self.every_occurrence {
+            return;
         }
+        if let Some(alias) = display.as_ref().and_then(RepeatedDisplay::alias) {
+            trace.show(alias);
+        }
+        self.diagnostics.push(RepeatedViolation {
+            name,
+            trace,
+            display,
+        });
     }
 
     pub(crate) fn is_empty(&self) -> bool {

@@ -18,8 +18,8 @@ use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
     CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount, InitDiagnostic, InitReported,
     InitStep, InvariantErrorAt, Lasso, PostconditionHeld, PostconditionOutcome, PrintAt, PrintLog,
-    PrintPhase, PropertyKind, Replay, Report, Simulation, SpecLoc, Stats, TableauError, Trace,
-    Verdict,
+    PrintPhase, PropertyKind, RepeatedDisplay, Replay, Report, Simulation, SpecLoc, Stats,
+    TableauError, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -422,6 +422,8 @@ struct Builder<'a> {
     simulation: Option<&'a Simulation>,
     /// Where what follows a failure's trace begins, which a simulation closes before
     checks_at: Option<usize>,
+    /// Whether the checks after the search have their place among the items
+    checked: bool,
 }
 
 /// One failure's place in the finalizers' events
@@ -447,6 +449,7 @@ impl<'a> Builder<'a> {
             placed: vec![false; log.len()],
             simulation,
             checks_at: None,
+            checked: false,
         }
     }
 
@@ -751,13 +754,24 @@ impl<'a> Builder<'a> {
                 self.items.push(Item::InitDone(count));
             }
         }
-        // the checks after a search that went past every failure
-        for event in answer.events() {
-            if let OutputEvent::Print(at) = event {
-                self.place(*at)?;
-            }
+        // those after a failure the search stopped at came with its trace
+        if self.checked {
+            return Ok(());
         }
-        Ok(())
+        self.recorded(
+            Recorded {
+                verdict: answer.verdict(),
+                message: "",
+                trace: None,
+                loop_source: None,
+                init: None,
+                warn_stuttering: false,
+                checks: answer.checks(),
+                events: answer.events(),
+                headed: false,
+            },
+            States(Vec::new()),
+        )
     }
 
     fn continued(
@@ -767,8 +781,7 @@ impl<'a> Builder<'a> {
         init: Option<&'a InitDiagnostic>,
         replay: Option<&'a EvaluationDiagnostic>,
     ) -> Result<(), TranscriptError> {
-        let rows =
-            States::with_trace(answer, f.trace.as_ref()).ok_or(TranscriptError::InvalidRow)?;
+        let rows = States::of_failure(answer, f.trace.as_ref(), shown_by(f))?;
         if f.initial()
             && let Some(display) = &f.display
         {
@@ -825,14 +838,26 @@ impl<'a> Builder<'a> {
             self.failed(Failure::NextRaised(message));
             self.repeated_behavior(answer, f)?;
         }
-        for (name, trace) in &f.diagnostics {
-            let rows =
-                States::with_trace(answer, Some(trace)).ok_or(TranscriptError::InvalidRow)?;
+        for again in &f.diagnostics {
+            let name = &again.name;
+            let alias = again.display.as_ref().and_then(RepeatedDisplay::alias);
+            let rows = States::of_failure(answer, Some(&again.trace), alias)?;
+            if let Some(RepeatedDisplay::Initial { prints, .. }) = &again.display {
+                self.items.extend(prints.iter().map(|values| Item::Print {
+                    phase: PrintPhase::Replay,
+                    values,
+                }));
+            }
             if f.initial() {
                 self.initial(InitCheck::Invariant(name), rows.0.first())?;
-            } else {
-                self.failed(Failure::Invariant(name));
-                self.behavior(rows);
+                continue;
+            }
+            self.failed(Failure::Invariant(name));
+            match &again.display {
+                Some(RepeatedDisplay::Trace(d)) => {
+                    self.walk_again(answer, f, None, d.first.events(), rows)?;
+                }
+                Some(RepeatedDisplay::Initial { .. }) | None => self.behavior(rows),
             }
         }
         if let Some(diagnostic) = replay
@@ -872,6 +897,12 @@ impl<'a> Builder<'a> {
         events: &'a [OutputEvent<PrintAt>],
         rows: States<'a>,
     ) -> Result<(), TranscriptError> {
+        // only the trace the search stopped at has the checks after it
+        let checking = |e: &OutputEvent<_>| matches!(e, OutputEvent::Checking);
+        let checks = match events.iter().any(checking) {
+            true => answer.checks(),
+            false => &[],
+        };
         self.recorded(
             Recorded {
                 verdict: answer.verdict(),
@@ -880,7 +911,7 @@ impl<'a> Builder<'a> {
                 loop_source: None,
                 init,
                 warn_stuttering: false,
-                checks: &[],
+                checks,
                 events,
                 headed: true,
             },
@@ -893,8 +924,7 @@ impl<'a> Builder<'a> {
         answer: &'a Answer,
         f: &'a ContinueFailure,
     ) -> Result<(), TranscriptError> {
-        let rows =
-            States::with_trace(answer, f.trace.as_ref()).ok_or(TranscriptError::InvalidRow)?;
+        let rows = States::of_failure(answer, f.trace.as_ref(), shown_by(f))?;
         match f.display.as_ref().and_then(|d| d.repeated.as_ref()) {
             Some(again) => self.walk_again(answer, f, None, again.events(), rows)?,
             None => self.behavior(rows),
@@ -991,6 +1021,7 @@ impl<'a> Builder<'a> {
                     rows.by_ref().for_each(drop);
                 }
                 OutputEvent::Checking => {
+                    self.checked = true;
                     self.checks_at.get_or_insert(self.items.len());
                     if pending.replace(checks.iter()).is_some() {
                         return Err(TranscriptError::MissingCheck);
@@ -1404,6 +1435,11 @@ fn fields(variables: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The rows TLC shows the trace of `f` by, where the cfg has an ALIAS or `-view`
+fn shown_by(f: &ContinueFailure) -> Option<&AliasedTrace> {
+    f.display.as_ref().and_then(|d| d.first.alias())
+}
+
 struct States<'a>(Vec<TraceRow<'a>>);
 
 impl<'a> States<'a> {
@@ -1414,7 +1450,7 @@ impl<'a> States<'a> {
             Answer::Finished(r) => r.report.trace.as_ref(),
             Answer::Settled(_) => None,
         };
-        let mut states = Self::with_trace(resolved.answer, trace)?;
+        let mut states = Self::with_trace(resolved.answer, trace, resolved.answer.alias())?;
         if matches!(resolved.rows, Rows::DiffBetween | Rows::DiffRest) {
             let whole_last = resolved.rows == Rows::DiffBetween;
             let last = states.0.len().saturating_sub(1);
@@ -1429,11 +1465,25 @@ impl<'a> States<'a> {
         Some(states)
     }
 
+    /// The states of a continued failure's `trace` by the rows of `alias`
+    fn of_failure(
+        answer: &'a Answer,
+        trace: Option<&'a Trace>,
+        alias: Option<&'a AliasedTrace>,
+    ) -> Result<Self, TranscriptError> {
+        let alias = alias.filter(|_| trace.is_some());
+        Self::with_trace(answer, trace, alias).ok_or(TranscriptError::InvalidRow)
+    }
+
     // read structured rows, never state boundaries inferred from user text. A state TLC could
     // not rebuild has no ALIAS row: it keeps its variables, and the schedule never shows it
-    fn with_trace(answer: &'a Answer, trace: Option<&'a Trace>) -> Option<Self> {
+    fn with_trace(
+        answer: &'a Answer,
+        trace: Option<&'a Trace>,
+        alias: Option<&'a AliasedTrace>,
+    ) -> Option<Self> {
         let mut rows = Self(Vec::new());
-        let alias = answer.alias().map(|alias: &AliasedTrace| &alias.rows);
+        let alias = alias.map(|alias: &AliasedTrace| &alias.rows);
         let mut displayed = alias.into_iter().flatten();
         let mut extend = |value: &'a serde_json::Value| {
             for row in value.as_array()? {

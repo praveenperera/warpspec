@@ -22,6 +22,7 @@ use warpspec_abi::trace_recovery::{
 
 use crate::action::Label;
 use crate::check::{PrintAt, PrintPhase};
+use crate::diag::RepeatedDisplay;
 use crate::error::{Fault, R, TlcError};
 use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
 use crate::list::List;
@@ -111,6 +112,43 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             labels: BTreeMap::new(),
         });
         Some(display)
+    }
+
+    /// Recovers the trace to a violation the diagnostic pass meets again, apart from the
+    /// finalizers' results on the failure that pass replays
+    pub(super) fn recover_repeated(
+        &self,
+        passed: &Failure,
+        step: ContinueStep,
+    ) -> R<(RecoveredTrace, Option<RepeatedDisplay>)> {
+        let Some(f) = &self.finalizing else {
+            return Ok((self.recover(RecoverFrom::Continued(passed, step))?, None));
+        };
+        f.finalizers.admit_repeated(self.m)?;
+        let (done, interrupted) = (f.done.take(), f.interrupted.take());
+        let recovered = self.recover(RecoverFrom::Continued(passed, step))?;
+        let display = self.take_display();
+        f.interrupted.set(interrupted);
+        *f.done.borrow_mut() = done;
+        Ok((recovered, display.map(RepeatedDisplay::Trace)))
+    }
+
+    /// The row TLC shows for an initial state whose violation its second pass over Init reports
+    /// again
+    pub(super) fn show_initial_again(&self, state: &List<Value>) -> R<Option<RepeatedDisplay>> {
+        let Some(f) = &self.finalizing else {
+            return Ok(None);
+        };
+        let fin = &f.finalizers;
+        fin.admit_repeated(self.m)?;
+        let log = &self.m.output.prints;
+        let before = log.len();
+        let failure = InitialFailure::new(fin.has_alias(), false);
+        let shown = fin.initial(self.m, failure, state, self.stop_counts())?;
+        Ok(Some(RepeatedDisplay::Initial {
+            alias: shown.alias,
+            prints: log.split_off(before),
+        }))
     }
 
     /// TLC's recovery of the trace to the failure `from`, made before the call-stack replay reads

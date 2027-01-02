@@ -320,11 +320,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let steps = self.path(&at);
                         let passed = Failure::Invariant(k, at, Breach::False);
                         let step = failure.replayed_step();
-                        let decision = self.recover(RecoverFrom::Continued(&passed, step))?;
+                        let (decision, display) = self.recover_repeated(&passed, step)?;
                         let mut trace = self.render(&steps, Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         if let Some(cont) = &mut self.cont {
-                            cont.diagnostic(name, trace);
+                            cont.diagnostic(name, trace, display);
                         }
                     }
                 },

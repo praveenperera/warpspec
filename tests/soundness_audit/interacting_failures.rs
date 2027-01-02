@@ -1877,65 +1877,147 @@ fn a_continued_search_finalizes_only_where_it_ends() {
     }
 }
 
-/// A false POSTCONDITION after continued violations makes TLC exit 10, or keeps a deadlock's
-/// 11, and TLC writes an ALIAS's `_format` text in place of a trace row. `warpspec tlc` stops
-/// with no answer for each, since its stream cannot show them after a continued violation.
-/// `check --continue` reports them, keeping the violation's exit 12 or the deadlock's 11.
-/// Neither command shows a violation of an initial state again, as TLC does once another
-/// raises, so `-continue` with an ALIAS stops there too. Without `_format`, with a
-/// POSTCONDITION that holds or with no ALIAS each has an answer
+/// A continued search whose lines after the first error are all TLC's: what it goes on from,
+/// then the postconditions, then the totals
+const CONTINUED_END: &str = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+First == x \in {0, 1}
+Next == x < 2 /\ x' = x + 1
+Two == x < 2 /\ x' \in {x + 1, x + 2, x + 3}
+Low == x # 1
+Start == x # 0
+Kept == x # 1
+RaisedInit == IF x = 1 THEN Assert(FALSE, "raised") ELSE x # 0
+RaisedStep == IF x = 2 THEN 1 \div (x - 2) = 1 ELSE x # 1
+Good == PrintT(<<"GOOD", TLCGet("distinct")>>)
+False == PrintT(<<"FALSE", TLCGet("distinct"), CounterExample>>) /\ TLCGet("distinct") = 0
+Raised == TLCGet("distinct") \div 0 = 1
+Constant == FALSE
+Shown == [total |-> x + 7, printed |-> PrintT(<<"ALIAS", x>>)]
+Formatted == [total |-> x + 7, _format |-> "%1$s is %2$s;\n"]
+Counts == [x |-> x, g |-> TLCGet("generated"), q |-> TLCGet("queue")]
+====
+"#;
+
+/// The lines `text` gives from its first error on, without the source of a step's action, the
+/// progress of Init, the time and the statistics of the whole state graph
+fn ending(text: &str) -> Vec<String> {
+    let noise = [" initial states", "outdegree", "Finished in ", "State 1: "];
+    text.lines()
+        .skip_while(|l| !l.starts_with("Error: ") && !l.starts_with("<<"))
+        .filter(|l| !l.is_empty() && !noise.iter().any(|n| l.contains(n)))
+        .map(|l| match l.split_once(" line ") {
+            Some((state, _)) if l.starts_with("State ") => format!("{state}>"),
+            Some(_) | None => l.into(),
+        })
+        .collect()
+}
+
+/// After the violations `-continue` went on from, TLC prints the postcondition that does not
+/// hold and then the totals, and exits 10. It evaluates none after the first that fails, keeps
+/// a deadlock's exit 11, and exits 255 where it cannot use the operator named. `check
+/// --continue` keeps the exit of the failures it found (TLC 2026.11.28)
 #[test]
-fn a_continued_stream_refuses_what_it_cannot_show() {
+fn a_continued_search_ends_with_the_postcondition_that_does_not_hold() {
     let dir = tempfile::tempdir().expect("temp dir");
     let quiet = "CHECK_DEADLOCK FALSE\n";
-    let post = "which does not hold after the violations -continue went on from";
-    let format = "the ALIAS Formatted, whose _format prints a trace -continue goes on from";
-    let again = "the ALIAS of a violation TLC prints again once an invariant raised";
-    for (cfg, refused, checked) in [
+    let low = [
+        "Error: Invariant Low is violated.",
+        "Error: The behavior up to this point is:",
+        "x = 0",
+        "State 2: <Next>",
+        "x = 1",
+    ];
+    let totals = [
+        "3 states generated, 3 distinct states found, 0 states left on queue.",
+        "The depth of the complete state graph search is 3.",
+    ];
+    let empty = "<<\"FALSE\", 3, [action |-> {}, state |-> {}]>>";
+    let not_true =
+        "Error: Postcondition False at line 14, col 10 to line 14, col 90 of module M is false.";
+    let raised = [
+        "Error: Evaluating postcondition Raised at line 15, col 11 to line 15, col 39 of module M failed.",
+        "The second argument of \\div is 0.",
+    ];
+    for (init, post, exits, want) in [
         (
-            format!("INVARIANT Low\nPOSTCONDITION False\n{quiet}"),
-            Some(post),
-            12,
+            "INIT Init\nINVARIANT Low\n",
+            format!("POSTCONDITION False\n{quiet}"),
+            [10, 12],
+            [&low[..], &[empty, not_true], &totals].concat(),
         ),
         (
-            "INVARIANT Low\nPOSTCONDITION False\n".into(),
-            Some(post),
-            11,
+            "INIT Init\nINVARIANT Low\n",
+            format!("POSTCONDITION Raised\n{quiet}"),
+            [10, 12],
+            [&low[..], &raised, &totals].concat(),
         ),
         (
-            format!("INVARIANT Low\nALIAS Formatted\n{quiet}"),
-            Some(format),
-            12,
+            "INIT Init\nINVARIANT Low\n",
+            format!("POSTCONDITION Good False Raised Good\n{quiet}"),
+            [10, 12],
+            [&low[..], &["<<\"GOOD\", 3>>", empty, not_true], &totals].concat(),
         ),
         (
-            format!("INVARIANT Low\nALIAS Listed\nPOSTCONDITION Post\n{quiet}"),
-            None,
-            12,
+            "INIT First\nINVARIANT Start\n",
+            format!("POSTCONDITION False\n{quiet}"),
+            [10, 12],
+            vec![
+                "Error: Invariant Start is violated by the initial state:",
+                "x = 0",
+                empty,
+                not_true,
+                "4 states generated, 3 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
         ),
         (
-            "INVARIANT RaisedInit\nALIAS Listed\n".into(),
-            Some(again),
-            75,
+            "INIT Init\nINVARIANT Low\n",
+            "POSTCONDITION Raised\n".into(),
+            [11, 11],
+            [
+                &low[..],
+                &[
+                    "Error: Deadlock reached.",
+                    "Error: The behavior up to this point is:",
+                    "x = 0",
+                    "State 2: <Next>",
+                    "x = 1",
+                    "State 3: <Next>",
+                    "x = 2",
+                ],
+                &raised,
+                &totals,
+            ]
+            .concat(),
         ),
-        ("INVARIANT RaisedInit\n".into(), None, 75),
+        (
+            "INIT Init\nINVARIANT Low\n",
+            format!("POSTCONDITION Constant\n{quiet}"),
+            [255, 12],
+            [
+                &low[..],
+                &[
+                    "Error: TLC threw an unexpected exception.",
+                    "This was probably caused by an error in the spec or model.",
+                    "See the User Output or TLC Console for clues to what happened.",
+                    "The exception was a java.lang.RuntimeException",
+                    ": The post condition Constant cannot be a constant.",
+                ],
+                &totals,
+            ]
+            .concat(),
+        ),
     ] {
-        let init = if cfg.contains("RaisedInit") {
-            "First"
-        } else {
-            "Init"
-        };
-        let cfg = format!("INIT {init}\nNEXT Next\n{cfg}");
-        let (spec, conf) = write_spec(dir.path(), "M", FINALIZED, &cfg);
-        let (code, text) = tlc(dir.path(), "interp", &["-continue", "M"]);
-        let at = format!("{cfg}: {text}");
-        match refused {
-            Some(why) => {
-                assert_eq!(code, Some(1), "{at}");
-                assert!(text.contains(why), "{at}");
-                assert!(!text.contains("is violated"), "{at}");
-            }
-            None if checked == 75 => assert_eq!(code, Some(75), "{at}"),
-            None => assert_eq!(code, Some(0), "{at}"),
+        let cfg = format!("NEXT Next\n{init}{post}");
+        let (spec, conf) = write_spec(dir.path(), "M", CONTINUED_END, &cfg);
+        for backend in ["interp", "jit", AUTO_COLD] {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+            let at = format!("{cfg} on {backend}: {text}");
+            assert_eq!(code, Some(exits[0]), "{at}");
+            assert_eq!(ending(&text), want, "{at}");
         }
         let out = run(&[
             "check",
@@ -1949,16 +2031,140 @@ fn a_continued_stream_refuses_what_it_cannot_show() {
             "--json",
         ]);
         let v = parse(&out);
-        assert_eq!(out.status.code(), Some(checked), "{cfg}: {v}");
-        let outcome = &v["postcondition"]["checked"][0]["outcome"];
-        if cfg.contains("False") {
-            assert_eq!(outcome, "false", "{cfg}: {v}");
-            assert_eq!(v["prints"], json!(["<<\"FALSE\", 4>>"]), "{cfg}: {v}");
+        assert_eq!(out.status.code(), Some(exits[1]), "{cfg}: {v}");
+        let checked = |outcome: &str| {
+            let checks = v["postcondition"]["checked"].as_array();
+            checks.is_some_and(|c| c.iter().any(|c| c["outcome"] == outcome))
+        };
+        if want.contains(&not_true) {
+            assert!(checked("false"), "{cfg}: {v}");
+        } else if want.contains(&raised[0]) {
+            assert!(checked("failed"), "{cfg}: {v}");
         }
-        if cfg.contains("Formatted") {
-            let rows = v["violations"][0]["trace"].as_array().expect("trace");
-            let tla: Vec<&Value> = rows.iter().map(|s| &s["tla"]).collect();
-            assert_eq!(tla, [&json!({"total": "7"}), &json!({"total": "8"})], "{v}");
+    }
+}
+
+/// Under `-continue` every trace shows the ALIAS as TLC evaluates it when it meets the
+/// violation: the rows a `_format` gives, the counters as the search left them in the middle of
+/// a step, and the rows of a violation TLC prints again while it places an invariant's error
+/// (TLC 2026.11.28)
+#[test]
+fn a_continued_trace_shows_the_alias_as_tlc_evaluates_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let placed = [
+        "Error: The error occurred when TLC was evaluating the nested",
+        "expressions at the following positions:",
+    ];
+    for (cfg, exit, want) in [
+        (
+            "INIT Init\nNEXT Next\nINVARIANT Low\nALIAS Formatted\n",
+            0,
+            vec![
+                "Error: Invariant Low is violated.",
+                "Error: The behavior up to this point is:",
+                "total is 7;",
+                "State 2: <Next>",
+                "total is 8;",
+                "Model checking completed. No error has been found.",
+            ],
+        ),
+        (
+            "INIT Init\nNEXT Next\nINVARIANT Low\nALIAS Counts\n",
+            0,
+            vec![
+                "Error: Invariant Low is violated.",
+                "Error: The behavior up to this point is:",
+                "/\\ x = 0",
+                "/\\ g = 2",
+                "/\\ q = 0",
+                "State 2: <Next>",
+                "/\\ x = 1",
+                "/\\ g = 2",
+                "/\\ q = 0",
+                "Model checking completed. No error has been found.",
+            ],
+        ),
+        (
+            "INIT First\nNEXT Next\nINVARIANT Start\nALIAS Counts\n",
+            0,
+            vec![
+                "Error: Invariant Start is violated by the initial state:",
+                "/\\ x = 0",
+                "/\\ g = 1",
+                "/\\ q = 1",
+                "Model checking completed. No error has been found.",
+            ],
+        ),
+        (
+            "INIT First\nNEXT Next\nINVARIANT RaisedInit\nALIAS Shown\n",
+            75,
+            vec![
+                "<<\"ALIAS\", 0>>",
+                "Error: Invariant RaisedInit is violated by the initial state:",
+                "/\\ total = 7",
+                "/\\ printed = TRUE",
+                "Error: Evaluating invariant RaisedInit failed on an initial state:",
+                "The first argument of Assert evaluated to FALSE; the second argument was:",
+                "\"raised\"",
+                "<<\"ALIAS\", 0>>",
+                "Error: Invariant RaisedInit is violated by the initial state:",
+                "/\\ total = 7",
+                "/\\ printed = TRUE",
+                placed[0],
+                placed[1],
+            ],
+        ),
+        (
+            "INIT Init\nNEXT Two\nINVARIANT RaisedStep\nCONSTRAINT Kept\nALIAS Shown\n",
+            255,
+            vec![
+                "Error: Invariant RaisedStep is violated.",
+                "Error: The behavior up to this point is:",
+                "<<\"ALIAS\", 0>>",
+                "/\\ total = 7",
+                "/\\ printed = TRUE",
+                "<<\"ALIAS\", 1>>",
+                "State 2: <Two>",
+                "/\\ total = 8",
+                "/\\ printed = TRUE",
+            ],
+        ),
+    ] {
+        let cfg = format!("{cfg}CHECK_DEADLOCK FALSE\n");
+        write_spec(dir.path(), "M", CONTINUED_END, &cfg);
+        for backend in ["interp", "jit", AUTO_COLD] {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+            let at = format!("{cfg} on {backend}: {text}");
+            assert_eq!(code, Some(exit), "{at}");
+            let lines = ending(&text);
+            assert_eq!(lines[..want.len().min(lines.len())], want, "{at}");
+            if exit == 255 {
+                // the violation of the pruned successor comes again as TLC replays the step
+                let again = "Error: Invariant RaisedStep is violated.";
+                assert_eq!(lines.iter().filter(|l| *l == again).count(), 2, "{at}");
+                assert_eq!(text.matches("/\\ total = 8\n").count(), 2, "{at}");
+            }
+        }
+    }
+}
+
+/// TLC evaluates the ALIAS of a violation it prints again among the counts and registers of its
+/// second pass, which warpspec does not rebuild, so an ALIAS that reads them stops the check.
+/// The neighboring ALIAS that reads none answers
+#[test]
+fn a_violation_shown_again_refuses_an_alias_of_the_counts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (alias, exit) in [("Counts", 1), ("Shown", 75)] {
+        let cfg = format!("INIT First\nNEXT Next\nINVARIANT RaisedInit\nALIAS {alias}\n");
+        write_spec(dir.path(), "M", CONTINUED_END, &cfg);
+        for backend in ["interp", "jit", AUTO_COLD] {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+            assert_eq!(code, Some(exit), "{alias} on {backend}: {text}");
+            assert_eq!(
+                text.contains("is violated"),
+                exit != 1,
+                "{alias} on {backend}: {text}"
+            );
         }
     }
 }

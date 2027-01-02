@@ -30,20 +30,6 @@ impl ShownState {
             tla: Json::Object(Map::new()),
         }
     }
-
-    /// Whether `text` lists the fields as TLC lays them out by default, so that a report can
-    /// print the state from [`Self::tla`]
-    pub(crate) fn listed(&self) -> bool {
-        let Some(fields) = self.tla.as_object() else {
-            return false;
-        };
-        let and = if fields.len() > 1 { "/\\ " } else { "" };
-        let lines: Vec<String> = fields
-            .iter()
-            .map(|(k, v)| format!("{and}{k} = {}", v.as_str().unwrap_or_default()))
-            .collect();
-        lines.join("\n") == self.text.trim_end_matches('\n')
-    }
 }
 
 /// The number of values is independent of how many of them Next assigned

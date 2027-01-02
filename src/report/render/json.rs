@@ -103,7 +103,8 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
         Publication::Postcondition(check) => {
             out["violation"] = json!({"kind":check_name(check.kind),"property":check.name});
         }
-        Publication::Primary => {}
+        // the `postcondition` field says why it could not be resolved
+        Publication::Primary | Publication::PrimaryThenResolution(_) => {}
     }
     if let Some(s) = &resolved.stats {
         totals::write(&mut out, output, v, s);

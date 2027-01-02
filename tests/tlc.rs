@@ -3974,10 +3974,10 @@ fn the_assumes_replay_reads_the_runs_seed() {
     }
 }
 
-/// TLC reports `Inv`, then the false postcondition, and exits 10. The stream of a continued
-/// search cannot show that yet, so the check stops with no answer
+/// TLC's -continue searches past a violated invariant to the end, where a false
+/// POSTCONDITION exits 10 (TLC 2026.11.28)
 #[test]
-fn continue_refuses_a_postcondition_that_does_not_hold() {
+fn continue_exits_as_its_postconditions() {
     for backend in ["auto", "interp", "jit", "rustc"] {
         let args = [
             "-workers",
@@ -3989,13 +3989,23 @@ fn continue_refuses_a_postcondition_that_does_not_hold() {
         ];
         let out = tlc_on(backend, &repo(), &args);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
         assert!(
-            text.contains("the postcondition Fail, which does not hold after the violations"),
+            text.contains(
+                "x = 1\n\nError: Postcondition Fail at line 2, col 9 to line 2, col 13 of module ContinueOps is false.\n\
+                 3 states generated, 2 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 2.\n"
+            ),
             "{backend}: {text}"
         );
-        assert!(!text.contains("Inv is violated"), "{backend}: {text}");
-        assert!(!text.contains("states generated"), "{backend}: {text}");
+        assert!(
+            text.contains("Invariant Inv is violated."),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("No error has been found"),
+            "{backend}: {text}"
+        );
     }
 }
 

@@ -1,6 +1,7 @@
 //! What a finished check answers: its verdict, message, exit code and closing totals
 use super::diagnostics::WrittenDump;
 use super::stop::FinalChecks;
+use super::totals::Search;
 use super::{Output, Staged};
 use crate::progress::Deepening;
 use serde_json::Value;
@@ -260,6 +261,9 @@ pub(super) enum Publication<'a> {
     Primary,
     Postcondition(&'a PostconditionOutcome),
     Resolution(Unresolved),
+    /// The failures `check --continue` ranks, with a `POSTCONDITION` TLC could not resolve
+    /// reported after them
+    PrimaryThenResolution(Unresolved),
 }
 
 /// A `POSTCONDITION` TLC could not resolve
@@ -616,6 +620,14 @@ pub(super) fn resolution(
     format!("{before}{name}{after}")
 }
 
+/// Whether TLC's `-continue` went past every failure, so that what follows the search decides its
+/// exit as it does for one that found none
+fn went_past_failures(verdict: &Verdict, policy: Option<ContinueExitPolicy>) -> bool {
+    matches!(verdict, Verdict::Continued(_))
+        && policy == Some(ContinueExitPolicy::TlcLastRaise)
+        && Search::of(verdict) == Search::Finished
+}
+
 /// What a check that startup settled would report, for a run that has no answer of its own to give
 pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
     match verdict {
@@ -679,6 +691,9 @@ impl Answer {
         if self.simulation().is_some() {
             code = super::simulate::exit(self.verdict(), code);
         }
+        // `check --continue` ranks the failures of a finished search over the checks after it
+        let ranked = matches!(self.verdict(), Verdict::Continued(_))
+            && output.continued == Some(ContinueExitPolicy::RankedPrimary);
         let mut disposition = Publication::Primary;
         match self.post() {
             Postconditions::NotRun | Postconditions::None => {}
@@ -710,16 +725,21 @@ impl Answer {
                             )));
                         }
                     };
-                    code = match raised {
-                        ResolutionRaised::Caught => 151,
-                        ResolutionRaised::Uncaught => 255,
-                    };
-                    result = AnswerKind::Error;
-                    disposition = Publication::Resolution(Unresolved {
+                    let unresolved = Unresolved {
                         message: resolution(name, *failure),
                         code: failure.code(),
                         raised,
-                    });
+                    };
+                    disposition = if ranked {
+                        Publication::PrimaryThenResolution(unresolved)
+                    } else {
+                        code = match raised {
+                            ResolutionRaised::Caught => 151,
+                            ResolutionRaised::Uncaught => 255,
+                        };
+                        result = AnswerKind::Error;
+                        Publication::Resolution(unresolved)
+                    };
                 }
             },
             Postconditions::Ran { outcomes } => {
@@ -731,7 +751,8 @@ impl Answer {
                             return Err(ResolveStop::Checks(why.clone()));
                         }
                         PostconditionHeld::False | PostconditionHeld::Failed { .. }
-                            if matches!(self.verdict(), Verdict::Passed) =>
+                            if matches!(self.verdict(), Verdict::Passed)
+                                || went_past_failures(self.verdict(), output.continued) =>
                         {
                             code = 10;
                             result = AnswerKind::Violation;
@@ -813,7 +834,8 @@ impl Answer {
 impl Resolved<'_> {
     pub(crate) fn unresolved(&self) -> Option<&Unresolved> {
         match &self.disposition {
-            Publication::Resolution(unresolved) => Some(unresolved),
+            Publication::Resolution(unresolved)
+            | Publication::PrimaryThenResolution(unresolved) => Some(unresolved),
             Publication::Primary | Publication::Postcondition(_) => None,
         }
     }

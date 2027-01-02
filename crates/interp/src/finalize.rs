@@ -26,11 +26,15 @@ use warpspec_sema::plan::CfgOp;
 use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
 
-use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
+use warpspec_abi::check_order::CheckMode;
 
 use crate::action::Label;
-use crate::check::{CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Stop, Verdict, stop};
-use crate::diag::{ContinueFailure, ContinueKind, TraceDump, TraceFormat};
+use crate::check::{
+    CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Stop, Trace, Verdict, stop,
+};
+use crate::diag::{
+    ContinueFailure, ContinueKind, RepeatedDisplay, RepeatedViolation, TraceDump, TraceFormat,
+};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
@@ -40,7 +44,7 @@ use crate::load::view::ViewLabels;
 use crate::load::{Program, ProgramCheck};
 use crate::render::{ShownState, show_record, show_state};
 use crate::simulate::Walked;
-use crate::uses::Uses;
+use crate::uses::{Analysis, Uses};
 use crate::value::{Atom, Dom, Items, Value};
 
 /// One state of a printed trace as TLC shows it
@@ -255,19 +259,18 @@ impl Finalized {
 
     /// Splits what TLC did at one failure of a search that continues past its failures, whose
     /// recovery printed from `before` on: that trace, and what it checked there where the
-    /// failure stopped the search. TLC's stream lists what those checks printed with the trace
+    /// failure stopped the search. TLC's stream lists those checks with the trace
     pub(crate) fn continued(self, before: PrintAt) -> (crate::ContinueDisplay, Option<Self>) {
         let Finalized {
             alias,
             witness: _,
             postconditions,
-            transcript: Transcript { mut events, .. },
+            transcript: Transcript { events, .. },
             trace_dumps,
         } = self;
         let checking = |e: &OutputEvent<_>| matches!(e, OutputEvent::Checking);
-        let checks = events.split_off(events.iter().position(checking).unwrap_or(events.len()));
-        let printed = |e: &&OutputEvent<_>| matches!(e, OutputEvent::Print(_));
-        events.extend(checks.iter().filter(printed).cloned());
+        let start = events.iter().position(checking).unwrap_or(events.len());
+        let checks = events[start..].to_vec();
         let mut first = Transcript { events, alias };
         let repeated = first.split_repeat();
         let stopped = match &postconditions {
@@ -540,6 +543,29 @@ impl Finalizers {
     /// Whether the cfg, or a `-postCondition`, names any of them
     pub(crate) fn has_cfg_checks(&self) -> bool {
         self.possible || self.named || !self.postconditions.is_empty()
+    }
+
+    /// Refuses a violation TLC shows again in its diagnostic pass through an ALIAS that reads what
+    /// that pass changes, such as the counters it restarts, or changes it itself
+    pub(crate) fn admit_repeated(&self, m: &Machine<'_>) -> R<()> {
+        let Some(op) = self.alias.as_ref().and_then(CfgOp::op) else {
+            return Ok(());
+        };
+        let steady = Uses::PRINTS
+            .with(Uses::TRACE)
+            .with(Uses::LEVEL)
+            .with(Uses::ACTION);
+        if Analysis::after_startup(m.prog)
+            .op(op)
+            .without(steady)
+            .is_pure()
+        {
+            return Ok(());
+        }
+        Err(Fault::unsupported(
+            "an ALIAS that reads or changes the run's state, on a violation TLC prints again \
+             once an invariant raised",
+        ))
     }
 
     /// The ALIAS on `request` over `states`, resolved as TLC resolves it at each use
@@ -1695,68 +1721,30 @@ pub(crate) fn finish_search(
         )));
     }
     if let Verdict::Continued(failures) = verdict {
-        admit_continued(m.prog, failures, &finalized.postconditions)?;
+        admit_continued(failures)?;
     }
     Ok(finalized)
 }
 
-/// Whether the search continues past its failures and reports them as TLC's stream does
-fn continues_as_tlc(prog: &Program) -> bool {
-    prog.continue_search == Some(ContinueExitPolicy::TlcLastRaise)
-}
-
-/// Refuses what the reports of a continued search cannot show as TLC does
-fn admit_continued(
-    prog: &Program,
-    failures: &[ContinueFailure],
-    post: &Postconditions,
-) -> Result<(), Stop> {
-    let streamed = continues_as_tlc(prog);
-    for f in failures {
-        // these traces have no display schedule to run the ALIAS in
-        if prog.plan.alias.is_some() && !f.diagnostics.is_empty() {
-            return Err(Stop::Unsupported(
-                "the ALIAS of a violation TLC prints again once an invariant raised".into(),
-            ));
-        }
-        let Some(alias) = f.display.as_ref().and_then(|d| d.first.alias()) else {
-            continue;
+/// Checks that the trace of each failure a search went on from shows its ALIAS rows
+fn admit_continued(failures: &[ContinueFailure]) -> Result<(), Stop> {
+    let shown = |trace: Option<&Trace>, alias: Option<&AliasedTrace>| {
+        trace
+            .zip(alias)
+            .is_none_or(|(trace, alias)| trace.shows(alias))
+    };
+    let agree = failures.iter().all(|f| {
+        let again = |d: &RepeatedViolation| {
+            let alias = d.display.as_ref().and_then(RepeatedDisplay::alias);
+            shown(Some(&d.trace), alias)
         };
-        if f.trace.as_ref().is_some_and(|t| !t.shows(alias)) {
-            return Err(Stop::Fault(
-                "a continued failure's trace and its ALIAS rows disagree".into(),
-            ));
-        }
-        if streamed && !alias.rows.iter().all(|r| r.shown.listed()) {
-            return Err(Stop::Unsupported(format!(
-                "the ALIAS {}, whose _format prints a trace -continue goes on from",
-                alias.name
-            )));
-        }
-    }
-    if let Postconditions::Unresolved {
-        name, disposition, ..
-    } = post
-        && *disposition != Disposition::Swallow
-    {
-        return Err(Stop::Unsupported(format!(
-            "the POSTCONDITION {name}, which TLC cannot evaluate, after a search that continues past its failures"
-        )));
-    }
-    let held = |o: &PostconditionOutcome| o.held == PostconditionHeld::True;
-    if streamed
-        && let Postconditions::Ran { outcomes } = post
-        && let Some(o) = outcomes.iter().find(|o| !held(o))
-    {
-        return Err(Stop::Unsupported(match &o.held {
-            PostconditionHeld::Refused(why) => why.clone(),
-            PostconditionHeld::True
-            | PostconditionHeld::False
-            | PostconditionHeld::Failed { .. } => format!(
-                "the postcondition {}, which does not hold after the violations -continue went on from",
-                o.name
-            ),
-        }));
+        let alias = f.display.as_ref().and_then(|d| d.first.alias());
+        shown(f.trace.as_ref(), alias) && f.diagnostics.iter().all(again)
+    });
+    if !agree {
+        return Err(Stop::Fault(
+            "a continued failure's trace and its ALIAS rows disagree".into(),
+        ));
     }
     Ok(())
 }

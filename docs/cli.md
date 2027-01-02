@@ -33,11 +33,9 @@ Use `warpspec check --continue` to find more than one invariant violation in a C
 
 `check --continue` reports the count and a shortest trace for each violated invariant. It exits 12 if only invariants failed. `warpspec tlc -continue` prints each occurrence and exits 0 in that case. Both commands stop at the first fatal error or deadlock. A deadlock sets exit 11, including when Next raised an error before it generated any successor. An initial invariant evaluation error sets exit 75.
 
-With an `ALIAS`, every trace shows its rows, as in TLC. A violation the search goes on from runs no `POSTCONDITION`. A deadlock or error that stops the search runs them as it does without `--continue`. A search that finds every state runs them once at the end, with an empty `CounterExample`. `check --continue` reports a false one and keeps the exit code of the failures. After a violation, `warpspec tlc -continue` stops with exit 1 and no answer when:
+With an `ALIAS`, every trace shows its rows, as in TLC. A violation the search goes on from runs no `POSTCONDITION`. A deadlock or error that stops the search runs them as it does without `--continue`. A search that finds every state runs them once at the end, with an empty `CounterExample`. `check --continue` reports a false one and keeps the exit code of the failures. `warpspec tlc -continue` prints it after the violations and exits 10. After a deadlock it keeps exit 11. It exits 255 for a `POSTCONDITION` that is undefined or constant.
 
-- a `POSTCONDITION` or `-postCondition` is false or fails, where TLC prints the message and can exit 10
-- the `ALIAS` sets `_format`
-- TLC shows an initial state's violation again through the `ALIAS`, because an invariant raised on a later initial state
+TLC shows a violation again when an invariant raises an error and its second pass over `Init` or the step meets the same state. `warpspec tlc -continue` shows it again too. If the `ALIAS` reads or changes a counter or register there, the check stops with exit 1 and no answer.
 
 Use `--cpu-backend auto` or `interp` for runtime effects. A forced JIT or rustc check stops if the search cannot supply the required evidence. Initial and action property checks, temporal liveness and `_POSSIBLE` are not supported in this mode. Do not combine it with a GPU search, depth-first search, simulation, generation or checkpoints. A check that cannot verify recovery exits 1 without an answer, even with `--no-trace` or `--trace-limit`.
 

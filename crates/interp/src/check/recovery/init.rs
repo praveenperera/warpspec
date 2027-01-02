@@ -281,10 +281,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if cont.shows_diagnostics() {
                 let trace =
                     self.render(&[(t.clone(), None, pruned, None)], Head::Violated(name))?;
-                self.cont
-                    .as_mut()
-                    .expect("continued replay")
-                    .diagnostic(name.to_owned(), trace);
+                let display = self.show_initial_again(t)?;
+                self.cont.as_mut().expect("continued replay").diagnostic(
+                    name.to_owned(),
+                    trace,
+                    display,
+                );
             }
             Ok(true)
         })
