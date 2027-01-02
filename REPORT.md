@@ -1,4 +1,4 @@
-READY: a7da6260117d8f32f08bab1ea0324583d304bcd3
+READY: a828270c75c35ac79ced311a8ee1b0a4c732560a
 Mode: 1 "permissionMode":"auto"
 
 # This session (the third part of this work)
@@ -6,6 +6,18 @@ Mode: 1 "permissionMode":"auto"
 Started 15:35 UTC from `2277aac4d`. Works here: the clone, the push, rustc 1.100.1, TLC built from `faafd1753` with Ant 1.10.15 and Java 21, CommunityModules 202612012002, the v0.4.0 binary, the examples at `286420be1`, the MongoDB specification repository. Free disk: 59 GB. `cargo check --locked -p warpspec --tests` took 50 s on a cold target directory.
 
 Next: the checks the earlier session did not finish, then the losses still open (DeepRecursion, MCBinarySearch), then MCOrderedTicketSemaphore (a task received on resuming, text below). None of the losses is accepted.
+
+## READY 5: `a828270c7`
+
+Three commits on top of READY 4: `efa72f455` Make room for a sequence a loop carries, `c10835795` Describe what a loop over calls carries, `a828270c7` Share the frames of calls that pass a variable on.
+
+- **The last one matters to many models.** A recursion that calls itself on two paths and passes a state variable on, such as `K(n, k) == IF n <= 0 THEN k ELSE CASE n > 70 -> K(n - 1, k) [] OTHER -> K(n - 2, k)` used as `K(.., y)`, took more than 10 GB in the analysis, outside the node budget, on `2277aac4d` and on this branch. v0.4.0 answers the larger spec this was found in, in 0.24 s. Now under 0.1 s and 40 MB. `analysis/infer/frames.rs` kept each such argument as a name in the frame of the call before, so no two calls were ever the same. Unit test and a compiled test; the unit test fails without the fix.
+- A tail recursion that carries a sequence it refills or cuts by its length stopped whatever its length, as the loop gave it no room. It now has the 64 elements that other sequences of no known length have. Longer ones still stop; v0.4.0 stopped on or did not finish those I tried.
+- Checks: `warpspec-gen --lib` 87 passed on this commit; `recursion_ends` loop tests passed; workspace and `xtask` clippy, `check-arch`, `check-internal-ids`, `cargo fmt --check` clean on `a7da62601`, to be repeated at the end.
+- `soundness_audit`: the rustc backend builds a runner for each model here, 3 tests in 6 minutes, so **I run the audit with a local copy of the test binary whose `BACKENDS` leaves rustc out** (not committed). Tests that name rustc themselves still run it. Passed so far on `efa72f455`: `evaluation_order` (212), `membership` (31), `stored_sets` (15), `maps` (14), `interp_recursion_ops` (9), `action_split` (9), `widths` (5), `assigned` (4), `primed_split` (2), `function_sets` (1). `successor_order` had 4 tests stop for lack of memory while another check of mine used 10 GB; it is running again.
+- `warpspec-gen` integration tests on `efa72f455`: 30 of 51 binaries done, all pass. All 51 pass on `1b86d6304`, `perf_builtins` in a rerun alone.
+- Merge: `cloud/known-sets` removes `NodeBudget::since` from `crates/lir/src/budget.rs`, and `specialize/apply.rs` here uses it. Git shows no conflict but the merge does not compile; keep the method. MCBinarySearch still answers with the three branches merged at `efa72f455` (34,383 / 27,953, exit 0, 24 s, 272 MB).
+- Running now: the rest of the above, the root suites, and a comparison of every spec in the repository on forced JIT between `2277aac4d` and this branch.
 
 ## READY 4: `a7da62601`
 
