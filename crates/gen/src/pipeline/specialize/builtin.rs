@@ -60,7 +60,7 @@ impl<'a> Spec<'a> {
         b: BuiltinId,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -127,7 +127,7 @@ impl<'a> Spec<'a> {
         &mut self,
         set: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let v = self.value(set, env, st)?;
@@ -149,7 +149,7 @@ impl<'a> Spec<'a> {
         args: &'a [Expr],
         vals: Vec<CoreVal>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         use BuiltinId as B;
@@ -513,7 +513,7 @@ impl<'a> Spec<'a> {
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(c) = self.selected_constructor(f, env, st)?
@@ -556,7 +556,7 @@ impl<'a> Spec<'a> {
         operand: &'a Expr,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let given = self.value(operand, env, st)?;

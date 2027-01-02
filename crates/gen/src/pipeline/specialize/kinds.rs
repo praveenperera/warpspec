@@ -83,7 +83,13 @@ fn uniform(s: &Sort) -> bool {
 
 impl<'a> Spec<'a> {
     /// Whether TLC may hold a set it has not listed in the value `v` of `e`
-    pub(super) fn may_be_unlisted(&self, st: &St, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
+    pub(super) fn may_be_unlisted(
+        &self,
+        st: &St<'a>,
+        e: &'a Expr,
+        env: &Env<'a>,
+        v: &CoreVal,
+    ) -> bool {
         holds_set(&sorts::of(v)) && !self.computed_val(st, e, env, v)
     }
 
@@ -141,7 +147,7 @@ impl<'a> Spec<'a> {
     /// [`Self::compared`] for the members `vs` of one set, the values of `xs`
     pub(super) fn members_compared(
         &self,
-        st: &St,
+        st: &St<'a>,
         xs: &'a [Expr],
         vs: &[CoreVal],
         env: &Env<'a>,

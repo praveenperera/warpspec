@@ -27,7 +27,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -102,7 +102,7 @@ impl<'a> Spec<'a> {
         (binds, domains): (&'a [Bind], Vec<Domain>),
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (plan, members) = self.plan(domains);
@@ -124,7 +124,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -213,7 +213,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         p: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let computed = self.form(st, &b.set, env).reduces() == Some(true);

@@ -155,7 +155,7 @@ impl<'a> LazyArgument<'a> {
         previous
     }
 
-    pub(super) fn read(&self, spec: &mut Spec<'a>, st: &St) -> super::R<()> {
+    pub(super) fn read(&self, spec: &mut Spec<'a>, st: &St<'a>) -> super::R<()> {
         if matches!(
             self.record(spec, ArgumentUse::MayHaveValue),
             ArgumentUse::WalkedInLoop

@@ -156,7 +156,7 @@ impl<'a> Spec<'a> {
 
     /// A conditional can select different kinds of set on each iteration. Distinct
     /// enumeration is sufficient in both arms, even when their classes disagree.
-    fn distinct_component(&self, st: &St, e: &'a Expr, env: &Env<'a>, fuel: u8) -> bool {
+    fn distinct_component(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>, fuel: u8) -> bool {
         let Some(next) = fuel.checked_sub(1) else {
             return false;
         };
@@ -313,7 +313,7 @@ impl<'a> Spec<'a> {
     /// enumerates distinct members, or TLC computes `e`, it enumerates normalized either way
     fn narrows_lazily(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         base: &'a Expr,
         class: SetClass,
@@ -379,7 +379,7 @@ impl<'a> Spec<'a> {
         &mut self,
         m: &CanonValue,
         keep: &Keep<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let x = CoreVal::Static(m.clone());
@@ -400,7 +400,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
-    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Stream> {
         let id = Some(e.id());
         // a set taken out of another value, such as a field or a chosen member, is walked as
         // its operation left it, a lazy union's repeats included
@@ -433,7 +433,7 @@ impl<'a> Spec<'a> {
     /// use, so no use builds another's value
     fn shared_repeats(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         env: &Env<'a>,
         depth: usize,

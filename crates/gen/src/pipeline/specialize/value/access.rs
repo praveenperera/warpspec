@@ -30,7 +30,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         let id = Some(e.id());
@@ -62,7 +62,7 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
@@ -83,7 +83,7 @@ impl<'a> Spec<'a> {
         record: &'a Expr,
         name: Name,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let r = self.value(record, env, st)?;
@@ -269,7 +269,7 @@ impl<'a> Spec<'a> {
     }
 
     /// An unselected constructor still evaluates its bounds in order
-    pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
+    pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<()> {
         if let Some(c) = self.constructor(e, env) {
             self.bind_sets(c.binds, &c.env, st, Some(e.id()))?;
         } else {
@@ -284,7 +284,7 @@ impl<'a> Spec<'a> {
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Lambda<'a>>> {
         if let ExprKind::Field(record, name) = &f.kind
             && let Some((row, inner)) = self.unwrap_set_tracked(st, record, env)
@@ -324,7 +324,7 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some((items, at)) = selection(f, args) {
@@ -392,7 +392,7 @@ impl<'a> Spec<'a> {
         seq: &'a Expr,
         test: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let value = self.value(seq, env, st)?;
@@ -555,7 +555,7 @@ impl<'a> Spec<'a> {
         &mut self,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let mut vs = Vec::with_capacity(args.len());

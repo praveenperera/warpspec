@@ -32,7 +32,7 @@ impl<'a> Spec<'a> {
         left: &'a Expr,
         right: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let left_val = self.value(left, env, st)?;
@@ -57,7 +57,7 @@ impl<'a> Spec<'a> {
         x: CoreVal,
         target: &SetVal<'a>,
         x_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.raising(self.raising.source_demoted(), |s| {
@@ -70,7 +70,7 @@ impl<'a> Spec<'a> {
         left: CoreVal,
         target: &SetVal<'a>,
         elem_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         // TLC's `SetEnumValue.EmptySet.isSubsetEq(target)` tests zero members and returns TRUE
@@ -143,7 +143,7 @@ impl<'a> Spec<'a> {
         &mut self,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Stream> {
         match self.value(s, env, st)? {
@@ -173,7 +173,7 @@ impl<'a> Spec<'a> {
         x: &'a Expr,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let xv = self.value(x, env, st)?;
         self.value_member_of((x, xv), s, env, st)
@@ -185,7 +185,7 @@ impl<'a> Spec<'a> {
         &self,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Option<[&'a Expr; 3]> {
         if let ExprKind::Label(x) = &s.kind {
             return self.unsettled_choice(x, env, st);
@@ -203,7 +203,7 @@ impl<'a> Spec<'a> {
         (x, xv): (&'a Expr, CoreVal),
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         if let Some([c, yes, no]) = self.unsettled_choice(s, env, st) {
             let c = self.truth(c, env, st, "an IF condition")?;
@@ -248,7 +248,7 @@ impl<'a> Spec<'a> {
         &mut self,
         key: CoreVal,
         set: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<()> {
         let inside = self.member(key, set, FuncKind::Unknown, st, id)?;
@@ -260,7 +260,7 @@ impl<'a> Spec<'a> {
         x: CoreVal,
         s: &SetVal<'a>,
         x_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         // tests that distinguish strings from model values need the original kind
@@ -304,7 +304,7 @@ impl<'a> Spec<'a> {
         x: &CoreVal,
         set: &SetVal<'a>,
         kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
         let shape = self.shape(x);
@@ -334,7 +334,7 @@ impl<'a> Spec<'a> {
         x: CoreVal,
         s: &SetVal<'a>,
         x_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.charge(1)?;
@@ -816,7 +816,7 @@ impl<'a> Spec<'a> {
         &mut self,
         x: CoreVal,
         base: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (lo, hi) = (self.int(1)?, self.length(&x, id)?);
@@ -849,7 +849,7 @@ impl<'a> Spec<'a> {
         keys: Option<Vec<CanonValue>>,
         dom: CoreVal,
         range: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let Some(keys) = keys else {

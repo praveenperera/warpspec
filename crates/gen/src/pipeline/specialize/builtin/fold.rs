@@ -58,7 +58,7 @@ impl<'a> Spec<'a> {
         method: FoldMethod,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         site: ExprId,
     ) -> R<Evaluated> {
         let id = Some(site);
@@ -333,7 +333,7 @@ impl<'a> Spec<'a> {
     fn fold_call(
         &mut self,
         step: &FoldBody<'a>,
-        st: &St,
+        st: &St<'a>,
         acc: Evaluated,
         item: CoreVal,
     ) -> R<Evaluated> {

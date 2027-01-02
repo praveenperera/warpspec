@@ -99,7 +99,7 @@ impl<'a> Spec<'a> {
         target: &SetVal<'a>,
         keep_in: bool,
         member_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let base = self.enumerable(base, id)?;
@@ -171,7 +171,7 @@ impl<'a> Spec<'a> {
         bind: &'a Bind,
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Vec<CanonValue>>> {
         let Some((source, at)) = self.unwrap_set_tracked(st, &bind.set, env) else {
             return Ok(None);
@@ -257,7 +257,7 @@ impl<'a> Spec<'a> {
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<CanonValue>> {
         let id = Some(pred.id());
         let first = self.b.fresh_temp(sort.clone());
@@ -361,7 +361,7 @@ impl<'a> Spec<'a> {
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<CanonValue>> {
         let id = Some(pred.id());
         let saved = (self.budget, self.unrolled);
@@ -402,7 +402,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         p: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());

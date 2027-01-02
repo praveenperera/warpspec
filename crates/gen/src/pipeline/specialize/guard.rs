@@ -136,7 +136,7 @@ impl<'a> Spec<'a> {
 
     /// A cached value and a fresh walk must give the same answer on every path.
     /// Init can bind an unprimed name, so this proof applies only to Next
-    pub(super) fn repeatable_guard(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+    pub(super) fn repeatable_guard(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<bool> {
         let mut seen = Seen {
             check: Check::Single,
             ..Seen::default()

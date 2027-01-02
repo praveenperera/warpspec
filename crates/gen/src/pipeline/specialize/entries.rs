@@ -477,7 +477,7 @@ impl<'a> Spec<'a> {
     }
 
     /// How TLC walks `UNION sets` after it evaluated `sets`
-    pub(super) fn union_walk(&self, sets: &'a Expr, env: &Env<'a>, st: &St) -> UnionWalk {
+    pub(super) fn union_walk(&self, sets: &'a Expr, env: &Env<'a>, st: &St<'a>) -> UnionWalk {
         let enumerated = self.form_scope(st).enumerated(self.input, sets, env);
         let walk = |canonical| match canonical {
             true => SetWalk::Canonical,
@@ -532,7 +532,13 @@ impl<'a> Spec<'a> {
     }
 
     /// `set`, which `expr` evaluated to, as a factor of a set built from it
-    pub(super) fn factor<S>(&self, set: S, expr: &'a Expr, env: &Env<'a>, st: &St) -> Factor<S> {
+    pub(super) fn factor<S>(
+        &self,
+        set: S,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> Factor<S> {
         let walk = match self.form(st, expr, env).lists_canonically() {
             true => SetWalk::Canonical,
             false => SetWalk::Lazy(self.entries),
@@ -543,7 +549,7 @@ impl<'a> Spec<'a> {
     /// What TLC lists to walk the contexts of `binds` over `sets`, none where nothing bounds it
     pub(super) fn contexts_charge(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         binds: &'a [Bind],
         sets: &[CoreVal],
         env: &Env<'a>,
@@ -707,7 +713,7 @@ impl<'a> Spec<'a> {
         key: Evaluated,
         expr: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Evaluated {
         if !matches!(sorts::of(&key.value), Sort::Set(_) | Sort::Dynamic) {
             return key;
@@ -724,7 +730,7 @@ impl<'a> Spec<'a> {
     }
 
     /// What the syntax of `expr` tells of the repeats in each set its value holds
-    pub(super) fn part_repeats(&self, expr: &'a Expr, env: &Env<'a>, st: &St) -> Repeats {
+    pub(super) fn part_repeats(&self, expr: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Repeats {
         let forms = self.form_scope(st);
         if forms.unique_entries(self.input, expr, env) {
             Repeats::None
@@ -735,7 +741,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
+    pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Evaluated> {
         let v = self.evaluated(expr, env, st, Demand::Value)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
@@ -764,7 +770,7 @@ impl<'a> Spec<'a> {
 
     /// Follow projections through pure record constructors. A trial can supply a static
     /// bound, but none of the temporaries it emits can escape into the caller.
-    fn field_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<u64>> {
+    fn field_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Option<u64>> {
         let mut fields = Vec::new();
         let (mut current, mut scope) = (expr, env.clone());
         for _ in 0..super::MAX_UNFOLD {
@@ -805,7 +811,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The most entries of the set combination startup kept for the definition `expr` names
-    fn kept_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> Option<u64> {
+    fn kept_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Option<u64> {
         let ExprKind::Call(op, args) = &expr.kind else {
             return None;
         };
@@ -833,7 +839,7 @@ impl<'a> Spec<'a> {
         mut v: Evaluated,
         expr: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Evaluated {
         if matches!(v.raw, RawEntries::Unknown) {
             v.raw = self.part_repeats(expr, env, st).of(v.value.clone()).raw;
@@ -850,7 +856,7 @@ impl<'a> Spec<'a> {
         op: BuiltinId,
         [left, right]: [&'a Expr; 2],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let op = match op {
@@ -1072,7 +1078,7 @@ impl<'a> Spec<'a> {
         &mut self,
         expr: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<()> {
         if !self.form_scope(st).unique_entries(self.input, expr, env) {
@@ -1109,7 +1115,7 @@ impl<'a> Spec<'a> {
         &mut self,
         base: Evaluated,
         other: &'a Expr,
-        at: (&'a Expr, &Env<'a>, &St),
+        at: (&'a Expr, &Env<'a>, &St<'a>),
         op: SetOp,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
@@ -1131,7 +1137,7 @@ impl<'a> Spec<'a> {
         &mut self,
         base: Evaluated,
         target: SetVal<'a>,
-        (expr, env, st): (&'a Expr, &Env<'a>, &St),
+        (expr, env, st): (&'a Expr, &Env<'a>, &St<'a>),
         op: SetOp,
         id: Option<ExprId>,
     ) -> R<Evaluated> {

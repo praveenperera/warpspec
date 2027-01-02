@@ -27,7 +27,7 @@ impl<'a> Spec<'a> {
         &mut self,
         xs: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
@@ -42,7 +42,7 @@ impl<'a> Spec<'a> {
         &mut self,
         fs: &'a [(Name, Expr)],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let vs = fs
@@ -166,7 +166,7 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         binds: &'a [Bind],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<Evaluated> {
         let id = Some(e.id());
@@ -224,7 +224,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -306,7 +306,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         statics: &[CanonValue],
         (width, raising): (TupleWidth, super::super::Raising),
     ) -> R<CoreVal> {
@@ -333,7 +333,7 @@ impl<'a> Spec<'a> {
 
     /// The entry `body` of a function whole. TLC may leave the function unbuilt, or build it
     /// later, so an error here stops the run instead ([`super::super::Raising::Entry`])
-    fn built_entry(&mut self, body: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    fn built_entry(&mut self, body: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         self.raising(self.raising.entry(), |s| s.value(body, env, st))
     }
 
@@ -346,7 +346,7 @@ impl<'a> Spec<'a> {
         domain: CoreVal,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         if self.input.request.target().is_gpu() {
@@ -398,7 +398,7 @@ impl<'a> Spec<'a> {
         sets: Vec<CoreVal>,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         let id = Some(at);
@@ -460,7 +460,7 @@ impl<'a> Spec<'a> {
         bind: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<CanonValue>> {
         let ExprKind::FuncSet(dom, rng) = &bind.set.kind else {
             return Ok(None);
@@ -552,7 +552,7 @@ impl<'a> Spec<'a> {
         r: &'a Expr,
         id: Option<ExprId>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         normalize: bool,
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
@@ -625,7 +625,7 @@ impl<'a> Spec<'a> {
         fs: &'a [(warpspec_sema::hir::Name, Expr)],
         id: Option<ExprId>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
@@ -667,7 +667,7 @@ impl<'a> Spec<'a> {
         xs: &'a [Expr],
         id: Option<ExprId>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());

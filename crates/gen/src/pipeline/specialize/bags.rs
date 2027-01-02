@@ -24,7 +24,7 @@ impl<'a> Spec<'a> {
         op: Combine,
         [a, b]: [&'a Expr; 2],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let left = self.ordered_operand(|s| s.value(a, env, st))?;
@@ -143,7 +143,7 @@ impl<'a> Spec<'a> {
         &mut self,
         call: BagCall<'a>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let operand = |s: &mut Self, e| {
@@ -205,7 +205,7 @@ impl<'a> Spec<'a> {
         receiver: &'a Expr,
         bag: CoreVal,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let validate = matches!(query, BagQuery::Scan(BagScan::Valid));

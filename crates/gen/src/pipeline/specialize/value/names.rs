@@ -26,7 +26,7 @@ pub(super) enum Entered<'a> {
 }
 
 impl<'a> Entered<'a> {
-    pub(super) fn of(e: &'a Expr, st: &St) -> Option<Self> {
+    pub(super) fn of(e: &'a Expr, st: &St<'a>) -> Option<Self> {
         Some(match &e.kind {
             ExprKind::Label(x) => Self::Body(x),
             ExprKind::Let(g, body) => Self::Let(g, body),
@@ -124,7 +124,7 @@ impl<'a> Spec<'a> {
         entered: Entered<'a>,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         match entered {
@@ -141,12 +141,12 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn primed_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
+    fn primed_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St<'a>, d: Demand) -> R<Evaluated> {
         let next = st.successor()?;
         self.evaluated(x, env, &next, d)
     }
 
-    pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
             EnabledState::Stored => return self.enabled(a, None, env),
             EnabledState::ActionSource => {
@@ -166,7 +166,7 @@ impl<'a> Spec<'a> {
         &mut self,
         frame: FrameId,
         idx: u32,
-        st: &St,
+        st: &St<'a>,
         demand: Demand,
     ) -> Option<Evaluated> {
         let ctx = LookupCtx {
@@ -196,7 +196,7 @@ impl<'a> Spec<'a> {
         &mut self,
         slot: LocalSlot,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         let Some((b, at)) = lookup(env, slot) else {
@@ -283,7 +283,7 @@ impl<'a> Spec<'a> {
         slot: LocalSlot,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         match lookup(env, slot) {
@@ -318,7 +318,7 @@ impl<'a> Spec<'a> {
         })
     }
 
-    pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+    pub(super) fn read_var(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Next | Mode::Witness | Mode::Step | Mode::Edge
                 if let Some(mid) = &self.intermediate =>
@@ -350,7 +350,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    pub(super) fn read_primed(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+    pub(super) fn read_primed(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
@@ -373,7 +373,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
-    pub(super) fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+    pub(super) fn assigned(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         if let Some(reads) = self.primed_reads.last_mut() {
             reads.record_slot(v.index());
             if matches!(st.primed.get(v.index()), Some(None) | None) {
@@ -499,7 +499,7 @@ impl<'a> Spec<'a> {
         c: &Callable<'a>,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         self.called(c, args, env, st, |s, body, env| {
@@ -533,7 +533,7 @@ impl<'a> Spec<'a> {
         &mut self,
         x: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let next = st.successor()?;
         let mut parts = Vec::new();

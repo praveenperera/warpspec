@@ -175,7 +175,7 @@ pub(super) enum Met {
 }
 
 impl Met {
-    fn or(self, other: Self) -> Self {
+    pub(super) fn or(self, other: Self) -> Self {
         if self == other { self } else { Self::Unknown }
     }
 }

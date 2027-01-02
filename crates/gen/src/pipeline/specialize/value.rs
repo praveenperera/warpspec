@@ -82,7 +82,7 @@ impl Demand {
 
 impl<'a> Spec<'a> {
     /// Specializes the value of `e` in `env`, reading the state as `st` says
-    pub(super) fn value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         self.value_by(e, env, st, Demand::Value)
     }
 
@@ -91,7 +91,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         what: &'static str,
     ) -> R<CoreVal> {
         // no set a test builds outlives it
@@ -103,7 +103,12 @@ impl<'a> Spec<'a> {
 
     /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
     /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
-    pub(super) fn invariant_truth(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn invariant_truth(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
         let entries = self.entries;
         let v = self.value_by(e, env, st, Demand::Invariant);
         self.entries = entries;
@@ -114,7 +119,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<CoreVal> {
         Ok(self.evaluated(e, env, st, d)?.value)
@@ -124,7 +129,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         self.charge(1)?;
@@ -152,7 +157,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The value of a form that has it whole, before the demand
-    fn form_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
+    fn form_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>, d: Demand) -> R<Evaluated> {
         let id = Some(e.id());
         let made = match &e.kind {
             ExprKind::Label(_)
@@ -245,7 +250,7 @@ impl<'a> Spec<'a> {
         owned: (OpId, OpId),
         (key, body): (&'a Expr, &'a Expr),
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
@@ -259,7 +264,7 @@ impl<'a> Spec<'a> {
         b: BuiltinId,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         e: &'a Expr,
     ) -> R<Evaluated> {
@@ -282,7 +287,7 @@ impl<'a> Spec<'a> {
         self.demanded(made?, d, id)
     }
 
-    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
+    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St<'a>) -> R<Vec<CoreVal>> {
         xs.iter().map(|x| self.value(x, env, st)).collect()
     }
 
@@ -290,7 +295,7 @@ impl<'a> Spec<'a> {
         &mut self,
         xs: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         call: ExprId,
     ) -> R<Evaluated> {
         let vs = self.each_value(xs, env, st)?;
@@ -317,7 +322,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn angle(&mut self, a: &'a Expr, v: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    fn angle(&mut self, a: &'a Expr, v: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         let a = self.truth(a, env, st, "an action")?;
         self.short(true, a, |s| {
             let same = s.unchanged_value(v, env, st)?;

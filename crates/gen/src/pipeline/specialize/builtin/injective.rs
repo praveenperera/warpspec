@@ -14,7 +14,7 @@ impl<'a> Spec<'a> {
         &mut self,
         fields: &'a [(warpspec_sema::hir::Name, Expr)],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let mut images = Vec::with_capacity(fields.len());

@@ -46,7 +46,7 @@ impl<'a> Spec<'a> {
         c: &'a Expr,
         [a, b]: [&'a Expr; 2],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         let c = self.truth(c, env, st, "an IF condition")?;
@@ -62,7 +62,7 @@ impl<'a> Spec<'a> {
         a: &'a Expr,
         b: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let a = self.truth(a, env, st, "an implication")?;
         let na = self.not(a);
@@ -74,7 +74,7 @@ impl<'a> Spec<'a> {
         a: &'a Expr,
         b: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         // TLC evaluates both operands before checking either is a Boolean
@@ -324,7 +324,7 @@ impl<'a> Spec<'a> {
         and: bool,
         xs: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let what = if and { "a conjunct" } else { "a disjunct" };
         let mut acc = self.bool(and);
@@ -386,7 +386,7 @@ impl<'a> Spec<'a> {
         arms: &'a [(Expr, Expr)],
         other: Option<&'a Expr>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         d: Demand,
     ) -> R<Evaluated> {

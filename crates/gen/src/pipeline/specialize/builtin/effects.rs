@@ -67,7 +67,7 @@ impl<'a> Spec<'a> {
         &mut self,
         operand: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Evaluated> {
         // TLCEval evaluates a lexical constant in an empty context without a state.
         // a bound name gives TLC a real context even when its actual value is constant
@@ -384,7 +384,7 @@ impl<'a> Spec<'a> {
         &mut self,
         key: CoreVal,
         value: CoreVal,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let reg = self.register(RegisterOp::Set, &key, id)?;

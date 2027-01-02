@@ -49,7 +49,7 @@ impl<'a> Spec<'a> {
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
@@ -72,7 +72,7 @@ impl<'a> Spec<'a> {
 
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,
     /// which it refuses to take apart. Only CHOOSE and a function's application convert it
-    pub(super) fn binds_tuples(&self, st: &St, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
+    pub(super) fn binds_tuples(&self, st: &St<'a>, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
         let mut bounds = binds.iter().filter(|b| b.tuple);
         let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(st), &b.set, env));
         match refused {
@@ -92,7 +92,7 @@ impl<'a> Spec<'a> {
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Vec<Domain>> {
         self.binds_tuples(st, binds, env)?;

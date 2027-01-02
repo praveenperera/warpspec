@@ -163,7 +163,7 @@ impl<'a> Spec<'a> {
         &mut self,
         probe: &Probe<'a>,
         universe: &[CanonValue],
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Values>> {
         let Some(answer) = self.probes.answer(probe, universe) else {
             return Ok(None);

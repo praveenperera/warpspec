@@ -123,7 +123,7 @@ impl<'a> Spec<'a> {
         x: &CoreVal,
         x_kind: FuncKind,
         product: &SetVals<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let fields: Vec<_> = product.iter().map(|(n, s)| (n.clone(), s)).collect();
@@ -185,7 +185,7 @@ impl<'a> Spec<'a> {
         have: &CoreVal,
         mut rows: Vec<RankedFields<()>>,
         product: &SetVals<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let Some(names) = rows.pop() else {
@@ -215,7 +215,7 @@ impl<'a> Spec<'a> {
         x: &CoreVal,
         names: &RankedFields<()>,
         product: &SetVals<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let walk = product.lockstep(names).map_err(|e| {

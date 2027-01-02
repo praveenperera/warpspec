@@ -255,7 +255,7 @@ impl<'a> Spec<'a> {
     // how TLC holds a set
 
     /// How TLC holds the set `e` evaluates to
-    pub(super) fn form(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> SetClass {
+    pub(super) fn form(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> SetClass {
         set_form(
             self.input,
             self.form_scope(st),
@@ -266,7 +266,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether TLC lists the set `e` evaluates to, and every set inside it, canonically
-    pub(super) fn computed(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> bool {
+    pub(super) fn computed(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> bool {
         computed(
             self.input,
             self.form_scope(st),
@@ -277,7 +277,7 @@ impl<'a> Spec<'a> {
     }
 
     /// How TLC represents the function `e` evaluates to
-    pub(super) fn func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
+    pub(super) fn func_kind(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> FuncKind {
         func_kind(
             self.input,
             self.form_scope(st),
@@ -290,7 +290,7 @@ impl<'a> Spec<'a> {
     /// How TLC represents the function reached at `depth` before this update
     pub(super) fn func_kind_at(
         &self,
-        st: &St,
+        st: &St<'a>,
         update: ExceptUpdate<'a>,
         env: &Env<'a>,
         depth: usize,
@@ -306,7 +306,7 @@ impl<'a> Spec<'a> {
     }
 
     /// How TLC represents every function member of the set `e`
-    pub(super) fn member_func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
+    pub(super) fn member_func_kind(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> FuncKind {
         member_func_kind(
             self.input,
             self.form_scope(st),
@@ -317,7 +317,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether enumerating `e` yields each member once without repeats
-    pub(super) fn enumerates_distinct(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> bool {
+    pub(super) fn enumerates_distinct(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> bool {
         enumerates_distinct(
             self.input,
             self.form_scope(st),
@@ -332,7 +332,7 @@ impl<'a> Spec<'a> {
     /// untracked frames created along the way
     pub(super) fn unwrap_set_tracked(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         env: &Env<'a>,
     ) -> Option<(&'a Expr, Env<'a>)> {
@@ -344,7 +344,13 @@ impl<'a> Spec<'a> {
     /// Whether TLC lists the evaluated value `v` of `e`, and every set inside it, canonically.
     /// A static empty set whose expression is proven TLC-reducible (`SetEnumValue` or
     /// `IntervalValue`) has zero members, so it is listed and contains no unlisted inner sets
-    pub(super) fn computed_val(&self, st: &St, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
+    pub(super) fn computed_val(
+        &self,
+        st: &St<'a>,
+        e: &'a Expr,
+        env: &Env<'a>,
+        v: &CoreVal,
+    ) -> bool {
         self.computed(st, e, env)
             || (matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
                 && self.form(st, e, env).reduces() == Some(true))
@@ -415,7 +421,7 @@ impl<'a> Spec<'a> {
         domains: (&'a [Bind], Vec<CoreVal>),
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (binds, sets) = domains;
@@ -512,7 +518,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The set `e` denotes as membership tests it, decomposed by the single `SetForm` owner
-    pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
+    pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
         let form = self.inspected(e, env, st);
         self.form_val(form, st)
     }
@@ -522,7 +528,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> SetForm<'a, Env<'a>> {
         let form = inspect_set(
             self.input,
@@ -536,7 +542,7 @@ impl<'a> Spec<'a> {
         form
     }
 
-    fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+    fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St<'a>) -> R<SetVal<'a>> {
         self.charge(1)?;
         match form {
             SetForm::SharedDomain => {
