@@ -7,13 +7,13 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, VarId};
 use super::super::callgraph::kept;
 use super::super::shape::{ShapeId, Shapes};
 use super::frames::{BinderSite, Callee, InferHost, Slot};
-use super::{Cx, Infer, MAX_DEPTH};
+use super::{Cx, Infer, MAX_DEPTH, Next};
 
 impl<'a> Infer<'a, '_> {
     // actions
 
     /// The next state after the action `e`, none where it takes no step
-    pub(super) fn act(&mut self, e: &'a Expr, cx: Cx) -> Option<ShapeId> {
+    pub(super) fn act(&mut self, e: &'a Expr, cx: Cx) -> Option<Next> {
         self.step(e, cx).map(|cx| cx.next)
     }
 
@@ -22,19 +22,22 @@ impl<'a> Infer<'a, '_> {
         if self.halted.is_some() {
             return None;
         }
-        let next = |next: ShapeId| Cx { next, ..cx };
+        let next = |next: Next| Cx { next, ..cx };
         match &e.kind {
             ExprKind::Compose(left, right) => {
                 // copyWith starts assigned slots at the corresponding source values.
                 // The right operand reads the left result but writes the original slots.
-                let mut seed = self.parts(cx.next);
+                let mut seed = self.parts(cx.next.state);
                 for (slot, source) in seed.iter_mut().zip(self.parts(cx.now)) {
                     if *slot != Shapes::BOTTOM {
                         *slot = source;
                     }
                 }
-                let seed = self.state(seed);
-                let now = self.act(left, next(seed))?;
+                let seed = Next {
+                    state: self.state(seed),
+                    ..cx.next
+                };
+                let now = self.act(left, next(seed))?.state;
                 self.act(right, Cx { now, ..cx }).map(next)
             }
             ExprKind::And(xs) => {
@@ -45,7 +48,7 @@ impl<'a> Infer<'a, '_> {
                 Some(at)
             }
             ExprKind::Or(xs) => {
-                let made: Vec<ShapeId> = xs.iter().filter_map(|x| self.act(x, cx)).collect();
+                let made: Vec<Next> = xs.iter().filter_map(|x| self.act(x, cx)).collect();
                 self.either(made).map(next)
             }
             ExprKind::Label(x) => self.step(x, cx),
@@ -145,32 +148,33 @@ impl<'a> Infer<'a, '_> {
                     Some((Slot::Shape(_), _)) | None => self.guard(e, cx),
                 }
             }
-            ExprKind::Eq(lhs, rhs) => match self.target(lhs, cx, 0) {
-                Some(v) if self.var(cx.next, v) == Shapes::BOTTOM => {
-                    let x = self.eval(rhs, cx);
-                    self.assign(v, x, cx)
-                }
-                Some(_) | None => self.guard(e, cx),
-            },
-            ExprKind::In(lhs, set) => match self.target(lhs, cx, 0) {
-                Some(v) if self.var(cx.next, v) == Shapes::BOTTOM => {
-                    let set = self.eval(set, cx);
-                    let x = self.s.elem(set);
-                    self.assign(v, x, cx)
-                }
-                Some(_) | None => self.guard(e, cx),
-            },
-            ExprKind::Builtin(BuiltinId::Subseteq, args) => match args.as_slice() {
-                [lhs, set] => match self.target(lhs, cx, 0) {
-                    Some(v) if self.var(cx.next, v) == Shapes::BOTTOM => {
-                        let set = self.eval(set, cx);
-                        let x = self.s.open(set);
-                        self.assign(v, x, cx)
-                    }
-                    Some(_) | None => self.guard(e, cx),
-                },
-                _ => self.guard(e, cx),
-            },
+            ExprKind::Eq(lhs, rhs) => {
+                let Some(v) = self.target(lhs, cx, 0) else {
+                    return self.guard(e, cx);
+                };
+                self.assign_or_test(e, v, cx, |s| s.eval(rhs, cx))
+            }
+            ExprKind::In(lhs, set) => {
+                let Some(v) = self.target(lhs, cx, 0) else {
+                    return self.guard(e, cx);
+                };
+                self.assign_or_test(e, v, cx, |s| {
+                    let set = s.eval(set, cx);
+                    s.s.elem(set)
+                })
+            }
+            ExprKind::Builtin(BuiltinId::Subseteq, args) => {
+                let [lhs, set] = args.as_slice() else {
+                    return self.guard(e, cx);
+                };
+                let Some(v) = self.target(lhs, cx, 0) else {
+                    return self.guard(e, cx);
+                };
+                self.assign_or_test(e, v, cx, |s| {
+                    let set = s.eval(set, cx);
+                    s.s.open(set)
+                })
+            }
             ExprKind::App(f, args) if !cx.init => {
                 let key = self.key(args, cx);
                 let made = self
@@ -198,7 +202,7 @@ impl<'a> Infer<'a, '_> {
     }
 
     /// An action definition's body, read once for each place it is read from
-    pub(super) fn called(&mut self, body: &'a Expr, cx: Cx) -> Option<ShapeId> {
+    pub(super) fn called(&mut self, body: &'a Expr, cx: Cx) -> Option<Next> {
         let key = (body.id(), cx);
         if let Some(got) = self.acted.get(&key) {
             return *got;
@@ -213,15 +217,46 @@ impl<'a> Infer<'a, '_> {
         got
     }
 
-    fn either(&mut self, made: Vec<ShapeId>) -> Option<ShapeId> {
-        made.into_iter().reduce(|a, b| self.join_states(a, b))
+    fn either(&mut self, made: Vec<Next>) -> Option<Next> {
+        made.into_iter().reduce(|a, b| self.join_paths(a, b))
     }
 
-    pub(super) fn assign(&mut self, v: VarId, x: ShapeId, cx: Cx) -> Option<Cx> {
-        (x != Shapes::BOTTOM).then(|| Cx {
-            next: self.set_var(cx.next, v, x),
-            ..cx
-        })
+    /// After `e`, which gives `v` a value of the shape `value` on the paths that have not
+    /// assigned it, and tests it on those that have
+    fn assign_or_test(
+        &mut self,
+        e: &'a Expr,
+        v: VarId,
+        cx: Cx,
+        value: impl FnOnce(&mut Self) -> ShapeId,
+    ) -> Option<Cx> {
+        let unassigned = self.var(cx.next.state, v) == Shapes::BOTTOM;
+        if !unassigned && self.var(cx.next.partly, v) == Shapes::BOTTOM {
+            return self.guard(e, cx);
+        }
+        let x = value(self);
+        let next = self.assigned(v, x, cx.next);
+        let assigned = (x != Shapes::BOTTOM).then_some(next);
+        let tested = match unassigned {
+            true => None,
+            false => {
+                let next = Next {
+                    partly: next.partly,
+                    ..cx.next
+                };
+                self.guard(e, Cx { next, ..cx }).map(|cx| cx.next)
+            }
+        };
+        let next = self.either(assigned.into_iter().chain(tested).collect())?;
+        Some(Cx { next, ..cx })
+    }
+
+    /// `next` where every path gives `v` a value of the shape `x`
+    fn assigned(&mut self, v: VarId, x: ShapeId, next: Next) -> Next {
+        Next {
+            state: self.set_var(next.state, v, x),
+            partly: self.set_var(next.partly, v, Shapes::BOTTOM),
+        }
     }
 
     pub(super) fn guard(&mut self, e: &'a Expr, cx: Cx) -> Option<Cx> {
@@ -245,7 +280,7 @@ impl<'a> Infer<'a, '_> {
         }
     }
 
-    pub(super) fn unchanged(&mut self, x: &'a Expr, cx: Cx, _depth: u32) -> ShapeId {
+    pub(super) fn unchanged(&mut self, x: &'a Expr, cx: Cx, _depth: u32) -> Next {
         let mut parts = Vec::new();
         let mut host = InferHost(self);
         if alias::unchanged_parts(&mut host, x, cx.env, Order::Next, &mut parts).is_err() {
@@ -253,11 +288,12 @@ impl<'a> Infer<'a, '_> {
         }
         let mut next = cx.next;
         for part in parts {
-            if let Part::Variable(v) = part
-                && self.var(next, v) == Shapes::BOTTOM
-            {
+            let Part::Variable(v) = part else { continue };
+            let given = self.var(next.state, v);
+            if given == Shapes::BOTTOM || self.var(next.partly, v) != Shapes::BOTTOM {
                 let held = self.var(cx.now, v);
-                next = self.set_var(next, v, held);
+                let x = self.s.join(given, held);
+                next = self.assigned(v, x, next);
             }
         }
         next

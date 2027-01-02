@@ -52,13 +52,24 @@ const MAX_DEPTH: u32 = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EnvId(u32);
 
+/// The next state where an action has been read so far
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Next {
+    /// A tuple shape of the variables, [`Shapes::BOTTOM`] for one no path assigned
+    state: ShapeId,
+    /// A tuple that holds [`Shapes::DYNAMIC`] for each variable some paths assigned and
+    /// others did not, and [`Shapes::BOTTOM`] for the rest. An equation assigns such a variable
+    /// on some paths and tests it on the others
+    partly: ShapeId,
+}
+
 /// Where an expression is read: its names, and the shapes of the variables in the current
 /// and the next state, each a tuple shape
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Cx {
     env: EnvId,
     now: ShapeId,
-    next: ShapeId,
+    next: Next,
     init: bool,
 }
 
@@ -71,7 +82,7 @@ pub(super) struct Infer<'a, 'c> {
     frames: Vec<Frame<'a>>,
     env_ids: HashMap<(EnvId, BinderSite, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
-    acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
+    acted: HashMap<(ExprId, Cx), Option<Next>>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
@@ -132,7 +143,7 @@ pub(super) fn infer<'a>(
             let read = Cx {
                 env: ROOT,
                 now: states,
-                next: states,
+                next: run.whole(states),
                 init: false,
             };
             run.eval(view, read)
@@ -182,7 +193,7 @@ impl<'a> Infer<'a, '_> {
 
     /// The state an assignment writes
     fn read(&self, v: VarId, cx: Cx) -> ShapeId {
-        self.var(if cx.init { cx.next } else { cx.now }, v)
+        self.var(if cx.init { cx.next.state } else { cx.now }, v)
     }
 }
 
