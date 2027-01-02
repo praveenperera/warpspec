@@ -43,7 +43,7 @@ use super::{
     WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, EffectPhase, FoldSource,
     Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;

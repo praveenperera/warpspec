@@ -1244,6 +1244,7 @@ impl Verifier<'_> {
                     | Region::StoredInitJudge(_)
                     | Region::NextBody
                     | Region::NextJudge
+                    | Region::Invariant
                     | Region::State
                     | Region::Edge
                     | Region::Witness => return Err(CoreVerifyError::CheckPlan(*index)),

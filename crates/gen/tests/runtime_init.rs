@@ -379,6 +379,37 @@ fn quantifiers_of_init_visit_contexts_as_listed() {
     assert_eq!(w.states.len(), 30 * 3 * 4);
 }
 
+#[test]
+fn a_known_filter_inside_a_product_keeps_its_rows_as_listed() {
+    for (name, init, states) in [
+        ("Tuples", "x \\in {y \\in 1..4 : y # 2} \\X (1..2)", 6),
+        ("Records", "x \\in [a : {y \\in 1..4 : y # 2}, b : 1..2]", 6),
+        ("Maps", "x \\in [1..2 -> {y \\in 1..4 : y # 2}]", 9),
+        ("Meet", "x \\in [a : (1..4) \\cap (2..6), b : 1..2]", 6),
+        ("Minus", "x \\in ((1..6) \\ {2, 3}) \\X (1..2)", 8),
+        (
+            "Powerset",
+            "x \\in {s \\in SUBSET (1..10) : Cardinality(s) = 3} \\X (1..2)",
+            240,
+        ),
+        (
+            "Functions",
+            "x \\in [a : {f \\in [1..4 -> 1..4] : f[1] = f[2]}, b : 1..2]",
+            128,
+        ),
+        (
+            "Outer",
+            "\\E n \\in 1..3 : x \\in {y \\in 1..4 : y # n} \\X (1..2)",
+            18,
+        ),
+    ] {
+        let body = format!("VARIABLE x\nInit == {init}\nNext == UNCHANGED x");
+        let w = walks(name, &body, INIT_NEXT);
+        assert_eq!(w.end, InitialEnd::Complete, "{name}");
+        assert_eq!(w.states.len(), states, "{name}");
+    }
+}
+
 /// TLC asks the filter inside a product for a member before it gives out the row built from the
 /// member before, so an error in the filter comes one row sooner than nested loops would give
 #[test]
