@@ -13,8 +13,8 @@ use super::binds::TupleWidth;
 use super::structure::ranked_fields;
 use crate::pipeline::analysis::{FuncKind, UnionOrder};
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
-    Sort, Stmt,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp,
+    SetSource, Sort, Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -126,17 +126,7 @@ impl<'a> Spec<'a> {
                         None => maybe.push((keep, m)),
                     }
                 }
-                let base_set = self.op(self.tree.set(kept), id)?;
-                let mut acc = CoreVal::Static(base_set);
-                let empty = self.op(self.tree.set(Vec::new()), id)?;
-                for (c, m) in maybe {
-                    let one = self.op(self.tree.set(vec![m]), id)?;
-                    let part =
-                        self.select(c, CoreVal::Static(one), CoreVal::Static(empty.clone()))?;
-                    let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
-                    acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
-                }
-                Ok(acc)
+                self.gathered(kept, maybe, id)
             }
             domain @ CoreVal::Dynamic(..) => {
                 let (bound, x) = self.bound(Domain::Set(domain));
@@ -161,6 +151,28 @@ impl<'a> Spec<'a> {
                 )
             }
         }
+    }
+
+    /// The set of `kept` and of each member of `maybe` whose test holds, all of one sorted set
+    fn gathered(
+        &mut self,
+        kept: Vec<CanonValue>,
+        maybe: Vec<(CoreVal, CanonValue)>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        let mut acc = CoreVal::Static(self.op(self.tree.set(kept), id)?);
+        for (test, x) in maybe {
+            let one = CoreVal::Static(self.op(self.tree.set(vec![x]), id)?);
+            let part = self.select(test, one, empty.clone())?;
+            let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
+            acc = match sorts::has_dynamic(&sort) {
+                // TLC compares no two members it keeps
+                true => self.on_arena_or_trap(ArenaOp::Combine(SetOp::Union), [acc, part], id)?,
+                false => self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?,
+            };
+        }
+        Ok(acc)
     }
 
     /// A lazy product enumerated directly by Init never grows a TLC ValueVec. Stream
@@ -479,16 +491,7 @@ impl<'a> Spec<'a> {
                 None => maybe.push((v, x)),
             }
         }
-        let base = self.op(self.tree.set(kept), id)?;
-        let mut acc = CoreVal::Static(base);
-        let empty = self.op(self.tree.set(Vec::new()), id)?;
-        for (c, x) in maybe {
-            let one = self.op(self.tree.set(vec![x]), id)?;
-            let part = self.select(c, CoreVal::Static(one), CoreVal::Static(empty.clone()))?;
-            let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
-            acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
-        }
-        Ok(acc)
+        self.gathered(kept, maybe, id)
     }
 }
 

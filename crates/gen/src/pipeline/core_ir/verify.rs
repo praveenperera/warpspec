@@ -972,7 +972,11 @@ impl Verifier<'_> {
                         let want = match kind {
                             Collect::Map => member,
                             Collect::Filter => {
-                                if !matches!(plan.bounds.as_slice(), [b] if b.sort == *member) {
+                                // the set holds whole a member its walk may bind by parts
+                                let [bound] = plan.bounds.as_slice() else {
+                                    return Err(bad());
+                                };
+                                if sorts::set(bound.sort.clone()) != *sort {
                                     return Err(bad());
                                 }
                                 &Sort::Bool
