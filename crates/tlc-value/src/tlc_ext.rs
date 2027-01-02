@@ -265,7 +265,10 @@ mod tests {
             false,
             Origin::Enum,
         );
-        assert!(matches!(fp.fingerprint(&mixed, b), Err(Fault::Eval(_))));
+        assert!(matches!(
+            fp.fingerprint(&mixed, b),
+            Err(Fault::Sourced(msg)) if msg.contains("Attempted to compare")
+        ));
         assert!(matches!(
             fp.fingerprint(&Value::Int(i64::from(i32::MAX) + 1), b),
             Err(Fault::Overflow(_))
