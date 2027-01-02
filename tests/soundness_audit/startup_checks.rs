@@ -579,7 +579,7 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
             &tla(p),
             cfg,
             &[("Z", z)],
-            Answer::Ok(1, 2),
+            want,
             Shown {
                 prints,
                 message: None,
