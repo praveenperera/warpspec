@@ -206,6 +206,10 @@ impl<'m> Ctx<'m> {
                 let source = self.elem_rep(from)?;
                 let target = self.elem_rep(rep)?;
                 self.each_value(b, from, &src, &|b, item| {
+                    // a form of no members has a place for none
+                    if matches!(rep, Rep::Members(_, 0)) {
+                        return self.fail(b, None);
+                    }
                     let item = self.coerce_in(b, item, &source, elem, &target)?;
                     self.collect_value(b, &out, rep, &target, item)
                 })?;
@@ -238,6 +242,10 @@ impl<'m> Ctx<'m> {
                 let len = b.share("len", src.clone().field(0)?)?;
                 if *fcap > *tcap {
                     self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                }
+                // a form of no members has none in any form
+                if *fcap == 0 || *tcap == 0 {
+                    return Ok(rep.zero(u)?);
                 }
                 let esort = if let Sort::Set(e) = sort {
                     e.as_ref()

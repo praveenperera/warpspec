@@ -765,3 +765,54 @@ Next == x < 2 /\ x' = x + 1 /\ g' = {p + 1 : p \in (IF x = 1 THEN {TRUE} ELSE {}
         want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{}","x":"0"}"#, r#"{"g":"{}","x":"1"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// A set that only ever holds no members, listed, filtered and stored again. Nothing says what kind
+    /// a member would have
+    a_set_of_members_no_value_has, agrees;
+    a_filtered_product => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {p \in y \X y : FALSE}
+Inv == x \in {0, 1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_filtered_powerset => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {s \in SUBSET y : FALSE}
+Inv == x \in {0, 1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_filtered_powerset_by_its_members => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {s \in SUBSET y : s # {}}
+Inv == x \in {0, 1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+    a_map_to_tuples => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x' = 1 - x /\ y' = {<<p, x>> : p \in y}"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    inside_a_sequence => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = <<{}>>
+Next == x' = 1 - x /\ y' = <<{p \in y[1] \X {x} : TRUE}>>"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    inside_a_record => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = [a |-> {}]
+Next == x' = 1 - x /\ y' = [y EXCEPT !.a = {p \in [f : @, g : @] : TRUE}]"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+}

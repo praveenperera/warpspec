@@ -330,6 +330,8 @@ impl<'m> Ctx<'m> {
         x: &CoreVal,
     ) -> LR<()> {
         match rep {
+            // only a set of a sort no value has takes no member, and it never meets one
+            Rep::Members(_, 0) => return self.fail(b, None),
             Rep::Members(e, _) => {
                 let item = self.operand_in(b, x, e)?;
                 return self.insert(b, out, rep, item);
