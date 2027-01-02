@@ -1142,3 +1142,9 @@ test = "xtask/release_corpus::release_record_reuses_only_complete_unchanged_capt
 change = { weakened = "6c911f7e98c0b7e60dc08cea119cd2c04da5c1b083307ab418ef52024c0631e6" }
 protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"]
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
+
+[[replaced]]
+test = "warpspec-interp/startup_reachability::a_repeated_operator_is_one_through_the_definitions_it_reads"
+change = "deleted"
+protected_by = ["warpspec-interp/startup_reachability::a_repeated_operator_is_one_through_what_it_reads"]
+reason = "Renamed with five more cases. An operator that reads a constant of its own module, which was refused, now has to give TLC's counts"
