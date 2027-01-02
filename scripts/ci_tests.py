@@ -135,7 +135,8 @@ PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
 PLATFORM_SHARDS = {"macos": 2, "windows": 2}
 # the suites those systems compared with the rustc backend when that left pull requests.
 # nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
-PLATFORM_RUSTC = {"macos": ("alias", *PLATFORM_GENERATED, "tlc"), "windows": ("alias", *PLATFORM_GENERATED)}
+PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress")
+PLATFORM_RUSTC = {"macos": (*PLATFORM_COMPARED, "tlc"), "windows": PLATFORM_COMPARED}
 
 
 @dataclass(frozen=True)
@@ -148,7 +149,7 @@ class LinuxOnly:
 
 
 LINUX_ONLY_RUSTC = (
-    LinuxOnly(("conform", "dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
+    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
               "only Linux compared them when the comparison left pull requests"),
 )
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator", "rustc")}

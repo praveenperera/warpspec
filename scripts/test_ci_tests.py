@@ -284,7 +284,8 @@ class FastLocal(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 tests = [c.command for c in ci.impact({path}) if c.name == "test"]
             self.assertEqual(len(tests), 1, path)
-            self.assertNotIn("--", tests[0], path)
+            left_out = ("--", "--skip", ci.ONLY_RUSTC)
+            self.assertNotIn("--", tests[0][:-3] if tests[0][-3:] == left_out else tests[0], path)
 
     def test_only_the_interpreters_own_unit_tests_build_unoptimized_and_they_run_first(self):
         level = ("--config", "profile.dev.package.warpspec-interp.opt-level=0")
@@ -1323,12 +1324,18 @@ class RustcComparison(unittest.TestCase):
         gated = self.workspace.gated_by(ci.TEST_RUSTC)
         with patch.object(ci, "rustc_cli_shards", return_value=[["alias"]] * 4):
             self.rejected("compares with the rustc backend in")
+        plan = ci.rustc_cli_shards(self.workspace)
+        for lost in sum(plan, []):
+            with self.subTest(lost), patch.object(
+                    ci, "rustc_cli_shards", return_value=[[s for s in shard if s != lost] for shard in plan]):
+                self.rejected(f"compares with the rustc backend in warpspec/{lost}\n")
         with patch.object(ci_impact.Workspace, "gated_by",
                           return_value=gated | {ci.Target("warpspec-gen", "new_suite")}):
             self.rejected("warpspec-gen/new_suite")
 
     def test_each_system_compares_the_suites_it_compared_before(self):
-        moved = ("alias", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
+        moved = ("alias", "conform", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "progress",
+                 "small_shapes_cli", "symmetry")
         for system, suites, skips in (("macos", (*moved, "tlc"), ["real_rustc", "metal"]),
                                       ("windows", moved, ["real_rustc"])):
             ran = []
@@ -1358,15 +1365,15 @@ class RustcComparison(unittest.TestCase):
             self.rejected("macos: no job there compares with the rustc backend in warpspec/widen")
         [row] = ci.LINUX_ONLY_RUSTC
         for change, message in (
-            ({"suites": row.suites[1:]}, "no job there compares with the rustc backend in warpspec/conform"),
+            ({"suites": row.suites[1:]}, "no job there compares with the rustc backend in warpspec/dfid"),
             ({"systems": ("macos",)}, "windows: no job there"),
             ({"suites": (*row.suites, "alias")}, "excuses without need warpspec/alias"),
-            ({"suites": (*row.suites, "progress")}, "excuses without need warpspec/progress"),
+            ({"suites": (*row.suites, "cache_doctor")}, "excuses without need warpspec/cache_doctor"),
         ):
             with patch.object(ci, "LINUX_ONLY_RUSTC", (replace(row, **change),)):
                 self.rejected(message)
-        with patch.object(ci, "PLATFORM_RUSTC", {**ci.PLATFORM_RUSTC, "macos": (*ci.PLATFORM_RUSTC["macos"], "progress")}):
-            self.rejected("in suites that cannot: warpspec/progress")
+        with patch.object(ci, "PLATFORM_RUSTC", {**ci.PLATFORM_RUSTC, "macos": (*ci.PLATFORM_RUSTC["macos"], "cache_doctor")}):
+            self.rejected("in suites that cannot: warpspec/cache_doctor")
 
     def test_the_workflow_must_set_the_variable_and_be_called(self):
         audit = self.workflows["soundness-audit.yml"]
