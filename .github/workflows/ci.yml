@@ -107,8 +107,22 @@ jobs:
           echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Validate CI configuration and audit attributes
         run: python3 scripts/ci_tests.py validate
+
+  # every job waits for preflight, so the tests of the scripts run beside them
+  script-tests:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Check CI scripts
-        run: python3 -m unittest discover -s scripts
+        run: python3 scripts/ci_tests.py script-tests
 
   choose-runner:
     runs-on: ubuntu-24.04
@@ -895,7 +909,7 @@ jobs:
         run: '[ "$OUTCOME" = failure ]'
 
   ci-required:
-    needs: [preflight, choose-runner, quick-gate, failed-last, lint, build-linux, test-plan, tests, tests-prebuilt, audit-plan, soundness, host, macos, windows, action]
+    needs: [preflight, script-tests, choose-runner, quick-gate, failed-last, lint, build-linux, test-plan, tests, tests-prebuilt, audit-plan, soundness, host, macos, windows, action]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -908,7 +922,7 @@ jobs:
             # every job the plan asked for passed, and the plan said so for each. Chosen audit
             # modules need the soundness job
             jq -e --argjson r "$RESULTS" '
-              length == 15 and (["preflight","choose-runner","quick-gate","failed-last","lint","test-plan","audit-plan"] | all(.[]; $r[.].result == "success"))
+              length == 16 and (["preflight","script-tests","choose-runner","quick-gate","failed-last","lint","test-plan","audit-plan"] | all(.[]; $r[.].result == "success"))
               and all(.[]; .result == "success" or .result == "skipped")
               and ({"run_build_linux": "build-linux", "run_soundness": "soundness", "run_tests": "tests",
                     "run_tests_prebuilt": "tests-prebuilt", "run_host": "host", "run_macos": "macos",
@@ -920,5 +934,5 @@ jobs:
               and ($r["audit-plan"].outputs.modules == "[]" or $r.soundness.result == "success")' <<< "$RESULTS"
           else
             echo 'Full batch: every job has to pass.' >> "$GITHUB_STEP_SUMMARY"
-            jq -e 'length == 15 and all(.[]; .result == "success")' <<< "$RESULTS"
+            jq -e 'length == 16 and all(.[]; .result == "success")' <<< "$RESULTS"
           fi

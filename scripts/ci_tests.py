@@ -359,7 +359,8 @@ def validate_workflow(source):
         fail("ci-required must always check every job for success")
     if "ALLOW_FOCUSED_SKIP" in required:
         always_required = sorted(
-            ["preflight", "choose-runner", "quick-gate", "failed-last", "lint", "test-plan", "audit-plan"]
+            ["preflight", "script-tests", "choose-runner", "quick-gate", "failed-last", "lint", "test-plan",
+             "audit-plan"]
         )
         for name in always_required:
             if f'"{name}"' not in required:
@@ -1803,13 +1804,20 @@ def script_test_classes() -> dict[str, int]:
     return dict(Counter(f"{type(t).__module__}.{type(t).__qualname__}" for t in found))
 
 
+# set for the script tests, which run the commands of the workflows with their handlers replaced
+SCRIPT_TESTS = "WARPSPEC_SCRIPT_TESTS"
+
+
 def script_tests() -> None:
     """Every script test, each class in a process of its own"""
+    if os.environ.get(SCRIPT_TESTS):
+        fail("a script test started the script tests")
     classes = script_test_classes()
+    env = dict(os.environ, **{SCRIPT_TESTS: "1"})
 
     def attempt(name: str) -> tuple[str, str, bool]:
         ran = subprocess.run([sys.executable, "-m", "unittest", name], cwd=ROOT / "scripts",
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, env=env)
         whole = re.search(rf"^Ran {classes[name]} tests? in", ran.stderr, re.M)
         return name, ran.stdout + ran.stderr, ran.returncode == 0 and whole is not None
 

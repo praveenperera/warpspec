@@ -48,7 +48,7 @@ UNTESTED = {
     "formal/": "models and receipts formal/check-models.sh checks by hand",
     "justfile": "local commands",
     "results/": "recorded output of maintainer commands",
-    "scripts/": "preflight runs the script tests on every pull request",
+    "scripts/": "script-tests runs the script tests on every pull request",
     "specs/continuous/": "continuous-master.yml probes these models",
     "specs/sentinel/": "pr-fast-feedback.yml probes these models",
 }

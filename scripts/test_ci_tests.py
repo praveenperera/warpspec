@@ -64,7 +64,7 @@ class WorkflowCommands(unittest.TestCase):
 
     HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
                 "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run",
-                "slice_plan", "run_slice")
+                "slice_plan", "run_slice", "script_tests")
 
     def commands(self):
         for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
@@ -91,7 +91,14 @@ class WorkflowCommands(unittest.TestCase):
                 self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
                 seen.add(argv[0])
         self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
-                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice"}, seen)
+                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice",
+                              "script-tests"}, seen)
+
+    def test_the_script_tests_do_not_start_themselves(self):
+        with patch.dict(os.environ, {ci.SCRIPT_TESTS: "1"}), patch.object(ci, "script_test_classes") as classes, \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ci.script_tests()
+        classes.assert_not_called()
 
     def test_a_full_batch_is_planned_with_and_without_the_audit(self):
         for extra, audits in (([], 0), (["--include-soundness"], ci.ALL_SHARDED["soundness_audit"])):
@@ -184,6 +191,7 @@ class FastLocal(unittest.TestCase):
             done.returncode = code
             with patch.object(ci, "script_test_classes", return_value={"a.B": count}), \
                     patch.object(ci.subprocess, "run", return_value=done), \
+                    patch.dict(os.environ, {ci.SCRIPT_TESTS: ""}), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 if passes:
                     ci.script_tests()
@@ -689,19 +697,28 @@ class Preflight(unittest.TestCase):
 
     def test_workflow_requires_preflight_and_every_job(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        preflight = workflow.split("\n  preflight:\n")[1].split("\n  choose-runner:\n")[0]
-        self.assertIn("runs-on: ubuntu-latest", preflight)
-        self.assertIn("run: python3 -m unittest discover -s scripts\n", preflight)
+        preflight = workflow.split("\n  preflight:\n")[1].split("\n  script-tests:\n")[0]
+        scripts = workflow.split("\n  script-tests:\n")[1].split("\n  choose-runner:\n")[0]
         self.assertIn("run: python3 scripts/ci_tests.py validate\n", preflight)
-        self.assertNotIn("continue-on-error", preflight)
+        self.assertIn("run: python3 scripts/ci_tests.py script-tests\n", scripts)
+        # every job waits for the first, and nothing but ci-required for the second
+        self.assertNotIn("script-tests", preflight)
+        self.assertEqual(re.findall(r"^    needs: .*\bscript-tests\b.*$", workflow, re.M),
+                         re.findall(r"^    needs: \[preflight, script-tests, .*, action\]$", workflow, re.M))
+        for job in (preflight, scripts):
+            self.assertIn("runs-on: ubuntu-latest", job)
+            self.assertNotIn("continue-on-error", job)
+            self.assertNotIn("    if: ", job)
         with patch.object(ci, "cargo") as cargo:
             ci.main(["validate"])
             cargo.assert_not_called()
         for old, new in [
             ("needs: [preflight, choose-runner", "needs: [choose-runner"),
+            ("needs: [preflight, script-tests, ", "needs: [preflight, "),
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
-            ("length == 15", "length == 14"),
+            ("length == 16", "length == 15"),
+            ('"preflight","script-tests",', '"preflight",'),
             ('"run_macos": "macos"', '"run_host": "macos"'),
             ("fail-fast: false", "fail-fast: true"),
             ("check metal:: -- --test-threads 2", "check metal:: -- --skip slow"),
