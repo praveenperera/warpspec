@@ -661,7 +661,8 @@ fn alias_non_string_format_stops_cleanly_without_partial_answer() {
 fn records_print_as_tlc_prints_an_aliased_state() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
-    let cases: &[(&str, &str, &str, Option<&str>, Option<&str>)] = &[
+    type AliasCase<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>);
+    let cases: &[AliasCase<'_>] = &[
         (
             "Two",
             "[sum |-> x + 1, nx |-> 0]",
