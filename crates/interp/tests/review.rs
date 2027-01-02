@@ -5020,11 +5020,10 @@ fn a_nested_module_reads_the_local_definition_around_it() {
 }
 
 /// `Z`'s `F` cannot move apart from the root's where its new name is taken. TLC passes each
-/// spec (exit 0, 2 states generated, 1 distinct). `Z` and a module nested in it read `Z`'s `F`.
-/// A root that reads its own (`root_use`, `both_use`) and a startup that would show the one left
-/// out are refused although TLC answers them
+/// spec (exit 0, 2 states generated, 1 distinct). `Z` and a module nested in it read `Z`'s `F`,
+/// the root its own, and startup prints what it computes of each
 #[test]
-fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
+fn a_clash_no_rename_settles_leaves_each_module_its_own() {
     let run = |name: &str, z: &str, defs: &str, state: &str| {
         run_beside(&format!("clash_{name}"), z, &[], defs, (state, "x = x"), "")
     };
@@ -5043,7 +5042,6 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
     ] {
         assert_eq!(counts(run(name, z, defs, "0")), (1, 2), "{name}");
     }
-    let distinct = "distinct declarations of F in the loaded modules";
     let used = "LOCAL F == 1\nLOCAL F__local_Z == 3\nH == F";
     let nested = "F == 2\nI == INSTANCE Inner";
     for (name, z, defs, shows) in [
@@ -5054,36 +5052,45 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
         assert_eq!(counts(report), (1, 2), "{name}");
     }
     for (name, z, state) in [("root_use", taken, "F"), ("both_use", used, "<<H, F>>")] {
-        assert_eq!(
-            unsupported(run(name, z, "F == 2", state)),
-            distinct,
-            "{name}"
-        );
+        assert_eq!(counts(run(name, z, "F == 2", state)), (1, 2), "{name}");
     }
-    let shown = format!("{distinct}, one of which may show what startup computes of it");
     let both = format!("{taken}\n{helper}");
-    for (name, z, defs) in [
-        ("print", taken, "F == PrintT(\"hi\")"),
-        ("draw", taken, "F == RandomElement({1, 2})"),
-        ("string", taken, "F == ToString(7)"),
-        ("through_kept", taken, "T(v) == PrintT(v)\nF == T(1)"),
-        ("through_dropped", &both, "P(v) == PrintT(v)\nF == P(1)"),
+    for (name, z, defs, printed) in [
+        ("print", taken, "F == PrintT(\"hi\")", Some("\"hi\"")),
+        ("draw", taken, "F == RandomElement({1, 2})", None),
+        ("string", taken, "F == ToString(7)", None),
+        (
+            "through_kept",
+            taken,
+            "T(v) == PrintT(v)\nF == T(1)",
+            Some("1"),
+        ),
+        (
+            "through_dropped",
+            &both,
+            "P(v) == PrintT(v)\nF == P(1)",
+            Some("1"),
+        ),
         (
             "through_both",
             &both,
             "P(v) == PrintT(v)\nT(v) == P(v)\nF == T(1)",
+            Some("1"),
         ),
     ] {
-        assert_eq!(unsupported(run(name, z, defs, "0")), shown, "{name}");
+        let report = run(name, z, defs, "0").expect("a report");
+        let want: Vec<Vec<&str>> = printed.iter().map(|&p| vec![p]).collect();
+        assert_eq!(report.prints.values(), want, "{name}");
+        assert_eq!(counts(Ok(report)), (1, 2), "{name}");
     }
 }
 
 /// The root repeats operators of the module it instantiates, which SANY accepts with a
 /// warning. TLC passes the identical ones (exit 0, 5 states generated, 4 distinct, depth 4).
 /// A cfg replacement of the root's leaves the module's as written, and TLC's counts stay the
-/// same. A body that sets the two apart is still refused
+/// same. With a body that sets the two apart, the module steps by its own, to TLC's counts again
 #[test]
-fn a_repeated_operator_that_reads_only_its_parameters_is_one_operator() {
+fn a_module_steps_by_its_own_copy_of_a_repeated_operator() {
     let counter = [(
         "Counter",
         "EXTENDS Naturals, Sequences
@@ -5118,14 +5125,11 @@ Inv == x \\in 0..Most",
     );
     assert_eq!(counts(replaced), (4, 5));
     let apart = run("apart", "Step(n) == n + 2", "");
-    assert_eq!(
-        unsupported(apart),
-        "distinct declarations of Step in the loaded modules"
-    );
+    assert_eq!(counts(apart), (4, 5));
 }
 
 #[test]
-fn a_repeated_tuple_of_the_shared_variables_is_one_definition() {
+fn a_module_reads_its_own_copy_of_a_repeated_tuple() {
     let counter = r"---- MODULE Counter ----
 EXTENDS Naturals
 VARIABLES x, y
@@ -5150,10 +5154,14 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
         )
     };
     assert_eq!(counts(run("same", "vars == <<x, y>>", "")), (6, 6));
-    let refused = "distinct declarations of vars in the loaded modules";
-    let swapped = run("swapped", "vars == <<x, y>>", "WITH x <- y, y <- x");
-    assert_eq!(unsupported(swapped), refused);
-    assert_eq!(unsupported(run("apart", "vars == <<y, x>>", "")), refused);
+    let swapped = run("swapped", "vars == <<x, y>>", "WITH x <- y, y <- x").expect("a report");
+    assert!(
+        matches!(&swapped.verdict, Verdict::LivenessViolated { property, .. } if property == "Done"),
+        "{:?}",
+        swapped.verdict
+    );
+    assert_eq!((swapped.stats.distinct, swapped.stats.generated), (6, 6));
+    assert_eq!(counts(run("apart", "vars == <<y, x>>", "")), (6, 6));
 }
 
 /// TLC walks `SUBSET S` member by member however large `S` is, and drops the error of a

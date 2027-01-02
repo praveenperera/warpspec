@@ -10,16 +10,13 @@ use warpspec_sema::resolve::{
     AppliedParameters, FreshScopes, Globals, References, Resolver, Scope,
 };
 use warpspec_sema::shadow::STANDARD;
-use warpspec_syntax::lower::{self, Def};
+use warpspec_syntax::lower;
 
 use super::super::effects::{
-    expr_calls_op, is_draw_bi, is_effect_bi, makes_strings_bi, op_effectful, op_makes_strings,
-    op_read_vars, op_unevaluated, op_volatile, ops_reaching, reaches_expr,
-    refuse_effectful_let_inst_subs,
+    expr_calls_op, is_draw_bi, is_effect_bi, op_effectful, op_makes_strings, op_read_vars,
+    op_unevaluated, op_volatile, ops_reaching, refuse_effectful_let_inst_subs,
 };
-use super::super::{
-    L, Loader, distinct_declarations, locations, mentions, refused_reference, unsupported,
-};
+use super::super::{L, Loader, distinct_declarations, locations, refused_reference};
 use super::index::{Indexed, Substitution};
 use crate::eval::{CachePlan, MemoShape, PredicatePlan};
 use crate::reach::computed_at_startup;
@@ -219,7 +216,6 @@ impl<'a> Indexed<'a> {
                     })
                 })
                 .collect::<L<_>>()?;
-            loader.check_dropped(&g, &ops)?;
         }
         // the level of a body that reaches what the interpreter does not compile, such as an
         // INSTANCE it does not expand, is SANY's, by which TLC tells what it computes at
@@ -240,15 +236,17 @@ impl<'a> Indexed<'a> {
         let total_vars = loader.var_names.len();
         let mut cache_plan: Vec<CachePlan> = vec![CachePlan::default(); ops.len()];
         let mut rec_dom_owners: Vec<Option<OpId>> = vec![None; ops.len()];
+        // a copy reading variables apart applies what the definition it copies does
+        let written = |i: usize| match i.checked_sub(loader.defs.len()) {
+            Some(special) => specials[special].0,
+            None => OpId::from_index(i),
+        };
         let rec_fns: Vec<bool> = ops
             .iter()
             .enumerate()
             .map(|(i, op)| {
                 if matches!(op.body.kind, ExprKind::FuncCons(..))
-                    && let Some(&app_id) =
-                        loader
-                            .index
-                            .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
+                    && let Some(app_id) = loader.application(written(i))
                     && (expr_calls_op(&ops[app_id.index()].body, app_id)
                         || expr_calls_op(&ops[app_id.index()].body, OpId::from_index(i)))
                 {
@@ -354,102 +352,5 @@ impl<'a> Indexed<'a> {
             effectful,
             cache_plan,
         })
-    }
-}
-
-impl Loader<'_> {
-    /// Refuses a spec whose startup would show a definition of `dropped`: TLC computes each
-    /// without parameters that its startup reaches, used or not, and one that prints,
-    /// draws, makes a string or reaches what the interpreter does not evaluate does more there
-    /// than hold a value nothing reads. `g` resolves the definitions compiled into `ops`
-    fn check_dropped(&self, g: &Globals<'_>, ops: &[OpDef]) -> L<()> {
-        if self.dropped.is_empty() {
-            return Ok(());
-        }
-        let shows = |e: &Expr| {
-            matches!(e.kind, ExprKind::Unsupported(_))
-                || matches!(&e.kind, ExprKind::Builtin(bi, _)
-                    if is_effect_bi(bi) || is_draw_bi(bi) || makes_strings_bi(bi, &self.interner))
-        };
-        // a name two definitions share is compiled as the kept one, and counted as the dropped
-        // one by its spelling, since a use may mean either
-        let either = HashMap::new();
-        let g = Globals {
-            ambiguous: &either,
-            ..*g
-        };
-        let compile = |g: &Globals<'_>, d: &Def, om: &str, on: &str| {
-            let params: Vec<u32> = d.op_arity.iter().map(|&n| n as u32).collect();
-            warpspec_sema::resolve::java_def_body(g.library, om, on, &params, true)
-                .or_else(|| Resolver::new(g).def(d).ok())
-        };
-        // the kept definitions using such a name were compiled to a refusal
-        let recompiled: HashMap<usize, Option<Expr>> = self
-            .defs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| self.dropped.iter().any(|x| mentions(&d.body, &x.def.name)))
-            .map(|(i, d)| {
-                let (om, on) = &self.origins[i];
-                (i, compile(&g, d, om, on))
-            })
-            .collect();
-        let dropped: Vec<(&Def, Option<Expr>)> = self
-            .dropped
-            .iter()
-            .zip(&self.dropped_references)
-            .map(|(d, reads)| {
-                let (om, on) = &d.origin;
-                let body = reads.as_ref().and_then(|references| {
-                    let own = Globals { references, ..g };
-                    compile(&own, &d.def, om, on)
-                });
-                (&*d.def, body)
-            })
-            .collect();
-        let mut hit = vec![false; ops.len()];
-        let mut shown: HashSet<&str> = HashSet::new();
-        loop {
-            let mut changed = false;
-            let reaches = |body: Option<&Expr>, hit: &[bool]| {
-                body.is_none_or(|e| reaches_expr(e, hit, shows))
-            };
-            let names = |d: &Def, shown: &HashSet<&str>| shown.iter().any(|n| mentions(&d.body, n));
-            for (i, op) in ops
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !hit[*i])
-                .collect::<Vec<_>>()
-            {
-                let body = recompiled.get(&i).map_or(Some(&op.body), Option::as_ref);
-                if reaches(body, &hit) || self.defs.get(i).is_some_and(|d| names(d, &shown)) {
-                    hit[i] = true;
-                    changed = true;
-                }
-            }
-            for (d, body) in &dropped {
-                if !shown.contains(d.name.as_str())
-                    && (reaches(body.as_ref(), &hit) || names(d, &shown))
-                {
-                    shown.insert(&d.name);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        match self.dropped.iter().find(|d| {
-            d.turn.is_some()
-                && d.def.params.is_empty()
-                && shown.contains(d.def.name.as_str())
-                && !self.is_statement(&self.modules[d.home], &d.def)
-        }) {
-            Some(d) => Err(unsupported(format!(
-                "{}, one of which may show what startup computes of it",
-                distinct_declarations(&d.def.name)
-            ))),
-            None => Ok(()),
-        }
     }
 }

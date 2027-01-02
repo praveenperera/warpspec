@@ -206,6 +206,7 @@ impl Scheduled<'_> {
             defs: loader.defs,
             spec: spec_action,
             written_defs: orig_index,
+            shared: loader.shared,
             variables: loader.vars.keys().cloned().collect(),
             java_ops,
             declared: loader

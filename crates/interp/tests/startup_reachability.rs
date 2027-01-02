@@ -221,10 +221,11 @@ fn an_unused_writer_does_not_make_a_file_reading_replacement_show() {
     assert!(why.contains("reads one the spec may change"), "{why}");
 }
 
-/// SANY keeps one of two definitions whose texts and everything they read are alike, and warns.
-/// TLC passes each accepted spec (exit 0, 5 states generated, 4 distinct, depth 4)
+/// SANY keeps one of two definitions of a name for the root, and warns, where the instantiated
+/// module's text reads its own. TLC passes each spec (exit 0, 5 states generated, 4 distinct,
+/// depth 4, and 4 and 3 where the instance substitutes 2 for `Most`)
 #[test]
-fn a_repeated_operator_is_one_through_what_it_reads() {
+fn a_repeated_operator_is_what_its_own_module_reads() {
     let run = |name: &str, root: &str, instance: &str, inner: &str| {
         let head = "EXTENDS Naturals, TLC\nCONSTANT Most\nVARIABLE x";
         let root = format!("{head}\n{root}\n{instance}");
@@ -275,23 +276,22 @@ fn a_repeated_operator_is_one_through_what_it_reads() {
     let shown = run("startup_shows", prints, "INSTANCE Z", prints).expect("a report");
     assert_eq!(shown.prints.values(), [["1"]]);
     assert_eq!(counts(Ok(shown)), (4, 5));
-    for (name, root, instance, inner, why) in [
+    for (name, root, instance, inner, states) in [
         (
             "read_apart",
             "Inc(n) == n + 2\nStep(n) == Inc(n)",
             "INSTANCE Z",
             "Inc(n) == n + 1\nStep(n) == Inc(n)",
-            "Step in the loaded modules, which read the distinct ones of Inc",
+            (4, 5),
         ),
         (
             "substituted",
             bound,
             "INSTANCE Z WITH Most <- 2",
             bound,
-            "Step in the loaded modules",
+            (3, 4),
         ),
     ] {
-        let want = format!("distinct declarations of {why}");
-        assert_eq!(refusal(run(name, root, instance, inner)), want, "{name}");
+        assert_eq!(counts(run(name, root, instance, inner)), states, "{name}");
     }
 }

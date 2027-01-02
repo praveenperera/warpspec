@@ -95,37 +95,20 @@ impl Loader<'_> {
                 "Could not find operator: {operator} in module: {module}"
             ))
         };
-        let written = self
-            .plan
-            .symbol(module, operator)
-            .and_then(|s| self.plan.declaration(s.key()).written())
-            .ok_or_else(missing)?;
-        let unread = || {
-            unsupported(format!(
-                "-postCondition {module}!{operator}, which no definition the check loads computes"
-            ))
-        };
-        // an INSTANCE in the module copies the definition with what it substitutes, so the
-        // module's own copy comes before the one it was made from
-        let id = [module.as_str(), written.0]
-            .into_iter()
-            .find_map(|m| {
-                let home = self.modules.iter().position(|x| x.name == *m)?;
-                let id = (0..self.origins.len()).find(|&i| {
-                    self.homes[i] == Some(home)
-                        && self.origins[i].0 == written.0
-                        && self.origins[i].1 == written.1
-                });
-                let name = bindings::lowered(operator);
-                let hidden = self.ambiguous.contains_key(name)
-                    && (self.dropped.iter()).any(|d| d.home == home && d.def.name == name);
-                match (id, hidden) {
-                    (Some(id), false) => Some(Ok(OpId::from_index(id))),
-                    (_, true) => Some(Err(unread())),
-                    (None, false) => None,
-                }
-            })
-            .ok_or_else(unread)??;
+        let key = (self.plan.symbol(module, operator))
+            .filter(|s| s.written().is_some())
+            .ok_or_else(missing)?
+            .key();
+        let id = self
+            .declared
+            .get(&key)
+            .copied()
+            .or_else(|| self.implementation(bindings::lowered(operator), key, None))
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "-postCondition {module}!{operator}, which no definition the check loads computes"
+                ))
+            })?;
         let params = &ops[id.index()].params;
         let args = params
             .iter()

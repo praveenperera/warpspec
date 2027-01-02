@@ -100,19 +100,14 @@ impl Loader<'_> {
     /// different variables apart, neither is read there ([`DefScope::Ambiguous`])
     pub(super) fn bind_scopes(&mut self, apart: &Apart) {
         let mut scopes: Vec<Option<DefScope>> = vec![None; self.defs.len()];
-        for m in self.modules {
-            for d in &m.defs {
-                let Some(&id) = self.index.get(&d.name) else {
-                    continue;
-                };
-                if *self.defs[id.index()] != **d {
-                    continue;
-                }
-                let scope = match apart.get(&(m.name.clone(), d.name.clone())) {
+        for (name, held) in &self.held {
+            for h in held {
+                let module = self.modules[h.home].name.clone();
+                let scope = match apart.get(&(module, name.clone())) {
                     Some(vs) => DefScope::Inside(Rc::new(vs.clone())),
                     None => DefScope::Outside,
                 };
-                let at = &mut scopes[id.index()];
+                let at = &mut scopes[h.op.index()];
                 *at = match at.take() {
                     Some(was) if was != scope => Some(DefScope::Ambiguous),
                     _ => Some(scope),

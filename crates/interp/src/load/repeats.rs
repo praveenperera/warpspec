@@ -17,14 +17,11 @@ use super::{distinct_declarations, is_standard_op};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Repeat {
     /// The same declaration imported again, or another of one operator, which no use can tell
-    /// apart. SANY keeps one
+    /// apart, so one operator is loaded for both
     SameMeaning,
-    /// Another of one constant without parameters, which the kept one stands for unless startup,
-    /// which computes only one of them, shows more than its value
-    /// ([`Loader::check_dropped`](super::Loader::check_dropped))
-    SameValue,
-    /// A declaration something may tell apart, so a use of the name reads the kept one only where
-    /// its module's declaration says what that one does ([`Loader::kept`](super::Loader::kept))
+    /// A declaration something may tell apart, which loads as an operator of its own, and each
+    /// use reads the one its module's declaration names
+    /// ([`Loader::implementation`](super::Loader::implementation))
     Distinct(Difference),
 }
 
@@ -33,6 +30,8 @@ pub(super) enum Repeat {
 pub(super) enum Difference {
     /// Their texts
     Text,
+    /// How often TLC computes each, where computing it prints, draws or makes a string
+    Evaluation,
     /// The cfg alone, which binds their name. As written they are one operator, which a use
     /// the cfg does not reach may read from either
     Binding,
@@ -49,7 +48,7 @@ impl Difference {
     pub(super) fn refusal(&self, name: &str) -> String {
         let distinct = distinct_declarations(name);
         match self {
-            Self::Text => distinct,
+            Self::Text | Self::Evaluation => distinct,
             Self::Binding => format!("{distinct}, which the cfg's {name} may tell apart"),
             Self::Bound(bound) => format!("{distinct}, which the cfg's {bound} may tell apart"),
             Self::Reads(read) => format!("{distinct}, which read the distinct ones of {read}"),
@@ -103,16 +102,20 @@ pub(super) struct LoadedNames<'m> {
     /// With how many modules declare each
     constants: HashMap<&'m str, usize>,
     variables: HashSet<&'m str>,
+    /// The names whose computation shows more than a value ([`names_reaching`])
+    shown: HashSet<&'m str>,
 }
 
 impl<'m> LoadedNames<'m> {
     /// The names of `modules`, where `renamed` gives the module and name a LOCAL definition
     /// renamed apart was written as, TLC may compute what a `library` module defines in Java,
-    /// and `cfg` is what the cfg does to each name
+    /// computing the names `shown` shows more than a value, and `cfg` is what the cfg does to each
+    /// name
     pub(super) fn of(
         modules: &'m [Module],
         renamed: &HashMap<String, (String, String)>,
         library: &HashSet<String>,
+        shown: HashSet<&'m str>,
         cfg: impl Fn(&str) -> CfgUse,
     ) -> Self {
         let mut constants = HashMap::new();
@@ -135,6 +138,7 @@ impl<'m> LoadedNames<'m> {
                 .iter()
                 .flat_map(|m| m.variables.iter().map(String::as_str))
                 .collect(),
+            shown,
         };
         let places = Comparison::of(&names, library, cfg).places();
         for (declaration, place) in names.declarations.iter_mut().flatten().zip(places) {
@@ -290,9 +294,7 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
                 let apart = match comparison.place(d) {
                     Place::Again(Repeat::Distinct(Difference::Binding)) => Apart::Bound,
                     Place::Again(Repeat::Distinct(_)) => Apart::Written,
-                    Place::First | Place::Again(Repeat::SameMeaning | Repeat::SameValue) => {
-                        continue;
-                    }
+                    Place::First | Place::Again(Repeat::SameMeaning) => continue,
                 };
                 let known = found.entry(d.def.name.as_str()).or_insert(apart);
                 *known = apart.max(*known);
@@ -325,17 +327,20 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
             Repeat::SameMeaning
         } else if first.text.def != declaration.text.def {
             Repeat::Distinct(Difference::Text)
+        } else if self.is_shown_constant(first.def) {
+            Repeat::Distinct(Difference::Evaluation)
         } else if let Some(difference) = self.difference(&first.text, &declaration.text) {
             Repeat::Distinct(difference)
-        } else if first.def.params.is_empty() && self.is_constant(first.def) {
-            Repeat::SameValue
         } else {
             Repeat::SameMeaning
         })
     }
 
-    fn is_constant(&self, d: &'m Def) -> bool {
-        level::module_level(self, &d.body, LevelSemantics::TlcBound) == Level::Constant
+    /// Whether startup shows more than the value of `d`, which it may compute
+    fn is_shown_constant(&self, d: &'m Def) -> bool {
+        d.params.is_empty()
+            && self.names.shown.contains(d.name.as_str())
+            && level::module_level(self, &d.body, LevelSemantics::TlcBound) == Level::Constant
     }
 
     /// What may tell apart two declarations of one text
@@ -410,12 +415,21 @@ mod tests {
     /// Where module `B`'s `F` stands after module `A`'s, under a cfg that binds `bound`
     fn repeat(a: &str, b: &str, bound: &[&str]) -> Place {
         let modules = [module("A", a), module("B", b)];
-        let names = LoadedNames::of(&modules, &HashMap::new(), &HashSet::new(), |n| match bound
-            .contains(&n)
-        {
-            true => CfgUse::Declaration,
-            false => CfgUse::Unbound,
-        });
+        let shown = match a.contains("PrintT") {
+            true => HashSet::from(["F"]),
+            false => HashSet::new(),
+        };
+        let names =
+            LoadedNames::of(
+                &modules,
+                &HashMap::new(),
+                &HashSet::new(),
+                shown,
+                |n| match bound.contains(&n) {
+                    true => CfgUse::Declaration,
+                    false => CfgUse::Unbound,
+                },
+            );
         let [_, of_b] = names
             .into_declarations()
             .try_into()
@@ -447,8 +461,10 @@ mod tests {
                 "RECURSIVE F(_)\nF(n) == IF n = 0 THEN 0 ELSE F(n - 1)",
                 same.clone(),
             ),
-            ("F == 1 + 1", Place::Again(Repeat::SameValue)),
-            ("G(n) == n\nF == G(1)", Place::Again(Repeat::SameValue)),
+            ("F == 1 + 1", same.clone()),
+            ("G(n) == n\nF == G(1)", same.clone()),
+            ("F == PrintT(1)", distinct(Difference::Evaluation)),
+            ("F(n) == PrintT(n)", same.clone()),
             ("K == 1 + 1\nF(n) == n + K", same.clone()),
             ("K == 1 + 1\nG(n) == n + K\nF(n) == G(n)", same.clone()),
             (
@@ -480,7 +496,13 @@ mod tests {
     fn a_module_imported_twice_gives_one_declaration() {
         let a = module("A", "F == 1 + 1");
         let modules = [a.clone(), a];
-        let names = LoadedNames::of(&modules, &HashMap::new(), &HashSet::new(), |_| CfgUse::Body);
+        let names = LoadedNames::of(
+            &modules,
+            &HashMap::new(),
+            &HashSet::new(),
+            HashSet::new(),
+            |_| CfgUse::Body,
+        );
         let places: Vec<Place> = names
             .into_declarations()
             .into_iter()

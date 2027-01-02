@@ -15,13 +15,15 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, OpId};
 use warpspec_sema::level::{
     AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, Resolved, ast_level,
 };
-use warpspec_syntax::lower::{Ast, Bound, Def, Name, strip_hygiene_suffix};
+use warpspec_syntax::lower::{Ast, Bound, Def, Name, SiteId, strip_hygiene_suffix};
 
 pub(crate) struct Source {
     pub(crate) defs: Vec<Arc<Def>>,
     pub(crate) spec: Option<Ast>,
     /// Pre-cfg written definitions by lowered name, for SANY's lexical level
     pub(crate) written_defs: HashMap<String, OpId>,
+    /// The definition each occurrence of a name several definitions share reads
+    pub(crate) shared: HashMap<SiteId, OpId>,
     /// Declared state variables, for SANY's lexical level
     pub(crate) variables: HashSet<String>,
     /// Pre-cfg standard/library Java operators with non-constant minLevel, by lowered name
@@ -225,7 +227,9 @@ impl<'p> AstLevelContext<'p> for SanyLevels<'p> {
             Global::Constant
         } else if let Some(&op) = self.0.java_ops.get(n.as_str()) {
             Global::Java(op)
-        } else if let Some(&id) = self.0.written_defs.get(n.as_str()) {
+        } else if let Some(&id) =
+            (self.0.shared.get(&n.site())).or_else(|| self.0.written_defs.get(n.as_str()))
+        {
             Global::Def(&self.0.defs[id.index()])
         } else {
             JavaOp::named(n).map_or(Global::Opaque(Level::Constant), Global::Java)

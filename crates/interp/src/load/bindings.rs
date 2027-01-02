@@ -14,12 +14,14 @@ use warpspec_sema::hir::{BuiltinId, ConstId, OpId, VarId};
 use warpspec_sema::overrides::JavaOverride;
 use warpspec_sema::resolve::{References, SiteBinding, Target};
 use warpspec_sema::scopes::Scopes;
-use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, QualifiedName};
+use warpspec_syntax::lower::{
+    self, Ast, Instance, InternalRef, Module, Name, QualifiedName, SiteId,
+};
 use warpspec_syntax::resolved::DeclKey;
 
 use super::repeats::CfgUse;
 use super::{
-    ConfigFault, L, Loader, config, distinct_declarations, refused_reference, unsupported,
+    ConfigFault, Holding, L, Loader, config, distinct_declarations, refused_reference, unsupported,
     value_err,
 };
 use crate::error::{Fault, R};
@@ -155,7 +157,9 @@ impl<'a> Bindings<'a> {
                     .collect(),
             ),
             internal: HashMap::new(),
+            copied_into: None,
             lets: Vec::new(),
+            shared: HashMap::new(),
             misread: BTreeSet::new(),
             unloaded: None,
         };
@@ -166,26 +170,6 @@ impl<'a> Bindings<'a> {
             sites.refs.require_seen(name);
         }
         sites
-    }
-
-    /// What each definition of [`Loader::dropped`] reads, by which
-    /// [`Loader::check_dropped`] tells what startup shows of it, or none where an occurrence in
-    /// it cannot be bound
-    pub(super) fn dropped_references(
-        &self,
-        loader: &Loader<'_>,
-        written: &HashMap<String, OpId>,
-    ) -> Vec<Option<References>> {
-        let reads = loader.dropped.iter().map(|d| {
-            let mut sites = self.sites(loader, written);
-            if let Some(copied) = &d.def.origin {
-                let edges = copied.reads.iter().map(|r| (r.names.as_str(), r));
-                sites.internal.extend(edges);
-            }
-            sites.visit(&d.origin.0, &d.def.body).ok()?;
-            sites.unloaded.is_none().then_some(sites.refs)
-        });
-        reads.collect()
     }
 
     /// The definitions the cfg puts in the place of each name, by the lowered spelling of both
@@ -226,7 +210,9 @@ impl<'a> Bindings<'a> {
             if loader.homes[source].is_none() {
                 continue;
             }
+            sites.copied_into = None;
             if let Some(copied) = &loader.defs[source].origin {
+                sites.copied_into = loader.homes[source];
                 let edges = copied.reads.iter().map(|r| (r.names.as_str(), r));
                 sites.internal.extend(edges);
             }
@@ -234,6 +220,7 @@ impl<'a> Bindings<'a> {
             unloaded.extend(sites.unloaded.take().map(|n| (OpId::from_index(i), n)));
             sites.internal.clear();
         }
+        sites.copied_into = None;
         for m in loader.modules {
             for a in &m.assumes {
                 sites.visit(&m.name, &a.expr)?;
@@ -244,6 +231,7 @@ impl<'a> Bindings<'a> {
         }
         Ok(Bound {
             references: sites.refs,
+            shared: sites.shared,
             misread: sites.misread,
             unloaded,
         })
@@ -256,9 +244,14 @@ struct Sites<'a> {
     written: &'a HashMap<String, OpId>,
     refs: References,
     internal: HashMap<&'a str, &'a InternalRef>,
+    /// The loaded module whose INSTANCE copied the text being walked, by its place, none for a
+    /// text where its module wrote it
+    copied_into: Option<usize>,
     /// The LET definitions around the occurrence, innermost last, each with whether it only
     /// passes on a constant left undefined
     lets: Vec<(String, bool)>,
+    /// The definition each occurrence of an [ambiguous](Loader::ambiguous) name reads
+    shared: HashMap<SiteId, OpId>,
     /// The names that an occurrence reads another definition of than the loaded one, which the
     /// loader does not know to be [shared](Loader::ambiguous)
     misread: BTreeSet<String>,
@@ -270,6 +263,8 @@ struct Sites<'a> {
 /// What the occurrences of the loaded trees read
 pub(super) struct Bound {
     pub(super) references: References,
+    /// The definition each occurrence of an [ambiguous](Loader::ambiguous) name reads
+    pub(super) shared: HashMap<SiteId, OpId>,
     /// The names some occurrence reads another definition of than the loaded one, which the
     /// loader does not know to be [shared](Loader::ambiguous)
     pub(super) misread: BTreeSet<String>,
@@ -349,8 +344,7 @@ impl<'a> Sites<'a> {
         }
         let read = match self.loader.ambiguous.contains_key(name) {
             true => (plan.symbol(module, original))
-                .and_then(|s| s.written())
-                .and_then(|(m, n)| self.loader.kept(name, m, n)),
+                .and_then(|s| self.loader.implementation(name, s.key(), self.copied_into)),
             false => self.written.get(name).copied(),
         };
         read.is_some_and(|id| {
@@ -369,6 +363,14 @@ impl<'a> Sites<'a> {
         }
         let Bindings { scopes, plan, .. } = self.bindings;
         let (module, original) = self.writer(owner, name);
+        if self.loader.ambiguous.contains_key(name.as_str())
+            && let Some(function) = name.strip_suffix(lower::FUNCTION_APP)
+        {
+            let written = original
+                .strip_suffix(lower::FUNCTION_APP)
+                .unwrap_or(original);
+            return self.bind_application(name, function, module, written);
+        }
         let resolution = plan.lookup(LookupSite::Occurrence {
             module,
             name: original,
@@ -473,8 +475,8 @@ impl<'a> Sites<'a> {
                 let (bi, k) = builtin(n).ok_or_else(missing)?;
                 Target::Native(bi, k)
             }
-            Some((m, n)) if self.written.contains_key(name.as_str()) => {
-                let Some(id) = self.reading(name, symbol.key(), m, n) else {
+            Some(_) if self.written.contains_key(name.as_str()) => {
+                let Some(id) = self.reading(name, symbol.key()) else {
                     self.unloaded = Some(name.to_string());
                     return Ok(());
                 };
@@ -490,11 +492,11 @@ impl<'a> Sites<'a> {
         self.bind_to(name, r, target)
     }
 
-    /// What computes the declaration `key`, written as `n` of module `m`, for the occurrence
-    /// `name`: the definition loaded for it, or that one's [uncached
-    /// invocation](Loader::at_use) where startup never reaches the declaration
-    fn reading(&self, name: &str, key: DeclKey, m: &str, n: &str) -> Option<OpId> {
-        let id = self.loader.kept(name, m, n)?;
+    /// What computes the declaration `key` for the occurrence `name`: the definition loaded for
+    /// it, or that one's [uncached invocation](Loader::at_use) where startup reaches only the
+    /// copy the loaded one is
+    fn reading(&self, name: &str, key: DeclKey) -> Option<OpId> {
+        let id = self.loader.implementation(name, key, self.copied_into)?;
         let uncached = self.loader.at_use.get(&id).copied();
         Some(match self.loader.startup_order.turn(key) {
             None => uncached.unwrap_or(id),
@@ -509,10 +511,32 @@ impl<'a> Sites<'a> {
         let Meaning::Own(key) = r.meaning else {
             return None;
         };
-        let (m, n) = self.bindings.plan.declaration(key).written()?;
-        let id = self.reading(name, key, m, n)?;
+        let id = self.reading(name, key)?;
         (self.loader.ambiguous.contains_key(name) || self.loader.replaced_defs.contains_key(&id))
             .then_some(id)
+    }
+
+    /// Binds the occurrence `name` of the application lowering made for the recursive function
+    /// `function`, which module `module` names `written`, to that of the function it reads
+    fn bind_application(
+        &mut self,
+        name: &Name,
+        function: &str,
+        module: &str,
+        written: &str,
+    ) -> L<()> {
+        let r = self.bindings.plan.lookup(LookupSite::Occurrence {
+            module,
+            name: written,
+        });
+        let (Source::Written, Meaning::Own(key)) = (r.source, r.meaning) else {
+            return Ok(());
+        };
+        let of = self.loader.implementation(function, key, self.copied_into);
+        match of.and_then(|id| self.loader.application(id)) {
+            Some(id) => self.bind_to(name, r, Target::Operator(id)),
+            None => Ok(()),
+        }
     }
 
     /// Whether the definition loaded under `name` is not the one the occurrence `name` reads,
@@ -521,17 +545,24 @@ impl<'a> Sites<'a> {
         let Meaning::Own(key) = r.meaning else {
             return false;
         };
-        let Some((m, n)) = self.bindings.plan.declaration(key).written() else {
+        let Some((m, _)) = self.bindings.plan.declaration(key).written() else {
             return false;
         };
         !self.bindings.scopes.standard_module(m)
             && self.loader.index.contains_key(name)
             && !self.loader.ambiguous.contains_key(name)
-            && self.loader.kept(name, m, n).is_none()
+            && (self.loader)
+                .implementation(name, key, self.copied_into)
+                .is_none()
     }
 
     /// Records that `target` computes the declaration the occurrence `name` reads as written
     fn bind_to(&mut self, name: &Name, r: Resolution, target: Target) -> L<()> {
+        if let Target::Operator(id) = target
+            && self.loader.ambiguous.contains_key(name.as_str())
+        {
+            self.shared.insert(name.site(), id);
+        }
         self.refs
             .bind(
                 name,
@@ -583,18 +614,41 @@ pub(super) fn builtin(name: &str) -> Option<(BuiltinId, usize)> {
 }
 
 impl Loader<'_> {
-    /// The definition loaded under `name`, where it computes what `module` wrote as `original`.
-    /// An INSTANCE can copy one declaration several times, so each loaded copy must agree
-    pub(super) fn kept(&self, name: &str, module: &str, original: &str) -> Option<OpId> {
-        let is_read = |(m, x): &(String, String)| m == module && x == original;
-        let id = *self.index.get(name)?;
-        let mut copies = (self.dropped.iter())
-            .filter(|d| d.def.name == name && is_read(&d.origin))
-            .peekable();
-        let loaded = is_read(&self.origins[id.index()])
-            || copies.peek().is_some()
-            || (self.alike).contains(&(name.into(), (module.into(), original.into())));
-        (loaded && copies.all(|d| d.same_as_written)).then_some(id)
+    /// The loaded definition that computes the declaration `key` where a text names it `name`.
+    /// An INSTANCE can copy one declaration several times, and a text it copied into the module
+    /// `copied_into` reads the copy made beside it
+    pub(super) fn implementation(
+        &self,
+        name: &str,
+        key: DeclKey,
+        copied_into: Option<usize>,
+    ) -> Option<OpId> {
+        let (module, written) = self.plan.declaration(key).written()?;
+        let copies = |home: Option<usize>| {
+            (self.held.get(name).into_iter().flatten())
+                .filter(move |h| home.is_none_or(|home| h.home == home))
+                .filter(move |h| h.origin.0 == module && h.origin.1 == written)
+        };
+        let named = || {
+            let id = *self.declared.get(&key)?;
+            (self.defs[id.index()].name == name).then_some(id)
+        };
+        copied_into
+            .and_then(|home| Holding::agreed(copies(Some(home))))
+            .or_else(named)
+            .or_else(|| Holding::agreed(copies(None)))
+    }
+
+    /// The application lowering made beside the recursive function `of`
+    pub(super) fn application(&self, of: OpId) -> Option<OpId> {
+        let of = self.replaced_defs.get(&of).copied().unwrap_or(of).index();
+        let name = format!("{}{}", self.defs.get(of)?.name, lower::FUNCTION_APP);
+        if !self.ambiguous.contains_key(&name) {
+            return self.index.get(&name).copied();
+        }
+        let beside = (self.held.get(&name)?.iter())
+            .filter(|h| Some(h.home) == self.homes[of] && h.origin.0 == self.origins[of].0);
+        Holding::agreed(beside)
     }
 
     /// Find the loaded implementation of a Java method, including named copies
@@ -767,8 +821,8 @@ impl Loader<'_> {
         self.const_table = table;
         for (_, w) in plan.written().iter() {
             let by = lowered(w.name());
-            if !self.index.contains_key(by) || self.ambiguous.contains_key(by) {
-                return Err(unsupported(format!("missing unique definition of {by}")));
+            if self.implementation(by, w.key(), None).is_none() {
+                return Err(unsupported(format!("missing definition of {by}")));
             }
         }
         let natives = plan.declarations().iter().map(|(_, d)| d.binding()).chain(

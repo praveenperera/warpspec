@@ -26,7 +26,7 @@ use warpspec_sema::plan::{CfgTarget, ConfigError, ConfigFault};
 use warpspec_sema::resolve::{DefScope, Occurrence, ReferenceError, References, Target};
 use warpspec_sema::scopes::{StartupOrder, StartupTurn};
 use warpspec_syntax::cfg;
-use warpspec_syntax::lower::{self, Ast, Def, Module, QualifiedName};
+use warpspec_syntax::lower::{self, Ast, Def, Module, QualifiedName, SiteId};
 use warpspec_syntax::resolved::DeclKey;
 
 use crate::check::Stop;
@@ -139,18 +139,33 @@ struct CfgFaults {
     constants: HashMap<ConstId, String>,
 }
 
-/// A definition left out of the namespace, where another took its name
-struct Dropped {
-    /// The module holding it, by its place among the loaded ones
+/// A definition one of the loaded modules holds under some name
+struct Holding {
+    /// The module, by its place among the loaded ones
     home: usize,
-    def: Arc<Def>,
     /// The module and name it was written as
     origin: (String, String),
-    /// Whether the definition that took its name computes what this one does wherever the cfg
-    /// puts nothing in its place
-    same_as_written: bool,
-    /// Where TLC's startup reaches it, none where startup leaves each use to compute it
-    turn: Option<StartupTurn>,
+    /// What is loaded for it
+    op: OpId,
+    /// Whether the first definition loaded under the name computes what this one does wherever
+    /// the cfg puts nothing in its place
+    as_first: bool,
+}
+
+/// The declaration a loaded definition stands for, and the scope that gives it its bodies
+struct Declared {
+    module: String,
+    name: String,
+    key: Option<DeclKey>,
+}
+
+impl Holding {
+    /// The definition any of `held` may be read as, where no use can tell which
+    fn agreed<'h>(mut held: impl Iterator<Item = &'h Holding>) -> Option<OpId> {
+        let first = held.next()?;
+        held.all(|h| h.op == first.op || (h.as_first && first.as_first))
+            .then_some(first.op)
+    }
 }
 
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
@@ -174,27 +189,26 @@ struct Loader<'a> {
     scopes: Vec<DefScope>,
     index: HashMap<String, OpId>,
     /// Why a use of each name that several distinct definitions share is refused, unless the
-    /// binding pass finds that it reads the loaded one ([`Self::kept`])
+    /// binding pass finds which it reads ([`Self::implementation`])
     ambiguous: HashMap<String, String>,
-    /// Each loaded definition whose name another already took. [`Self::kept`] never gives one
-    /// for a use that reads it, and startup never computes any ([`Self::check_dropped`])
-    dropped: Vec<Dropped>,
-    /// The declarations the loaded definitions stand for so far
-    declared: HashSet<DeclKey>,
-    /// Where TLC's startup reaches each definition, none where startup leaves each use to
-    /// compute it
+    /// What the loaded modules hold under each name, in load order
+    held: HashMap<String, Vec<Holding>>,
+    /// The definition loaded for each declaration a module's own text can name
+    declared: HashMap<DeclKey, OpId>,
+    /// The declaration each definition is loaded for, none for one SANY makes no declaration of
+    declarations: Vec<Option<DeclKey>>,
+    /// Where TLC's startup reaches each definition, by the declarations it is loaded for
     turns: Vec<Option<StartupTurn>>,
     /// The declarations TLC's startup reaches
     startup_order: StartupOrder,
     /// The names whose evaluation prints, sets a register, draws or reaches the world outside
     /// the check
     effectful_names: HashSet<String>,
-    /// The uncached invocation of each such constant startup computes, which the uses of a
-    /// declaration startup never reaches read in its place
+    /// The uncached invocation of each copy startup computes for its own module alone, which the
+    /// texts copied with it read, as TLC points them at the definition it never computed
     at_use: HashMap<OpId, OpId>,
-    /// Each name with the module and name another definition of it was written as that no use
-    /// can tell from the loaded one
-    alike: HashSet<(String, (String, String))>,
+    /// The definition each occurrence of an [ambiguous](Self::ambiguous) name reads
+    shared: HashMap<SiteId, OpId>,
     vars: HashMap<String, u32>,
     var_names: Vec<String>,
     /// The plan's values by their ids, then each table's function, by the same ids as the
@@ -215,8 +229,6 @@ struct Loader<'a> {
     /// Each loaded definition that reads another definition of a name than the loaded one, with
     /// the name. One namespace cannot hold both, so a use of it is refused
     unloaded: HashMap<OpId, String>,
-    /// What each definition `dropped` holds reads, none where the binding pass cannot tell
-    dropped_references: Vec<Option<References>>,
     /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
     /// name the spec does not define may be
     proof: bool,
@@ -288,13 +300,14 @@ impl<'a> Loader<'a> {
             scopes: Vec::new(),
             index: HashMap::new(),
             ambiguous: HashMap::new(),
-            dropped: Vec::new(),
-            declared: HashSet::new(),
+            held: HashMap::new(),
+            declared: HashMap::new(),
+            declarations: Vec::new(),
             turns: Vec::new(),
             startup_order,
             effectful_names: HashSet::new(),
             at_use: HashMap::new(),
-            alike: HashSet::new(),
+            shared: HashMap::new(),
             vars: HashMap::new(),
             var_names: Vec::new(),
             const_table: Vec::new(),
@@ -305,7 +318,6 @@ impl<'a> Loader<'a> {
             skipped,
             references: References::default(),
             unloaded: HashMap::new(),
-            dropped_references: Vec::new(),
             proof: false,
             substitutions: HashSet::new(),
             standard,
@@ -321,16 +333,16 @@ impl<'a> Loader<'a> {
             parsed: HashMap::new(),
         };
         let replaced = bindings.replacements();
-        l.effectful_names =
-            effects::names_reaching(modules, &l.standard.library, &replaced, |bi| {
-                effects::is_effect_bi(bi) || effects::is_draw_bi(bi)
-            })
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
+        let reaching = |leaf: &dyn Fn(&BuiltinId) -> bool| {
+            effects::names_reaching(modules, &l.standard.library, &replaced, leaf)
+        };
+        let effect = |bi: &BuiltinId| effects::is_effect_bi(bi) || effects::is_draw_bi(bi);
+        let effectful = reaching(&effect);
+        let shown = reaching(&|bi| effect(bi) || effects::makes_strings_bi(bi, &l.interner));
+        let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, shown, |n| {
             bindings.cfg_use(n)
         });
+        l.effectful_names = effectful.into_iter().map(str::to_owned).collect();
         if let Some(d) = modules
             .iter()
             .flat_map(|m| &m.defs)
@@ -345,65 +357,56 @@ impl<'a> Loader<'a> {
             for declaration in declarations {
                 let is_copy = declaration.is_copy();
                 let (d, origin) = (declaration.def, declaration.origin);
-                let key = l.declaration(m, d, &origin);
-                let turn = key.and_then(|key| l.startup_order.turn(key));
-                l.declared.extend(key);
-                match declaration.place {
-                    Place::Again(Repeat::SameMeaning) => {
-                        let loaded = l.index[&d.name].index();
-                        l.turns[loaded] = [l.turns[loaded], turn].into_iter().flatten().min();
-                        l.alike.insert((d.name.clone(), origin));
-                    }
-                    Place::Again(Repeat::SameValue) => l.dropped.push(Dropped {
-                        home: mi,
-                        def: d.clone(),
-                        origin,
-                        same_as_written: true,
-                        turn,
-                    }),
-                    // a LOCAL definition may share its name with another module's, and each
-                    // module reads its own, which one namespace cannot tell apart
+                let declared = l.declaration(m, d, &origin);
+                let (op, as_first) = match &declaration.place {
+                    Place::Again(Repeat::SameMeaning) => (Some(l.index[&d.name]), true),
+                    // each module reads its own, which the name alone does not tell apart
                     Place::Again(Repeat::Distinct(why)) => {
                         l.ambiguous
                             .entry(d.name.clone())
                             .or_insert_with(|| why.refusal(&d.name));
-                        l.dropped.push(Dropped {
-                            home: mi,
-                            def: d.clone(),
-                            origin,
-                            same_as_written: why == Difference::Binding,
-                            turn,
-                        });
+                        (None, *why == Difference::Binding)
                     }
-                    Place::First => {
-                        let id = OpId::from_index(l.defs.len());
-                        // the bodies SANY's scope of the loading module gives the definition
-                        let (scope, name) = match l.renamed.get(&d.name) {
-                            Some((owner, x)) => (owner.as_str(), x.as_str()),
-                            None => (m.name.as_str(), d.name.as_str()),
-                        };
-                        let r = bindings.plan.lookup(LookupSite::Occurrence {
-                            module: scope,
-                            name,
-                        });
-                        let rebound = match r.source {
-                            Source::Declaration(_) => true,
-                            Source::Body(b) => {
-                                bindings.plan.bodies().at(b).source() != BodySource::Java
-                            }
-                            Source::Builtin | Source::Written | Source::Nothing => false,
-                        };
-                        if rebound {
-                            l.rebound.insert(id, r);
+                    Place::First => (None, true),
+                };
+                let op = op.unwrap_or_else(|| {
+                    let id = OpId::from_index(l.defs.len());
+                    // the bodies SANY's scope of the module holding the declaration gives it
+                    let r = bindings.plan.lookup(LookupSite::Occurrence {
+                        module: &declared.module,
+                        name: &declared.name,
+                    });
+                    let rebound = match r.source {
+                        Source::Declaration(_) => true,
+                        Source::Body(b) => {
+                            bindings.plan.bodies().at(b).source() != BodySource::Java
                         }
-                        l.index.insert(d.name.clone(), id);
-                        l.defs.push(d.clone());
-                        l.origins.push(origin);
-                        l.copied.push(is_copy);
-                        l.homes.push(Some(mi));
-                        l.turns.push(turn);
+                        Source::Builtin | Source::Written | Source::Nothing => false,
+                    };
+                    if rebound {
+                        l.rebound.insert(id, r);
                     }
+                    l.index.entry(d.name.clone()).or_insert(id);
+                    l.defs.push(d.clone());
+                    l.origins.push(origin.clone());
+                    l.copied.push(is_copy);
+                    l.homes.push(Some(mi));
+                    l.declarations.push(None);
+                    l.turns.push(None);
+                    id
+                });
+                if let Some(key) = declared.key {
+                    l.declared.insert(key, op);
+                    l.declarations[op.index()].get_or_insert(key);
+                    let turns = [l.turns[op.index()], l.startup_order.turn(key)];
+                    l.turns[op.index()] = turns.into_iter().flatten().min();
                 }
+                l.held.entry(d.name.clone()).or_default().push(Holding {
+                    home: mi,
+                    origin,
+                    op,
+                    as_first,
+                });
             }
             for v in &m.variables {
                 if !l.vars.contains_key(v) {
@@ -429,25 +432,37 @@ impl<'a> Loader<'a> {
     }
 
     /// The declaration of `d`, which module `m` holds and was written as `origin`, that no
-    /// definition before it stands for: the one SANY's scope of `m` selects, or the one an
-    /// INSTANCE copied where that scope leaves the copy out, as it does a LOCAL definition's or
-    /// one whose name `m` had already
-    fn declaration(&self, m: &Module, d: &Def, origin: &(String, String)) -> Option<DeclKey> {
-        let selected = match self.renamed.get(&d.name) {
-            Some((owner, x)) => self.plan.symbol(owner, x),
-            None => self.plan.symbol(&m.name, &d.name),
+    /// definition is loaded for yet: the one SANY's scope of `m` selects, or the one an INSTANCE
+    /// copied where that scope leaves the copy out, as it does a LOCAL definition's or one whose
+    /// name `m` had already
+    fn declaration(&self, m: &Module, d: &Def, origin: &(String, String)) -> Declared {
+        let (scope, name) = match self.renamed.get(&d.name) {
+            Some((owner, x)) => (owner.as_str(), x.as_str()),
+            None => (m.name.as_str(), d.name.as_str()),
         };
-        let copied = (d.origin.as_ref()).and_then(|from| match &from.copied_by {
-            Some(by) if *by != m.name => self.plan.symbol(by, &d.name),
-            Some(_) | None => self.plan.symbol(&from.module, &from.name),
+        let own = self.plan.symbol(scope, name);
+        let copied = (d.origin.as_ref()).map(|from| match &from.copied_by {
+            Some(by) if *by != m.name => (by.as_str(), name),
+            Some(_) | None => (from.module.as_str(), from.name.as_str()),
         });
         let free = |s: &&SanySymbol| {
             s.written() == Some((origin.0.as_str(), origin.1.as_str()))
-                && !self.declared.contains(&s.key())
+                && !self.declared.contains_key(&s.key())
         };
-        (selected.into_iter().chain(copied))
-            .find(free)
-            .map(SanySymbol::key)
+        let selected = own.filter(free);
+        let source = copied
+            .filter(|_| selected.is_none())
+            .and_then(|(by, x)| Some((by, x, self.plan.symbol(by, x).filter(free)?)));
+        let (module, name, key) = match (own, source) {
+            (Some(_), Some((by, x, s))) => (by, x, Some(s.key())),
+            (None, Some((_, _, s))) => (scope, name, Some(s.key())),
+            (_, None) => (scope, name, selected.map(SanySymbol::key)),
+        };
+        Declared {
+            module: module.to_owned(),
+            name: name.to_owned(),
+            key,
+        }
     }
 
     /// The value `v` writes, as TLC keeps it for `holder`
@@ -520,11 +535,8 @@ impl<'a> Loader<'a> {
     fn own_definition(&self, key: DeclKey, n: &str) -> L<OpId> {
         let name = bindings::lowered(n);
         let written = self.plan.declaration(key).written();
-        let kept = written.and_then(|(m, x)| self.kept(name, m, x));
-        if let Some(why) = self.ambiguous.get(name)
-            && kept.is_none()
-        {
-            return Err(unsupported(why.clone()));
+        if let Some(why) = self.ambiguous.get(name) {
+            return (self.implementation(name, key, None)).ok_or_else(|| unsupported(why.clone()));
         }
         self.index
             .get(name)
@@ -675,20 +687,20 @@ impl<'a> Loader<'a> {
         false
     }
 
-    /// Whether startup computes the constant `id`, and a use of its name may still read a
-    /// declaration startup never reaches, which computes it again and shows it
+    /// Whether startup computes the constant `id` for the module whose INSTANCE copied it, and
+    /// not for the texts copied with it, which each compute it again and show it
     fn read_past_startup(&self, id: OpId) -> bool {
         let d = &self.defs[id.index()];
-        let source = || {
-            let from = d.origin.as_ref()?;
-            self.plan.symbol(&from.module, &from.name)
-        };
-        d.params.is_empty()
+        let constant = self.declarations[id.index()]
+            .and_then(|key| self.plan.declaration(key).level())
+            == Some(warpspec_syntax::resolved::Level::Constant);
+        let source =
+            (d.origin.as_ref()).and_then(|from| self.plan.symbol(&from.module, &from.name));
+        constant
+            && d.params.is_empty()
             && self.turns[id.index()].is_some()
-            && self.sany_level(id.index()) == 0
             && self.effectful_names.contains(&d.name)
-            && (source().is_some_and(|s| self.startup_order.turn(s.key()).is_none())
-                || (self.dropped.iter()).any(|x| x.def.name == d.name && x.turn.is_none()))
+            && source.is_some_and(|s| self.startup_order.turn(s.key()).is_none())
     }
 
     /// Pushes the uncached invocation of the definition `of`, a copy of its tree under its
@@ -710,6 +722,7 @@ impl<'a> Loader<'a> {
         self.origins.push(origin);
         self.copied.push(false);
         self.homes.push(None);
+        self.declarations.push(None);
         self.turns.push(None);
         let scope = self.scopes[of.index()].clone();
         self.scopes.push(scope);
@@ -724,6 +737,7 @@ impl<'a> Loader<'a> {
         self.origins.push(self.origins[source].clone());
         self.copied.push(false);
         self.homes.push(None);
+        self.declarations.push(None);
         self.turns.push(None);
         self.scopes.push(self.scopes[source].clone());
         id

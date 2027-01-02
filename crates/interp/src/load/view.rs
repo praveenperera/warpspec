@@ -69,7 +69,7 @@ struct Reads<'a, 'l> {
 }
 
 impl<'a> Reads<'a, '_> {
-    fn name(&mut self, n: &'a str, scope: &Scope<'a>) {
+    fn name(&mut self, n: &'a lower::Name, scope: &Scope<'a>) {
         let mut at = scope;
         while let Some(b) = at {
             if b.name == n {
@@ -83,15 +83,14 @@ impl<'a> Reads<'a, '_> {
             }
             at = &b.up;
         }
-        if let Some(v) = self.loader.vars.get(n) {
+        if let Some(v) = self.loader.vars.get(n.as_str()) {
             self.variables.insert(*v);
-        } else if self.constants.contains(n) {
+        } else if self.constants.contains(n.as_str()) {
             self.found_constants.insert(n);
-        } else if let Some(id) = self.loader.index.get(n) {
-            let d = &self.loader.defs[id.index()];
-            if self.seen.insert(&raw const d.body) {
-                self.visit(&d.body, &values(&None, &d.params));
-            }
+        } else if let Ok(Some((_, d))) = self.loader.site_def(n)
+            && self.seen.insert(&raw const d.body)
+        {
+            self.visit(&d.body, &values(&None, &d.params));
         }
     }
 
@@ -104,9 +103,9 @@ impl<'a> Reads<'a, '_> {
 
     fn visit(&mut self, a: &'a Ast, scope: &Scope<'a>) {
         match a {
-            Ast::Ident(n) => self.name(n.as_str(), scope),
+            Ast::Ident(n) => self.name(n, scope),
             Ast::Apply(n, args) => {
-                self.name(n.as_str(), scope);
+                self.name(n, scope);
                 for x in args {
                     self.visit(x, scope);
                 }

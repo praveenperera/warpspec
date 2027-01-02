@@ -28,6 +28,9 @@ impl Loader<'_> {
         let Some(home) = self.homes[id].filter(|_| d.params.is_empty()) else {
             return 0;
         };
+        if let Some(key) = self.declarations[id] {
+            return (self.plan.declaration(key).level()).map_or(0, |level| level as u8);
+        }
         let module = &self.modules[home].name;
         let name = match self.renamed.get(&d.name) {
             Some((_, x)) => x,

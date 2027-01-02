@@ -80,9 +80,9 @@ impl<'a> Loader<'a> {
         written.dedup();
         let mut copy_ids: HashSet<OpId> = HashSet::new();
         for w in written {
-            let name = bindings::lowered(plan.written().get(w).name());
-            let ordinary = *orig_index
-                .get(name)
+            let (name, key) = (plan.written().get(w).name(), plan.written().get(w).key());
+            let ordinary = self
+                .implementation(bindings::lowered(name), key, None)
                 .ok_or_else(|| unsupported(format!("missing definition of {name}")))?;
             let invocation = self.push_invocation(ordinary);
             copy_ids.insert(invocation);
@@ -354,9 +354,7 @@ impl<'a> Loader<'a> {
                     {
                         return None;
                     }
-                    let &app_id =
-                        self.index
-                            .get(&format!("{}{}", owner.name, lower::FUNCTION_APP))?;
+                    let app_id = self.application(OpId::from_index(owner_id))?;
                     let app = &self.defs[app_id.index()];
                     if app.params.len() != 1 {
                         return None;
@@ -393,6 +391,7 @@ impl<'a> Loader<'a> {
             let bound = bindings.references(&self, &orig_index)?;
             if bound.misread.is_empty() {
                 self.unloaded = bound.unloaded;
+                self.shared = bound.shared;
                 break bound.references;
             }
             (self.ambiguous).extend(bound.misread.into_iter().map(|n| {
@@ -400,7 +399,6 @@ impl<'a> Loader<'a> {
                 (n, why)
             }));
         };
-        self.dropped_references = bindings.dropped_references(&self, &orig_index);
         PassedOperators::rewrite(&mut self)?;
         let const_names = self.const_names();
         let (fresh_scopes, specials) = self.fresh_scopes();
