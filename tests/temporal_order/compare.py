@@ -33,10 +33,11 @@ import tempfile
 
 SEED = 20270102
 
+# The engines without flags choose their own and start from an empty cache
 ENGINES = {
-    "interp": (["--cpu-backend", "interp"], {}),
+    "interp": (["--cpu", "--cpu-backend", "interp"], {}),
     "default": ([], {}),
-    "jit": (["--cpu-backend", "jit"], {}),
+    "jit": (["--cpu", "--cpu-backend", "jit"], {}),
     "handoff": ([], {"WARPSPEC_TIER0_MAX_STATES": "1"}),
 }
 
@@ -188,6 +189,30 @@ def generate(count):
     return out
 
 
+def generate_hidden(count, start):
+    """Specs in which a true operand can hide an error in a later one."""
+    rng = random.Random(SEED + 1)
+    out = []
+    while len(out) < count:
+        k = rng.randrange(3)
+        g = Gen(rng, 0.0)
+        fault = rng.choice([f"(1 \\div (x - {k}) # 1)", f"(1 \\div (x - {k}) = 1)",
+                            f"(<<1, 2, 3>>[IF x = {k} THEN 0 ELSE 1] # 2)"])
+        stepped = f"(1 \\div (x' - {k}) # 1)"
+        guard = rng.choice([f"<>[](x # {k})", f"<>[](x < {k})", f"~[]<>(x = {k})",
+                            f"<>[][x' # {k}]_x", f"(<>[](x # {k}) /\\ <>[](x < 5))"])
+        hidden = rng.choice([f"<>[]{fault}", f"<>[]{fault}", f"<>[][~{stepped}]_x",
+                             f"~[]<>{fault}", f"(<>[]{fault} \\/ <>(x = 5))"])
+        props = [guard, hidden]
+        if rng.random() < 0.5:
+            props.append(g.formula())
+        orders = [(0, 1), (1, 0)] if len(props) == 2 else [(0, 1, 2), (2, 0, 1), (1, 2, 0)]
+        m, fair = rng.choice(MODELS[:4]), fairness(rng, rng.choice(["none", "wf", "sf", "part"]))
+        for order in orders[:count - len(out)]:
+            out.append(spec(start + len(out), m, fair, props, order))
+    return out
+
+
 def names_of(line):
     m = re.match(r"Invariant (.+) is violated", line)
     if m:
@@ -293,7 +318,14 @@ def run_ws(binary, engine, d, name, cache, text=True):
     for k in [k for k in env if k.startswith("WARPSPEC_TIER0")]:
         del env[k]
     env.update(extra)
-    base = [binary, "check", f"{name}.tla", "--cpu", "--threads", "1", "--cache-dir", cache] + flags
+    if flags:
+        return run_check(binary, flags, env, d, name, cache, text)
+    with tempfile.TemporaryDirectory() as cold:
+        return run_check(binary, flags, env, d, name, cold, text)
+
+
+def run_check(binary, flags, env, d, name, cache, text):
+    base = [binary, "check", f"{name}.tla", "--threads", "1", "--cache-dir", cache] + flags
     code, out, err = run(base + ["--json"], d, env)
     try:
         v = json.loads(out)
@@ -434,6 +466,8 @@ def main():
     ap.add_argument("--before")
     ap.add_argument("--out", required=True)
     ap.add_argument("--count", type=int, default=600)
+    ap.add_argument("--hidden", type=int, default=100,
+                    help="further specs where an operand can hide an error")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--engines", default=",".join(ENGINES))
     ap.add_argument("--ties", type=int, default=12, help="other -fp values tried for a tie")
@@ -442,7 +476,7 @@ def main():
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
     engines = a.engines.split(",")
-    cases = generate(a.count)
+    cases = generate(a.count) + generate_hidden(a.hidden, a.count)
     if a.only:
         cases = [c for c in cases if c["name"] in a.only.split(",")]
 
@@ -483,7 +517,7 @@ def main():
         for e in engines:
             b = None
             if a.before:
-                b = cached(os.path.join(d, f"before-{e}.json"), key + a.before,
+                b = cached(os.path.join(d, f"before-{e}.json"), key + a.before + repr(ENGINES[e]) ,
                            lambda: run_ws(os.path.abspath(a.before), e, d, c["name"],
                                           os.path.join(out, "cache-before")))
                 if "errors" in b:
