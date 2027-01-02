@@ -32,10 +32,9 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Model(m.clone()))
             }
-            (JavaNative::TlcModelValue, [v]) => Err(Value::module_fault(
-                v,
-                format!("TLCModelValue of a non-string {v}"),
-            )),
+            (JavaNative::TlcModelValue, [v]) => Err(v.module_fault(self.budget(), |v| {
+                format!("TLCModelValue of a non-string {v}")
+            })),
             // a key that names no register, a negative index included, gives the default
             (JavaNative::TlcGetOrDefault, [k, default]) => {
                 let Some(r) = Register::of(k) else {

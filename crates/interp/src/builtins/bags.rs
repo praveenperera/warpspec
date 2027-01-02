@@ -55,7 +55,7 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let name = "FoldBag";
         let Some(entries) = bag.graph(budget)? else {
-            return Err(arg_error("third", name, "bag", bag));
+            return Err(arg_error("third", name, "bag", bag, budget));
         };
         // TLC's FoldBag walks the bag's domain in construction order (e.g. `(2 :> 1) @@ (1 :> 1)`
         // visits 2 before 1). A multi-key bag whose order is uncertain is therefore only
@@ -86,12 +86,11 @@ impl<'p> Machine<'p> {
             let Value::Int(count @ 1..) = mult else {
                 // FoldBag prints the count, then the key and count together
                 value::check_diagnostic(&mult)?;
-                return Err(Value::module_fault(
-                    &k,
+                return Err(k.module_fault(budget, |k| {
                     format!(
                         "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                    ),
-                ));
+                    )
+                }));
             };
             for _ in 0..count {
                 budget.tick()?;

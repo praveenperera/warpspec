@@ -337,9 +337,8 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Value::module_fault(
-            &ce,
-            format!("ToTrace: {ce} is not a TLC CounterExample"),
-        ))
+        Err(ce.module_fault(self.budget(), |ce| {
+            format!("ToTrace: {ce} is not a TLC CounterExample")
+        }))
     }
 }

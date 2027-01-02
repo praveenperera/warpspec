@@ -63,10 +63,15 @@ fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
 
 impl Value {
     /// The module error TLC raises about this argument, or the error printing the argument
-    /// raises first, as Java prints the argument before it throws
-    pub fn module_fault(&self, message: impl Into<String>) -> Fault {
-        match check_diagnostic(self) {
-            Ok(()) => Fault::module(message),
+    /// raises first, as Java prints the argument before it throws. `message` is given its text,
+    /// which the evaluator writes where the argument holds a filter or a function kept unbuilt
+    pub fn module_fault(&self, budget: Budget<'_>, message: impl FnOnce(&str) -> String) -> Fault {
+        let text = match self.has_opaque_lazy() {
+            true => self.argument_text(budget),
+            false => check_diagnostic(self).map(|()| self.to_string()),
+        };
+        match text {
+            Ok(text) => Fault::module(message(&text)),
             Err(fault) => fault,
         }
     }

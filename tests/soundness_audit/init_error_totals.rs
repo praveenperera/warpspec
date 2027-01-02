@@ -27,7 +27,7 @@ fn module(set: &str, inv: &str, named: bool) -> String {
         false => (String::new(), set),
     };
     format!(
-        "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\n{definition}\
+        "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\n{definition}\
          Init == x \\in {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
     )
 }
@@ -208,4 +208,15 @@ fn a_closure_over_no_set_raises_with_no_source() {
         &format!("{{9}} = {filter}"),
         (1, 3),
     );
+}
+
+/// A Java method prints an argument it refuses, a filter it cannot list as written, and
+/// `ToString` fails listing it. The check stopped on each
+#[test]
+fn a_java_method_refusing_an_unlisted_filter_stops_the_count() {
+    let filter = r"{i \in x : i = 1}";
+    stays("a length", "1..3", &format!("Len({filter}) = 1"), (1, 1));
+    let text = format!(r#"ToString(<<{filter}>>) = "a""#);
+    stays("its text", "1..3", &text, (1, 1));
+    stays("its print", "1..3", &format!("PrintT({filter})"), (1, 1));
 }

@@ -11,7 +11,7 @@ use warpspec_tlc_value::{RecordForm, fun_sorted};
 use super::arg_error;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Draws, Env, Machine, Queue, Register, Shared, Stage};
-use crate::value::{self, Dom, Lazy, Value};
+use crate::value::{Dom, Lazy, Value};
 
 /// TLC's `Assert`, whose Java holds only on TRUE: any other value, a non-Boolean one included,
 /// fails it
@@ -35,18 +35,9 @@ impl<'p> Machine<'p> {
     /// The text `Print` and `PrintT` give `x`
     pub(super) fn print_operand(&self, x: &Value) -> R<String> {
         let opaque = x.has_opaque_lazy();
-        if opaque {
-            let mut filter = false;
-            value::visit_lazy_values(x, &mut |l| filter |= matches!(**l, Lazy::Filter(_)));
-            if filter {
-                return Err(Fault::unsupported(
-                    "printing a lazy filter whose TLA+ text is not preserved",
-                ));
-            }
-        }
         // tuple and record members are copied, but a set shares its members.
         // materializing a function while printing affects only the handle the copy holds
-        x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
+        x.with_print_copy(self.budget(), |x, b| match x.unchecked_text(b) {
             Err(Fault::Unsupported(_))
                 if !opaque && !self.expired() && self.limits.memory.stopped().is_none() =>
             {
@@ -123,6 +114,7 @@ impl<'p> Machine<'p> {
                 "TLCSet",
                 "nonnegative integer or string",
                 &v,
+                self.budget(),
             )),
         }
     }

@@ -37,7 +37,7 @@ use warpspec_value::integer::Division;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Env, Machine, Provenance, Register};
 use crate::java::Taken;
-use crate::value::{Dom, Items, Lazy, Value};
+use crate::value::{Budget, Dom, Items, Lazy, Value};
 
 pub(crate) use sets::{Keeps, subset_of};
 
@@ -51,11 +51,10 @@ fn in_module(fault: Fault) -> Fault {
 
 /// TLC's `EvalException` for an override's argument of the wrong kind
 /// (`EC.TLC_MODULE_ARGUMENT_ERROR`)
-fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
-    Value::module_fault(
-        v,
-        format!("The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"),
-    )
+fn arg_error(which: &str, name: &str, kind: &str, v: &Value, budget: Budget<'_>) -> Fault {
+    v.module_fault(budget, |text| {
+        format!("The {which} argument of {name} should be a {kind}, but instead it is:\n{text}")
+    })
 }
 
 /// The set TLC holds unlisted as `set`
@@ -215,7 +214,7 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::ToString => {
                 let text = ev(0)?
-                    .to_tla_string(self.budget())
+                    .unchecked_text(self.budget())
                     .map_err(|f| self.leaves_method(f))?;
                 Ok(Value::Str(self.prog.interner.atom(&text)))
             }

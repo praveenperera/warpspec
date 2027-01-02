@@ -146,7 +146,7 @@ fn diagnostics_distinguish_set_operators_and_opaque_values() {
     let outer = lazy(Lazy::cup(lazy(Lazy::Subset(a.clone())), singleton(b)));
     let union = lazy(Lazy::Union(outer));
     assert!(matches!(
-        Value::module_fault(&union, "set"),
+        Value::module_fault(&union, B, |_| "set".into()),
         Fault::Eval(_) | Fault::Method(_) | Fault::Sourced(_)
     ));
     let bad = Value::enumeration(vec![Value::Int(1), Value::Bool(true)], B).unwrap();
@@ -156,7 +156,7 @@ fn diagnostics_distinguish_set_operators_and_opaque_values() {
         Origin::Filter(bad, Listed::default()),
     );
     assert!(matches!(
-        Value::module_fault(&filtered, "filter"),
+        Value::module_fault(&filtered, B, |_| "filter".into()),
         Fault::Eval(_)
     ));
     for value in [
@@ -164,7 +164,7 @@ fn diagnostics_distinguish_set_operators_and_opaque_values() {
         lazy(Lazy::Filter(LazyFilterId(0))),
     ] {
         let tuple = Value::tuple(B.items(vec![value]).unwrap());
-        assert!(Value::module_fault(&tuple, "sequence").is_refusal());
+        assert!(Value::module_fault(&tuple, B, |_| "sequence".into()).is_refusal());
     }
 }
 
@@ -267,7 +267,10 @@ fn module_diagnostics_force_the_nested_set_they_print() {
     ] {
         let tuple = Value::tuple(B.items(vec![Value::Lazy(LazySet::new(set))]).unwrap());
         assert!(
-            matches!(Value::module_fault(&tuple, "range"), Fault::Eval(_)),
+            matches!(
+                Value::module_fault(&tuple, B, |_| "range".into()),
+                Fault::Eval(_)
+            ),
             "{tuple}"
         );
     }
@@ -277,7 +280,7 @@ fn module_diagnostics_force_the_nested_set_they_print() {
         FilterFailure::new(TlcError::Module("division".into())),
     )));
     assert!(matches!(
-        Value::module_fault(&filter, "range"),
+        Value::module_fault(&filter, B, |_| "range".into()),
         Fault::Module(_)
     ));
 }

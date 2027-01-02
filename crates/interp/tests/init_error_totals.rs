@@ -788,6 +788,19 @@ fn a_filter_over_no_set_fails_only_where_it_is_listed() {
         ] {
             stays(&format!("{inv} of {kind}"), set, inv, (1, 1));
         }
+        // a Java method refuses the filter and prints it as written, or fails listing it
+        for inv in [
+            r"Len({i \in x : i = 1}) = 1",
+            r"Head({i \in x : i = 1}) = 1",
+            r"Append({i \in x : i = 1}, 1) = 1",
+            r"Len([a |-> {i \in x : i = 1}]) = 1",
+            r#"ToString({i \in x : i = 1}) = "a""#,
+            r#"ToString(<<{i \in x : i = 1}>>) = "a""#,
+            r"PrintT({i \in x : i = 1})",
+            r"[{i \in x : i = 1} EXCEPT ![1] = 2] = 1",
+        ] {
+            stays(&format!("{inv} of {kind}"), set, inv, (1, 1));
+        }
         // the error leaves through the other operand, a set the pass builds each time
         for inv in [
             r"{9} = {i \in x : i = 1}",

@@ -249,15 +249,20 @@ impl<'p> Machine<'p> {
                     ))
                 }
                 Entry::Sequence | Entry::Nonempty => {
-                    arg_error("second", signature.operator, "operator", &value)
+                    arg_error(
+                        "second",
+                        signature.operator,
+                        "operator",
+                        &value,
+                        self.budget(),
+                    )
                 }
-                Entry::Bag => Value::module_fault(
-                    &value,
+                Entry::Bag => value.module_fault(self.budget(), |value| {
                     format!(
                         "The first argument of {} should be an operator, but instead it is:\n{value}",
                         signature.operator
-                    ),
-                ),
+                    )
+                }),
             });
         }
         assert!(ops.next().is_none());

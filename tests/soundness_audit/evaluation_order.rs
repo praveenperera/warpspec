@@ -978,7 +978,7 @@ crate::support::case_tests! {
 crate::support::case_tests! {
     opaque_diagnostics, normalized_members;
     nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 75, Decline::Incomparable),
-    filter => (r"Len({y \in UNION {Nat} : y = 1})", 1),
+    filter => (r"Len({y \in UNION {Nat} : y = 1})", 75, Decline::InfiniteSet),
     nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 75, Decline::Incomparable),
 }
 

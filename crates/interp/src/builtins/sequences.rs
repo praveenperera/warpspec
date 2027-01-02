@@ -45,13 +45,12 @@ impl<'p> Machine<'p> {
     /// The members of `v`, which operator `op` of `Sequences` takes as a sequence
     fn sequence_of(&self, v: &Value, op: &str) -> R<Items<Value>> {
         self.sequence_argument(v, op, || {
-            Value::module_fault(
-                v,
+            v.module_fault(self.budget(), |text| {
                 format!(
-                    "Attempted to apply {op} to {} {v}, which is not a sequence",
+                    "Attempted to apply {op} to {} {text}, which is not a sequence",
                     v.describe()
-                ),
-            )
+                )
+            })
         })
     }
 
@@ -94,7 +93,7 @@ impl<'p> Machine<'p> {
                 budget.admit(s.len() as u64)?;
                 Ok(Value::Str(self.prog.interner.atom(&s)))
             }
-            (Value::Str(_), b) => Err(arg_error("second", "\\o", "a string", b)),
+            (Value::Str(_), b) => Err(arg_error("second", "\\o", "a string", b, budget)),
             (a, b) => {
                 let (xs, ys) = (self.sequence_of(a, "\\o")?, self.sequence_of(b, "\\o")?);
                 let n = xs.len().saturating_add(ys.len());
@@ -142,16 +141,21 @@ impl<'p> Machine<'p> {
         // Java converts the sequence before validating either bound
         let bound = |which, value: &Value| match value {
             Value::Int(i) => Ok(*i),
-            _ => Err(arg_error(which, "SubSeq", "an integer", value)),
+            _ => Err(arg_error(
+                which,
+                "SubSeq",
+                "an integer",
+                value,
+                self.budget(),
+            )),
         };
         let (m, n) = (bound("second", from)?, bound("third", to)?);
         let out_of = |which: &str, k: i64| {
-            Value::module_fault(
-                v,
+            v.module_fault(self.budget(), |v| {
                 format!(
                     "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
-                ),
-            )
+                )
+            })
         };
         let range = if m > n {
             0..0

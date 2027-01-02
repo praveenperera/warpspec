@@ -210,10 +210,9 @@ impl<'p> Machine<'p> {
     /// `Permutations(S)`
     pub(super) fn permutations(&self, set: &Value) -> R<Value> {
         if !tlc_enumerable(set) {
-            return Err(Value::module_fault(
-                set,
-                "Permutations expects a finite set",
-            ));
+            return Err(set.module_fault(self.budget(), |_| {
+                "Permutations expects a finite set".into()
+            }));
         }
         let members = set.members(self.budget())?;
         let n = members.len();

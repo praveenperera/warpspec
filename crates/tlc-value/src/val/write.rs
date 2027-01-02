@@ -34,6 +34,14 @@ impl Value {
         Ok(s)
     }
 
+    /// The value as `ToString`, `Print` and `PrintT` write it (`toStringUnchecked`), where the error
+    /// listing a filter raises is theirs
+    pub fn unchecked_text(&self, budget: Budget<'_>) -> R<String> {
+        let mut s = String::new();
+        self.write_as(&mut s, Writing::Unchecked(budget))?;
+        Ok(s)
+    }
+
     /// Java module diagnostics use Value.toString(), not the ToString operator
     pub fn argument_text(&self, budget: Budget<'_>) -> R<String> {
         let mut s = String::new();
@@ -46,7 +54,7 @@ impl Value {
         // keeps room for the next leaf or delimiter, admitted as it grows; a message is
         // written unadmitted, as it must not fail
         let room = |out: &mut String, n: usize| match mode {
-            Writing::Strict(budget) | Writing::Argument(budget) => {
+            Writing::Strict(budget) | Writing::Unchecked(budget) | Writing::Argument(budget) => {
                 budget.reserve_str(out, WRITE_SLACK.saturating_add(n))
             }
             Writing::Diagnostic => Ok(()),
@@ -144,13 +152,15 @@ impl Value {
             }
             Value::LazyFun(id) => match mode {
                 // `FcnLambdaValue.toString` writes the constructor where an entry fails
-                Writing::Strict(budget) | Writing::Argument(budget) => {
+                Writing::Strict(budget)
+                | Writing::Unchecked(budget)
+                | Writing::Argument(budget) => {
                     let eval = budget.lazy_eval()?;
                     match eval.fun_for_message(*id)? {
                         Some(graph) => graph.write_as(out, mode)?,
                         None => match (eval.fun_source(*id)?, mode) {
                             (Some(source), _) => out.push_str(&source),
-                            (None, Writing::Strict(_)) => {
+                            (None, Writing::Strict(_) | Writing::Unchecked(_)) => {
                                 return Err(Fault::unsupported(
                                     "text of a function with a failing entry, whose constructor is not in the spec",
                                 ));
@@ -183,9 +193,9 @@ impl Value {
                     out.push(')');
                 }
                 _ => match mode {
-                    Writing::Strict(budget) | Writing::Argument(budget) => {
-                        write_strict_lazy(out, l, budget, mode)?
-                    }
+                    Writing::Strict(budget)
+                    | Writing::Unchecked(budget)
+                    | Writing::Argument(budget) => write_strict_lazy(out, l, budget, mode)?,
                     // an unlisted set prints as written, since listing it fails and its
                     // failure prints the set
                     Writing::Diagnostic if let Some(expr) = l.subset_expression() => {
@@ -287,8 +297,10 @@ impl fmt::Debug for Value {
 /// writes the set as an expression
 #[derive(Clone, Copy)]
 enum Writing<'a> {
-    /// As `ToString`, listing under the evaluation's budget
+    /// Listing under the evaluation's budget, for the text a run keeps
     Strict(Budget<'a>),
+    /// As `ToString`, which does not swallow the error listing a filter
+    Unchecked(Budget<'a>),
     /// A module error can show a set operation whose result it cannot list
     Argument(Budget<'a>),
     Diagnostic,
@@ -408,6 +420,7 @@ fn write_received_lazy(
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
             Ok(v) => v.write_as(out, mode),
             Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => Err(f),
+            Err(f) if matches!(mode, Writing::Unchecked(_)) => Err(f),
             Err(f) => {
                 let source = match mode {
                     Writing::Argument(_) if f.is_tlc_error() => {

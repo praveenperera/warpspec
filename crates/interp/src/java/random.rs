@@ -46,10 +46,9 @@ impl<'p> Machine<'p> {
         if !warpspec_tlc_value::tlc_enumerable(s)
             || !warpspec_tlc_value::finite_val(s, self.budget())?
         {
-            return Err(Value::module_fault(
-                s,
-                format!("Expected a finite enumerable set, got {s}"),
-            ));
+            return Err(s.module_fault(self.budget(), |s| {
+                format!("Expected a finite enumerable set, got {s}")
+            }));
         }
         Ok(())
     }
@@ -60,10 +59,9 @@ impl<'p> Machine<'p> {
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
-            return Err(Value::module_fault(
-                k,
-                format!("RandomSubset of {k}, which is no integer"),
-            ));
+            return Err(k.module_fault(self.budget(), |k| {
+                format!("RandomSubset of {k}, which is no integer")
+            }));
         };
         self.random_domain(s)?;
         // RandomSubset passes negative integers to the sampler, which throws at runtime
@@ -256,10 +254,9 @@ impl<'p> Machine<'p> {
         // TLC checks both type and sign before moving to the next argument
         let natural = |arg: &Value| match arg {
             Value::Int(n @ 0..) => Ok(*n),
-            _ => Err(Value::module_fault(
-                arg,
-                format!("{op} expects a natural number, got {arg}"),
-            )),
+            _ => Err(arg.module_fault(self.budget(), |arg| {
+                format!("{op} expects a natural number, got {arg}")
+            })),
         };
         let (k, n) = (natural(k)?, natural(n)?);
         self.random_domain(s)?;
@@ -299,19 +296,17 @@ impl<'p> Machine<'p> {
         self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
-            return Err(Value::module_fault(
-                k,
-                format!("RandomSubsetSet of {k}, which is no integer"),
-            ));
+            return Err(k.module_fault(self.budget(), |k| {
+                format!("RandomSubsetSet of {k}, which is no integer")
+            }));
         };
         if *k < 0 {
             return Err(Fault::module(format!("RandomSubsetSet of {k} subsets")));
         }
         let Value::Str(ps) = p else {
-            return Err(Value::module_fault(
-                p,
-                format!("RandomSubsetSet probability {p} is not a string"),
-            ));
+            return Err(p.module_fault(self.budget(), |p| {
+                format!("RandomSubsetSet probability {p} is not a string")
+            }));
         };
         let prob: f64 = ps.as_str().trim().parse().map_err(|_| {
             Fault::module(format!(

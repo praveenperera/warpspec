@@ -56,7 +56,7 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let budget = self.budget();
         let java_tuple = |v: &Value, which: &str| {
-            self.sequence_argument(v, name, || arg_error(which, name, "sequence", v))
+            self.sequence_argument(v, name, || arg_error(which, name, "sequence", v, budget))
         };
         match (bi, vals) {
             (BuiltinId::FoldSet, [base, set]) => {
@@ -71,7 +71,7 @@ impl<'p> Machine<'p> {
             }
             (BuiltinId::FoldFunction | BuiltinId::FoldSeq, [base, fun]) => {
                 // FoldSeq's method is FoldFunction's, whose message it raises
-                java_function(fun, "third", "FoldFunction")?;
+                java_function(fun, "third", "FoldFunction", budget)?;
                 // TLC folds over the domain `getDomain` gives, normalized for a function it
                 // built and the set as written for one it holds unbuilt, which the interpreter
                 // does not keep
@@ -84,9 +84,9 @@ impl<'p> Machine<'p> {
                 self.fold_function(op, base.clone(), fun, &dom, cx)
             }
             (BuiltinId::FoldFunctionOnSet, [base, fun, set]) => {
-                java_function(fun, "third", name)?;
+                java_function(fun, "third", name, budget)?;
                 if !set.is_set() {
-                    return Err(arg_error("fourth", name, "set", set));
+                    return Err(arg_error("fourth", name, "set", set, budget));
                 }
                 let xs = java_enumerable(set, name, budget)?;
                 self.fold_function(op, base.clone(), fun, &xs, cx)
@@ -121,7 +121,7 @@ impl<'p> Machine<'p> {
             }
             (BuiltinId::Quantify, [set]) => {
                 if !set.is_set() {
-                    return Err(arg_error("first", name, "set", set));
+                    return Err(arg_error("first", name, "set", set, budget));
                 }
                 refuse_unlisted(set, name)?;
                 // Only intervals can skip toSetEnum's ordering and size checks.
@@ -160,10 +160,10 @@ impl<'p> Machine<'p> {
             (BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq, [seq, from, to]) => {
                 let xs = java_tuple(seq, "first")?;
                 let Value::Int(f) = *from else {
-                    return Err(arg_error("second", name, "natural", from));
+                    return Err(arg_error("second", name, "natural", from, budget));
                 };
                 let Value::Int(t) = *to else {
-                    return Err(arg_error("third", name, "natural", to));
+                    return Err(arg_error("third", name, "natural", to, budget));
                 };
                 if f > t {
                     return Ok(Value::Int(0));
@@ -171,12 +171,11 @@ impl<'p> Machine<'p> {
                 let len = xs.len() as i64;
                 for (which, k) in [("second", f), ("third", t)] {
                     if k < 1 || k > len {
-                        return Err(Value::module_fault(
-                            seq,
+                        return Err(seq.module_fault(budget, |seq| {
                             format!(
                                 "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
-                            ),
-                        ));
+                            )
+                        }));
                     }
                 }
                 let mut at = budget.collect(f as usize - 1..t as usize)?;
@@ -267,11 +266,11 @@ fn index(i: usize) -> R<Value> {
 }
 
 /// Checks `v`, an argument a Java override takes as a function (`FunctionValue`)
-fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
+fn java_function(v: &Value, which: &str, name: &str, budget: Budget<'_>) -> R<()> {
     if v.is_fcn() {
         Ok(())
     } else {
-        Err(arg_error(which, name, "function", v))
+        Err(arg_error(which, name, "function", v, budget))
     }
 }
 
