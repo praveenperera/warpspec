@@ -608,7 +608,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     uses: ./.github/workflows/kept-answers.yml
     with:
-      scope: release
+      scope: full
 
   # the rows at each commit that changed them. The previous release had none to compare with
   kept-answers-history:
@@ -802,7 +802,8 @@ jobs:
         run: node npm/scripts/npm.mjs publish
 
   # pull requests and pushes to master package every crate, install warpspec from the packages outside the
-  # checkout as `cargo install warpspec` would, and check a spec with it on the JIT, so a crate that leaves out a file the install needs fails here, not on the tag
+  # checkout as `cargo install warpspec` would, and check a spec with the rustc runner it
+  # builds, so a crate that leaves out a file the install needs fails here, not on the tag
   crates-smoke:
     name: Install from the packaged crates
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master' && github.event_name == 'push'

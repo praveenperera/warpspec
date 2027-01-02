@@ -1058,6 +1058,179 @@ Inv == {inv}
     }
 }
 
+/// An `ENABLED` or fairness stated in a module an `INSTANCE` copies, plain or parameterized,
+/// over variables substituted by the same argument, expressions or names alike: it primes the
+/// module's own variables, apart from each other and from what the argument reads
+fn instance_enabled(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["instance_enabled"]);
+    let limit = rng.range(1, 4);
+    let (instance, name, form) = *rng.pick(&[
+        ("I == INSTANCE Leaf WITH c <- x, d <- x", "I", "apart_plain"),
+        (
+            "P(k) == INSTANCE Leaf WITH c <- k, d <- k",
+            "P(x)",
+            "apart_parameter",
+        ),
+        (
+            "P(k) == INSTANCE Leaf WITH c <- k + 1, d <- x",
+            "P(x)",
+            "apart_expression",
+        ),
+        (
+            "P(k) == INSTANCE Leaf WITH c <- k, d <- x",
+            "P(1)",
+            "apart_constant",
+        ),
+        ("P(c, d) == INSTANCE Leaf", "P(x, x)", "apart_implicit"),
+        (
+            "c == x\nd == x\nI == INSTANCE Leaf",
+            "I",
+            "apart_implicit_plain",
+        ),
+        (
+            "P(F(_)) == INSTANCE Leaf WITH c <- F(x), d <- F(0)",
+            "P(LAMBDA v : v + 1)",
+            "apart_operator",
+        ),
+        (
+            "P(k) == INSTANCE Middle WITH w <- k",
+            "P(x)!J(x)",
+            "apart_nested",
+        ),
+    ]);
+    features.insert(form);
+    let (use_of, place) = *rng.pick(&[
+        ("CanStep", "apart_stated"),
+        ("CanRead", "apart_unprimed_read"),
+        ("CanSame", "apart_conflict"),
+        ("ByArgument", "apart_operator_argument"),
+        ("ByLet", "apart_let_operator"),
+        ("LetPair", "apart_let_definition"),
+        ("LetClash", "apart_let_conflict"),
+        ("Again", "apart_nested_enabled"),
+    ]);
+    features.insert(place);
+    let holds = format!("{name}!{use_of}");
+    let mut fair = String::new();
+    let (next, inv, property) = match rng.below(8) {
+        0 => {
+            features.insert("apart_guard");
+            (
+                format!("x < {limit} /\\ {holds} /\\ x' = x + 1"),
+                "TRUE".to_owned(),
+                None,
+            )
+        }
+        1 => {
+            features.insert("apart_negated");
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                format!("~{holds}"),
+                None,
+            )
+        }
+        2 => {
+            features.insert("apart_let");
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                format!("LET now == {holds} IN now \\/ x # {limit}"),
+                None,
+            )
+        }
+        3 => {
+            features.insert("apart_fairness");
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                "TRUE".to_owned(),
+                Some(format!(
+                    "{name}!{}",
+                    rng.pick(&["Weak", "Strong", "Passed"])
+                )),
+            )
+        }
+        4 => {
+            features.insert("apart_specification");
+            fair = format!(" /\\ {name}!{}", rng.pick(&["Weak", "Strong", "Passed"]));
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                "TRUE".to_owned(),
+                Some(format!("<>(x = {limit})")),
+            )
+        }
+        5 => {
+            // the action is enabled, and a step that reads the one argument twice never takes it
+            features.insert("apart_step");
+            fair = " /\\ WF_x(Next)".to_owned();
+            (
+                "x' = 1 - x".to_owned(),
+                "TRUE".to_owned(),
+                Some(format!("{name}!{}", rng.pick(&["Taken", "TakenAction"]))),
+            )
+        }
+        6 => {
+            // TLC counts the action a LET defines toward the level of a conjunct it keeps whole
+            features.insert("apart_conjunct");
+            fair = format!(" /\\ ~{name}!{}", rng.pick(&["Kept", "Never"]));
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                "TRUE".to_owned(),
+                None,
+            )
+        }
+        _ => {
+            features.insert("apart_invariant");
+            (format!("x < {limit} /\\ x' = x + 1"), holds, None)
+        }
+    };
+    let (live, check) = match property {
+        Some(p) => (format!("Live == {p}\n"), "PROPERTY Live\n"),
+        None => (String::new(), ""),
+    };
+    TextSpec {
+        module: format!(
+            r#"---- MODULE {MODULE} ----
+EXTENDS Naturals
+---- MODULE Leaf ----
+VARIABLES c, d
+Step == c' = 1 /\ d' = 2
+Same == c' = 1 /\ c' = 2
+Set(v) == c' = v
+Uses(A(_)) == ENABLED (A(1) /\ c' = 2)
+CanStep == ENABLED Step
+CanRead == ENABLED (c' = c /\ d' = c + 1 /\ c < 2)
+CanSame == ENABLED Same
+ByArgument == Uses(Set)
+LetPair == LET S == Step  T == S IN ENABLED T
+LetClash == LET S == c' = 1 IN ENABLED (S /\ c' = 2)
+ByLet == LET S(v) == d' = v IN ENABLED (S(1) /\ c' = 2)
+Again == ENABLED (c' = 1 /\ ENABLED (c' = 2 /\ d' = 3) /\ d' = 2)
+Weak == WF_c(Step)
+Strong == SF_<<c, d>>(Step)
+Passed == LET F(A(_)) == WF_c(A(1) /\ d' = 2) IN F(Set)
+Two(v, w) == ENABLED (v' = 1 /\ w' = 2)
+Taken == SF_c(Two(c, d) /\ c' \in 0..1)
+TakenAction == LET E(a) == ENABLED a IN SF_c(E(Step) /\ c' \in 0..1)
+Kept == LET S == Step IN ~ENABLED S
+Never == ~ENABLED Step
+====
+---- MODULE Middle ----
+VARIABLE w
+J(j) == INSTANCE Leaf WITH c <- w, d <- j
+====
+VARIABLE x
+{instance}
+Init == x = 0
+Next == {next}
+Inv == {inv}
+Spec == Init /\ [][Next]_x{fair}
+{live}====
+"#
+        ),
+        cfg: format!("SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{check}"),
+        features,
+    }
+}
+
 /// A source wrapper and a Java fallback both have to see their configured helpers
 fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(16) == 3 {
@@ -1067,6 +1240,10 @@ fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(16) == 5 {
         rng.next_u64();
         return unchanged_boundary(rng);
+    }
+    if rng.clone().below(16) == 7 {
+        rng.next_u64();
+        return instance_enabled(rng);
     }
     match rng.below(4) {
         0 => return nested_overrides(rng),
@@ -1985,7 +2162,14 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
         ("mixed_cup", r"W \cup C"),
         ("mixed_cup_right", r"C \cup W"),
         ("mixed_cap", r"W \cap (C \cup {1})"),
+        ("mixed_cap_right", r"(C \cup {1}) \cap W"),
         ("mixed_minus", r"W \ C"),
+        ("mixed_minus_right", r"(C \cup {1}) \ W"),
+        ("mixed_filter", r"{e \in W : e > 0}"),
+        ("mixed_domain", r"DOMAIN [e \in (W \cup C) |-> 1]"),
+        ("mixed_cap_both", r"(W \cup C) \cap (C \cup W)"),
+        ("mixed_subset", "SUBSET W"),
+        ("mixed_funcset", "[C -> W]"),
         ("mixed_flatten", "UNION {W, C}"),
         ("mixed_plain", "W"),
     ]);
@@ -2003,6 +2187,18 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
         false => ("mixed_guarded", "x # 0"),
     };
     let (used, next, inv, deadlock) = *rng.pick(&[
+        (
+            "mixed_init",
+            r"k < 2 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
+            "TRUE",
+            false,
+        ),
+        (
+            "mixed_constraint",
+            r"k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
+            "TRUE",
+            false,
+        ),
         (
             "mixed_invariant",
             r"k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
@@ -2023,6 +2219,14 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
             false,
         ),
     ]);
+    let init = match used {
+        "mixed_init" => r" /\ Held",
+        _ => "",
+    };
+    let constraint = match used {
+        "mixed_constraint" => "CONSTRAINT Held\n",
+        _ => "",
+    };
     let mut spec = small_case(
         "",
         format!(
@@ -2035,11 +2239,11 @@ T == {{{b}, {c}}}
 W == {set}
 V == {value}
 Held == {guard} /\ ({test})
-Init == x \in 0..Top /\ k = 0 /\ m = 0
+Init == x \in 0..Top /\ k = 0 /\ m = 0{init}
 Next == {next}
 Inv == {inv}"
         ),
-        "CONSTANT None = None\nINVARIANT Inv\n",
+        &format!("CONSTANT None = None\nINVARIANT Inv\n{constraint}"),
         deadlock,
         made,
     );
@@ -6826,6 +7030,31 @@ mod tests {
                 "literal_sort_seq",
                 "literal_nested_instance",
                 "literal_direct_instance",
+                "instance_enabled",
+                "apart_plain",
+                "apart_parameter",
+                "apart_expression",
+                "apart_constant",
+                "apart_implicit",
+                "apart_implicit_plain",
+                "apart_operator",
+                "apart_nested",
+                "apart_stated",
+                "apart_unprimed_read",
+                "apart_conflict",
+                "apart_operator_argument",
+                "apart_let_operator",
+                "apart_let_definition",
+                "apart_let_conflict",
+                "apart_nested_enabled",
+                "apart_guard",
+                "apart_negated",
+                "apart_let",
+                "apart_fairness",
+                "apart_specification",
+                "apart_step",
+                "apart_conjunct",
+                "apart_invariant",
                 "unchanged_boundary",
                 "unchanged_instance_tuple",
                 "unchanged_instance_var",
@@ -7036,7 +7265,14 @@ mod tests {
                     "mixed_cup",
                     "mixed_cup_right",
                     "mixed_cap",
+                    "mixed_cap_right",
                     "mixed_minus",
+                    "mixed_minus_right",
+                    "mixed_filter",
+                    "mixed_domain",
+                    "mixed_cap_both",
+                    "mixed_subset",
+                    "mixed_funcset",
                     "mixed_flatten",
                     "mixed_plain",
                     "mixed_eq",
@@ -7047,6 +7283,8 @@ mod tests {
                     "mixed_superset",
                     "mixed_guarded",
                     "mixed_unguarded",
+                    "mixed_init",
+                    "mixed_constraint",
                     "mixed_invariant",
                     "mixed_deadlock",
                     "mixed_update",

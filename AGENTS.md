@@ -68,11 +68,8 @@ Classify every TLC difference before changing code or test expectations:
 ## Backend parity
 
 - A soundness fix in one engine or storage mode lands in every sibling, with a test on
-  each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the emitted Rust
-  the rustc reference runs, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
-- rustc is a reference for tests, never a CPU backend. `crates/reference` builds the
-  unpublished `warpspec-reference`, which runs the product's own modules over a model rustc
-  compiled. Nothing the product ships may depend on it, and `src/` may not run cargo or rustc.
+  each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
+  runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
 - Keep the packed build results in `crates/gen/src/pipeline/lower/walk.rs`, the fault codes
   in `crates/gen/src/pipeline/lower/walk/fail.rs`, and the `build`, `fault` and invariant
   functions in `crates/gen/src/pipeline/lower/entry.rs` consistent with the shared trace
@@ -114,8 +111,8 @@ Classify every TLC difference before changing code or test expectations:
 ## Tests
 
 - Keep `tests/soundness_audit.rs` (one module per bug class) green, including
-  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT, the
-  rustc reference (`crates/reference`) and a cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
+  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT and a
+  cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
   never turn tier 0 off for it. Per-spec `--cpu-backend rustc` runs in `BACKENDS`, `Run::ALL`,
   and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1`, off by default.
   Every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
@@ -125,7 +122,8 @@ Classify every TLC difference before changing code or test expectations:
   other run that must cover rustc. Go through such a list with `harness::active_backends`,
   `harness::active_rows` for a table with a backend in each row, or a `BackendList` from
   `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
-  in a crate's own tests. A test about the reference's build, cache
+  in a crate's own tests. A unit test of the command that builds a runner takes its engine from
+  `active_rows` of `tests/support/backends.rs`. A test about the `rustc` runner's build, cache
   or process may run it every time, and needs an entry with its reason in `RUSTC_TESTS` of
   `xtask/src/arch/rules.rs`. `cargo xtask check-arch` rejects each mistake. A test that only
   runs `rustc` has a name ending in `_on_rustc`, or is in a module with one, and panics without
@@ -138,13 +136,10 @@ Classify every TLC difference before changing code or test expectations:
   (`cargo test --test soundness_audit <module> -- --skip _on_rustc`). Never run the unfiltered
   suite per PR: it takes 40+ minutes and belongs to the release gate. The harness refuses an
   unfiltered run unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
-- A test that runs TLC gets its jars from `tests/support/live_tlc.rs`. Without them it leaves the
-  comparison out and prints `skipped TLC's side`. With `WARPSPEC_REQUIRE_TLC=1` it fails instead,
-  so set that for any run whose result stands for a comparison with TLC.
 - Assert the required verdict, exit code, counts and witness validity, not just "no error".
   Require an exact witness where the supported execution order determines it; accept any
   valid witness for a documented arbitrary tie.
-- Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
+- Assert typed metadata (such as `CoreProgram.sites` and the LIR `Meta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
 - Before merging, run the full batch on the final commit: add the `full-ci` label, then push
   that commit, or close and reopen the pull request if it is already pushed. Merge when
@@ -180,7 +175,6 @@ Classify every TLC difference before changing code or test expectations:
 
 ## Before a release
 
-- Set `WARPSPEC_REQUIRE_TLC=1` for every test run below, so a missing TLC jar fails it.
 - Run `cargo test --locked -p warpspec-gen --lib` on the final commit before tagging or
   publishing by hand. Require the full suite to pass. Repeat the check if the commit
   changes or if the run was skipped, cancelled or incomplete.

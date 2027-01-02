@@ -6,6 +6,7 @@ mod pipeline;
 
 use pipeline::Fixture;
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+use warpspec_lir::admission::Admitted;
 use warpspec_lir::{Dialect, lower_module};
 use warpspec_metal::{
     Model, Stop,
@@ -51,7 +52,8 @@ fn packed_ring_matches_tlc() {
         ),
     ] {
         let (model, _) = ring(config);
-        let out = bfs::run(&model, &Options::fixed(18, 64)).expect("compile MSL and run Metal BFS");
+        let out = bfs::run(Admitted::check(&model).unwrap(), &Options::fixed(18, 64))
+            .expect("compile MSL and run Metal BFS");
         assert_eq!(out.stop, stop, "{config}");
         assert_eq!(
             (out.totals.gen_all, out.totals.distinct, out.totals.depth),
@@ -68,13 +70,13 @@ fn packed_invariant_trace_matches_tlc() {
 
     let (model, layout) = ring("NEXT Next\nINVARIANT Small");
     assert_eq!(model.meta().invariant_names, ["Small"]);
-    let out = bfs::run(&model, &Options::fixed(18, 64)).unwrap();
+    let out = bfs::run(Admitted::check(&model).unwrap(), &Options::fixed(18, 64)).unwrap();
     assert_eq!(out.stop, Some(Stop::invariant(1)));
     assert_eq!((out.totals.gen_all, out.totals.distinct), (3, 3));
 
     // Metal stops before advancing the frontier on a failed successor; TLC includes
     // that state in the counterexample depth
-    let mut tracer = Tracer::new(&model).unwrap();
+    let mut tracer = Tracer::new(Admitted::check(&model).unwrap()).unwrap();
     let path = reconstruct(&mut tracer, Target::Invariant(1), 64).unwrap();
     assert_eq!(path.states.len(), 3);
     for (state, x) in path.states.iter().zip(0..3) {

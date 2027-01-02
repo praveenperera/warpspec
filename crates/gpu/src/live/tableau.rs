@@ -2,7 +2,7 @@
 
 use warpspec_lir::meta::{Check, LiveMeta};
 
-use crate::abi::component_words;
+use crate::abi::flag_words;
 use crate::error::LiveError;
 use crate::live::checker;
 
@@ -182,9 +182,7 @@ pub fn graph_sizes(
         for (most, (_, words)) in tableau.iter_mut().zip(TableauLayout::of(check)?.words()) {
             most.1 = most.1.max(words);
         }
-        let words = component_words(check.accept.len(), live.fair.len()).ok_or_else(|| {
-            LiveError::TooLarge("component flags exceed the device bit index range".into())
-        })?;
+        let words = flag_words(check.accept.len(), live.fair.len())?;
         fw_max = fw_max.max(u64::from(words));
     }
     let total_edges = cap_states.checked_add(edges);

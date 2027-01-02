@@ -45,27 +45,25 @@ mod view;
 mod walk;
 mod weight;
 
-use std::cell::RefCell;
-
 use entry::{batch_fits, fingerprints, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
 use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
 };
 use runtime::{RuntimePlan, rt_start, runtime_plan};
-use warpspec_abi::FaultKind;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
-use warpspec_lir::ir::{InitReplay, Int, Pass, TrapPlaces, Ty};
+use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedCodes};
 use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
 use self::compare::Compared;
 use self::parts::{Parts, Vars};
 use self::regions::Regions;
-use self::rep::{CompoundKeys, Rep, Universes};
-use self::state::{Diagnoses, Field};
+use self::rep::{Rep, Universes};
+use self::state::Field;
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
 use super::analysis::{temporal_plan, uncompiled_checks};
@@ -112,9 +110,9 @@ pub(super) fn lower_under(
     }
     let request = core.layout().input().request;
     let (optimized, decoder, weight) = match optimized(core, Repeats::InPlace, control) {
-        Ok(made @ (_, _, weight)) if !weight.light() => {
+        Ok(made @ (_, _, weight)) if !weight.settles() => {
             match optimized(core, Repeats::Called, control) {
-                Ok(other) if other.2.under(weight) => other,
+                Ok(other) if other.2.replaces(weight) => other,
                 Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => made,
                 Err(e) => return Err(e),
             }
@@ -239,10 +237,6 @@ fn prepare_layout(
         layout,
         &input.startup.tree,
         input.names,
-        match input.request.target().is_gpu() {
-            true => CompoundKeys::Refused,
-            false => CompoundKeys::Indexed,
-        },
         symmetry,
         core.registers(),
     )?;
@@ -283,8 +277,16 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
     prepare(core, control)
         .and_then(|p| {
             let words = p.words as usize;
+            let tree = &core.layout().input().startup.tree;
             let judge = judge(core, p.symmetry_mode.as_ref());
-            init::states(core.verified(), &p.fields, &p.u, judge, words, control)
+            init::states(
+                core.verified(),
+                &p.fields,
+                &p.u,
+                (judge, tree),
+                words,
+                control,
+            )
         })
         .map_err(ControlledError::unbounded)
 }
@@ -322,8 +324,16 @@ fn build_raw(
         symmetry_mode,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
+    let tree = &input.startup.tree;
     let judge = judge(core, symmetry_mode.as_ref());
-    let mut init = init::states(core.verified(), &fields, &u, judge, words as usize, control)?;
+    let mut init = init::states(
+        core.verified(),
+        &fields,
+        &u,
+        (judge, tree),
+        words as usize,
+        control,
+    )?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {
@@ -337,11 +347,12 @@ fn build_raw(
         )?
     };
     let tested = rep::tested_sets(program);
+    let used = state::used_bits(&fields, words)?;
     let vars = Vars {
         fields: &fields,
         reps: &var_reps,
         u: &u,
-        words: words as usize,
+        used: &used,
     };
     let parts = Parts::of(program, vars);
     let codecs = Codecs::of(program, vars, &parts, repeats);
@@ -349,20 +360,11 @@ fn build_raw(
         Repeats::InPlace => Regions::default(),
         Repeats::Called => Regions::of(program, &u, &parts, &tested),
     };
-    let made = walk::Made::by(program, &fields);
-    let keyed = view.as_ref().and_then(|view| view.shape.as_ref());
-    let stored = (fields.iter().zip(&var_reps)).chain(keyed.map(|k| (&k.field, &k.rep)));
-    let diagnoses = Diagnoses::of(stored, &u)?;
     let l = Lowering {
         u: &u,
         fields: &fields,
         var_reps: &var_reps,
         sites: &program.sites,
-        unsited: RefCell::default(),
-        misfits: RefCell::default(),
-        diagnoses: &diagnoses,
-        names: &input.program.vars,
-        made: &made,
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
@@ -372,6 +374,7 @@ fn build_raw(
         codecs: &codecs,
         regions: &regions,
         words,
+        used: &used,
         control,
     };
     if l.view.is_some() {
@@ -405,12 +408,20 @@ fn build_raw(
     } else {
         PrunedChecks::Dropped
     };
-    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
+    // a probe may leave out an active check, which its module records so that no verdict
+    // reader takes it; the analysis declined a verdict's compile of such a check already
+    let configured = match uncompiled_checks(input) {
+        Ok(()) => ConfiguredChecks::Compiled,
+        Err(d) => match request.purpose() {
+            ModelPurpose::Probe => ConfiguredChecks::LeftOut,
+            ModelPurpose::VerdictReady => return Err(d.into()),
+        },
+    };
+    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned, configured)?;
     m.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
         &decoder,
         m.intern.as_ref(),
     ));
-    m.meta.trap_places = TrapPlaces::of(&m.meta.sites, &l.unsited.take());
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
     if !request.target().is_gpu()
@@ -427,15 +438,6 @@ fn build_raw(
     {
         m.meta.dense_key_bits = plan.schema.total_bits.bits();
     }
-    // a probe may leave out an active check, which its module records so that no verdict
-    // reader takes it; the analysis declined a verdict's compile of such a check already
-    m.meta.dropped_checks = match uncompiled_checks(input) {
-        Ok(()) => false,
-        Err(d) => match request.purpose() {
-            ModelPurpose::Probe => true,
-            ModelPurpose::VerdictReady => return Err(d.into()),
-        },
-    };
     Ok((verified(m, request.purpose())?, decoder))
 }
 
@@ -456,8 +458,8 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
             }
             ranked(x, tree)
         }),
-        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => ranked(range, tree),
-        VarRepr::Seq { elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
+        VarRepr::Function { range: elem, .. } | VarRepr::Seq { elem, .. } => ranked(elem, tree),
+        VarRepr::Map { range: elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
     }
 }
 
@@ -512,6 +514,34 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
     }
 }
 
+/// Whether every INVARIANT and PROPERTY of the cfg has code
+#[derive(Clone, Copy)]
+enum ConfiguredChecks {
+    Compiled,
+    LeftOut,
+}
+
+/// Which of the checks TLC makes the module lowered from these holds
+fn coverage(pruned: &PrunedChecks, configured: ConfiguredChecks) -> CheckCoverage {
+    let lowered = match pruned {
+        PrunedChecks::None => Some(warpspec_lir::PrunedChecks::NotNeeded),
+        PrunedChecks::Kept { init } => Some(warpspec_lir::PrunedChecks::Lowered(
+            PrunedCodes::canonical(init.iter().map(|p| p.code).collect()),
+        )),
+        PrunedChecks::Dropped => None,
+    };
+    match (configured, lowered) {
+        (ConfiguredChecks::Compiled, Some(pruned)) => CheckCoverage::Complete(pruned),
+        (ConfiguredChecks::Compiled, None) => CheckCoverage::Incomplete(MissingChecks::Pruned),
+        (ConfiguredChecks::LeftOut, Some(pruned)) => {
+            CheckCoverage::Incomplete(MissingChecks::Configured(pruned))
+        }
+        (ConfiguredChecks::LeftOut, None) => {
+            CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned)
+        }
+    }
+}
+
 fn module(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -519,6 +549,7 @@ fn module(
     init: &init::InitStates,
     rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
+    configured: ConfiguredChecks,
 ) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
     let input = core.layout().input();
     let layout = core.layout().plan();
@@ -544,7 +575,8 @@ fn module(
         input.request.target().is_gpu(),
     );
     let decoder = decode::layout(l, &layout.schema, &actions)?;
-    let pruned_checks = *pruned != PrunedChecks::None;
+    let coverage = coverage(pruned, configured);
+    let pruned_checks = coverage.needs_pruned_checks();
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
     let Ok(slots) = u32::try_from(actions.len()) else {
@@ -560,7 +592,7 @@ fn module(
         );
     }
     let masks = u64::from(slots.div_ceil(64));
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, coverage);
     out.set_init(words, init.words.clone(), init.generated)
         .set_check_deadlock(input.config.check_deadlock)
         .set_invariants(
@@ -578,17 +610,14 @@ fn module(
                 fault: s.fault(),
                 label: s.label.clone(),
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
-                misfit: None,
             })
             .collect();
-        meta.pruned_checks = pruned_checks;
         if !init.pruned.is_empty() {
             // the places of the kept states, then of the pruned ones that fail a check
             let failing: &[FailingInit] = match pruned {
                 PrunedChecks::Kept { init } => init,
                 PrunedChecks::None | PrunedChecks::Dropped => &[],
             };
-            meta.init_pruned = failing.iter().map(|p| p.code).collect();
             meta.init_at = init
                 .at
                 .iter()
@@ -616,15 +645,10 @@ fn module(
             meta.prints = rt.prints;
             meta.recovery = Some(rt.recovery.clone());
         }
-        if checking {
-            meta.pruned_lowered = true;
-            meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
-            meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
-        }
     }
     out.add_abi_model_consts()?;
     l.declare(&mut out)?;
-    l.diagnoses.declare(&mut out, l.u)?;
+    out.add_runner_metadata()?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;
@@ -724,24 +748,6 @@ fn module(
     if let Some(spec) = intern_spec(l)? {
         out.set_intern(spec);
     }
-    // the functions above number the values that may not fit after Core's own sites
-    let sites = &mut out.meta_mut().sites;
-    for misfit in l.misfits.take() {
-        let Ok(id) = u32::try_from(sites.len()) else {
-            return l.no(
-                DeclineRule::LoweringCapacityLimit,
-                "more checks than a site number counts",
-            );
-        };
-        sites.push(warpspec_lir::ir::FaultSite {
-            id,
-            fault: FaultKind::EncodingLimit,
-            label: misfit.to_string(),
-            expr: None,
-            misfit: Some(misfit),
-        });
-    }
-    out.add_runner_metadata()?;
     *budget = out.budget();
     Ok((out.finish()?, decoder))
 }
@@ -752,7 +758,6 @@ mod tests {
     use std::fs;
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
     use warpspec_lir::interp::{Interp, Value};
-    use warpspec_lir::ir::MisfitKind;
     use warpspec_lir::verify;
 
     use crate::pipeline::control::{PollState, Unbounded};
@@ -833,7 +838,7 @@ B == [][x = 1 => Calm]_vars
             let Liveness::Lowered(atoms) = std::mem::take(&mut m.live) else {
                 panic!("missing action properties");
             };
-            assert_eq!(atoms.step_atoms, 2);
+            assert_eq!(atoms.tables.step_atoms, 2);
             m.funcs.extend(atoms.funcs);
             let lir = Interp::new(&m).unwrap();
             let words = |s: &[u64]| {
@@ -1103,169 +1108,5 @@ Next == LET sm == Small(x) IN
                     .collect::<Vec<_>>()
             );
         });
-    }
-
-    /// The values a build of `tla` can stop on, each with the variable whose place was too small
-    fn misfits(name: &str, tla: &str) -> Vec<(MisfitKind, String, Option<u32>)> {
-        let mut found = Vec::new();
-        with_core(name, tla, |core, control| {
-            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
-            let misfits = m.meta.sites.iter().filter_map(|s| s.misfit.as_ref());
-            found.extend(misfits.map(|v| (v.kind, v.at.clone(), v.stored)));
-        });
-        found
-    }
-
-    #[test]
-    fn each_limit_of_one_place_is_a_misfit_of_its_own() {
-        // a record that does not fit says which of its parts was past which limit
-        let found = misfits(
-            "ManyLimits",
-            r"---- MODULE ManyLimits ----
-EXTENDS Integers, Sequences
-VARIABLE r
-Init == r = [n |-> 0, log |-> <<>>, s |-> {}]
-Next == r' = [n |-> r.n + 1, log |-> Append(r.log, r.n), s |-> r.s \cup {r.n * 1000}]
-====",
-        );
-        let stored: Vec<_> = (found.iter())
-            .filter(|(_, _, stored)| *stored == Some(0))
-            .map(|(kind, at, _)| (*kind, at.as_str()))
-            .collect();
-        assert_eq!(
-            stored,
-            [
-                (MisfitKind::SeqLen, "Append"),
-                // one for the elements of the log and one for the counter
-                (MisfitKind::Int, "r"),
-                (MisfitKind::Int, "r"),
-                (MisfitKind::SetCap, "r"),
-                (MisfitKind::Value, "r"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_value_is_named_by_the_one_place_it_goes_to() {
-        let named = |name: &str, next: &str| {
-            let tla = format!(
-                "---- MODULE {name} ----\n\
-                 EXTENDS Integers, Sequences\n\
-                 VARIABLES p, q\n\
-                 Init == p = <<>> /\\ q = <<>>\n\
-                 Next == {next}\n\
-                 ===="
-            );
-            misfits(name, &tla)
-        };
-        // where q's own words have no bits for one more element, no wider store would hold the
-        // result either, and the operator is named. One value for two variables names neither
-        for (name, next, operator, store) in [
-            ("OneHome", r"q' = Append(q, 1) /\ p' = p", "q", &["q"][..]),
-            (
-                "TwoHomes",
-                r"LET x == Append(q, 1) IN q' = x /\ p' = x",
-                "Append",
-                &["p", "q"],
-            ),
-            (
-                "FullHome",
-                r"q' = Append(q, Len(q)) /\ p' = p",
-                "Append",
-                &["Append"],
-            ),
-            (
-                "Chosen",
-                r"q' = (IF Len(q) = 3 THEN Append(q, Len(q)) ELSE Append(q, 0)) /\ p' = p",
-                "Append",
-                &["Append"],
-            ),
-            (
-                "Mixed",
-                r"q' = (IF Len(q) = 3 THEN Append(q, Len(q)) ELSE q \o <<0>>) /\ p' = p",
-                "Append",
-                &["q"],
-            ),
-            ("Joined", r"q' = q \o <<Len(q)>> /\ p' = p", r"\o", &[r"\o"]),
-        ] {
-            let found = named(name, next);
-            let long = |stored: bool| {
-                (found.iter())
-                    .filter(move |(kind, _, at)| {
-                        *kind == MisfitKind::SeqLen && at.is_some() == stored
-                    })
-                    .map(|(_, at, _)| at.as_str())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(long(false)[0], operator, "{name}");
-            assert_eq!(long(true), store, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_shared_statement_leaves_no_number_for_a_value_that_does_not_fit() {
-        let shared = |name: &str, next: &str| {
-            format!(
-                "---- MODULE {name} ----\n\
-                 EXTENDS Naturals, Sequences, SequencesExt\n\
-                 VARIABLES n, q\n\
-                 Init == n = 0 /\\ q = <<>>\n\
-                 Next == \\/ n = 0 /\\ n' = 1 /\\ q' = {next}\n\
-                 \x20       \\/ n = 1 /\\ n' = 0 /\\ q' = {next}\n\
-                 ===="
-            )
-        };
-        let word = |n: u64| Value::int(Int::U64, n.into());
-        // one Append is too small for a function of its own, so its place has a number however
-        // repeats are lowered. The function of a fold answers only the code of its stop
-        let append = ("SharedAppend", "Append(q, Len(q))");
-        let folded = (
-            "SharedFold",
-            "FoldLeft(LAMBDA a, x : Append(a, x + 1), q, <<1, 2, 3, 4>>)",
-        );
-        for ((name, next), repeats, named) in [
-            (append, Repeats::InPlace, Some(MisfitKind::SeqLen)),
-            (append, Repeats::Called, Some(MisfitKind::SeqLen)),
-            (folded, Repeats::InPlace, Some(MisfitKind::SeqLen)),
-            (folded, Repeats::Called, None),
-        ] {
-            with_core(name, &shared(name, next), |core, control| {
-                let called = matches!(repeats, Repeats::Called);
-                let (m, _, _) = optimized(core, repeats, control).unwrap();
-                let shared = m.funcs.iter().any(|f| f.name.starts_with("part_"));
-                assert_eq!(shared, called && name == folded.0, "{name}");
-                let mut arena = m.intern.as_ref().map(arena::ArenaSink::new);
-                let interp = Interp::new(&m).unwrap();
-                let mut state = Value::Array(m.meta.init.iter().copied().map(word).collect());
-                let site = (0..4096u32)
-                    .find_map(|step| {
-                        let mut args = [
-                            state.clone(),
-                            state.clone(),
-                            Value::int(Int::U32, (step % 2).into()),
-                            Value::Array(vec![word(0)]),
-                        ];
-                        let sink = arena
-                            .as_mut()
-                            .map(|a| a as &mut dyn warpspec_lir::interp::Sink);
-                        let ended = interp.call("build", &mut args, sink).unwrap().bits();
-                        if ended == Some(walk::one(warpspec_abi::BUILT).into()) {
-                            state = args[1].clone();
-                            return None;
-                        }
-                        assert_eq!(ended, Some(walk::one(warpspec_abi::OVERFLOW).into()));
-                        let Value::Array(t) = &args[1] else {
-                            panic!("a state is an array");
-                        };
-                        Some(u64::try_from(t[0].bits().unwrap()).unwrap())
-                    })
-                    .expect("the sequence outgrows its room");
-                let site = warpspec_abi::classify_site(site);
-                let found = m.meta.misfit(site).map(|v| v.kind);
-                assert_eq!(found, named, "{name} {site:?}");
-                // the report lists this one as possible
-                assert!(m.meta.sites.iter().any(|s| s.misfit.is_some()));
-            });
-        }
     }
 }

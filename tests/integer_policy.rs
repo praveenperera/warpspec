@@ -119,7 +119,7 @@ fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
     for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
         for compat in [false, true] {
-            let mut cmd = Command::new(harness::program(backend));
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
             cmd.current_dir(dir.path()).args([
                 "check",
                 "Policy.tla",
@@ -490,19 +490,18 @@ fn bag_counts_and_set_sizes_use_the_selected_range() {
     enum Query {
         BagSum,
         BagUnion,
-        LargeSet,
-        FunctionSet,
+        SetSize,
     }
     for (expr, query) in [
         ("BagCardinality(<<2147483647, 1>>)", Query::BagSum),
         ("CopiesIn(1, <<2147483647>> (+) <<1>>)", Query::BagUnion),
-        ("Cardinality(0..2147483647)", Query::LargeSet),
-        ("Cardinality(SUBSET (1..31))", Query::LargeSet),
-        ("Cardinality([1..31 -> BOOLEAN])", Query::FunctionSet),
+        ("Cardinality(0..2147483647)", Query::SetSize),
+        ("Cardinality(SUBSET (1..31))", Query::SetSize),
+        ("Cardinality([1..31 -> BOOLEAN])", Query::SetSize),
     ] {
         let tlc = match query {
             Query::BagSum | Query::BagUnion => 255,
-            Query::LargeSet | Query::FunctionSet => 75,
+            Query::SetSize => 75,
         };
         let tla = format!(
             "---- MODULE Policy ----\nEXTENDS Integers, Bags, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ ({expr}) - 1 = 2147483647\n====\n"
@@ -510,15 +509,13 @@ fn bag_counts_and_set_sizes_use_the_selected_range() {
         each_mode(&tla, "INIT Init\nNEXT Next\n", tlc, |backend, compat, v| {
             if matches!(backend, "jit" | "rustc") {
                 match query {
-                    Query::BagSum if compat => assert_eq!(v["cpu_backend"], backend, "{v}"),
-                    // the function set exceeds the set build limit before enumeration
-                    Query::BagSum | Query::BagUnion | Query::FunctionSet => {
+                    Query::BagSum | Query::SetSize if compat => {
+                        assert_eq!(v["cpu_backend"], backend, "{v}");
+                    }
+                    // the integers of a compiled run do not hold the count
+                    Query::BagSum | Query::BagUnion | Query::SetSize => {
                         assert_eq!(v["error"]["kind"], "generation", "{expr} {v}");
                         return unsupported(v);
-                    }
-                    Query::LargeSet => {
-                        assert_eq!(v["error"]["kind"], "capacity", "{expr} {v}");
-                        return stopped_without_state(v);
                     }
                 }
             }

@@ -25,13 +25,14 @@ mod masks;
 mod table;
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::analysis::{Bounds, Shift, may_trap};
 use crate::build::reachable_stmts;
 use crate::interp::{self, Value};
 use crate::ir::{
-    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Local, Module, Pass, Place, Stmt, Ty,
-    UnOp,
+    Arg, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Local, Module, Pass, Place,
+    Stmt, Ty, UnOp,
 };
 use crate::walk::{Access, Node, Walk};
 
@@ -43,10 +44,16 @@ const ROUNDS: usize = 8;
 
 /// [`simplify`], then [`truth_tables`]
 pub fn optimize(m: &Module) -> Module {
-    let out = truth_tables(&simplify(m));
-    // dead checks still have externally visible site numbers and slot identities
-    debug_assert_eq!(out.meta, m.meta);
+    let mut out = m.clone();
+    optimize_funcs(&out.consts, &mut out.funcs);
     out
+}
+
+/// [`optimize`] in place. It takes no metadata, since dead checks still have externally visible
+/// site numbers and slot identities
+fn optimize_funcs(consts: &[Const], funcs: &mut [Func]) {
+    simplify_funcs(consts, funcs);
+    table::tabulate(funcs);
 }
 
 /// [`optimize`] over the functions `roots` call, directly or through others, alone: a backend
@@ -74,55 +81,50 @@ pub fn optimize_reachable(m: &Module, roots: &[&str]) -> Module {
             Walk::Reachable.expressions(&f.body, follow);
         }
     }
-    let pruned = Module {
+    let mut pruned = Module {
+        consts: m.consts.clone(),
         funcs: m
             .funcs
             .iter()
             .filter(|f| keep.contains(f.name.as_str()))
             .cloned()
             .collect(),
-        ..m.clone()
+        meta: m.meta.clone(),
+        live: m.live.clone(),
+        pruned_trace: m.pruned_trace.clone(),
+        intern: m.intern.clone(),
     };
-    if m.meta.optimized {
-        pruned
-    } else {
-        optimize(&pruned)
+    if !m.meta.optimized {
+        optimize_funcs(&pruned.consts, &mut pruned.funcs);
     }
+    pruned
 }
 
 /// `m` with its functions and its liveness atoms [`optimize`]d, marked so
 /// ([`crate::ir::Meta::optimized`]): what the generator writes for the CPU JIT, which then
 /// compiles it without optimizing it again on every check
-pub fn optimize_lowered(m: &Module) -> Module {
+pub fn optimize_lowered(mut m: Module) -> Module {
     if m.meta.optimized {
-        return m.clone();
+        return m;
     }
-    let mut out = optimize(m);
-    if let crate::ir::Liveness::Lowered(live) = &mut out.live {
-        // the atoms call the model's functions, so they are optimized beside them
-        let names: std::collections::HashSet<&str> =
-            live.funcs.iter().map(|f| f.name.as_str()).collect();
-        let with = Module {
-            funcs: m.funcs.iter().chain(&live.funcs).cloned().collect(),
-            live: crate::ir::Liveness::Off,
-            pruned_trace: None,
-            ..m.clone()
-        };
-        live.funcs = optimize(&with)
-            .funcs
-            .into_iter()
-            .filter(|f| names.contains(f.name.as_str()))
-            .collect();
+    optimize_funcs(&m.consts, &mut m.funcs);
+    if let crate::ir::Liveness::Lowered(live) = &mut m.live {
+        optimize_funcs(&m.consts, &mut live.funcs);
     }
-    out.meta.optimized = true;
-    out
+    m.meta.optimized = true;
+    m
 }
 
 /// The module with literal operations folded, single-assignment literals and copies forwarded,
 /// identities, constant branches and dead code removed
 pub fn simplify(m: &Module) -> Module {
-    let consts: HashMap<&str, Expr> = m
-        .consts
+    let mut out = m.clone();
+    simplify_funcs(&out.consts, &mut out.funcs);
+    out
+}
+
+fn simplify_funcs(consts: &[Const], funcs: &mut [Func]) {
+    let consts: HashMap<&str, Expr> = consts
         .iter()
         .filter_map(|c| {
             let kind = match (&c.ty, &c.value) {
@@ -139,10 +141,9 @@ pub fn simplify(m: &Module) -> Module {
             ))
         })
         .collect();
-    let mut out = m.clone();
-    for f in &mut out.funcs {
+    for f in funcs {
+        let mut before = body_hash(f);
         for _ in 0..ROUNDS {
-            let before = f.body.clone();
             let info = Info {
                 bindings: Binding::of(f),
                 tys: f.locals.iter().map(|l| l.ty.clone()).collect(),
@@ -156,12 +157,21 @@ pub fn simplify(m: &Module) -> Module {
             masks::masked_tests(f);
             let reads = reads(f);
             sweep(&mut f.body, &info, &reads);
-            if f.body == before {
+            let after = body_hash(f);
+            if after == before {
                 break;
             }
+            before = after;
         }
     }
-    out
+}
+
+/// What tells whether a round changed `f`. Two bodies of one hash cost a round that would have
+/// folded more, never a wrong body
+fn body_hash(f: &Func) -> u64 {
+    let mut h = DefaultHasher::new();
+    f.body.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

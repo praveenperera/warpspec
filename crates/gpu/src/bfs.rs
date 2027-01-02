@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use warpspec_abi::search_counts::WorkerStop;
-use warpspec_lir::meta::{ChecksRefusal, InitEmission, ModelMeta, Stop};
+use warpspec_lir::admission::{Admitted, Search};
+use warpspec_lir::meta::{InitEmission, ModelMeta, Stop};
 
 use crate::error::{CapacityKind, Inconsistency, SearchError};
 use crate::{LevelStop, Progress, Totals};
@@ -200,7 +201,7 @@ pub trait BfsDevice {
     type State;
     /// Token representing one submitted batch (`()` on CUDA; `InFlight` command buffer on Metal).
     type InFlight;
-    type Error: From<warpspec_lir::meta::InitError> + From<ChecksRefusal>;
+    type Error: From<warpspec_lir::meta::InitError>;
 
     fn device_name(&self) -> String;
 
@@ -333,14 +334,11 @@ pub trait BfsDevice {
 /// Runs the plain breadth-first search on `dev` for `meta` with `cfg`.
 pub fn run_plain<D: BfsDevice>(
     dev: &D,
-    meta: &ModelMeta,
+    admitted: Admitted<'_, Search>,
     cfg: &PlainConfig,
     t_setup: Instant,
 ) -> Result<PlainOutcome, D::Error> {
-    crate::search_checks(meta).map_err(|error| match error {
-        SearchError::Checks(refusal) => D::Error::from(refusal),
-        other => D::stopped_error(other.to_string()),
-    })?;
+    let meta = admitted.meta();
     if meta.needs_ordered_representatives() {
         ordered::search(dev, meta, cfg, t_setup)
     } else {

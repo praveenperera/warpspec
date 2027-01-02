@@ -66,6 +66,7 @@ fn let_in(defs: Vec<(&[u32], bool, Expr)>, body: Expr) -> Expr {
             uses_cfg_replace: false,
             recursive,
             instance: InstanceRole::Plain,
+            evaluated_as: None,
         })
         .collect();
     e(ExprKind::Let(Box::new(LetGroup { defs }), Box::new(body)))

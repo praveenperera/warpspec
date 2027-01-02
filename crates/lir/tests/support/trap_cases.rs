@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal as V};
 use warpspec_lir::ir::{Expr, ExprKind, Int, Intrinsic, Module, Pass, Place, Stmt, Ty};
 
@@ -321,7 +322,7 @@ fn digits(arr: &V) -> BuildResult<V> {
 
 /// The catalog's functions, beside the one-word model a GPU module needs
 pub fn module() -> Module {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     model(&mut m).expect("the model's functions");
     add(&mut m);
     let mut m = m.finish().expect("a module");

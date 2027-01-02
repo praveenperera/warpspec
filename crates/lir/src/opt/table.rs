@@ -28,10 +28,14 @@ const MAX_BITS: u32 = 6;
 /// The model with its eligible boolean `let`s rewritten as truth-table lookups
 pub fn truth_tables(m: &Module) -> Module {
     let mut out = m.clone();
-    for (k, f) in m.funcs.iter().enumerate() {
-        out.funcs[k].body = FnCx::new(f).block(&f.body);
-    }
+    tabulate(&mut out.funcs);
     out
+}
+
+pub(super) fn tabulate(funcs: &mut [Func]) {
+    for f in funcs {
+        f.body = FnCx::new(f).block(&f.body);
+    }
 }
 
 /// Hashes an expression's address or an atom's index, which need no SipHash

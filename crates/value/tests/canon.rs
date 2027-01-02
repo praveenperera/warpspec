@@ -5,8 +5,24 @@
 use std::cmp::Ordering;
 
 use warpspec_value::canon::{
-    CanonValue, CheckError, CheckedFields, CheckedGraph, CheckedSet, Decline, NameTable, OpError,
-    OpFault, Tree, ops,
+    CanonValue, CheckError, CheckedFields, CheckedGraph, CheckedSet, Decline, Held, NameTable,
+    OpError, OpFault, Told, Tree, cmp, eq, ops,
+};
+
+/// What holds where TLC has listed every set, whatever class it keeps a function in
+const LISTED: Held = Held {
+    unlisted: false,
+    disordered: false,
+    intervals: false,
+    ..Held::ANY
+};
+
+/// What holds where every function on `1..n` is also a tuple and every other one on strings
+/// a record
+const WRITTEN: Held = Held {
+    functions_on_strings: false,
+    functions_on_indices: false,
+    ..LISTED
 };
 
 /// A tree whose names rank as TLC first meets them in this order
@@ -144,26 +160,40 @@ fn order_is_total_and_consistent_on_every_proven_pair() {
                     assert_eq!(a == Ordering::Equal, x == y, "{x} vs {y}");
                     answered += 1;
                 }
-                (Err(a), Err(b)) => {
-                    // TLC's error, or a decline, whichever is the receiver
-                    assert_eq!(
-                        std::mem::discriminant(&a),
-                        std::mem::discriminant(&b),
-                        "{x} vs {y}"
-                    );
+                (Err(_), Err(_)) => {
                     assert!(t.eq(x, y).is_err() && t.eq(y, x).is_err(), "{x} = {y}");
                     declined += 1;
                 }
-                (a, b) => panic!("{x} vs {y}: {a:?}, but {y} vs {x}: {b:?}"),
+                // one receiver converts the other value first and may fail to
+                (Ok(o), Err(_)) | (Err(_), Ok(o)) => {
+                    assert_ne!(o, Ordering::Equal, "{x} vs {y}");
+                }
             }
         }
     }
-    // transitivity over every proven triple
+    // one order agrees with every comparison TLC answers, which makes each sort end in it
+    let listed = t.listed(&xs);
+    for (i, x) in listed.iter().enumerate() {
+        for y in &listed[i + 1..] {
+            assert!(
+                matches!(t.cmp(x, y), Ok(Ordering::Less) | Err(_)),
+                "{x} vs {y}"
+            );
+            assert!(
+                matches!(t.cmp(y, x), Ok(Ordering::Greater) | Err(_)),
+                "{y} vs {x}"
+            );
+        }
+    }
+    // transitivity over every triple TLC compares
     for x in &xs {
         for y in &xs {
             for z in &xs {
                 if let (Ok(Ordering::Less), Ok(Ordering::Less)) = (t.cmp(x, y), t.cmp(y, z)) {
-                    assert_eq!(t.cmp(x, z), Ok(Ordering::Less), "{x} < {y} < {z}");
+                    assert!(
+                        matches!(t.cmp(x, z), Ok(Ordering::Less) | Err(_)),
+                        "{x} < {y} < {z}"
+                    );
                 }
             }
         }
@@ -173,27 +203,32 @@ fn order_is_total_and_consistent_on_every_proven_pair() {
 }
 
 #[test]
-fn a_set_of_two_values_is_built_exactly_when_they_compare() {
+fn a_set_of_two_values_is_sorted_exactly_when_they_compare() {
     let t = tree();
     let v = V(&t);
     let xs = matrix(&v);
     for x in &xs {
         for y in &xs {
-            match (t.cmp(x, y), t.set(vec![x.clone(), y.clone()])) {
+            // a sort lists every set it compares
+            let listed = Told::new(&t, LISTED);
+            // and inserts the second member written by comparing it with the first
+            match (cmp(&listed, y, x), t.set(vec![x.clone(), y.clone()])) {
                 (Ok(o), Ok(s)) => {
-                    let (lo, hi) = match o {
-                        Ordering::Greater => (y, x),
-                        _ => (x, y),
-                    };
                     let want: Vec<&CanonValue> = match o {
                         Ordering::Equal => vec![x],
-                        _ => vec![lo, hi],
+                        Ordering::Greater => vec![x, y],
+                        Ordering::Less => vec![y, x],
                     };
                     let members = ops::set_members(&t, &s, "").unwrap();
                     assert_eq!(members.iter().collect::<Vec<_>>(), want, "{{{x}, {y}}}");
                 }
-                (Err(_), Err(OpError::Decline(Decline::Mixed { .. }))) => {}
-                (c, s) => panic!("{x} vs {y}: {c:?}, but the set {s:?}"),
+                // a set TLC fails to sort is a value, and no error before it is sorted
+                (Err(CheckError::Tlc(_)), Ok(s)) => assert!(
+                    matches!(ops::cardinality(&t, &s), Err(OpFault::Unsorted { .. })),
+                    "{{{x}, {y}}}"
+                ),
+                (Err(CheckError::Decline(_)), Err(OpError::Decline(Decline::Mixed { .. }))) => {}
+                (c, s) => panic!("{y} vs {x}: {c:?}, but the set {s:?}"),
             }
         }
     }
@@ -292,6 +327,20 @@ fn duplicate_keys_are_tlc_errors_and_repeats_count_once() {
 }
 
 #[test]
+fn a_function_is_not_equal_to_itself_where_a_key_cannot_be_sorted() {
+    let t = tree();
+    let v = V(&t);
+    let mixed = v.set(vec![v.int(1), v.0.bool(true)]);
+    for key in [mixed.clone(), v.seq(vec![mixed.clone()])] {
+        let f = v.fun(vec![(key, v.int(1))]);
+        assert!(matches!(eq(&t, &f, &f), Err(CheckError::Tlc(_))));
+    }
+    let sorted = v.set(vec![v.int(1), v.int(2)]);
+    let f = v.fun(vec![(sorted, v.int(1))]);
+    assert!(eq(&t, &f, &f).unwrap());
+}
+
+#[test]
 fn an_untyped_model_value_never_erases_a_constraint() {
     let t = tree();
     let v = V(&t);
@@ -300,9 +349,10 @@ fn an_untyped_model_value_never_erases_a_constraint() {
     let mut members = vec![v.model("z"), v.model("y"), v.int(1)];
     members.extend(["a_1", "a_2", "a_3", "a_4", "a_5", "a_6"].map(|n| v.model(n)));
     for p in [members.clone(), members.iter().rev().cloned().collect()] {
+        let set = t.set(p).unwrap();
         assert!(matches!(
-            t.set(p),
-            Err(OpError::Decline(Decline::Mixed { .. }))
+            ops::cardinality(&t, &set),
+            Err(OpFault::Unsorted { .. })
         ));
     }
     // without the integer they join
@@ -322,15 +372,25 @@ fn an_untyped_model_value_never_erases_a_constraint() {
         ops::apply::<_, OpError>(&t, &f, &v.model("a_1")),
         Ok(v.int(1))
     );
-    // applying an untyped value outside the domain is TLC's error, applying an integer is
-    // declined
+    // applying an untyped value outside the domain is TLC's error. Applying an integer passes
+    // `m`, which differs from it, and fails at `a_1` wherever TLC holds that key
     assert!(matches!(
         ops::apply::<_, OpError>(&t, &f, &v.model("n")),
         Err(OpError::Tlc(OpFault::NotInDomain { .. }))
     ));
     assert!(matches!(
         ops::apply::<_, OpError>(&t, &f, &v.int(3)),
-        Err(OpError::Decline(Decline::Incomparable { .. }))
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+    // the same without TLC's message
+    assert_eq!(
+        ops::applied::<_, OpError>(&t, &f, &v.model("a_1")),
+        Ok(Some(v.int(1)))
+    );
+    assert_eq!(ops::applied::<_, OpError>(&t, &f, &v.model("n")), Ok(None));
+    assert!(matches!(
+        ops::applied::<_, OpError>(&t, &f, &v.int(3)),
+        Err(OpError::Tlc(OpFault::KindClash { .. }))
     ));
 }
 
@@ -342,20 +402,27 @@ fn tuples_records_and_other_functions_stay_apart_and_only_records_from_the_empty
     let rec = v.rec(vec![("a", v.int(1))]);
     let fun = v.fun(vec![(v.int(0), v.int(1)), (v.int(1), v.int(2))]);
     let empty = v.seq(vec![]);
-    for (x, y) in [(&tup, &rec), (&tup, &fun), (&rec, &fun)] {
+    // TLC converts the other value to a record where a record is the receiver, and to a tuple
+    // or to a listed function otherwise. Only the first can fail on these sizes
+    let written = Told::new(&t, WRITTEN);
+    for (x, y) in [(&tup, &rec), (&tup, &fun), (&fun, &rec), (&fun, &tup)] {
+        assert_eq!(eq(&written, x, y), Ok(false), "{x} = {y}");
+    }
+    for y in [&tup, &fun] {
         assert!(
             matches!(
-                t.eq(x, y),
-                Err(CheckError::Decline(Decline::Incomparable { .. }))
+                eq(&written, &rec, y),
+                Err(CheckError::Tlc(OpFault::KindClash { .. }))
             ),
-            "{x} = {y}"
+            "{rec} = {y}"
         );
+        // as a function on strings it is no record, and answers
         assert!(
             matches!(
-                t.eq(y, x),
+                t.eq(&rec, y),
                 Err(CheckError::Decline(Decline::Incomparable { .. }))
             ),
-            "{y} = {x}"
+            "{rec} = {y}"
         );
     }
     for x in [&tup, &fun] {
@@ -364,25 +431,33 @@ fn tuples_records_and_other_functions_stay_apart_and_only_records_from_the_empty
         assert!(t.set(vec![x.clone(), empty.clone()]).is_ok());
     }
     // TLC finds a record unequal to `<<>>` but raises an error against `[i \in 1..0 |-> e]`,
-    // which is the same canonical value
-    for (x, y) in [(&rec, &empty), (&empty, &rec)] {
-        assert!(matches!(
-            t.eq(x, y),
-            Err(CheckError::Decline(Decline::Incomparable { .. }))
-        ));
-    }
-    assert!(t.set(vec![rec.clone(), empty.clone()]).is_err());
+    // which is the same canonical value. With the empty one the receiver it is FALSE
+    assert!(matches!(
+        t.eq(&rec, &empty),
+        Err(CheckError::Decline(Decline::Incomparable { .. }))
+    ));
+    assert_eq!(t.eq(&empty, &rec), Ok(false));
+    let tuple = Told::new(
+        &t,
+        Held {
+            tuples: true,
+            records: true,
+            ..Held::NONE
+        },
+    );
+    assert_eq!(eq(&tuple, &rec, &empty), Ok(false));
+    assert!(t.set(vec![empty.clone(), rec.clone()]).is_err());
     // tuples of other lengths, and records on other fields, compare
     assert_eq!(t.cmp(&tup, &v.seq(vec![v.int(9)])), Ok(Ordering::Greater));
     assert_eq!(t.eq(&rec, &v.rec(vec![("b", v.str("a"))])), Ok(false));
-    // but tuples of one length whose later elements do not compare do not
-    assert!(
-        t.set(vec![
-            v.seq(vec![v.int(0), v.str("a")]),
-            v.seq(vec![v.int(1), v.0.bool(true)]),
-        ])
-        .is_err()
-    );
+    // and tuples of one length up to the first element that differs
+    let apart = [
+        v.seq(vec![v.int(0), v.str("a")]),
+        v.seq(vec![v.int(1), v.0.bool(true)]),
+    ];
+    assert_eq!(t.cmp(&apart[0], &apart[1]), Ok(Ordering::Less));
+    let set = t.set(apart.to_vec()).unwrap();
+    assert_eq!(ops::cardinality(&t, &set), Ok(2));
 }
 
 #[test]
@@ -401,11 +476,9 @@ fn stored_layouts_are_checked_not_trusted() {
             Err(Decline::Layout(_))
         ));
     }
-    // and of one sort, whatever the order
-    assert!(matches!(
-        CheckedSet::sorted(&t, vec![one.clone(), v.str("a")]),
-        Err(Decline::Mixed { .. })
-    ));
+    // and one TLC fails to sort is not held as one it does
+    assert!(CheckedSet::unsorted(&t, vec![v.str("a"), one.clone()]).is_ok());
+    assert!(CheckedSet::unsorted(&t, vec![one.clone(), two.clone()]).is_err());
     // a graph on 1..n is a sequence, on strings a record, and empty is <<>>
     for graph in [
         vec![(one.clone(), two.clone())],
@@ -481,10 +554,10 @@ fn a_name_table_keeps_ranks_fixed() {
     assert!(matches!(names.ranked("g", 7), Err(Decline::NameOrder(_))));
 }
 
-/// Booleans, integers and strings compare only within their kind, and TLC's sets and
-/// functions convert none of them, so a comparison across those kinds is TLC's error
-/// whichever is the receiver (checked against tla2tools.jar: `1 = "a"`, `"a" = 1`,
-/// `FALSE = 0`, `<<>> = 0`, `0 = {}`, `[a |-> 1] = 1`, `"ab" = <<"a", "b">>`)
+/// Booleans, integers, strings, sets and functions compare only within their kind, so a
+/// comparison across two kinds is TLC's error whichever is the receiver (checked against
+/// tla2tools.jar: `1 = "a"`, `"a" = 1`, `FALSE = 0`, `<<>> = 0`, `0 = {}`, `[a |-> 1] = 1`,
+/// `"ab" = <<"a", "b">>`, `{} = <<>>`, `<<1>> = {1}`, `{1} = [a |-> 1]`)
 #[test]
 fn kinds_tlc_never_compares_are_its_error_whichever_is_the_receiver() {
     let t = tree();
@@ -510,35 +583,38 @@ fn kinds_tlc_never_compares_are_its_error_whichever_is_the_receiver() {
         (&v.rec(vec![("a", v.int(1))]), &one),
         (&v.str("ab"), &v.seq(vec![v.str("a"), v.str("b")])),
         (&fls, &empty_set),
+        (&empty_set, &empty_seq),
+        (&v.set(vec![v.int(1)]), &v.seq(vec![v.int(1)])),
+        (&v.set(vec![v.int(1)]), &v.rec(vec![("a", v.int(1))])),
     ] {
         clash(x, y);
     }
-    // a model value keeps the pair open: an untyped one compares with every value, and a
-    // typed one's comparison depends on its letter
+    // an untyped model value compares with every value, a typed one only with model values
     assert_eq!(t.eq(&v.model("n"), &one), Ok(false));
-    assert!(matches!(
-        t.eq(&v.model("a_1"), &one),
-        Err(CheckError::Decline(Decline::Incomparable { .. }))
-    ));
-    // two kinds neither of which is a scalar may still answer for one receiver
-    assert!(matches!(
-        t.eq(&v.set(vec![one.clone()]), &v.seq(vec![one.clone()])),
-        Err(CheckError::Decline(Decline::Incomparable { .. }))
-    ));
+    clash(&v.model("a_1"), &one);
+    clash(&v.model("a_1"), &v.model("b_1"));
+    // a set and a function never compare
+    clash(&v.set(vec![one.clone()]), &v.seq(vec![one.clone()]));
     // a nested clash is no error: `<<1, 2>> = <<2, "a">>` is FALSE at the first element
-    assert!(matches!(
+    assert_eq!(
         t.eq(
             &v.seq(vec![v.int(1), v.int(2)]),
             &v.seq(vec![v.int(2), v.str("a")])
         ),
-        Err(CheckError::Decline(_))
-    ));
-    // TLC searches a set it has not normalized in insertion order, so `1 \in {1, "a"}` is
-    // TRUE while `1 \in {"a", 1}` fails: a set of two kinds stays declined
-    assert!(matches!(
-        t.set(vec![one.clone(), a.clone()]),
-        Err(OpError::Decline(Decline::Mixed { .. }))
-    ));
+        Ok(false)
+    );
+    // TLC searches a set it has not sorted in the order written, so `1 \in {1, "a"}` is TRUE
+    // while `1 \in {"a", 1}` fails
+    for (members, found) in [
+        (vec![one.clone(), a.clone()], true),
+        (vec![a.clone(), one.clone()], false),
+    ] {
+        let got = ops::mem::<_, OpError>(&t, &one, &v.set(members));
+        match found {
+            true => assert_eq!(got, Ok(true)),
+            false => assert!(matches!(got, Err(OpError::Tlc(OpFault::KindClash { .. })))),
+        }
+    }
     // a member of another kind is compared with one of the set's: `"a" \in {1}` fails
     assert!(matches!(
         ops::mem::<_, OpError>(&t, &a, &v.set(vec![one.clone()])),
@@ -703,7 +779,7 @@ fn string_ops_follow_tlc_utf16_units() {
 
 /// Same-class collections of equal size whose first differing element, key, or value clashes
 /// raise TLC's KindClash in either receiver order; collections of different sizes or whose
-/// first differing position does not clash stay declined rather than falsely faulting
+/// first differing position does not clash are unequal
 #[test]
 fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
     let t = tree();
@@ -712,25 +788,28 @@ fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
     let s_int = v.set(vec![v.int(1)]);
     let s_str = v.set(vec![v.str("a")]);
     let s_two = v.set(vec![v.int(1), v.int(2)]);
+    let listed = Told::new(&t, LISTED);
     for (x, y) in [(&s_int, &s_str), (&s_str, &s_int)] {
         assert!(matches!(
-            t.eq(x, y),
+            eq(&listed, x, y),
             Err(CheckError::Tlc(OpFault::KindClash { .. }))
         ));
         assert!(matches!(
-            t.cmp(x, y),
+            cmp(&listed, x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+        // TLC lists either one it has yet to list, as no set it compares by parts holds 1 or "a"
+        assert!(matches!(
+            t.eq(x, y),
             Err(CheckError::Tlc(OpFault::KindClash { .. }))
         ));
     }
-    for (x, y) in [(&s_two, &s_str), (&s_str, &s_two)] {
-        assert!(matches!(
-            t.eq(x, y),
-            Err(CheckError::Decline(Decline::Incomparable { .. }))
-        ));
-        assert!(matches!(
-            t.cmp(x, y),
-            Err(CheckError::Decline(Decline::Incomparable { .. }))
-        ));
+    for (x, y, order) in [
+        (&s_two, &s_str, Ordering::Greater),
+        (&s_str, &s_two, Ordering::Less),
+    ] {
+        assert_eq!(eq(&listed, x, y), Ok(false));
+        assert_eq!(cmp(&listed, x, y), Ok(order));
     }
 
     let f_a = v.fun(vec![
@@ -758,9 +837,44 @@ fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
     let t_a = v.seq(vec![v.int(1), v.str("a")]);
     let t_b = v.seq(vec![v.int(2), v.int(0)]);
     for (x, y) in [(&t_a, &t_b), (&t_b, &t_a)] {
+        assert_eq!(t.eq(x, y), Ok(false));
+    }
+}
+
+/// TLC compares two sets of one size member by member and ends at the first two that differ. An
+/// untyped model value differs from any other value, and two scalars of one kind never fail
+#[test]
+fn sets_of_one_size_differ_at_their_first_unshared_member() {
+    let t = tree();
+    let v = V(&t);
+    let one = |x: CanonValue| v.seq(vec![x]);
+    let mixed = [
+        v.set(vec![v.model("m"), one(v.int(1))]),
+        v.set(vec![v.model("n"), v.int(2)]),
+    ];
+    let tuples = v.set(vec![one(v.model("m")), one(v.int(1))]);
+    let scalars = v.set(vec![v.model("m"), v.int(1)]);
+    for (x, y) in [(&mixed[0], &mixed[1]), (&tuples, &scalars)] {
+        assert_eq!(t.eq(x, y), Ok(false));
+        assert_eq!(t.eq(y, x), Ok(false));
+    }
+    // the shared model value settles nothing, and the next two members are of two kinds
+    let shared = v.set(vec![v.model("m"), v.int(2)]);
+    assert!(matches!(
+        t.eq(&mixed[0], &shared),
+        Err(CheckError::Tlc(OpFault::KindClash { .. }))
+    ));
+    // TLC lists a set that holds 1 or a model value, and two listed sets of two sizes differ
+    let larger = v.set(vec![v.int(1), v.int(2), v.model("m")]);
+    let typed = v.set(vec![v.model("a_1"), v.model("a_2")]);
+    for (x, y) in [(&tuples, &larger), (&larger, &tuples)] {
+        assert_eq!(t.eq(x, y), Ok(false));
+    }
+    // a typed model value fails against a tuple
+    for (x, y) in [(&tuples, &typed), (&typed, &tuples)] {
         assert!(matches!(
             t.eq(x, y),
-            Err(CheckError::Decline(Decline::Incomparable { .. }))
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
         ));
     }
 }
@@ -823,8 +937,8 @@ fn interval_keyed_functions_decline_against_untyped_model_keys() {
 
 /// Probing a set or function whose members or keys have the same outer kind as the probe
 /// must never inspect the container as if it were a member: non-clashing nested probes
-/// decline cleanly instead of reporting a spurious `KindClash`, while true top-level kind
-/// clashes still raise `OpFault::KindClash`
+/// answer instead of reporting a spurious `KindClash`, while true top-level kind clashes
+/// still raise `OpFault::KindClash`
 #[test]
 fn probe_checks_member_sort_without_misreading_container_as_member() {
     let t = tree();
@@ -842,11 +956,9 @@ fn probe_checks_member_sort_without_misreading_container_as_member() {
         (&nested_12, &nested_a),
         (&set_12, &set_empty_a),
     ] {
-        assert!(
-            matches!(
-                ops::mem::<_, OpError>(&t, x, s),
-                Err(OpError::Decline(Decline::Incomparable { .. }))
-            ),
+        assert_eq!(
+            ops::mem::<_, OpError>(&Told::new(&t, LISTED), x, s),
+            Ok(false),
             "{x} \\in {s}"
         );
     }
@@ -859,20 +971,17 @@ fn probe_checks_member_sort_without_misreading_container_as_member() {
     let f_key = v.fun(vec![(v.int(0), v.int(10))]);
     let outer = v.fun(vec![(f_key, ok)]);
     let probe_key = v.fun(vec![(v.int(2), v.str("bad"))]);
-    assert!(matches!(
+    assert_eq!(
         ops::except::<_, OpError>(&t, &outer, &probe_key, &z),
-        Err(OpError::Decline(Decline::Incomparable { .. }))
-    ));
+        Ok(outer.clone())
+    );
     assert!(matches!(
         ops::apply::<_, OpError>(&t, &outer, &probe_key),
-        Err(OpError::Decline(Decline::Incomparable { .. }))
+        Err(OpError::Tlc(OpFault::NotInDomain { .. }))
     ));
     let fun_0a = v.fun(vec![(v.int(0), v.str("a"))]);
     let set_fun_12 = v.set(vec![v.fun(vec![(v.int(1), v.int(2))])]);
-    assert!(matches!(
-        ops::mem::<_, OpError>(&t, &fun_0a, &set_fun_12),
-        Err(OpError::Decline(Decline::Incomparable { .. }))
-    ));
+    assert_eq!(ops::mem::<_, OpError>(&t, &fun_0a, &set_fun_12), Ok(false));
 
     // true top-level kind clashes still raise `OpFault::KindClash`
     assert!(matches!(
@@ -891,4 +1000,233 @@ fn probe_checks_member_sort_without_misreading_container_as_member() {
         ops::apply::<_, OpError>(&t, &outer, &v.int(1)),
         Err(OpError::Tlc(OpFault::KindClash { .. }))
     ));
+}
+
+/// TLC tests every member of one operand of `\cup`, `\cap` and `\` in the other, so a member
+/// of another kind than one of the other's fails whatever order TLC holds the sets in, a model
+/// value beside it or not. `\subseteq` ends at the first member outside, which may come before
+/// the one that fails (checked against tla2tools.jar: `{a, 1} \cup {{}}`, `{{}} \cap {a, 1}`,
+/// `{a, 1} \ {"s"}`, `{a, 1} \subseteq {a, "s"}` and `"s" \in {a, 1}` fail, and
+/// `{a, 1} \subseteq {"s"}` is FALSE as TLC tests `a` first)
+#[test]
+fn a_member_of_another_kind_fails_every_walk_that_reaches_it() {
+    let t = tree();
+    let v = V(&t);
+    let (a, one, text, empty) = (v.model("a"), v.int(1), v.str("s"), v.set(vec![]));
+    let mixed = v.set(vec![a.clone(), one.clone()]);
+    let (sets, texts) = (v.set(vec![empty.clone()]), v.set(vec![text.clone()]));
+    let fails = |r: Result<CanonValue, OpError>, what: &str| {
+        assert!(
+            matches!(r, Err(OpError::Tlc(OpFault::KindClash { .. }))),
+            "{what}: {r:?}"
+        );
+    };
+    for (x, y) in [(&mixed, &sets), (&sets, &mixed), (&mixed, &texts)] {
+        fails(ops::union(&t, x, y), "union");
+        fails(ops::intersect(&t, x, y), "intersection");
+        fails(ops::diff(&t, x, y), "difference");
+    }
+    let test = |r: Result<bool, OpError>| r.map(|b| t.bool(b));
+    fails(test(ops::mem(&t, &text, &mixed)), "membership");
+    assert_eq!(ops::mem::<_, OpError>(&t, &a, &mixed), Ok(true));
+    let beside = v.set(vec![a.clone(), text.clone()]);
+    fails(test(ops::is_subseteq(&t, &mixed, &beside)), "inclusion");
+    assert_eq!(
+        ops::is_subseteq::<_, OpError>(&t, &mixed, &texts),
+        Ok(false)
+    );
+}
+
+/// TLC's `compareTo` ends at the first difference, so two values are in order where parts of two
+/// kinds come only after it, and clash where those are the first difference
+#[test]
+fn the_order_of_two_values_ends_at_their_first_difference() {
+    let t = tree();
+    let v = V(&t);
+    let none = || v.set(Vec::new());
+    let pair = |x: CanonValue, y: CanonValue| v.seq(vec![x, y]);
+    for (x, y) in [
+        (pair(v.int(1), v.int(2)), pair(v.int(2), none())),
+        (pair(v.model("m"), none()), pair(v.int(1), v.int(2))),
+        (v.seq(vec![none()]), pair(v.int(1), v.int(2))),
+        (v.set(vec![none()]), v.set(vec![v.int(1), v.int(2)])),
+        (
+            v.set(vec![v.int(1), v.model("m")]),
+            v.set(vec![v.seq(Vec::new()), v.model("n")]),
+        ),
+        (v.model("m"), none()),
+    ] {
+        assert_eq!(cmp(&t, &x, &y), Ok(Ordering::Less), "{x} {y}");
+        assert_eq!(cmp(&t, &y, &x), Ok(Ordering::Greater), "{y} {x}");
+    }
+    for (x, y) in [
+        (pair(v.int(1), v.int(2)), pair(v.int(1), none())),
+        (v.set(vec![v.int(1)]), v.set(vec![none()])),
+        (v.seq(vec![none()]), v.rec(vec![("a", v.int(1))])),
+        (
+            v.seq(vec![v.rec(vec![("a", v.int(1))])]),
+            v.seq(vec![v.seq(vec![none()])]),
+        ),
+    ] {
+        assert!(matches!(
+            cmp(&t, &x, &y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+    }
+    // a powerset may compare by its base, which differs here as the members do (checked against
+    // tla2tools.jar: `{SUBSET {1}, SUBSET {<<>>, n}}` has two members, and so has the set of the
+    // two written out)
+    let (x, y) = (v.set(vec![none(), v.set(vec![v.int(1)])]), none());
+    let z = v.set(vec![none(), v.set(vec![v.seq(Vec::new()), v.model("n")])]);
+    assert_eq!(cmp(&t, &y, &x), Ok(Ordering::Less));
+    assert_eq!(cmp(&t, &x, &z), Ok(Ordering::Less));
+    // `{1, 2} \X {1}` and `{1, 3} \X {"z"}` differ in the first factor, and their members clash
+    let product =
+        |m: i32, last: CanonValue| v.set(vec![pair(v.int(1), last.clone()), pair(v.int(m), last)]);
+    assert!(matches!(
+        cmp(&t, &product(2, v.int(1)), &product(3, v.str("z"))),
+        Err(CheckError::Decline(Decline::Incomparable { .. }))
+    ));
+}
+
+/// TLC compares two powersets, sets of functions, products or sets of records it has not listed by
+/// the sets they are made of. Where those fail with the listed members, TLC fails whatever it has
+/// listed. A product that differs in an earlier factor does not (checked against tla2tools.jar:
+/// `({1} \X {2}) = ({1} \X {"a"})` fails, and `({1, 2} \X {1}) = ({1, 3} \X {"z"})` is FALSE,
+/// where its listed members fail)
+#[test]
+fn sets_that_fail_by_members_and_by_parts_are_tlcs_error() {
+    let t = tree();
+    let v = V(&t);
+    let none = || v.set(Vec::new());
+    let one = |x: CanonValue| v.set(vec![x]);
+    let pair = |x: CanonValue, y: CanonValue| v.seq(vec![x, y]);
+    let rec = |x: CanonValue, y: CanonValue| v.rec(vec![("a", x), ("b", y)]);
+    let (int, a, z) = (|i| v.int(i), || v.str("a"), || v.str("z"));
+    let to = |key: CanonValue, x: CanonValue| v.fun(vec![(key, x)]);
+    let powerset = |x: CanonValue| v.set(vec![none(), one(x)]);
+    for (x, y) in [
+        (powerset(int(1)), powerset(a())),
+        (
+            v.set(vec![
+                none(),
+                one(none()),
+                one(one(int(1))),
+                powerset(int(1)),
+            ]),
+            v.set(vec![none(), one(none()), one(one(a())), powerset(a())]),
+        ),
+        (one(pair(int(1), int(2))), one(pair(a(), int(2)))),
+        (one(pair(int(1), int(2))), one(pair(int(1), a()))),
+        (one(rec(int(1), int(2))), one(rec(int(1), a()))),
+        (
+            one(to(pair(int(1), int(2)), int(0))),
+            one(to(pair(a(), int(2)), int(0))),
+        ),
+        (
+            one(to(pair(int(1), int(2)), powerset(int(1)))),
+            one(to(pair(int(1), int(2)), powerset(a()))),
+        ),
+    ] {
+        for got in [cmp(&t, &x, &y).map(|_| ()), eq(&t, &x, &y).map(|_| ())] {
+            assert!(
+                matches!(got, Err(CheckError::Tlc(OpFault::KindClash { .. }))),
+                "{x} vs {y}: {got:?}"
+            );
+        }
+    }
+    let product =
+        |m: i32, last: fn(&V) -> CanonValue| vec![pair(int(1), last(&v)), pair(int(m), last(&v))];
+    let (ints, strings) = (product(2, |v| v.int(1)), product(3, |v| v.str("z")));
+    let keyed = |keys: &[CanonValue]| v.fun(keys.iter().map(|k| (k.clone(), int(1))).collect());
+    for (x, y) in [
+        (v.set(ints.clone()), v.set(strings.clone())),
+        (
+            v.set(vec![rec(int(1), int(1)), rec(int(2), int(1))]),
+            v.set(vec![rec(int(1), z()), rec(int(3), z())]),
+        ),
+        (one(keyed(&ints)), one(keyed(&strings))),
+        (
+            v.set(vec![
+                none(),
+                one(ints[0].clone()),
+                one(ints[1].clone()),
+                v.set(ints),
+            ]),
+            v.set(vec![
+                none(),
+                one(strings[0].clone()),
+                one(strings[1].clone()),
+                v.set(strings),
+            ]),
+        ),
+    ] {
+        assert!(
+            matches!(
+                eq(&t, &x, &y),
+                Err(CheckError::Decline(Decline::Incomparable { .. }))
+            ),
+            "{x} = {y}"
+        );
+        let listed = Told::new(&t, LISTED);
+        assert!(
+            matches!(
+                eq(&listed, &x, &y),
+                Err(CheckError::Tlc(OpFault::KindClash { .. }))
+            ),
+            "{x} = {y}"
+        );
+    }
+}
+
+/// TLC compares two sets of records it has not listed field by field in the order of the names, so
+/// it fails on a field both have whose kinds differ before it meets one only the first has. Their
+/// listed members only differ (checked against tla2tools.jar, with `b` interned first:
+/// `{[b : {"bad"}, a : {1}]} # {[b : {0}, c : {1}]}` and a function on each of the two fail,
+/// where `{[b |-> "bad", a |-> 1]} # {[b |-> 0, c |-> 1]}` is TRUE)
+#[test]
+fn sets_of_records_with_other_fields_may_fail_by_parts() {
+    let t = Tree::new(NameTable::new(["b", "a", "c", "bad"]));
+    let v = V(&t);
+    let one = |x: CanonValue| v.set(vec![x]);
+    let (bad, ok) = (
+        one(v.rec(vec![("b", v.str("bad")), ("a", v.int(1))])),
+        one(v.rec(vec![("b", v.int(0)), ("c", v.int(1))])),
+    );
+    let listed = Told::new(&t, LISTED);
+    let keyed = |key: &CanonValue| v.fun(vec![(key.clone(), v.int(1))]);
+    for (x, y) in [
+        (bad.clone(), ok.clone()),
+        (one(bad.clone()), one(ok.clone())),
+        (v.seq(vec![bad.clone()]), v.seq(vec![ok.clone()])),
+        (keyed(&bad), keyed(&ok)),
+    ] {
+        assert!(
+            matches!(
+                eq(&t, &x, &y),
+                Err(CheckError::Decline(Decline::Incomparable { .. }))
+            ),
+            "{x} = {y}"
+        );
+        assert_eq!(eq(&listed, &x, &y), Ok(false), "{x} = {y}");
+    }
+    assert!(matches!(
+        ops::mem::<_, OpError>(&t, &ok, &one(bad.clone())),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+    // `@@` asks whether a key of the right function equals one of the left
+    assert!(matches!(
+        ops::merge_fcn::<_, OpError>(&t, &keyed(&bad), &keyed(&ok)),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
+    assert!(ops::merge_fcn::<_, OpError>(&listed, &keyed(&bad), &keyed(&ok)).is_ok());
+    assert_eq!(ops::mem::<_, OpError>(&listed, &ok, &one(bad)), Ok(false));
+    // a field of another name comes first here, so neither way reaches the kinds that differ
+    let (x, y) = (
+        one(v.rec(vec![("a", v.int(1)), ("bad", v.str("bad"))])),
+        one(v.rec(vec![("c", v.int(1)), ("bad", v.int(0))])),
+    );
+    for got in [eq(&t, &x, &y), eq(&listed, &x, &y)] {
+        assert_eq!(got, Ok(false), "{x} = {y}");
+    }
 }

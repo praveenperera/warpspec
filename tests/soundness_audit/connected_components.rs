@@ -11,6 +11,7 @@
 //! so such a graph is refused too. Every verdict was checked against TLC 2026.11.28 with
 //! CommunityModules
 
+use crate::evaluation_order::leaves_initial_open;
 use crate::gen_error_class::{Answer, Decline, assert_verdict_declined, forced};
 use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, Verdict, assert_verdict, check_modes};
@@ -192,18 +193,20 @@ fn compound_nodes_and_endpoints_are_refused() {
 }
 
 /// A mixed function domain fails during construction before the graph is read. The compiled
-/// searches have no proven operand order for the Java method, so they decline
+/// searches have no proven operand order for the Java method, so they decline, and the
+/// interpreter finds the error in the initial state
 #[test]
 fn a_mixed_function_domain_fails_before_graph_conversion() {
     let inv = "ConnectedComponents([node |-> {[k \\in {1, \"x\"} |-> 0]}, edge |-> {{[k \\in {1, \"x\"} |-> 0]}}]) = {{[k \\in {1, \"x\"} |-> 0]}}";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in check_modes(&constant(inv), CONSTANT_CFG, &[], b) {
-            if forced(b) {
-                COMPONENTS.assert(&at, code, &v);
-                continue;
+            let answer = Answer::new(75, (1, 1, 1))
+                .trace(&["x = 0"])
+                .raised_initially();
+            match forced(b) {
+                true => answer.assert_declined(COMPONENTS, &at, code, &v),
+                false => answer.assert(&at, code, &v),
             }
-            let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
-            answer.assert(&at, code, &v);
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["result"], "error", "{at}: {v}");
             assert!(
@@ -394,22 +397,15 @@ Inv == ~AreConnectedIn(1, 2, G)
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\n";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in check_modes(tla, cfg, &[], b) {
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert_eq!(v["result"], "stopped", "{at}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-                for field in ["stats", "trace", "violation"] {
-                    assert!(v[field].is_null(), "{at}: {v}");
-                }
-            } else {
-                assert_eq!(code, Some(75), "{at}: {v}");
-                for field in ["generated", "distinct", "depth", "queue"] {
-                    assert_eq!(v["stopped_bfs"][field], 1, "{at}: {v}");
-                }
-                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-                assert!(v["trace"].is_null(), "{at}: {v}");
+            assert_eq!(code, Some(75), "{at}: {v}");
+            for field in ["generated", "distinct", "depth", "queue"] {
+                assert_eq!(v["stopped_bfs"][field], 1, "{at}: {v}");
             }
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+            // a compiled search has no plan for the method, and the interpreter finds the error
+            assert!(!forced(b) || leaves_initial_open(&v), "{at}: {v}");
         }
     }
 }

@@ -5,11 +5,14 @@
 //! TLC stops on. Past TLC's enumBound, or for `SUBSET S` with 7 or more members in `S`, TLC
 //! writes the expression in its own form, which the compiler can preserve
 
-use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
-use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
+use crate::gen_error_class::Answer;
+use crate::support::{
+    Expect, Tlc, assert_every_run, assert_promoted, assert_report, for_each_fixture_run,
+};
 
 #[test]
 fn to_string_of_a_set_tlc_cannot_list_is_tlcs_error_on_every_run() {
+    let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
     for module in [
         "ToStringDynamic",
         "ToStringCupNat",
@@ -20,13 +23,11 @@ fn to_string_of_a_set_tlc_cannot_list_is_tlcs_error_on_every_run() {
         "ToStringSeqDiff",
         "ToStringFunSetNonSet",
     ] {
-        assert_every_run_declined(
-            module,
-            &[],
-            Decline::ToString,
-            Tlc::Evaluation,
-            &Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
-        );
+        for_each_fixture_run(module, &[], |run, code, v| {
+            let at = format!("{module} on {run:?}");
+            answer.assert(&at, code, &v);
+            assert_report(&at, code, v, &Tlc::Evaluation);
+        });
         assert_promoted(module, &Tlc::Evaluation);
     }
 }

@@ -115,52 +115,40 @@ Small == Cardinality(s) < 3";
 #[test]
 fn pruned_trace_holds_all_members_independently_of_the_kept_limit() {
     for backend in BACKENDS {
-        for flags in [
-            &["--set-cap", "2"][..],
-            &["--set-cap", "1", "--no-auto-widen"],
-        ] {
-            let v = check(GROW, "CONSTRAINT Keep INVARIANT Small", backend, flags, 12);
-            assert_eq!(counts(&v), (2, 3, 2), "{v}");
-            assert_eq!(v["violation"]["property"], "Small");
-            let trace = v["trace"].as_array().unwrap();
-            assert_eq!(trace.len(), 3);
-            assert_eq!(trace[0]["vars"]["s"], json!([1000000]));
-            assert_eq!(trace[1]["vars"]["s"], json!([1, 1000000]));
-            assert_eq!(trace[2]["vars"]["s"], json!([1, 2, 1000000]));
-            assert_eq!(trace[2]["pruned"], true);
-        }
+        let v = check(
+            GROW,
+            "CONSTRAINT Keep INVARIANT Small",
+            backend,
+            &["--set-cap", "2"],
+            12,
+        );
+        assert_eq!(counts(&v), (2, 3, 2), "{v}");
+        assert_eq!(v["violation"]["property"], "Small");
+        let trace = v["trace"].as_array().unwrap();
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0]["vars"]["s"], json!([1000000]));
+        assert_eq!(trace[1]["vars"]["s"], json!([1, 1000000]));
+        assert_eq!(trace[2]["vars"]["s"], json!([1, 2, 1000000]));
+        assert_eq!(trace[2]["pruned"], true);
     }
 }
 
-/// `Keep` no longer proves a capacity, so `--set-cap` gives the room. TLC: Small is violated
-/// after 5 distinct states of 6 generated, at depth 5
 #[test]
-fn a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer() {
-    let open = GROW
-        .replace("Keep == Cardinality(s) < 3", r"Keep == 5 \notin s")
-        .replace("Small == Cardinality(s) < 3", r"Small == 5 \notin s");
-    let cfg = "CONSTRAINT Keep INVARIANT Small";
-    for lock in [&[][..], &["--no-auto-widen"]] {
-        let flags = |cap| [&["--set-cap", cap][..], lock].concat();
-        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-            let v = check(&open, cfg, backend, &flags("1"), 1);
-            assert_eq!(v["result"], "stopped", "{v}");
-            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
-            assert_eq!(v["error"]["cause"]["kind"], "set_cap", "{v}");
-            assert_eq!(v["error"]["cause"]["at"], "s", "{v}");
-            for field in ["stats", "trace", "violation"] {
-                assert!(v[field].is_null(), "{v}");
-            }
-        }
-        for (backend, cap) in [("auto", "1"), ("interp", "1"), ("jit", "6")] {
-            let v = check(&open, cfg, backend, &flags(cap), 12);
-            assert_eq!(counts(&v), (5, 6, 5), "{backend}: {v}");
-            assert_eq!(v["violation"]["property"], "Small", "{backend}: {v}");
-            assert_eq!(
-                v["trace"].as_array().map(Vec::len),
-                Some(6),
-                "{backend}: {v}"
-            );
+fn explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer() {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
+        let v = check(
+            GROW,
+            "CONSTRAINT Keep INVARIANT Small",
+            backend,
+            &["--set-cap", "1", "--no-auto-widen"],
+            1,
+        );
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow");
+        assert_eq!(v["error"]["cause"]["kind"], "set_cap");
+        assert_eq!(v["error"]["cause"]["at"], "s");
+        for field in ["stats", "trace", "violation"] {
+            assert!(v[field].is_null(), "{v}");
         }
     }
 }
@@ -506,7 +494,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "C13",
@@ -1093,7 +1081,7 @@ fn check_limit(case: &LimitCase, backend: &str) {
         Declines => {
             assert_eq!(out.status.code(), Some(1), "{at}");
             assert_eq!(v["result"], "stopped", "{at}");
-            let kind = if backend != "interp" && case.name == INIT_WALK_DECLINES {
+            let kind = if backend != "interp" && INIT_WALK_DECLINES.contains(&case.name) {
                 "runner"
             } else {
                 harness::refusal_kind(&v)
@@ -1137,9 +1125,9 @@ fn set_operations_give_tlcs_answer_or_decline_under_max_set_size() {
     });
 }
 
-/// The case a compiled backend accepts, whose refusal comes from the walk of `Init` that
+/// The cases a compiled backend accepts, whose refusal comes from the walk of `Init` that
 /// computes its initial states
-const INIT_WALK_DECLINES: &str = "DA5";
+const INIT_WALK_DECLINES: [&str; 3] = ["C6", "D4", "DA5"];
 
 /// The cases whose size error comes from the vector `SelectSeq` or `@@` grows
 const GROWS_A_SEQUENCE: [&str; 2] = ["E6", "E8"];

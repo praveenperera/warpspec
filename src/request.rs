@@ -2,19 +2,10 @@
 pub(crate) mod dumps;
 mod limits;
 use crate::dispatch::tier0::RacePolicy;
-use crate::{engine, pcal, upgrade};
-use clap::{
-    ArgGroup, Args, Parser, Subcommand, ValueEnum,
-    builder::{EnumValueParser, PossibleValue, TypedValueParser},
-};
-pub(crate) use limits::tlc_options;
-use std::{
-    env,
-    ffi::{OsStr, OsString},
-    num::NonZeroU32,
-    path::PathBuf,
-    process::ExitCode,
-};
+use crate::{pcal, upgrade};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+pub(crate) use limits::{max_listed, tlc_options};
+use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;
@@ -35,7 +26,7 @@ pub(crate) enum Cmd {
     Gen(Box<crate::commands::generate::Gen>),
     /// Inspect or remove cached files
     Cache(crate::commands::cache::Cache),
-    /// Check the CPU JIT and cached code
+    /// Check the embedded runtime, toolchain and cached code
     Doctor(crate::commands::doctor::Doctor),
     Upgrade(upgrade::UpgradeArgs),
     /// Check a TLA+ model
@@ -56,65 +47,10 @@ pub(crate) struct Passed {
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub(crate) enum Cpu {
     Auto,
-    #[value(name = engine::NAME, aliases = engine::ALIASES)]
+    #[value(alias = "cranelift")]
     Jit,
+    Rustc,
     Interp,
-}
-
-/// The names of the CPU engine 0.5.0 removed, which would otherwise read as a typing mistake
-const REMOVED_CPU: [&str; 2] = ["rustc", "rust"];
-
-impl Cpu {
-    /// The engine `name` names, or why it names none, as `option` gave it
-    pub(crate) fn parse(option: &str, name: &str) -> Result<Self, UnknownCpu> {
-        let unknown = if REMOVED_CPU.iter().any(|old| name.eq_ignore_ascii_case(old)) {
-            UnknownCpu::Removed(format!(
-                "{option} was removed in 0.5.0; use jit, interp or auto"
-            ))
-        } else {
-            UnknownCpu::Never
-        };
-        Self::from_str(name, true).map_err(|_| unknown)
-    }
-}
-
-/// Why a name is no CPU engine
-pub(crate) enum UnknownCpu {
-    /// It was one until 0.5.0, which this message says
-    Removed(String),
-    Never,
-}
-
-/// Reads `--cpu-backend` as clap reads any value enum, except that a removed engine is named
-/// with what replaces it
-#[derive(Clone)]
-pub(crate) struct CpuParser;
-
-impl TypedValueParser for CpuParser {
-    type Value = Cpu;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Cpu, clap::Error> {
-        if let Some(name) = value.to_str()
-            && let Err(UnknownCpu::Removed(why)) =
-                Cpu::parse(&format!("--cpu-backend {name}"), name)
-        {
-            return Err(cmd.clone().error(clap::error::ErrorKind::InvalidValue, why));
-        }
-        EnumValueParser::<Cpu>::new().parse_ref(cmd, arg, value)
-    }
-
-    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
-        Some(Box::new(
-            Cpu::value_variants()
-                .iter()
-                .filter_map(|cpu| cpu.to_possible_value()),
-        ))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,12 +172,9 @@ pub(crate) fn cpu_backend(
     };
     match value.to_ascii_lowercase().as_str() {
         "interpreter" | "tier0" => Ok(Cpu::Interp),
-        name => Cpu::parse(&format!("{KEY}={value}"), name).map_err(|unknown| match unknown {
-            UnknownCpu::Removed(why) => why,
-            UnknownCpu::Never => {
-                format!("{KEY}={value:?}: expected auto, {} or interp", engine::NAME)
-            }
-        }),
+        "rust" => Ok(Cpu::Rustc),
+        v => Cpu::from_str(v, true)
+            .map_err(|_| format!("{KEY}={value:?}: expected auto, jit, rustc or interp")),
     }
 }
 
@@ -321,7 +254,7 @@ pub(crate) struct Check {
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
     /// CPU execution backend [default: $WARPSPEC_CPU_BACKEND or auto]
-    #[arg(long, value_name = "BACKEND", value_parser = CpuParser, conflicts_with = "gpu")]
+    #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<Cpu>,
     /// Require GPU execution on Metal or CUDA
     #[arg(long)]
@@ -408,8 +341,7 @@ pub(crate) struct Check {
     /// Managed cache size cap, e.g. 128M, 2G, 0, or unlimited [default: $WARPSPEC_CACHE_MAX or 128M]
     #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = parse_limit)]
     cache_max: Option<CacheLimit>,
-    /// Build in a scratch directory and neither read nor write a cache entry; a search that
-    /// outgrows memory still spills under the cache directory
+    /// Build in a scratch directory without reading or writing the cache
     #[arg(long)]
     no_cache: bool,
     #[command(flatten)]
@@ -632,8 +564,6 @@ pub(crate) struct Storage {
     pub table: Table,
     pub spill: Option<Spill>,
     pub live_spill_ram: Option<u64>,
-    /// `--cache-dir`, which takes a search's files under `--no-cache` too
-    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -848,8 +778,8 @@ impl Check {
             (None, None) => Table::Growing,
         };
         let live_spill_ram = live_spill_ram(&env).map_err(err)?;
-        let cache = Cache::parse(self.cache_dir.clone(), self.cache_max, self.no_cache, &env)
-            .map_err(err)?;
+        let cache =
+            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(err)?;
         let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(err)?;
         if self.no_trace {
             dumps.drop_traces();
@@ -861,7 +791,6 @@ impl Check {
                 ram: self.spill_ram,
             }),
             live_spill_ram,
-            cache_dir: self.cache_dir.clone(),
         };
         let g = self.generator;
         let integers = warpspec_interp::IntegerPolicy::from_tlc_flag(g.limits.tlc_ints);
@@ -1185,7 +1114,7 @@ mod tests {
         let set = try_request(
             &[],
             &[
-                ("WARPSPEC_CPU_BACKEND", OsString::from(" cranelift ")),
+                ("WARPSPEC_CPU_BACKEND", OsString::from(" rust ")),
                 ("WARPSPEC_CACHE_MAX", OsString::from(" 2G ")),
                 ("WARPSPEC_CODE_CACHE_MAX", OsString::from(" 0 ")),
                 ("WARPSPEC_LIVE_SPILL_RAM", OsString::from(" 512M ")),
@@ -1196,7 +1125,7 @@ mod tests {
         assert_eq!(
             set.backend,
             Backend::Automatic {
-                cpu: Cpu::Jit,
+                cpu: Cpu::Rustc,
                 cuda: Some(CudaBackend::Ptx),
             }
         );

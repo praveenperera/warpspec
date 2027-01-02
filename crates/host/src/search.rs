@@ -9,7 +9,7 @@
 mod bitmap;
 mod claims;
 mod direct;
-mod evidence;
+pub(crate) mod evidence;
 mod frontier;
 mod init;
 mod lineage;
@@ -36,7 +36,7 @@ pub(crate) use row::EncodingOrigin;
 pub(crate) use span::Sizes;
 pub(crate) use visited::{Numbering, Visited};
 
-use crate::ResolvedStorage;
+use crate::Storage;
 use crate::check_order::walk;
 use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
 use crate::init_order::claim_progress;
@@ -123,7 +123,7 @@ impl Properties {
 }
 
 impl<P: Spec> Discoveries<P> {
-    pub(crate) fn new(storage: &ResolvedStorage) -> Result<Self> {
+    pub(crate) fn new(storage: &Storage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
             walk_fault: None,
@@ -164,7 +164,7 @@ fn is_walk(request: &Request) -> bool {
 
 /// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
 /// depends on the workers `storage` asks for
-pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &ResolvedStorage) -> Result<SearchExit> {
+pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
     run_sized(seen, request, storage, Properties::Checked, InitEvidence::Strict, None)
 }
 
@@ -173,7 +173,7 @@ pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage
 pub(crate) fn run_sized<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &Request,
-    storage: &ResolvedStorage,
+    storage: &Storage,
     properties: Properties,
     evidence: InitEvidence,
     sizes: Option<Sizes>,
@@ -181,10 +181,9 @@ pub(crate) fn run_sized<P: Spec>(
     seen.encoding = None;
     seen.walk_fault = None;
     let route = Route::of::<P>(request, storage);
-    let numbers_graph = request.liveness
-        && P::meta().temporal_graph() == Ok(warpspec_abi::check_order::TemporalGraph::Direct);
+    let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
-        if numbers_graph || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if direct_liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
@@ -199,7 +198,7 @@ fn begin<P: Spec>(
     seen: &mut Discoveries<P>,
     table: &mut Visited,
     request: &Request,
-    storage: &ResolvedStorage,
+    storage: &Storage,
     checked: &'static LiveMeta,
     evidence: InitEvidence,
     route: Option<Route>,
@@ -229,9 +228,9 @@ fn begin<P: Spec>(
     }
     let (mut live, full_states) = if request.liveness {
         use warpspec_abi::check_order::TemporalGraph;
-        match meta.temporal_graph() {
-            Err(why) => return refused(crate::HostStop::unsupported(why.to_string()).into()),
-            Ok(TemporalGraph::Direct) => match Recorder::<P>::new(storage.live_spill()) {
+        match TemporalGraph::select(meta.symmetry, meta.view) {
+            Err(why) => return refused(crate::HostStop::unsupported(why).into()),
+            Ok(TemporalGraph::Direct) => match storage.live_spill().and_then(|s| Recorder::<P>::new(&s)) {
                 Ok(recorder) => (Some(recorder), false),
                 Err(e) => return refused(e),
             },
@@ -329,7 +328,7 @@ fn begin<P: Spec>(
 }
 
 /// Why this search cannot check the model's PROPERTIES
-fn unchecked_properties(request: &Request, storage: &ResolvedStorage) -> Option<&'static str> {
+fn unchecked_properties(request: &Request, storage: &Storage) -> Option<&'static str> {
     match request.search {
         Search::Continue => Some("PROPERTIES under --continue"),
         Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),

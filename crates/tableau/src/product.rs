@@ -574,6 +574,47 @@ pub struct ViewWitness<S, L> {
     pub back: Option<L>,
 }
 
+impl<S, L> ViewWitness<S, L> {
+    /// The concrete state of each node of `stem` and then of `cycle`, as often as the witness
+    /// went round it, with the step out of the node (none where the view stays the same), and
+    /// where among them the concrete cycle starts. `stem` and `cycle` are the views of the
+    /// product walk whose [`normalize_walk`] the witness replays
+    pub fn along(&self, stem: &[u32], cycle: &[u32]) -> (Vec<(&S, Option<&L>)>, usize) {
+        let moves = |walk: &[u32]| walk.windows(2).filter(|w| w[0] != w[1]).count();
+        let entry = match stem {
+            [] => 0,
+            [.., last] => moves(stem) + usize::from(*last != cycle[0]),
+        };
+        let round = moves(cycle) + usize::from(cycle[cycle.len() - 1] != cycle[0]);
+        let (turns, skipped) = match round {
+            0 => (1, 0),
+            n => ((self.path.len() - entry) / n, (self.first - entry) / n),
+        };
+        let mut views = stem.to_vec();
+        for _ in 0..turns {
+            views.extend_from_slice(cycle);
+        }
+        let mut at = 0;
+        let nodes = views
+            .iter()
+            .zip(views.iter().skip(1).chain([&cycle[0]]))
+            .map(|(from, to)| {
+                // the last step returns to the cycle's first state, where the walk may stay
+                let (state, _) = self.path.get(at).unwrap_or(&self.path[self.first]);
+                let step = (from != to).then(|| {
+                    at += 1;
+                    match self.path.get(at) {
+                        Some((_, label)) => label.as_ref(),
+                        None => self.back.as_ref(),
+                    }
+                });
+                (state, step.flatten())
+            })
+            .collect();
+        (nodes, stem.len() + skipped * cycle.len())
+    }
+}
+
 /// Lift a normalized view walk to a concrete cycle at the same product position.
 /// A first trip may be transient, so only a repeated concrete cycle entry closes it
 pub fn replay_view<S, L, E>(
@@ -1255,5 +1296,74 @@ mod tests {
         let step = Literal::decode(lit(true, 7, true));
         assert!(step.site(true, |_| true) == Site::Step);
         assert!(!step.tableau(|_| true));
+    }
+
+    /// The nodes [`ViewWitness::along`] gives for a walk over states `(view, count)`, where the
+    /// count rises on each entry to view 1 until `bound`
+    fn replayed(stem: &[u32], cycle: &[u32], bound: u32) -> (Vec<(u32, u32, Option<u32>)>, usize) {
+        let (mut short_stem, mut short_cycle) = (stem.to_vec(), cycle.to_vec());
+        normalize_walk(&mut short_stem, &mut short_cycle);
+        let first = stem.first().copied().unwrap_or(cycle[0]);
+        let witness = replay_view(
+            &short_stem,
+            &short_cycle,
+            (first, 0),
+            |a, b| a == b,
+            |&(_, n), to| Ok((to, (to, if to == 1 { bound.min(n + 1) } else { n }))),
+            |_, _, _, _| Ok(()),
+            || "the replay closes no cycle",
+        )
+        .unwrap();
+        let (nodes, close) = witness.along(stem, cycle);
+        let nodes = nodes
+            .into_iter()
+            .map(|(&(view, n), step)| (view, n, step.copied()));
+        (nodes.collect(), close)
+    }
+
+    #[test]
+    fn a_replayed_walk_keeps_every_node_of_the_product_walk() {
+        // one turn closes, and a step within a view stays where it is
+        assert_eq!(
+            replayed(&[0, 0], &[1, 1, 2], 1),
+            (
+                vec![
+                    (0, 0, None),
+                    (0, 0, Some(1)),
+                    (1, 1, None),
+                    (1, 1, Some(2)),
+                    (2, 1, Some(1)),
+                ],
+                2
+            )
+        );
+        // the cycle ends in the view it starts in, so its last node is at the state it returns to
+        assert_eq!(
+            replayed(&[1], &[1, 2, 1], 0),
+            (
+                vec![(1, 0, None), (1, 0, Some(2)), (2, 0, Some(1)), (1, 0, None)],
+                1
+            )
+        );
+        // a cycle that never leaves its view
+        assert_eq!(
+            replayed(&[0], &[1, 1], 1),
+            (vec![(0, 0, Some(1)), (1, 1, None), (1, 1, None)], 1)
+        );
+        // the first two turns meet new states, and the concrete cycle starts at the third
+        assert_eq!(
+            replayed(&[], &[1, 2], 2),
+            (
+                vec![
+                    (1, 0, Some(2)),
+                    (2, 0, Some(1)),
+                    (1, 1, Some(2)),
+                    (2, 1, Some(1)),
+                    (1, 2, Some(2)),
+                    (2, 2, Some(1)),
+                ],
+                4
+            )
+        );
     }
 }

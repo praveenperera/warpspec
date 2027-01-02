@@ -26,9 +26,6 @@ pub fn warpspec() -> &'static Path {
                 "--quiet",
                 "-p",
                 "warpspec",
-                // the checks on rustc run it from beside warpspec
-                "-p",
-                "warpspec-reference",
             ])
             .arg("--manifest-path")
             .arg(repo.join("Cargo.toml"))

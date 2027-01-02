@@ -7,7 +7,9 @@
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Decline, assert_declined};
+use crate::evaluation_order::{
+    Decline, assert_decline_noted, assert_declined, leaves_initial_open,
+};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -111,8 +113,11 @@ fn a_pruned_initial_state_is_checked_in_inits_order() {
                 } else {
                     INIT_WALK
                 };
-                assert_declined(&at, code, &v, why);
-                continue;
+                if !leaves_initial_open(&v) {
+                    assert_declined(&at, code, &v, why);
+                    continue;
+                }
+                assert_decline_noted(&at, &v, why);
             }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
@@ -222,8 +227,11 @@ fn an_initial_violation_stops_before_later_prints() {
                 } else {
                     Decline::Effects
                 };
-                assert_declined(&at, code, &v, why);
-                continue;
+                if !leaves_initial_open(&v) {
+                    assert_declined(&at, code, &v, why);
+                    continue;
+                }
+                assert_decline_noted(&at, &v, why);
             }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
@@ -395,8 +403,11 @@ fn a_kept_initial_violation_stops_before_a_later_error() {
                 } else {
                     INIT_WALK
                 };
-                assert_declined(&at, code, &v, why);
-                continue;
+                if !leaves_initial_open(&v) {
+                    assert_declined(&at, code, &v, why);
+                    continue;
+                }
+                assert_decline_noted(&at, &v, why);
             }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
@@ -442,7 +453,8 @@ CHECK_DEADLOCK FALSE\n";
 }
 
 /// BFS and DFID evaluate the constraint first (exit 75). Simulation checks
-/// invariants first (exit 12). Compiled walks and DFID need a complete batch.
+/// invariants first (exit 12). Compiled walks and DFID need a complete batch, and the
+/// interpreter finds the error where DFID has none.
 #[test]
 fn simulation_checks_initial_invariants_before_a_constraint_error() {
     let cases = [
@@ -478,10 +490,10 @@ Keep == IF x = 1 THEN Assert(FALSE, \"late constraint\") ELSE TRUE\n\
         for b in EVERY_BACKEND {
             for mode in [&[][..], &["--dfid", "5"][..]] {
                 let (code, v) = check(name, tla, cfg, b, mode);
+                assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
                 if forced(b) && mode.contains(&"--dfid") {
-                    assert_walk_declined(b, code, &v, INIT_BATCH);
-                } else {
-                    assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
+                    assert!(leaves_initial_open(&v), "{name} {b}: {v}");
+                    assert_decline_noted(b, &v, INIT_BATCH);
                 }
             }
             let (code, v) = check(name, tla, cfg, b, MODES[5]);

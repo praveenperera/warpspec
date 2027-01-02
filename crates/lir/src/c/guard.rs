@@ -5,8 +5,13 @@ use super::dialect::Dialect;
 use crate::analysis::{Division, DivisionOp};
 use crate::ir::{Int, Ty};
 
-/// MSL's trap flag, and CUDA's function that traps
+/// The flag a trap sets, which every function takes
 pub(super) const TRAP: &str = "ws_trap";
+
+/// The statement that traps. It only marks the trap, so a return follows it
+pub(super) fn trap_stmt() -> String {
+    format!("{TRAP} = 1u;")
+}
 
 /// An operation undefined in C++ for some operands, emitted as a helper function that traps on
 /// those and does the operation on the rest
@@ -33,9 +38,9 @@ impl Guard {
         }
     }
 
-    pub(super) fn call(self, d: Dialect, args: &[&str]) -> String {
+    pub(super) fn call(self, args: &[&str]) -> String {
         let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        args.extend(d.trap_arg());
+        args.push(TRAP.into());
         format!("{}({})", self.name(), args.join(", "))
     }
 
@@ -98,16 +103,13 @@ impl Guard {
                 (i, format!("{t} a, {t} b"), bad, value)
             }
         };
-        let params = std::iter::once(params)
-            .chain(d.trap_param())
-            .collect::<Vec<_>>()
-            .join(", ");
         Ok(format!(
-            "{} {} {}({params}) {{\n    if ({bad}) {{ {} return {}; }}\n    return {value};\n}}\n",
+            "{} {} {}({params}, {}) {{\n    if ({bad}) {{ {} return {}; }}\n    return {value};\n}}\n",
             d.func(),
             d.int(ret)?,
             self.name(),
-            d.trap(),
+            d.trap_param(),
+            trap_stmt(),
             d.lit(ret, 0)?,
         ))
     }

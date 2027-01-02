@@ -27,7 +27,17 @@ fn a_function_keeps_the_form_of_the_domain_it_was_built_on() {
         ("DomainForms", Tlc::Passed((4, 5, 4))),
     ];
     for (module, want) in cases {
-        assert_every_run(module, &[], &tier0_only(want));
+        let answered = match want {
+            // a forced backend declines `ToString`, and the interpreter then finds TLC's
+            // violation in the initial states
+            Tlc::Violated(..) => Expect {
+                tier0: want,
+                compiled: want,
+                compact: want,
+            },
+            _ => tier0_only(want),
+        };
+        assert_every_run(module, &[], &answered);
         assert_promoted(module, &want);
     }
 }

@@ -105,14 +105,6 @@ impl Backend {
         self.into()
     }
 
-    /// The program that checks on this backend: the reference beside `warpspec` for rustc
-    fn program(self, warpspec: &Path) -> Result<PathBuf> {
-        match self {
-            Self::Rustc => super::trace_validate::reference_bin(warpspec),
-            Self::AutoCold | Self::AutoWarm | Self::Interp | Self::Jit => Ok(warpspec.to_owned()),
-        }
-    }
-
     fn configure(self, cmd: &mut Command) {
         match self {
             Self::AutoCold => {
@@ -947,9 +939,8 @@ fn run_warpspec(
     env: &[(String, String)],
 ) -> Result<RunSummary> {
     let m = &sm.model;
-    let program = backend.program(warpspec)?;
     let command = || {
-        let mut cmd = Command::new(&program);
+        let mut cmd = Command::new(warpspec);
         model_env(&mut cmd, env)
             .current_dir(&m.dir)
             .arg("check")

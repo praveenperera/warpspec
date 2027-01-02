@@ -28,11 +28,11 @@ int main() {
     for (unsigned long long id = 0; id < WS_SIM_TRACES; id++) {
         State s;
         WsWalk w = ws_sim_begin(ws_init_words, n_init, seed, id, s);
-        while (w.status == WS_SIM_RUNNING && w.steps < WS_SIM_DEPTH) {
+        while (w.status == WS_WALK_RUNNING && w.steps < WS_SIM_DEPTH) {
             w.status = ws_sim_step(s, w, WS_SIM_DEADLOCK);
         }
         generated += w.generated;
-        if (w.status == WS_SIM_FAILED) {
+        if (w.status == WS_WALK_FAILED) {
             printf("{\"completed\":%llu,\"steps\":%llu,\"generated\":%llu,\"max_depth\":%llu,\"failing\":%llu,"
                    "\"failing_steps\":%llu,\"err\":%u,\"code\":%u}\n",
                    completed, steps, generated, max_depth, id, w.steps, w.err, w.code);

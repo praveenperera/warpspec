@@ -34,7 +34,7 @@ use crate::generated::{
     BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
-use crate::{ResolvedStorage, Totals};
+use crate::{Storage, Totals};
 
 /// Rows expanded one at a time between two progress counts
 const PROGRESS_ROWS: usize = 256;
@@ -181,7 +181,7 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) seen: &'a mut Discoveries<P>,
     pub(super) table: &'a mut Visited,
     pub(super) request: &'a Request,
-    pub(super) storage: &'a ResolvedStorage,
+    pub(super) storage: &'a Storage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
     /// Run a second concrete-state temporal pass after the reduced safety search passes
@@ -223,21 +223,23 @@ impl<P: Spec> Search<'_, P> {
             && !keep_all
             && self.seen.checkpoint.is_none()
             && dfid.is_none()
-            && sizes.is_none();
-        let mut bitmap_buffers = self.storage.bitmap_buffers().filter(|_| can_fast_bitmap);
+            && sizes.is_none()
+            && bitmap::in_memory(self.storage);
+        let mut fast_bitmap_tried = false;
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
         let mut last_before: Option<Passed> = None;
         let mut last_row: u64 = 0;
         let mut boundary = true;
         loop {
-            if let Some(buffers) = bitmap_buffers
+            if can_fast_bitmap
+                && !fast_bitmap_tried
                 && (expanded > start_expanded || meta.intern.is_none())
                 && let Route::Parallel(quiet) = route
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
             {
-                bitmap_buffers = None;
+                fast_bitmap_tried = true;
                 let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
                 let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
                 let fanout = 4;
@@ -255,7 +257,6 @@ impl<P: Spec> Search<'_, P> {
                     remaining,
                     seeded,
                     fanout,
-                    buffers,
                     checks,
                     quiet,
                 )? {
@@ -487,9 +488,7 @@ impl<P: Spec> Search<'_, P> {
             self.seen.liveness = Some(stats);
             if let Some(cycle) = cycle {
                 if self.rows.listed {
-                    let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                    let lasso = lasso_claim(&self.history, meta.live.checks[cycle.check].0, &cycle, &states)
-                        .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+                    let lasso = lasso_claim::<P>(&self.history, &self.seen.states, meta.live.checks[cycle.check].0, cycle)?;
                     return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
                         history: self.history,
                         lasso,
@@ -507,7 +506,7 @@ impl<P: Spec> Search<'_, P> {
                     last: Expansion { intermediates, parent: last_row, visit: Visit::Dequeue, emissions },
                     before,
                 };
-                let lasso = lasso_from_lineage::<P>(&self.lineage, self.table, meta.live.checks[cycle.check].0, &cycle)?;
+                let lasso = lasso_from_lineage::<P>(&self.lineage, self.table, meta.live.checks[cycle.check].0, cycle)?;
                 return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
                     stop,
                     lasso,
@@ -838,14 +837,13 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
-    use crate::Storage;
     use crate::search::test_support::{Models, family::Params};
     use crate::generated::Registry;
 
     #[test]
     fn rows_built_ahead_keep_the_family_cursor_of_each_build() {
-        assert_eq!(Models::NAMES, &["family", "pruned"]);
-        let storage = Storage::default().resolve().unwrap();
+        assert_eq!(Models::NAMES, &["div", "family", "pruned"]);
+        let storage = Storage::default();
         let quiet = Quiet::of::<Params>().expect("a model with no runtime");
         let state = Params::init()[0];
         let mut seen = Discoveries::<Params>::new(&storage).unwrap();
@@ -1079,7 +1077,7 @@ mod tests {
             table: crate::storage::Table::Compact(crate::storage::BucketCount::try_from(16).unwrap()),
             workers: NonZeroUsize::new(2),
             ..Default::default()
-        }.resolve().unwrap();
+        };
         let request = Request {
             startup: claim::StartupId::fresh(),
             execution: claim::ExecutionId::fresh(),
@@ -1293,7 +1291,7 @@ mod tests {
             table: crate::storage::Table::Exact,
             workers: NonZeroUsize::new(2),
             ..Default::default()
-        }.resolve().unwrap();
+        };
         let request = Request {
             startup: claim::StartupId::fresh(),
             execution: claim::ExecutionId::fresh(),

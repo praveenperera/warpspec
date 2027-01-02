@@ -2,7 +2,8 @@
 //! states are distinct. The search owns admission and stop precedence
 
 use crate::check_order::init_items_in_turn;
-use crate::generated::Spec;
+use crate::generated::{InitEffects, InitReplay, InvFailure, Spec, parse_inv_failure};
+use crate::trace::PrunedChecks;
 use warpspec_abi::check_order::CheckMode;
 
 pub use crate::check_order::{
@@ -46,6 +47,61 @@ fn ordered<T>(
         }
         Event::Candidate(at, item) => Some((at, item)),
     })
+}
+
+/// Which place in Init's order a run needs of a model that gives none
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unplaced {
+    /// Of what Init printed and set, which the checks of its states come between
+    Effects,
+    /// Of the initial state that fails a check, among those the constraints discard
+    Failure,
+}
+
+impl std::fmt::Display for Unplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Effects => {
+                "Init prints or writes registers, and a library of a model ABI version before 12 does not say between which of the initial states, so nothing tells what TLC does before it checks each"
+            }
+            Self::Failure => {
+                "an initial state fails a check, and a library of a model ABI version before 12 does not say which of the states the constraints discard come before it, so nothing tells the failure TLC meets first and its counts"
+            }
+        })
+    }
+}
+
+/// What a run that does Init's effects as `fx` says needs and the model leaves out. The
+/// runtime holds the recorded effects, none of them printed yet
+pub(crate) fn unplaced<P: Spec>(fx: InitEffects) -> Option<Unplaced> {
+    let meta = P::meta();
+    match meta.init_replay {
+        InitReplay::Indexed(_) => return None,
+        InitReplay::AllBeforeFirstCheck => {}
+    }
+    let streamed = match fx {
+        InitEffects::InOrder => true,
+        InitEffects::InitFirst => false,
+        // a log's match makes no check of Init's states
+        InitEffects::Upfront => return None,
+    };
+    let checks = !meta.invariant_names.is_empty() || meta.live.on;
+    if streamed && checks && meta.runtime.is_some() && (crate::rt::init_writes(0) || crate::rt::init_prints()) {
+        return Some(Unplaced::Effects);
+    }
+    if meta.init_generated <= 1 || meta.init_generated == P::init().len() as u64 {
+        return None;
+    }
+    let safety = first_failure::<P>(PrunedChecks::Checked, Candidates::Distinct)
+        .map(|stop| (stop.item, !matches!(parse_inv_failure::<P>(stop.fail.inv), Ok(InvFailure::Violated(_)))));
+    let property = || {
+        first_property_failure::<P>(PrunedChecks::Checked, Candidates::Distinct)
+            .map(|stop| (stop.item, !matches!(stop.fail, Live::Property(_))))
+    };
+    let (item, counted) = safety.or_else(property)?;
+    // a pruned state's failure is met once every kept state passes, so only its place counts
+    let other = matches!(item, Item::Kept(_)) && !meta.init_pruned.is_empty();
+    (other || (streamed && counted)).then_some(Unplaced::Failure)
 }
 
 fn start_through<P: Spec>(at: u32) {

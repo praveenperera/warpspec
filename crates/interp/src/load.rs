@@ -57,8 +57,7 @@ pub(crate) use effects::diagnostic_has_effects;
 use modules::Scoping;
 pub(crate) use modules::{load, load_under};
 pub use options::{
-    AfterAssigned, CycleSearch, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption,
-    WorkerChoice,
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
 pub(crate) use possible::ProgramCheck;
 pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};

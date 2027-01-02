@@ -170,7 +170,7 @@ fn sets_need_distinct_occurrences_at_init_and_on_a_step() {
             "",
             r"{<<<<5,2>>>>, [i \in {5} |-> 2], [i \in {3} |-> 4]}",
             "",
-            Compilation::Unsupported,
+            Compilation::Complete,
             json!([[[5, 2]], [[3, 4]], [[3, 4]]]),
             json!([[[3, 4]], [[5, 2]], [[5, 2]]]),
             json!([[[5,2]],{"3":4},{"5":2}]),

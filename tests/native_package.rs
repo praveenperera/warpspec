@@ -1,5 +1,5 @@
-//! A real spec compiled for the CPU, searched in-process by the Cranelift JIT through the host's
-//! model ABI, whose claim the reference machine then verifies
+//! A real spec compiled for the CPU, searched in-process by the host's drivers over the
+//! Cranelift JIT's code, whose claim the reference machine then verifies
 //!
 //! Each run goes startup → `pipeline::compile` (`CompileTarget::Cpu`) → the JIT runner →
 //! `ReadyRun::bind_packed_claim` → `ReadyRun::accept_claim`. The expected verdicts, counts and
@@ -17,27 +17,29 @@ mod settled;
 #[path = "../src/runner.rs"]
 mod runner;
 
-use std::ffi::c_void;
 use std::fs;
 use std::num::NonZeroU64;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use color_eyre::eyre::eyre;
 use pipeline::Fixture;
 use runner::jit::{JitError, JitRun, Refusal};
-use runner::native::{Admitted, Checks, NativeError};
+use runner::native::{Admitted, NativeError};
 use settled::{Settled, p_kept, p_pruned, ring_passes};
+use warpspec_abi::MAX_WORDS;
 use warpspec_abi::wire::claim::{self, Request, Search, SearchExit, WalkRequest};
 use warpspec_gen::pipeline::{
     self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
 };
 use warpspec_host::Registers;
-use warpspec_host::generated::ModelCode;
-use warpspec_host::model_abi::{
-    ABI_VERSION, EmitState, EmitSuccessor, EmitTraced, Extras, MAX_WORDS, ModelAbiMeta,
-    ModelVTable, StrRef, U32Slice, ValueVisitor, WidthRefusal,
+use warpspec_host::compiled::{
+    CompiledCode, Entry, FingerprintFn, InitOrder, ModelArena, ModelFacts, PrunedFacts,
+    SuccessorChunk, ValueWriter, WidthRefusal,
 };
-use warpspec_host::rt;
+use warpspec_host::generated::{
+    BuildOutcome, InitStop, NextOverflow, OrderedBuild, OrderedWalk, OverflowAction,
+};
 use warpspec_interp::{
     CompiledRegisters, CompiledSeenStates, Limits, RunConfig, StartupOutcome, Stop, Verdict,
     startup,
@@ -168,16 +170,6 @@ fn request(model: &str, words: u64) -> Request {
         liveness: false,
         seen_states: false,
         search: Search::Bfs,
-    }
-}
-
-/// A model checking `words`-word states named `name`, with deadlock checking and no liveness
-fn checks(name: &str, words: usize) -> Checks<'_> {
-    Checks {
-        name,
-        words,
-        deadlock: true,
-        liveness: false,
     }
 }
 
@@ -366,193 +358,181 @@ fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
     }
 }
 
-/// Dummy ABI callbacks for testing `Admitted` admission and `claim_alone` cleanup paths
-struct FakeVTable {
-    vt: ModelVTable,
-    _meta: Rc<ModelAbiMeta>,
-    _vars: Rc<[StrRef]>,
+/// A model of one state, `x = 0`, that steps to itself, whose search reaches its code only
+/// through what each test gives it
+struct Fake {
+    fingerprint: FingerprintFn,
+    expanded: AtomicBool,
 }
 
-impl FakeVTable {
-    fn new(
-        words: usize,
-        init: unsafe extern "C" fn(*mut c_void, EmitState, *mut c_void) -> u32,
-        successors: unsafe extern "C" fn(
-            *mut c_void,
-            *const u64,
-            EmitSuccessor,
-            *mut c_void,
-        ) -> u32,
-        ctx: *mut c_void,
-    ) -> Self {
-        static NAME: &[u8] = b"Fake";
-        static VAR: &[u8] = b"x";
-        let empty_str = StrRef {
-            ptr: std::ptr::null(),
-            len: 0,
-        };
-        let empty_u32s = U32Slice {
-            ptr: std::ptr::null(),
-            len: 0,
-        };
-        let vars: Rc<[StrRef]> = Rc::from([StrRef {
-            ptr: VAR.as_ptr(),
-            len: VAR.len(),
-        }]);
-        let meta = Rc::new(ModelAbiMeta {
-            name: StrRef {
-                ptr: NAME.as_ptr(),
-                len: NAME.len(),
-            },
-            words,
-            init_generated: 1,
+impl Fake {
+    fn new(fingerprint: FingerprintFn) -> Arc<Self> {
+        Arc::new(Self {
+            fingerprint,
+            expanded: AtomicBool::new(false),
+        })
+    }
+
+    fn facts() -> ModelFacts {
+        ModelFacts {
+            name: "Fake".into(),
+            words: 1,
             check_deadlock: true,
-            has_symmetry: false,
-            has_view: false,
-            var_names: Rc::as_ptr(&vars).cast::<StrRef>(),
-            n_vars: vars.len(),
-            slot_names: std::ptr::null(),
-            n_slots: 0,
-            invariant_names: std::ptr::null(),
-            n_invariants: 0,
-            liveness: std::ptr::null(),
-        });
-        let meta_ptr = Rc::as_ptr(&meta);
-        let vt = ModelVTable {
-            abi_version: ABI_VERSION,
-            meta: meta_ptr,
-            ctx,
-            init: Some(init),
-            successors: Some(successors),
-            traced_successors: Some(noop_traced),
-            invariants_hold: Some(always_hold),
-            decode_var: Some(noop_decode),
-            fingerprint: None,
-            canonicalize: None,
-            live_state: None,
-            live_step: None,
-            overflow_slot: None,
-            runtime: std::ptr::null(),
-            pruned: std::ptr::null(),
-            invariant_failed: None,
-            intern: std::ptr::null(),
-            overflow_fault: None,
-            action_fault: None,
-            init_error: empty_str,
-            successors_batch: None,
-            overflow_site: None,
-            live_tableau: None,
-            init_at: empty_u32s,
-            live_solutions: std::ptr::null(),
-            decode_overflow_var: None,
-            overflow_next: None,
-            init_constraint_error: empty_str,
-            live_safety_sinks: empty_u32s,
-            fingerprint_hi: None,
-            tlc_action_ids: empty_u32s,
-            traced_ordered: None,
-        };
-        Self {
-            vt,
-            _meta: meta,
-            _vars: vars,
+            symmetry: false,
+            view: false,
+            init: vec![0],
+            init_generated: 1,
+            init_order: InitOrder::Placed(Vec::new()),
+            init_stop: None,
+            unkeyed_init: Vec::new(),
+            var_names: vec!["x".into()],
+            slot_names: vec!["Next".into()],
+            actions: Some(vec![0]),
+            traces_copies: true,
+            invariant_names: Vec::new(),
+            inv_one_code: false,
+            dense_key_bits: 0,
+            pruned: PrunedFacts::NotNeeded,
+            runtime: None,
+            liveness: None,
         }
     }
 }
 
-unsafe extern "C" fn always_hold(_ctx: *mut c_void, _s: *const u64) -> u32 {
+// SAFETY: the entry functions read nothing through their pointers
+unsafe impl CompiledCode for Fake {
+    fn entry(&self) -> Entry {
+        Entry {
+            invariants_hold: always_hold,
+            invariant_failed: None,
+            fingerprint: self.fingerprint,
+            fingerprint_hi: None,
+            liveness: None,
+        }
+    }
+
+    fn successors(&self, s: &[u64], deliver: &mut dyn FnMut(SuccessorChunk<'_>)) {
+        self.expanded.store(true, Ordering::SeqCst);
+        deliver(SuccessorChunk::Kept(s));
+    }
+
+    fn traced_successors(
+        &self,
+        s: &[u64],
+        visit: &mut dyn FnMut(u32, &[u64]),
+    ) -> color_eyre::Result<()> {
+        visit(0, s);
+        Ok(())
+    }
+
+    fn ordered_builds(
+        &self,
+        s: &[u64],
+        visit: &mut dyn FnMut(OrderedBuild<'_, [u64]>) -> bool,
+    ) -> OrderedWalk {
+        visit(OrderedBuild {
+            slot: 0,
+            copies: 1,
+            cursor: &[],
+            outcome: BuildOutcome::Kept,
+            state: s,
+        });
+        OrderedWalk::Walked(1)
+    }
+
+    fn traced_pruned(
+        &self,
+        _: &[u64],
+        _: &mut dyn FnMut(u32, u32, &[u64]),
+    ) -> color_eyre::Result<()> {
+        Ok(())
+    }
+
+    fn first_failure(&self, _: &[u64], _: bool) -> color_eyre::Result<OverflowAction> {
+        unreachable!("every build is kept")
+    }
+
+    fn first_next_failure(&self, _: &[u64]) -> color_eyre::Result<NextOverflow> {
+        Ok(NextOverflow::None)
+    }
+
+    fn decode_var(&self, s: &[u64], _: usize, out: &mut ValueWriter) -> color_eyre::Result<()> {
+        out.int(s[0] as i64);
+        Ok(())
+    }
+
+    fn decode_pruned_var(
+        &self,
+        _: &[u64],
+        _: u32,
+        _: &[u64],
+        _: usize,
+        _: &mut ValueWriter,
+    ) -> color_eyre::Result<()> {
+        Err(eyre!("nothing is pruned"))
+    }
+
+    fn decode_init_pruned_var(
+        &self,
+        _: usize,
+        _: usize,
+        _: &mut ValueWriter,
+    ) -> color_eyre::Result<()> {
+        Err(eyre!("nothing is pruned"))
+    }
+
+    fn decode_failed_var(
+        &self,
+        _: &[u64],
+        _: usize,
+        _: &mut ValueWriter,
+    ) -> color_eyre::Result<()> {
+        Err(eyre!("no build fails"))
+    }
+
+    fn arena(&self) -> Option<&dyn ModelArena> {
+        None
+    }
+
+    fn start_runtime(&self) {}
+}
+
+unsafe extern "C" fn always_hold(_: *const u64) -> u32 {
     0
 }
 
-unsafe extern "C" fn noop_traced(
-    _ctx: *mut c_void,
-    _s: *const u64,
-    _emit: EmitTraced,
-    _user: *mut c_void,
-) -> u32 {
-    0
-}
-
-unsafe extern "C" fn noop_decode(
-    _ctx: *mut c_void,
-    _s: *const u64,
-    _var: usize,
-    _v: *const ValueVisitor,
-    _user: *mut c_void,
-) -> u32 {
-    0
-}
-
-unsafe extern "C" fn noop_succ(
-    _ctx: *mut c_void,
-    _s: *const u64,
-    _emit: EmitSuccessor,
-    _user: *mut c_void,
-) -> u32 {
-    0
-}
-
-unsafe extern "C" fn mark_called_init(
-    ctx: *mut c_void,
-    _emit: EmitState,
-    _user: *mut c_void,
-) -> u32 {
-    // SAFETY: `ctx` points to an `AtomicBool` in the test
-    unsafe { &*ctx.cast::<AtomicBool>() }.store(true, Ordering::SeqCst);
-    0
-}
-
-unsafe extern "C" fn dirty_error_init(
-    _ctx: *mut c_void,
-    _emit: EmitState,
-    _user: *mut c_void,
-) -> u32 {
-    rt::reg_set(true, 1, 7, 42);
+unsafe extern "C" fn one_fingerprint(_: *const u64) -> u64 {
     1
 }
 
-unsafe extern "C" fn dirty_emit_init(_ctx: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
-    rt::reg_set(true, 1, 9, 99);
-    let state = [0u64];
-    // SAFETY: `emit` is the host's init callback for 1-word states
-    unsafe { emit(user, state.as_ptr()) };
+/// 0, which marks an empty slot of the visited set and so stops the host with a panic
+unsafe extern "C" fn zero_fingerprint(_: *const u64) -> u64 {
     0
 }
 
-unsafe extern "C" fn zero_fingerprint(_ctx: *mut c_void, _s: *const u64) -> u64 {
-    // 0 is reserved by the model ABI and triggers a host-side `model_abi::fault` panic
-    0
+fn admit(facts: ModelFacts, code: Arc<Fake>, request: &Request) -> Result<Admitted, Refusal> {
+    Admitted::new(Arc::new(facts), code, false, request)
 }
 
 #[test]
 fn admitted_refuses_wrong_width_and_model_name() {
-    let fake = FakeVTable::new(1, mark_called_init, noop_succ, std::ptr::null_mut());
     for bad_words in [0, MAX_WORDS + 1] {
-        let res = unsafe {
-            Admitted::new(
-                &fake.vt,
-                checks("Fake", bad_words),
-                ModelCode::Library(0),
-                Extras::default(),
-                &request("Fake", 1),
-            )
+        let facts = ModelFacts {
+            words: bad_words,
+            ..Fake::facts()
         };
         assert_eq!(
-            res.err(),
+            admit(facts, Fake::new(one_fingerprint), &request("Fake", 1)).err(),
             Some(Refusal::Width(WidthRefusal { words: bad_words }))
         );
     }
-    let wrong_model = unsafe {
-        Admitted::new(
-            &fake.vt,
-            checks("Fake", 1),
-            ModelCode::Library(0),
-            Extras::default(),
-            &request("Other", 1),
-        )
-    };
     assert_eq!(
-        wrong_model.err(),
+        admit(
+            Fake::facts(),
+            Fake::new(one_fingerprint),
+            &request("Other", 1)
+        )
+        .err(),
         Some(Refusal::Model {
             request: "Other".into(),
             model: "Fake".into(),
@@ -561,68 +541,64 @@ fn admitted_refuses_wrong_width_and_model_name() {
 }
 
 #[test]
-fn claim_alone_checks_width_before_callbacks_and_cleans_up_after_errors_and_panics() {
-    // 1. A table whose metadata disagrees with the admitted width is refused before `init` runs
-    let init_called = AtomicBool::new(false);
-    let wrong_width = FakeVTable::new(
-        2,
-        mark_called_init,
-        noop_succ,
-        std::ptr::from_ref(&init_called).cast_mut().cast(),
-    );
-    let admitted = unsafe {
-        Admitted::new(
-            &wrong_width.vt,
-            checks("Fake", 1),
-            ModelCode::Library(0),
-            Extras::default(),
-            &request("Fake", 1),
-        )
-    }
-    .unwrap();
+fn claim_alone_refuses_contradictory_facts_before_the_code_runs() {
+    let stop = |change: fn(&mut ModelFacts)| {
+        let code = Fake::new(one_fingerprint);
+        let mut facts = Fake::facts();
+        change(&mut facts);
+        let why = host_error(
+            admit(facts, Arc::clone(&code), &request("Fake", 1))
+                .unwrap()
+                .search(),
+        );
+        assert!(!code.expanded.load(Ordering::SeqCst), "{why}");
+        why
+    };
     assert_eq!(
-        host_error(admitted.search()),
-        "the table's states are 2 words, not the 1 its run was admitted for"
+        stop(|f| f.actions = Some(Vec::new())),
+        "0 TLC actions for 1 slots"
     );
+    assert_eq!(
+        stop(|f| f.init_order = InitOrder::Placed(vec![0, 1])),
+        "2 places in Init's order for 1 initial states"
+    );
+    assert_eq!(
+        stop(|f| f.init_stop = Some(InitStop::View)),
+        "an error evaluating the VIEW of an initial state, for a model without a VIEW"
+    );
+    assert_eq!(
+        stop(|f| f.pruned = PrunedFacts::Checked {
+            init_codes: vec![0]
+        }),
+        "a failure of a pruned initial state has an unknown code"
+    );
+}
+
+#[test]
+fn claim_alone_runs_the_model_and_cleans_up_after_a_panic() {
+    let code = Fake::new(one_fingerprint);
+    let exit = admit(Fake::facts(), Arc::clone(&code), &request("Fake", 1))
+        .unwrap()
+        .search()
+        .unwrap();
+    assert!(code.expanded.load(Ordering::SeqCst));
     assert!(
-        !init_called.load(Ordering::SeqCst),
-        "init ran despite mismatched table width"
+        matches!(exit.claim().outcome(), SearchExit::Bfs(_)),
+        "{:?}",
+        exit.claim().outcome()
     );
 
-    // 2. An init error after mutating registers still resets the runtime via `Installed::drop`
-    let failing = FakeVTable::new(1, dirty_error_init, noop_succ, std::ptr::null_mut());
-    let admitted = unsafe {
-        Admitted::new(
-            &failing.vt,
-            checks("Fake", 1),
-            ModelCode::Library(0),
-            Extras::default(),
-            &request("Fake", 1),
-        )
-    }
-    .unwrap();
-    assert_eq!(host_error(admitted.search()), "init failed with status 1");
-    assert!(rt::snapshot().is_empty());
-
-    // 3. A host panic inside `claim_alone` is caught, resets the runtime, and leaves the
-    //    session lock usable by a subsequent real JIT run
-    let mut panicking = FakeVTable::new(1, dirty_emit_init, noop_succ, std::ptr::null_mut());
-    panicking.vt.fingerprint = Some(zero_fingerprint);
-    let admitted = unsafe {
-        Admitted::new(
-            &panicking.vt,
-            checks("Fake", 1),
-            ModelCode::Library(0),
-            Extras::default(),
-            &request("Fake", 1),
-        )
-    }
+    // a host panic is caught and leaves the session lock usable by a real run
+    let panicking = admit(
+        Fake::facts(),
+        Fake::new(zero_fingerprint),
+        &request("Fake", 1),
+    )
     .unwrap();
     assert_eq!(
-        host_error(admitted.search()),
-        "the model stopped the host: model library Fake: fingerprint returned 0, which the model ABI reserves"
+        host_error(panicking.search()),
+        "the model stopped the host: compiled model Fake: fingerprint returned 0, which marks an empty slot"
     );
-    assert!(rt::snapshot().is_empty());
     assert_eq!(
         settle("Cut", CUT, "INIT Init\nNEXT Next\nINVARIANT Moved\n"),
         Ok(moved())

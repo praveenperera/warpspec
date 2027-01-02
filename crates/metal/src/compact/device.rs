@@ -4,16 +4,17 @@
 use std::num::NonZeroUsize;
 
 use eyre::{Result, bail};
+use warpspec_abi::kernel::CTL_N;
+use warpspec_abi::kernel::metal::{CTL_WORDS, ST_WORDS};
 use warpspec_gpu::spill::{SpanExpand, SpillDevice};
 use warpspec_store::spill::{Faults, Misses, decode};
 
 use crate::bfs::{
-    Args, CTL_N, CTL_WORDS, ERR_FRONTIER_FULL, ERR_TABLE_FULL, STATS_WORDS, bytes_of,
-    eval_init_states, read_stats, state_bytes,
+    Args, ERR_FRONTIER_FULL, ERR_TABLE_FULL, bytes_of, eval_init_states, read_stats, state_bytes,
 };
 use crate::compact::Options;
 use crate::runtime::{Arg, Buffer, Gpu, Kernel, Library};
-use crate::{Model, cset};
+use crate::{ModelMeta, cset};
 
 /// msl/compact.metal's `CGeo`
 #[repr(C)]
@@ -105,7 +106,7 @@ impl<'g> Metal<'g> {
     pub(super) fn new(
         gpu: &'g Gpu,
         lib: &'g Library,
-        model: &Model,
+        meta: &ModelMeta,
         opts: &Options,
         threads: usize,
     ) -> Result<Self> {
@@ -127,10 +128,10 @@ impl<'g> Metal<'g> {
         let group = [&seed, &expand, &expand_sym, &filter, &insert, &check]
             .iter()
             .fold(opts.group, |g, k| g.min(k.max_threads()));
-        let words = model.meta().words;
+        let words = meta.words;
         let g = cset::Geo::new(opts.buckets);
         let cands_fp = usize::try_from(opts.cands)? * 8;
-        let sym = if model.meta().symmetry {
+        let sym = if meta.symmetry {
             Some(MetalCompactSym {
                 cand_key: gpu.buffer(cands_fp, "symmetry candidate keys")?,
                 init_code: gpu
@@ -159,7 +160,7 @@ impl<'g> Metal<'g> {
             cand_len: gpu.buffer(4, "candidate count")?,
             miss_len: gpu.buffer(4, "miss count")?,
             lost: gpu.buffer(4, "lost count")?,
-            stats: gpu.buffer(STATS_WORDS * 4, "stats")?,
+            stats: gpu.buffer(ST_WORDS * 4, "stats")?,
             ctl: gpu.buffer(CTL_WORDS * 4, "level control")?,
             grid: gpu.buffer(12, "filter grid")?,
             gpu,
@@ -179,7 +180,7 @@ impl<'g> Metal<'g> {
             chunk: opts.chunk,
             cands: opts.cands,
             group,
-            deadlock: model.meta().check_deadlock,
+            deadlock: meta.check_deadlock,
             threads,
             gpu_s: 0.0,
             sym,
@@ -277,7 +278,7 @@ impl SpillDevice for Metal<'_> {
             self.cur
                 .slice_mut::<u64>(words.len())
                 .copy_from_slice(words);
-            self.stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+            self.stats.slice_mut::<u32>(ST_WORDS).fill(0);
             self.cand_len.slice_mut::<u32>(1)[0] = 0;
             self.miss_len.slice_mut::<u32>(1)[0] = 0;
             self.ctl.slice_mut::<u32>(CTL_WORDS)[CTL_N] = n as u32;
@@ -434,7 +435,7 @@ impl SpillDevice for Metal<'_> {
         unsafe {
             self.cand_len.slice_mut::<u32>(1)[0] = keep;
             self.miss_len.slice_mut::<u32>(1)[0] = 0;
-            self.stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+            self.stats.slice_mut::<u32>(ST_WORDS).fill(0);
         }
         let mut fb = self.gpu.batch()?;
         fb.dispatch(
@@ -464,7 +465,7 @@ impl SpillDevice for Metal<'_> {
             self.cur
                 .slice_mut::<u64>(words.len())
                 .copy_from_slice(words);
-            self.stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+            self.stats.slice_mut::<u32>(ST_WORDS).fill(0);
         }
         let mut b = self.gpu.batch()?;
         b.dispatch(

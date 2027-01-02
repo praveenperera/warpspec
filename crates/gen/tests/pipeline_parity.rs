@@ -401,7 +401,7 @@ Next == x < 3 /\ (Inc \cdot Inc)"
         ),
         "CHECK_DEADLOCK FALSE PROPERTY Prop",
     )
-    .declines(End::Pass, (3, 5, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 5, 3));
 }
 
 #[test]
@@ -1246,12 +1246,12 @@ fn a_filter_over_subsets() {
         ),
         (
             "SubsetAssert",
-            Answer::Declines(End::InitError, (2, 2, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (2, 2, 1)),
             "Assert(e # 2, \"e = 2\")",
         ),
         (
             "SubsetInt",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Identity),
+            Answer::Compiles(End::InitError, (1, 1, 1)),
             "e",
         ),
     ] {
@@ -1371,7 +1371,7 @@ fn regression_specs() {
         ),
         (
             "SparseBitsetUnion",
-            Answer::Stops(End::Pass, (301, 301, 301), None),
+            Answer::Compiles(End::Pass, (301, 301, 301)),
         ),
         (
             "SparseNatField",
@@ -1687,7 +1687,7 @@ Inv == x = 1",
         .compiled
         .expect("startup gives snapshot")
         .expect("compiles with arena sink");
-    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(model.lir().meta.init_at, vec![1, 0]);
     assert_eq!(
         model.found().stop,
@@ -1799,8 +1799,7 @@ Inv == x \subseteq x",
     .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
-/// Always-raising TLC evaluation errors in invariants compile, while non-boolean invariants
-/// decline cleanly so replay never sees an unclaimed NotBoolean error
+/// Invariants TLC always fails to evaluate compile, those whose value is no Boolean among them
 #[test]
 fn raising_and_non_boolean_invariants_match_tlc() {
     case(
@@ -1822,7 +1821,7 @@ Next == x' = 1 - x
 Inv == x + 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+    .compiles(invariant_error("Inv"), (1, 1, 1));
     case(
         "NonBooleanInvConditional",
         r"EXTENDS Integers
@@ -1832,11 +1831,7 @@ Next == x' = 1 - x
 Inv == IF x = 0 THEN TRUE ELSE 1",
         "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
     )
-    .gives(Answer::Stops(
-        invariant_error("Inv"),
-        (2, 2, 2),
-        Some(TrapReason::Unsupported),
-    ));
+    .compiles(invariant_error("Inv"), (2, 2, 2));
 }
 
 /// Non-empty tuples stored in sequence-sorted temporaries prove Head/Tail total without
@@ -2418,10 +2413,7 @@ Inv == n < 2"
 
 #[test]
 fn product_key_receivers() {
-    use warpspec_gen::pipeline::{
-        self, CompileRequest, CompileTarget, DeclineReason, lower::LowerError,
-    };
-    let symmetry = case(
+    let product = case(
         "ProductSymmetry",
         r#"EXTENDS TLC, Naturals
 CONSTANTS a,b
@@ -2433,19 +2425,12 @@ Sym == Permutations({a,b})
 TypeOK == f \in [Keys -> BOOLEAN]"#,
         "CONSTANTS a=a b=b\nSYMMETRY Sym\nINVARIANT TypeOK",
     );
-    let model = symmetry.compiles(End::Pass, (3, 7, 3));
+    let model = product.compiles(End::Pass, (3, 7, 3));
     assert_eq!(model.lir().meta.words, 1);
     assert!(
         matches!(&model.package.plan().schema.vars[0].repr, VarRepr::Function { keys, .. } if keys.len() == 8)
     );
-    symmetry.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
-        assert!(matches!(
-            pipeline::compile(input, Default::default()),
-            Err(LowerError::Declined(
-                DeclineReason::UnsupportedFeature { .. }
-            ))
-        ));
-    });
+    product.answers_on_gpus(End::Pass, (3, 7, 3));
     rustc_agrees(&[&model]);
 
     case(

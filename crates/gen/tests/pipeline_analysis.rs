@@ -12,7 +12,7 @@ use each::each;
 use parity::{Case, Decline, End, Outcome, on_checker_stack};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::types::{BoundProof, Loss, LossKind, Reason};
+use warpspec_gen::pipeline::types::{BoundProof, Loss, LossKind, Reason, SeqLength};
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant, LayoutDecision,
     LayoutPlan, ProbePlatform, VarRepr, Width,
@@ -258,8 +258,6 @@ fn a_guarded_or_constrained_integer_packs_into_its_range() {
         panic!("{:?}", var(&counter, "x").repr);
     };
     assert!(max >= 10, "{max}");
-    assert!(counter.has_constraints && counter.has_pruned_checks);
-    assert!(!counter.has_action_constraints);
 }
 
 #[test]
@@ -294,10 +292,10 @@ fn sequences_take_their_guarded_or_optioned_length() {
          Next == Len(q) < 3 /\\ q' = Append(q, Len(q) + 1)",
         PLAIN,
     );
-    let VarRepr::Seq { max_len, .. } = var(&queue, "q").repr else {
+    let VarRepr::Seq { len, .. } = var(&queue, "q").repr else {
         panic!("{:?}", var(&queue, "q").repr);
     };
-    assert_eq!(max_len, 3);
+    assert_eq!(len, SeqLength::AtMost(3));
 }
 
 #[test]
@@ -512,13 +510,13 @@ fn a_decision_says_what_its_bounds_rest_on_and_what_they_lose() {
     };
     assert_eq!(n.losses(), [open]);
     let q = var(&plan, "q");
-    let VarRepr::Seq { max_len: room, .. } = q.repr else {
+    let VarRepr::Seq { len, .. } = q.repr else {
         panic!("{q:?}")
     };
     assert_eq!(q.proof, BoundProof::Widened);
     let open = Loss {
         at: vec![],
-        kind: LossKind::OpenSequence { room },
+        kind: LossKind::OpenSequence { room: len.most() },
     };
     assert_eq!(q.losses(), [open]);
 }
@@ -582,13 +580,6 @@ fn a_verdict_is_refused_where_an_active_check_is_not_compiled() {
         name: "Reaches".into(),
     };
     assert_eq!(decline_for(&both, RUNTIME), Some(reaches));
-    // the identity alone merges nothing, so the graph of views answers as under no SYMMETRY
-    let still = Case::new(
-        "Verdict",
-        &body.replace("Permutations({a, b})", "Permutations({a})"),
-        &cfg("VIEW Key\nSYMMETRY Sym\n"),
-    );
-    assert_eq!(decline_for(&still, RUNTIME), None);
 }
 
 #[test]

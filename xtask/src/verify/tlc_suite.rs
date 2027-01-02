@@ -128,14 +128,6 @@ impl Backend {
         }
     }
 
-    /// The program that checks on this backend: the reference beside `warpspec` for rustc
-    fn program(self, warpspec: &Path) -> Result<PathBuf> {
-        match self {
-            Self::Rustc => super::trace_validate::reference_bin(warpspec),
-            Self::AutoCold | Self::Jit | Self::Interp => Ok(warpspec.to_owned()),
-        }
-    }
-
     fn command(self, binary: &Path) -> Command {
         let mut cmd = Command::new(binary);
         cmd.arg("check");
@@ -2257,7 +2249,7 @@ fn tempfile_dir_path(prefix: &str) -> PathBuf {
 
 /// warpspec's check of `m`, in the model's directory as TLC's
 fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
-    let mut cmd = opts.backend.command(&opts.backend.program(&opts.warpspec)?);
+    let mut cmd = opts.backend.command(&opts.warpspec);
     cmd.current_dir(&m.dir)
         .arg(format!("{}.tla", m.spec))
         .arg(&m.cfg)

@@ -113,9 +113,10 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
             Lazy::Filter(_) => Err(opaque()),
             Lazy::FailedFilter(_, _, err) => Err(err.error().to_fault()),
-            Lazy::Unreduced(_, _, Origin::Enum) => Err(Fault::eval(format!(
-                "Failed to compare members when printing {v}"
-            ))),
+            Lazy::Unreduced(xs, _, Origin::Enum) => l
+                .normalize_literal(xs, Budget::DIAGNOSTIC)?
+                .iter()
+                .try_for_each(check_diagnostic),
             Lazy::Union(_) | Lazy::Unreduced(_, _, Origin::Filter(..)) => {
                 if v.has_opaque_lazy() {
                     return Err(opaque());

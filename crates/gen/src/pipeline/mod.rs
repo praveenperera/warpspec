@@ -53,7 +53,8 @@ pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, DeclineRule,
     EffectGrant, FaultSite, FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform,
-    SiteCause, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
+    Room, SiteCause, Slots, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr,
+    Width,
 };
 
 use std::rc::Rc;
@@ -104,18 +105,42 @@ impl CompilePlan {
     }
 }
 
+/// [`compile`] with the program it lowered, for a comparison of what later passes make of it
+pub fn compile_with_core<'i, 's>(
+    input: &'i CompilerInput<'s>,
+    options: CompileOptions,
+) -> Result<(CompiledPackage, core_ir::VerifiedCore<'i, 's>), LowerError> {
+    let state = PollState::default();
+    let control = Polling::new(&Unbounded, &state);
+    analysis::analyze_under(input, options.into(), control)
+        .and_then(|facts| chosen(facts, control, |package, core| (package, core)))
+        .map_err(ControlledError::unbounded)
+}
+
 /// The passes after the analysis, whose first decline is the check's
 fn package(
     facts: PipelineFacts<'_, '_>,
     control: Polling<'_>,
 ) -> Result<CompiledPackage, ControlledError> {
+    chosen(facts, control, |package, _| package)
+}
+
+/// What `keep` takes of the package and of the specialization it was lowered from
+fn chosen<'i, 's, T>(
+    facts: PipelineFacts<'i, 's>,
+    control: Polling<'_>,
+    keep: impl Fn(CompiledPackage, core_ir::VerifiedCore<'i, 's>) -> T,
+) -> Result<T, ControlledError> {
     control.check()?;
     let layout = Rc::new(schema::infer_schema(facts)?);
-    let (package, weight) = specialize::unrolled(
+    let (kept, weight) = specialize::unrolled(
         layout,
         control,
         specialize::UNROLLS,
-        |specialized| written(specialized, control),
+        |specialized| {
+            let (package, weight, core) = written(specialized, control)?;
+            Ok((keep(package, core), weight))
+        },
         |(_, weight)| weight.light(),
         |(_, weight), (_, least)| weight.under(*least),
     )?;
@@ -124,23 +149,25 @@ fn package(
             .with_detail("a function too large to compile in the memory a check may take")
             .into());
     }
-    Ok(package)
+    Ok(kept)
 }
 
 /// Lower a complete specialization and measure its size
-fn written(
-    specialized: Specialized<'_, '_>,
+fn written<'i, 's>(
+    specialized: Specialized<'i, 's>,
     control: Polling<'_>,
-) -> Result<(CompiledPackage, Weight), ControlledError> {
+) -> Result<(CompiledPackage, Weight, core_ir::VerifiedCore<'i, 's>), ControlledError> {
+    let tree = &specialized.layout().input().startup.tree;
     // a run would report the error, but the interpreter owns what TLC shows of it
-    if core_ir::init_only_fails(&specialized.program().init, control)? {
+    if core_ir::init_only_fails(&specialized.program().init, tree, control)? {
         return Err(DeclineReason::InitialEvaluation.into());
     }
     control.check()?;
     let core =
         core_ir::verify_core(specialized).map_err(|e| LowerError::Internal(format!("{e:?}")))?;
     control.check()?;
-    lower::lower_under(&core, control)
+    let (package, weight) = lower::lower_under(&core, control)?;
+    Ok((package, weight, core))
 }
 
 impl CompiledPackage {

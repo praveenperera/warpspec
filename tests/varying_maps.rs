@@ -1,12 +1,10 @@
 //! Functions whose domain changes from state to state, bags among them: every engine gives
 //! pinned TLC's verdict, counts, error and trace, or stops with no answer
 //!
-//! Each expected answer comes from TLC with one worker, which runs again beside the engines
+//! Each expected answer comes from `tools/tla2tools.jar` with one worker, which
+//! `WARPSPEC_LIVE_TLC=1` runs again beside the engines
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
-use harness::SelectCpu;
 
 use std::{fs, path::PathBuf, process::Command};
 
@@ -79,8 +77,7 @@ impl Model {
         let mut cmd = warpspec(&["check"]);
         cmd.arg(&self.tla)
             .arg(&self.cfg)
-            .args(["--cpu", "--threads", "1"])
-            .cpu_backend_arg(backend)
+            .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
             .args(extra)
             .env("WARPSPEC_CACHE_DIR", harness::cache_dir());
         cmd
@@ -145,14 +142,18 @@ impl Model {
 
     /// The pinned jar still gives `want`
     fn tlc(&self, want: &Answer) {
-        let Some(classpath) = live_tlc::with_community() else {
+        if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
             return;
-        };
+        }
         let meta = tempfile::tempdir().unwrap();
         let out = Command::new("java")
             .current_dir(self.tla.parent().unwrap())
             .arg("-cp")
-            .arg(classpath)
+            .arg(format!(
+                "{}:{}",
+                repo().join("tools/tla2tools.jar").display(),
+                repo().join("tools/CommunityModules-deps.jar").display()
+            ))
             .args(["tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-metadir"])
             .arg(meta.path())
             .arg("-config")
@@ -217,10 +218,20 @@ fn bags_whose_keys_come_from_next_match_tlc_in_every_store() {
     }
 }
 
-/// `(+)` and `(-)` still require a proven operand order
+/// `\sqsubseteq` still requires a proven operand order, which `(+)` and `(-)` have
 #[test]
 fn bag_operators_without_a_proven_operand_order_decline() {
-    Model::regress("MapBag").declines(&Answer::pass((85, 277, 7)));
+    Model::regress("MapBag").compiles(&Answer::pass((85, 277, 7)));
+    Model::new(
+        "Within",
+        r#"EXTENDS Integers, Bags
+VARIABLE net
+Init == net \in {EmptyBag, SetToBag({"a"}), SetToBag({"a", "b"})}
+Next == UNCHANGED net
+Inv == net \sqsubseteq (net (+) net)"#,
+        CHECKED,
+    )
+    .declines(&Answer::pass((3, 6, 1)));
 }
 
 /// `y \in DOMAIN g \cup {k}` and what a key maps to, as every module below adds a key
@@ -611,17 +622,17 @@ V == f"
 fn a_gpu_refuses_a_map_before_any_device_work() {
     let built = Model::new(
         "Built",
-        r"EXTENDS Integers
+        r"EXTENDS Integers, TLC
 VARIABLE x
 Init == x = {}
 Next == \E n \in 1..3 : n \notin x /\ x' = x \cup {n}
-Inv == DOMAIN [i \in x |-> 1] = x",
+Inv == ([i \in x |-> 1] @@ [i \in {9} |-> x])[9] = x",
         &format!("{CHECKED}CHECK_DEADLOCK FALSE\n"),
     );
     let walk = ["--simulate", "--traces", "5", "--depth", "4", "--seed", "7"];
     for (model, kind, distinct) in [
         (Model::regress("MapBagArith"), "interned_handle", 36),
-        (Model::regress("MapEmptyBag"), "interned_handle", 16),
+        (Model::regress("EnumExceptKinds"), "interned_handle", 3),
         (built, "unsupported_construct", 8),
     ] {
         for mode in [&[][..], &walk[..]] {

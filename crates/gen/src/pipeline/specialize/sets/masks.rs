@@ -5,12 +5,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use warpspec_lir::budget::{NODE_LIMIT, NodeBudget};
-use warpspec_sema::hir::{Bind, Expr, ExprId};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::super::env::Env;
+use super::super::env::{Env, LazyArgument, assuming};
 use super::super::folds::Values;
-use super::super::{Halt, MAX_NARROWED, R, Spec, St, sorts, static_bool};
+use super::super::{Before, Halt, MAX_NARROWED, R, Spec, St, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
 use crate::pipeline::analysis::{FuncKind, Shape, ShapeId};
@@ -32,6 +32,31 @@ const FOLD_TOTAL_LIMIT: u64 = 65_536;
 
 /// The most members a set may have for a map over it to become a relation between their bits
 const IMAGE_LIMIT: usize = 64;
+
+/// The most values of one run-time scalar a filter gets a mask for each of
+const KEY_LIMIT: usize = 8;
+
+/// What masks leave of a set
+pub(in crate::pipeline::specialize) struct Masked {
+    pub set: CoreVal,
+    /// Whether no condition is left to test
+    pub decided: bool,
+}
+
+/// The members some conditions keep
+struct Masks<'a> {
+    /// No other member is kept
+    always: Vec<CanonValue>,
+    keyed: Vec<Keyed>,
+    /// The arguments the keys were read through
+    read: Vec<LazyArgument<'a>>,
+}
+
+/// The members a condition keeps for each value of a scalar known at run time
+struct Keyed {
+    key: CoreVal,
+    rows: Vec<(CoreVal, Vec<CanonValue>)>,
+}
 
 impl<'a> Spec<'a> {
     /// Runs a speculative constant-mask probe under an isolated per-probe and cumulative node
@@ -77,14 +102,14 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Values> {
-        // an intermediate state gives unprimed reads values of its own
-        let probe = match self.intermediate {
-            None => {
+        // the states a composition walks through give unprimed reads values of their own
+        let probe = match st.before {
+            Before::Stored => {
                 let (stage, raising) = (self.stage, self.raising);
                 self.probes
                     .probe((kind, width, body), env, st, stage, raising)
             }
-            Some(_) => None,
+            Before::Walked { .. } => None,
         };
         if let Some(probe) = &probe
             && let Some(values) = self.answered(probe, universe, st)?
@@ -171,40 +196,168 @@ impl<'a> Spec<'a> {
             .map(Some)
     }
 
-    /// Precomputes a constant intersection mask for `{x \in base : body}` when `base` lowers to a
-    /// bitmask over a small finite universe and `body` evaluates purely to a static Boolean for
-    /// every possible member of `base`
-    pub(super) fn try_static_filter_mask(
+    /// The members of `base` the filter may keep, as far as masks tell. None where they tell
+    /// nothing, and `base` is no set of bits over a small universe
+    pub(super) fn filter_by_masks(
         &mut self,
         base: &CoreVal,
-        (bind, width, body): (&'a Bind, TupleWidth, &'a Expr),
+        filter: (&'a Bind, TupleWidth, &'a Expr),
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
-    ) -> R<Option<CoreVal>> {
-        let CoreVal::Dynamic(_, Sort::Set(_)) = base else {
-            return Ok(None);
-        };
-        let base_shape = self.shape(base);
-        let elem_shape = self.shapes.elem(base_shape);
-        if !self.is_bitmask_set(&sorts::of(base)) {
+    ) -> R<Option<Masked>> {
+        if !matches!(base, CoreVal::Dynamic(_, Sort::Set(_)))
+            || !self.is_bitmask_set(&sorts::of(base))
+        {
             return Ok(None);
         }
-        let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
+        self.masked(base, filter, true, env, st, id)
+    }
+
+    /// The members of `base` that `body` gives `want`, as far as masks tell: each condition of it
+    /// that reads only the member, or the member and one scalar of few values known at run time,
+    /// is tested here for every member `base` may have
+    fn masked(
+        &mut self,
+        base: &CoreVal,
+        (bind, width, body): (&'a Bind, TupleWidth, &'a Expr),
+        want: bool,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<Masked>> {
+        let shape = self.shape(base);
+        let elem = self.shapes.elem(shape);
+        let Some(universe) = self.shapes.list(elem, MASK_UNIVERSE_LIMIT) else {
             return Ok(None);
         };
-        let filter = (Collect::Filter, bind, width, body);
-        let Some(values) = self.values_at(filter, &universe, env, st, id)? else {
-            return Ok(None);
+        let mut conditions = Vec::new();
+        conjuncts(body, want, &mut conditions);
+        let all = universe.len();
+        let mut masks = Masks {
+            always: universe,
+            keyed: Vec::new(),
+            read: Vec::new(),
         };
-        let kept: Vec<CanonValue> = (universe.iter().zip(values.iter()))
-            .filter(|(_, keep)| matches!(keep.node(), Node::Bool(true)))
-            .map(|(x, _)| x.clone())
-            .collect();
-        if kept.len() == universe.len() {
-            return Ok(Some(base.clone()));
+        let mut decided = true;
+        for (condition, want) in conditions {
+            let test = (bind, width, condition);
+            if !self.add_condition(&mut masks, test, want, env, st, id)? {
+                decided = false;
+                break;
+            }
         }
-        self.among(base, kept, id).map(Some)
+        if masks.keyed.is_empty() && masks.always.len() == all {
+            let set = base.clone();
+            return Ok(decided.then_some(Masked { set, decided }));
+        }
+        let set = self.or_declined(|s| {
+            for arg in &masks.read {
+                arg.read(s, st)?;
+            }
+            s.among_keyed(base, &masks.always, &masks.keyed, id)
+        })?;
+        // the conditions behind the known ones are tested for no member
+        Ok(set.map(|set| Masked {
+            decided: decided || matches!(set, CoreVal::Static(_)),
+            set,
+        }))
+    }
+
+    /// Adds to `masks` the members `condition` gives `want`, out of those the conditions before it
+    /// leave. False where that is not known, and a loop has to test it
+    fn add_condition(
+        &mut self,
+        masks: &mut Masks<'a>,
+        (bind, width, condition): (&'a Bind, TupleWidth, &'a Expr),
+        want: bool,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<bool> {
+        let test = (Collect::Filter, bind, width, condition);
+        let unknowns = self.probes.unknowns(condition, env);
+        let (key, slots) = match unknowns.as_ref().map(|u| u.scalars.as_slice()) {
+            None | Some([]) => {
+                let Some(values) = self.values_at(test, &masks.always, env, st, id)? else {
+                    return Ok(false);
+                };
+                masks.always = held(&masks.always, &values, want);
+                return Ok(true);
+            }
+            Some([(key, slots)]) => (key.clone(), slots.clone()),
+            Some(_) => return Ok(false),
+        };
+        let shape = self.shape(&key);
+        let keys = self.shapes.list(shape, KEY_LIMIT);
+        let Some(keys) = keys.filter(|keys| are_alike(keys)) else {
+            return Ok(false);
+        };
+        let mut rows = Vec::with_capacity(keys.len());
+        for value in keys {
+            let value = CoreVal::Static(value);
+            let env = assuming(&mut self.frames, env, &slots, &value);
+            let Some(values) = self.values_at(test, &masks.always, &env, st, id)? else {
+                return Ok(false);
+            };
+            rows.push((value, held(&masks.always, &values, want)));
+        }
+        let any: HashSet<&CanonValue> = rows.iter().flat_map(|(_, kept)| kept).collect();
+        masks.always.retain(|x| any.contains(x));
+        masks.keyed.push(Keyed { key, rows });
+        masks
+            .read
+            .extend(unknowns.into_iter().flat_map(|u| u.passed));
+        Ok(true)
+    }
+
+    /// The members of `base` in `always` and, for each of `keyed`, in the row of its key's value
+    fn among_keyed(
+        &mut self,
+        base: &CoreVal,
+        always: &[CanonValue],
+        keyed: &[Keyed],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Some((first, rest)) = keyed.split_first() else {
+            return self.among(base, always.to_vec(), id);
+        };
+        let always: HashSet<&CanonValue> = always.iter().collect();
+        let mut set = self.in_row(base, first, |x| always.contains(x), id)?;
+        for keyed in rest {
+            set = self.in_row(&set, keyed, |_| true, id)?;
+        }
+        Ok(set)
+    }
+
+    /// The members of `base` in the row of `keyed` its key's value picks, of those `keep` tells
+    fn in_row(
+        &mut self,
+        base: &CoreVal,
+        keyed: &Keyed,
+        keep: impl Fn(&CanonValue) -> bool,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let CoreVal::Static(_) = base {
+            return Ok(base.clone());
+        }
+        let mut picked = None;
+        for (value, kept) in keyed.rows.iter().rev() {
+            let kept = kept.iter().filter(|x| keep(x)).cloned().collect();
+            let row = self.among(base, kept, id)?;
+            picked = Some(match picked {
+                // the key has one of these values, so the last needs no test
+                None => row,
+                Some(others) => {
+                    let here = self.eq(keyed.key.clone(), value.clone(), id)?;
+                    self.select(here, row, others)?
+                }
+            });
+        }
+        match picked {
+            Some(set) => Ok(set),
+            None => (self.op(self.tree.set(Vec::new()), id)).map(CoreVal::Static),
+        }
     }
 
     /// The members of the bitmask set `base` that are in `kept`
@@ -276,44 +429,36 @@ impl<'a> Spec<'a> {
         Some(members)
     }
 
-    /// A quantifier over a bitmask set as one test of its bits, where its body has a constant
-    /// for each member the set may have
-    pub(in crate::pipeline::specialize) fn static_quantifier(
+    /// A quantifier over a bitmask set as one test of its bits where masks decide its body, or
+    /// over only the members they leave, whose bodies a loop tests
+    pub(in crate::pipeline::specialize) fn quantifier_by_masks(
         &mut self,
         forall: bool,
         (base, bind, body): (&CoreVal, &'a Bind, &'a Expr),
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
-    ) -> R<Option<CoreVal>> {
+    ) -> R<Option<Masked>> {
         if self.regs.is_some()
             || !matches!(base, CoreVal::Dynamic(_, Sort::Set(_)))
             || !self.is_mask(base)
         {
             return Ok(None);
         }
-        let shape = self.shape(base);
-        let elem = self.shapes.elem(shape);
-        let Some(universe) = self.shapes.list(elem, MASK_UNIVERSE_LIMIT) else {
+        // a member of these decides the quantifier
+        let test = (bind, TupleWidth::Exact, body);
+        let Some(Masked { set, decided }) = self.masked(base, test, !forall, env, st, id)? else {
             return Ok(None);
         };
-        let filter = (Collect::Filter, bind, TupleWidth::Exact, body);
-        let Some(values) = self.values_at(filter, &universe, env, st, id)? else {
-            return Ok(None);
-        };
-        let deciding: Vec<CanonValue> = (universe.iter().zip(values.iter()))
-            .filter(|(_, v)| matches!(v.node(), Node::Bool(b) if b != forall))
-            .map(|(x, _)| x.clone())
-            .collect();
-        let hits = match deciding.len() == universe.len() {
-            true => base.clone(),
-            false => self.among(base, deciding, id)?,
-        };
-        let none = self.is_empty_set(&hits, id)?;
-        Ok(Some(match forall {
+        if !decided {
+            return Ok(Some(Masked { set, decided }));
+        }
+        let none = self.is_empty_set(&set, id)?;
+        let set = match forall {
             true => none,
             false => self.not(none),
-        }))
+        };
+        Ok(Some(Masked { set, decided }))
     }
 
     /// Precomputes a constant membership decision for `left \subseteq target` when every
@@ -404,16 +549,7 @@ impl<'a> Spec<'a> {
 
     /// The strings and model values lowering can meet, or more
     fn atoms(&self) -> AtomCounts {
-        let models = self.models.as_ref().and_then(|models| match models.node() {
-            Node::Set(xs) => Some(xs.len()),
-            Node::Bool(_)
-            | Node::Int(_)
-            | Node::Str(_)
-            | Node::Model(_)
-            | Node::Seq(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => None,
-        });
+        let models = self.models.as_ref().map(|models| models.len());
         AtomCounts {
             strs: self.input.names.len(),
             models: models.unwrap_or(usize::MAX),
@@ -473,4 +609,39 @@ impl<'a> Spec<'a> {
             }
         }
     }
+}
+
+/// The conditions that all hold exactly where `e` is `want`, in the order TLC tests them
+fn conjuncts<'a>(e: &'a Expr, want: bool, out: &mut Vec<(&'a Expr, bool)>) {
+    match (&e.kind, want) {
+        (ExprKind::And(xs), true) | (ExprKind::Or(xs), false) => {
+            xs.iter().for_each(|x| conjuncts(x, want, out));
+        }
+        (ExprKind::Implies(a, b), false) => {
+            conjuncts(a, true, out);
+            conjuncts(b, false, out);
+        }
+        (ExprKind::Not(x), _) => conjuncts(x, !want, out),
+        (ExprKind::Label(x), _) => conjuncts(x, want, out),
+        _ => out.push((e, want)),
+    }
+}
+
+/// The members of `universe` whose value in `values` is `want`
+fn held(universe: &[CanonValue], values: &[CanonValue], want: bool) -> Vec<CanonValue> {
+    (universe.iter().zip(values))
+        .filter(|(_, v)| matches!(v.node(), Node::Bool(b) if b == want))
+        .map(|(x, _)| x.clone())
+        .collect()
+}
+
+/// Whether TLC compares any two of these scalars without an error
+fn are_alike(keys: &[CanonValue]) -> bool {
+    let alike = |x: &CanonValue, y: &CanonValue| match (x.node(), y.node()) {
+        (Node::Bool(_), Node::Bool(_)) | (Node::Int(_), Node::Int(_)) => true,
+        (Node::Str(_), Node::Str(_)) => true,
+        (Node::Model(x), Node::Model(y)) => x.model_type() == y.model_type(),
+        _ => false,
+    };
+    keys.iter().all(|k| alike(k, &keys[0]))
 }

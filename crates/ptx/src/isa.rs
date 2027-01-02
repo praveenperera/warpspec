@@ -118,7 +118,7 @@ pub(crate) enum Op2 {
     Mul,
     /// The high half of the full product
     MulHi,
-    /// Truncating division and remainder; the emitter traps on what Rust panics on first
+    /// Truncating division and remainder; the emitter first branches away on what Rust panics on
     Div,
     Rem,
     And,
@@ -351,11 +351,6 @@ pub(crate) enum Inst {
         ls: Vec<u32>,
         table: u32,
     },
-    Trap,
-    /// Traps when `p` holds
-    TrapIf {
-        p: Reg,
-    },
     /// Returns, with the values of the function's return registers
     Ret,
     Call {
@@ -429,7 +424,7 @@ pub(crate) struct LocalBuf {
 }
 
 /// A function body being built: its instructions, register and label counters, and local
-/// buffers. After an unconditional branch, a return or a trap, instructions up to the next
+/// buffers. After an unconditional branch or a return, instructions up to the next
 /// label are unreachable and dropped
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Body {
@@ -464,7 +459,7 @@ impl Body {
         }
         let ends = matches!(
             i,
-            Inst::Bra { p: None, .. } | Inst::BrxIdx { .. } | Inst::Trap | Inst::Ret
+            Inst::Bra { p: None, .. } | Inst::BrxIdx { .. } | Inst::Ret
         );
         self.insts.push(i);
         if ends {
@@ -511,6 +506,35 @@ impl Body {
         let d = self.reg(a.class);
         self.push(Inst::Mov { d, a: Src::Reg(a) });
         d
+    }
+
+    /// Ends the code whose traps went to the label `trap`: a copy of each register of `regs`,
+    /// which on the path from a trap holds the value beside it instead, after `handle` ran there.
+    /// Code that cannot trap costs nothing
+    pub fn on_trap(
+        &mut self,
+        trap: u32,
+        regs: &[(Reg, u64)],
+        handle: impl FnOnce(&mut Self),
+    ) -> Vec<Reg> {
+        let reached = self.insts.iter().any(|i| match i {
+            Inst::Bra { l, .. } => *l == trap,
+            Inst::BrxIdx { ls, .. } => ls.contains(&trap),
+            _ => false,
+        });
+        if !reached {
+            return regs.iter().map(|&(r, _)| r).collect();
+        }
+        let out: Vec<Reg> = regs.iter().map(|&(r, _)| self.copy(r)).collect();
+        let done = self.label();
+        self.goto(done);
+        self.place(trap);
+        handle(self);
+        for (&d, &(_, v)) in out.iter().zip(regs) {
+            self.push(Inst::Mov { d, a: Src::Imm(v) });
+        }
+        self.place(done);
+        out
     }
 
     pub fn op1(&mut self, op: Op1, t: It, a: Reg) -> Reg {
@@ -989,8 +1013,6 @@ impl<'a> Printer<'a> {
                 writeln!(out, "$Lt{table}: .branchtargets {};", ls.join(", ")).unwrap();
                 format!("brx.idx {}, $Lt{table};", self.reg(*i))
             }
-            Inst::Trap => "trap;".to_string(),
-            Inst::TrapIf { p } => format!("@{} trap;", self.reg(*p)),
             Inst::Ret => match &self.f.kind {
                 Kind::Func { rets, .. } if rets.len() > 1 => {
                     let mut s = String::new();

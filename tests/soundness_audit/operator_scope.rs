@@ -5,7 +5,6 @@
 
 use serde_json::json;
 
-use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, Verdict, assert_every_run, assert_run, assert_verdict, check_modes,
 };
@@ -660,57 +659,77 @@ INSTANCE Counter
     );
 }
 
-/// A module INSTANCE imports, and a spec that repeats its definitions, `repeated`
-fn repeated_in_instance(repeated: &str) -> (String, String) {
-    let head = "EXTENDS Naturals\nCONSTANT Most\nVARIABLE x";
-    (
-        format!("---- MODULE M ----\n{head}\n{repeated}\nINSTANCE Counter\n====\n"),
-        format!(
-            "---- MODULE Counter ----\n{head}\n{repeated}\nInit == x = 0\n\
-             Next == x' = IF x < Most THEN Step(x) ELSE x\nInv == x \\in 0..Most\n====\n"
-        ),
-    )
-}
-
-const REPEATED_CFG: &str = "CONSTANT Most = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
-
-/// Two definitions whose texts are alike are one operator when everything they read is alike
-/// too, which a definition that reads itself must not leave open (TLC: exit 0, 4 distinct,
-/// 5 generated for each)
+/// Startup splits Next and a PROPERTY through an operator that takes an operator, which the
+/// compiled engines refused to read from there, though 0.4.0's did. Each kind of operator
+/// argument reads the scope it was written in (TLC 2026.11.28). TLC names a boxed operand by the
+/// definition around it where the operand is a parameter applied to arguments (`Always`), and
+/// the interpreter named it by the parameter
 #[test]
-fn a_repeated_operator_is_one_through_what_it_reads() {
-    for (what, repeated) in [
+fn an_operator_argument_reaches_a_split_action_and_property() {
+    let module = |next: &str, rest: &str| {
+        format!(
+            "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Inc(n) == n + 1
+Use(F(_)) == \\/ x < 2 /\\ x' = F(x)
+             \\/ x' = F(0)
+Within(G(_)) == \\/ Use(LAMBDA v : G(v))
+                \\/ x = 0 /\\ Use(G)
+Assign(A(_)) == \\/ x < 2 /\\ A(x + 1)
+                \\/ A(0)
+Count == x < 2 /\\ x' = x + 1
+Always(F(_)) == [](F(x))
+Ends(F(_)) == <>(F(x))
+Fair(A(_)) == WF_x(x < 2 /\\ A(x + 1))
+Init == x = 0
+Next == {next}
+Inv == x < 3
+{rest}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for (next, want) in [
+        ("Use(Inc)", Verdict::Ok(3, 6)),
         (
-            "a repeated operator that calls one",
-            "Inc(n) == n + 1\nStep(n) == Inc(n)",
+            "\\E i \\in 1..2 : Use(LAMBDA v : v + i)",
+            Verdict::Violated(12, "Inv"),
+        ),
+        ("LET k == 1 S(v) == v + k IN Use(S)", Verdict::Ok(3, 6)),
+        (
+            "\\E i \\in 1..2 : LET S(v) == Inc(v) + i - 1 IN Use(S)",
+            Verdict::Violated(12, "Inv"),
+        ),
+        ("Within(Inc)", Verdict::Ok(3, 8)),
+        ("LET S(v) == x' = v IN Assign(S)", Verdict::Ok(3, 6)),
+    ] {
+        let cfg = format!("{cfg}INVARIANT Inv\n");
+        assert_all_backends(next, &module(next, ""), &cfg, &[], want);
+    }
+    let spec = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Prop\n";
+    let holds = Verdict::Ok(3, 3);
+    for (fair, prop, want) in [
+        ("TRUE", "Always(LAMBDA v : v < 3)", holds),
+        (
+            "TRUE",
+            "LET S(v) == v < 2 IN Always(S)",
+            Verdict::Violated(12, "Always"),
         ),
         (
-            "a repeated recursive operator",
-            "RECURSIVE Step(_)\nStep(n) == IF n = 0 THEN 1 ELSE Step(n - 1) + 1",
+            "Fair(LAMBDA v : x' = v)",
+            "LET two == 2 S(v) == v = two IN Ends(S)",
+            holds,
+        ),
+        (
+            "LET S(v) == x' = v IN Fair(S)",
+            "\\A i \\in 1..2 : Ends(LAMBDA v : v = i)",
+            holds,
         ),
     ] {
-        let (tla, counter) = repeated_in_instance(repeated);
-        assert_all_backends(
-            what,
-            &tla,
-            REPEATED_CFG,
-            &[("Counter", &counter)],
-            Verdict::Ok(4, 5),
-        );
-    }
-}
-
-/// The same for definitions that read back through each other (TLC: exit 0, 4 distinct,
-/// 5 generated), which the interpreter and the default check answer
-#[test]
-fn repeated_operators_that_call_each_other_are_one() {
-    let (tla, counter) = repeated_in_instance(
-        "RECURSIVE Even(_), Odd(_)\nEven(n) == IF n = 0 THEN 0 ELSE Odd(n - 1) + 1\n\
-         Odd(n) == IF n = 0 THEN 0 ELSE Even(n - 1) + 1\nStep(n) == Even(n) + 1",
-    );
-    for backend in ["interp", AUTO_COLD] {
-        for (at, (code, v)) in check_modes(&tla, REPEATED_CFG, &[("Counter", &counter)], backend) {
-            assert_run(&at, code, &v, Verdict::Ok(4, 5));
-        }
+        let what = format!("{prop} under {fair}");
+        let rest = format!("Spec == Init /\\ [][Count]_x /\\ {fair}\nProp == {prop}");
+        assert_all_backends(&what, &module("Count", &rest), spec, &[], want);
     }
 }

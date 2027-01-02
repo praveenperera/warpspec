@@ -31,27 +31,26 @@ mod coerce;
 mod construct;
 mod effect;
 mod fail;
+mod graph;
 mod iterate;
-mod made;
+mod product;
+mod recast_entries;
 mod sets;
 mod unary;
 mod varying;
 
 use crate::pipeline::DeclineRule;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use access::leading_conjunct;
 use action::Then;
 use coerce::Conversion;
-use fail::At;
 use iterate::Witnesses;
-pub use made::Made;
-use made::Making;
 use warpspec_abi::FaultKind;
 use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
-use warpspec_lir::ir::{Int, Misfit};
+use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::codec::Codecs;
@@ -60,14 +59,14 @@ use super::live::Edit;
 use super::mask::UniverseId;
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
-use super::rep::{Rep, Universes};
-use super::state::{Diagnoses, Field, Room};
+use super::rep::{Keys, Rep, Universes};
+use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite, FaultSiteId, FoldPlan,
-    FoldSource, SetSource, Stmt, TempId,
+    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, EntryKeys, FaultSite, FaultSiteId,
+    FoldPlan, FoldSource, Growth, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::{CanonMode, Group};
@@ -77,7 +76,6 @@ pub use action::{Cursor, Role, SinkWalk};
 pub(super) use action::{Delivery, Measurement, Meter};
 pub use effect::write_text;
 pub use fail::{FAULT_SHIFT, PRUNED_PROPERTIES, PrunedChecks, stopped};
-pub(super) use sets::bitmask_less;
 
 /// The packed result of a build that made one successor with `outcome`
 pub fn one(outcome: u32) -> u32 {
@@ -90,16 +88,6 @@ pub struct Lowering<'m> {
     pub fields: &'m [Field],
     pub var_reps: &'m [Rep],
     pub sites: &'m [FaultSite],
-    /// The traps emitted so far that belong to none of the sites
-    pub unsited: RefCell<Vec<FaultKind>>,
-    /// The values found so far that a walk stops on because they do not fit
-    pub misfits: RefCell<Vec<Misfit>>,
-    /// The functions that say which limit a value is past, which the search's module declares
-    pub diagnoses: &'m Diagnoses,
-    /// The names of the state variables
-    pub names: &'m [String],
-    /// What makes each temporary and where its value goes
-    pub made: &'m Made,
     /// The startup store the universes' values live in, whose name table the lowering only
     /// reads
     pub tree: &'m Tree,
@@ -119,6 +107,8 @@ pub struct Lowering<'m> {
     pub regions: &'m Regions,
     /// The words of a state
     pub words: u64,
+    /// The bits of each of them that a variable has
+    pub used: &'m [u64],
     /// Whether the caller still wants the module, asked as the walk emits
     pub control: Polling<'m>,
 }
@@ -157,6 +147,8 @@ enum Walked {
     Set(Rep, StagedLocal),
     /// The members of a set held whole, as the arena's slice of them
     Whole(StagedLocal),
+    /// Every member of a known set no register holds
+    Table(UniverseId),
     /// The integers from `lo` through `hi`
     Interval { lo: StagedLocal, hi: StagedLocal },
 }
@@ -166,6 +158,17 @@ enum Walked {
 struct Undecided<'a> {
     acc: &'a StagedLocal,
     open: bool,
+}
+
+/// How far a loop over the contexts of a plan goes, and which way
+#[derive(Clone, Copy)]
+enum Course<'a> {
+    /// Every context in order
+    Whole,
+    /// In order until the quantifier is decided
+    Until(Undecided<'a>),
+    /// Every context, from the last to the first
+    Backward,
 }
 
 /// The VIEW's block and the packed key its value is stored in
@@ -200,7 +203,7 @@ impl<'m> Lowering<'m> {
             fields: self.fields,
             reps: self.var_reps,
             u: self.u,
-            words: self.words as usize,
+            used: self.used,
         }
     }
 }
@@ -274,8 +277,6 @@ pub struct Ctx<'m> {
     /// Whether the walk is past the point its successor was generated (its constraints and
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
-    /// What the walk is making, which a value that does not fit is named by
-    making: Cell<Making>,
     /// What the innermost region of witnesses being walked has found
     found: Option<Witnesses>,
     pub(super) temps: HashMap<TempId, Held>,
@@ -315,7 +316,6 @@ impl<'m> Ctx<'m> {
             role,
             states,
             generated: false,
-            making: Cell::new(Making::of("an expression")),
             found: None,
             temps: HashMap::new(),
             domains: HashMap::new(),
@@ -375,7 +375,7 @@ impl<'m> Ctx<'m> {
             && super::parts::is_false(els)
             && let Some((first, bits)) = self.l.parts.unchanged(self.l.vars(), then)
         {
-            let same = bits.emit(b, &self.states, self.l.words)?;
+            let same = bits.emit(b, &self.states, self.l.used)?;
             let mut same = self.boolean(cond)?.and(same)?;
             if let Some(first) = first {
                 same = same.and(self.boolean(first)?)?;
@@ -449,15 +449,9 @@ impl<'m> Ctx<'m> {
             return self.bind_member(b, dst, universe, at);
         }
         let rep = Rep::of(sort, self.u())?;
-        let what = match def {
-            Def::Expr(_) => self.l.made.value(dst).unwrap_or(self.making.get()),
-            Def::ReadRegister { .. } => Making::of("TLCGet"),
-        };
         let v = match def {
-            Def::Expr(e) => self.making(what, || self.expr(b, dst, e, &rep))?,
-            Def::ReadRegister { key, site } => {
-                self.making(what, || self.read_register(b, key, site, &rep))?
-            }
+            Def::Expr(e) => self.expr(b, dst, e, &rep)?,
+            Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
         };
         let local = b.let_val(&format!("v{}", dst.0), v)?;
         if let Def::Expr(CoreExpr::Set(set)) = def
@@ -475,7 +469,7 @@ impl<'m> Ctx<'m> {
         site: FaultSiteId,
     ) -> LR<()> {
         let c = self.boolean(cond)?;
-        self.guard_fail(b, c, At::Check(site))
+        self.guard_fail(b, c, Some(site))
     }
 
     /// An `If` that yields one entry of a sequence, replaced where `cond` holds
@@ -487,7 +481,7 @@ impl<'m> Ctx<'m> {
         edit: &Edit,
         [then, els]: [&Block; 2],
     ) -> LR<()> {
-        let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+        let Some(entry) = self.l.vars().entry(&edit.entry) else {
             return bug("missing guarded sequence entry");
         };
         let old = entry
@@ -545,6 +539,10 @@ impl<'m> Ctx<'m> {
                 let init = self.operand_in(b, seed, &rep)?;
                 (rep, init)
             }
+            FoldPlan::Entries { at, keys, .. } => {
+                let rep = Rep::of(&plan.sort(), self.u())?;
+                return self.entries(b, acc, (*at, keys), body, rep);
+            }
         };
         let local = b.let_val(&format!("v{}", acc.0), seed)?;
         self.bind(acc, local.clone(), rep.clone())?;
@@ -561,26 +559,195 @@ impl<'m> Ctx<'m> {
                 if !forall
                     && let Some(domain) = self.tagged_domain(b, plan, leading_conjunct(body))?
                 {
-                    self.nest(b, &[domain], Some(until), &step)
+                    self.nest(b, &[domain], Course::Until(until), &step)
                 } else {
-                    self.plan(b, &plan.bounds, Some(until), &step)
+                    self.plan(b, &plan.bounds, Course::Until(until), &step)
                 }
             }
             FoldPlan::Value { source, .. } => match source {
-                FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
-                    cx.fold_step(b, body, &local, &rep)
-                }),
+                FoldSource::Members(plan) => {
+                    if let Some(step) = self.grown(acc, body, &rep)? {
+                        let before = &body.stmts[..body.stmts.len() - 1];
+                        return self.plan(b, &plan.bounds, Course::Whole, &|cx, b| {
+                            let mut cx = cx.clone();
+                            cx.stmts(b, before)?;
+                            match step {
+                                Growth::Append(x) => cx.push(b, &local, x, &rep),
+                                Growth::Put { key, value } => {
+                                    cx.put_into(b, &local, key, value, &rep)
+                                }
+                            }
+                        });
+                    }
+                    self.plan(b, &plan.bounds, Course::Whole, &|cx, b| {
+                        cx.fold_step(b, body, &local, &rep)
+                    })
+                }
+                FoldSource::Backward(plan) => {
+                    self.plan(b, &plan.bounds, Course::Backward, &|cx, b| {
+                        cx.fold_step(b, body, &local, &rep)
+                    })
+                }
                 FoldSource::Copies { count, invalid } => {
                     let n = self.int(count)?;
-                    self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, At::Check(*invalid))?;
+                    self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
                     carry(|k| {
                         b.for_range_val("copy", u64v(0), n.cast(Int::U64)?, |b, _| {
                             k.hold(self.fold_step(b, body, &local, &rep))
                         })
                     })
                 }
+                FoldSource::While { most } => {
+                    let rounds = b.let_val("rounds", u64v(0))?;
+                    let under = rounds.get().lt(u64v(u64::from(*most)))?;
+                    let again = local.get().field(0)?.and(under)?;
+                    carry(|k| {
+                        b.while_loop(again, |b| {
+                            b.assign_local(&rounds, rounds.get().wrapping_add(u64v(1))?)?;
+                            k.hold(self.fold_step(b, body, &local, &rep))
+                        })
+                    })
+                }
             },
+            FoldPlan::Entries { .. } => bug("entries lowered as an accumulator"),
         }
+    }
+
+    /// What each turn adds to the accumulator `acc` of form `rep`, where nothing but the next turn
+    /// reads the old one, so the loop can add to it where it is instead of to a copy
+    fn grown<'b>(&self, acc: TempId, body: &'b Block, rep: &Rep) -> LR<Option<Growth<'b>>> {
+        let Some((dst, sort, step)) = body.growth_of(acc) else {
+            return Ok(None);
+        };
+        let whole = self.l.parts.column(dst).is_none() && !self.l.parts.stays_packed(dst);
+        let listed = match rep {
+            Rep::Seq(_, spec) => spec.pack.is_none(),
+            Rep::Fun(..) | Rep::Graph(..) => true,
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Mask(_)
+            | Rep::Members(..)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_) => false,
+        };
+        Ok((whole && listed && Rep::of(sort, self.u())? == *rep).then_some(step))
+    }
+
+    /// Binds `acc` to the entries `body` yields where `at` is each of `keys`, each written in
+    /// its place
+    fn entries(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        acc: TempId,
+        (at, keys): (TempId, &EntryKeys),
+        body: &Block,
+        rep: Rep,
+    ) -> LR<()> {
+        let len = match keys {
+            EntryKeys::Positions(len) => *len,
+            EntryKeys::Listed(keys) => return self.entries_at(b, acc, (at, keys), body, rep),
+        };
+        let Rep::Seq(elem, spec) = &rep else {
+            return bug("entries of no sequence");
+        };
+        if spec.cap < len {
+            return bug("entries past the room of their sequence");
+        }
+        let pack = spec.pack.map(|id| self.u().seq_pack(id));
+        let local = b.let_val(&format!("v{}", acc.0), rep.zero(self.u())?)?;
+        carry(|k| {
+            b.for_range_val("entry", u64v(0), u64v(u64::from(len)), |b, i| {
+                let mut x = self.clone();
+                let position = i.clone().wrapping_add(u64v(1))?.cast(Int::I64)?;
+                let position = b.let_val(&format!("v{}", at.0), position)?;
+                k.hold(x.bind(at, position, Rep::Int))?;
+                k.hold(x.block_then(b, body, &|cx, b, v| {
+                    let v = cx.operand_in(b, v, elem)?;
+                    match pack {
+                        Some(pack) => {
+                            let fits =
+                                &|b: &mut BlockBuilder<'_, '_>, ok| cx.guard_fail(b, ok, None);
+                            let longer = pack.append(b, &local.get(), &v, fits)?;
+                            b.assign_local(&local, longer)?;
+                        }
+                        None => b.assign(local.place().field(1)?.index(i.clone())?, v)?,
+                    }
+                    Ok(())
+                }))
+            })
+        })?;
+        if pack.is_none() {
+            b.assign(local.place().field(0)?, u64v(u64::from(len)))?;
+        }
+        self.bind(acc, local, rep)
+    }
+
+    /// [`Self::entries`] of a function on the listed `keys`
+    fn entries_at(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        acc: TempId,
+        (at, keys): (TempId, &[CanonValue]),
+        body: &Block,
+        rep: Rep,
+    ) -> LR<()> {
+        let Rep::Fun(kind, range) = &rep else {
+            return bug("entries at keys of no represented function");
+        };
+        // the register and the list have the keys in one order
+        let mut slots = self.u().keys(*kind).iter().zip(0u64..);
+        let Some(slots) = (keys.iter())
+            .map(|key| slots.find_map(|(x, slot)| (x == key).then_some(slot)))
+            .collect::<Option<Vec<u64>>>()
+        else {
+            return bug("an entry of a function whose registers have no slot for its key");
+        };
+        let ints: Option<Vec<u64>> = (keys.iter())
+            .map(|key| match key.node() {
+                Node::Int(i) => Some(i64::from(i).cast_unsigned()),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_)
+                | Node::Unsorted(_) => None,
+            })
+            .collect();
+        let slot_of = Column::of(b, "slots", &slots)?;
+        let key_of = match &ints {
+            Some(ints) => Some(Column::of(b, "keys", ints)?),
+            None => None,
+        };
+        let key_rep = match (&key_of, kind) {
+            (Some(_), _) => Rep::Int,
+            (None, Keys::Scalar(kind)) => Rep::Atom(*kind),
+            (None, Keys::Compound(_)) => return bug("entries at compound keys"),
+        };
+        let local = b.let_val(&format!("v{}", acc.0), rep.zero(self.u())?)?;
+        carry(|k| {
+            b.for_range_val("entry", u64v(0), u64v(keys.len() as u64), |b, i| {
+                let mut x = self.clone();
+                let slot = b.let_val("slot", slot_of.at(i.clone())?)?;
+                let key = match &key_of {
+                    Some(key_of) => key_of.at(i)?.cast(Int::I64)?,
+                    // a model value's register is its place among the keys
+                    None => slot.get().cast(Int::U32)?,
+                };
+                let key = b.let_val(&format!("v{}", at.0), key)?;
+                k.hold(x.bind(at, key, key_rep.clone()))?;
+                k.hold(x.block_then(b, body, &|cx, b, v| {
+                    let v = cx.operand_in(b, v, range)?;
+                    cx.put_at(b, &local, *kind, &slot.get(), v)
+                }))
+            })
+        })?;
+        self.bind(acc, local, rep)
     }
 
     /// Only a yielding edge can overwrite the accumulator for the next iteration
@@ -651,7 +818,7 @@ impl<'m> Ctx<'m> {
         self.stmts(b, &block.stmts)?;
         match &block.end {
             End::Yield(v) => then(self, b, v),
-            End::Raise(site) => self.fail(b, At::Check(*site)),
+            End::Raise(site) => self.fail(b, Some(*site)),
             End::If {
                 cond,
                 then: yes,
@@ -692,8 +859,10 @@ impl<'m> Ctx<'m> {
         match v {
             CoreVal::Dynamic(t, _) => match self.temps.get(t) {
                 Some(held) => Ok(held.rep.clone()),
-                None if let Some(Part::Read { var, .. }) = self.l.parts.def(*t) => {
-                    Ok(self.l.var_reps[var.index()].clone())
+                None if let Some((place, _)) = self.l.parts.def(*t).and_then(Part::read)
+                    && let Some(entry) = self.l.vars().entry(place) =>
+                {
+                    Ok(entry.rep.clone())
                 }
                 None => bug("a temporary read before it is bound"),
             },
@@ -751,25 +920,23 @@ impl<'m> Ctx<'m> {
         match e {
             CoreExpr::Val(v) => self.operand_in(b, v, rep),
             CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {
-                let Some((x, side)) = self.l.parts.def(dst).and_then(Part::read) else {
+                let Some((place, side)) = self.l.parts.def(dst).and_then(Part::read) else {
                     return bug("missing variable read");
                 };
                 let state = self.states.read(side)?;
-                let (Some(f), Some(r)) =
-                    (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
-                else {
+                let Some(part) = self.l.vars().entry(place) else {
                     return self.l.no(
                         DeclineRule::IncompatibleRegisterForm,
                         "a read of an unknown variable",
                     );
                 };
-                if r != rep {
+                if part.rep != rep {
                     return self.l.no(
                         DeclineRule::IncompatibleRegisterForm,
                         "a variable read in another form than its layout's",
                     );
                 }
-                self.l.codecs.read(b, state, (x, None), (f, r), u)
+                self.l.codecs.read(b, state, place, &part, u)
             }
             CoreExpr::Unary(op, v) => self.unary(b, *op, v, rep),
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
@@ -785,14 +952,24 @@ impl<'m> Ctx<'m> {
                 self.operand_in(b, then_val, rep)?,
                 self.operand_in(b, else_val, rep)?,
             )?),
-            CoreExpr::Set(s) => self.set(b, &s.source, rep),
+            CoreExpr::Set(s) => self.set(b, s, rep),
             CoreExpr::First(domain) => self.first_member(b, domain, rep),
             CoreExpr::MakeSeq(vs) => self.make_seq(b, vs, rep),
             CoreExpr::MakeRecord(fs) => self.make_record(b, fs, rep),
             CoreExpr::Except { base, key, value } => self.except(b, base, key, value, rep),
-            CoreExpr::Insert { base, key, value } => self.put(b, base, key, value, rep),
+            CoreExpr::Insert { base, key, value } => {
+                self.put(b, base, &CoreVal::Static(key.clone()), value, rep)
+            }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => self.put(b, base, key, value, rep),
             CoreExpr::Convert { value, site } => self.convert(b, value, rep, *site),
-            CoreExpr::Arena { op, args, site } => self.on_arena(b, *op, args, *site),
+            CoreExpr::Arena {
+                op,
+                held,
+                args,
+                site,
+            } => self.on_arena(b, (*op, *held), args, *site),
         }
     }
 }
@@ -806,4 +983,30 @@ fn row_sort(sort: &Sort, row: &Rep) -> Sort {
         .iter()
         .find(|named| named.keys().eq(fields.iter().map(|(n, _)| n)))
         .map_or(Sort::Dynamic, |named| Sort::Record(named.clone()))
+}
+
+/// One number for each entry of a loop, read by the place of the entry
+enum Column {
+    /// Each one more than the last
+    From(u64),
+    Listed(StagedLocal),
+}
+
+impl Column {
+    fn of(b: &mut BlockBuilder<'_, '_>, name: &str, xs: &[u64]) -> LR<Self> {
+        let first = xs.first().copied().unwrap_or_default();
+        if (0..).zip(xs).all(|(i, &x)| x == first.wrapping_add(i)) {
+            return Ok(Self::From(first));
+        }
+        let xs = xs.iter().copied().map(u64v).collect();
+        let xs = StagedVal::array(Ty::Int(Int::U64), xs)?;
+        Ok(Self::Listed(b.let_val(name, xs)?))
+    }
+
+    fn at(&self, i: StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::From(first) => i.wrapping_add(u64v(*first)),
+            Self::Listed(xs) => xs.get().index(i),
+        }
+    }
 }

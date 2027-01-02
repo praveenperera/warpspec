@@ -8,7 +8,8 @@ use warpspec_tlc_value::{
     Atom, Budget, Dom, Interner, Items, Lazy, LazySet, RuntimeClass, Value, cmp, eq,
 };
 use warpspec_value::canon::{
-    self, AdmissionError, Build, CanonValue, CheckError, Decline, NameTable, OpError, OpFault, Tree,
+    self, AdmissionError, Build, CanonValue, CheckError, Decline, NameTable, OpError, OpFault,
+    Tree, ops,
 };
 
 const B: Budget<'static> = Budget::TLC32_TEST;
@@ -290,14 +291,14 @@ fn an_interval_is_admitted_as_the_set_of_its_members() {
 }
 
 #[test]
-fn collections_whose_members_do_not_all_compare_are_declined() {
+fn sets_tlc_cannot_sort_are_admitted_as_written() {
     let i = Interner::default();
     let t = tree();
     let z = i.atom("z");
     let stored = |xs: Vec<Value>| Value::Set(Items::small(xs));
     for v in [
         stored(vec![Value::Int(1), Value::Str(z.clone())]),
-        // model values of two types compare with neither each other
+        // model values of two types do not compare
         stored(vec![
             Value::Model(i.atom("p_1")),
             Value::Model(i.atom("q_1")),
@@ -314,26 +315,30 @@ fn collections_whose_members_do_not_all_compare_are_declined() {
             stored(vec![Value::Int(1)]),
             stored(vec![Value::Str(z.clone())]),
         ]),
-        // tuples of one length that differ in the sort of a later element: TLC compares
-        // that element only where the earlier ones are equal, which no sort proves
-        stored(vec![
-            tuple(vec![Value::Int(0), Value::Str(z.clone())]),
-            tuple(vec![Value::Int(1), Value::Bool(true)]),
-        ]),
-        // a function whose keys do not compare
-        Value::Fun(
-            Items::small(vec![
-                (Value::Int(0), Value::Int(1)),
-                (Value::Str(z.clone()), Value::Int(2)),
-            ]),
-            Dom::Listed,
-        ),
     ] {
-        assert!(matches!(declined(&i, &t, &v), Decline::Mixed { .. }), "{v}");
+        let set = v.to_canon(&i, &t, B).unwrap();
+        assert!(
+            matches!(ops::cardinality(&t, &set), Err(OpFault::Unsorted { .. })),
+            "{v}"
+        );
     }
-    // an untyped model value beside an integer compares with it
-    let untyped = stored(vec![Value::Model(i.atom("m1")), Value::Int(1)]);
-    assert!(untyped.to_canon(&i, &t, B).is_ok());
+    // tuples of one length compare up to the first element that differs, so later ones of
+    // kinds that do not compare leave a set TLC sorts
+    let pairs = stored(vec![
+        tuple(vec![Value::Int(0), Value::Str(z.clone())]),
+        tuple(vec![Value::Int(1), Value::Bool(true)]),
+    ]);
+    let pairs = pairs.to_canon(&i, &t, B).unwrap();
+    assert_eq!(ops::cardinality(&t, &pairs), Ok(2));
+    // a function whose keys do not compare
+    let apart = Value::Fun(
+        Items::small(vec![
+            (Value::Int(0), Value::Int(1)),
+            (Value::Str(z), Value::Int(2)),
+        ]),
+        Dom::Listed,
+    );
+    assert!(matches!(declined(&i, &t, &apart), Decline::Mixed { .. }));
 }
 
 #[test]

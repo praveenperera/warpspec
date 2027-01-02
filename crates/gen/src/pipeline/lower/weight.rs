@@ -1,10 +1,10 @@
-//! How much memory compiling a module's functions takes
+//! How much memory and time compiling a module's functions takes
 //!
 //! Cranelift indexes each scalar’s definitions by block number. Charge a scalar through
 //! the end of its declaring scope, including earlier blocks whose indices the table spans.
 //! Later sibling scopes cannot access that scalar. Inline calls extend the same numbering.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count};
 use warpspec_lir::ir::{Arg, BinOp, Block, Expr, ExprKind, Func, Module, Pass, Place, Stmt};
@@ -19,17 +19,19 @@ const LIGHT: u64 = 16 << 20;
 /// Those past which none is compiled, some gigabytes of memory
 const HEAVY: u64 = 128 << 20;
 
-/// The scalars and branch points of the function of a module that takes the most memory
+/// Expressions of a module past which another form of the program is tried
+const SHORT: u64 = 60_000;
+
+/// What compiling a module takes: the memory of its heaviest function, and the time all its
+/// expressions take
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Weight {
-    scalars: u64,
-    points: u64,
-    nested_scalars: u64,
-    nested_cells: u64,
+    heaviest: FuncWeight,
+    exprs: u64,
 }
 
 impl Weight {
-    /// The heaviest function of `m`
+    /// What compiling `m` takes
     pub fn of(m: &Module) -> Self {
         let modes = call_modes(m);
         let memory = in_memory(m, PICKED);
@@ -38,33 +40,68 @@ impl Weight {
             memory: &memory,
             funcs: m.funcs.iter().map(|f| (f.name.as_str(), f)).collect(),
             known: HashMap::new(),
+            written_out: HashSet::new(),
             frame_memory: &[],
         };
-        (m.all_funcs())
-            .map(|f| weigher.func(f))
+        let funcs: Vec<_> = (m.all_funcs())
+            .map(|f| (f.name.as_str(), weigher.func(f)))
+            .collect();
+        let heaviest = (funcs.iter().map(|(_, w)| *w))
             .max_by_key(|w| w.cells())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let exprs = (funcs.iter())
+            .filter(|(name, _)| !weigher.written_out.contains(name))
+            .fold(0u64, |sum, (_, w)| sum.saturating_add(w.exprs));
+        Self { heaviest, exprs }
     }
 
-    /// The values held at once while the function is compiled
-    fn cells(self) -> u64 {
-        self.nested_cells
-            .saturating_add(self.scalars.saturating_mul(self.points))
-    }
-
-    /// Whether compiling it takes little enough memory for no other form to be tried
+    /// Whether compiling it takes little enough memory for a program to be left as it is
     pub fn light(self) -> bool {
-        self.cells() <= LIGHT
+        self.heaviest.cells() <= LIGHT
     }
 
     /// Whether compiling it takes more memory than any model may
     pub fn heavy(self) -> bool {
-        self.cells() > HEAVY
+        self.heaviest.cells() > HEAVY
     }
 
-    /// Whether it takes less than `other`
+    /// Whether it takes less memory than `other`
     pub fn under(self, other: Self) -> bool {
-        self.cells() < other.cells()
+        self.heaviest.cells() < other.heaviest.cells()
+    }
+
+    /// Whether the form of a program that writes a repeated statement at each of its places
+    /// takes little enough for no other form to be tried
+    pub fn settles(self) -> bool {
+        self.light() && self.exprs <= SHORT
+    }
+
+    /// Whether the form that calls repeated statements, which runs slower, is better compiled
+    /// than `placed`, which writes each at its place: it takes less memory where that is what
+    /// matters, and less than half the time otherwise
+    pub fn replaces(self, placed: Self) -> bool {
+        match placed.light() {
+            false => self.under(placed),
+            true => self.light() && self.exprs < placed.exprs / 2,
+        }
+    }
+}
+
+/// The scalars, branch points and expressions of a function with those written out in it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FuncWeight {
+    scalars: u64,
+    points: u64,
+    nested_scalars: u64,
+    nested_cells: u64,
+    exprs: u64,
+}
+
+impl FuncWeight {
+    /// The values held at once while the function is compiled
+    fn cells(self) -> u64 {
+        self.nested_cells
+            .saturating_add(self.scalars.saturating_mul(self.points))
     }
 
     fn add(&mut self, scalars: u64, points: u64) {
@@ -80,6 +117,7 @@ impl Weight {
             .saturating_add(child.cells())
             .saturating_add(count.saturating_mul(self.points));
         self.nested_scalars = self.nested_scalars.saturating_add(count);
+        self.exprs = self.exprs.saturating_add(child.exprs);
         self.add(0, child.points);
     }
 }
@@ -88,19 +126,21 @@ struct Weigher<'m> {
     modes: &'m HashMap<&'m str, CallMode>,
     memory: &'m HashMap<&'m str, Vec<bool>>,
     funcs: HashMap<&'m str, &'m Func>,
-    known: HashMap<&'m str, Weight>,
+    known: HashMap<&'m str, FuncWeight>,
+    /// The functions compiled only inside those that call them
+    written_out: HashSet<&'m str>,
     frame_memory: &'m [bool],
 }
 
 impl<'m> Weigher<'m> {
-    fn func(&mut self, f: &'m Func) -> Weight {
+    fn func(&mut self, f: &'m Func) -> FuncWeight {
         let name = f.name.as_str();
         if let Some(w) = self.known.get(name) {
             return *w;
         }
         // a function that calls itself is never written out inside itself
-        self.known.insert(name, Weight::default());
-        let mut w = Weight::default();
+        self.known.insert(name, FuncWeight::default());
+        let mut w = FuncWeight::default();
         w.add(leaf_count(&f.ret), 2);
         let memory = self.memory.get(name);
         // The optimizer can leave declarations behind when it removes a let.
@@ -118,13 +158,13 @@ impl<'m> Weigher<'m> {
         w
     }
 
-    fn block(&mut self, b: &'m Block, w: &mut Weight) {
-        let mut child = Weight::default();
+    fn block(&mut self, b: &'m Block, w: &mut FuncWeight) {
+        let mut child = FuncWeight::default();
         b.stmts.iter().for_each(|s| self.stmt(s, &mut child));
         w.append(child);
     }
 
-    fn stmt(&mut self, s: &'m Stmt, w: &mut Weight) {
+    fn stmt(&mut self, s: &'m Stmt, w: &mut FuncWeight) {
         match s {
             Stmt::Let { local, init } => {
                 if !self
@@ -180,7 +220,7 @@ impl<'m> Weigher<'m> {
         }
     }
 
-    fn place(&mut self, p: &'m Place, w: &mut Weight) {
+    fn place(&mut self, p: &'m Place, w: &mut FuncWeight) {
         match p {
             Place::Local(_) => {}
             Place::Index(of, i) => {
@@ -191,7 +231,8 @@ impl<'m> Weigher<'m> {
         }
     }
 
-    fn expr(&mut self, e: &'m Expr, w: &mut Weight) {
+    fn expr(&mut self, e: &'m Expr, w: &mut FuncWeight) {
+        w.exprs = w.exprs.saturating_add(1);
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
             ExprKind::Unary(_, x)
@@ -236,6 +277,7 @@ impl<'m> Weigher<'m> {
                     return;
                 };
                 if self.modes.get(func.as_str()) == Some(&CallMode::Inline) {
+                    self.written_out.insert(f.name.as_str());
                     let callee = self.func(f);
                     w.append(callee);
                 }
@@ -246,7 +288,7 @@ impl<'m> Weigher<'m> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAVY, Weight};
+    use super::{FuncWeight, HEAVY, LIGHT, SHORT, Weight};
 
     #[test]
     fn weighs_switch_locals_by_scope_and_storage() {
@@ -254,7 +296,7 @@ mod tests {
         use warpspec_lir::ir::{Int, LocalDecl, Pass, Ty};
 
         let scalar = Ty::Int(Int::U64);
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
         builder
             .func("select", scalar.clone(), false, |f| {
                 let index = f.param("index", scalar.clone(), Pass::Value)?;
@@ -278,17 +320,17 @@ mod tests {
             ty: Ty::Array(Box::new(scalar), 32),
         });
         let weight = Weight::of(&module);
-        assert_eq!(weight.points, 10);
+        assert_eq!(weight.heaviest.points, 10);
         // The argument and return span the full function. Each arm's register local
         // pays through its own return. The array and removed declaration cost no cells.
-        assert_eq!(weight.cells(), 2 * 10 + 8 + 10);
+        assert_eq!(weight.heaviest.cells(), 2 * 10 + 8 + 10);
     }
 
     #[test]
     fn sibling_scopes_pay_for_preceding_block_numbers_only() {
-        let mut parent = Weight::default();
+        let mut parent = FuncWeight::default();
         parent.add(2, 3);
-        let mut arm = Weight::default();
+        let mut arm = FuncWeight::default();
         arm.add(10, 4);
         parent.append(arm);
         parent.append(arm);
@@ -298,14 +340,42 @@ mod tests {
 
     #[test]
     fn nested_and_inline_weights_saturate_at_the_hard_limit() {
-        let mut parent = Weight::default();
+        let mut parent = FuncWeight::default();
         parent.add(0, 1);
-        let mut child = Weight::default();
+        let mut child = FuncWeight::default();
         child.add(HEAVY, 1);
-        assert!(!child.heavy());
+        assert_eq!(child.cells(), HEAVY);
         parent.append(child);
-        assert!(parent.heavy());
+        assert!(parent.cells() > HEAVY);
         parent.add(u64::MAX, 1);
         assert_eq!(parent.cells(), u64::MAX);
+    }
+
+    /// A form of a program with a heaviest function of `cells` and `exprs` expressions
+    fn form(cells: u64, exprs: u64) -> Weight {
+        let heaviest = FuncWeight {
+            scalars: cells,
+            points: 1,
+            ..FuncWeight::default()
+        };
+        Weight { heaviest, exprs }
+    }
+
+    #[test]
+    fn a_form_that_calls_repeated_statements_replaces_one_twice_its_length() {
+        let placed = form(LIGHT, 2 * SHORT + 2);
+        assert!(!placed.settles());
+        assert!(form(LIGHT, SHORT).replaces(placed));
+        assert!(!form(LIGHT, SHORT + 1).replaces(placed));
+        assert!(!form(LIGHT + 1, SHORT).replaces(placed));
+        assert!(form(LIGHT, SHORT).settles());
+    }
+
+    #[test]
+    fn past_the_memory_of_a_light_form_the_one_of_less_memory_is_taken() {
+        let placed = form(LIGHT + 2, SHORT);
+        assert!(!placed.settles());
+        assert!(form(LIGHT + 1, 2 * SHORT).replaces(placed));
+        assert!(!form(LIGHT + 2, 1).replaces(placed));
     }
 }

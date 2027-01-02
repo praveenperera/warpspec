@@ -11,8 +11,8 @@
 // spans. Filter and insert run in separate dispatches, so a lookup never races an insert, and
 // the inserts of one dispatch are of distinct absent keys, so they need no lock
 
-constant ulong CS_MAX_D = 7;
-constant uint CS_COUNT_SHIFT = 24;  // in the high uint of word 7, bit 56 of the word
+// where the count byte starts in the high half of a bucket's last word
+#define CS_COUNT_SHIFT (WS_CSET_COUNT_SHIFT - 32u)
 
 /// The set's geometry, `cset::Geo` as the host computes it
 struct CGeo {
@@ -29,9 +29,9 @@ inline ulong cs_mask(uint bits) {
 
 inline ulong cs_mix(ulong x) {
     x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdul;
+    x *= WS_CSET_MIX_1;
     x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ul;
+    x *= WS_CSET_MIX_2;
     return x ^ (x >> 33);
 }
 
@@ -81,9 +81,9 @@ inline bool cs_has(device const ulong* set, constant CGeo& g, ulong fp) {
     ulong h2 = cs_alt(g, h1, rem);
     for (ulong c = 0; c < 2; c++) {
         ulong h = c == 0 ? h1 : h2;
-        for (ulong d = 0; d <= CS_MAX_D; d++) {
+        for (ulong d = 0; d <= WS_CSET_MAX_D; d++) {
             device const ulong* b = set + cs_step(g, h, d) * 8ul;
-            uint n = uint(b[7] >> 56);
+            uint n = uint(b[WS_CSET_WORDS - 1u] >> WS_CSET_COUNT_SHIFT);
             if (cs_find(b, g.wbits, min(n, g.per), cs_entry(rem, c, d))) {
                 return true;
             }
@@ -138,7 +138,7 @@ inline bool cs_add(device atomic_uint* set, constant CGeo& g, ulong fp) {
     ulong h2 = cs_alt(g, h1, rem);
     // the lighter of the two buckets first, which keeps chains short at high load
     ulong first = cs_count(set, h2) < cs_count(set, h1) ? 1 : 0;
-    for (ulong d = 0; d <= CS_MAX_D; d++) {
+    for (ulong d = 0; d <= WS_CSET_MAX_D; d++) {
         for (ulong k = 0; k < 2; k++) {
             ulong c = first ^ k;
             ulong j = cs_step(g, c == 0 ? h1 : h2, d);
@@ -184,7 +184,7 @@ kernel void ws_cgrid(
         return;
     }
     uint n = cand_len[0];
-    bool full = n > cap_group.x || (stats[ST_ERR] & (ERR_TABLE_FULL | ERR_FRONTIER_FULL)) != 0;
+    bool full = n > cap_group.x || (stats[WS_ST_ERR] & (WS_ERR_TABLE_FULL | WS_ERR_FRONTIER_FULL)) != 0;
     // in 64 bits, so a count near 2^32 cannot wrap to no threadgroups
     grid[0] = full ? 0u : uint((ulong(n) + ulong(cap_group.y) - 1ul) / ulong(cap_group.y));
     grid[1] = 1;
@@ -211,7 +211,7 @@ kernel void ws_cfilter(
     ulong fp;
     uint err = 0;
     if (!ws_key(s, fp, err)) {
-        atomic_fetch_or_explicit(stats + ST_ERR, err, memory_order_relaxed);
+        atomic_fetch_or_explicit(stats + WS_ST_ERR, err, memory_order_relaxed);
         return;
     }
     if (!cs_has(set, g, fp)) {
@@ -256,14 +256,14 @@ kernel void ws_ccheck(
     if (tid < n) {
         inv = invariants_hold(ws_load(states + ulong(tid) * WS_W));
     }
-    uint e = simd_or(inv != 0 ? ERR_INVARIANT : 0u);
-    uint m = simd_max(inv == 0 ? 0u : 0xffffffffu - inv);
+    uint e = simd_or(inv != 0 ? WS_ERR_INVARIANT : 0u);
+    uint m = simd_max(inv == 0 ? 0u : WS_INV_KEY_TOP - inv);
     if (simd_is_first()) {
         if (e != 0) {
-            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, e, memory_order_relaxed);
         }
         if (m != 0) {
-            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+            atomic_fetch_max_explicit(stats + WS_ST_INV, m, memory_order_relaxed);
         }
     }
 }
@@ -297,14 +297,14 @@ struct CSymSink {
     }
 
     void overflow() {
-        err |= ERR_ENCODING;
+        err |= WS_ERR_ENCODING;
     }
 
     void pruned(uint code) {
         if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
-            err |= ERR_ENCODING;
+            err |= WS_ERR_ENCODING;
         } else if ((code & PRUNED_PROPERTY) == 0u) {
-            err |= ERR_INVARIANT;
+            err |= WS_ERR_INVARIANT;
             inv = inv == 0 ? code : min(inv, code);
         }
     }
@@ -319,12 +319,12 @@ struct CSymSink {
             return;
         }
         uint my_ord = ord;
-        if (ord < 0xffffffffu) {
+        if (ord < WS_SATURATED) {
             ord += 1;
         }
-        if ((err & ERR_FRONTIER_FULL) != 0
+        if ((err & WS_ERR_FRONTIER_FULL) != 0
             || ulong(atomic_load_explicit(cand_len, memory_order_relaxed)) >= cand_cap) {
-            err |= ERR_FRONTIER_FULL;
+            err |= WS_ERR_FRONTIER_FULL;
             return;
         }
         uint at = atomic_fetch_add_explicit(cand_len, 1u, memory_order_relaxed);
@@ -333,7 +333,7 @@ struct CSymSink {
             cand_fp[at] = fp;
             cand_key[at] = (ulong(parent) << 32) | ulong(my_ord);
         } else {
-            err |= ERR_FRONTIER_FULL;
+            err |= WS_ERR_FRONTIER_FULL;
         }
     }
 };
@@ -369,28 +369,28 @@ kernel void ws_cexpand_sym(
     if (ulong(tid) < a.n) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         if (successors(s, sink) == 0 && a.deadlock != 0) {
-            sink.err |= ERR_DEADLOCK;
+            sink.err |= WS_ERR_DEADLOCK;
         }
     }
     if (simd_any((sink.gen_all | sink.gen_in) >= (1ul << 26))) {
-        ws_add64_u64(stats + ST_GEN_ALL, sink.gen_all);
-        ws_add64_u64(stats + ST_GEN_IN, sink.gen_in);
+        ws_add64_u64(stats + WS_ST_GEN_ALL, sink.gen_all);
+        ws_add64_u64(stats + WS_ST_GEN_IN, sink.gen_in);
     } else {
         uint ga = simd_sum(uint(sink.gen_all));
         uint gi = simd_sum(uint(sink.gen_in));
         if (simd_is_first()) {
-            ws_add64(stats + ST_GEN_ALL, ga);
-            ws_add64(stats + ST_GEN_IN, gi);
+            ws_add64(stats + WS_ST_GEN_ALL, ga);
+            ws_add64(stats + WS_ST_GEN_IN, gi);
         }
     }
     uint e = simd_or(sink.err);
-    uint m = simd_max(sink.inv == 0 ? 0u : 0xffffffffu - sink.inv);
+    uint m = simd_max(sink.inv == 0 ? 0u : WS_INV_KEY_TOP - sink.inv);
     if (simd_is_first()) {
         if (e != 0) {
-            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, e, memory_order_relaxed);
         }
         if (m != 0) {
-            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+            atomic_fetch_max_explicit(stats + WS_ST_INV, m, memory_order_relaxed);
         }
     }
 }

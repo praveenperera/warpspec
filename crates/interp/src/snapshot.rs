@@ -70,9 +70,9 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
-use crate::load::{FrozenProgram, Program};
+use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value};
-use crate::reach::{Reached, Reader, searched_exprs};
+use crate::reach::{Reached, searched_exprs};
 use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
@@ -83,9 +83,9 @@ use crate::value::{self, Budget, Value, visit_lazy_values};
 pub enum CompileDecline {
     /// Startup interned strings in an order the interpreter cannot carry to another machine
     InternOrder,
-    /// A reachable startup value holds a lazy function or filter that lives in one machine's
-    /// arena
-    OpaqueValue(OpaqueHolder),
+    /// A reachable startup definition or register holds a lazy function or filter that lives in
+    /// one machine's arena
+    OpaqueValue,
     /// A register holds an unbuilt union a constant definition shares, whose sharing a copy
     /// would lose
     SharedUnionInRegister,
@@ -107,69 +107,6 @@ pub enum CompileDecline {
     Permutation(Decline),
 }
 
-/// What startup keeps a lazy function or filter in
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpaqueHolder {
-    /// A constant the cfg gives a value
-    Constant(String),
-    Definition {
-        name: String,
-        /// The first code that reads the definition's value whole, rather than applying the
-        /// function to keys. None where every use applies it, so the function is inside the
-        /// value or its domain
-        reader: Option<WholeReader>,
-    },
-    Register(StartupRegister),
-}
-
-/// The code that reads a definition's value whole, which makes a function it holds one that
-/// other code can see
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WholeReader {
-    /// TLC itself, for a finalizer or a constant the cfg replaces
-    Tlc,
-    /// Init, Next or a check the cfg names
-    Check,
-    Definition(String),
-}
-
-impl OpaqueHolder {
-    fn definition(prog: &Program, op: usize) -> Self {
-        // a recursive function's helper goes by the name of the function the spec wrote
-        let name = |id: OpId| {
-            let written = prog.hir.ops[id].rec_dom_owner.unwrap_or(id);
-            prog.hir.ops[written].name.clone()
-        };
-        Self::Definition {
-            name: name(OpId::from_index(op)),
-            reader: prog.cache_plan[op].whole_reader.map(|reader| match reader {
-                Reader::Tlc => WholeReader::Tlc,
-                Reader::Check => WholeReader::Check,
-                Reader::Definition(id) => WholeReader::Definition(name(id)),
-            }),
-        }
-    }
-}
-
-impl std::fmt::Display for OpaqueHolder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (name, reader) = match self {
-            Self::Constant(name) => return write!(f, "the constant {name}"),
-            Self::Register(StartupRegister::Index(i)) => return write!(f, "TLC register {i}"),
-            Self::Register(StartupRegister::Named(name)) => {
-                return write!(f, "TLC register {name:?}");
-            }
-            Self::Definition { name, reader } => (name, reader),
-        };
-        match reader {
-            None => f.write_str(name),
-            Some(WholeReader::Tlc) => write!(f, "{name}, whose value the cfg takes whole"),
-            Some(WholeReader::Check) => write!(f, "{name}, which a check reads whole"),
-            Some(WholeReader::Definition(by)) => write!(f, "{name}, which {by} reads whole"),
-        }
-    }
-}
-
 impl std::fmt::Display for CompileDecline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -177,11 +114,8 @@ impl std::fmt::Display for CompileDecline {
                 "startup interned strings in an order the interpreter cannot carry to another \
                  machine"
             }
-            Self::OpaqueValue(holder) => {
-                return write!(
-                    f,
-                    "startup kept a lazy function or filter, which lives in one machine, in {holder}"
-                );
+            Self::OpaqueValue => {
+                "startup kept a lazy function or filter, which lives in one machine"
             }
             Self::SharedUnionInRegister => {
                 "a register holds a union a constant definition shares, which lives in one \
@@ -300,9 +234,6 @@ pub(crate) enum Holding<'a> {
     Compiled(&'a Reached),
 }
 
-/// A value no store can copy, which a reader of the store uses
-struct Opaque;
-
 /// What a store does with values startup kept
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Custody {
@@ -310,7 +241,7 @@ enum Custody {
     Copied,
     /// Marks them absent, as no reader of the store uses their definition
     Withheld,
-    /// Cannot be made ([`Opaque`]): a reader uses the values, and one is a
+    /// Cannot be made ([`CompileDecline::OpaqueValue`]): a reader uses the values, and one is a
     /// closure of this machine. Even a converted lambda stays one, as a graph alone loses the
     /// distinction between its stored keys and the domain in the compiler's definition
     Declined,
@@ -346,7 +277,7 @@ impl Holding<'_> {
         kept: &Fold<T>,
         values: impl FnOnce(&T) -> &[Value],
         copy: impl FnOnce(&T) -> U,
-    ) -> Result<Fold<U>, Opaque> {
+    ) -> Result<Fold<U>, CompileDecline> {
         Ok(match kept {
             Fold::Pending => Fold::Pending,
             Fold::Unfolded => Fold::Unfolded,
@@ -354,7 +285,7 @@ impl Holding<'_> {
             Fold::Folded(kept) => match self.custody(op, values(kept)) {
                 Custody::Copied => Fold::Folded(copy(kept)),
                 Custody::Withheld => Fold::Withheld,
-                Custody::Declined => return Err(Opaque),
+                Custody::Declined => return Err(CompileDecline::OpaqueValue),
             },
         })
     }
@@ -396,28 +327,20 @@ impl FrozenSemanticStore {
         // every reader of the store may read a cfg value or a register
         let transferable = |v: &Value| match Custody::read([v]) {
             Custody::Copied => Ok(()),
-            Custody::Withheld | Custody::Declined => Err(Opaque),
+            Custody::Withheld | Custody::Declined => Err(CompileDecline::OpaqueValue),
         };
         let cfg = prog
             .consts
             .iter()
-            .zip(&prog.hir.consts)
-            .map(|(v, name)| match transferable(v) {
-                Ok(()) => Ok(encode(&mut buf, v)),
-                Err(Opaque) => Err(CompileDecline::OpaqueValue(OpaqueHolder::Constant(
-                    name.clone(),
-                ))),
-            })
+            .map(|v| transferable(v).map(|()| encode(&mut buf, v)))
             .collect::<Result<_, _>>()?;
         let mut shared_cups = Vec::new();
         let mut memos = Vec::with_capacity(prog.caches.len());
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
-            let declined =
-                |Opaque| CompileDecline::OpaqueValue(OpaqueHolder::definition(prog, idx));
             let memo = op.memo.borrow();
-            let memo = holding.store(idx, &memo, std::slice::from_ref, |v| {
+            memos.push(holding.store(idx, &memo, std::slice::from_ref, |v| {
                 let hits = shared_in(v);
                 if !hits.is_empty() {
                     shared_cups.push(SharedCups {
@@ -426,15 +349,14 @@ impl FrozenSemanticStore {
                     });
                 }
                 encode(&mut buf, v)
-            });
-            memos.push(memo.map_err(declined)?);
+            })?);
             roots.push(match &*op.root.borrow() {
                 RootEntry::Withheld => FrozenRoot::Withheld,
                 RootEntry::Definition => FrozenRoot::Definition,
                 RootEntry::Function => FrozenRoot::Function,
                 RootEntry::Value(v) => match holding.custody(idx, std::slice::from_ref(v)) {
                     Custody::Withheld => FrozenRoot::Withheld,
-                    Custody::Declined => return Err(declined(Opaque)),
+                    Custody::Declined => return Err(CompileDecline::OpaqueValue),
                     Custody::Copied => {
                         let range = encode(&mut buf, v);
                         match memos.last() {
@@ -457,7 +379,7 @@ impl FrozenSemanticStore {
                 },
             });
             let rec_dom = op.rec_dom.borrow();
-            let rec_dom = holding.store(idx, &rec_dom, Vec::as_slice, |sets| {
+            rec_doms.push(holding.store(idx, &rec_dom, Vec::as_slice, |sets| {
                 let mut ranges = Vec::with_capacity(sets.len());
                 for (bound, v) in sets.iter().enumerate() {
                     let hits = shared_in(v);
@@ -470,8 +392,7 @@ impl FrozenSemanticStore {
                     ranges.push(encode(&mut buf, v));
                 }
                 ranges
-            });
-            rec_doms.push(rec_dom.map_err(declined)?);
+            })?);
         }
         let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -490,9 +411,7 @@ impl FrozenSemanticStore {
             if !shared_in(v).is_empty() {
                 return Err(CompileDecline::SharedUnionInRegister);
             }
-            if let Err(Opaque) = transferable(v) {
-                return Err(CompileDecline::OpaqueValue(OpaqueHolder::Register(k)));
-            }
+            transferable(v)?;
             registers.push((k, encode(&mut buf, v)));
         }
         let had_effects = m.output.prints.len() != 0
@@ -888,6 +807,7 @@ unsafe impl StartupSource for StartupSnapshot {
             symmetry,
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
+            exprs,
             let_groups,
             request,
         })
@@ -898,7 +818,7 @@ unsafe impl StartupSource for StartupSnapshot {
 mod tests {
     use std::sync::Arc;
 
-    use super::{CompileDecline, FrozenSemanticStore, Holding, OpaqueHolder};
+    use super::{CompileDecline, FrozenSemanticStore, Holding};
     use crate::error::{Fault, R};
     use crate::eval::{Ctx, Machine, RootEntry, St, stack_for};
     use crate::load::{LoadMode, Options, Program, load};
@@ -1011,13 +931,10 @@ mod tests {
         );
         let m = machine(&prog);
         run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
-        assert_eq!(
-            FrozenSemanticStore::freeze(&m, Holding::All).err(),
-            Some(CompileDecline::OpaqueValue(OpaqueHolder::Definition {
-                name: "Unused".into(),
-                reader: None,
-            }))
-        );
+        assert!(matches!(
+            FrozenSemanticStore::freeze(&m, Holding::All),
+            Err(CompileDecline::OpaqueValue)
+        ));
         let store = FrozenSemanticStore::freeze(&m, Holding::Reached(&Reached::by_search(&m)))
             .expect("a store");
         let thawed = Program::instance(Arc::clone(prog.frozen()), &store).expect("a program");

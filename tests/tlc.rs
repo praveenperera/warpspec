@@ -1,14 +1,12 @@
 //! `warpspec tlc` end to end: TLC's options, its `-tool` frames and plain messages, and TLC's
 //! exit codes, shared with `warpspec check`, on the small models in `tests/specs/tlc`
 //!
-//! The exit codes in `CASES` are TLC's (2026.12.01, rev faafd17). `the_codes_are_tlcs`
-//! runs TLC on every case and checks them
+//! The exit codes in `CASES` are TLC's (2026.12.01, rev faafd17). With TLC's jar at hand
+//! (`TLA2TOOLS_JAR`, or `tools/tla2tools.jar`) and `java` on the PATH,
+//! `the_codes_are_tlcs` runs TLC on every case and checks them; TLC is a dev-time oracle only
 
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
-use harness::SelectCpu;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2256,7 +2254,7 @@ fn trace_module_changes_the_operator_a_cfg_replacement_binds() {
             "{text}"
         );
     }
-    if let Some(jar) = live_tlc::jar() {
+    if let Some(jar) = tlc_jar() {
         let dir = tempfile::tempdir().unwrap();
         for ext in ["tla", "cfg"] {
             std::fs::copy(
@@ -2411,7 +2409,7 @@ fn possible_reads_as_tlcs() {
 fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let run_check = |backend: &str, threads: &str, tla: &Path, cfg: &Path| {
-        let out = Command::new(harness::program(backend))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
                 "check",
                 "--cpu",
@@ -2564,7 +2562,7 @@ fn domain_of_tuple_prints_as_interval() {
         |row| row.0,
     );
     for &(backend, tier0_off, must_answer) in &backends {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2610,7 +2608,7 @@ fn domain_of_tuple_prints_as_interval() {
     let plain_expected =
         serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
     for &(backend, tier0_off, must_answer) in &backends {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2658,7 +2656,7 @@ fn domain_of_tuple_prints_as_interval() {
     std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\n").expect("write LocalTlcEvalShadow.cfg");
     let shadow_expected = serde_json::json!(["1..2", "1..2"]);
     for (backend, tier0_off, must_answer) in backends {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2737,7 +2735,7 @@ fn random_element_function_domain_is_listed() {
         ],
         |row| row.0,
     ) {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -3788,7 +3786,7 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .cpu_backend_env(backend)
+        .env("WARPSPEC_CPU_BACKEND", backend)
         .current_dir(dir)
         .output()
         .expect("run warpspec tlc")
@@ -4732,7 +4730,7 @@ Next == UNCHANGED x
             assert_eq!(std::fs::read(&first).unwrap(), b"");
             assert_eq!(std::fs::read(&last).unwrap(), expected.as_bytes());
         };
-        if let Some(cp) = live_tlc::with_community() {
+        if let Some(cp) = tlc_with_community_modules() {
             seed();
             verify(tlc_from(&cp, dir, &dir.join("meta"), &args));
         }
@@ -5191,9 +5189,19 @@ fn a_view_checks_in_one_workers_order() {
     }
 }
 
+/// TLC's jar, when it is at hand
+fn tlc_jar() -> Option<PathBuf> {
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
+    let java = Command::new("java").arg("-version").output();
+    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
+}
+
 #[test]
 fn the_codes_are_tlcs() {
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
+        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -5204,7 +5212,7 @@ fn the_codes_are_tlcs() {
         .chain(TABLEAU_PRINT_CASES)
         .collect();
     for batch in cases.chunks(AT_ONCE) {
-        codes_are_tlcs(jar, meta.path(), batch);
+        codes_are_tlcs(&jar, meta.path(), batch);
     }
 }
 
@@ -5273,7 +5281,10 @@ fn a_failed_simulation_closes_with_tlcs_totals() {
         Some("Simulation using seed 1 and aril 0")
     );
 
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java"
+        );
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -6024,19 +6035,18 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
 }
 
 #[test]
-fn help_lists_the_options_it_runs() {
+fn help_separates_the_options_it_runs_from_those_it_refuses() {
     let help = tlc(&["-help"]);
     assert_eq!(help.status.code(), Some(0));
     let help = stdout(&help);
-    for option in [
-        "-checkpoint MIN",
-        "-metadir DIR",
-        "-recover DIR",
-        "-lncheck final|seqfinal|off",
-    ] {
-        assert!(help.contains(option), "{option}: {help}");
+    let (supported, refused) = help
+        .split_once("Recognized but not available:")
+        .expect("the options it refuses");
+    for option in ["-checkpoint MIN", "-metadir DIR", "-recover DIR"] {
+        assert!(supported.contains(option), "{option}: {help}");
+        assert!(!refused.contains(option), "{option}: {help}");
     }
-    assert!(!help.contains("not available"), "{help}");
+    assert_eq!(refused.trim(), "-lncheck off", "{help}");
 }
 
 /// TLC (2026.11.28) names an action by the definition it came from, or `UnnamedAction` for a
@@ -6277,6 +6287,17 @@ fn tool_shows_the_variables_without_warning_for_a_non_record_alias() {
         f[14].2,
         "5 states generated, 5 distinct states found, 1 states left on queue."
     );
+}
+
+/// TLC's jar with the CommunityModules jar beside it (`CommunityModules-deps.jar`), which
+/// `-dumpTrace` needs, as a classpath, when both are at hand
+fn tlc_with_community_modules() -> Option<std::ffi::OsString> {
+    let jar = tlc_jar()?;
+    let modules = jar.with_file_name("CommunityModules-deps.jar");
+    if !modules.is_file() {
+        return None;
+    }
+    std::env::join_paths([jar, modules]).ok()
 }
 
 /// TLC from the classpath `cp` with `args`, run in `dir` with its metadata under `meta`
@@ -6542,7 +6563,10 @@ fn dumps_states_traces_and_coverage_as_tlc_does() {
         "{dot}"
     );
 
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/), no CommunityModules-deps.jar beside it, or no java"
+        );
         return;
     };
     let theirs: Vec<PathBuf> = (0..5)
@@ -6617,7 +6641,7 @@ fn malformed_cfgs_get_tlcs_codes() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let spec = repo().join(DIR).join("Counter");
     let spec = spec.to_str().expect("a UTF-8 path");
-    let jar = live_tlc::jar().map(std::ffi::OsString::from);
+    let jar = tlc_jar().map(std::ffi::OsString::from);
     for (i, (text, code)) in cases.into_iter().enumerate() {
         let cfg = work.path().join(format!("c{i}.cfg"));
         std::fs::write(&cfg, text).expect("write the cfg");
@@ -6775,7 +6799,10 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
         read(&ours[4], "p.tla")
     );
 
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/), no CommunityModules-deps.jar beside it, or no java"
+        );
         return;
     };
     let theirs = dirs("t");
@@ -6860,7 +6887,7 @@ Step == ~(x = 2 /\ x' = 3)
             let ours = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(args)
-                .cpu_backend_env(backend)
+                .env("WARPSPEC_CPU_BACKEND", backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(dir)
@@ -6884,7 +6911,8 @@ Step == ~(x = 2 /\ x' = 3)
                 "{cfg} {backend}: {text}"
             );
         }
-        let Some(jar) = live_tlc::jar() else {
+        let Some(jar) = tlc_jar() else {
+            eprintln!("skipped TLC's side: no TLC or no java");
             continue;
         };
         let theirs = stdout(&tlc_from(
@@ -6977,8 +7005,11 @@ fn symmetry_liveness_is_checked_over_every_state() {
     let removed = tlc(&["--sound-symmetry-liveness", "specs/regress/SymEdges"]);
     assert_eq!(removed.status.code(), Some(1), "{}", stdout(&removed));
 
-    // TLC's own verdict over the orbits, with its warning
-    let Some(jar) = live_tlc::jar() else {
+    // TLC's own verdict over the orbits, with its warning, when TLC is at hand
+    let Some(jar) = tlc_jar() else {
+        eprintln!(
+            "skipped TLC's frame: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java"
+        );
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -7010,7 +7041,7 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
                 .arg("tlc")
                 .args(flags)
                 .arg(spec)
-                .cpu_backend_env(backend)
+                .env("WARPSPEC_CPU_BACKEND", backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -7026,7 +7057,7 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
             );
         }
     }
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
         return;
     };
     let work = tempfile::tempdir().expect("a work directory");
@@ -7294,7 +7325,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(["-tool", "-workers", "1", spec_path])
-                .cpu_backend_env(backend)
+                .env("WARPSPEC_CPU_BACKEND", backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -7343,7 +7374,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StringProductBound",
             75,
-            Some("unsupported feature: the operator ToString"),
+            None,
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state
@@ -7357,7 +7388,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/LargeSubset",
             0,
-            Some("an interval of 1000001 is too large"),
+            Some("expansion needs 250001 nodes, exceeding the limit of 250000"),
             ok,
         ),
     ] {
@@ -7455,7 +7486,7 @@ fn a_quantifier_lists_its_set_under_max_set_size() {
                 "10",
                 "crates/interp/tests/specs/QuantSetCapSmall",
             ])
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -7490,7 +7521,7 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
                 "crates/interp/tests/specs/InitUnassigned.cfg",
                 "crates/interp/tests/specs/InitUnassigned.tla",
             ])
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -7857,7 +7888,7 @@ fn a_simulation_reports_tlcs_trace_count() {
             "{text}"
         );
     };
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         verify(tlc_from(&cp, work.path(), &work.path().join("meta"), &args));
     }
     runtime_walk(work.path(), &args, verify);
@@ -8318,10 +8349,11 @@ fn answers_where_it_once_differed_as_tlc_does() {
     }
 }
 
-/// The answers above are TLC's own
+/// The answers above are TLC's own, where TLC and the CommunityModules jar are at hand
 #[test]
 fn the_agreed_answers_are_tlcs() {
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
         return;
     };
     std::thread::scope(|s| {
@@ -8455,10 +8487,11 @@ fn a_simulation_s_walk_counts_are_not_tlcs() {
     }
 }
 
-/// TLC answers [`WALK_READS`] as they say
+/// TLC answers [`WALK_READS`] as they say, where TLC is at hand
 #[test]
 fn the_walk_counts_tlc_reads_are_its_own() {
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
         return;
     };
     for c in &WALK_READS {
@@ -8555,7 +8588,7 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
                 "{backend} {args:?}: {f:#?}"
             );
         }
-        // a periodic strategy is ignored with a warning, and `off` skips temporal liveness cycles
+        // a periodic strategy is ignored with a warning; disabling just cycles is unsupported
         let out = tlc_on(
             backend,
             dir.path(),
@@ -8570,8 +8603,14 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
             &["-tool", "-workers", "1", "-lncheck", "off", "Past"],
         );
         let f = frames(&stdout(&out));
-        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
-        assert!(f.iter().all(|(c, ..)| *c != 1000), "{backend}: {f:#?}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {f:#?}");
+        assert_eq!(codes(&f), [2262, 1102], "{backend}: {f:#?}");
+        assert_eq!(f[1].1, 1);
+        assert!(
+            f[1].2
+                .starts_with("Error: the TLC option -lncheck off is not supported:"),
+            "{f:#?}"
+        );
 
         let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Boxed"]);
         let f = frames(&stdout(&out));
@@ -8886,7 +8925,7 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
     );
 }
 
-/// Checks the same observable result on TLC and on every backend
+/// Check the same observable result against the local oracle when available
 fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl Fn(&str)) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("M.tla"), module).unwrap();
@@ -8896,7 +8935,7 @@ fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl F
         assert_eq!(out.status.code(), Some(code), "{text}");
         check(&text);
     };
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), args));
     }
     let args = [&["-workers", "1"], args].concat();
@@ -9029,7 +9068,7 @@ Inv == x = 410
     )
     .unwrap();
     let args = ["-seed", "1", "M"];
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
         assert!(stdout(&out).contains("\n410\n"));
@@ -9213,7 +9252,7 @@ fn startup_instance_copies_draw_at_their_declaration() {
             assert_eq!(out.status.code(), Some(12), "{text}");
             assert!(text.contains(&format!("x = {expected}")), "{text}");
         };
-        if let Some(cp) = live_tlc::with_community() {
+        if let Some(cp) = tlc_with_community_modules() {
             verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args));
         }
         for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
@@ -9228,7 +9267,7 @@ fn startup_mixed_set_is_not_a_seeded_choice() {
     std::fs::write(dir.path().join("M.tla"),"---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nB == RandomElement({1, TRUE})\nInit == x = B\nNext == x' = x\n====\n").unwrap();
     std::fs::write(dir.path().join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
     let args = ["-seed", "1", "M"];
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
         assert!(
@@ -9497,7 +9536,7 @@ fn startup_simulation_does_not_report_only_one_of_two_violations() {
         "1",
         "M",
     ];
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(13), "{text}");

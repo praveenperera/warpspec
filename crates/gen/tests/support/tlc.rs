@@ -1,12 +1,19 @@
 //! TLC's own answer for a spec, where Java and the pinned jar are installed
 
-#[path = "../../../../tests/support/live_tlc.rs"]
-mod live_tlc;
-
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
+
+use crate::parity::repo_root;
+
+fn tlc_jar() -> Option<PathBuf> {
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("tools/tla2tools.jar"));
+    let java = Command::new("java").arg("-version").output();
+    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct TlcAnswer {
@@ -17,12 +24,12 @@ pub struct TlcAnswer {
 }
 
 pub fn run_tlc(dir: &Path, module: &str, cfg: &str) -> Option<TlcAnswer> {
-    let jar = live_tlc::jar()?;
+    let jar = tlc_jar()?;
     let meta = dir.join(format!("tlc-meta-{module}"));
     let log = tempfile::NamedTempFile::new().expect("tlc log file");
     let mut child = Command::new("java")
         .args(["-XX:+UseSerialGC", "-Xmx1g", "-cp"])
-        .arg(jar)
+        .arg(&jar)
         .args([
             "tlc2.TLC",
             "-workers",

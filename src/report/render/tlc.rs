@@ -269,22 +269,7 @@ impl Stream {
                 ),
                 None => self.emit(check_code(error), 1, error),
             },
-            Failure::AssumptionFalse(_)
-            | Failure::AssumptionRaised { .. }
-            | Failure::Spec(_)
-            | Failure::Tableau(_)
-            | Failure::NoNextAction(_)
-            | Failure::Invariant(_)
-            | Failure::Deadlock
-            | Failure::Initial { .. }
-            | Failure::ActionProperty(_)
-            | Failure::TemporalProperty(_)
-            | Failure::WalkedInitRaised { .. }
-            | Failure::WalkRaised(_)
-            | Failure::InitIncomplete { .. }
-            | Failure::InitRaised { .. }
-            | Failure::InitTemporalRaised { .. }
-            | Failure::LivenessRaised { .. } => self.failure(failure),
+            _ => self.failure(failure),
         }
     }
 
@@ -517,7 +502,7 @@ impl Stream {
         self.emit(2189, 0, "Computing initial states...");
     }
 
-    fn searched_liveness(self, stats: &Stats) {
+    fn checking_liveness(self, stats: &Stats) {
         // TLC gives just the counts here, not the closing rates
         self.progress(
             stats.depth,
@@ -528,8 +513,6 @@ impl Stream {
                 grouped(stats.queue)
             ),
         );
-    }
-    fn checking_liveness(self, stats: &Stats) {
         self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
     }
     /// Init and each action with where the spec writes it and how many new states it found
@@ -732,6 +715,7 @@ impl Render for Tlc<'_> {
             | StopCause::NoEngine
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
+            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::Overflow(_)
@@ -850,7 +834,6 @@ impl Tlc<'_> {
             Message::ComputingInit if self.0.dfid.is_some() => {}
             Message::ComputingInit => s.computing_init(),
             Message::SimulationInit(generated) => s.simulation_init(*generated),
-            Message::SearchedLiveness(stats) => s.searched_liveness(stats),
             Message::CheckingLiveness(stats) => s.checking_liveness(stats),
             Message::LivenessChecked => s.liveness_checked(),
             Message::Failed(failure) if self.0.dfid.is_some() => s.dfid_failure(failure),

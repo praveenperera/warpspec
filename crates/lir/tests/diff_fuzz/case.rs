@@ -1,6 +1,7 @@
 //! A test case: one device function in Rust, the argument rows it runs on, and the model
 //! around it every backend builds
 
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::ir::Int;
 
 pub const INTS: [Int; 10] = [
@@ -352,7 +353,7 @@ pub fn chain(name: String, t: Int, steps: Vec<Step>, rows: Vec<Vec<i128>>) -> Ca
 }
 
 pub fn builder(cases: &[Case]) -> ModuleBuilder {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.set_init(1, vec![0], 1);
     m.add_u64_const("W", 1).unwrap();
     let rounds = m.add_u64_const("FOLD_ROUNDS", 6).unwrap();

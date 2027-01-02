@@ -5,18 +5,14 @@
 use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedLocal, StagedVal};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
-use warpspec_value::canon::CanonValue;
 
 use super::edge::Side;
-use super::parts::{Part, Parts, Vars};
-use super::rep::{Rep, Seen, Universes, visit_program};
-use super::state::Field;
+use super::parts::{Part, Parts, Place, Vars};
+use super::rep::{Seen, Universes, visit_program};
+use super::state::Entry;
 use super::stop::{LR, carry};
 use super::{Repeats, words_ty};
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreProgram, CoreVal};
-
-/// A state variable, or its entry at a constant key
-type Place = (VarId, Option<CanonValue>);
 
 /// The parts of a state with a function to read or to write them
 #[derive(Clone)]
@@ -38,61 +34,58 @@ impl Codecs {
             stores: Vec::new(),
             repeats,
         };
-        let add = |list: &mut Vec<Place>, var: VarId, key: Option<&CanonValue>| {
-            let pair = match key {
-                None => vars.fields.get(var.index()).zip(vars.reps.get(var.index())),
-                Some(key) => vars.entry(var, key).map(|e| (e.field, e.rep)),
-            };
-            let large =
-                pair.is_some_and(|(f, r)| f.effective_leaves(r, vars.u) >= repeats.packed());
-            if large && !list.iter().any(|(v, k)| *v == var && k.as_ref() == key) {
-                list.push((var, key.cloned()));
+        let add = |list: &mut Vec<Place>, place: Place| {
+            let large = (vars.entry(&place))
+                .is_some_and(|e| e.field.effective_leaves(e.rep, vars.u) >= repeats.packed());
+            if large && !list.contains(&place) {
+                list.push(place);
             }
         };
         visit_program(p, &mut |seen| match seen {
-            Seen::Let(t, _, CoreExpr::ReadVar(var) | CoreExpr::ReadPrime(var))
-                if !parts.stays_packed(t) =>
-            {
-                add(&mut codecs.reads, *var, None);
-            }
-            Seen::Let(_, _, CoreExpr::Binary(CoreBinOp::Apply, f, CoreVal::Static(key))) => {
-                if let Some(Part::Read { var, .. }) = parts.part(f) {
-                    add(&mut codecs.reads, *var, Some(key));
+            Seen::Let(t, _, e) => {
+                if let Some((place, _)) = parts.def(t).and_then(Part::read)
+                    && !parts.stays_packed(t)
+                    && !matches!(e, CoreExpr::Binary(CoreBinOp::Apply, f, _) if parts.in_register(f))
+                {
+                    add(&mut codecs.reads, place.clone());
                 }
             }
             Seen::State(i, v) => {
-                let var = VarId::from_index(i);
-                let mut at = match v {
-                    CoreVal::Dynamic(t, _) => Some(*t),
-                    // a constant is written as the bits it packs to
-                    CoreVal::Static(_) => return,
-                };
-                loop {
-                    match at.and_then(|t| parts.def(t)) {
+                // a constant is written as the bits it packs to
+                let packs = |place: &Place, v: &CoreVal| matches!(v, CoreVal::Static(c) if vars.packed(place, c).is_some());
+                let CoreVal::Dynamic(t, _) = v else { return };
+                let mut left = vec![(Place::from(VarId::from_index(i)), *t)];
+                while let Some((place, t)) = left.pop() {
+                    match parts.def(t) {
                         Some(Part::Update {
-                            var: of, key, base, ..
-                        }) if *of == var => {
-                            if let CoreVal::Static(key) = key {
-                                add(&mut codecs.stores, var, Some(key));
+                            place: of,
+                            key,
+                            base,
+                            value,
+                        }) if *of == place => {
+                            match (parts.replaced_within(t), key) {
+                                (Some(within), _) => left.push(within),
+                                (None, CoreVal::Static(key)) => {
+                                    let entry = place.at(key);
+                                    if !packs(&entry, value) {
+                                        add(&mut codecs.stores, entry);
+                                    }
+                                }
+                                (None, CoreVal::Dynamic(..)) => {}
                             }
-                            at = Some(*base);
+                            left.push((place, *base));
                         }
                         Some(Part::Read {
-                            var: of,
+                            place: of,
                             side: Side::Current,
-                        }) if *of == var => break,
+                        }) if *of == place => {}
                         Some(Part::Read { .. } | Part::Update { .. }) | None => {
-                            add(&mut codecs.stores, var, None);
-                            break;
+                            add(&mut codecs.stores, place);
                         }
                     }
                 }
             }
-            Seen::Let(..)
-            | Seen::Producer(..)
-            | Seen::Coerce(..)
-            | Seen::Key(_)
-            | Seen::Val(..) => {}
+            Seen::Producer(..) | Seen::Coerce(..) | Seen::Key(_) | Seen::Val(..) => {}
         });
         codecs
     }
@@ -100,12 +93,12 @@ impl Codecs {
     /// Defines the functions, once the universes are declared
     pub fn declare(&self, out: &mut ModuleBuilder, vars: Vars<'_>) -> LR<()> {
         for (i, place) in self.reads.iter().enumerate() {
-            let Some((field, rep)) = part(vars, place) else {
+            let Some(Entry { field, rep, .. }) = vars.entry(place) else {
                 continue;
             };
             carry(|held| {
                 out.func(self.reader(i), rep.ty(vars.u), false, |f| {
-                    let s = f.param("s", words_ty(vars.words as u64), self.repeats.pass())?;
+                    let s = f.param("s", words_ty(vars.used.len() as u64), self.repeats.pass())?;
                     let mut b = f.body();
                     let x = held.hold(field.read(&mut b, &s.get(), rep, vars.u))?;
                     b.ret(x)
@@ -113,10 +106,10 @@ impl Codecs {
             })?;
         }
         for (i, place) in self.stores.iter().enumerate() {
-            let Some((field, rep)) = part(vars, place) else {
+            let Some(Entry { field, rep, .. }) = vars.entry(place) else {
                 continue;
             };
-            let state = words_ty(vars.words as u64);
+            let state = words_ty(vars.used.len() as u64);
             carry(|held| match self.repeats {
                 Repeats::InPlace => out.func(self.writer(i), Ty::Bool, false, |f| {
                     let t = f.param("t", state, Pass::RefMut)?;
@@ -171,33 +164,33 @@ impl Codecs {
         format!("{}store_part_{i}", self.prefix)
     }
 
-    /// The part of `state` at `var`, or its entry at `key`, by its function where it has one
+    /// The part of `state` at `place`, by its function where it has one
     pub fn read(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         state: &StagedLocal,
-        (var, key): (VarId, Option<&CanonValue>),
-        (field, rep): (&Field, &Rep),
+        place: &Place,
+        part: &Entry<'_>,
         u: &Universes,
     ) -> LR<StagedVal> {
-        match find(&self.reads, var, key) {
+        match find(&self.reads, place) {
             Some(i) => Ok(b.call(&self.reader(i), vec![StagedArg::local_ref(state)])?),
-            None => field.read(b, &state.get(), rep, u),
+            None => part.field.read(b, &state.get(), part.rep, u),
         }
     }
 
-    /// Stores `x` in the part of the state `t` at `var`, or in its entry at `key`, calling
-    /// `misfit` where the part cannot hold it
+    /// Stores `x` in the part of the state `t` at `place`, calling `misfit` where the part
+    /// cannot hold it
     pub fn store(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         (t, x): (&StagedLocal, &StagedLocal),
-        (var, key): (VarId, Option<&CanonValue>),
-        (field, rep): (&Field, &Rep),
+        place: &Place,
+        part: &Entry<'_>,
         u: &Universes,
         misfit: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
     ) -> LR<()> {
-        match find(&self.stores, var, key) {
+        match find(&self.stores, place) {
             Some(i) => {
                 let args = vec![StagedArg::local_ref(t), StagedArg::local_ref(x)];
                 let answer = b.call(&self.writer(i), args)?;
@@ -214,24 +207,14 @@ impl Codecs {
                 }
             }
             None => {
-                let fits = field.fits(b, &x.get(), rep, u)?;
+                let fits = part.field.fits(b, &x.get(), part.rep, u)?;
                 misfit(b, fits)?;
-                field.store(b, &t.place(), x.get(), rep, u)
+                part.field.store(b, &t.place(), x.get(), part.rep, u)
             }
         }
     }
 }
 
-/// The packed and register forms of `place`
-fn part<'m>(vars: Vars<'m>, (var, key): &Place) -> Option<(&'m Field, &'m Rep)> {
-    match key {
-        Some(key) => vars.entry(*var, key).map(|e| (e.field, e.rep)),
-        None => vars.fields.get(var.index()).zip(vars.reps.get(var.index())),
-    }
-}
-
-fn find(places: &[Place], var: VarId, key: Option<&CanonValue>) -> Option<usize> {
-    places
-        .iter()
-        .position(|(v, k)| *v == var && k.as_ref() == key)
+fn find(places: &[Place], place: &Place) -> Option<usize> {
+    places.iter().position(|p| p == place)
 }

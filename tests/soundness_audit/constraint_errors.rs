@@ -155,15 +155,20 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
             let v = json(&out);
             let at = format!("{b} {label}");
             if forced(b) && matches!(label, "dfid" | "simulate") {
-                use crate::evaluation_order::{Decline, assert_declined};
+                use crate::evaluation_order::{
+                    Decline, assert_decline_noted, assert_declined, leaves_initial_open,
+                };
                 let why = match label {
                     "dfid" => Decline::Runner("incomplete Init batch"),
                     _ => Decline::Generation(
                         "compiled walks require safety checks and a complete initial vector without VIEW",
                     ),
                 };
-                assert_declined(&at, out.status.code(), &v, why);
-                continue;
+                if !leaves_initial_open(&v) {
+                    assert_declined(&at, out.status.code(), &v, why);
+                    continue;
+                }
+                assert_decline_noted(&at, &v, why);
             }
             assert_eq!(out.status.code(), Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
@@ -188,7 +193,9 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 /// state the CONSTRAINT error happened in
 #[test]
 fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
-    use crate::evaluation_order::{Decline, assert_declined};
+    use crate::evaluation_order::{
+        Decline, assert_decline_noted, assert_declined, leaves_initial_open,
+    };
 
     let late_error = "---- MODULE LateError ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == (x = 0) \\/ (x = 1) \\/ (x = 2 /\\ Assert(FALSE, \"late init\"))\nNext == UNCHANGED x\nKeep == x = 1 => Assert(FALSE, \"constraint\")\nInv == x # 0\n====\n";
     let late_cut = "---- MODULE LateCut ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2 /\\ PrintT(<<\"init\", x>>)\nNext == UNCHANGED x\nKeep == PrintT(<<\"keep\", x>>) /\\ (x = 1 => Assert(FALSE, \"constraint\"))\n====\n";
@@ -276,8 +283,12 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     _ => None,
                 };
                 if let Some(why) = decline {
-                    assert_declined(&at, out.status.code(), &v, why);
-                    continue;
+                    if (name, label) != ("LateError", "dfid") || !leaves_initial_open(&v) {
+                        assert_declined(&at, out.status.code(), &v, why);
+                        continue;
+                    }
+                    // the interpreter computes all of Init here too before it checks a state
+                    assert_decline_noted(&at, &v, why);
                 }
                 match (name, label) {
                     (_, "simulate") => {

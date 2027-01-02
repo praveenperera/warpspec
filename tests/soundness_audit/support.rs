@@ -7,9 +7,6 @@ use std::process::Command;
 
 use serde_json::Value;
 
-#[path = "../support/live_tlc.rs"]
-pub mod live_tlc;
-
 use crate::harness::{AUTO_COLD, BackendList, SelectCpu, counts, json, run, tier0};
 
 /// The CPU backends every audit case runs on: the JIT, the default backend on a cold check
@@ -817,6 +814,19 @@ pub fn assert_verdict_past(
     });
 }
 
+/// Asserts the default cold check of module `M` gives `want` in every storage mode
+pub fn assert_default_verdict(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    want: Verdict,
+) {
+    for (at, (code, v)) in check_modes(tla, cfg, others, AUTO_COLD) {
+        assert_run(&format!("{what} on {at}"), code, &v, want);
+    }
+}
+
 /// Asserts the default check gives TLC's answer `want` through the interpreter, and that each
 /// forced backend and each storage only a compiled search has refuses with no part of one
 pub fn assert_interpreted_verdict(what: &str, tla: &str, cfg: &str, want: Verdict) {
@@ -1176,15 +1186,28 @@ pub fn ends_as(at: &str, code: Option<i32>, v: &Value, want: Ends) {
 }
 
 /// Asserts every [`Run`] of module `M` ends as TLC's `want`. Where `refused` names an error
-/// kind, a forced compiled run stops by that kind with no part of an answer instead
+/// kind, a forced compiled run stops by that kind with no part of an answer instead, unless an
+/// initial state fails and the interpreter must find that failure
 pub fn every_run_ends(
     what: &str,
     (tla, cfg, extra): (&str, &str, &[&str]),
     want: Ends,
     refused: Option<&str>,
 ) {
+    let fails_initially = match want {
+        Ends::Violates => true,
+        Ends::Raises(_, _, depth) => depth <= 1,
+        Ends::Fails { kind, counts, .. } => {
+            matches!(kind, "evaluation" | "init_evaluation") && counts.2 <= 1
+        }
+        Ends::Passes(..) | Ends::Stops => false,
+    };
     for (run, code, v) in check_every_run(tla, cfg, &[], extra) {
         let at = format!("{what} {run:?}");
+        if fails_initially && crate::evaluation_order::leaves_initial_open(&v) {
+            ends_as(&at, code, &v, want);
+            continue;
+        }
         match (run, refused) {
             (Run::Interp | Run::AutoCold | Run::AutoWarm, _) | (_, None) => {
                 ends_as(&at, code, &v, want)

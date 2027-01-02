@@ -67,7 +67,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyUnionMem",
         max_set_size: "50",
-        exits: [0, 0, 1, 1],
+        exits: [0, 0, 0, 0],
         has: PASSED,
         tlc: 0,
     },
@@ -179,12 +179,11 @@ const CASES: &[Want] = &[
         ],
         tlc: 75,
     },
-    // `\E` normalizes the union, comparing 0 with a tuple: TLC's exit 75, which a
-    // compiled search declines rather than answer
+    // `\E` normalizes the union, comparing 0 with a tuple: TLC's exit 75
     Want {
         spec: "LazyMixedCupExists",
         max_set_size: "1000000",
-        exits: [75, 75, 1, 1],
+        exits: [75, 75, 75, 75],
         has: STOPPED_AT_INIT,
         tlc: 75,
     },
@@ -260,7 +259,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyStoredFilt",
         max_set_size: "1000000",
-        exits: [11, 11, 1, 1],
+        exits: [11, 11, 11, 11],
         has: &[
             "Error: Deadlock reached.",
             "x = 2",
@@ -284,7 +283,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyUnionLitProd",
         max_set_size: "50",
-        exits: [11, 11, 1, 1],
+        exits: [11, 11, 11, 11],
         has: &[
             "Error: Deadlock reached.",
             "x = 1",
@@ -295,7 +294,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazySubEqUnionLit",
         max_set_size: "50",
-        exits: [0, 0, 1, 1],
+        exits: [0, 0, 0, 0],
         has: &["17 states generated, 4 distinct states found, 0 states left on queue."],
         tlc: 0,
     },

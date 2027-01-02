@@ -3,15 +3,18 @@
 
 use super::*;
 
-/// Refuses liveness PROPERTIES no graph answers ([`SpecMeta::temporal_graph`]), and those of a
-/// library too old to list the atoms TLC tests under a VIEW
+/// Refuses liveness PROPERTIES under both a VIEW and a SYMMETRY. Under a VIEW the graph's
+/// nodes are views, each the first state found with it, as TLC's are; under SYMMETRY too the
+/// temporal pass walks single states, whose fingerprints are not their views
 pub(crate) fn view_liveness_ok<P: Spec>() -> Result<()> {
-    if let Err(why) = P::meta().temporal_graph() {
-        return Err(Report::new(crate::HostStop::need_skip_liveness(why.to_string())));
+    if P::meta().view && P::meta().symmetry {
+        return Err(Report::new(crate::HostStop::need_skip_liveness(
+            "liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)",
+        )));
     }
     if P::meta().view && P::meta().live.tableau.is_none() {
         return Err(Report::new(crate::HostStop::need_skip_liveness(
-            "liveness PROPERTIES under the cfg's VIEW need a model library of ABI version 11 or later, which lists the state atoms TLC tests on each successor (regenerate the library, or --skip-liveness checks safety only)",
+            "liveness PROPERTIES under the cfg's VIEW need a model library of ABI version 11 or later, which lists the state atoms TLC tests on each successor (rebuild the library, or --skip-liveness checks safety only)",
         )));
     }
     Ok(())
@@ -49,7 +52,7 @@ pub use warpspec_abi::trace_recovery::BuildOutcome;
 /// TLC counts of it, the slot's cursor before it and the successor it built, partial for a
 /// failed build or a fork
 #[derive(Clone, Copy, Debug)]
-pub struct OrderedBuild<'a, St> {
+pub struct OrderedBuild<'a, St: ?Sized> {
     pub slot: u32,
     pub copies: u32,
     pub cursor: &'a [u64],
@@ -164,11 +167,10 @@ pub trait Spec: 'static {
     fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> Result<()>;
     /// Calls `f` with each successor of `s` and the slot that built it
     fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St));
-    /// Refuse a search before it calls a missing ordered walk
-    fn ordered_support() -> Result<()> { Ok(()) }
     /// Runs the model's ordered walk (`traced_ordered`) over `s`, calling `visit` with every
-    /// enabled build in `successors`' order until it returns true. A model without the walk,
-    /// such as one loaded through the model ABI, answers [`OrderedWalk::Missing`]
+    /// enabled build in `successors`' order until it returns true. A model without the walk
+    /// answers [`OrderedWalk::Missing`], and one that cannot tell its actions apart names
+    /// [`NO_SLOT`](warpspec_abi::NO_SLOT) for each build's slot ([`SpecMeta::build_action`])
     fn ordered_builds(_: &Self::St, _: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
         OrderedWalk::Missing
     }
@@ -211,7 +213,7 @@ pub trait Spec: 'static {
 }
 
 /// A model's names and counts. A model compiled into the runner holds it in a static, and one
-/// loaded at run time (`model_abi`) builds it once when it is loaded
+/// installed for one run (`compiled`) builds it once when it is installed
 pub struct SpecMeta {
     pub name: &'static str,
     /// The model's code, which identifies the model a checkpoint belongs to
@@ -246,7 +248,7 @@ pub struct SpecMeta {
     pub var_names: &'static [&'static str],
     /// The TLC action of each slot
     pub slot_names: &'static [&'static str],
-    /// Ordered TLC action index per slot, empty when the model predates action metadata
+    /// Ordered TLC action index per slot, empty when the model cannot tell its actions apart
     pub tlc_action_ids: &'static [u32],
     /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
     /// failure code each
@@ -264,11 +266,11 @@ pub struct SpecMeta {
     pub runtime: Option<crate::rt::RuntimeMeta>,
     /// Whether `successors` reports its first overflow where Next meets it among the kept
     /// successors and `traced_successors` reports each copy, which the labeled search behind
-    /// `--dump-dot` and `--coverage` reads: every generated model, and a model library of ABI
-    /// version 3 on
+    /// `--dump-dot` and `--coverage` reads
     pub labels_each_copy: bool,
 }
-/// A slot group used for trace reconstruction. Older libraries only supply names
+/// A slot group used for trace reconstruction. A model that cannot tell its actions apart only
+/// names them
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActionKey {
     Index(u32),
@@ -276,10 +278,20 @@ pub(crate) enum ActionKey {
 }
 
 impl SpecMeta {
-    /// The graph that answers the model's temporal PROPERTIES, if any does
-    pub(crate) fn temporal_graph(&self) -> Result<warpspec_abi::check_order::TemporalGraph, warpspec_abi::check_order::MergedTwice> {
-        use warpspec_abi::check_order::{Reductions, TemporalGraph};
-        TemporalGraph::select(Reductions { view: self.view, permutes: self.symmetry })
+    /// Whether the ordered walk names the slot of each build it reports
+    pub(crate) fn names_builds(&self) -> bool {
+        !self.tlc_action_ids.is_empty()
+    }
+
+    /// The TLC action of an ordered build's `slot`, [`NO_SLOT`](warpspec_abi::NO_SLOT) for each
+    /// build of a walk that names none ([`SpecMeta::names_builds`]); None for a slot the model
+    /// does not have
+    pub(crate) fn build_action(&self, slot: u32) -> Option<u32> {
+        use warpspec_abi::NO_SLOT;
+        if slot == NO_SLOT && !self.names_builds() {
+            return Some(NO_SLOT);
+        }
+        self.tlc_action_ids.get(slot as usize).copied().filter(|&action| action != NO_SLOT)
     }
 
     pub(crate) fn action_key(&self, slot: u32) -> ActionKey {
@@ -307,11 +319,11 @@ pub enum InitReplay {
     /// it, so the search does it once the states before that place are checked. Holds the place
     /// of each of `init()`'s states, then of each `init_pruned` entry: how many initial states
     /// Init generated before it; empty when the places are the states' own indices, kept states
-    /// first. Every generated model, and a model library of ABI version 12 on
+    /// first
     Indexed(&'static [u32]),
-    /// A model library before ABI version 12, whose effect numbers say nothing of Init's
-    /// order: its kept states come first, and every effect of its start is done before the
-    /// first state is checked, as those versions promise
+    /// The effects' numbers say nothing of Init's order, as an early model library's: its kept
+    /// states come first, and every effect of its start is done before the first state is
+    /// checked
     AllBeforeFirstCheck,
 }
 
@@ -413,9 +425,24 @@ impl InternHooks {
 pub enum ModelCode {
     /// A generated module compiled into the runner, by its source
     Generated(&'static [u8]),
+    /// A model compiled in this process (`compiled`), whose claim request names its artifact
+    Installed,
     /// A model library (`model_abi`), by the FNV-1a hash of the file loaded
     #[cfg_attr(not(feature = "dynamic"), allow(dead_code, reason = "only the dynamic feature loads model libraries"))]
     Library(u64),
+}
+
+impl ModelCode {
+    /// Why the run so far has no verdict, for a model that may not make each of TLC's checks
+    pub(crate) fn withheld(self) -> Option<crate::HostStop> {
+        match self {
+            Self::Generated(_) => None,
+            #[cfg(feature = "dynamic")]
+            Self::Installed | Self::Library(_) => crate::compiled::withheld(),
+            #[cfg(not(feature = "dynamic"))]
+            Self::Installed | Self::Library(_) => None,
+        }
+    }
 }
 
 /// What the liveness pass (`liveness.rs`) reads about a model
@@ -494,6 +521,14 @@ impl LiveMeta {
     /// has an accepting sink node) that TLC checks mid-BFS in `LiveCheck.addNextState`
     pub fn has_safety_temporal(&self) -> bool {
         self.fair.is_empty() && self.safety_sinks.iter().any(|&s| s != u32::MAX)
+    }
+
+    /// Whether a fairness constraint, a tableau or a solution reads step atom `k`, beside any
+    /// `[][A]_v` conjunct it is
+    pub fn temporal_reads_step(&self, k: u32) -> bool {
+        self.fair.iter().any(|&(_, _, step)| step == k)
+            || self.checks.iter().any(|(_, nodes, _)| nodes.iter().any(|(_, literals, _)| literals.iter().any(|&l| l & 2 != 0 && l >> 2 == k)))
+            || self.solutions.iter().any(|(action, ..)| action.contains(&(k << 1 | 1)))
     }
 
     /// When TLC first evaluates the state atom of `code`, a live function's 1-based error

@@ -16,6 +16,7 @@ use warpspec_cuda::live::{self, Arg, Device, LiveError, Options, Verdict};
 use warpspec_cuda::search::Totals;
 use warpspec_cuda::{Model, ModelMeta};
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::Admitted;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::Int;
 use warpspec_lir::meta::{AtomError, AtomPhase, InitCutoff, InitItem, Liveness};
@@ -271,7 +272,8 @@ fn check_on_with<D: Device>(
         deadlock,
         device: 0,
     };
-    let out = live::run(dev, model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let out = live::run(dev, Admitted::check(model.meta()).unwrap(), &opts)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
     eprintln!("{name}: {:?} {:?}", out.totals, out.verdict);
     // a run that reached the checks recorded what the safety search counted
     if matches!(out.verdict, Verdict::Holds | Verdict::Temporal { .. }) {
@@ -498,7 +500,8 @@ fn live_models_on_the_gpu() {
         let model = lowered(name, &src);
         let k = live::compile_direct_live(&model, &arch, None)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let gpu = live::Cuda::open(&k, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let gpu = live::Cuda::open(Admitted::check(&k).unwrap(), 0)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         let (pre, edges) = safety(model.meta(), &src);
         let opts = Options {
             states: pre.distinct,
@@ -688,7 +691,8 @@ fn init_order_and_initial_properties_match_tlc() {
             deadlock: model.meta().check_deadlock,
             device: 0,
         };
-        live::run(&sim, &model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"))
+        live::run(&sim, Admitted::check(model.meta()).unwrap(), &opts)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
     };
 
     // PropOrder: P's false initial predicate beats Q's later erroring initial predicate, and

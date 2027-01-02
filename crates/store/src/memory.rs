@@ -21,16 +21,10 @@ impl MemorySnapshot {
     }
 }
 
-/// The memory a search was asked to keep to, before anything reads how much there is
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Memory requested before a backend has been selected.
 pub enum Memory {
-    /// A share of the memory available when the search starts
-    #[default]
     Automatic,
-    /// This many bytes, going on in files of the run's own choosing past them
     AutoRam(u64),
-    /// The user's directory, and the bytes to keep before going on there, half of the memory
-    /// available when the search starts when None
     Spill { dir: std::path::PathBuf, ram: Option<u64> },
 }
 

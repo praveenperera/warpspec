@@ -177,6 +177,6 @@ fn init_pruned_decoders_lower() {
         .clone()
         .expect("decoders")
         .expect("decoders lower");
-    assert_eq!(m.meta.init_pruned, [1]);
+    assert_eq!(m.meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(t.init, [((0, 0), vec![VisitOp::Int(3)])]);
 }

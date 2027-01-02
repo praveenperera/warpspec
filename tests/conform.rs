@@ -1643,22 +1643,20 @@ fn auto_cold_falls_back_to_interp() {
     }
 }
 
-const SET_ORDER_GUARD: &str = r"v = 0 \/
-(LET f == [i \in SUBSET {1}, j \in {1} |-> 0]
- IN (\E n \in {f, m, <<1>>} : TRUE) /\ f[<<{}, 1, 2>>] = 0)";
+const SET_ORDER_GUARD: &str =
+    r"v = 0 \/ (CHOOSE k \in 1 .. v + 1 : k = 1 \/ 1 \div (v - 1) = 1) = 1";
 
 #[test]
 fn kept_initial_invariant_trap_reports_its_reason() {
     let dir = tempfile::tempdir().unwrap();
     let body = format!(
-        r"EXTENDS Integers, Sequences
-CONSTANT m
+        r"EXTENDS Integers
 VARIABLE v
 Init == v \in {{0, 1}}
 Next == v' = 1 - v
 Inv == {SET_ORDER_GUARD}"
     );
-    let config = "CONSTANT m = m\nINVARIANT Inv";
+    let config = "INVARIANT Inv";
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = case(dir.path(), &body, config, &[r#"{"v":1}"#], &[], backend);
         assert_stop(code, &report, "generation");
@@ -1692,8 +1690,7 @@ Inv == {SET_ORDER_GUARD}"
 fn compiled_property_traps_report_their_reason() {
     let dir = tempfile::tempdir().unwrap();
     let body = format!(
-        r"EXTENDS Integers, Sequences
-CONSTANT m
+        r"EXTENDS Integers
 VARIABLE v
 Init == v \in {{0, 1}}
 Next == v' = 1 - v
@@ -1710,7 +1707,7 @@ NoReturn == v' /= 0"
         ("Guard", "CONSTRAINT OnlyZero", &kept_initial[..]),
         ("Safe", "ACTION_CONSTRAINT NoReturn", &lines[..]),
     ] {
-        let config = format!("CONSTANT m = m\nPROPERTY {property}\n{constraint}");
+        let config = format!("PROPERTY {property}\n{constraint}");
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
             assert_stop(code, &report, "generation");
@@ -1736,8 +1733,7 @@ fn compiled_invariant_and_next_traps_report_their_reason() {
 VARIABLES x, s
 Init == x = 0 /\ s = {1}
 Next == x < 14 /\ x' = x + 1 /\ s' = s \cup {x}";
-    let toggles = r"EXTENDS Integers, Sequences
-CONSTANT m
+    let toggles = r"EXTENDS Integers
 VARIABLE v
 Init == v = 0
 Next == v' = 1 - v";
@@ -1755,7 +1751,7 @@ Next == v' = 1 - v";
         (
             toggles,
             SET_ORDER_GUARD,
-            "CONSTANT m = m",
+            "",
             &toggle_log[..],
             TrapReason::SetOrder.description(),
         ),
@@ -2118,30 +2114,34 @@ fn pick_successor_and_possible_are_refused_on_every_backend() {
     }
 }
 
-/// The JIT code conform compiles is kept as an image and reused, and under a cache limit of 0
-/// nothing is left in the cache directory
+/// A rustc runner conform builds is kept as a cached runner and reused, and under a cache
+/// limit of 0 nothing is left in the cache directory
 #[test]
-fn compiled_matchers_follow_the_cache_policy() {
+fn rustc_runners_follow_the_cache_policy() {
     let dir = tempfile::tempdir().unwrap();
     let twos = log(dir.path(), "twos.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
     let kept = dir.path().join("kept");
     let kept_arg = kept.to_str().unwrap();
-    let images = || -> Vec<PathBuf> {
-        std::fs::read_dir(kept.join("v1/code"))
+    let runners = || -> Vec<PathBuf> {
+        std::fs::read_dir(kept.join("v1/models"))
             .map(|entries| {
                 entries
-                    .map(|e| e.unwrap().path())
-                    .filter(|p| p.extension().is_some_and(|e| e == "wscode"))
+                    .map(|e| {
+                        e.unwrap()
+                            .path()
+                            .join(format!("runner{}", std::env::consts::EXE_SUFFIX))
+                    })
+                    .filter(|p| p.is_file())
                     .collect()
             })
             .unwrap_or_default()
     };
-    let flags = ["--skip-liveness", "--cpu-backend", "jit", "--cache-dir"];
+    let flags = ["--skip-liveness", "--cpu-backend", "rustc", "--cache-dir"];
     for _ in 0..2 {
         let (code, v) = conform_json(ACT_FIRST, &twos, &[&flags[..], &[kept_arg]].concat());
         assert_eq!(code, Some(0), "{v}");
         assert_eq!(v["verdict"], "conforms");
-        assert_eq!(images().len(), 1, "{:?}", images());
+        assert_eq!(runners().len(), 1, "{:?}", runners());
     }
 
     let empty = dir.path().join("empty");
@@ -2153,5 +2153,7 @@ fn compiled_matchers_follow_the_cache_policy() {
     );
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["verdict"], "conforms");
-    assert!(!empty.join("v1/code").exists());
+    for area in ["v1/targets", "v1/models"] {
+        assert!(!empty.join(area).exists(), "{area} left behind");
+    }
 }

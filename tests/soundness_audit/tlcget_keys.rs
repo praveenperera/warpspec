@@ -5,7 +5,9 @@
 //! read and refused an invariant holding it beside a CONSTRAINT, and refused a runtime one
 //! everywhere
 
-use crate::evaluation_order::{Decline, assert_declined};
+use crate::evaluation_order::{
+    Decline, assert_decline_noted, assert_declined, leaves_initial_open,
+};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::support::{BACKENDS, check, modes, write_spec};
 
@@ -116,16 +118,21 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                     }
                     let (code, v) = check(&tla, &cfg, backend, &mode);
                     let at = format!("{name} {mode:?} {backend}");
-                    if forced(backend) || !mode.is_empty() {
+                    if (forced(backend) || !mode.is_empty())
+                        && !(site == "Init" && leaves_initial_open(&v))
+                    {
                         assert_declined(&at, code, &v, decline);
                         continue;
                     }
                     Answer::new(bfs, counts).trace(trace).assert(&at, code, &v);
                     assert_eq!(v["error"]["kind"], error, "{at}: {v}");
+                    if forced(backend) {
+                        assert_decline_noted(&at, &v, decline);
+                    }
                 }
                 let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "3".into()]);
                 let at = format!("{name} dfid {backend}");
-                if forced(backend) {
+                if forced(backend) && !(site == "Init" && leaves_initial_open(&v)) {
                     assert_declined(&at, code, &v, decline);
                     continue;
                 }

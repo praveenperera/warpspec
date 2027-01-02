@@ -18,8 +18,8 @@ use serde_json::Value;
 use crate::evaluation_order::{self, assert_declined};
 use crate::harness::AUTO_COLD;
 use crate::support::{
-    Expect, Tlc, Verdict, arg, assert_every_run, assert_verdict_past, check, check_all_modes,
-    check_fixture_with, check_modes, tlc, write_spec,
+    Expect, Tlc, Verdict, arg, assert_default_verdict, assert_every_run, assert_verdict_past,
+    check, check_all_modes, check_fixture_with, check_modes, tlc, write_spec,
 };
 
 const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
@@ -50,8 +50,6 @@ pub(crate) enum Decline {
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
     /// for its operands
     JavaMethod(&'static str),
-    /// It builds a set whose members TLC cannot all compare
-    MixedSet,
 }
 
 impl Decline {
@@ -69,7 +67,6 @@ impl Decline {
             Self::JavaMethod(name) => {
                 format!("{name}, a Java method without a proven operand plan")
             }
-            Self::MixedSet => "TLC's order cannot compare every pair of its members".to_string(),
         }
     }
 
@@ -122,6 +119,9 @@ pub(crate) struct Answer<'a> {
     pub(crate) trace: &'a [&'a str],
     /// Whether the run searched with `--dfid`
     depth_first: bool,
+    /// Whether an initial state failed its check, which the interpreter finds even where the
+    /// compiled search a user asked for declines
+    fails_initially: bool,
 }
 
 impl<'a> Answer<'a> {
@@ -133,6 +133,7 @@ impl<'a> Answer<'a> {
             prints: &[],
             trace: &[],
             depth_first: false,
+            fails_initially: false,
         }
     }
 
@@ -144,6 +145,7 @@ impl<'a> Answer<'a> {
             prints: &[],
             trace: state,
             depth_first: false,
+            fails_initially: true,
         }
     }
 
@@ -165,6 +167,14 @@ impl<'a> Answer<'a> {
         }
     }
 
+    /// This answer where an initial state raised the error
+    pub(crate) fn raised_initially(self) -> Self {
+        Self {
+            fails_initially: true,
+            ..self
+        }
+    }
+
     /// The part of the report `v` that holds its counts: the final statistics of a search that
     /// ran to its end (exit 0, or 10 for a POSTCONDITION false after it) or of a `--dfid` run,
     /// else `stopped_bfs`, the totals where a failure stopped the breadth-first search. The
@@ -179,6 +189,34 @@ impl<'a> Answer<'a> {
 
     /// Asserts the check labeled `at`, which exited with `code` and reported `v`, gave it
     pub(crate) fn assert(&self, at: &str, code: Option<i32>, v: &Value) {
+        self.assert_counted(at, code, v, self.totals(v));
+    }
+
+    /// Asserts a compiled search asked for by name that declines for `why` gives no part of an
+    /// answer, or the whole of this one where the interpreter must find the initial failure
+    pub(crate) fn assert_declined(&self, why: Decline, at: &str, code: Option<i32>, v: &Value) {
+        if !(self.fails_initially && evaluation_order::leaves_initial_open(v)) {
+            return why.assert(at, code, v);
+        }
+        self.assert(at, code, v);
+        assert!(v["cpu_backend"].is_null(), "no search ran: {at}: {v}");
+        let named = |note: &Value| note.as_str().is_some_and(|n| n.contains(&why.message()));
+        let notes = v["notes"].as_array().expect("notes");
+        assert!(notes.iter().any(named), "{at}: {why:?}: {v}");
+    }
+
+    /// [`Self::assert`] of a run on `backend`, where a compiled search may answer. One that an
+    /// error stopped reports what it counted as `compiled_bfs`, and the default backend reports
+    /// whichever engine answered first
+    pub(crate) fn assert_on(&self, backend: &str, at: &str, code: Option<i32>, v: &Value) {
+        let totals = match self.totals(v) {
+            Value::Null if backend != "interp" => &v["compiled_bfs"],
+            totals => totals,
+        };
+        self.assert_counted(at, code, v, totals);
+    }
+
+    fn assert_counted(&self, at: &str, code: Option<i32>, v: &Value, totals: &Value) {
         assert_eq!(code, Some(self.exit), "{at}: {v}");
         assert_eq!(v["prints"], serde_json::json!(self.prints), "{at}: {v}");
         let trace: Vec<String> = v["trace"]
@@ -199,7 +237,6 @@ impl<'a> Answer<'a> {
         assert_eq!(trace, self.trace, "{at}: {v}");
         // last, so a report that fails here has every other part right
         if let Some((distinct, generated, depth)) = self.counts {
-            let totals = self.totals(v);
             let given = ["distinct", "generated", "depth"].map(|k| totals[k].as_u64());
             let want = [distinct, generated, depth].map(Some);
             assert_eq!(given, want, "distinct, generated, depth: {at}: {v}");
@@ -266,6 +303,16 @@ pub(crate) fn assert_answers(
     }
 }
 
+/// Asserts checking module `M` with `tla` and `cfg` gives `answer` on every engine, in every
+/// storage mode it has
+pub(crate) fn assert_every_answer(what: &str, tla: &str, cfg: &str, answer: &Answer<'_>) {
+    for backend in EVERY_BACKEND {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            answer.assert_on(backend, &format!("{what} on {at}"), code, &v);
+        }
+    }
+}
+
 /// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want`, and the whole
 /// `answer`, on the default cold check, and that each compiled search asked for by name
 /// declines it for `why` in every storage mode
@@ -278,10 +325,10 @@ pub(crate) fn assert_verdict_declined(
     want: Verdict,
     answer: &Answer<'_>,
 ) {
-    assert_verdict_past(what, tla, cfg, others, Verdict::Refused, want);
+    assert_default_verdict(what, tla, cfg, others, want);
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
-            why.assert(&format!("{what} on {at}"), code, &v);
+            answer.assert_declined(why, &format!("{what} on {at}"), code, &v);
         }
     }
     assert_answers(what, tla, cfg, others, answer);
@@ -321,7 +368,7 @@ pub(crate) fn assert_every_run_declined(
             let (code, v) = check_fixture_with(module, &args);
             let at = format!("{module} {extra:?} on {backend} {storage:?}");
             if forced(backend) {
-                why.assert(&at, code, &v);
+                answer.assert_declined(why, &at, code, &v);
             } else {
                 answer.assert(&at, code, &v);
             }
@@ -1328,7 +1375,7 @@ fn community_predicate_errors_keep_their_class() {
         (
             "Functions, TLC",
             r#"~IsInjective(1:>x @@ 2:>x @@ 3:>"a")"#,
-            1,
+            75,
             75,
         ),
         ("SequencesExt", "IsPrefix(0, <<1,2>>)", 255, 255),

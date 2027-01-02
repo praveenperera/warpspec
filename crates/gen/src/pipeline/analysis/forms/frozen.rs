@@ -18,21 +18,6 @@ pub(crate) struct ConstProps {
 }
 
 impl ConstProps {
-    pub(super) fn of(vals: &[&CanonValue]) -> Self {
-        let mut out = Self {
-            enum_sets: true,
-            listed: true,
-            non_interval: true,
-        };
-        for v in vals {
-            let p = Self::of_value(v);
-            out.enum_sets &= p.enum_sets;
-            out.listed &= p.listed;
-            out.non_interval &= p.non_interval;
-        }
-        out
-    }
-
     pub(super) fn of_value(v: &CanonValue) -> Self {
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => Self {
@@ -40,7 +25,7 @@ impl ConstProps {
                 listed: true,
                 non_interval: true,
             },
-            Node::Set(xs) => Self {
+            Node::Set(xs) | Node::Unsorted(xs) => Self {
                 enum_sets: false,
                 listed: false,
                 non_interval: xs.iter().all(|x| Self::of_value(x).non_interval),
@@ -144,7 +129,11 @@ fn lazy_state_walk(input: &CompilerInput<'_>, e: &Expr, seen: &mut HashSet<OpId>
 }
 
 /// Whether `e` reads no state variable and no free local slot outside its own binders
-fn is_closed_const_expr(input: &CompilerInput<'_>, e: &Expr, local_depth: u32) -> bool {
+pub(in crate::pipeline::analysis) fn is_closed_const_expr(
+    input: &CompilerInput<'_>,
+    e: &Expr,
+    local_depth: u32,
+) -> bool {
     let mut seen = HashSet::new();
     closed_walk(input, e, local_depth, &mut seen)
 }

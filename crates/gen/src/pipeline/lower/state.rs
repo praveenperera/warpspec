@@ -17,8 +17,8 @@
 mod coding;
 mod plan;
 mod read;
-mod room;
 mod runs;
+mod table;
 mod write;
 
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use coding::EnumValues;
 use plan::Fields;
 use runs::packed_seq_runs;
-use warpspec_lir::build::state::{Leaf, read, write};
+use warpspec_lir::build::state::{Leaf, read};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
@@ -37,9 +37,13 @@ use super::walk::u64v;
 use crate::pipeline::control::Polling;
 use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
-pub use coding::{Entry, expand_mask};
+pub use coding::Entry;
+pub(super) use coding::expand_words;
 pub use plan::scalar_rep;
-pub use room::{Diagnoses, Limits, Room};
+pub(super) use table::Slots;
+
+/// The most alike positions whose code is written out one by one instead of in a loop
+const WRITTEN_OUT: usize = 8;
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
@@ -67,24 +71,66 @@ pub enum Field {
     /// The value at each key, in key order
     Fun {
         keys: Vec<CanonValue>,
-        range: Vec<Field>,
+        range: Slots,
     },
-    /// One presence bit per key of `universe`, then the value at each, zero where absent
+    /// One presence bit per key of `universe`, 64 to a leaf, then the value at each, zero where
+    /// absent
     Map {
-        present: Option<Leaf>,
+        present: Vec<Leaf>,
         universe: Vec<CanonValue>,
         range: Vec<Field>,
     },
     /// The length, then one slot per position up to the capacity
     Seq {
-        len: Option<Leaf>,
-        elems: Vec<Field>,
+        len: Length,
+        elems: Slots,
     },
     /// The member count, then the members in TLC's order, one slot each up to the capacity
     Sparse {
         count: Option<Leaf>,
-        elems: Vec<Field>,
+        elems: Slots,
     },
+}
+
+/// How many elements a packed sequence has
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Length {
+    Stored(Leaf),
+    /// Every sequence of this field has this many, so no state stores it
+    Fixed(u32),
+}
+
+impl Length {
+    pub fn leaf(self) -> Option<Leaf> {
+        match self {
+            Self::Stored(leaf) => Some(leaf),
+            Self::Fixed(_) => None,
+        }
+    }
+
+    /// The length in `state`
+    pub fn read(self, state: &StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::Stored(leaf) => read(state.clone(), leaf),
+            Self::Fixed(n) => Ok(StagedVal::u64(n.into())),
+        }
+    }
+
+    /// Whether a sequence of length `n` has an element at `j`, none where every one has
+    fn holds(self, n: &StagedVal, j: usize) -> BuildResult<Option<StagedVal>> {
+        match self {
+            Self::Fixed(len) if j < len as usize => Ok(None),
+            Self::Stored(_) | Self::Fixed(_) => StagedVal::u64(j as u64).lt(n.clone()).map(Some),
+        }
+    }
+
+    /// Whether the field holds a sequence of length `n`, whose elements have `slots` places
+    fn fits(self, n: &StagedVal, slots: usize) -> BuildResult<StagedVal> {
+        match self {
+            Self::Stored(_) => n.clone().le(StagedVal::u64(slots as u64)),
+            Self::Fixed(len) => n.clone().eq(StagedVal::u64(len.into())),
+        }
+    }
 }
 
 impl Field {
@@ -138,14 +184,16 @@ impl Field {
             Field::Tuple(fs) => fs.iter().try_for_each(|x| x.each_leaf(f)),
             Field::Record(fs) => fs.iter().try_for_each(|(_, x)| x.each_leaf(f)),
             Field::Fun { range, .. } => range.iter().try_for_each(|x| x.each_leaf(f)),
-            Field::Map {
-                present: n,
-                range: elems,
-                ..
+            Field::Map { present, range, .. } => {
+                present.iter().try_for_each(|l| f(*l))?;
+                range.iter().try_for_each(|x| x.each_leaf(f))
             }
-            | Field::Seq { len: n, elems }
-            | Field::Sparse { count: n, elems } => {
+            Field::Sparse { count: n, elems } => {
                 n.map_or(Ok(()), &mut *f)?;
+                elems.iter().try_for_each(|x| x.each_leaf(f))
+            }
+            Field::Seq { len, elems } => {
+                len.leaf().map_or(Ok(()), &mut *f)?;
                 elems.iter().try_for_each(|x| x.each_leaf(f))
             }
         }
@@ -171,14 +219,14 @@ impl Field {
             Field::Tuple(fs) => fs.iter().map(Field::leaves).sum(),
             Field::Record(fs) => fs.iter().map(|(_, f)| f.leaves()).sum(),
             Field::Fun { range, .. } => range.iter().map(Field::leaves).sum(),
-            Field::Map {
-                present: n,
-                range: elems,
-                ..
+            Field::Map { present, range, .. } => {
+                present.len() + range.iter().map(Field::leaves).sum::<usize>()
             }
-            | Field::Seq { len: n, elems }
-            | Field::Sparse { count: n, elems } => {
+            Field::Sparse { count: n, elems } => {
                 usize::from(n.is_some()) + elems.iter().map(Field::leaves).sum::<usize>()
+            }
+            Field::Seq { len, elems } => {
+                usize::from(len.leaf().is_some()) + elems.iter().map(Field::leaves).sum::<usize>()
             }
         }
     }
@@ -188,9 +236,9 @@ impl Field {
         match (self, rep) {
             (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
                 if let Some(id) = spec.pack
-                    && let Some(runs) = packed_seq_runs(elems, e, u.seq_pack(id), u)
+                    && let Some(runs) = packed_seq_runs(elems.as_slice(), e, u.seq_pack(id), u)
                 {
-                    return usize::from(len.is_some()) + runs.len();
+                    return usize::from(len.leaf().is_some()) + runs.runs.len();
                 }
                 self.leaves()
             }
@@ -208,7 +256,7 @@ impl Field {
                 range.iter().map(|f| f.effective_leaves(r, u)).sum()
             }
             (Field::Map { present, range, .. }, Rep::Fun(_, r)) => {
-                usize::from(present.is_some())
+                present.len()
                     + range
                         .iter()
                         .map(|f| f.effective_leaves(r, u))
@@ -218,39 +266,25 @@ impl Field {
         }
     }
 
-    /// Writes zero bits into every leaf of this part of the state at `place`
+    /// Writes zero into the bits of this part of the state at `place`, one word at a time
     fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
-        self.each_leaf(&mut |l| write(b, place.clone(), l, StagedVal::u64(0)))
-    }
-
-    /// Writes this part of `state` into the state at `place` as the bits it is packed in,
-    /// which a value a state holds already fits
-    pub fn copy(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        place: &StagedPlace,
-        state: &StagedVal,
-    ) -> BuildResult<()> {
-        let mut words: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-        self.each_leaf(&mut |l| {
-            words.entry(l.word()).or_insert((l.state_words(), 0)).1 |= l.bits();
-            Ok(())
-        })?;
-        for (word, (state_words, bits)) in words {
-            let whole = Leaf::new(state_words, word, 0, 64)?;
-            let mut value = read(state.clone(), whole)?;
-            if bits != u64::MAX {
-                let kept = place
-                    .clone()
-                    .index(u64v(word))?
-                    .get()
-                    .bit_and(u64v(!bits))?;
-                value = kept.bit_or(value.bit_and(u64v(bits))?)?;
-            }
-            write(b, place.clone(), whole, value)?;
+        for (word, bits) in self.masks()? {
+            let at = place.clone().index(u64v(word))?;
+            b.assign(at.clone(), at.get().bit_and(u64v(!bits))?)?;
         }
         Ok(())
     }
+}
+
+/// The bits of each of a state's `words` that one of `fields` has
+pub fn used_bits(fields: &[Field], words: u64) -> LR<Vec<u64>> {
+    let mut used = vec![0u64; words as usize];
+    for field in fields {
+        for (word, bits) in field.masks()? {
+            used[word as usize] |= bits;
+        }
+    }
+    Ok(used)
 }
 
 #[cfg(test)]
@@ -261,7 +295,9 @@ mod tests {
     use super::Field;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
     use crate::pipeline::lower::stop::{LR, Stop};
-    use crate::pipeline::types::{Bounds, DeclineReason, LayoutDecision, Sort, VarRepr, Width};
+    use crate::pipeline::types::{
+        Bounds, DeclineReason, LayoutDecision, Slots, Sort, VarRepr, Width,
+    };
 
     fn var_layout(name: &str, repr: VarRepr) -> LayoutDecision {
         LayoutDecision::placed(
@@ -292,7 +328,7 @@ mod tests {
         for _ in 0..4 {
             repr = VarRepr::Function {
                 keys: keys.clone(),
-                range: Box::new(repr),
+                range: Slots::alike(repr),
             };
         }
         let layout = var_layout("f", repr);
@@ -326,7 +362,7 @@ mod tests {
         let keys: Vec<_> = (0..12_000).map(|i| tree.int(i)).collect();
         let repr = VarRepr::Function {
             keys,
-            range: Box::new(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
+            range: Slots::alike(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
         };
         let layout = var_layout("f", repr);
         assert_eq!(layout.bit_width().words_u64(), 375);

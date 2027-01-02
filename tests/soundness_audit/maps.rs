@@ -18,8 +18,6 @@ const MERGE: Decline = Decline::Receiver("merge the domains of");
 const RUNTIME_MERGE: Decline = Decline::RuntimeReceiver("merge the domains of");
 /// An equality whose answer or error depends on which value TLC asks
 const EQUALITY: Decline = Decline::Receiver("check equality of");
-/// [`EQUALITY`] of values the run builds
-const RUNTIME_EQUALITY: Decline = Decline::RuntimeReceiver("check equality of");
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`
 fn check(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option<i32>, Value) {
@@ -74,6 +72,61 @@ fn a_key_of_mixed_kinds_raises_no_comparison_error() {
         assert_eq!(v["result"], "ok", "{b}: {v}");
         assert_eq!(counts(&v), (2, 6, 1), "{b}: {v}");
     }
+}
+
+/// A map of model values that takes a value from a tuple of several lengths changes the form it
+/// is held in, and back, at each step. A key the map lacks stays absent and no value moves
+///
+/// TLC: 24 distinct states, 37 generated, depth 6, no error; with the last invariant, its
+/// counterexample has 5 states
+#[test]
+fn a_map_keeps_its_keys_and_values_as_its_form_changes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str| {
+        format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+CONSTANTS NIL, x, y
+VARIABLES f, args
+Init == f = (<<1, 1>> :> NIL) /\ args = NIL
+Ask == /\ args = NIL /\ UNCHANGED f
+       /\ \/ \E v \in {{x, y}} : args' = <<1, v>>
+          \/ args' = <<1>>
+Put == /\ args # NIL /\ args' = NIL
+       /\ f' = IF args \in {{1}} \X {{x, y}}
+               THEN [f EXCEPT ![args[1], 1] = args[2]]
+               ELSE f @@ (<<2, 2>> :> NIL)
+Next == Ask \/ Put
+Inv == /\ <<1, 1>> \in DOMAIN f /\ f[1, 1] \in {{x, y, NIL}}
+       /\ <<2, 2>> \in DOMAIN f => f[2, 2] = NIL
+Apart == ~(<<2, 2>> \in DOMAIN f /\ f[1, 1] = y)
+===="
+        )
+    };
+    let cfg = "CONSTANTS NIL = NIL\n x = x\n y = y\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(
+        dir.path(),
+        "MapForm",
+        &spec("MapForm"),
+        &format!("{cfg}INVARIANT Inv\n"),
+        |at, code, v| assert_answer(at, code, v, &Answer::passed((24, 37, 6))),
+    );
+    check_all_modes(
+        dir.path(),
+        "MapFormApart",
+        &spec("MapFormApart"),
+        &format!("{cfg}INVARIANTS Inv Apart\n"),
+        |at, code, v| {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            let states = trace(v);
+            assert_eq!(states.len(), 5, "{at}: {v}");
+            assert_eq!(
+                states[4],
+                json!({"args": "NIL", "f": [[[1, 1], "y"], [[2, 2], "NIL"]]}),
+                "{at}: {v}"
+            );
+        },
+    );
 }
 
 /// TLC builds `f @@ g` by comparing each key of g with f's keys, so a Boolean key meeting
@@ -313,20 +366,13 @@ enum Outcome {
 fn check_single_states(cases: &[(&str, &str, Option<Decline>, Outcome)]) {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    let trace = [json!({"x": "0"})];
     for &(name, inv, declined, outcome) in cases {
         let tla = single_state(name, inv);
         let want = match outcome {
-            Outcome::Passes => Answer::passed((1, 2, 1)),
-            Outcome::StopsOnState => Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+            Outcome::Passes => Passes((1, 2, 1)),
+            Outcome::StopsOnState => InvStops((1, 1, 1), json!([{"x": "0"}])),
         };
-        if let Some(why) = declined {
-            check_all_modes_declined(dir.path(), name, &tla, cfg, why, want);
-        } else {
-            check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-                assert_answer(at, code, v, &want)
-            });
-        }
+        check_expected(dir.path(), name, &tla, cfg, declined, &want);
     }
 }
 
@@ -353,13 +399,13 @@ fn described_sets_compare_in_tlcs_order() {
         (
             "SetDomainClash",
             "[1..2 -> {0}] # [BOOLEAN -> BOOLEAN]",
-            Some(EQUALITY),
+            None,
             Outcome::StopsOnState,
         ),
         (
             "SetSameClash",
             "[a: {TRUE, 0}] = [a: {TRUE, 0}]",
-            Some(Decline::Incomparable),
+            None,
             Outcome::StopsOnState,
         ),
     ]);
@@ -423,13 +469,13 @@ fn merge_keys_compare_in_tlcs_direction() {
         (
             "KeySetBad",
             "DOMAIN (({TRUE, 0} :> x) @@ ({TRUE, 0} :> x)) # {}",
-            Some(Decline::Incomparable),
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "KeyNestedBad",
             "DOMAIN ((<<{TRUE, 0}>> :> x) @@ (<<{TRUE, 0}>> :> x)) # {}",
-            Some(Decline::Incomparable),
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
@@ -447,7 +493,7 @@ fn merge_keys_compare_in_tlcs_direction() {
         (
             "EagerSetSame",
             "Len(<< ({TRUE, 0} :> x) @@ ({TRUE, 0} :> x) >>) = 1",
-            Some(Decline::Incomparable),
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
     ]);
@@ -632,15 +678,8 @@ Inv == Len(q) = 2
 ";
     let plain = "INIT Init\nNEXT Next\n";
     let guarded = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    // the sort of a merge at a runtime key does not tell that its domain stays `1..n`
-    check_all_modes_declined(
-        dir.path(),
-        "Fixed",
-        fixed,
-        guarded,
-        Decline::Generation("Len of a value whose sort is no sequence"),
-        Answer::passed((3, 4, 3)),
-    );
+    let passes = Passes((3, 4, 3));
+    check_expected(dir.path(), "Fixed", fixed, guarded, None, &passes);
     for b in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) = check(dir.path(), "Grow", grow, plain, b);
         assert_answer(b, code, &v, &Answer::passed((9, 15, 4)));
@@ -724,7 +763,7 @@ fn runtime_function_forms_and_domain_errors() {
             false,
             "",
             "~((IF x = 0 THEN <<0>> ELSE <<1>>) = (m :> 0))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
@@ -732,7 +771,7 @@ fn runtime_function_forms_and_domain_errors() {
             false,
             "",
             r"~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE [i \in 2..2 |-> 1]) = (m :> 0))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
@@ -741,7 +780,7 @@ fn runtime_function_forms_and_domain_errors() {
             r#"F0 == CHOOSE f \in [{"a"} -> {0}] : TRUE
 F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             "~((IF x = 0 THEN F0 ELSE F1) = <<0, 1>>)",
-            Some(RUNTIME_EQUALITY),
+            None,
             Passes((2, 4, 1)),
         ),
         (
@@ -781,7 +820,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             true,
             "",
             r#"x = 1 \/ (LET s == IF x = 0 THEN {1, "a"} ELSE {2} IN LET t == {s, h} IN Len(<<t>>) = 1)"#,
-            Some(Decline::SetOrder),
+            None,
             Passes((4, 6, 2)),
         ),
         (
@@ -789,7 +828,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             true,
             "",
             r"x = 1 \/ (LET f == [i \in 2..2 |-> 0] IN ~((IF x = 0 THEN f ELSE h) = (m :> 0)))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 1, 1), json!([{"x":"0","h":"{}"}])),
         ),
         (
@@ -797,7 +836,7 @@ F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             true,
             "",
             r"x = 1 \/ (LET f == [i \in 1..0 |-> i] IN ~([a |-> 0] = (IF x = 0 THEN f ELSE h)))",
-            Some(RUNTIME_EQUALITY),
+            None,
             InvStops((1, 2, 1), json!([{"x":"0","h":"{}"}])),
         ),
     ] {
@@ -1310,7 +1349,7 @@ Inv == LET s == {[a |-> 1], <<>>} IN [i \in 1..0 |-> x] \in s
 "
             .to_string(),
             cfg_inv,
-            Some(Decline::Incomparable),
+            Some(Decline::Receiver("test membership of")),
             InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
