@@ -1,13 +1,14 @@
 //! The executable part of startup: Init, Next's actions and every check with the frames it
 //! reads its names in, all of them admitted as canonical values
 
-use warpspec_sema::hir::{Expr, LetGroup};
+use warpspec_sema::hir::{Around, Expr, LetGroup};
 use warpspec_sema::startup::{
     ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
     TemporalAtom, TemporalTest,
 };
 use warpspec_value::canon::CanonValue;
 
+use super::callgraph::Root;
 use super::temporal_plan;
 use crate::pipeline::types::DeclineReason;
 
@@ -73,16 +74,21 @@ pub(super) struct PreparedPlan<'a> {
 /// One startup predicate and its frames, innermost last
 type Prepared<'a, T> = (&'a T, Vec<PreparedFrame<'a>>);
 
-/// `exprs` with the definitions `frames` binds around them
+/// `exprs` in the scopes `frames`
 fn framed<'a>(
     exprs: Vec<&'a Expr>,
     frames: &[PreparedFrame<'a>],
-) -> impl Iterator<Item = &'a Expr> {
-    let defs = frames.iter().flat_map(|frame| match frame {
-        PreparedFrame::Definitions(group) => group.defs.as_slice(),
-        PreparedFrame::Values { .. } => &[],
-    });
-    exprs.into_iter().chain(defs.map(|d| &d.body))
+) -> impl Iterator<Item = Root<'a>> {
+    let around: Vec<_> = (frames.iter())
+        .map(|frame| match *frame {
+            PreparedFrame::Definitions(group) => Around::Definitions(group),
+            PreparedFrame::Values { .. } => Around::Values,
+        })
+        .collect();
+    exprs.into_iter().map(move |expr| Root {
+        expr,
+        around: around.clone(),
+    })
 }
 
 /// `roots` with the deferred bindings of each one's scope resolved
@@ -154,9 +160,9 @@ impl<'a> PreparedPlan<'a> {
         })
     }
 
-    pub fn roots(&self, input: &'a CompilerInput<'_>) -> Vec<&'a Expr> {
+    pub fn roots(&self, input: &'a CompilerInput<'_>) -> Vec<Root<'a>> {
         let plan = input.plan;
-        let mut roots = vec![self.init];
+        let mut roots = vec![Root::from(self.init)];
         let checks = self
             .invariants
             .iter()
@@ -174,15 +180,21 @@ impl<'a> PreparedPlan<'a> {
                 .chain(atoms)
                 .flat_map(|(exprs, frames)| framed(exprs, frames)),
         );
-        roots.extend(input.checks.constraints.iter().map(|c| c.expr));
-        roots.extend(input.checks.action_constraints.iter().map(|c| c.expr));
+        roots.extend(input.checks.constraints.iter().map(|c| Root::from(c.expr)));
+        roots.extend(
+            input
+                .checks
+                .action_constraints
+                .iter()
+                .map(|c| Root::from(c.expr)),
+        );
         // startup supplies the evaluated group, only ordinary reads need the definition
-        roots.extend(&plan.view);
+        roots.extend(plan.view.iter().map(Root::from));
         roots
     }
 
-    /// The next-state actions, with the definitions their frames carry
-    pub fn steps(&self) -> Vec<&'a Expr> {
+    /// The next-state actions
+    pub fn steps(&self) -> Vec<Root<'a>> {
         (self.actions.iter())
             .flat_map(|(a, frames)| framed(vec![a.expr], frames))
             .collect()

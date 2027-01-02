@@ -26,6 +26,14 @@ impl<T: Clone + Ord> Reached for BTreeSet<T> {
     }
 }
 
+/// One scope around an expression read by itself
+#[derive(Clone, Copy, Debug)]
+pub enum Around<'e> {
+    /// Names of values already evaluated
+    Values,
+    Definitions(&'e LetGroup),
+}
+
 /// Which definitions of a LET count towards what the LET reaches
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LetDefinitions {
@@ -112,6 +120,24 @@ impl<'p, H: CallHost> CallFacts<'p, H> {
         Walk::new(self, visit).visit(e)
     }
 
+    /// [`Self::each`] where `e` stands in the scopes `around` it, outermost first. Their
+    /// definitions are visited before it
+    pub fn each_within(
+        &self,
+        around: &[Around<'_>],
+        e: &Expr,
+        visit: &mut dyn FnMut(&Expr, &H::Fact),
+    ) -> H::Fact {
+        let mut walk = Walk::new(self, visit);
+        for scope in around {
+            match scope {
+                Around::Values => walk.frames.push(Frame::Values),
+                Around::Definitions(group) => walk.define(group),
+            }
+        }
+        walk.visit(e)
+    }
+
     /// [`Self::each`] for the body of `op`, whose parameters are in scope there
     pub fn each_in(&self, op: OpId, visit: &mut dyn FnMut(&Expr, &H::Fact)) -> H::Fact {
         let op = &self.ops[op.index()];
@@ -188,7 +214,8 @@ impl<'w, 'p, H: CallHost> Walk<'w, 'p, H> {
         out
     }
 
-    fn let_in(&mut self, group: &LetGroup, body: &Expr) -> H::Fact {
+    /// Brings the definitions of `group` into scope, each with what it reaches
+    fn define(&mut self, group: &LetGroup) {
         let depth = self.frames.len();
         let none = vec![H::Fact::default(); group.defs.len()];
         self.frames.push(Frame::Definitions(none));
@@ -208,9 +235,13 @@ impl<'w, 'p, H: CallHost> Walk<'w, 'p, H> {
                 facts[i] = fact;
             }
             if !recursive || !grown {
-                break;
+                return;
             }
         }
+    }
+
+    fn let_in(&mut self, group: &LetGroup, body: &Expr) -> H::Fact {
+        self.define(group);
         let mut out = self.visit(body);
         if let Some(Frame::Definitions(facts)) = self.frames.pop()
             && self.calls.host.lets() == LetDefinitions::Written

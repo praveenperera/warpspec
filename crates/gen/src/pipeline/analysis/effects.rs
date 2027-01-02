@@ -60,7 +60,7 @@ pub(crate) struct EffectFacts {
 impl EffectFacts {
     pub fn of(input: &CompilerInput<'_>, graph: &CallGraph<'_>) -> Self {
         let ops = input.program.ops.as_slice();
-        let calls = CallFacts::in_search(ops, &graph.roots, |id| kept(input, id));
+        let calls = CallFacts::in_search(ops, &graph.written, |id| kept(input, id));
         let mut marked = HashMap::new();
         let mut mark = |id: ExprId, needs: CompilerNeeds| {
             if !needs.is_empty() {
@@ -79,7 +79,9 @@ impl EffectFacts {
             .collect();
         let mut reached = warpspec_sema::builtin::Reach::default();
         for root in &graph.roots {
-            let found = calls.each(root, &mut |e, reach| mark(e.id(), reach.compiler));
+            let found = calls.each_within(&root.around, root.expr, &mut |e, reach| {
+                mark(e.id(), reach.compiler);
+            });
             warpspec_sema::hir::Reached::join(&mut reached, &found);
         }
         Self {

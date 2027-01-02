@@ -31,7 +31,7 @@ use warpspec_sema::alias::{
 };
 use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
-    Bind, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
 };
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
@@ -241,7 +241,26 @@ type Unchanged<'a> = Rc<[Part<'a, Env<'a>>]>;
 
 enum ForallDomains {
     Unordered(Vec<Domain>),
-    IntervalTail { first: i32, last: i32 },
+    /// One bound over `lo..hi`, whose first member TLC tests first and the others last first
+    Interval {
+        lo: CoreVal,
+        hi: CoreVal,
+    },
+    IntervalTail {
+        first: i32,
+        last: i32,
+    },
+}
+
+/// Which member a pass of a universal action loop tests
+enum MemberOrder {
+    /// The one the loop lists
+    Listed,
+    /// The complement of the one it lists
+    Reversed,
+    /// `first` where the loop lists `at`, its first, and elsewhere the one after the complement
+    /// of the one it lists
+    Rotated { first: CoreVal, at: CoreVal },
 }
 
 // UNCHANGED retains the frames of expressions compared later, so allocate
@@ -1222,14 +1241,8 @@ impl<'a> Spec<'a> {
                 });
                 return self.act(body, &benv, tail, st);
             }
-            return self.forall_loop(
-                (binds, ForallDomains::Unordered(domains)),
-                body,
-                env,
-                k,
-                st,
-                id,
-            );
+            let domains = self.forall_domains((binds, body), domains, id)?;
+            return self.forall_loop((binds, domains), body, env, k, st, id);
         };
         let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
@@ -1267,6 +1280,49 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
+    /// `-1 - x`, which reverses the order of the integers
+    fn complement(&mut self, x: CoreVal) -> CoreVal {
+        if let Some(x) = static_int(&x) {
+            return CoreVal::Static(self.tree.int(!x));
+        }
+        let minus_one = CoreVal::Static(self.tree.int(-1));
+        self.bind(CoreExpr::Binary(CoreBinOp::Sub, minus_one, x), Sort::Int)
+    }
+
+    /// The domains of an action's `\A`, as an interval where `body` has effects and the only
+    /// bound is over one: as written, or the domain of a sequence a state holds
+    fn forall_domains(
+        &mut self,
+        (binds, body): (&'a [Bind], &'a Expr),
+        domains: Vec<Domain>,
+        id: Option<ExprId>,
+    ) -> R<ForallDomains> {
+        let ([bind], [domain]) = (binds, domains.as_slice()) else {
+            return Ok(ForallDomains::Unordered(domains));
+        };
+        // only the order of effects shows, and the loop takes its bounds in any other
+        if bind.tuple || !self.facts.effects.at(body.id()).any() {
+            return Ok(ForallDomains::Unordered(domains));
+        }
+        match domain {
+            Domain::Interval { lo, hi } => Ok(ForallDomains::Interval {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            }),
+            Domain::Set(set)
+                if let ExprKind::Builtin(BuiltinId::Domain, args) = &bind.set.kind
+                    && let [arg] = args.as_slice()
+                    && let ExprKind::Var(v) = arg.kind
+                    && matches!(self.var_sort(v), Sort::Seq(_)) =>
+            {
+                let lo = CoreVal::Static(self.tree.int(1));
+                let hi = self.cardinality(set.clone(), id)?;
+                Ok(ForallDomains::Interval { lo, hi })
+            }
+            Domain::Set(_) => Ok(ForallDomains::Unordered(domains)),
+        }
+    }
+
     /// A universal action loop tests members with the assignments already made. A single
     /// path per member can stop at the first false test. With multiple paths, count only
     /// where reordering the paths cannot change a reported error or effect.
@@ -1282,23 +1338,41 @@ impl<'a> Spec<'a> {
         if !st.mode.action() {
             return unsupported("a universal action over a set known only at run time in Init");
         }
-        let (domains, reversed) = match domains {
-            ForallDomains::Unordered(domains) => (domains, false),
+        let (domains, order) = match domains {
+            ForallDomains::Unordered(domains) => (domains, MemberOrder::Listed),
+            ForallDomains::Interval { lo, hi } => {
+                let (before, after) = (self.complement(hi), self.complement(lo.clone()));
+                let order = MemberOrder::Rotated {
+                    first: lo,
+                    at: before.clone(),
+                };
+                let (lo, hi) = (before, after);
+                (vec![Domain::Interval { lo, hi }], order)
+            }
             ForallDomains::IntervalTail { first, last } => {
                 // Complementing both endpoints reverses the interval. The first member
                 // is already walked, and first < last ensures first + 1 fits.
                 let lo = CoreVal::Static(self.tree.int(!last));
                 let hi = CoreVal::Static(self.tree.int(!(first + 1)));
-                (vec![Domain::Interval { lo, hi }], true)
+                (vec![Domain::Interval { lo, hi }], MemberOrder::Reversed)
             }
         };
         let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned(&st)));
         let passes = |s: &mut Self, mut members: Vec<CoreVal>| {
-            if reversed {
-                let minus_one = CoreVal::Static(s.tree.int(-1));
-                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, members[0].clone());
-                members[0] = s.bind(reverse, Sort::Int);
+            match &order {
+                MemberOrder::Listed => {}
+                MemberOrder::Reversed => members[0] = s.complement(members[0].clone()),
+                MemberOrder::Rotated { first, at } => {
+                    let leads = s.eq(members[0].clone(), at.clone(), id)?;
+                    let zero = CoreVal::Static(s.tree.int(0));
+                    let last = CoreExpr::Binary(CoreBinOp::Sub, zero, members[0].clone());
+                    members[0] = s.cond(
+                        leads,
+                        |_| Ok(first.clone()),
+                        |s| Ok(s.bind(last, Sort::Int)),
+                    )?;
+                }
             }
             let benv = s.bind_members(binds, members, env, id)?;
             s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
@@ -1308,7 +1382,7 @@ impl<'a> Spec<'a> {
             let (_, members) = s.plan(domains.clone());
             s.looped(|s| passes(s, members)).map(|a| one_path(&a))
         })?;
-        let ways = self.order_free(reversed && single, id, |s| {
+        let ways = self.order_free(!matches!(order, MemberOrder::Listed) && single, id, |s| {
             let (plan, members) = s.plan(domains);
             if single {
                 let acc = s.b.fresh_temp(Sort::Bool);

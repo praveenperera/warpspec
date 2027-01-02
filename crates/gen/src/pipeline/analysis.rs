@@ -741,7 +741,7 @@ fn each_reached<'p>(
         f(owner, e);
         e.each_child(&mut |c| walk(owner, c, f));
     }
-    for root in &graph.roots {
+    for root in &graph.written {
         walk(None, root, f);
     }
     for (id, op) in input.program.ops.iter() {

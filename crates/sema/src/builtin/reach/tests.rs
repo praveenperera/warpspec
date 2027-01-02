@@ -271,4 +271,17 @@ fn only_a_name_the_walk_cannot_place_is_unknown() {
     };
     assert!(!searched.expr(&quantified(0)).startup_eager);
     assert!(searched.expr(&quantified(1)).startup_eager);
+
+    // the scopes around the code place its names
+    let defined = let_in(vec![(&[], false, call(0, vec![]))], var(0));
+    let ExprKind::Let(group, _) = &defined.kind else {
+        unreachable!("the LET built above");
+    };
+    let within = |around: &[Around]| {
+        let root = quantified(1);
+        searched.each_within(around, &root, &mut |_, _| {})
+    };
+    assert!(!within(&[Around::Values]).startup_eager);
+    assert!(within(&[Around::Definitions(group)]).startup_eager);
+    assert!(!within(&[Around::Definitions(group), Around::Values]).startup_eager);
 }
