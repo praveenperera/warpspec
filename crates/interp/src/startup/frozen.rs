@@ -15,8 +15,8 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, OpId};
 use warpspec_sema::startup::{
     ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
     CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom, TemporalCheck,
-    TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
-    TemporalSolution, TemporalTest,
+    TemporalFormula, TemporalNode, TemporalParticle, TemporalPlan, TemporalReplay,
+    TemporalSchedule, TemporalSolution, TemporalTest,
 };
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{self, AtomKind};

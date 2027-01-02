@@ -522,17 +522,8 @@ impl Visited {
 
     /// Whether the store holds `key`
     pub(crate) fn contains(&self, key: Fp128) -> Result<bool> {
-        Ok(self.hit(key)?.is_some())
-    }
-
-    /// The discovery that holds `key`, in an index that numbers them
-    pub(crate) fn find(&self, key: Fp128) -> Result<Option<u64>> {
-        Ok(self.hit(key)?.flatten())
-    }
-
-    fn hit(&self, key: Fp128) -> Result<Option<Option<u64>>> {
-        let mut found = None;
-        self.look(&[key], &mut FindScratch::default(), |_, hit| found = hit)?;
+        let mut found = false;
+        self.look(&[key], &mut FindScratch::default(), |_, hit| found = hit.is_some())?;
         Ok(found)
     }
 
