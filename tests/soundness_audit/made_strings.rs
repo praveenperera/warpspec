@@ -67,8 +67,8 @@ fn check(
             let v = json(&output);
             let at = || format!("{body}\n{cpu} {flags:?}: {v}");
             let stop = match search {
-                Search::NeedsOrder => !automatic || fixed,
-                Search::Possible => !automatic || fixed || walk,
+                Search::NeedsOrder => !automatic,
+                Search::Possible => !automatic || walk,
                 Search::Compiles => false,
             };
             if stop {

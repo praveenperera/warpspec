@@ -379,7 +379,7 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
             );
         }
 
-        // only a compiled search has the compact and spilling stores, and none counts witnesses
+        // a compiled search counts no witness under any store
         let _ = std::fs::remove_dir_all(&spill);
         let modes: [&[&str]; 2] = [
             &["--compact", "16", "--skip-liveness"],
@@ -404,7 +404,14 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
                 b,
                 mode,
             );
-            assert_counter_declined(&format!("{b} {mode:?}"), code, &v);
+            if forces_compiled(b) {
+                assert_counter_declined(&format!("{b} {mode:?}"), code, &v);
+                continue;
+            }
+            assert_eq!(code, Some(12), "{b} {mode:?}: {v}");
+            assert_eq!(v["violation"]["property"], "I", "{b} {mode:?}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(2)], "{b} {mode:?}: {v}");
+            assert_eq!(stopped(&v), json!([3, 2, 0, 2]), "{b} {mode:?}: {v}");
         }
     }
 }

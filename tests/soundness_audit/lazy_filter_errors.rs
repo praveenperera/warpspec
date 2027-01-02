@@ -332,7 +332,8 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
                 for mode in modes(dir.path(), name) {
                     let (code, v) = check(&spec, &conf, b, &mode);
                     let at = format!("{name} on {b} {mode:?}: {v}");
-                    if b == "auto-cold" && mode.is_empty() {
+                    // `--compact` refuses a VIEW
+                    if b == "auto-cold" && (mode.is_empty() || tier0_div0) {
                         if tier0_passes {
                             assert_eq!(code, Some(0), "{at}");
                             assert_eq!(v["result"], "ok", "{at}");
@@ -383,7 +384,7 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
 /// Walking a lazy filter whose predicate raises an error (`A \cap F`, `F`, or `F \cup S`)
 /// interleaves state emission with lazy predicate evaluation in TLC. Compiled backends (`jit`,
 /// `rustc`) stop cleanly with `unsettled` (exit 1) rather than forcing the filter eagerly or
-/// producing wrong counts, while `auto` (exact mode) falls back to the interpreter, which
+/// producing wrong counts, while `auto` falls back to the interpreter, which
 /// answers TLC's exact exit 255 and `(distinct, generated)` counts for `WalkedAlone` and
 /// `WalkedInUnion` and stops cleanly on `A \cap F`
 #[test]
@@ -423,7 +424,6 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
                 let (code, v) = check(&spec, &conf, b, &mode);
                 let at = format!("{name} on {b} {mode:?}: {v}");
                 if b == "auto-cold"
-                    && mode.is_empty()
                     && let Some((exit, (distinct, generated))) = interp_answer
                 {
                     assert_eq!(code, Some(*exit), "{at}");

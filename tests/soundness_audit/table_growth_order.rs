@@ -159,6 +159,7 @@ fn table_growth_preserves_view_representative_order() {
     }
 }
 
+/// A model that prints keeps TLC's order, under `--compact` too. A compiled search refuses it
 #[test]
 fn printing_model_keeps_tlc_order_and_refuses_compact() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -172,8 +173,13 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
         "<<\"expand\", 2>>",
         "<<\"check\", 4>>",
     ];
+    let compact = ["--compact", "16", "--slots", "128"];
     for backend in EVERY_BACKEND {
-        for cont in [false, true] {
+        for extra in [&[][..], &["--continue"], &compact] {
+            if backend == "interp" && extra == compact {
+                continue;
+            }
+            let cont = extra == ["--continue"];
             let mut args = vec![
                 "check",
                 arg(&tla),
@@ -185,9 +191,7 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
                 "1",
                 "--json",
             ];
-            if cont {
-                args.push("--continue");
-            }
+            args.extend(extra);
             let out = run(&args);
             let v = json(&out);
             if forced(backend) {
@@ -199,36 +203,15 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
                 assert_declined(backend, out.status.code(), &v, why);
                 continue;
             }
-            assert_eq!(out.status.code(), Some(0), "{backend} continue={cont}: {v}");
-            assert_eq!(counts(&v), (5, 5, 3), "{backend} continue={cont}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(counts(&v), (5, 5, 3), "{backend} {extra:?}: {v}");
             let got: Vec<&str> = v["prints"]
                 .as_array()
                 .expect("prints")
                 .iter()
                 .map(|p| p.as_str().expect("line"))
                 .collect();
-            assert_eq!(got, tlc_prints, "{backend} continue={cont}: {v}");
+            assert_eq!(got, tlc_prints, "{backend} {extra:?}: {v}");
         }
-
-        if backend == "interp" {
-            continue;
-        }
-        let out = run(&[
-            "check",
-            arg(&tla),
-            arg(&cfg),
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--compact",
-            "16",
-            "--slots",
-            "128",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_declined(backend, out.status.code(), &v, Decline::Effects);
     }
 }

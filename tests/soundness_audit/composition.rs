@@ -169,7 +169,7 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                     let out = run(&args);
                     let v = json(&out);
                     let at = format!("{name} {b} {extra:?}: {v}");
-                    if (forces_compiled(b) || storage)
+                    if forces_compiled(b)
                         && let Some(why) = c.decline
                     {
                         assert_declined(&at, out.status.code(), &v, why);

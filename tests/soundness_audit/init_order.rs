@@ -1780,7 +1780,7 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
         );
         assert!(v["trace"].is_null(), "dfid {b}: {v}");
 
-        for extra in [&[][..], &["--slots", "16"][..]] {
+        for extra in [&[][..], &["--slots", "16"], &["--compact", "64"]] {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
             let answer = Answer::new(75, (0, 1, 1));
             answer.assert(&format!("bfs {b} {extra:?}"), code, &v);
@@ -1793,8 +1793,6 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
         }
 
         if b == AUTO_COLD {
-            let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
-            Decline::Effects.assert(&format!("compact {b}"), code, &v);
             let silent = tla.replace(r#"PrintT("late-init") /\ "#, "");
             let (code, v) = check(dir.path(), "DfidCut", &silent, cfg, b, &["--compact", "64"]);
             assert_eq!(code, Some(75), "compact {b}: {v}");

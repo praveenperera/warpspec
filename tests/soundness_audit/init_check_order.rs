@@ -200,7 +200,7 @@ fn an_initial_property_is_checked_in_inits_order() {
 /// (exit 12). With `-continue`, TLC reports Inv and stops on the Assert at x = 2. It prints
 /// `0`, `1`, `2` twice because it re-evaluates `Init` to build the error trace. TLC exits
 /// with code 75 and counts `(2, 3, 1)`. With `--continue`, warpspec records `["0", "1", "2"]`
-/// only once. `--spill` refuses the model because its CONSTRAINT prints
+/// only once.
 #[test]
 fn an_initial_violation_stops_before_later_prints() {
     let tla = spec(
@@ -216,7 +216,7 @@ fn an_initial_violation_stops_before_later_prints() {
             }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitEarlyPrint", &tla, cfg, b, mode);
-            if forced(b) || mode.contains(&"--compact") {
+            if forced(b) {
                 let why = if mode.contains(&"--simulate") {
                     EFFECT_WALK
                 } else {

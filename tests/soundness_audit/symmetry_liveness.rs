@@ -222,8 +222,8 @@ fn asymmetric_safety_checks_do_not_run_on_the_unreduced_graph() {
 }
 
 /// Requesting listed history (`--dump-states`, `--dump-dot`, `--coverage`) on a SYMMETRY
-/// temporal check succeeds on plain `auto` via the interpreter and refuses cleanly as
-/// unsupported on forced JIT or `auto --spill` (never failing with an invalid search claim)
+/// temporal check is answered by the interpreter under the default backend, with `--spill` too,
+/// and refuses cleanly as unsupported on forced JIT (never failing with an invalid search claim)
 #[test]
 fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -240,53 +240,10 @@ fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
         ("dump-dot", vec!["--dump-dot", arg(&dump_dot)]),
         ("coverage", vec!["--coverage"]),
     ];
+    let spill = ["--spill", arg(&spill_dir), "--spill-ram", "1M"];
 
     for (label, extra) in &flags {
-        // plain auto answers through the interpreter with the full-state lasso and reduced counts
-        let mut auto_args = vec![
-            "check",
-            arg(&tla),
-            arg(&cfg),
-            "--cpu",
-            "--threads",
-            "1",
-            "--cpu-backend",
-            "auto",
-            "--json",
-        ];
-        auto_args.extend(extra.iter().copied());
-        let out = run(&auto_args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(13), "auto {label}: {v}");
-        assert_eq!(v["result"], "violation", "auto {label}: {v}");
-        assert_eq!(v["violation"]["property"], "Prop", "auto {label}: {v}");
-        assert_eq!(counts(&v), want.parts().1, "auto {label}: {v}");
-        let lasso: Vec<(Value, Value)> = ["stem", "cycle"]
-            .iter()
-            .flat_map(|k| v["lasso_trace"][k].as_array().cloned().unwrap_or_default())
-            .map(|s| (s["vars"].clone(), s["action"].clone()))
-            .collect();
-        assert_eq!(lasso, reference.lasso, "auto {label}: {v}");
-        assert_eq!(
-            v["lasso_trace"]["back_to"]["action"], reference.back_to,
-            "auto {label}: {v}"
-        );
-
-        // forced JIT and auto --spill refuse cleanly as unsupported
-        for (mode, prefix) in [
-            ("jit", vec!["--cpu-backend", "jit"]),
-            (
-                "auto-spill",
-                vec![
-                    "--cpu-backend",
-                    "auto",
-                    "--spill",
-                    arg(&spill_dir),
-                    "--spill-ram",
-                    "1M",
-                ],
-            ),
-        ] {
+        for (backend, storage) in [("auto", &[][..]), ("auto", &spill), ("jit", &[])] {
             let mut args = vec![
                 "check",
                 arg(&tla),
@@ -294,23 +251,41 @@ fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
                 "--cpu",
                 "--threads",
                 "1",
+                "--cpu-backend",
+                backend,
                 "--json",
             ];
-            args.extend(prefix);
+            args.extend(storage);
             args.extend(extra.iter().copied());
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{mode} {label}: {v}");
-            assert_eq!(v["result"], "stopped", "{mode} {label}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{mode} {label}: {v}");
-            assert!(
-                v["stats"].is_null() && v["lasso_trace"].is_null(),
-                "{mode} {label}: {v}"
-            );
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                !msg.contains("invalid search claim"),
-                "{mode} {label}: unexpected claim failure: {v}"
+            let at = format!("{backend} {storage:?} {label}: {v}");
+            if backend == "jit" {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null() && v["lasso_trace"].is_null(), "{at}");
+                let msg = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    !msg.contains("invalid search claim"),
+                    "unexpected claim failure: {at}"
+                );
+                continue;
+            }
+            // the interpreter gives the full-state lasso and the reduced counts
+            assert_eq!(out.status.code(), Some(13), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}");
+            assert_eq!(counts(&v), want.parts().1, "{at}");
+            let lasso: Vec<(Value, Value)> = ["stem", "cycle"]
+                .iter()
+                .flat_map(|k| v["lasso_trace"][k].as_array().cloned().unwrap_or_default())
+                .map(|s| (s["vars"].clone(), s["action"].clone()))
+                .collect();
+            assert_eq!(lasso, reference.lasso, "{at}");
+            assert_eq!(
+                v["lasso_trace"]["back_to"]["action"], reference.back_to,
+                "{at}"
             );
         }
     }

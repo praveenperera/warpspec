@@ -392,10 +392,10 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
         for backend in BACKENDS {
             let compiled = matches!(backend, "jit" | "rustc");
             let unplanned = matches!(name, "PrunedEmptyKey" | "PrunedGetBool");
-            for (i, mode) in runs.iter().enumerate() {
+            for mode in &runs {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} {mode:?} {backend}: {v}");
-                let declines = unplanned && (compiled || (1..3).contains(&i));
+                let declines = unplanned && compiled;
                 let Some(want) = bfs_want.filter(|_| !declines) else {
                     assert_eq!(code, Some(1), "{what}");
                     assert_eq!(v["result"], "stopped", "{what}");

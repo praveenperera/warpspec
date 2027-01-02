@@ -50,7 +50,7 @@ fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
     let want = Tlc::InvReplay(76, &late, (2, 0));
     let second = Answer::new(76, (2, 2, 2)).trace(&["s = \"a\", x = 0", "s = \"a\", x = 1"]);
     assert_runtime_sort("SortFalsePassLate", want, &second);
-    // only the default exact search can hand the runtime comparison to the interpreter
+    // the default search hands the runtime comparison to the interpreter under every store
     let spill = tempfile::tempdir().expect("a spill directory");
     let spill = spill.path().join("spill");
     let storages: [&[&str]; 3] = [
@@ -69,10 +69,6 @@ fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
             &[("WARPSPEC_TIER0_MAX_STATES", "0")],
         );
         let at = format!("SortFalsePassLate promoted {storage:?}");
-        if !storage.is_empty() {
-            assert_declined(&at, code, &v, RuntimeSort);
-            continue;
-        }
         second.assert(&at, code, &v);
         assert_report(&at, code, v, &want);
     }

@@ -509,8 +509,8 @@ type Ordered<'a> = (
 /// (3, 3, 1, 2) and trace 0 -> 2, with its liveness PROPERTY or without it (`SafeFirst`).
 /// `CdotConstraintLevel`'s ACTION_CONSTRAINT reads `TLCGet("level")'`, and its x = 2 fails
 /// Inv two levels down, (3, 3, 0, 3) and trace 0 -> 1 -> 2. In memory, in the compact set and
-/// spilled, with and without a trace; a model that prints refuses the compact set and the
-/// spill tier on one worker, which check a level's successors out of TLC's order.
+/// spilled, with and without a trace. A compiled compact set or spill tier checks a level's
+/// successors out of TLC's order, so those asked for by name refuse a model that prints.
 /// The action boundary excludes the later print from both recovery walks
 #[test]
 fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
@@ -533,8 +533,6 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
         &["--compact", "64", "--no-trace"],
         &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
     ];
-    // SafeFirst prints, so the compact set and the spill tier refuse it
-    let in_order: &[&[&str]] = &[&[], &["--no-trace"]];
     let liveness: &[&[&str]] = &[
         &[],
         &["--no-trace"],
@@ -554,14 +552,7 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
             (3, 3, 1, 2),
             &[0, 2],
         ),
-        (
-            "SafeFirst",
-            &safe_p,
-            &safe_f,
-            in_order,
-            (3, 3, 1, 2),
-            &[0, 2],
-        ),
+        ("SafeFirst", &safe_p, &safe_f, safety, (3, 3, 1, 2), &[0, 2]),
         (
             "CdotConstraintLevel",
             &level,
@@ -594,7 +585,7 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                if forced(b) || storage {
+                if forced(b) {
                     let why = if name == "CdotConstraintLevel" {
                         CompiledDecline::Generation("effects during action composition")
                     } else {
@@ -613,28 +604,6 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 // TLC stops before the disjunct after the failing one prints
                 assert_eq!(v["prints"], json!([]), "{at}");
             }
-        }
-        if b == "interp" {
-            continue;
-        }
-        for extra in &safety[2..] {
-            let _ = std::fs::remove_dir_all(spill);
-            let mut args = vec![
-                "check",
-                arg(&safe_p),
-                arg(&safe_f),
-                "--cpu",
-                "--threads",
-                "1",
-                "--cpu-backend",
-                b,
-                "--json",
-            ];
-            args.extend(*extra);
-            let out = run(&args);
-            let v = json(&out);
-            let at = format!("SafeFirst {b} {extra:?}: {v}");
-            assert_declined(&at, out.status.code(), &v, CompiledDecline::Effects);
         }
     }
 }

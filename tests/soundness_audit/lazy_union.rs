@@ -73,7 +73,9 @@ fn verify_storage(
             let (code, v) = check(tla, cfg, backend, mode);
             let at = format!("{name} mode {i} {backend}");
             let why = if mode.is_empty() { exact } else { compact };
-            if let Some(stop) = why.filter(|_| forces_compiled(backend)) {
+            // `--compact` under a VIEW is refused before any backend is chosen
+            let barred = matches!(why, Some(Decline::Generation(m)) if m.contains("VIEW"));
+            if let Some(stop) = why.filter(|_| barred || forces_compiled(backend)) {
                 assert_declined(&at, code, &v, stop);
             } else {
                 assert_answer(&at, code, &v, &want);

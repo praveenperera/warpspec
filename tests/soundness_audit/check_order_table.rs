@@ -418,8 +418,8 @@ fn assert_trace(at: &str, v: &Value, xs: &[i64]) {
     assert_eq!(trace, want, "{at}: {v}");
 }
 
-/// The interpreter has no compact or spilled search. Cold auto selects a compiled
-/// backend for those modes, including when the property hits a compiled trap
+/// `verify` on each storage mode, told whether a compiled search was asked for by name. The
+/// interpreter asked for by name has no compact or spilled search
 fn pruned_runs(tla: &str, cfg: &str, mut verify: impl FnMut(&str, bool, Option<i32>, &Value)) {
     use crate::support::arg;
     let dir = tempfile::tempdir().unwrap();
@@ -442,7 +442,7 @@ fn pruned_runs(tla: &str, cfg: &str, mut verify: impl FnMut(&str, bool, Option<i
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
                 assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
             } else {
-                let compiled = !matches!(backend, "interp" | AUTO_COLD) || !flags.is_empty();
+                let compiled = !matches!(backend, "interp" | AUTO_COLD);
                 verify(&at, compiled, code, &v);
             }
         }

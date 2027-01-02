@@ -145,8 +145,11 @@ Inv == Log(x+30)
             "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
         );
         for extra in modes(dir.path(), backend).into_iter().rev() {
+            for name in ["order.csv", "records.csv", "out.json", "out.cbor"] {
+                let _ = fs::remove_file(dir.path().join(name));
+            }
             let (code, v) = check(&tla, &cfg, backend, &extra);
-            if extra.is_empty() && matches!(backend, AUTO_COLD | "interp") {
+            if backend == AUTO_COLD || (backend == "interp" && extra.is_empty()) {
                 assert_eq!(code, Some(0), "{v}");
                 assert_eq!(counts(&v), (4, 6, 2));
                 assert_eq!(v["stats"]["queue"], 0);

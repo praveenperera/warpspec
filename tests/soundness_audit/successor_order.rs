@@ -301,13 +301,14 @@ fn multi_bound_action_exists_preserves_tlc_order() {
 /// so `TLCSet(1, i)` leaves 2 in register 1 rather than 3, and `Inv` fails at `x = 1, n = 3`
 /// whether the prime is inside the `\A` (results/tlc/regress/forall_register-w1.log) or after
 /// a primeless `\A` (results/tlc/regress/forall_register_before-w1.log, which also prints
-/// `1, 3, 2`). Compact and spill refuse `TLCSet`
+/// `1, 3, 2`), under every store. A compiled search refuses `TLCSet`
 #[test]
 fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("a UTF-8 path");
-    let refused_modes: &[&[&str]] = &[
+    let modes: &[&[&str]] = &[
+        &[],
         &["--compact", "16"],
         &[
             "--compact",
@@ -322,11 +323,16 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
     ];
     for cfg in ["ForallRegister", "ForallRegisterBefore"] {
         for backend in EVERY_BACKEND {
-            let at = format!("{cfg} {backend} exact");
-            let (code, v) = check("ForallRegister", cfg, backend);
-            if forced(backend) {
-                Decline::Effects.assert(&at, code, &v);
-            } else {
+            for &mode in modes {
+                if backend == "interp" && !mode.is_empty() {
+                    continue;
+                }
+                let at = format!("{cfg} {backend} {mode:?}");
+                let (code, v) = check_with("ForallRegister", cfg, backend, mode);
+                if forced(backend) {
+                    Decline::Effects.assert(&at, code, &v);
+                    continue;
+                }
                 // StepBefore prints its members in the search and in each of the two walks that
                 // rebuild the trace
                 let prints = match cfg {
@@ -338,14 +344,6 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
                     .trace(&["n = 3, x = 0", "n = 3, x = 1"]);
                 answer.assert(&at, code, &v);
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            }
-            if backend == "interp" {
-                continue;
-            }
-            for &mode in refused_modes {
-                let at = format!("{cfg} {backend} {mode:?}");
-                let (code, v) = check_with("ForallRegister", cfg, backend, mode);
-                Decline::Effects.assert(&at, code, &v);
             }
         }
     }

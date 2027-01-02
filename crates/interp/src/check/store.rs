@@ -118,7 +118,7 @@ impl Newest {
         }
     }
 
-    /// The states kept so far from the parent of `node`, which Init's have none of
+    /// The states kept so far from the parent of `node`
     fn from_parent(&self, node: &Node) -> u64 {
         match node.level == self.level && node.parent == self.parent {
             true => self.from_parent,
@@ -346,7 +346,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 self.props.bounded_by_slots() && full(Some(n), self.stats.distinct)
             }
             Some(Slots::Level(n)) => full(Some(n), on_level),
-            Some(Slots::Expansion(n)) => full(Some(n), self.newest.from_parent(node)),
+            // Init has no parent: its states reach the spilled table in parts
+            Some(Slots::Expansion(n)) => {
+                node.parent.is_some() && full(Some(n), self.newest.from_parent(node))
+            }
         };
         if slots {
             Some(CapacityKind::TableFull)

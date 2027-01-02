@@ -91,17 +91,6 @@ fn a_constant_false_constraint_is_refused_at_startup() {
                     None if matches!(b, "jit" | "rustc") => {
                         assert_unsupported(out.status.code(), &v, NO_ACTIONS, &[]);
                     }
-                    None if !extra.is_empty() => {
-                        assert_unsupported(
-                            out.status.code(),
-                            &v,
-                            &format!(
-                                "compact tables, spill budgets and fixed frontiers require a \
-                                 compiled CPU search. Compilation stopped because {NO_ACTIONS}"
-                            ),
-                            &[],
-                        );
-                    }
                     None => {
                         assert_eq!(out.status.code(), Some(0), "{at}");
                         assert_eq!((counts(&v).0, counts(&v).1), (0, 2), "{at}");

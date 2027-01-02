@@ -147,7 +147,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                 if tier0_stops(backend, code, &v) {
                     continue;
                 }
-                if forced(backend) || mode.iter().any(|arg| arg == "--compact") {
+                if forced(backend) {
                     assert_declined(&what, code, &v, decline);
                     assert!(v["compiled_bfs"].is_null(), "{what}");
                     continue;
@@ -244,7 +244,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
                 if tier0_stops(backend, code, &v) {
                     continue;
                 }
-                if forced(backend) || mode.iter().any(|arg| arg == "--compact") {
+                if forced(backend) {
                     assert_declined(&what, code, &v, decline);
                     assert!(v["compiled_bfs"].is_null(), "{what}");
                     continue;
@@ -776,7 +776,7 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                     _ => None,
                 };
                 if let Some(why) = why
-                    && (forced(backend) || storage)
+                    && forced(backend)
                 {
                     assert_declined(&what, code, &v, why);
                     continue;

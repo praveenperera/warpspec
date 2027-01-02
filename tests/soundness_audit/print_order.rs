@@ -44,7 +44,18 @@ fn tlc_prints() -> Vec<String> {
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
 fn check(dir: &Path, name: &str, tla: &str, backend: &str, extra: &[&str]) -> (Option<i32>, Value) {
-    let (spec, conf) = write_spec(dir, name, tla, CFG);
+    check_with(dir, name, tla, CFG, backend, extra)
+}
+
+fn check_with(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    backend: &str,
+    extra: &[&str],
+) -> (Option<i32>, Value) {
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
     let mut args = vec![
         "check",
         arg(&spec),
@@ -341,12 +352,12 @@ Early == PrintT(<<\"inv\", x, y>>) /\\ (x # 1 \\/ y # 1)
 ";
 
 /// TLC (2026.11.28, `-workers 1`) stops on Early at (1, 1), the first successor it checks,
-/// with exit 12, having printed the initial states' invariants and the first Fan. The compact
-/// set and the spill tier check a level's successors once it is expanded, which would print
-/// the second Fan first and stop on Late, so on one worker they refuse a printing model, on
-/// request as at the memory budget
+/// with exit 12, having printed the initial states' invariants and the first Fan, which its two
+/// walks to rebuild the trace print again. A compiled compact set or spill tier checks a
+/// level's successors once it is expanded, which would print the second Fan first and stop on
+/// Late, so the default check leaves a printing model to the interpreter
 #[test]
-fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
+fn compact_and_spill_keep_tlcs_print_order_on_one_worker() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     std::fs::create_dir_all(&spill).expect("spill dir");
@@ -358,38 +369,18 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
         .replace("Early ==", "Inv ==")
         .replace(" /\\ (x # 1 \\/ y # 1)", "");
     let compact = ["--compact", "65536", "--slots", "65536"];
-    let spilled = [
-        "--compact",
-        "65536",
-        "--slots",
-        "65536",
-        "--spill",
-        arg(&spill),
-        "--spill-ram",
-        "0",
-    ];
+    let spilled = [&compact[..], &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
     for b in EVERY_BACKEND {
-        let (spec, conf) = write_spec(dir.path(), "CompactPrint", COMPACT_PRINT, cfg);
-        let out = run(&[
-            "check",
-            arg(&spec),
-            arg(&conf),
-            "--cpu",
-            "--cpu-backend",
-            b,
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        if forces_compiled(b) {
-            assert_declined(b, out.status.code(), &v, Decline::Effects);
-            let (code, v) = check(dir.path(), "CompactPrintOK", &ok, b, &[]);
-            assert_declined(b, code, &v, Decline::Effects);
-        } else {
-            assert_eq!(counts(&v), (3, 3, 2), "{b}: {v}");
-            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
-            assert_eq!(v["violation"]["property"], "Early", "{b}: {v}");
+        for extra in [&[][..], &compact[..], &spilled[..]] {
+            if forces_compiled(b) || (b == "interp" && !extra.is_empty()) {
+                continue;
+            }
+            let at = format!("{b} {extra:?}");
+            let (code, v) = check_with(dir.path(), "CompactPrint", COMPACT_PRINT, cfg, b, extra);
+            let (ok_code, ok_v) = check(dir.path(), "CompactPrintOK", &ok, b, extra);
+            assert_eq!(counts(&v), (3, 3, 2), "{at}: {v}");
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Early", "{at}: {v}");
             let trace: Vec<(i64, i64)> = v["trace"]
                 .as_array()
                 .unwrap_or_else(|| panic!("a trace: {v}"))
@@ -401,7 +392,7 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
                     )
                 })
                 .collect();
-            assert_eq!(trace, vec![(1, 0), (1, 1)], "{b}: {v}");
+            assert_eq!(trace, vec![(1, 0), (1, 1)], "{at}: {v}");
             assert_eq!(
                 prints(&v),
                 [
@@ -412,14 +403,13 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
                     "<<\"fan\", 1>>",
                     "<<\"fan\", 1>>"
                 ],
-                "{b}: {v}"
+                "{at}: {v}"
             );
 
-            let (code, v) = check(dir.path(), "CompactPrintOK", &ok, b, &[]);
-            assert_eq!(code, Some(0), "{b}: {v}");
-            assert_eq!(counts(&v), (4, 6, 2), "{b}: {v}");
+            assert_eq!(ok_code, Some(0), "{at}: {ok_v}");
+            assert_eq!(counts(&ok_v), (4, 6, 2), "{at}: {ok_v}");
             assert_eq!(
-                prints(&v),
+                prints(&ok_v),
                 [
                     "<<\"inv\", 1, 0>>",
                     "<<\"inv\", 2, 0>>",
@@ -428,33 +418,29 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
                     "<<\"fan\", 2>>",
                     "<<\"inv\", 2, 1>>"
                 ],
-                "{b}: {v}"
+                "{at}: {ok_v}"
             );
         }
-        if b == "interp" {
-            continue;
-        }
-        for (name, tla) in [
-            ("CompactPrint", COMPACT_PRINT),
-            ("CompactPrintOK", ok.as_str()),
-        ] {
-            let cfg = if name == "CompactPrint" { cfg } else { CFG };
-            let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
-            for extra in [&compact[..], &spilled[..]] {
-                let mut args = vec![
-                    "check",
-                    arg(&spec),
-                    arg(&conf),
-                    "--cpu",
-                    "--cpu-backend",
-                    b,
-                    "--threads",
-                    "1",
-                    "--json",
-                ];
-                args.extend_from_slice(extra);
-                let out = run(&args);
-                let (code, v) = (out.status.code(), json(&out));
+    }
+}
+
+/// The compiled searches the test above leaves out refuse the model in every storage mode
+#[test]
+fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let compact = ["--compact", "65536", "--slots", "65536"];
+    let spilled = [&compact[..], &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Late Early\nCHECK_DEADLOCK FALSE\n";
+    let ok = COMPACT_PRINT.replace("CompactPrint", "CompactPrintOK");
+    let ok_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    for b in EVERY_BACKEND.into_iter().filter(|b| forces_compiled(b)) {
+        for extra in [&[][..], &compact[..], &spilled[..]] {
+            for (name, tla, cfg) in [
+                ("CompactPrint", COMPACT_PRINT, cfg),
+                ("CompactPrintOK", ok.as_str(), ok_cfg),
+            ] {
+                let (code, v) = check_with(dir.path(), name, tla, cfg, b, extra);
                 assert_declined(&format!("{name} {b} {extra:?}"), code, &v, Decline::Effects);
             }
         }

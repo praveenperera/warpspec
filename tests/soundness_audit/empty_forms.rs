@@ -269,7 +269,7 @@ fn check_form(body: &str, expected: FormResult) {
             let at = format!("{body} on {backend} {mode:?}");
             let want = match expected {
                 FormResult::Pass => Tlc::Passed((2, 3, 2)),
-                FormResult::Stops if backend == AUTO_COLD && mode.is_empty() => Tlc::Evaluation,
+                FormResult::Stops if backend == AUTO_COLD => Tlc::Evaluation,
                 FormResult::Stops => Tlc::Unsupported,
                 FormResult::EmptyChoice => Tlc::Evaluation,
             };

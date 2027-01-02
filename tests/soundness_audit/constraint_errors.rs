@@ -270,9 +270,7 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     ("LateCut", "continue") if forced(b) => Some(Decline::Generation(
                         "continued checks with properties or runtime effects require the interpreter",
                     )),
-                    ("LateCut", _) if forced(b) || mode.contains(&"--compact") => {
-                        Some(Decline::Effects)
-                    }
+                    ("LateCut", _) if forced(b) => Some(Decline::Effects),
                     _ => None,
                 };
                 if let Some(why) = decline {
