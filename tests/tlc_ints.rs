@@ -280,10 +280,8 @@ fn arithmetic_errors_are_not_layout_failures() {
         for backend in [AUTO_COLD, "interp"] {
             assert_check(c, backend, &[]);
         }
-        if !matches!(
-            c.cfg,
-            "Cdot" | "Level" | "InvInit" | "InvLater" | "PropInit" | "PropLater"
-        ) {
+        // the compiler keeps no level of a step for `TLCGet`
+        if c.cfg != "Level" {
             for backend in ["jit", "rustc"] {
                 assert_check(c, backend, &[]);
             }

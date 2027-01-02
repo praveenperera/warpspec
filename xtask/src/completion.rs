@@ -201,7 +201,6 @@ pub enum DeclineKind {
     Budget,
     InitialEvaluation,
     IntegerWidth,
-    StateArithmetic,
     Encoding,
     IdentitySensitive,
     StartupAdmission,

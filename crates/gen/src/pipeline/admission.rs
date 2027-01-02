@@ -104,8 +104,6 @@ pub enum DeclineReason {
     InitialEvaluation,
     /// A mathematical integer exceeds the canonical representation
     IntegerWidth,
-    /// A state check needs an arithmetic diagnostic absent from the invariant code
-    StateArithmetic,
     /// A named slot exceeds its fixed width before the search starts
     Encoding { name: String, limit: EncodingLimit },
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
@@ -161,7 +159,6 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-            | Self::StateArithmetic
             | Self::Encoding { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
@@ -197,9 +194,6 @@ impl fmt::Display for DeclineReason {
                 write!(f, "{what}: {size} exceeds the limit of {}", limit.ceiling())
             }
             Self::InitialEvaluation => f.write_str("Init fails before the first state"),
-            Self::StateArithmetic => {
-                f.write_str("an arithmetic fault in a state check needs interpreter evidence")
-            }
             Self::IntegerWidth => {
                 f.write_str("integer outside the compiled signed 32-bit representation")
             }
@@ -287,7 +281,6 @@ impl DeclineReason {
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
-            | DeclineReason::StateArithmetic
             | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
@@ -398,7 +391,6 @@ impl Decline {
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
