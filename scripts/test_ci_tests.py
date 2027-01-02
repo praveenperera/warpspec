@@ -647,6 +647,62 @@ class Impact(unittest.TestCase):
         self.assertLessEqual({"warpspec-cuda", "warpspec-metal"}, tested)
 
 
+class RustcComparison(unittest.TestCase):
+    """The suites that can compare with the rustc backend do so nightly and before a release"""
+
+    def setUp(self):
+        self.workspace = ci.workspace_at(ci.ROOT)
+        self.workflows = {p.name: p.read_text()
+                          for p in (ci.ROOT / ".github/workflows").glob("*.yml")}
+
+    def rejected(self, message, workspace=None, **changed):
+        workflows = self.workflows | {f"{k.replace('_', '-')}.yml": v for k, v in changed.items()}
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_rustc(workspace or self.workspace, workflows)
+        self.assertIn(message, err.getvalue())
+
+    def test_suites_that_reach_the_variable_through_shared_code_are_found(self):
+        readers = {t.suite for t in self.workspace.gated_by(ci.TEST_RUSTC)}
+        self.assertLessEqual({"alias", "check", "conform", "soundness_audit", "tlc", "widen"},
+                             readers)
+        self.assertNotIn("sany", readers)
+
+    def test_every_reader_has_a_job_that_turns_the_comparison_on(self):
+        ci.validate_rustc(self.workspace, self.workflows)
+        for job in ci.linux_matrix(soundness_only=True):
+            if job["part"] == "soundness_audit":
+                continue
+            with patch.dict(os.environ):
+                os.environ.pop(ci.TEST_RUSTC, None)
+                self.assertEqual(
+                    executed(job),
+                    {(t.package, t.suite)
+                     for t in ci.part_targets(self.workspace, job["part"], job["shard"])})
+                self.assertEqual(os.environ.get(ci.TEST_RUSTC), "1")
+
+    def test_a_retry_of_chosen_audit_shards_leaves_the_comparison_out(self):
+        self.assertEqual([j["name"] for j in ci.linux_matrix(soundness_only=True, ids="2,5")],
+                         ["soundness_audit 2/18", "soundness_audit 5/18"])
+
+    def test_a_reader_without_a_job_is_refused(self):
+        gated = self.workspace.gated_by(ci.TEST_RUSTC)
+        with patch.object(ci, "rustc_cli_shards", return_value=[["alias"]] * 4):
+            self.rejected("compares with the rustc backend in")
+        with patch.object(ci_impact.Workspace, "gated_by",
+                          return_value=gated | {ci.Target("warpspec-gen", "new_suite")}):
+            self.rejected("warpspec-gen/new_suite")
+
+    def test_the_workflow_must_set_the_variable_and_be_called(self):
+        audit = self.workflows["soundness-audit.yml"]
+        self.rejected("must set", soundness_audit=audit.replace(f'  {ci.TEST_RUSTC}: "1"\n', ""))
+        self.rejected("must run", soundness_audit=audit.replace("--soundness-only", ""))
+        call = "uses: ./.github/workflows/soundness-audit.yml"
+        self.rejected("release.yml must call",
+                      release=self.workflows["release.yml"].replace(call, ""))
+        self.rejected("no scheduled workflow",
+                      nightly_soundness=self.workflows["nightly-soundness.yml"].replace(call, ""))
+
+
 class KaniPlan(unittest.TestCase):
     def test_a_first_harness_gets_a_job_and_a_mention_does_not(self):
         with tempfile.TemporaryDirectory() as tmp:

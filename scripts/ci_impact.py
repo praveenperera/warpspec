@@ -55,6 +55,10 @@ LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 INCLUDE = re.compile(
     r'(?:\binclude(?:_str|_bytes)?!\s*[(\[{]|#\[path\s*=)\s*'
     r'(?:concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*)?"([^"\n]+)"')
+VISIBILITY = r"(?:pub(?:\([^)]*\))?\s+)?"
+ITEM = re.compile(rf"^(?={VISIBILITY}(?:fn|struct|enum|trait|impl|const|static)\b)", re.M)
+ITEM_NAME = re.compile(rf"{VISIBILITY}(?:(?:fn|struct|enum|trait|const|static)\s+(\w+)"
+                       r"|impl(?:<[^>]*>)?\s+(?:[^{]*\bfor\s+)?(\w+))")
 PLATFORM = re.compile(
     r"\bcfg(?:_attr)?!?\s*\([^\n]*\b(?:unix|windows|target_os|target_vendor|target_family)\b")
 
@@ -314,6 +318,24 @@ class Workspace:
             return Claim(frozenset({Target(CLI, None)}), frozenset({CLI}))
         linked = self.dependents[owner.name] if mention.included else frozenset()
         return Claim(self.own_targets(owner), linked)
+
+    def gated_by(self, variable: str) -> frozenset[Target]:
+        """The test targets that read an environment variable, directly or through tests/support"""
+        shared = "tests/support/"
+        items = defaultdict(str)
+        for path, text in self.text.items():
+            if path.startswith(shared):
+                for item in ITEM.split(text):
+                    if name := ITEM_NAME.match(item):
+                        items[name[1] or name[2]] += item
+        names = {variable}
+        while more := {name for name, item in items.items()
+                       if name not in names and names & set(re.findall(r"\w+", item))}:
+            names |= more
+        return frozenset(
+            target for path, text in self.text.items() if not path.startswith(shared)
+            and names & set(re.findall(r"\w+", text))
+            for target in self.read_by(Mention(path, False)).whole)
 
     def claim(self, path: str) -> Claim | Everything | Untested:
         if path in PLAN_INPUTS:

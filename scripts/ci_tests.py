@@ -13,6 +13,9 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
   xtask              xtask's tests but the ones that need TLC
   windows-tlc-smoke  Windows CLI, file and compiled backend checks for pull requests
   windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
+  rustc-check K/N, rustc-tlc K/N, rustc-cli K/N
+                     the suites that compare with the rustc backend, with that comparison on;
+                     soundness-audit.yml runs them nightly and before a release
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
 A sharded suite is split test by test: its tests, as `--list` names them, are sorted and either
@@ -30,7 +33,8 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py fast-local [--base REF] [--paths PATH ...] [--dry-run] [--force]
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
-  ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
+  ci_tests.py matrix --soundness-only       the audit shards and the rustc comparison
+  ci_tests.py matrix --soundness-only IDS   only the audit shards with these numbers (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
   ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
@@ -91,12 +95,19 @@ CLI_SHARDS = 4
 # them all ran past 60 minutes on hosted runners, 38 of them in warpspec-gen
 CRATE_JOBS = {"crates-gen": ("warpspec-gen",)}
 
+# turns on the runs of the rustc backend beside the others, which cost more than all the rest.
+# The jobs in RUSTC_SHARDS and the soundness audit are the only ones that set it
+TEST_RUSTC = "WARPSPEC_TEST_RUSTC"
+RUSTC_SHARDS = {"rustc-check": 4, "rustc-cli": 4, "rustc-tlc": 1}
+
 # Windows splits tlc independently of the Linux cli jobs
 WINDOWS_TLC_SHARDS = 6
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
     "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
     "macos-tlc": ("tlc", 2),
+    "rustc-check": ("check", RUSTC_SHARDS["rustc-check"]),
+    "rustc-tlc": ("tlc", RUSTC_SHARDS["rustc-tlc"]),
 }
 
 # Linux suites prebuilt once in CI and shared across shards via WARPSPEC_PREBUILT_MANIFEST
@@ -218,7 +229,8 @@ def validate_groups():
     crates = [crate for group in CRATE_JOBS.values() for crate in group]
     if len(set(crates)) != len(crates) or "warpspec" in crates:
         fail(f"CRATE_JOBS must name library crates once each, not {', '.join(crates)}")
-    for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS)]:
+    for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS),
+                     *RUSTC_SHARDS.items()]:
         if n < 1:
             fail(f"{suite} must have at least 1 shard, not {n}")
 
@@ -352,13 +364,16 @@ def validate_test_coverage(root: Path, ci_workflow: str) -> None:
 
 def validate():
     validate_groups()
-    for suite in ("check", "cli", "soundness_audit", "windows-tlc"):
+    for suite in ("check", "cli", "rustc-check", "rustc-cli", "rustc-soundness_audit",
+                  "rustc-tlc", "soundness_audit", "windows-tlc"):
         if not load_timings(suite):
             fail(f"missing timings for {suite}")
     validate_audit(ROOT / "tests")
     ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
     validate_workflow(ci_workflow)
     validate_test_coverage(ROOT, ci_workflow)
+    validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
+        (ROOT / ".github/workflows").glob("*.yml"))})
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
@@ -460,6 +475,11 @@ def linux_matrix(include_soundness=False, soundness_only=False, ids=""):
                 saved_cli = True
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
                               "cache": "cli", "save": save})
+    if soundness_only and not ids.strip():
+        for part, n in RUSTC_SHARDS.items():
+            for k in range(1, n + 1):
+                parts.append({"name": f"{part} {k}/{n}", "part": part, "shard": f"{k}/{n}",
+                              "cache": "cli", "save": False})
     check_jobs(parts)
     return parts
 
@@ -535,8 +555,40 @@ def part_targets(workspace: Workspace, part: str, shard: str) -> set[Target]:
         k = parse_shard(part, shard, CLI_SHARDS)
         suites = cli_shards(sorted(workspace.packages[CLI].suites))[k - 1]
         return {Target(CLI, s) for s in suites} | ({Target(CLI, None)} if k == 1 else set())
+    if part == "rustc-cli":
+        k = parse_shard(part, shard, RUSTC_SHARDS[part])
+        return {Target(CLI, s) for s in rustc_cli_shards(workspace)[k - 1]}
     suites = CLI_JOBS.get(part) or (SHARDED_PARTS[part][0],)
     return {Target(CLI, suite) for suite in suites}
+
+
+def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
+    """The suites outside the sharded ones that compare with the rustc backend"""
+    suites = sorted(target.suite for target in workspace.gated_by(TEST_RUSTC)
+                    if target.package == CLI and target.suite
+                    and target.suite not in {*ALL_SHARDED, *GPU_ONLY_SUITES})
+    return shards(suites, RUSTC_SHARDS["rustc-cli"], load_timings("rustc-cli"))
+
+
+def validate_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
+    """Every suite that can compare with the rustc backend does, on a schedule and at a release"""
+    home = "soundness-audit.yml"
+    audit = workflows[home]
+    if not re.search(rf'^env:\n(?:  .+\n)*  {TEST_RUSTC}: "1"$', audit, re.M):
+        fail(f"{home} must set {TEST_RUSTC} for all its jobs")
+    if "ci_tests.py matrix --soundness-only" not in audit:
+        fail(f"{home} must run the jobs of `matrix --soundness-only`")
+    covered = {target for job in linux_matrix(soundness_only=True)
+               for target in part_targets(workspace, job["part"], job["shard"])}
+    if missing := workspace.gated_by(TEST_RUSTC) - covered:
+        names = sorted(f"{t.package}/{t.suite or 'unit tests'}" for t in missing)
+        fail(f"no job in {home} compares with the rustc backend in {', '.join(names)}")
+    callers = {name for name, text in workflows.items()
+               if f"uses: ./.github/workflows/{home}" in text}
+    if "release.yml" not in callers:
+        fail(f"release.yml must call {home}")
+    if not any(re.search(r"^  schedule:$", workflows[name], re.M) for name in callers):
+        fail(f"no scheduled workflow calls {home}")
 
 
 def core_suites(workflow: str) -> set[str]:
@@ -851,12 +903,11 @@ def load_timings(suite: str, path: str | Path | None = None) -> dict[str, float]
     raw = json.loads(source.read_text())
     if not isinstance(raw, dict):
         fail(f"{source} must contain a JSON object keyed by suite name")
-    # The Rust release inventory hashes the partition under "soundness_audit".
-    # CI timings must not change those evidence shards. Hosted run 52979622573
-    # supplies CLI summary seconds and audit times inferred from two libtest
-    # workers (each completion starts the next listed test), floored at 0.01s.
-    if suite == "soundness_audit" and "ci_soundness_audit" in raw:
-        suite = "ci_soundness_audit"
+    # the Rust release inventory hashes the partition under "soundness_audit", so the audit's CI
+    # durations have keys of their own. scripts/ci_timings.py records them from a hosted run
+    if suite == "soundness_audit":
+        measured = "rustc-soundness_audit" if os.environ.get(TEST_RUSTC) == "1" else "ci_soundness_audit"
+        suite = measured if measured in raw else suite
     suite_map = raw.get(suite)
     if suite_map is None:
         return {}
@@ -1020,13 +1071,17 @@ def cli_shards(suites=None):
     return shards(cli_names(suites), CLI_SHARDS, load_timings("cli"))
 
 
-def run_cli(shard, extra):
+def run_cli(part: str, shard: str | None, extra: list[str]) -> None:
     check_shard_args(extra)
-    k = parse_shard("cli", shard, CLI_SHARDS)
-    suites = cli_shards()[k - 1]
-    print(f"cli shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
+    if part == "cli":
+        k = parse_shard(part, shard, CLI_SHARDS)
+        suites = cli_shards()[k - 1]
+    else:
+        k = parse_shard(part, shard, RUSTC_SHARDS[part])
+        suites = rustc_cli_shards(workspace_at(ROOT))[k - 1]
+    print(f"{part} shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
     tests = [arg for s in suites if s not in SERIAL_CLI for arg in ("--test", s)]
-    if k == 1:
+    if part == "cli" and k == 1:
         tests.insert(0, "--bins")
     tail = ["--", *extra] if extra else []
     # cargo runs every target when it is given none
@@ -1042,8 +1097,10 @@ def run_cli(shard, extra):
 
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     validate_groups()
-    if part == "cli":
-        run_cli(shard, extra)
+    if part in RUSTC_SHARDS:
+        os.environ[TEST_RUSTC] = "1"
+    if part in {"cli", "rustc-cli"}:
+        run_cli(part, shard, extra)
         return
     if part in SHARDED_PARTS:
         run_shard(part, shard, extra, full)
