@@ -42,7 +42,10 @@ fn answers(case: Case) {
     let run = |backend: &str, extra: &[&str]| {
         let dir = tempfile::tempdir().expect("a temp dir");
         let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
-        let extra: Vec<String> = extra.iter().map(ToString::to_string).collect();
+        let spill = dir.path().join("spill").display().to_string();
+        let extra: Vec<String> = (extra.iter())
+            .map(|flag| flag.replace("SPILL", &spill))
+            .collect();
         let (code, v) = check(&spec, &conf, backend, &extra);
         let at = format!("{next} {inv} {view} on {backend} {extra:?}");
         answer.assert_on(backend, &at, code, &v);
@@ -50,7 +53,7 @@ fn answers(case: Case) {
     for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
         run(backend, &[]);
     }
-    run("jit", &["--spill"]);
+    run("jit", &["--spill", "SPILL"]);
     // --compact takes no VIEW
     if view.is_empty() {
         run("jit", &["--compact"]);

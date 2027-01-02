@@ -176,11 +176,12 @@ impl<'a> Answer<'a> {
         self.assert_counted(at, code, v, self.totals(v));
     }
 
-    /// [`Self::assert`] of a run on `backend`. Where an error stopped a compiled search asked for
-    /// by name, `compiled_bfs` holds what it counted
+    /// [`Self::assert`] of a run on `backend`, where a compiled search may answer. One that an
+    /// error stopped reports what it counted as `compiled_bfs`, and the default backend reports
+    /// whichever engine answered first
     pub(crate) fn assert_on(&self, backend: &str, at: &str, code: Option<i32>, v: &Value) {
         let totals = match self.totals(v) {
-            Value::Null if forced(backend) => &v["compiled_bfs"],
+            Value::Null if backend != "interp" => &v["compiled_bfs"],
             totals => totals,
         };
         self.assert_counted(at, code, v, totals);
@@ -273,14 +274,14 @@ pub(crate) fn assert_answers(
     }
 }
 
-/// [`assert_answers`] on the compiled searches asked for by name too, in every storage mode
+/// Asserts checking module `M` with `tla` and `cfg` gives `answer` on every engine, in every
+/// storage mode it has
 pub(crate) fn assert_every_answer(what: &str, tla: &str, cfg: &str, answer: &Answer<'_>) {
-    for backend in ["jit", "rustc"] {
+    for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
         for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
             answer.assert_on(backend, &format!("{what} on {at}"), code, &v);
         }
     }
-    assert_answers(what, tla, cfg, &[], answer);
 }
 
 /// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want`, and the whole
