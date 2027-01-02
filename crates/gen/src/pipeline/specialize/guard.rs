@@ -166,7 +166,11 @@ impl<'a> Spec<'a> {
 
     fn unprimed(&self, e: &'a Expr, seen: &mut Seen) -> bool {
         if !matches!(seen.check, Check::Unprimed) {
-            if self.facts.effects.at(e.id()).any() {
+            // the level stands while a successor is built, and so does a register nothing writes
+            let effects = self.facts.effects.at(e.id());
+            if effects.any()
+                && (!effects.only_reads() || self.facts.effects.reached().writes_registers)
+            {
                 return false;
             }
             match e.kind {

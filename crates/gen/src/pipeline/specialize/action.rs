@@ -789,8 +789,10 @@ impl<'a> Spec<'a> {
             Some(true) => self.act(then, env, k, st),
             Some(false) => otherwise(self, k, st),
             None => {
-                let then = self.branch(|s| s.act(then, env, k.clone(), st.clone()))?;
-                let els = self.branch(|s| otherwise(s, k, st))?;
+                let (then, els) = self.either(
+                    |s| s.branch(|s| s.act(then, env, k.clone(), st.clone())),
+                    |s| s.branch(|s| otherwise(s, k.clone(), st.clone())),
+                )?;
                 Ok(Action::If {
                     cond: c,
                     then: Box::new(then),
@@ -1087,8 +1089,10 @@ impl<'a> Spec<'a> {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
             None => {
-                let then = self.branch(|s| s.act(x, env, k.clone(), st.clone()))?;
-                let els = self.branch(|s| s.act_case(rest, other, env, k, st, e))?;
+                let (then, els) = self.either(
+                    |s| s.branch(|s| s.act(x, env, k.clone(), st.clone())),
+                    |s| s.branch(|s| s.act_case(rest, other, env, k.clone(), st.clone(), e)),
+                )?;
                 Ok(Action::If {
                     cond: c,
                     then: Box::new(then),
@@ -1191,7 +1195,10 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         mut st: St<'a>,
     ) -> A {
-        st.primed[v.index()] = Some(binding.bind(x));
+        st.primed[v.index()] = Some(Assignment {
+            loops: self.frames.loops,
+            ..binding.bind(x)
+        });
         self.next_conj(k, st)
     }
 
@@ -1247,6 +1254,7 @@ impl<'a> Spec<'a> {
             }
             Stream::Dynamic(set) => {
                 let (bound, x) = self.bound(Domain::Set(set));
+                self.b.varies_in(bound.elem, self.frames.loops);
                 let body = self.looped(|s| s.region(|s| s.assign(v, x, binding, k, st)))?;
                 Ok(Action::ForEach {
                     plan: LoopPlan::Enumerate(IterPlan {
@@ -1694,7 +1702,10 @@ impl<'a> Spec<'a> {
                         Part::Apart(f, env) => self.binding(Given::Value, f.sub, env, &st),
                         Part::Whole(..) => unreachable!(),
                     };
-                    st.primed[slot.index()] = Some(binding.bind(now));
+                    st.primed[slot.index()] = Some(Assignment {
+                        loops: self.frames.loops,
+                        ..binding.bind(now)
+                    });
                 }
                 // a variable assigned earlier on the path compares its value with the
                 // current one

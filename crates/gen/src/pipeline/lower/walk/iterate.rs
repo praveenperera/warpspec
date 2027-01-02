@@ -114,12 +114,29 @@ impl<'m> Ctx<'m> {
         self.nest(b, &doms, until, body)
     }
 
-    /// The loops over `doms`, the last outermost
+    /// The one loop over `doms`, the last outermost
     pub(super) fn nest(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         doms: &[(TempId, Walked)],
         until: Option<Undecided<'_>>,
+        body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
+    ) -> LR<()> {
+        let of = self.loops;
+        self.clone().over_domains(b, doms, until, of, &|cx, b| {
+            let mut cx = cx.clone();
+            cx.loops = of + 1;
+            body(&mut cx, b)
+        })
+    }
+
+    /// The iterations of loop `of` over `doms`
+    fn over_domains(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        doms: &[(TempId, Walked)],
+        until: Option<Undecided<'_>>,
+        of: u32,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
         let Some(((elem, walked), inner)) = doms.split_last() else {
@@ -132,13 +149,14 @@ impl<'m> Ctx<'m> {
                 return self.each_at(b, xs.get(), &|b, at, member| {
                     let mut x = x.clone();
                     x.turns.push(Turn {
+                        of,
                         at,
                         last: xs.get().field(1)?.wrapping_sub(u64v(1))?,
                         most: u64::from(u32::MAX),
                     });
                     let local = b.let_val(&format!("v{}", elem.0), member)?;
                     x.bind(*elem, local, Rep::Handle)?;
-                    x.nest(b, inner, until, body)
+                    x.over_domains(b, inner, until, of, body)
                 });
             }
             Walked::Interval { lo, hi } => {
@@ -158,12 +176,13 @@ impl<'m> Ctx<'m> {
                         b.assign_local(&more, i.get().lt(hi.get())?)?;
                         b.assign_local(&next, i.get().wrapping_add(StagedVal::i64(1))?)?;
                         x.turns.push(Turn {
+                            of,
                             at: i.get().wrapping_sub(lo.get())?.cast(Int::U64)?,
                             last: hi.get().wrapping_sub(lo.get())?.cast(Int::U64)?,
                             most: u64::MAX,
                         });
                         held.hold(x.bind(*elem, i, Rep::Int))?;
-                        held.hold(x.nest(b, inner, until, body))
+                        held.hold(x.over_domains(b, inner, until, of, body))
                     })
                 });
             }
@@ -175,12 +194,13 @@ impl<'m> Ctx<'m> {
                     let v = mask.get().field(1)?.index(i.clone())?;
                     let local = b.let_val(&format!("v{}", elem.0), v)?;
                     x.turns.push(Turn {
+                        of,
                         at: i,
                         last: u64v(u64::from(*cap)),
                         most: u64::from(*cap),
                     });
                     held.hold(x.bind(*elem, local, (**member).clone()))?;
-                    held.hold(x.nest(b, inner, until, body))
+                    held.hold(x.over_domains(b, inner, until, of, body))
                 })
             });
         }
@@ -198,6 +218,7 @@ impl<'m> Ctx<'m> {
             mask::each(b, &bits, go.as_ref(), &value, &mut |b, at| {
                 let mut x = x.clone();
                 x.turns.push(Turn {
+                    of,
                     at: at.clone(),
                     last: u64v(places),
                     most: places,
@@ -212,7 +233,7 @@ impl<'m> Ctx<'m> {
                         return held.hold(bug("a set of bits without a universe"));
                     }
                 }
-                held.hold(x.nest(b, inner, until, body))
+                held.hold(x.over_domains(b, inner, until, of, body))
             })
         })
     }

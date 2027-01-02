@@ -203,6 +203,8 @@ pub(crate) struct St<'a> {
 #[derive(Clone)]
 struct Assignment<'a> {
     value: CoreVal,
+    /// How many run-time loops are around it
+    loops: u32,
     facts: Binding<'a>,
 }
 
@@ -216,6 +218,7 @@ impl<'a> Binding<'a> {
     fn bind(&self, value: CoreVal) -> Assignment<'a> {
         Assignment {
             value,
+            loops: 0,
             facts: self.clone(),
         }
     }
@@ -330,9 +333,10 @@ pub(crate) struct Spec<'a> {
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
-    /// The names with effects some path evaluated, each with how many register writes the walk
-    /// had written by then
-    evaluated: HashMap<lazy::NameId, u32>,
+    /// The evaluations of names with effects that may come before this point
+    evaluations: lazy::Evaluations,
+    /// The loops around this point that share the effects written now, as [`super::core_ir::Loops`]
+    sharing: u64,
     /// How many register writes the walk has written
     register_writes: u32,
     /// The recursive definitions being unfolded, innermost last
@@ -441,7 +445,8 @@ impl<'a> Spec<'a> {
             changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
-            evaluated: HashMap::new(),
+            evaluations: lazy::Evaluations::default(),
+            sharing: 0,
             register_writes: 0,
             joined: 0,
             kept_domains: kept_domains(input),
@@ -582,6 +587,20 @@ impl<'a> Spec<'a> {
             parent.extend(child);
         }
         self.b.merge_scope();
+    }
+
+    /// The results of two arms of which a run takes one, so neither follows the other's effects
+    fn either<T, U>(
+        &mut self,
+        first: impl FnOnce(&mut Self) -> R<T>,
+        second: impl FnOnce(&mut Self) -> R<U>,
+    ) -> R<(T, U)> {
+        let before = self.evaluations.clone();
+        let first = first(self)?;
+        let after = std::mem::replace(&mut self.evaluations, before);
+        let second = second(self)?;
+        self.evaluations.join(after);
+        Ok((first, second))
     }
 
     /// Runs `f` where a run comes only under a condition known at run time

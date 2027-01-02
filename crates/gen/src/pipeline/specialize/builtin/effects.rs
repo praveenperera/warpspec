@@ -15,7 +15,7 @@ use super::super::{
 };
 
 use crate::pipeline::admission::Decline;
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, LevelOf, Sort};
+use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Sort};
 use crate::pipeline::types::{DeclineReason, EffectGrant, FaultSite, TrapReason};
 
 #[derive(Clone, Copy)]
@@ -165,7 +165,7 @@ impl<'a> Spec<'a> {
         if matches!(effect, Effect::WriteRegister { .. }) {
             self.register_writes += 1;
         }
-        let site = self.b.effect_site(self.phase);
+        let site = self.effect_site();
         self.b.effect(effect, site);
         Ok(())
     }
@@ -301,12 +301,20 @@ impl<'a> Spec<'a> {
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => left.is_some(),
         };
         if !set_before {
-            let site = self.b.effect_site(self.phase);
+            let site = self.effect_site();
             let set = self.b.register_set(reg.clone(), site);
             self.check(set, FaultCause::EvalError, unset(), id)?;
         }
-        let site = self.b.effect_site(self.phase);
+        let site = self.effect_site();
         Ok(self.b.read_register(reg, site))
+    }
+
+    fn effect_site(&mut self) -> EffectSite {
+        let loops = Loops {
+            around: self.frames.loops,
+            shared: self.sharing,
+        };
+        self.b.effect_site(self.phase, loops)
     }
 
     fn levels_of(&self) -> R<ActionLevels> {

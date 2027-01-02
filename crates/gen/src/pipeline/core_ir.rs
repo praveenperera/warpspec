@@ -92,8 +92,33 @@ pub struct EffectSite {
     pub phase: EffectPhase,
     pub number: Option<u64>,
     /// Whether an earlier walk of the same expressions wrote this effect under this number, so
-    /// the runtime, which does a number once for each state expanded, did it already
+    /// the runtime, which does a number once for each state expanded, does it only where that one
+    /// did not run
     pub again: bool,
+    pub loops: Loops,
+}
+
+/// The run-time loops around an effect
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Loops {
+    /// How many there are
+    pub around: u32,
+    /// Those whose iterations share the effect, by place from the outermost: the loops between a
+    /// name and a use of it, where TLC evaluates the name once
+    pub shared: u64,
+}
+
+impl Loops {
+    /// How many tell one occurrence of the effect from another
+    pub fn counted(self) -> u32 {
+        self.around - self.shared.count_ones()
+    }
+
+    /// Whether the iterations of the loop at `place` share the effect
+    pub fn shares(self, place: u32) -> bool {
+        1u64.checked_shl(place)
+            .is_some_and(|bit| self.shared & bit != 0)
+    }
 }
 
 /// An ordered effect with no result, over Core operands or their frozen values
@@ -957,6 +982,8 @@ struct Binding {
     /// Whether it was bound to a cheap node that always gives a value
     cheap: bool,
     entry: Option<Rc<Entry>>,
+    /// The place of the loop whose iterations each give it another value, for the member of one
+    varies_in: Option<u32>,
 }
 
 /// A function that differs from `base` at `key`, a key of it, where it gives `value`
@@ -1044,6 +1071,23 @@ impl CoreBuilder {
         self.temps.push(sort);
         self.bound.push(Binding::default());
         t
+    }
+
+    /// Notes that each iteration of the loop at `place` gives `t` another value
+    pub fn varies_in(&mut self, t: TempId, place: u32) {
+        if let Some(bound) = self.bound.get_mut(t.0 as usize) {
+            bound.varies_in = Some(place);
+        }
+    }
+
+    /// Whether each iteration of the loop at `place` gives `v` another value
+    pub fn varies(&self, v: &CoreVal, place: u32) -> bool {
+        match v {
+            CoreVal::Static(_) => false,
+            CoreVal::Dynamic(t, _) => {
+                (self.bound.get(t.0 as usize)).is_some_and(|b| b.varies_in == Some(place))
+            }
+        }
     }
 
     /// Lifts the cheap nodes bound from here on to the innermost open scope, and gives what
@@ -1163,12 +1207,13 @@ impl CoreBuilder {
     }
 
     /// The site of an effect of `phase`, numbered when the runtime counts it: a successor effect
-    pub fn effect_site(&mut self, phase: EffectPhase) -> EffectSite {
+    pub fn effect_site(&mut self, phase: EffectPhase, loops: Loops) -> EffectSite {
         if phase != EffectPhase::Successor {
             return EffectSite {
                 phase,
                 number: None,
                 again: false,
+                loops,
             };
         }
         let EffectNumbers { last, highest } = &mut self.effects;
@@ -1179,6 +1224,7 @@ impl CoreBuilder {
             phase,
             number: Some(*last),
             again,
+            loops,
         }
     }
 
@@ -1739,6 +1785,7 @@ mod tests {
             phase: EffectPhase::State,
             number: None,
             again: false,
+            loops: Loops::default(),
         };
         let r = StartupRegister::Index(0);
         assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
@@ -1748,9 +1795,9 @@ mod tests {
     #[test]
     fn successor_effects_number_in_walk_order() {
         let mut b = CoreBuilder::new();
-        let first = b.effect_site(EffectPhase::Successor);
-        let init = b.effect_site(EffectPhase::Init);
-        let second = b.effect_site(EffectPhase::Successor);
+        let first = b.effect_site(EffectPhase::Successor, Loops::default());
+        let init = b.effect_site(EffectPhase::Init, Loops::default());
+        let second = b.effect_site(EffectPhase::Successor, Loops::default());
         assert_eq!(
             (first.number, init.number, second.number),
             (Some(1), None, Some(2))
@@ -1764,7 +1811,7 @@ mod tests {
         let mut b = CoreBuilder::new();
         let sites = |b: &mut CoreBuilder, n: usize| -> Vec<_> {
             (0..n)
-                .map(|_| b.effect_site(EffectPhase::Successor))
+                .map(|_| b.effect_site(EffectPhase::Successor, Loops::default()))
                 .map(|site| (site.number, site.again))
                 .collect()
         };

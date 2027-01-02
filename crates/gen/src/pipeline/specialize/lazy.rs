@@ -5,10 +5,12 @@
 //! nothing where it walks an action's LET, whose definitions it leaves out of its context, nor
 //! under a prime. A walk of the name as an action uses a value already kept and keeps none itself
 //!
-//! Which use comes first is known here only where one dominates the others. Elsewhere a read that
-//! gives the same value again is repeated, and any other effect is declined
+//! Which use comes first is known here only where one dominates the others. Elsewhere Next writes
+//! the effects again under the numbers of the earlier evaluation, as the runtime does each number
+//! once for a state expanded, and the iterations of the loops between the name and its use share
+//! them. A read that gives the same value again is repeated. Any other use is declined
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::hir::{Expr, ExprId};
 
@@ -18,6 +20,7 @@ use super::folds::free_slots;
 use super::value::Demand;
 use super::{FunctionTarget, Halt, Mode, R, Spec, St, unsupported};
 use crate::pipeline::analysis::EffectSummary;
+use crate::pipeline::core_ir::{CoreVal, EffectPhase};
 use crate::pipeline::types::DeclineReason;
 
 /// A name: the frame that binds it and its place there
@@ -113,20 +116,18 @@ impl<'a> Spec<'a> {
         if whole && let Some(kept) = self.kept_name(name, st) {
             return self.demanded(kept, d, None);
         }
-        let in_loop = self.frames.loops > frame.loops;
-        if (in_loop || self.evaluated.contains_key(&name))
-            && !self.reads_alike(name, effects, in_loop, st)
-        {
+        let Some(next) = self.next_evaluation(name, frame.loops, effects, st) else {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "a name with effects TLC may have evaluated before".into(),
             }));
-        }
-        self.evaluates(name);
+        };
         if !whole {
-            return evaluate(self, d);
+            return self.as_evaluation(name, next, st, |s| evaluate(s, d));
         }
-        let (result, reads) = self.track_primed_reads(|s| evaluate(s, Demand::Value));
+        let (result, reads) = self.track_primed_reads(|s| {
+            s.as_evaluation(name, next, st, |s| evaluate(s, Demand::Value))
+        });
         let result = result?;
         let key = NamedKey {
             frame: id,
@@ -162,28 +163,219 @@ impl<'a> Spec<'a> {
             .map(|n| n.result.clone())
     }
 
-    /// Whether evaluating `name` again gives the value TLC may have kept: it only reads, and no
+    /// How to evaluate `name`, bound inside `bound` loops, so that its effects happen where TLC
+    /// has no value for it, which a run alone may tell. None where no numbering of them does
+    fn next_evaluation(
+        &self,
+        name: NameId,
+        bound: u32,
+        effects: EffectSummary,
+        st: &St<'a>,
+    ) -> Option<Next> {
+        let now = self.frames.loops;
+        let earlier = self.evaluations.of(name);
+        let sharing = loops_between(bound, now)?;
+        if (now == bound && earlier.is_empty())
+            || self.reads_alike(earlier, effects, now > bound, st)
+        {
+            return Some(Next::Fresh { sharing: 0 });
+        }
+        if earlier
+            .iter()
+            .any(|e| !e.comparable(st, self.intermediate.is_some()))
+        {
+            return None;
+        }
+        let kept: Vec<Kept> = earlier.iter().map(|e| e.kept(st)).collect();
+        if kept.contains(&Kept::Maybe) {
+            return None;
+        }
+        let replaced = kept.iter().all(|k| *k == Kept::No);
+        let mut inside = (st.primed.iter().flatten())
+            .filter(|a| a.loops > bound)
+            .peekable();
+        if now > bound && inside.peek().is_some() {
+            // the iteration before kept a value for another assignment
+            let differs = now == bound + 1 && inside.any(|a| self.b.varies(&a.value, bound));
+            return (replaced && differs).then_some(Next::Fresh { sharing: 0 });
+        }
+        if replaced {
+            // one an iteration replaced would be missing in the next
+            let alone = now == bound || earlier.iter().all(|e| e.loops <= bound);
+            return alone.then_some(Next::Fresh { sharing });
+        }
+        let first = earlier.first()?;
+        let same = (earlier.iter().zip(&kept))
+            .all(|(e, k)| *k == Kept::Yes && e.numbers == first.numbers && e.shared_from(bound));
+        let counted = self.phase == EffectPhase::Successor;
+        let numbers = first.numbers.filter(|_| same && counted)?;
+        Some(Next::Again { sharing, numbers })
+    }
+
+    /// Runs `f` as the evaluation `next` of `name`
+    fn as_evaluation<T>(
+        &mut self,
+        name: NameId,
+        next: Next,
+        st: &St<'a>,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> R<T> {
+        let (sharing, again) = match next {
+            Next::Fresh { sharing } => (sharing, None),
+            Next::Again { sharing, numbers } => (sharing, Some(numbers)),
+        };
+        let before = self.b.last_effect();
+        if let Some(numbers) = again {
+            self.b.number_from(numbers.after);
+        }
+        let first = self.b.last_effect();
+        let outer = std::mem::replace(&mut self.sharing, self.sharing | sharing);
+        let result = f(self);
+        self.sharing = outer;
+        let numbers = Numbers {
+            after: first,
+            last: self.b.last_effect(),
+        };
+        if let Some(given) = again {
+            // a composition walks its first action from the same number each time
+            if before != given.after {
+                self.b.number_from(before);
+            }
+            if result.is_ok() && numbers != given {
+                return unsupported("a name with effects whose evaluations write different ones");
+            }
+        }
+        self.evaluations.push(
+            name,
+            Evaluation {
+                mode: st.mode,
+                primed: (st.primed.iter())
+                    .map(|a| a.as_ref().map(|a| a.value.clone()))
+                    .collect(),
+                composed: self.intermediate.is_some(),
+                loops: self.frames.loops,
+                sharing,
+                numbers: result.is_ok().then_some(numbers),
+                register_writes: self.register_writes,
+            },
+        );
+        result
+    }
+
+    /// Whether evaluating a name again gives the value TLC may have kept: it only reads, and no
     /// register changed since. Init's level depends on what evaluates it
     fn reads_alike(
         &self,
-        name: NameId,
+        earlier: &[Evaluation],
         effects: EffectSummary,
         in_loop: bool,
         st: &St<'a>,
     ) -> bool {
-        let unchanged = if in_loop {
-            !self.facts.effects.reached().writes_registers
-        } else {
-            self.evaluated.get(&name) == Some(&self.register_writes)
-        };
+        let unchanged = (!in_loop || !self.facts.effects.reached().writes_registers)
+            && (earlier.iter()).all(|e| e.register_writes == self.register_writes);
         unchanged && effects.only_reads() && st.mode != Mode::Init
     }
+}
 
-    /// Notes that a path evaluates `name` from here
-    fn evaluates(&mut self, name: NameId) {
-        let previous = self.evaluated.insert(name, self.register_writes);
-        if let Some(changes) = &mut self.changes {
-            changes.evaluated.push((name, previous));
+/// The evaluations of names with effects that may come before a point of the walk
+#[derive(Clone, Default)]
+pub(super) struct Evaluations(HashMap<NameId, Vec<Evaluation>>);
+
+impl Evaluations {
+    fn of(&self, name: NameId) -> &[Evaluation] {
+        self.0.get(&name).map_or(&[], Vec::as_slice)
+    }
+
+    fn push(&mut self, name: NameId, evaluation: Evaluation) {
+        let known = self.0.entry(name).or_default();
+        if !known.contains(&evaluation) {
+            known.push(evaluation);
         }
     }
+
+    /// Adds those of a path that ends where this one does
+    pub(super) fn join(&mut self, other: Self) {
+        for (name, evaluations) in other.0 {
+            for evaluation in evaluations {
+                self.push(name, evaluation);
+            }
+        }
+    }
+}
+
+/// An evaluation of a name that TLC may have kept the value of
+#[derive(Clone, PartialEq, Eq)]
+struct Evaluation {
+    mode: Mode,
+    /// What the successor's variables held
+    primed: Vec<Option<CoreVal>>,
+    /// Whether it read the state a composition's first action leads to
+    composed: bool,
+    /// How many run-time loops were around it
+    loops: u32,
+    /// Those whose iterations shared its effects
+    sharing: u64,
+    /// The numbers of its effects, none where it always raises
+    numbers: Option<Numbers>,
+    /// How many register writes the walk had written by its end
+    register_writes: u32,
+}
+
+/// Whether TLC reads the value an evaluation kept rather than evaluating the name again
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Yes,
+    No,
+    Maybe,
+}
+
+impl Evaluation {
+    /// Whether the states it read can be compared with `st`
+    fn comparable(&self, st: &St<'_>, composed: bool) -> bool {
+        self.mode == st.mode && !self.composed && !composed
+    }
+
+    /// TLC compares each variable the evaluation found assigned with its value now
+    fn kept(&self, st: &St<'_>) -> Kept {
+        let mut kept = Kept::Yes;
+        for (then, now) in self.primed.iter().zip(&st.primed) {
+            match (then, now.as_ref().map(|a| &a.value)) {
+                (None, _) => {}
+                (Some(_), None) => return Kept::No,
+                (Some(then), Some(now)) if then == now => {}
+                (Some(CoreVal::Static(_)), Some(CoreVal::Static(_))) => return Kept::No,
+                (Some(_), Some(_)) => kept = Kept::Maybe,
+            }
+        }
+        kept
+    }
+
+    /// Whether the iterations of every loop around it past the first `bound` shared its effects
+    fn shared_from(&self, bound: u32) -> bool {
+        loops_between(bound, self.loops.max(bound)) == Some(self.sharing)
+    }
+}
+
+/// The numbers of the effects an evaluation writes: those past `after`, to `last`
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Numbers {
+    after: u64,
+    last: u64,
+}
+
+/// How a name is evaluated at a use
+enum Next {
+    /// With effects of its own, which the loops in `sharing` do once
+    Fresh { sharing: u64 },
+    /// With the effects of an earlier evaluation, which happen only where that one did not run
+    Again { sharing: u64, numbers: Numbers },
+}
+
+/// The loops from place `first` to before `end`, as [`crate::pipeline::core_ir::Loops`] holds them
+fn loops_between(first: u32, end: u32) -> Option<u64> {
+    let below = |n: u32| match n {
+        0..64 => Some((1u64 << n) - 1),
+        _ => None,
+    };
+    Some(below(end)? & !below(first)?)
 }

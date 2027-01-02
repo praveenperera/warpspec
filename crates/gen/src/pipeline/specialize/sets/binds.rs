@@ -204,7 +204,11 @@ impl<'a> Spec<'a> {
         &mut self,
         domains: Vec<Domain>,
     ) -> (IterPlan, Vec<CoreVal>) {
-        let (bounds, members) = domains.into_iter().map(|d| self.bound(d)).unzip();
+        let (bounds, members): (Vec<PlanBound>, Vec<_>) =
+            domains.into_iter().map(|d| self.bound(d)).unzip();
+        if let [only] = bounds.as_slice() {
+            self.b.varies_in(only.elem, self.frames.loops);
+        }
         (IterPlan { bounds }, members)
     }
 

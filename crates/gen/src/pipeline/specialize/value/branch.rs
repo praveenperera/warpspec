@@ -227,8 +227,7 @@ impl<'a> Spec<'a> {
             Some(false) => return b(self),
             None => {}
         }
-        let x = self.arm(a)?;
-        let y = self.arm(b)?;
+        let (x, y) = self.either(|s| s.arm(a), |s| s.arm(b))?;
         self.join_arms(c, x, y)
     }
 

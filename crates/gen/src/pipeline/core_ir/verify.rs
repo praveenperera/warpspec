@@ -242,8 +242,11 @@ struct Verifier<'p> {
     /// The node each pure temporary binds, which a guard is read through
     defs: HashMap<TempId, CoreExpr>,
     scopes: Vec<HashSet<TempId>>,
-    /// Each successor effect in walk order, by number from 1
-    effects: Vec<NumberedEffect<'p>>,
+    /// Each successor effect in walk order, by number from 1, with how many loops tell its
+    /// occurrences apart
+    effects: Vec<(NumberedEffect<'p>, u32)>,
+    /// How many of them come before the slot being walked
+    slot_effects: usize,
     /// Whether the region is inside the search for a witness, which generates nothing
     searching: bool,
     /// Proves an operation with no check before it total on what its operands may be
@@ -267,6 +270,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
         effects: Vec::new(),
+        slot_effects: 0,
         searching: false,
         total,
     };
@@ -284,6 +288,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
     v.scoped(|v| v.action(&p.init, Region::InitBody))?;
     let mut effect_cuts = Vec::with_capacity(p.next.len());
     for slot in &p.next {
+        v.slot_effects = v.effects.len();
         v.scoped(|v| v.action(&slot.body, Region::NextBody))?;
         effect_cuts.push(v.effects.len() as u64);
     }
@@ -679,10 +684,13 @@ impl<'p> Verifier<'p> {
                 found: site.phase,
             });
         }
+        let counted = site.loops.counted();
         if let (true, Some(n)) = (site.again, site.number) {
-            let first = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+            // a search that takes one action alone does the numbers of its slots alone
+            let first = (usize::try_from(n).ok().and_then(|n| n.checked_sub(1)))
+                .filter(|first| *first >= self.slot_effects);
             return match first.and_then(|first| self.effects.get(first)) {
-                Some(first) if *first == effect => Ok(()),
+                Some(first) if *first == (effect, counted) => Ok(()),
                 Some(_) | None => Err(CoreVerifyError::RepeatedEffect(n)),
             };
         }
@@ -700,7 +708,7 @@ impl<'p> Verifier<'p> {
                     "effect number {n} past the runtime's"
                 )));
             }
-            self.effects.push(effect);
+            self.effects.push((effect, counted));
         }
         Ok(())
     }

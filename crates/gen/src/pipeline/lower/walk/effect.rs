@@ -22,7 +22,7 @@ use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Delivery, Lowering, Role, u64v};
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, LevelOf};
+use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops};
 use crate::pipeline::lower::mask::{self, Bits};
 use crate::pipeline::lower::rep::Rep;
 use crate::pipeline::lower::stop::{LR, bug, carry};
@@ -155,7 +155,7 @@ impl Ctx<'_> {
         match (site.phase, site.number) {
             (EffectPhase::Successor, Some(n)) if in_slot => {
                 let of_constraint = if self.generated { CHECK_EFFECT } else { 0 };
-                Ok([u64v(n | of_constraint), self.turn(b)?])
+                Ok([u64v(n | of_constraint), self.turn(b, site.loops)?])
             }
             (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => {
                 Ok([u64v(0), u64v(0)])
@@ -176,14 +176,18 @@ impl Ctx<'_> {
         }
     }
 
-    /// The place of this iteration among all those of the loops around it, 0 outside a loop.
-    /// Stops the walk where a word cannot number them
-    fn turn(&self, b: &mut BlockBuilder<'_, '_>) -> LR<StagedVal> {
-        let Some((outer, inner)) = self.turns.split_first() else {
+    /// The place of this iteration among all those of the loops around it that do not share the
+    /// effect, 0 outside such a loop. Stops the walk where a word cannot number them
+    fn turn(&self, b: &mut BlockBuilder<'_, '_>, loops: Loops) -> LR<StagedVal> {
+        if loops.shared != 0 && loops.around != self.loops {
+            return bug("an effect shared by loops the walk does not have");
+        }
+        let mut turns = self.turns.iter().filter(|turn| !loops.shares(turn.of));
+        let Some(outer) = turns.next() else {
             return Ok(u64v(0));
         };
         let (mut at, mut most) = (outer.at.clone(), u128::from(outer.most));
-        for turn in inner {
+        for turn in turns {
             let last = turn.last.clone();
             let size = last.clone().wrapping_add(u64v(1))?;
             most = most * (u128::from(turn.most) + 1) + u128::from(turn.most);

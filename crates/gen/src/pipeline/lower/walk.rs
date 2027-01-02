@@ -147,6 +147,8 @@ enum Walked {
 /// The iteration a walk is on in one run-time loop
 #[derive(Clone)]
 struct Turn {
+    /// The loop's place among those around the walk, which each of its domains shares
+    of: u32,
     at: StagedVal,
     /// The place of the loop's last iteration
     last: StagedVal,
@@ -273,6 +275,8 @@ pub struct Ctx<'m> {
     found: Option<Witnesses>,
     /// Where the walk is in each run-time loop around it, the outermost first
     turns: Vec<Turn>,
+    /// How many run-time loops are around it
+    loops: u32,
     pub(super) temps: HashMap<TempId, Held>,
     /// The function or sequence each unlisted domain is of, which its membership tests read
     /// instead of a list of its keys
@@ -312,6 +316,7 @@ impl<'m> Ctx<'m> {
             generated: false,
             found: None,
             turns: Vec::new(),
+            loops: 0,
             temps: HashMap::new(),
             domains: HashMap::new(),
             listed: HashMap::new(),
@@ -574,7 +579,9 @@ impl<'m> Ctx<'m> {
                         let n = n.cast(Int::U64)?;
                         b.for_range_val("copy", u64v(0), n.clone(), |b, at| {
                             let mut cx = self.clone();
+                            cx.loops += 1;
                             cx.turns.push(Turn {
+                                of: self.loops,
                                 at,
                                 last: n.wrapping_sub(u64v(1))?,
                                 most: u64::MAX,
