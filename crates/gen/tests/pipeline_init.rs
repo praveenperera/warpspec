@@ -590,7 +590,10 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
                 let InitAction::PrintT { value } = action else {
                     panic!("expected PrintT")
                 };
-                (*place, as_int(&Reader, value).unwrap())
+                (
+                    *place,
+                    as_int(&Reader, value.values().next().unwrap()).unwrap(),
+                )
             })
             .collect::<Vec<_>>(),
         [
@@ -1288,7 +1291,7 @@ Next == UNCHANGED x",
         };
         assert_eq!((*write, *print), (InitEffect::Own(at), InitEffect::Own(at)));
         assert_eq!(as_int(&Reader, value).unwrap(), expected);
-        assert_eq!(shown, value);
+        assert_eq!(shown.values().collect::<Vec<_>>(), [value]);
     }
 }
 
