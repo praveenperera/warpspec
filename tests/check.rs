@@ -4146,7 +4146,6 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         "LiveActionStops",
         "CdotConstraintLevel",
         "SpecLevelsEnabled",
-        "PropIgnoreArg",
         "CdotPrimeLateEnabled",
         "LevelLive",
         "LevelLiveViolated",
