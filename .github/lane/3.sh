@@ -1,0 +1,1 @@
+cargo test --locked --test soundness_audit --no-fail-fast -- --skip _on_rustc lazy_apply membership gen_error_class evaluation_order value_sources init_ replay_raise constraint_errors invariant stored_functions stored_sets view fingerprint startup live temporal lasso enabled property
