@@ -1840,6 +1840,39 @@ fn room_holds_only_what_creeps_on_and_matches_tlc() {
     }
 }
 
+/// Each check reads `Append(s, 1)` of a sequence already at the cap its CONSTRAINT gives it: an
+/// invariant of the initial state, and an action property on the step the CONSTRAINT prunes
+#[test]
+fn a_check_of_a_sequence_past_its_cap_matches_tlc() {
+    let cases = [
+        ("SeqCapEnabled", "SeqCapEnabled", 12, "Inv", 1),
+        ("PrunedSeqProp", "PrunedSeqProp", 13, "Prop", 2),
+        ("PrunedSeqGuard", "PrunedSeqGuardFold", 13, "PropFold", 2),
+        ("PrunedSeqGuard", "PrunedSeqGuardFork", 13, "PropFork", 2),
+        ("PrunedSeqGuard", "PrunedSeqGuardElem", 13, "PropElem", 2),
+    ];
+    for (spec, cfg, code, property, states) in cases {
+        let spec = format!("specs/regress/{spec}.tla");
+        let path = format!("specs/regress/{cfg}.cfg");
+        for backend in ["auto", "interp", "jit"] {
+            let out = run(&[
+                "check",
+                &spec,
+                &path,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{cfg} {backend}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{at}");
+            assert_eq!(v["violation"]["property"], property, "{at}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(states), "{at}");
+        }
+    }
+}
+
 #[test]
 fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     let check = |cfg: &str, backend: &str, extra: &[&str]| {

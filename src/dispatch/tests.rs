@@ -3,7 +3,8 @@ use super::policy::{AfterDecline, FallbackDecision, Policy};
 use super::*;
 use std::fs;
 use warpspec_abi::wire::claim::{
-    BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
+    BfsExit, ExpansionFault, ExpansionStop, InitExit, InitFault, InitialCheck, Occurrence,
+    Predicate, SuccessorCheck,
 };
 use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
 
@@ -110,6 +111,63 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 }
                 assert_eq!(ready.startup_prints().values(), [vec!["\"start\""]]);
             }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_overflow_on_an_initial_state_is_not_read_as_a_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Start.tla");
+    let config = spec.with_extension("cfg");
+    fs::write(
+        &spec,
+        "---- MODULE Start ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 2\n\
+         Next == x' = x\nInv == x # 2\n====\n",
+    )
+    .unwrap();
+    fs::write(&config, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    interp::startup(
+        &spec,
+        &config,
+        RunConfig::recorded(Default::default(), Default::default()),
+        |out| {
+            let StartupOutcome::Ready(ready) = out else {
+                panic!("expected search")
+            };
+            let input = ready
+                .snapshot()
+                .unwrap()
+                .compiler_input(CPU_REQUEST)
+                .unwrap();
+            let package = pipeline::compile(&input, Default::default()).unwrap();
+            let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
+            let exit = JitRun::new(&package, &request)
+                .unwrap()
+                .search_with(&Default::default())
+                .unwrap();
+            assert!(invariant_overflow(exit.claim(), &package)?.is_none());
+            let mut outcome = exit.claim().outcome().clone();
+            let SearchExit::Bfs(BfsExit::InitFailure(InitExit {
+                failure: InitFault::Check(InitialCheck::Invariant { predicate, .. }),
+                ..
+            })) = &mut outcome
+            else {
+                panic!("expected an initial invariant failure: {outcome:?}");
+            };
+            assert_eq!(*predicate, Predicate::Violated {});
+            *predicate = Predicate::EncodingOverflow { reason: None };
+            let claim = &ExitClaim::new(request, outcome).unwrap();
+            let InvariantOverflow {
+                which,
+                reason,
+                path,
+            } = invariant_overflow(claim, &package)?.unwrap_or_else(|| panic!("{claim:?}"));
+            assert_eq!((which.name.as_str(), reason), ("Inv", None));
+            assert_eq!((path.states.len(), path.steps.len()), (1, 0));
+            assert!(matches!(path.end, report::OverflowEnd::Last));
             Ok(())
         },
     )
