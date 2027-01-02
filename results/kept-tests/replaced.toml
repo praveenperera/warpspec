@@ -3354,3 +3354,51 @@ protected_by = [
     "warpspec/soundness_audit::view_symmetry_cmp::view_with_symmetry_invariants_constraints_level_and_liveness",
 ]
 reason = "Every case the shared helper held to an answer still has it; only cases that were refused changed, to answers or a clearer refusal"
+
+[[replaced]]
+test = "warpspec/check::a_checkpoint_master_saved_resumes"
+change = "deleted"
+protected_by = ["warpspec/check::a_checkpoint_master_saved_is_refused"]
+reason = "The same two saved checkpoints are in an older file format; the new test requires that each is refused by its format version, with no counts or trace"
+
+[[replaced]]
+test = "warpspec/check::a_checkpoint_from_before_the_fault_flags_resumes"
+change = "deleted"
+protected_by = ["warpspec/check::a_checkpoint_from_before_the_fault_flags_is_refused"]
+reason = "The same saved checkpoint is in an older file format; the new test requires that it is refused by its format version"
+
+[[replaced]]
+test = "warpspec-host/lib::checkpoint::tests::legacy_v1_checkpoint_without_init_recovers_seed_count"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::checkpoint::tests::v1_checkpoint_is_refused_by_version_and_v2_requires_init",
+]
+reason = "A checkpoint in the older format is now refused by its version, and one in today's format with a missing or malformed count of initial states is refused as corrupt"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::a_failure_past_the_replay_limit_stops_without_totals"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::search::tests::every_model_answers_the_same_on_any_workers_table_and_span",
+]
+reason = "The search no longer counts a failed level again, so it has no size at which it stops; the new test requires the same answer, counts and discovery order for every worker count, table and block size"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::chunks_cap_wide_entries_by_byte_budget_and_grow_first_chunk_on_demand"
+change = "deleted"
+protected_by = ["warpspec/check::a_wide_frontier_spills_within_a_byte_budget"]
+reason = "The buffer type is gone; the new test bounds the peak memory of a search with states of 3 KiB, which that buffer's limit was for"
+
+[[replaced]]
+test = "warpspec/tlc::eval_alias_names_the_alias"
+change = "deleted"
+protected_by = ["warpspec/alias::json_steps_hold_the_alias_fields_and_the_state"]
+reason = "The report of a check must name the same alias and give its fields and the state on each step; the separate command that printed only this is gone"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::words::tests::helpers_spell_each_word_and_shift"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/build_direct::wide_carrier_ops_match_a_native_reference_across_backends",
+]
+reason = "The operations on packed words are no longer written as Rust text; the new test runs and, or, not, shifts, masks, fields and conversions for 1, 2, 3, 12 and 18 words against a native reference"
