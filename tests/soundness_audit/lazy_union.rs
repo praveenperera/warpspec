@@ -2050,6 +2050,8 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let [one, two] = ["<<1, 0>>", "<<2, 0>>"];
     let written = [two, one, two];
+    let once = [two, one];
+    let sorted = [one, two];
     let untold = Some(Decline::Identity(UNTOLD_WALK));
     let direct = [
         ("Cap", format!("{TWICE} \\cap {TEST}"), &written[..], None),
@@ -2063,13 +2065,13 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
         (
             "Unsorted",
             format!("{{<<2,0>>, <<1,0>>}} \\cap {TEST}"),
-            &[two, one],
+            &once[..],
             None,
         ),
         (
             "CupCap",
             format!("({{<<2,0>>}} \\cup {{<<1,0>>, <<2,0>>}}) \\cap {TEST}"),
-            &[two, one],
+            &once[..],
             None,
         ),
         (
@@ -2081,14 +2083,14 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
         (
             "FilterCap",
             format!("{{m \\in {TWICE} : m[1] > 0}} \\cap {TEST}"),
-            &[one, two],
+            &sorted[..],
             None,
         ),
-        ("StoredCap", format!("s \\cap {TEST}"), &[one, two], None),
+        ("StoredCap", format!("s \\cap {TEST}"), &sorted[..], None),
         (
             "MapCap",
             format!("{{<<3 - i, 0>> : i \\in 1..2}} \\cap {TEST}"),
-            &[two, one],
+            &once[..],
             untold,
         ),
         (
@@ -2123,7 +2125,7 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
         (
             "Counted",
             format!("Cardinality(s') = 2 /\\ x' \\in (s' \\cap {TEST})"),
-            &[one, two],
+            &sorted[..],
             untold,
         ),
         (
