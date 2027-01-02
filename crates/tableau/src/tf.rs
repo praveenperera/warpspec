@@ -225,23 +225,6 @@ impl Tf {
         }
     }
 
-    /// The state atoms TLC's tableau reads: those outside the `<>[]x` and `[]<>x` disjuncts'
-    /// conjuncts, with x free of temporal operators, which TLC checks without a tableau on the
-    /// states it explores (`Liveness.classifyExpr`). TLC tests a tableau node against each
-    /// successor as Next generates it, which under VIEW need not be the state its view stands
-    /// for
-    pub fn tableau_atoms(&self, out: &mut BTreeSet<usize>) {
-        match self {
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
-            x if x.is_promise_free_pem() => {}
-            x => x.visit_atoms(&mut |atom| {
-                if let Atom::State(a) = atom {
-                    out.insert(a);
-                }
-            }),
-        }
-    }
-
     /// Whether TLC checks this formula without a tableau: each term of its disjunctive normal
     /// form is a conjunction of `[]<>A` and `<>[]A` for non-temporal A, which TLC turns into
     /// conditions on the cycles of the state graph itself
@@ -269,28 +252,6 @@ impl Tf {
             Tf::Bool(_) | Tf::State(..) => false,
             Tf::And(xs) | Tf::Or(xs) => xs.iter().any(Tf::has_step),
             Tf::Always(x) | Tf::Eventually(x) => x.has_step(),
-        }
-    }
-
-    /// Whether `self` (a negated formula in NNF) contains an action (`Tf::Step`) inside a
-    /// tableau conjunct, i.e. outside a top-level DNF conjunct `<>[]A` or `[]<>A` with
-    /// non-temporal `A`. TLC rejects such formulas during setup
-    /// (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`, exit 255)
-    pub fn has_illegal_step(&self) -> bool {
-        match self {
-            Tf::Bool(_) | Tf::State(..) => false,
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().any(Tf::has_illegal_step),
-            x if x.is_promise_free_pem() => false,
-            other => other.has_step(),
-        }
-    }
-
-    /// The top-level disjuncts, none for FALSE
-    pub fn disjuncts(self) -> Vec<Tf> {
-        match self {
-            Tf::Or(xs) => xs,
-            Tf::Bool(false) => Vec::new(),
-            x => vec![x],
         }
     }
 

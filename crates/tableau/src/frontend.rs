@@ -977,7 +977,7 @@ pub struct TemporalCheck {
     pub tableau_free: bool,
     /// Whether TLC warns of a stuttering counterexample of the solution it is in
     pub warns_on_stutter: bool,
-    /// State atoms its tableau reads ([`Tf::tableau_atoms`]), ascending
+    /// State atoms its tableau reads, ascending
     pub tableau_atoms: Vec<usize>,
     /// Its other state atoms, read when a state is expanded (`OrderOfSolution.checkState`)
     pub source_atoms: Vec<usize>,

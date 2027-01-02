@@ -1318,4 +1318,29 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn joined_eventualities_are_one_check_read_in_order() {
+        let ae = |f| Tf::always(Tf::eventually(f));
+        let checks = [
+            ae(Tf::State(1, true)),
+            Tf::always(Tf::State(2, true)),
+            ae(Tf::State(0, true)),
+        ];
+        let s = build_solutions(&[], &checks, &[], 3, &mut || Ok(())).unwrap();
+        assert_eq!(s.solutions.len(), 2);
+        assert_eq!(s.solutions[0].safety_checks, [1]);
+        assert_eq!(s.solutions[1].state_checks, [3]);
+        let run = |v| s.check_state(3, |k| if k == 1 { Ok(v) } else { Err(k) });
+        assert_eq!(run(true), Ok(true));
+        assert_eq!(run(false), Err(0));
+
+        let checks = [ae(Tf::State(0, true)), ae(Tf::Step(0, false))];
+        let s = build_solutions(&[], &checks, &[], 1, &mut || Ok(())).unwrap();
+        let check = s.solutions[0].action_checks[0];
+        assert_eq!(check, ActionCheck::Step(1));
+        let run = |v| s.check_action(check, |r| if r == Read::State(0) { Ok(v) } else { Err(r) });
+        assert_eq!(run(true), Ok(Some((1, true))));
+        assert_eq!(run(false), Err(Read::Step(0)));
+    }
 }

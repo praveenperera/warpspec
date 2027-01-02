@@ -280,11 +280,13 @@ impl Pem {
         self.ae_action.iter().chain(&self.ea_action)
     }
 
+    #[cfg(feature = "frontend")]
     pub fn bodies(&self) -> impl Iterator<Item = &Tf> {
         self.actions().chain(&self.ae_state)
     }
 
     /// The conjuncts again, as one formula, each body through `body`
+    #[cfg(feature = "frontend")]
     pub fn formula(&self, mut body: impl FnMut(&Tf) -> Tf) -> Tf {
         let mut parts: Vec<Tf> = self.tf.iter().cloned().map(Tf::simplified).collect();
         for b in self.ae_action.iter().chain(&self.ae_state) {
@@ -296,6 +298,7 @@ impl Pem {
         Tf::and(parts)
     }
 
+    #[cfg(feature = "frontend")]
     pub fn map(&self, f: &impl Fn(&Tf) -> Tf) -> Pem {
         let all = |xs: &[Tf]| xs.iter().map(f).collect();
         Pem {
@@ -489,6 +492,7 @@ impl Pruned {
 
 /// Whether TLC's normal form of `f` puts an action in a tableau (`classifyExpr`'s
 /// `TLC_LIVE_WRONG_FORMULA_FORMAT`)
+#[cfg(feature = "frontend")]
 pub(crate) fn illegal_step(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<bool> {
     if !f.has_step() {
         return Ok(false);
@@ -561,6 +565,7 @@ pub(crate) fn read_part(f: &Tf) -> Tf {
 }
 
 /// `OrderOfSolution.hasEmptyPEMAndBoxFreePromises` negated for the disjuncts of one solution
+#[cfg(feature = "frontend")]
 pub(crate) fn warns_on_stutter(pems: &[Pem]) -> bool {
     fn has_box(f: &Tf) -> bool {
         match f {
@@ -611,5 +616,110 @@ pub(crate) fn readable(f: &Tf) -> Tf {
         Tf::Always(x) => Tf::Always(Box::new(readable(x))),
         Tf::Eventually(x) => Tf::Eventually(Box::new(readable(x))),
         leaf => leaf.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ae(f: Tf) -> Tf {
+        Tf::always(Tf::eventually(f))
+    }
+
+    fn ea(f: Tf) -> Tf {
+        Tf::eventually(Tf::always(f))
+    }
+
+    fn s(k: usize) -> Tf {
+        Tf::State(k, true)
+    }
+
+    fn terms(f: Tf) -> Vec<Pem> {
+        pems(&Owned::of(f, 0), &mut || Ok(())).unwrap()
+    }
+
+    #[test]
+    fn a_disjunction_joins_its_eventualities_into_its_last_disjunct() {
+        let got = terms(Tf::or(vec![
+            ae(s(2)),
+            ea(s(0)),
+            ae(Tf::Step(0, true)),
+            ae(s(1)),
+        ]));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].ea_action, [s(0)]);
+        assert_eq!(
+            got[1].ae_action,
+            [Tf::Or(vec![s(2), Tf::Step(0, true), s(1)])]
+        );
+    }
+
+    #[test]
+    fn a_conjunction_varies_its_first_operand_slowest() {
+        let pair = |a, b| Tf::or(vec![ea(s(a)), ea(s(b))]);
+        let got: Vec<_> = terms(Tf::and(vec![pair(0, 1), pair(2, 3)]))
+            .into_iter()
+            .map(|p| p.ea_action)
+            .collect();
+        assert_eq!(
+            got,
+            [[s(0), s(2)], [s(0), s(3)], [s(1), s(2)], [s(1), s(3)]]
+        );
+    }
+
+    #[test]
+    fn a_lone_eventuality_inside_a_conjunction_stays_apart() {
+        // a conjunction of one disjunct keeps its operand wrapped in an LNDisj
+        let inner = Tf::and(vec![Tf::or(vec![ae(s(0)), ae(s(1))]), ea(s(2))]);
+        let got = terms(Tf::or(vec![inner, ae(s(3))]));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].ae_state, [Tf::Or(vec![s(0), s(1)])]);
+        assert_eq!(got[0].ea_action, [s(2)]);
+        assert_eq!(got[1].ae_state, [s(3)]);
+    }
+
+    #[test]
+    fn disjuncts_with_one_tableau_share_the_first_ones_group() {
+        let t = Tf::always(s(9));
+        let f = Tf::or(vec![
+            Tf::and(vec![t.clone(), ea(s(0))]),
+            ea(s(1)),
+            Tf::and(vec![t.clone(), ea(s(2))]),
+        ]);
+        let got = group(terms(f), &mut || Ok(())).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0][1].ea_action, [s(2)]);
+        assert_eq!(got[1][0].ea_action, [s(1)]);
+    }
+
+    #[test]
+    fn constants_cut_what_a_joined_body_reads() {
+        let got = terms(Tf::or(vec![
+            ae(Tf::Bool(false)),
+            ae(s(0)),
+            ae(Tf::Bool(true)),
+            ae(s(1)),
+        ]));
+        assert_eq!(read_part(&got[0].ae_state[0]), s(0));
+    }
+
+    #[test]
+    fn a_product_past_the_limit_keeps_the_bins_in_order() {
+        let spec = (0..16).map(|k| Owned::of(Tf::fairness(true, k, k), NO_ORIGIN));
+        let f = livespec(spec.collect(), vec![Owned::of(ea(s(99)), 0)]);
+        assert_eq!(pems(&f, &mut || Ok(())), Err(too_many()));
+        let got = groups(&f, &mut || Ok(())).unwrap();
+        assert_eq!(got.len(), 1);
+        let mut first = Vec::new();
+        for p in &got[0] {
+            for b in p.actions() {
+                crate::tf::push_uniq(&mut first, b.clone());
+            }
+        }
+        let mut want: Vec<Tf> = (0..16).map(|k| Tf::State(k, false)).collect();
+        want.push(s(99));
+        want.extend((0..16).rev().map(|k| Tf::Step(k, true)));
+        assert_eq!(first, want);
     }
 }
