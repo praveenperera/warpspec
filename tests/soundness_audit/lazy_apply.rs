@@ -58,12 +58,7 @@ const FAILING_ENTRY: Decline = Decline::Generation(
 fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
     for case in cases {
         let reason = match case.name {
-            "ApplyExceptOnSet"
-            | "ApplyExceptOnInterval"
-            | "FailedNestedExcept"
-            | "ApplyLazyRecordFcnKey"
-            | "NestedExceptDiscarded"
-            | "NestedExceptAtOneKey" => UNBUILT,
+            "ApplyLazyRecordFcnKey" => UNBUILT,
             "ApplyLazyMultiComparability" => Decline::RuntimeSort,
             _ => {
                 steps_follow_tlc(dir, &[case]);

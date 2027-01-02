@@ -20,6 +20,7 @@ mod compare;
 mod names;
 mod quantify;
 mod update;
+mod updated;
 
 use names::Entered;
 use warpspec_abi::FaultCause;

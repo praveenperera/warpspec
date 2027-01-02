@@ -1698,6 +1698,629 @@ Inv == {inv}
     (dir, spec, cfg)
 }
 
+/// TLC keeps what an EXCEPT changes beside a function it has not built: each update evaluates the
+/// one entry it replaces, and an application none but the entry its key reaches
+#[test]
+fn an_updated_function_is_applied_at_one_entry() {
+    models(&[
+        Model {
+            name: "UpdKey",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = 1][0] = 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdOther",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = 1][1] = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdFailing",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![2] = 1][2] = 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdReadsFailing",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = 1][2] = 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdOutside",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![5] = 1][0] = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (6, 8, 3)),
+        },
+        Model {
+            name: "UpdOutsideRead",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![5] = 1][5] = 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdAt",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![1] = @ + 1][1] = n + 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdAtZero",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = @ * 10, ![1] = @ + 5][1] = n + 5",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdTwice",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = 4, ![0] = @ + 1][0] = 5",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdLater",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = 4, ![1] = 6][0] = 4",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdNamed",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "H(n)[0] = 9",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdNamedOther",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "H(n)[1] = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdOver",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[H(n) EXCEPT ![1] = @ + 1][1] = n + 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdOverFirst",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[H(n) EXCEPT ![1] = @ + 1][0] = 9",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdListed",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[L(n) EXCEPT ![0] = 1][0] = 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdListedModel",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[L(n) EXCEPT ![a] = 1][1] = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdModel",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![a] = 1][1] = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdModelRead",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[L(n) EXCEPT ![1] = 1][a] = 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdString",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r#"[F(n) EXCEPT !["p"] = 1][1] = n"#,
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdStringRead",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r#"[F(n) EXCEPT ![1] = 1]["p"] = 1"#,
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdField",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[R(n) EXCEPT !.p = 5].p = 5",
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdFieldKey",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r#"[R(n) EXCEPT !.p = 5]["p"] = 5"#,
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdFieldFails",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[R(n) EXCEPT !.q = 5].p = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdNested",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[N(n) EXCEPT ![1] = [i \in 0..2 |-> 3 \div (1 - i)]][1][0] = 3",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdNestedOther",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[N(n) EXCEPT ![1] = [i \in 0..2 |-> 3 \div (1 - i)]][2][1] = n + 2",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdNestedAt",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[N(n) EXCEPT ![1] = [i \in 0..1 |-> @[i] * 2]][1][1] = 2 * (n + 1)",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdNestedKeep",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[N(n) EXCEPT ![1] = @][1][1] = n + 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdNestedUnread",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[N(n) EXCEPT ![1] = [i \in 1..n |-> 3 \div 0]][2][0] = (n + 2) \div 2",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdState",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![s] = 7][1] = (IF s = 1 THEN 7 ELSE n)",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (6, 6, 3)),
+        },
+        Model {
+            name: "UpdStateRead",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![1] = 7][s] >= 0",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (6, 6, 3)),
+        },
+        Model {
+            name: "UpdStateBoth",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![s] = 7][s] = 7",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (6, 6, 3)),
+        },
+        Model {
+            name: "UpdIf",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "(IF n = 1 THEN [F(n) EXCEPT ![0] = 3] ELSE F(n))[0] >= 1",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdLet",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "LET g == [F(n) EXCEPT ![0] = 3] IN g[0] = 3",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdLetTwice",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "LET g == [F(n) EXCEPT ![0] = 3] IN g[0] + g[1] = 3 + n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdTuple",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[T(n) EXCEPT ![<<0, 1>>] = 4][0, 1] = 4",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdKeyFails",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[F(n) EXCEPT ![1 \div 0] = 4][0] = 4",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdValueFails",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[F(n) EXCEPT ![0] = 1 \div 0][1] = 4",
+            inv: "TRUE",
+            cfg: "",
+            want: (255, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdValueUnmade",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[F(n) EXCEPT ![7] = 1 \div 0][1] = n",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+        Model {
+            name: "UpdEqual",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "[F(n) EXCEPT ![0] = 1] = F(n)",
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdDomain",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: "DOMAIN [F(n) EXCEPT ![0] = 1] = 0..2",
+            inv: "TRUE",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "UpdRange",
+            defs: r#"F(d) == [i \in 0..2 |-> d \div (2 - i)]
+H(d) == [F(d) EXCEPT ![0] = 9]
+L(d) == [i \in {0, 1, 2} |-> d \div (2 - i)]
+N(d) == [j \in 1..2 |-> [i \in 0..2 |-> (d + j) \div (2 - i)]]
+R(d) == [x \in {"p", "q"} |-> IF x = "p" THEN d ELSE d \div 0]
+T(d) == [<<i, j>> \in (0..1) \X {1} |-> d \div (1 - i)]"#,
+            init: "s = 0",
+            next: "s' = (s + 1) % 3",
+            test: r"[i \in 0..1 |-> n] = [[i \in 0..1 |-> 2] EXCEPT ![0] = n, ![1] = n]",
+            inv: "TRUE",
+            cfg: "",
+            want: (0, (8, 10, 4)),
+        },
+    ]);
+}
+
 /// A LET that names a parameter assigns the variable the call passes, and no other
 #[test]
 fn an_operator_assigns_through_a_name_of_its_parameter() {

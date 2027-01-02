@@ -14,6 +14,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
+use super::entries::Evaluated;
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
@@ -40,7 +41,7 @@ pub(super) struct Constructor<'a> {
     /// Whether TLC constructs it where it is applied, so that no earlier use built it
     pub anew: bool,
     /// How the definition that holds it recurses
-    plan: Option<RecursionPlan>,
+    pub plan: Option<RecursionPlan>,
     /// A recursive constructor stays lazy independently of its unfolding plan
     pub recursive: bool,
 }
@@ -227,11 +228,7 @@ impl<'a> Spec<'a> {
         if let [b] = c.binds {
             let domain = domains.pop().flatten().expect("one bound has one domain");
             self.in_domain(key.value.clone(), &domain, st, id)?;
-            let slots = if b.tuple {
-                self.bind_tuple(&key.value, b.n as usize, TupleUse::SingleFormal, id)?
-            } else {
-                vec![Bound::Val(key.clone())]
-            };
+            let slots = self.formals(b, &key, id)?;
             inner = self.push_env(&inner, slots);
         } else {
             let mut parts = Vec::with_capacity(c.binds.len());
@@ -382,6 +379,19 @@ impl<'a> Spec<'a> {
         }
         let at = self.int(i + 1)?;
         self.apply(key.clone(), at, id)
+    }
+
+    /// The names the only bound `b` of a constructor gives its `key`
+    pub(super) fn formals(
+        &mut self,
+        b: &Bind,
+        key: &Evaluated,
+        id: Option<ExprId>,
+    ) -> R<Vec<Bound<'a>>> {
+        if !b.tuple {
+            return Ok(vec![Bound::Val(key.clone())]);
+        }
+        self.bind_tuple(&key.value, b.n as usize, TupleUse::SingleFormal, id)
     }
 
     /// The names bound `b` gives the member `x`, a tuple bound's one per part
