@@ -7,7 +7,9 @@ use warpspec_value::canon::CanonValue;
 
 use super::super::effects::EffectFacts;
 use super::kinds::FuncKind;
-use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
+use super::{
+    Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, union_operands, unwrap_set,
+};
 
 /// How TLC holds a set
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -171,10 +173,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             B::Subset => lazy(LazyForm::Subset),
             B::Nat | B::IntSet | B::Real | B::Strings | B::Seq | B::Any => lazy(LazyForm::Infinite),
-            B::Union => match args {
-                [a, b] => self.union_class(a, b, frames, next),
-                _ => held(),
-            },
+            B::Union if args.len() == 2 => self.union_class(e, frames, next),
+            B::Union => held(),
             // the first operand TLC computes at once takes the other and builds a SetEnumValue
             B::Intersect => match args {
                 [a, b] => match (of(a).reduces(), of(b).reduces()) {
@@ -276,27 +276,37 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    fn union_class<F: ShapeFrames<'a>>(
+    /// The class of the union `e`
+    fn union_class<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, next: u32) -> SetClass {
+        let (first, rest) = union_operands(e);
+        let mut empty = self.is_empty_enum(first, frames, next);
+        rest.into_iter()
+            .fold(self.class(first, frames, next), |left, (_, operand)| {
+                let right = self.class(operand, frames, next);
+                // TLC's `SetEnumValue.EmptySet.cup(b)` returns `b` unchanged
+                match std::mem::take(&mut empty) {
+                    true => right,
+                    false => self.united(left, (operand, right), frames, next),
+                }
+            })
+    }
+
+    /// The class of a set of class `left` united with the value of `operand`, of class `right`
+    pub(super) fn united<F: ShapeFrames<'a>>(
         &self,
-        a: &'a Expr,
-        b: &'a Expr,
+        left: SetClass,
+        (operand, right): (&'a Expr, SetClass),
         frames: &F,
         next: u32,
     ) -> SetClass {
-        let of = |x: &'a Expr| self.class(x, frames, next);
-        // TLC's `SetEnumValue.EmptySet.cup(b)` returns `b` unchanged
-        if self.is_empty_enum(a, frames, next) {
-            return of(b);
-        }
-        let (ca, cb) = (of(a), of(b));
-        if self.is_empty_enum(b, frames, next) {
-            return match ca.reduces() {
+        if self.is_empty_enum(operand, frames, next) {
+            return match left.reduces() {
                 Some(true) => SetClass::Enumerated,
                 Some(false) => SetClass::Lazy(LazyForm::Union),
                 None => SetClass::Unknown,
             };
         }
-        match (ca, cb) {
+        match (left, right) {
             (SetClass::Enumerated, SetClass::Enumerated) => SetClass::Enumerated,
             (x, y) if x.reduces() == Some(true) && y.reduces() == Some(true) => SetClass::Reduced,
             (x, y) if x.reduces() == Some(false) || y.reduces() == Some(false) => {

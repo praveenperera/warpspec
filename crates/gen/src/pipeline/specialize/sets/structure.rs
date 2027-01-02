@@ -2,12 +2,15 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
-use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
+use warpspec_value::canon::{
+    CanonValue, Lockstep, Name, Node, Pair, RankError, RankedFields, WalkEnd, ops,
+};
 
 use super::super::value::{comparable, mixed};
 use super::super::{
     Halt, MAX_UNROLL, R, Spec, St, model_member, sorts, static_int, too_large, unsupported,
 };
+use super::filter::stmts_pure;
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{ArenaOp, CoreVal, Sort};
@@ -177,14 +180,14 @@ impl<'a> Spec<'a> {
         )
     }
 
-    /// Whether the record `x`, whose domain `have` is one of `rows`, is in the record set
-    /// `product`
+    /// Whether the record `x`, whose domain `have` is one of `rows`, is in one of the record sets
+    /// `products`, tested in order
     pub(super) fn record_rows(
         &mut self,
         x: &CoreVal,
         have: &CoreVal,
         mut rows: Vec<RankedFields<()>>,
-        product: &SetVals<'a>,
+        products: &[&SetVals<'a>],
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
@@ -192,7 +195,7 @@ impl<'a> Spec<'a> {
             return unsupported("record-set membership of a record with no form");
         };
         if rows.is_empty() {
-            return self.record_walk(x, &names, product, st, id);
+            return self.record_walks(x, &names, products, st, id);
         }
         let keys = names
             .iter()
@@ -203,44 +206,110 @@ impl<'a> Spec<'a> {
         let here = self.eq(have.clone(), CoreVal::Static(dom), id)?;
         self.cond(
             here,
-            |s| s.record_walk(x, &names, product, st, id),
-            |s| s.record_rows(x, have, rows, product, st, id),
+            |s| s.record_walks(x, &names, products, st, id),
+            |s| s.record_rows(x, have, rows, products, st, id),
         )
     }
 
-    /// Whether the record `x` with the fields `names` is in the record set `product`, tested
-    /// field by field in the names' rank order as `SetOfRcdsValue.member` does
-    pub(super) fn record_walk(
+    /// Whether the record `x` with the fields `names` is in one of the record sets `products`,
+    /// tested in order, each field by field in the names' rank order as
+    /// `SetOfRcdsValue.member` does
+    pub(super) fn record_walks(
         &mut self,
         x: &CoreVal,
         names: &RankedFields<()>,
+        products: &[&SetVals<'a>],
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        // TLC tests no field of a record with more or fewer
+        let alike: Vec<_> = (products.iter().copied())
+            .filter(|product| product.len() == names.len())
+            .collect();
+        let once = alike.len() > 1;
+        let mut fields = Vec::with_capacity(names.len());
+        for (name, ()) in names.iter() {
+            let read = match once {
+                true => match self.record_field(x, name, id) {
+                    Ok(v) => Some(v),
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                    // only the tests that reach the field stop
+                    Err(_) => None,
+                },
+                false => None,
+            };
+            fields.push((name.clone(), read));
+        }
+        let fields = ranked_fields(fields)?;
+        let no = self.bool(false);
+        alike.into_iter().try_fold(no, |found, product| {
+            self.short(false, found, |s| s.record_walk(x, &fields, product, st, id))
+        })
+    }
+
+    fn record_field(&mut self, x: &CoreVal, name: &Name, id: Option<ExprId>) -> R<CoreVal> {
+        let key = self.op(self.tree.str(name.clone()), id)?;
+        self.apply(x.clone(), CoreVal::Static(key), id)
+    }
+
+    /// Whether the record `x` is in the record set `product`, where `fields` holds the values
+    /// of the fields read already
+    fn record_walk(
+        &mut self,
+        x: &CoreVal,
+        fields: &RankedFields<Option<CoreVal>>,
         product: &SetVals<'a>,
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let walk = product.lockstep(names).map_err(|e| {
-            Halt::from(DeclineReason::UnsupportedFeature {
-                why: format!("a record-set test TLC cannot rank: {e:?}"),
-            })
-        })?;
-        match walk {
-            Lockstep::Lengths => Ok(self.bool(false)),
-            Lockstep::Walk { prefix, end } => {
-                let mut acc = self.bool(true);
-                for pair in prefix {
-                    let key = self.op(self.tree.str(pair.name.clone()), id)?;
-                    acc = self.short(true, acc, |s| {
-                        let v = s.apply(x.clone(), CoreVal::Static(key), id)?;
-                        s.member(v, pair.want, FuncKind::Unknown, st, id)
-                    })?;
-                }
-                match end {
-                    WalkEnd::Matched => Ok(acc),
-                    // the names part after every field before them held
-                    WalkEnd::NameMismatch => self.short(true, acc, |s| Ok(s.bool(false))),
+        let walk = product.lockstep(fields).map_err(unranked)?;
+        let Lockstep::Walk { prefix, end } = walk else {
+            return Ok(self.bool(false));
+        };
+        if end == WalkEnd::NameMismatch && self.cannot_fail(&prefix, st, id)? {
+            return Ok(self.bool(false));
+        }
+        let mut acc = self.bool(true);
+        for pair in prefix {
+            acc = self.short(true, acc, |s| {
+                let v = match pair.have {
+                    Some(v) => v.clone(),
+                    None => s.record_field(x, pair.name, id)?,
+                };
+                s.member(v, pair.want, FuncKind::Unknown, st, id)
+            })?;
+        }
+        match end {
+            WalkEnd::Matched => Ok(acc),
+            // the names part after every field before them held
+            WalkEnd::NameMismatch => self.short(true, acc, |s| Ok(s.bool(false))),
+        }
+    }
+
+    /// Whether the tests of `pairs`, whose fields are read already, answer without an error or
+    /// an effect, whatever they answer
+    fn cannot_fail(
+        &mut self,
+        pairs: &[Pair<'_, SetVal<'a>, Option<CoreVal>>],
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<bool> {
+        let proven = self.fold_trial(|s| {
+            for pair in pairs {
+                let Some(v) = pair.have else {
+                    return Ok(None);
+                };
+                s.open();
+                let tested = s.member(v.clone(), pair.want, FuncKind::Unknown, st, id);
+                let stmts = s.close();
+                tested?;
+                if !stmts_pure(&stmts) {
+                    return Ok(None);
                 }
             }
-        }
+            Ok(Some(()))
+        })?;
+        Ok(proven.is_some())
     }
 
     /// The field names of a record candidate in rank order
@@ -313,6 +382,13 @@ impl<'a> Spec<'a> {
             ),
         }
     }
+}
+
+/// The stop for fields TLC's walk over two records cannot rank
+pub(in crate::pipeline::specialize) fn unranked(e: RankError) -> Halt {
+    Halt::from(DeclineReason::UnsupportedFeature {
+        why: format!("fields TLC cannot rank: {e:?}"),
+    })
 }
 
 /// Field sets ranked as TLC's record product ranks them

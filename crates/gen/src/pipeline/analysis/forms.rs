@@ -35,6 +35,22 @@ pub(crate) use scope::FormScope;
 pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
 
+/// The operands of the unions written one after another as the left operand of the next, such as
+/// `a \cup b \cup c`: the first, and each later one with the union it ends. They are one step
+/// into `e`, however many they are
+fn union_operands(e: &Expr) -> (&Expr, Vec<(&Expr, &Expr)>) {
+    let mut rest = Vec::new();
+    let mut first = e;
+    while let ExprKind::Builtin(BuiltinId::Union, args) = &first.kind
+        && let [left, right] = &args[..]
+    {
+        rest.push((first, right));
+        first = left;
+    }
+    rest.reverse();
+    (first, rest)
+}
+
 /// How many names and calls a form is followed through
 const DEPTH: u32 = 32;
 
@@ -862,29 +878,34 @@ impl<'a, 'v> Forms<'a, 'v> {
                 sourced(SetForm::Product(parts))
             }
             ExprKind::Builtin(B::Union, args) if args.len() == 2 => {
+                let (first, rest) = union_operands(e);
                 // TLC's `SetEnumValue.EmptySet.cup(b)` returns `b` unchanged, while the `\cup`
                 // expression itself still attaches a replay source when evaluated freshly
-                if self.is_empty_enum(&args[0], frames, next) {
-                    return sourced(self.inspect(&args[1], effects, frames, false, next));
-                }
-                let class = self.class(e, frames, next);
-                if class.reduces() == Some(true) {
-                    return SetForm::Value {
-                        expr: e,
-                        frames: frames.clone(),
-                        class,
+                let mut empty = self.is_empty_enum(first, frames, next);
+                let mut class = self.class(first, frames, next);
+                let mut form = self.inspect(first, effects, frames, false, next);
+                for (union, operand) in rest {
+                    let right = self.class(operand, frames, next);
+                    let part = self.inspect(operand, effects, frames, false, next);
+                    if std::mem::take(&mut empty) {
+                        (class, form) = (right, part);
+                        continue;
+                    }
+                    let order = UnionOrder::of(class.reduces(), right.reduces());
+                    class = self.united(class, (operand, right), frames, next);
+                    form = match class.reduces() {
+                        Some(true) => SetForm::Value {
+                            expr: union,
+                            frames: frames.clone(),
+                            class,
+                        },
+                        reduces => SetForm::Union {
+                            order: order.filter(|_| reduces.is_some()),
+                            parts: vec![form, part],
+                        },
                     };
                 }
-                let left_red = self.class(&args[0], frames, next).reduces();
-                let right_red = self.class(&args[1], frames, next).reduces();
-                let order =
-                    UnionOrder::of(left_red, right_red).filter(|_| class.reduces().is_some());
-                let a = self.inspect(&args[0], effects, frames, false, next);
-                let b = self.inspect(&args[1], effects, frames, false, next);
-                sourced(SetForm::Union {
-                    order,
-                    parts: vec![a, b],
-                })
+                sourced(form)
             }
             ExprKind::Builtin(B::Intersect, args) if args.len() == 2 => {
                 let class = self.class(e, frames, next);

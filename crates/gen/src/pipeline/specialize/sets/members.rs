@@ -12,10 +12,10 @@ use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
     unsupported,
 };
-use super::SetVal;
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
+use super::{SetVal, SetVals};
 use crate::pipeline::analysis::{FuncKind, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan,
@@ -601,6 +601,13 @@ impl<'a> Spec<'a> {
                 self.short(true, dom_ok, |s| s.ranged(&x, keys, dom, r, st, id))
             }
             SetVal::Union(parts) => {
+                // the shape of a record decides most tests, so it is asked first
+                if let Some(products) = record_sets(parts)
+                    && let RecordNames::Any(rows) = self.record_names(&x)?
+                {
+                    let have = self.domain(x.clone(), id)?;
+                    return self.record_rows(&x, &have, rows, &products, st, id);
+                }
                 // SetCupValue.member tests its operands in order, stopping at one that holds
                 let mut ok = self.bool(false);
                 for part in parts {
@@ -707,11 +714,11 @@ impl<'a> Spec<'a> {
                     (CoreVal::Dynamic(..), _) => {}
                 }
                 match self.record_names(&x)? {
-                    RecordNames::One(names) => self.record_walk(&x, &names, product, st, id),
+                    RecordNames::One(names) => self.record_walks(&x, &names, &[product], st, id),
                     RecordNames::Any(rows) => {
                         // the domain decides which names TLC walks, and the rows' differ
                         let have = self.domain(x.clone(), id)?;
-                        self.record_rows(&x, &have, rows, product, st, id)
+                        self.record_rows(&x, &have, rows, &[product], st, id)
                     }
                     RecordNames::Unknown => {
                         unsupported("record-set membership without a known record form")
@@ -969,4 +976,17 @@ impl<'a> Spec<'a> {
             (values.iter()).all(|v| matches!(v.node(), Node::Model(m) if m.model_type().is_some()))
         })
     }
+}
+
+/// The record sets the operands `parts` of a union are, in order, where all of them are
+fn record_sets<'s, 'a>(parts: &'s [SetVal<'a>]) -> Option<Vec<&'s SetVals<'a>>> {
+    let mut products = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            SetVal::RecordSet(product) => products.push(product),
+            SetVal::Union(inner) => products.extend(record_sets(inner)?),
+            _ => return None,
+        }
+    }
+    Some(products)
 }

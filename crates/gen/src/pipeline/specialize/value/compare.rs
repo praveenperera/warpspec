@@ -3,11 +3,11 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Name, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Lockstep, Node, OpError, RankedFields, WalkEnd, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
-use super::super::sets::TupleWidth;
+use super::super::sets::{TupleWidth, ranked_fields, unranked};
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
@@ -130,9 +130,7 @@ impl<'a> Spec<'a> {
                     let name = self.ranked_name(self.input.program.names.text(*name))?;
                     fields.push((name, self.comparison(x, env, st)?));
                 }
-                // TLC compares two records in the order it first saw the field names
-                fields.sort_by(|(a, _), (b, _)| a.rank().cmp(&b.rank()));
-                return Ok(Comparison::Record(fields));
+                return ranked_fields(fields).map(Comparison::Record);
             }
             ExprKind::SetEnum(xs) if let [x] = &xs[..] => {
                 let member = self.comparison(x, env, st)?;
@@ -194,19 +192,17 @@ impl<'a> Spec<'a> {
             }
             (C::Tuple(xs), C::Tuple(ys)) if xs.len() != ys.len() => Ok(self.bool(false)),
             (C::Tuple(xs), C::Tuple(ys)) => self.equal_parts(xs.iter().zip(ys), id),
-            (C::Record(xs), C::Record(ys)) if xs.len() != ys.len() => Ok(self.bool(false)),
-            (C::Record(xs), C::Record(ys)) => {
-                let alike = (xs.iter().zip(ys))
-                    .take_while(|((m, _), (n, _))| m == n)
-                    .map(|((_, x), (_, y))| (x, y))
-                    .collect::<Vec<_>>();
-                let differs = alike.len() < xs.len();
-                let same = self.equal_parts(alike.into_iter(), id)?;
-                if differs {
-                    return self.short(true, same, |s| Ok(s.bool(false)));
+            (C::Record(xs), C::Record(ys)) => match xs.lockstep(ys).map_err(unranked)? {
+                Lockstep::Lengths => Ok(self.bool(false)),
+                Lockstep::Walk { prefix, end } => {
+                    let pairs = prefix.iter().map(|pair| (pair.want, pair.have));
+                    let same = self.equal_parts(pairs, id)?;
+                    match end {
+                        WalkEnd::Matched => Ok(same),
+                        WalkEnd::NameMismatch => self.short(true, same, |s| Ok(s.bool(false))),
+                    }
                 }
-                Ok(same)
-            }
+            },
             (C::Singleton(x), C::Singleton(y)) => self.equals(x, y, id),
             // a model value with no type of its own is unequal to any other value
             (C::Value(x), C::Tuple(_) | C::Record(_) | C::Singleton(_))
@@ -891,8 +887,7 @@ pub(in crate::pipeline::specialize) enum Comparison {
     ModuleSet(ModuleSet, Option<Box<Comparison>>),
     Value(CoreVal),
     Tuple(Vec<Comparison>),
-    /// The fields in the order TLC compares them
-    Record(Vec<(Name, Comparison)>),
+    Record(RankedFields<Comparison>),
     Singleton(Box<Comparison>),
 }
 
