@@ -872,6 +872,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             .is_some_and(|walk| walk.options.refuse_draws)
     }
 
+    /// How many temporal checks the PROPERTIES need
+    pub fn temporal_checks(&self) -> usize {
+        (self.phase.started.plan.as_ref()).map_or(0, |plan| plan.checks.len())
+    }
+
     /// Whether the run checks a PROPERTY
     pub fn checks_properties(&self) -> bool {
         let Started { props, plan, .. } = &*self.phase.started;

@@ -42,8 +42,17 @@ pub(crate) struct WarmStartupMeta {
     pub(crate) bounded_by_slots: bool,
     pub(crate) deadlock: bool,
     pub(crate) liveness: bool,
-    pub(crate) walk_actions: Option<u32>,
+    pub(crate) walk: Option<WarmWalk>,
     pub(crate) init_generated: u64,
+}
+
+/// What only random walks report or request beyond the model
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct WarmWalk {
+    /// How many actions of Next a step draws from
+    pub(crate) actions: u32,
+    /// Temporal checks made on each completed behavior
+    pub(crate) temporal_checks: usize,
 }
 
 /// A validated pre-startup warm entry together with its loaded JIT image and metadata

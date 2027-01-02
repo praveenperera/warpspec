@@ -318,3 +318,49 @@ fn run(case: Case) {
         );
     }
 }
+
+/// A repeated run answers from its saved startup, with the report of the first
+#[test]
+fn a_repeated_walk_reports_its_temporal_checks() {
+    let dir = spec(
+        "Repeated",
+        "x' = (x + 1) % 3",
+        "P == []<>(x = 0) /\\ []<>(x = 1)\nFair == WF_x(x' = (x + 1) % 3)\nSpec == x = 0 /\\ [][Next]_x /\\ Fair",
+        "",
+    );
+    let (tla, cfg) = (
+        dir.path().join("Repeated.tla"),
+        dir.path().join("Repeated.cfg"),
+    );
+    std::fs::write(
+        &cfg,
+        "SPECIFICATION Spec\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("cfg");
+    let args = [
+        "--simulate",
+        "--num-traces",
+        "5",
+        "--depth",
+        "9",
+        "--seed",
+        "3",
+    ]
+    .map(String::from);
+    let walked = |backend: &str| {
+        let (code, mut report) = check(&tla, &cfg, backend, &args);
+        assert_eq!(code, Some(0), "{backend}: {report}");
+        let walks = report["simulation"].as_object_mut().expect("simulation");
+        walks.remove("seconds");
+        walks.remove("states_per_s");
+        report["simulation"].take()
+    };
+    let interpreted = walked("interp");
+    assert!(
+        interpreted["temporal_checks"].as_u64() > Some(0),
+        "{interpreted}"
+    );
+    for run in ["jit", "jit", "auto"] {
+        assert_eq!(walked(run), interpreted, "{run}");
+    }
+}
