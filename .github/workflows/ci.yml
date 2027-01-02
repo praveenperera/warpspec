@@ -12,6 +12,8 @@
 #            warpspec's suites (four cli shards, with cache_eviction+upgrade and
 #            widen+cross_product beside them), xtask, and shards of check.rs and tlc.rs, with
 #            each test in exactly one shard
+#   failed-last runs the Linux tests that failed in the pull request's last failing run, beside
+#            the builds and without waiting for them, so a failure that remains shows first
 #   audit-plan chooses affected soundness_audit modules and worker count for PRs and merge groups
 #   soundness runs fixed regressions and, for PRs and merge groups, affected modules
 #   ci-required requires all jobs to succeed
@@ -213,6 +215,52 @@ jobs:
           else
             python3 scripts/ci_tests.py quick-pr
           fi
+
+  failed-last:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Find the tests that failed last
+        id: last
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: python3 scripts/ci_failures.py find "$HEAD_REPO" "$HEAD_REF" "$GITHUB_RUN_ID" "$RUNNER_TEMP/failed.json"
+
+      - name: Install Rust toolchain
+        if: steps.last.outputs.found == 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.last.outputs.found == 'true'
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: test-cli-ci-test
+          save-if: false
+
+      - name: Fetch the corpus and libraries the tests parse
+        if: steps.last.outputs.found == 'true'
+        run: cargo fetch-corpus
+
+      - name: Run them
+        if: steps.last.outputs.found == 'true'
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+        run: python3 scripts/ci_failures.py run "$RUNNER_TEMP/failed.json"
 
   lint:
     needs: [preflight, choose-runner]
@@ -836,7 +884,7 @@ jobs:
         run: '[ "$OUTCOME" = failure ]'
 
   ci-required:
-    needs: [preflight, choose-runner, quick-gate, lint, build-linux, test-plan, tests, tests-prebuilt, audit-plan, soundness, host, macos, windows, action]
+    needs: [preflight, choose-runner, quick-gate, failed-last, lint, build-linux, test-plan, tests, tests-prebuilt, audit-plan, soundness, host, macos, windows, action]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -845,7 +893,7 @@ jobs:
           ALLOW_FOCUSED_SKIP: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci') }}
         run: |
           if [ "$ALLOW_FOCUSED_SKIP" = "true" ]; then
-            jq -e 'length == 14 and (["preflight","choose-runner","quick-gate","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
+            jq -e 'length == 15 and (["preflight","choose-runner","quick-gate","failed-last","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
           else
-            jq -e 'length == 14 and all(.[]; .result == "success")' <<< "$RESULTS"
+            jq -e 'length == 15 and all(.[]; .result == "success")' <<< "$RESULTS"
           fi

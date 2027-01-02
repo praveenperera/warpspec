@@ -378,7 +378,7 @@ class Preflight(unittest.TestCase):
             ("needs: [preflight, choose-runner", "needs: [choose-runner"),
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
-            ("length == 14", "length == 13"),
+            ("length == 15", "length == 14"),
             ("fail-fast: false", "fail-fast: true"),
             ("--skip real_rustc", "--skip real_rustc --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),

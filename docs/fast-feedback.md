@@ -54,11 +54,21 @@ python3 scripts/ci_tests.py run soundness_audit 7/18 --full
 
 Preflight runs before the build matrices. Windows separates generator and
 cache-file tests from CLI tests. Pull requests run a Windows TLC smoke suite.
-Full runs balance six Windows TLC shards, four Linux CLI shards and 18 Linux
-audit shards using recorded durations. New cases get the suite median weight.
-The Windows estimates use four libtest workers and completion times from
-[the hosted run](https://github.com/praveenperera/warpspec/actions/runs/52996304310).
-Plan totals estimate serial work and exclude compilation and runner queues.
+Full runs balance the shards by the durations in `scripts/ci_test_timings.json`.
+New cases get the suite median weight. Plan totals estimate serial work and
+exclude compilation and runner queues.
+
+Record durations again from a finished run, naming the timings to replace, the
+libtest threads the jobs used and a pattern for their names:
+
+```sh
+python3 scripts/ci_timings.py RUN
+python3 scripts/ci_timings.py RUN check 1 'test \(check .*'
+```
+
+On a pull request, `failed-last` first runs the Linux tests that failed in the
+last failing run of the same branch. It waits for no other build, so a failure
+that remains shows early. The planned jobs still run every test they hold.
 
 A failed shard emits a GitHub annotation and job summary while other shards
 continue. Reproduce on the reported platform at the same commit. Retry only
