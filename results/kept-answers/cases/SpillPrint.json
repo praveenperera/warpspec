@@ -73,8 +73,8 @@
           "<<\"check\", 4>>",
           "<<\"expand\", 1>>",
           "<<\"check\", 3>>",
-          "<<\"expand\", 2>>",
-          "<<\"expand\", 1>>"
+          "<<\"expand\", 1>>",
+          "<<\"expand\", 2>>"
         ],
         "trace_prints": [],
         "registers": []

@@ -59,59 +59,36 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 255,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
         },
-        "trace": [
-          {
-            "x": "0"
-          },
-          {
-            "x": "2"
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

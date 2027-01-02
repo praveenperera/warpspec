@@ -47,21 +47,9 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 10,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [],
-        "back_to": null,
-        "prints": [
-          "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
-        ],
-        "trace_prints": [],
-        "registers": []
+        "message": "Evaluating assumption line 47, col 8 to line 47, col 114 of module CommunityIO failed."
       }
     },
     "simulate": {
@@ -196,47 +184,15 @@
       }
     },
     "auto_recover": {
-      "answered": {
-        "answer": {
-          "exit": 10,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": null,
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_recover": {
-      "answered": {
-        "answer": {
-          "exit": 10,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": null,
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_continue": {
