@@ -12,8 +12,8 @@ use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed
 use super::open_losses::{self, OpenLosses};
 use super::options::{self, Ran};
 use super::record::{
-    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
-    sha256,
+    Case, CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way,
+    classify, sha256,
 };
 use super::reuse::{self, MustRun, Passed, Seconds};
 use super::run::without_dir;
@@ -1456,11 +1456,16 @@ fn a_part_without_cases_is_no_check() {
     );
 }
 
-/// Each row, the panel, the lists beside them and the entries in the code agree
+/// Each row, the panel, the lists beside them and the entries in the code agree, and the models
+/// of this repository are as TLC answered them. Those of the corpus need its checkout
 #[test]
 fn check_accepts_the_record_it_ships_with() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let record = super::shipped(root).unwrap().record;
+    let record = Record::read(root).unwrap();
+    let here = |case: &Case| !case.spec.starts_with("corpus/examples");
+    assert!(record.rows.values().any(|row| here(&row.case)));
+    record.ensure_inputs(root, here).unwrap();
+    let record = super::shipped(root, record).unwrap().record;
     assert_eq!(record.rows.len(), record.panel.cases().len());
 }
 

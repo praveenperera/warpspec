@@ -75,7 +75,7 @@ pub(super) struct Row {
 }
 
 impl List {
-    fn case(&self) -> Case {
+    pub(super) fn case(&self) -> Case {
         Case {
             id: self.id.clone(),
             spec: self.spec.clone(),
