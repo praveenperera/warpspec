@@ -526,22 +526,19 @@ fn ewd998_pcal_bag_keys_settle() {
         eprintln!("skipped: corpus/examples is not checked out");
         return;
     }
-    let package = Case::repo(
+    let compiled = Case::repo(
         "corpus/examples/specifications/ewd998",
         "EWD998PCal",
         "EWD998PCal",
     )
-    .with_input(parity::CPU, |input| {
-        warpspec_gen::pipeline::compile(input, warpspec_gen::pipeline::CompileOptions::default())
-    })
+    .compile_only()
     .expect("EWD998PCal must settle and compile");
-    let lir = package.lir().expect("a verdict module");
-    let schema = &package.plan().schema;
+    let schema = &compiled.package.plan().schema;
     assert!(
         !schema.vars.is_empty(),
         "expected compiled EWD998PCal state schema"
     );
     assert!(schema.state_words > 0, "expected nonzero state words");
     assert!(schema.uses_intern, "expected interned bag arena");
-    assert!(lir.intern.is_some(), "expected LIR intern table");
+    assert!(compiled.lir().intern.is_some(), "expected LIR intern table");
 }
