@@ -91,6 +91,7 @@ enum Reference {
 }
 
 const DFID_DEPTH: &str = "8";
+const DFID_RUNS: usize = 4;
 const WALK: [&str; 6] = ["-depth", "8", "-seed", "7", "-aril", "0"];
 
 impl Mode {
@@ -206,6 +207,45 @@ struct Answer {
     /// Each state's assignments, without layout
     trace: Vec<Vec<String>>,
     printed: Vec<String>,
+    /// TLC crashed while it built the trace again, so `trace` holds only its first states
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cut_trace: bool,
+}
+
+/// TLC's answer, and what it changes from one run to the next
+#[derive(Clone, Debug)]
+struct Expected {
+    run: Run,
+    /// The lines come in another order
+    any_order: bool,
+    /// The counterexample is another of the same length
+    any_trace: bool,
+}
+
+/// Which of TLC's lines a mode shows
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lines {
+    All,
+    /// A resumed check shows what startup prints, then what follows the checkpoint
+    AfterCheckpoint,
+    /// TLC's worker walks on behind the report of a failure, for as long as that takes
+    FirstWalks,
+}
+
+impl Lines {
+    fn agree(self, tlc: &[String], got: &[String]) -> bool {
+        match self {
+            Self::All => tlc == got,
+            Self::AfterCheckpoint => {
+                let startup = tlc.iter().zip(got).take_while(|(a, b)| a == b).count();
+                (0..=startup).any(|n| tlc.ends_with(&got[n..]))
+            }
+            Self::FirstWalks => {
+                let mut left = tlc.iter();
+                got.iter().all(|line| left.any(|l| l == line))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -236,8 +276,8 @@ enum Cell {
 }
 
 impl Cell {
-    fn of(reference: &Run, run: &Run) -> Self {
-        let Run::Answered(tlc) = reference else {
+    fn of(mode: Mode, expected: &Expected, run: &Run) -> Self {
+        let Run::Answered(tlc) = &expected.run else {
             return Self::NoReference;
         };
         let got = match run {
@@ -245,14 +285,36 @@ impl Cell {
             Run::Refused(why) => return Self::Refused(why.clone()),
             Run::TimedOut => return Self::TimedOut,
         };
+        let lines = match mode {
+            Mode::Recover => Lines::AfterCheckpoint,
+            Mode::Simulate | Mode::Generate if tlc.exit != 0 => Lines::FirstWalks,
+            _ => Lines::All,
+        };
+        let sorted = |lines: &[String]| {
+            let mut lines = lines.to_vec();
+            lines.sort();
+            lines
+        };
+        let prints = if expected.any_order {
+            sorted(&tlc.printed) == sorted(&got.printed)
+        } else {
+            lines.agree(&tlc.printed, &got.printed)
+        };
+        let trace = if expected.any_trace {
+            tlc.trace.len() == got.trace.len()
+        } else if tlc.cut_trace {
+            got.trace.starts_with(&tlc.trace)
+        } else {
+            tlc.trace == got.trace
+        };
         let differs: Vec<_> = [
             ("exit", tlc.exit != got.exit),
             (
                 "counts",
                 matches!((tlc.counts, got.counts), (Some(a), Some(b)) if a != b),
             ),
-            ("trace", tlc.trace != got.trace),
-            ("prints", tlc.printed != got.printed),
+            ("trace", !trace),
+            ("prints", !prints),
         ]
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
@@ -366,6 +428,32 @@ struct Panel {
 }
 
 impl Panel {
+    /// TLC searches depth first in a random order, so several runs say what it changes
+    fn expected(&self, model: &Model, reference: Reference) -> Result<Expected> {
+        let run = self.tlc(model, reference)?;
+        let mut expected = Expected {
+            run,
+            any_order: false,
+            any_trace: false,
+        };
+        let Run::Answered(first) = &expected.run else {
+            return Ok(expected);
+        };
+        let again =
+            if reference == Reference::Deepening && first.printed.len() + first.trace.len() > 1 {
+                DFID_RUNS
+            } else {
+                0
+            };
+        for _ in 0..again {
+            if let Run::Answered(next) = self.tlc(model, reference)? {
+                expected.any_order |= next.printed != first.printed;
+                expected.any_trace |= next.trace != first.trace;
+            }
+        }
+        Ok(expected)
+    }
+
     fn tlc(&self, model: &Model, reference: Reference) -> Result<Run> {
         let dir = workspace(model)?;
         let mut cmd = Command::new("java");
@@ -494,21 +582,21 @@ fn exit_code(out: &Captured) -> Result<i32> {
 fn tool_run(out: &Captured) -> Result<Run> {
     let exit = exit_code(out)?;
     if exit == 1 {
-        return Ok(Run::Refused(last_line(&out.stderr, &out.stdout)));
+        return Ok(Run::Refused(refusal(out)));
     }
     let frames = driver::tool_output(&out.stdout)?;
     let counts = frames
         .messages
         .iter()
         .rev()
-        .find(|m| m.code == "2199")
+        .find(|m| matches!(m.code.as_str(), "2199" | "2204"))
         .map(|m| counts(&m.text))
         .transpose()?;
     let trace = frames
         .messages
         .iter()
         .filter_map(|m| match m.code.as_str() {
-            "2217" => m.text.split_once('\n').map(|(_, state)| assignments(state)),
+            "2216" | "2217" => m.text.split_once('\n').map(|(_, state)| assignments(state)),
             "2107" => m.text.split_once('\n').map(|(_, state)| assignments(state)),
             _ => None,
         })
@@ -517,8 +605,22 @@ fn tool_run(out: &Captured) -> Result<Run> {
         exit,
         counts,
         trace,
+        cut_trace: frames
+            .messages
+            .iter()
+            .any(|m| m.text.contains("java.lang.NullPointerException")),
         printed: frames.printed,
     }))
+}
+
+/// The last thing `warpspec tlc` said before it stopped, without its farewell
+fn refusal(out: &Captured) -> String {
+    const FINISHED: &str = "2186";
+    let said = driver::tool_output(&out.stdout).ok().and_then(|o| {
+        let last = o.messages.into_iter().rev().find(|m| m.code != FINISHED)?;
+        Some(last.text)
+    });
+    said.unwrap_or_else(|| last_line(&out.stderr, &out.stdout))
 }
 
 fn last_line(stderr: &str, stdout: &str) -> String {
@@ -617,6 +719,7 @@ fn report_run(out: &Captured) -> Result<Run> {
         counts,
         trace,
         printed,
+        cut_trace: false,
     }))
 }
 
@@ -676,7 +779,7 @@ fn rows(
     let references = Reference::ALL
         .into_iter()
         .filter(|r| modes.iter().any(|m| m.reference() == *r))
-        .map(|r| Ok((r, panel.tlc(model, r)?)))
+        .map(|r| Ok((r, panel.expected(model, r)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let mut old = baseline
         .map(|bin| panel.warpspec(bin, model, modes))
@@ -686,11 +789,11 @@ fn rows(
         .into_iter()
         .map(|(mode, run)| {
             let tlc = &references[&mode.reference()];
-            let judged = |run: Run| (Cell::of(tlc, &run), run);
+            let judged = |run: Run| (Cell::of(mode, tlc, &run), run);
             Row {
                 model: model.name.clone(),
                 mode,
-                tlc: tlc.clone(),
+                tlc: tlc.run.clone(),
                 baseline: old.as_mut().and_then(|o| o.remove(&mode)).map(judged),
                 candidate: judged(run),
             }
@@ -745,4 +848,27 @@ fn table(rows: &[Row], modes: &[Mode]) -> String {
         );
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mode_shows_only_the_lines_it_should() {
+        let lines = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+        let tlc = lines("sabcd");
+        for (kept, rule, got) in [
+            (true, Lines::All, "sabcd"),
+            (false, Lines::All, "sabdc"),
+            (true, Lines::AfterCheckpoint, "scd"),
+            (true, Lines::AfterCheckpoint, "cd"),
+            (false, Lines::AfterCheckpoint, "sbd"),
+            (false, Lines::AfterCheckpoint, "cb"),
+            (true, Lines::FirstWalks, "sad"),
+            (false, Lines::FirstWalks, "das"),
+        ] {
+            assert_eq!(rule.agree(&tlc, &lines(got)), kept, "{rule:?} {got}");
+        }
+    }
 }
