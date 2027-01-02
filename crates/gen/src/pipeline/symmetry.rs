@@ -53,6 +53,14 @@ pub struct Group {
     whole: OnceCell<Option<PermTable<CanonValue>>>,
 }
 
+/// The members an image table has a row for
+pub enum Walked<'a> {
+    /// Every one of the whole group
+    Whole,
+    /// Those of some factors, one factor's after another's
+    Factors(&'a [usize]),
+}
+
 /// A member of the whole group or of one factor
 #[derive(Clone, Copy)]
 struct Member<'a> {
@@ -68,7 +76,7 @@ pub struct ImageTable {
     pub images: Vec<u32>,
     pub stride: usize,
     /// None where a row holds the position each value of the universe goes to. Otherwise, for
-    /// each factor and then each value of the universe, the entry of a row of that factor's
+    /// each factor walked and then each value of the universe, the entry of a row of that factor's
     /// members that holds how far the value goes, modulo 2^32. The first entry is 0, for the
     /// values no member of the factor moves, so a row is no longer than what a factor moves
     pub slots: Option<Vec<u32>>,
@@ -153,30 +161,115 @@ impl Group {
         order.filter(|_| self.group.fits_whole()).map(|n| n - 1)
     }
 
-    /// Whether the members are all the permutations of the model values they move
-    pub fn is_symmetric(&self) -> bool {
-        let all = (1..=self.atoms.len()).try_fold(1usize, usize::checked_mul);
-        all.is_some() && all == self.group.order().as_usize()
+    /// How many independent factors the group has
+    pub fn factors(&self) -> usize {
+        self.group.factors().len()
     }
 
-    /// The number of the first member of each factor where the members of one factor follow
+    /// The model values a member of factor `f` moves
+    pub fn factor_atoms(&self, f: usize) -> &[CanonValue] {
+        self.group.factors()[f].atoms()
+    }
+
+    /// Whether the members of factor `f` are all the permutations of the model values they move
+    pub fn is_symmetric(&self, f: usize) -> bool {
+        let t = &self.group.factors()[f];
+        let all = (1..=t.atoms().len()).try_fold(1usize, usize::checked_mul);
+        all == Some(t.members().len() + 1)
+    }
+
+    /// The number of the first member of each of `factors` where the members of one follow
     /// another's, and then how many there are
-    pub fn factor_bounds(&self) -> Vec<u32> {
+    pub fn factor_bounds(&self, factors: &[usize]) -> Vec<u32> {
         let mut bounds = vec![0];
-        for t in self.group.factors() {
-            bounds.push(bounds[bounds.len() - 1] + t.members().len() as u32);
+        for &f in factors {
+            let members = self.group.factors()[f].members().len() as u32;
+            bounds.push(bounds[bounds.len() - 1] + members);
         }
         bounds
     }
 
+    /// For each model value of factor `f`, the positions in `values` of those that hold it, none
+    /// where one holds two of them. Giving the values at one value's positions to the same
+    /// places of another's exchanges the two. `f` has every permutation of its model values, and
+    /// `values` holds every image of each of its own
+    pub fn owned(
+        &self,
+        f: usize,
+        values: &[CanonValue],
+        tree: &Tree,
+    ) -> Result<Option<Vec<Vec<usize>>>, DeclineReason> {
+        let count = self.factor_atoms(f).len();
+        let start = self.starts[f];
+        let mut first = Vec::new();
+        for (i, v) in values.iter().enumerate() {
+            let mut held = HashSet::new();
+            self.held(v, &mut |at| {
+                if self.factor[at] == f {
+                    held.insert(at - start);
+                }
+            });
+            if held.len() > 1 {
+                return Ok(None);
+            }
+            if held.contains(&0) {
+                first.push(i);
+            }
+        }
+        let at: HashMap<&CanonValue, usize> = values.iter().zip(0..).collect();
+        let mut owned = Vec::with_capacity(count);
+        for a in 0..count as u32 {
+            let mut images: Vec<u32> = (0..count as u32).collect();
+            images.swap(0, a as usize);
+            let swap = Member {
+                start,
+                images: &images,
+            };
+            let mut positions = Vec::with_capacity(first.len());
+            for &i in &first {
+                match at.get(&self.image(swap, &values[i], tree)?) {
+                    Some(&j) => positions.push(j),
+                    None => return Ok(None),
+                }
+            }
+            owned.push(positions);
+        }
+        Ok(Some(owned))
+    }
+
+    /// Calls `f` with the position in `atoms` of each model value in `v` that a member moves
+    fn held(&self, v: &CanonValue, f: &mut impl FnMut(usize)) {
+        match v.node() {
+            Node::Bool(_) | Node::Int(_) | Node::Str(_) => {}
+            Node::Model(_) => {
+                if let Some(&i) = self.at.get(v) {
+                    f(i);
+                }
+            }
+            Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| self.held(x, f)),
+            Node::Rec(fs) => fs.iter().for_each(|(_, x)| self.held(x, f)),
+            Node::Fun(kv) => {
+                for (k, x) in kv.iter() {
+                    self.held(k, f);
+                    self.held(x, f);
+                }
+            }
+        }
+    }
+
     /// The permutations `canon` walks over states of `schema`: each factor in turn where no
-    /// value of the layout relates two of them, or else every member
-    pub fn canon_mode(&self, schema: &StateSchema) -> Result<CanonMode, DeclineReason> {
+    /// value of the layout relates two of them, or else every member. Only the whole group's
+    /// members permute a handle, which a state holds where `handles` is set
+    pub fn canon_mode(
+        &self,
+        schema: &StateSchema,
+        handles: bool,
+    ) -> Result<CanonMode, DeclineReason> {
         if self.group.factors().len() < 2 {
             return Ok(CanonMode::Whole);
         }
         let vars: Vec<_> = schema.vars.iter().map(|v| self.support(&v.repr)).collect();
-        if FactorSupport::product(vars.iter().copied()).is_separable() {
+        if !handles && FactorSupport::product(vars.iter().copied()).is_separable() {
             let mover = |s: &FactorSupport| match *s {
                 FactorSupport::Single(f) => Some(f),
                 FactorSupport::None | FactorSupport::Separable | FactorSupport::Coupled => None,
@@ -186,6 +279,12 @@ impl Group {
             })
         } else if self.group.fits_whole() {
             Ok(CanonMode::Whole)
+        } else if handles {
+            Err(unsupported(format!(
+                "a SYMMETRY whose group has {} permutations, too many for a state that holds a \
+                 value of no packed form",
+                self.group.order()
+            )))
         } else {
             Err(unsupported(self.group.coupled().to_string()))
         }
@@ -228,7 +327,7 @@ impl Group {
     }
 
     /// Whether `v` holds a model value some member moves, of factor `f` where one is given
-    fn touches(&self, v: &CanonValue, f: Option<usize>) -> bool {
+    pub fn touches(&self, v: &CanonValue, f: Option<usize>) -> bool {
         let in_any = |xs: &[CanonValue]| xs.iter().any(|x| self.touches(x, f));
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => false,
@@ -334,10 +433,10 @@ impl Group {
         Ok(true)
     }
 
-    /// Where each member `mode` walks sends the values of `universe`, member by member
+    /// Where each member `walked` sends the values of `universe`, member by member
     pub fn table(
         &self,
-        mode: &CanonMode,
+        walked: &Walked<'_>,
         universe: &[CanonValue],
         tree: &Tree,
     ) -> Result<ImageTable, DeclineReason> {
@@ -357,8 +456,8 @@ impl Group {
                 ))
             })
         };
-        match mode {
-            CanonMode::Whole => {
+        match walked {
+            Walked::Whole => {
                 let whole = self
                     .whole()
                     .ok_or_else(|| unsupported(self.group.coupled().to_string()))?;
@@ -382,24 +481,25 @@ impl Group {
                     slots: None,
                 })
             }
-            CanonMode::Factored { .. } => {
-                let factors = self.group.factors();
-                let moved: Vec<Vec<usize>> = (0..factors.len())
-                    .map(|f| {
+            Walked::Factors(factors) => {
+                let moved: Vec<Vec<usize>> = factors
+                    .iter()
+                    .map(|&f| {
                         let moved = |&i: &usize| self.touches(&universe[i], Some(f));
                         (0..universe.len()).filter(moved).collect()
                     })
                     .collect();
                 let stride = 1 + moved.iter().map(Vec::len).max().unwrap_or(0);
-                let members: usize = factors.iter().map(|t| t.members().len()).sum();
+                let tables = factors.iter().map(|&f| (f, &self.group.factors()[f]));
+                let members: usize = tables.clone().map(|(_, t)| t.members().len()).sum();
                 if members.saturating_mul(stride) > MAX_FACTOR_TABLE {
                     return Err(too_large());
                 }
                 let mut images = Vec::with_capacity(members * stride);
                 let mut slots = vec![0; factors.len() * universe.len()];
-                for (f, t) in factors.iter().enumerate() {
-                    for (&i, slot) in moved[f].iter().zip(1..) {
-                        slots[f * universe.len() + i] = slot;
+                for (n, (f, t)) in tables.enumerate() {
+                    for (&i, slot) in moved[n].iter().zip(1..) {
+                        slots[n * universe.len() + i] = slot;
                     }
                     for m in t.members() {
                         let m = Member {
@@ -408,7 +508,7 @@ impl Group {
                         };
                         let end = images.len() + stride;
                         images.push(0);
-                        for &i in &moved[f] {
+                        for &i in &moved[n] {
                             images.push(image(m, &universe[i])?.wrapping_sub(i as u32));
                         }
                         images.resize(end, 0);
@@ -429,27 +529,27 @@ impl Group {
         universe: &[CanonValue],
         tree: &Tree,
     ) -> Result<Vec<u32>, DeclineReason> {
-        Ok(self.table(&CanonMode::Whole, universe, tree)?.images)
+        Ok(self.table(&Walked::Whole, universe, tree)?.images)
     }
 
     /// The table of each member's inverse: which value of the universe it sends to each
-    /// position. `table` is one of this group's
-    pub fn inverse(&self, table: &ImageTable) -> ImageTable {
+    /// position. `table` is [`Self::table`]'s for `walked`
+    pub fn inverse(&self, walked: &Walked<'_>, table: &ImageTable) -> ImageTable {
         let mut images = vec![0; table.images.len()];
         let stride = table.stride.max(1);
         let rows = table.images.chunks_exact(stride);
         let rows = rows.zip(images.chunks_exact_mut(stride));
-        match &table.slots {
-            None => {
+        match (walked, &table.slots) {
+            (Walked::Whole, _) | (_, None) => {
                 for (row, inverse) in rows {
                     for (&to, from) in row.iter().zip(0..) {
                         inverse[to as usize] = from;
                     }
                 }
             }
-            Some(slots) => {
-                let bounds = self.factor_bounds();
-                let universe = slots.len() / self.group.factors().len();
+            (Walked::Factors(factors), Some(slots)) => {
+                let bounds = self.factor_bounds(factors);
+                let universe = slots.len() / factors.len().max(1);
                 let mut f = 0;
                 for (k, (row, inverse)) in rows.enumerate() {
                     while k >= bounds[f + 1] as usize {

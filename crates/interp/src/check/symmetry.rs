@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId};
 use warpspec_sema::symmetry::{FactorSupport, PermTable, SymmetryGroup, is_permutation};
 use warpspec_tlc_value::RuntimeClass;
 
@@ -691,9 +691,7 @@ pub(crate) fn permutations<'a>(m: &Machine<'a>, op: &'a OpDef) -> R<Permutations
             moves.collect::<R<Vec<_>>>()?
         }
     };
-    let closed = SymmetryGroup::generated(members, Atom::rank, || m.past_deadline());
-    let group = closed.map_err(|e| Fault::unsupported(e.to_string()))?;
-    Ok(Permutations::new(group))
+    Ok(Permutations::new(closed(m, members)?))
 }
 
 /// The atoms of a member's domain, with their images
@@ -723,6 +721,25 @@ fn moves(m: &Machine<'_>, p: &Value) -> R<Moves> {
     Ok(pairs)
 }
 
+/// The group `generators` generate
+fn closed(m: &Machine<'_>, generators: Vec<Moves>) -> R<SymmetryGroup<Atom>> {
+    let group = SymmetryGroup::generated(generators, Atom::rank, || m.past_deadline());
+    group.map_err(|e| Fault::unsupported(e.to_string()))
+}
+
+/// Why the SYMMETRY that `op` defines stops the check, where startup could not evaluate `part`,
+/// one of the definitions its union is written through, and the group is too large whatever
+/// `part` holds. TLC would list every permutation
+pub(crate) fn too_large(m: &Machine<'_>, op: OpId, part: OpId) -> Option<Fault> {
+    let mut named = vec![op];
+    let body = &m.prog.hir.ops[op].body;
+    union_parts(m, body, &mut named, &mut Vec::new());
+    if !named.contains(&part) {
+        return None;
+    }
+    closed(m, too_many_to_list(m, body).ok()??).err()
+}
+
 /// The most members of a set whose permutations [`MAX_GROUP`] allows
 const MAX_PERMUTED: usize = 8;
 
@@ -732,7 +749,7 @@ const MAX_PERMUTED: usize = 8;
 /// permutation the set has
 fn too_many_to_list<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Option<Vec<Moves>>> {
     let mut parts = Vec::new();
-    union_parts(m, e, &mut parts);
+    union_parts(m, e, &mut Vec::new(), &mut parts);
     let uses = OnceCell::new();
     let mut permuted = Vec::with_capacity(parts.len());
     for part in &parts {
@@ -775,20 +792,24 @@ fn too_many_to_list<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Option<Vec<Moves>>> {
     Ok(Some(generators))
 }
 
-/// The expressions `e` is the union of, through the definitions it names
-fn union_parts<'a>(m: &Machine<'a>, e: &'a Expr, parts: &mut Vec<&'a Expr>) {
+/// Adds to `parts` the expressions `e` is the union of, through the definitions it names, which
+/// go to `named`
+fn union_parts<'a>(m: &Machine<'a>, e: &'a Expr, named: &mut Vec<OpId>, parts: &mut Vec<&'a Expr>) {
     match &e.kind {
         ExprKind::Builtin(BuiltinId::Union, sides) => {
-            sides.iter().for_each(|x| union_parts(m, x, parts));
-        }
-        ExprKind::Call(op, args) if args.is_empty() => {
-            let op = &m.prog.hir.ops[*op];
-            match op.recursive {
-                true => parts.push(e),
-                false => union_parts(m, &op.body, parts),
+            for side in sides {
+                union_parts(m, side, named, parts);
             }
         }
-        ExprKind::Label(x) => union_parts(m, x, parts),
+        ExprKind::Call(op, args) if args.is_empty() => {
+            let def = &m.prog.hir.ops[*op];
+            if def.recursive {
+                return parts.push(e);
+            }
+            named.push(*op);
+            union_parts(m, &def.body, named, parts);
+        }
+        ExprKind::Label(x) => union_parts(m, x, named, parts),
         _ => parts.push(e),
     }
 }

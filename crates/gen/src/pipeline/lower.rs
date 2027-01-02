@@ -245,10 +245,9 @@ fn prepare_layout(
         symmetry,
         core.registers(),
     )?;
-    let symmetry_mode = match symmetry {
-        Some(group) => Some(symmetry::check_layout(layout, group, &input.startup.tree)?),
-        None => None,
-    };
+    if let Some(group) = symmetry {
+        symmetry::check_layout(layout, group, &input.startup.tree)?;
+    }
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
@@ -256,6 +255,10 @@ fn prepare_layout(
         fields.push(field);
         var_reps.push(rep);
     }
+    let symmetry_mode = match symmetry {
+        Some(group) => Some(symmetry::canon_mode(layout, group, &var_reps, &u)?),
+        None => None,
+    };
     Ok(Prepared {
         u,
         fields,

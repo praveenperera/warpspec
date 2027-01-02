@@ -2,10 +2,9 @@
 
 use std::collections::HashMap;
 
-use super::{
-    CANON, Field, Group, Leaf, Lowering, ModuleBuilder, Tree, V, read_leaf, same_scalar_encoding,
-    u64v, words_ty, write_leaf,
-};
+use super::sorted::same_encoding;
+use super::{CANON, Field, Group, Lowering, ModuleBuilder, Tree, V, u64v, words_ty};
+use warpspec_lir::build::state::{Leaf, read as read_leaf, write as write_leaf};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal};
 use warpspec_lir::ir::Pass;
 use warpspec_value::canon::CanonValue;
@@ -104,7 +103,7 @@ impl Payload {
             else {
                 return None;
             };
-            if !same_scalar_encoding(field, &elems[0]) {
+            if !same_encoding(field, &elems[0]) {
                 return None;
             }
             bits += leaf.width();
@@ -534,7 +533,7 @@ impl<'a> Permutation<'a, '_> {
                     elems: ys,
                 },
             ) => {
-                if xs.len() != ys.len() || !same_scalar_encoding(xs.first()?, ys.first()?) {
+                if xs.len() != ys.len() || !same_encoding(xs.first()?, ys.first()?) {
                     return None;
                 }
                 let from_payload = Payload::of(xs)?;
@@ -568,11 +567,11 @@ impl<'a> Permutation<'a, '_> {
             ) if universe == other => {
                 self.add_bitset(leaves, dests, universe)?;
             }
-            _ if same_scalar_encoding(from, to) => {
-                let Some(src) = super::single_scalar_leaf(from)? else {
+            _ if same_encoding(from, to) => {
+                let Some(src) = single_scalar_leaf(from)? else {
                     return Some(());
                 };
-                let dest = super::single_scalar_leaf(to)??;
+                let dest = single_scalar_leaf(to)??;
                 let rename = match from {
                     Field::Enum { .. } => match self.rename(from)? {
                         EnumRename::Identity => None,
@@ -711,5 +710,22 @@ mod tests {
         assert!(totally_ordered(&[a1.clone(), a2.clone(), u.clone()], &tree));
         assert!(!totally_ordered(&[a1, u.clone(), b1], &tree));
         assert!(!totally_ordered(&[one, u, s], &tree));
+    }
+}
+
+/// The scalar leaf holding a field when it packs into a single word slice whose raw code
+/// uniquely identifies its value, or `Some(None)` when the field has a single possible value
+fn single_scalar_leaf(field: &Field) -> Option<Option<Leaf>> {
+    match field {
+        Field::Bool(leaf) => Some(Some(*leaf)),
+        Field::Int { leaf, .. } | Field::Enum { leaf, .. } => Some(*leaf),
+        Field::Handle(_)
+        | Field::BitSet { .. }
+        | Field::Tuple(_)
+        | Field::Record(_)
+        | Field::Fun { .. }
+        | Field::Map { .. }
+        | Field::Seq { .. }
+        | Field::Sparse { .. } => None,
     }
 }

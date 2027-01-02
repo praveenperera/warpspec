@@ -23,7 +23,7 @@ use warpspec_value::error::TlcException;
 use crate::check::PrintPhase;
 use crate::check::{
     CheckError, InitialAction, Permutations, SpecError, Stop, UnderSymmetry, Verdict, permutations,
-    stop,
+    stop, too_large,
 };
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
@@ -236,6 +236,12 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     && f.is_refusal()
                     && *on_refusal == DefinitionRefusal::Stops
                 {
+                    let mut steps = prog.plan.scheduled().into_iter().flatten();
+                    let symmetry = steps.find_map(|s| match s.step {
+                        StartupStep::Symmetry(r) => Some(r.op),
+                        _ => None,
+                    });
+                    let f = symmetry.and_then(|op| too_large(m, op, d.op)).unwrap_or(f);
                     return Err(stop(f).into());
                 }
             }

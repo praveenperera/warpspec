@@ -19,8 +19,9 @@
 //! and runs on a GPU
 
 mod packed;
+mod sorted;
 
-use warpspec_lir::build::state::{Leaf, read as read_leaf, write as write_leaf};
+use sorted::Columns;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ConstRef, ModuleBuilder, StagedArg, StagedLocal, StagedVal as V,
 };
@@ -34,7 +35,7 @@ use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::words_ty;
-use crate::pipeline::symmetry::{CanonMode, Group, ImageTable};
+use crate::pipeline::symmetry::{CanonMode, Group, ImageTable, Walked};
 use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The function that gives a state's least image
@@ -54,9 +55,8 @@ const SLOTS: &str = "SLOTS";
 const FACTORS: &str = "SYMMETRY_FACTORS";
 
 /// Declines a layout that holds a value and not each of its images under `group`, since an
-/// image outside its layout would be stored as another value, and gives the permutations
-/// [`canon`] walks over states of it
-pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<CanonMode> {
+/// image outside its layout would be stored as another value
+pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> LR<()> {
     for v in &layout.schema.vars {
         if !closed(&v.repr, group, tree)? {
             return Err(Stop::Decline(DeclineReason::LayoutLimit {
@@ -68,7 +68,18 @@ pub(super) fn check_layout(layout: &LayoutPlan, group: &Group, tree: &Tree) -> L
             }));
         }
     }
-    Ok(group.canon_mode(&layout.schema)?)
+    Ok(())
+}
+
+/// The permutations [`canon`] walks over the states of `layout`, whose variables load into `reps`
+pub(super) fn canon_mode(
+    layout: &LayoutPlan,
+    group: &Group,
+    reps: &[Rep],
+    u: &Universes,
+) -> LR<CanonMode> {
+    let handles = reps.iter().any(|r| holds_handle(r, u));
+    Ok(group.canon_mode(&layout.schema, handles)?)
 }
 
 fn closed(r: &VarRepr, group: &Group, tree: &Tree) -> LR<bool> {
@@ -172,104 +183,6 @@ fn holds_handle(rep: &Rep, u: &Universes) -> bool {
     }
 }
 
-/// The scalar leaf holding a field when it packs into a single word slice whose raw code
-/// uniquely identifies its value, or `Some(None)` when the field has a single possible value
-fn single_scalar_leaf(field: &Field) -> Option<Option<Leaf>> {
-    match field {
-        Field::Bool(leaf) => Some(Some(*leaf)),
-        Field::Int { leaf, .. } | Field::Enum { leaf, .. } => Some(*leaf),
-        Field::Handle(_)
-        | Field::BitSet { .. }
-        | Field::Tuple(_)
-        | Field::Record(_)
-        | Field::Fun { .. }
-        | Field::Map { .. }
-        | Field::Seq { .. }
-        | Field::Sparse { .. } => None,
-    }
-}
-
-/// Whether two scalar slots encode values identically, so swapping their raw leaf codes
-/// permutes their TLA+ values without changing any value's meaning
-fn same_scalar_encoding(a: &Field, b: &Field) -> bool {
-    match (a, b) {
-        (Field::Bool(la), Field::Bool(lb)) => la.width() == lb.width(),
-        (
-            Field::Int {
-                leaf: la,
-                min: mina,
-                max: maxa,
-            },
-            Field::Int {
-                leaf: lb,
-                min: minb,
-                max: maxb,
-            },
-        ) => mina == minb && maxa == maxb && la.map(Leaf::width) == lb.map(Leaf::width),
-        (
-            Field::Enum {
-                leaf: la,
-                values: va,
-            },
-            Field::Enum {
-                leaf: lb,
-                values: vb,
-            },
-        ) => la.map(Leaf::width) == lb.map(Leaf::width) && va.all().eq(vb.all()),
-        _ => false,
-    }
-}
-
-/// When `canon` is only used to key orbits (no VIEW and no arena handle whose TLC order could
-/// fail), a single moving total-domain function on model keys with a non-model single-leaf
-/// range under the full symmetric group on its moved keys is canonicalized by sorting those
-/// leaves directly without iterating over the group
-fn full_symmetric_fun_leaves(
-    l: &Lowering<'_>,
-    group: &Group,
-    moving: &[usize],
-) -> Option<Vec<Leaf>> {
-    if l.view.is_some() || moving.len() != 1 {
-        return None;
-    }
-    let var = moving[0];
-    let rep = &l.var_reps[var];
-    if holds_handle(rep, l.u) {
-        return None;
-    }
-    let Rep::Fun(Keys::Scalar(Kind::Model), elem) = rep else {
-        return None;
-    };
-    if holds_model(elem, l.u) {
-        return None;
-    }
-    let Field::Fun { keys, range } = &l.fields[var] else {
-        return None;
-    };
-    let moved_atoms = group.atoms();
-    if !(2..=12).contains(&moved_atoms.len()) || !group.is_symmetric() {
-        return None;
-    }
-    let mut leaves = Vec::with_capacity(moved_atoms.len());
-    let mut first_slot: Option<&Field> = None;
-    let mut matched = 0usize;
-    for (key, slot) in keys.iter().zip(range) {
-        if moved_atoms.contains(key) {
-            matched += 1;
-            let leaf = single_scalar_leaf(slot)?;
-            match first_slot {
-                None => first_slot = Some(slot),
-                Some(first) if !same_scalar_encoding(first, slot) => return None,
-                Some(_) => {}
-            }
-            if let Some(leaf) = leaf {
-                leaves.push(leaf);
-            }
-        }
-    }
-    (matched == moved_atoms.len()).then_some(leaves)
-}
-
 /// Whether `v` is a fixed-domain model-keyed function whose domain is closed under `group`
 /// and whose range values never move under `group`
 fn is_fixed_model_fun(l: &Lowering<'_>, group: &Group, var: usize) -> bool {
@@ -341,161 +254,171 @@ pub(super) fn canon(
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
-    if matches!(mode, CanonMode::Factored { .. })
-        && moving.iter().any(|&i| holds_handle(&l.var_reps[i], l.u))
+    // any state of an orbit can key it, but a VIEW is of the least image, and a factor is walked
+    // or sorted alone only where no value relates it to another
+    let apart = l.view.is_none()
+        && match mode {
+            CanonMode::Factored { .. } => true,
+            CanonMode::Whole => group.factors() == 1,
+        };
+    let (mut sorted, mut left) = (Vec::new(), Vec::new());
+    for f in 0..group.factors() {
+        let columns = match apart {
+            true => Columns::of(l, group, &moving, f)?,
+            false => None,
+        };
+        match columns {
+            Some(columns) => sorted.push(columns),
+            None => left.push(f),
+        }
+    }
+    if !left.is_empty()
+        && let Some(result) = packed::emit(out, l, group, &moving, words)
     {
-        return bug("a handle, which may relate any two factors, in a state taken by factors");
-    }
-    if let Some(leaves) = full_symmetric_fun_leaves(l, group, &moving) {
-        return carry(|_| {
-            out.func(CANON, words_ty(words), false, |f| {
-                let s = f.param("s", words_ty(words), Pass::Ref)?;
-                let mut b = f.body();
-                if leaves.len() < 2 {
-                    return b.ret(s.get());
-                }
-                let mut vals = Vec::with_capacity(leaves.len());
-                for (i, &leaf) in leaves.iter().enumerate() {
-                    let v = read_leaf(s.get(), leaf)?;
-                    vals.push(b.let_val(&format!("slot{i}"), v)?);
-                }
-                // branchless insertion sorting network over the packed leaf codes
-                for i in 1..vals.len() {
-                    for j in (0..i).rev() {
-                        let a = b.let_val("a", vals[j].get())?;
-                        let c = vals[j + 1].get();
-                        let ordered = b.share("ord", a.get().le(c.clone())?)?;
-                        let lo = V::select(ordered.clone(), a.get(), c.clone())?;
-                        let hi = V::select(ordered, c, a.get())?;
-                        b.assign_local(&vals[j], lo)?;
-                        b.assign_local(&vals[j + 1], hi)?;
-                    }
-                }
-                let t = b.let_val("t", s.get())?;
-                for (&leaf, val) in leaves.iter().zip(&vals) {
-                    write_leaf(&mut b, t.place(), leaf, val.get())?;
-                }
-                b.ret(t.get())
-            })
-        });
-    }
-    if let Some(result) = packed::emit(out, l, group, &moving, words) {
         return Ok(result?);
     }
-    let images = if moving.is_empty() {
-        None
-    } else {
-        let mut listed = Vec::new();
-        for &i in &moving {
-            universes(&l.var_reps[i], l.u, &mut listed);
-        }
-        let mut positions = Vec::with_capacity(listed.len());
-        for id in listed {
-            let values = match id {
-                Positions::Mask(id) => l.u.universe(id).values(),
-                Positions::Keys(c) => l.u.keys(Keys::Compound(c)),
-            };
-            let name = format!("{IMAGES}_{}", positions.len());
-            let table = group.table(mode, values, l.tree)?;
-            if let (Positions::Keys(_), None) = (id, &table.slots) {
-                let mut seen = vec![false; values.len()];
-                for row in table.images.chunks_exact(values.len()) {
-                    seen.fill(false);
-                    for &j in row {
-                        if std::mem::replace(&mut seen[j as usize], true) {
-                            return bug("a SYMMETRY image repeats a function key");
-                        }
-                    }
-                }
-            }
-            positions.push((id, Lookup::add(out, &name, &table, values.len())?));
-        }
-        let models = l.u.values(Kind::Model);
-        // a symbol's rank is its model value's, or follows every one of them for a string
-        let atoms = match l.u.values(Kind::Symbol) {
-            [] => models,
-            symbols => symbols,
-        };
-        let table = group.table(mode, atoms, l.tree)?;
-        let inverse = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
-            let inverse = group.inverse(&group.table(mode, models, l.tree)?);
-            Some(Lookup::add(out, INV_IMAGES, &inverse, models.len())?)
-        } else {
-            None
-        };
-        Some(Images {
-            l,
-            table: Lookup::add(out, IMAGES, &table, atoms.len())?,
-            inverse,
-            models: models.len() as u64,
-            positions,
-        })
-    };
-    let factors = match mode {
-        CanonMode::Factored { mover } if images.is_some() => {
-            Some((mover, out.add_u32_table(FACTORS, &group.factor_bounds())?))
-        }
-        CanonMode::Factored { .. } | CanonMode::Whole => None,
-    };
+    let walk = Walk::of(out, l, group, mode, &moving, &left)?;
     carry(|held| {
         out.func(CANON, words_ty(words), false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            let Some(images) = &images else {
-                return b.ret(s.get());
-            };
-            let mut vars = Vec::with_capacity(moving.len());
-            for &i in &moving {
-                let value = held.hold(l.fields[i].read(&mut b, &s.get(), &l.var_reps[i], l.u))?;
-                let own = b.let_val(&format!("own{i}"), value)?;
-                let least = b.let_val(&format!("least{i}"), own.get())?;
-                vars.push(Moving {
-                    var: i,
-                    rep: &l.var_reps[i],
-                    fixed_model_fun: is_fixed_model_fun(l, group, i),
-                    factor: factors.as_ref().and_then(|(mover, _)| mover[i]),
-                    own,
-                    least,
-                });
-            }
-            match &factors {
-                None => {
-                    let members = group.whole_len().unwrap_or(0);
-                    b.for_range_val("member", u64v(0), u64v(members as u64), |b, k| {
-                        let m = Member {
-                            number: k,
-                            factor: u64v(0),
-                        };
-                        held.hold(images.keep_least(b, &vars, &m))
-                    })?;
-                }
-                Some((_, bounds)) => {
-                    let count = group.factor_bounds().len() as u64 - 1;
-                    b.for_range_val("factor", u64v(0), u64v(count), |b, f| {
-                        let bound = |f: V| bounds.val().index(f)?.cast(Int::U64);
-                        let first = b.share("first", bound(f.clone())?)?;
-                        let end = b.share("end", bound(f.clone().wrapping_add(u64v(1))?)?)?;
-                        b.for_range_val("member", first, end, |b, k| {
-                            let m = Member {
-                                number: k,
-                                factor: f.clone(),
-                            };
-                            held.hold(images.keep_least(b, &vars, &m))
-                        })?;
-                        for v in &vars {
-                            b.assign_local(&v.own, v.least.get())?;
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
             let t = b.let_val("t", s.get())?;
-            for v in &vars {
-                held.hold(l.fields[v.var].store(&mut b, &t.place(), v.least.get(), v.rep, l.u))?;
+            if let Some(walk) = &walk {
+                held.hold(walk.emit(&mut b, &t))?;
+            }
+            for columns in &sorted {
+                columns.sort(&mut b, &t)?;
             }
             b.ret(t.get())
         })
     })
+}
+
+/// The walk over the members of a group, or of some of its factors, for the least image
+struct Walk<'a> {
+    images: Images<'a>,
+    /// The variables a member walked may move
+    moving: Vec<usize>,
+    /// For each of them, the one factor whose members move it, by its place among those walked,
+    /// none where more than one may or the whole group is walked
+    only: Vec<Option<usize>>,
+    /// Whether each is a function [`is_fixed_model_fun`] tells
+    fixed: Vec<bool>,
+    /// The number of the first member of each factor and how many factors there are, none
+    /// where the whole group is walked
+    factors: Option<(ConstRef, usize)>,
+    /// How many members the whole group has
+    members: usize,
+}
+
+impl<'a> Walk<'a> {
+    /// The walk over `left`, the factors that are not sorted, or over the whole group where
+    /// `mode` takes it whole. None where no member walked moves a variable of `moving`
+    fn of(
+        out: &mut ModuleBuilder,
+        l: &'a Lowering<'a>,
+        group: &Group,
+        mode: &CanonMode,
+        moving: &[usize],
+        left: &[usize],
+    ) -> LR<Option<Self>> {
+        if left.is_empty() {
+            return Ok(None);
+        }
+        let (walked, moving, only) = match mode {
+            CanonMode::Whole => (Walked::Whole, moving.to_vec(), vec![None; moving.len()]),
+            CanonMode::Factored { mover } => {
+                let (mut kept, mut only) = (Vec::new(), Vec::new());
+                for &i in moving {
+                    let place = mover[i].map(|f| left.iter().position(|&x| x == f));
+                    // what a sorted factor alone moves is left to the sort
+                    if place != Some(None) {
+                        kept.push(i);
+                        only.push(place.flatten());
+                    }
+                }
+                (Walked::Factors(left), kept, only)
+            }
+        };
+        if moving.is_empty() {
+            return Ok(None);
+        }
+        if matches!(walked, Walked::Factors(_))
+            && moving.iter().any(|&i| holds_handle(&l.var_reps[i], l.u))
+        {
+            return bug(
+                "a handle, which only members of the whole group permute, in a state taken by \
+                 factors",
+            );
+        }
+        let images = Images::of(out, l, group, &walked, &moving)?;
+        let factors = match walked {
+            Walked::Whole => None,
+            Walked::Factors(left) => Some((
+                out.add_u32_table(FACTORS, &group.factor_bounds(left))?,
+                left.len(),
+            )),
+        };
+        let fixed = moving.iter().map(|&i| is_fixed_model_fun(l, group, i));
+        Ok(Some(Self {
+            images,
+            fixed: fixed.collect(),
+            moving,
+            only,
+            factors,
+            members: group.whole_len().unwrap_or(0),
+        }))
+    }
+
+    /// Stores the least image of the state `t` in it
+    fn emit(&self, b: &mut BlockBuilder<'_, '_>, t: &StagedLocal) -> LR<()> {
+        let l = self.images.l;
+        let mut vars = Vec::with_capacity(self.moving.len());
+        for (n, &i) in self.moving.iter().enumerate() {
+            let value = l.fields[i].read(b, &t.get(), &l.var_reps[i], l.u)?;
+            let own = b.let_val(&format!("own{i}"), value)?;
+            let least = b.let_val(&format!("least{i}"), own.get())?;
+            vars.push(Moving {
+                var: i,
+                rep: &l.var_reps[i],
+                fixed_model_fun: self.fixed[n],
+                factor: self.only[n],
+                own,
+                least,
+            });
+        }
+        carry(|held| match &self.factors {
+            None => b.for_range_val("member", u64v(0), u64v(self.members as u64), |b, k| {
+                let m = Member {
+                    number: k,
+                    factor: u64v(0),
+                };
+                held.hold(self.images.keep_least(b, &vars, &m))
+            }),
+            Some((bounds, count)) => {
+                b.for_range_val("factor", u64v(0), u64v(*count as u64), |b, f| {
+                    let bound = |f: V| bounds.val().index(f)?.cast(Int::U64);
+                    let first = b.share("first", bound(f.clone())?)?;
+                    let end = b.share("end", bound(f.clone().wrapping_add(u64v(1))?)?)?;
+                    b.for_range_val("member", first, end, |b, k| {
+                        let m = Member {
+                            number: k,
+                            factor: f.clone(),
+                        };
+                        held.hold(self.images.keep_least(b, &vars, &m))
+                    })?;
+                    for v in &vars {
+                        b.assign_local(&v.own, v.least.get())?;
+                    }
+                    Ok(())
+                })
+            }
+        })?;
+        for v in &vars {
+            l.fields[v.var].store(b, &t.place(), v.least.get(), v.rep, l.u)?;
+        }
+        Ok(())
+    }
 }
 
 /// The least image of the state at `s`, for a function emitted after [`canon`]
@@ -538,7 +461,62 @@ struct Images<'a> {
     positions: Vec<(Positions, Lookup)>,
 }
 
-impl Images<'_> {
+impl<'a> Images<'a> {
+    /// The tables of the members `walked`, for the variables `moving`
+    fn of(
+        out: &mut ModuleBuilder,
+        l: &'a Lowering<'a>,
+        group: &Group,
+        walked: &Walked<'_>,
+        moving: &[usize],
+    ) -> LR<Self> {
+        let mut listed = Vec::new();
+        for &i in moving {
+            universes(&l.var_reps[i], l.u, &mut listed);
+        }
+        let mut positions = Vec::with_capacity(listed.len());
+        for id in listed {
+            let values = match id {
+                Positions::Mask(id) => l.u.universe(id).values(),
+                Positions::Keys(c) => l.u.keys(Keys::Compound(c)),
+            };
+            let name = format!("{IMAGES}_{}", positions.len());
+            let table = group.table(walked, values, l.tree)?;
+            if let (Positions::Keys(_), None) = (id, &table.slots) {
+                let mut seen = vec![false; values.len()];
+                for row in table.images.chunks_exact(values.len()) {
+                    seen.fill(false);
+                    for &j in row {
+                        if std::mem::replace(&mut seen[j as usize], true) {
+                            return bug("a SYMMETRY image repeats a function key");
+                        }
+                    }
+                }
+            }
+            positions.push((id, Lookup::add(out, &name, &table, values.len())?));
+        }
+        let models = l.u.values(Kind::Model);
+        // a symbol's rank is its model value's, or follows every one of them for a string
+        let atoms = match l.u.values(Kind::Symbol) {
+            [] => models,
+            symbols => symbols,
+        };
+        let table = group.table(walked, atoms, l.tree)?;
+        let inverse = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
+            let inverse = group.inverse(walked, &group.table(walked, models, l.tree)?);
+            Some(Lookup::add(out, INV_IMAGES, &inverse, models.len())?)
+        } else {
+            None
+        };
+        Ok(Self {
+            l,
+            table: Lookup::add(out, IMAGES, &table, atoms.len())?,
+            inverse,
+            models: models.len() as u64,
+            positions,
+        })
+    }
+
     fn positions(&self, id: Positions) -> LR<&Lookup> {
         let Some((_, table)) = self.positions.iter().find(|(held, _)| *held == id) else {
             return bug("a moving universe without a table of images");
