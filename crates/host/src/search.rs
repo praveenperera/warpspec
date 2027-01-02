@@ -23,6 +23,7 @@ mod unreduced;
 mod visited;
 
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
@@ -60,6 +61,8 @@ pub(crate) struct Discoveries<P: Spec> {
     pub(crate) encoding: Option<EncodingOrigin>,
     /// Only a search that reached the expansion pool measured worker participation
     pub(crate) dispatch: Option<Dispatch>,
+    /// How long the search took, from its first initial state on
+    pub(crate) elapsed: Duration,
     pub(crate) tally: Tally,
     states: Discovered<P>,
 }
@@ -132,6 +135,7 @@ impl<P: Spec> Discoveries<P> {
             checkpoint: None,
             encoding: None,
             dispatch: None,
+            elapsed: Duration::ZERO,
             tally: Tally::default(),
         })
     }
@@ -188,7 +192,9 @@ pub(crate) fn run_sized<P: Spec>(
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
     };
-    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes)?;
+    let searching = Instant::now();
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, searching)?;
+    seen.elapsed = searching.elapsed();
     seen.index = Some(table.summary());
     Ok(exit)
 }
@@ -203,6 +209,7 @@ fn begin<P: Spec>(
     evidence: InitEvidence,
     route: Option<Route>,
     sizes: Option<Sizes>,
+    searching: Instant,
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
@@ -213,7 +220,7 @@ fn begin<P: Spec>(
             storage.table == crate::StorageTable::Wide,
         )?;
     }
-    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
+    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume(searching));
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
         return Ok(why.into_stop(Progress::BeforeInit));

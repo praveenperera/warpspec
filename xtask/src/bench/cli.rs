@@ -286,8 +286,8 @@ pub struct CliRun {
     pub inputs_hit: Option<bool>,
     /// Everything before the search started: parsing, generating and compiling the model
     pub compile: Duration,
-    /// `run_s`, the compiled run itself. `search_s` is no common clock: since v0.5 it starts
-    /// before the model is compiled
+    /// `run_s`, the compiled run itself, with the trace and the checks after the search, which
+    /// `search_s` leaves out
     pub search: Duration,
     /// The whole process
     pub wall: Duration,

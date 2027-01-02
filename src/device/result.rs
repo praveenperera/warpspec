@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::DerefMut;
+use std::time::{Duration, Instant};
 
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{ClosingTotals, InitPrefix, WorkerStop};
@@ -50,6 +51,8 @@ pub struct DeviceExit {
     pub(crate) device: Option<String>,
     claim: ExitClaim,
     progress: Option<LevelProgress>,
+    /// How long the run built or loaded its kernels before the search
+    pub(crate) build: Duration,
 }
 
 impl DeviceExit {
@@ -59,7 +62,13 @@ impl DeviceExit {
             device: Some(device),
             claim,
             progress: None,
+            build: Duration::ZERO,
         }
+    }
+
+    /// The same exit of a run that took `build` to build or load its kernels
+    pub(super) fn built_in(self, build: Duration) -> Self {
+        Self { build, ..self }
     }
 
     /// The canonical claim
@@ -614,6 +623,7 @@ where
         }
         Err(e) => return Err(DeviceStop::of_search(e)),
     };
+    let mut searched = Duration::try_from_secs_f64(outcome.seconds).unwrap_or_default();
     let mut exit = match outcome.end(request.meta()).map_err(DeviceStop::of_search)? {
         PlainEnd::EmptyInit => {
             let totals = InitPrefix {
@@ -647,10 +657,13 @@ where
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             }
             let pass = if meta.live() {
-                pass(GraphSize {
+                let checking = Instant::now();
+                let end = pass(GraphSize {
                     states: totals.distinct,
                     edges: outcome.totals.gen_in.saturating_sub(kept),
-                })?
+                })?;
+                searched += checking.elapsed();
+                end
             } else {
                 PassEnd::Holds
             };
@@ -721,6 +734,7 @@ where
         }
     }?;
     exit.device = Some(outcome.device);
+    exit.claim = exit.claim.with_elapsed(searched);
     Ok(exit)
 }
 
@@ -761,6 +775,7 @@ fn finished(
         device: None,
         claim,
         progress: None,
+        build: Duration::ZERO,
     })
 }
 
@@ -782,6 +797,7 @@ fn stopped(
         device: None,
         claim,
         progress: partial,
+        build: Duration::ZERO,
     })
 }
 
@@ -918,6 +934,7 @@ where
         device: None,
         claim,
         progress: None,
+        build: Duration::ZERO,
     })
 }
 
@@ -1224,6 +1241,7 @@ fn ordered(
         device: None,
         claim,
         progress: None,
+        build: Duration::ZERO,
     })
 }
 

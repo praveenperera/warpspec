@@ -368,7 +368,7 @@ impl WireReplay {
                 widest_level,
                 workers: None,
                 dispatch: claim.dispatch(),
-                seconds: 0.,
+                seconds: claim.seconds(),
             },
             ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,
             ClosingTotals::Unavailable => {

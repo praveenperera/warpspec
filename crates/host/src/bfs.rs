@@ -3,7 +3,6 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use color_eyre::eyre::{Report, Result, bail, eyre};
 use serde_json::{Value, json};
@@ -172,11 +171,10 @@ impl CpuBfs<'_> {
     /// Searches the model, checking `properties`
     fn search<P: Spec>(&self, storage: &Storage, properties: Properties) -> Result<Value> {
         P::ordered_support()?;
-        let start = Instant::now();
         let mut seen = Discoveries::<P>::new(storage)?;
         seen.checkpoint = Session::open::<P>(self.ck, self.args.deadlock::<P>(), self.args.fp128)?;
         let claim = answer::<P>(&mut seen, self.args, storage, properties)?;
-        let secs = start.elapsed().as_secs_f64();
+        let secs = seen.elapsed.as_secs_f64();
         let index = seen.index.ok_or_else(|| eyre!("checker error: a search with no index"))?;
         let tally = seen.tally;
         let done = |at: WorkerStop, depth: u64| {
@@ -192,7 +190,7 @@ impl CpuBfs<'_> {
         };
         let reported = |mut out: Value, paused: bool| {
             if let Some(ck) = &seen.checkpoint {
-                ck.summary(index).attach(&mut out, paused);
+                ck.summary(index, seen.elapsed).attach(&mut out, paused);
             }
             out
         };

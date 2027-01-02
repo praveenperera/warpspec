@@ -938,8 +938,10 @@ impl Session {
         }))
     }
 
-    /// The checkpoint to resume from, once
-    pub(crate) fn take_resume(&mut self) -> Option<Loaded> {
+    /// The checkpoint to resume from, once, for the search that began at `searching`, whose
+    /// clock the saves and the report read
+    pub(crate) fn take_resume(&mut self, searching: Instant) -> Option<Loaded> {
+        self.started = searching;
         self.resume.take()
     }
 
@@ -1054,14 +1056,15 @@ impl Session {
         self.committed.map(|c| c.seq).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
-    /// The checkpointing report of a search that ended with its visited set in `index`
-    pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
+    /// The checkpointing report of a search that took `elapsed` and ended with its visited set
+    /// in `index`
+    pub(crate) fn summary(&self, index: VisitedIndex, elapsed: Duration) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
             depth: self.committed.map(|c| c.depth), mode: Some(mode(index).into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
-            seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
+            seconds_total: Some(self.prior_s + elapsed.as_secs_f64()),
         }
     }
 }
@@ -1387,7 +1390,7 @@ mod tests {
 
         write_manifest(&id);
         let mut sess = Session::open::<P>(&args, true, false).expect("open checkpoint").expect("active");
-        let loaded = sess.take_resume().expect("resume");
+        let loaded = sess.take_resume(Instant::now()).expect("resume");
         assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 1));
         drop(sess);
 

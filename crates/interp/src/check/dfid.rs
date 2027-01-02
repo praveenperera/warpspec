@@ -107,6 +107,7 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
         generated: counts.generated,
         distinct: counts.distinct,
         dispatch: claim.dispatch(),
+        seconds: claim.seconds(),
         depth,
         ..Stats::default()
     })

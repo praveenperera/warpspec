@@ -448,6 +448,7 @@ fn on_device(
         ));
     };
     output.ran(Path::Device(target, name), started);
+    output.spent_building(exit.build);
     Ok(exit.into_claim())
 }
 

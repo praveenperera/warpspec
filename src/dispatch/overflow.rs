@@ -268,6 +268,6 @@ pub(super) fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         widest_level: widest,
         workers: None,
         dispatch: claim.dispatch(),
-        seconds: 0.0,
+        seconds: claim.seconds(),
     })
 }

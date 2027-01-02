@@ -134,7 +134,6 @@ pub(super) fn try_run(
     let Ok(exit) = exit else {
         return fallthrough(output);
     };
-    let elapsed = started.elapsed().as_secs_f64();
     let mut evidence = report::SearchEvidence {
         handles: jit.model.layout.uses_intern(),
         ..Default::default()
@@ -144,6 +143,7 @@ pub(super) fn try_run(
         evidence.liveness = exit.liveness().cloned();
     }
     let (claim, registers, seen_states) = exit.into_parts();
+    let seconds = claim.seconds();
     if !matches!(registers, Registers::Unchanged {}) {
         return fallthrough(output);
     }
@@ -179,7 +179,7 @@ pub(super) fn try_run(
                 widest_level: 0,
                 workers: None,
                 dispatch: claim.dispatch(),
-                seconds: elapsed,
+                seconds,
             };
             build_report(&warm, stats, None)
         }
@@ -201,8 +201,8 @@ pub(super) fn try_run(
             } else {
                 sim_exit.stats.total_depth as f64 / sim_exit.stats.completed_walks as f64
             };
-            let states_per_s = if elapsed > 0.0 {
-                sim_exit.stats.generated as f64 / elapsed
+            let states_per_s = if seconds > 0.0 {
+                sim_exit.stats.generated as f64 / seconds
             } else {
                 0.0
             };
@@ -214,7 +214,7 @@ pub(super) fn try_run(
                 max_depth_reached: sim_exit.stats.max_depth_reached,
                 mean_depth,
                 failing_trace: None,
-                seconds: elapsed,
+                seconds,
                 states_per_s,
             };
             let stats = Stats {
@@ -222,7 +222,7 @@ pub(super) fn try_run(
                     generated: sim_exit.stats.initial,
                     distinct: sim_exit.stats.initial,
                 }),
-                seconds: elapsed,
+                seconds,
                 ..Default::default()
             };
             let simulation = Simulation {

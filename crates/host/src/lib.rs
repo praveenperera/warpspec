@@ -888,7 +888,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 4;
+pub const HOST_VERSION: u64 = 5;
 
 /// An invariant raised during a compiled walk. Only replay can establish the error class.
 #[derive(Debug, PartialEq, Eq)]

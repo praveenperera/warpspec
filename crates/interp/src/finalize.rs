@@ -1890,7 +1890,7 @@ pub(crate) fn search_counts(m: &Machine<'_>, stats: &Stats) -> SearchCounts {
         queue: stats.queue,
         diameter: reporting_diameter(m.search.diameter.get().unwrap_or(1)),
         initial: stats.init.map_or(stats.generated, |i| i.generated),
-        duration: stats.seconds.max(0.0) as u64,
+        duration: m.began.elapsed().as_secs(),
     }
 }
 
@@ -1956,7 +1956,7 @@ pub(crate) fn finish_walk(
         distinct: 0,
         diameter: 0,
         queue: 0,
-        duration: walk.stats.seconds as u64,
+        duration: m.began.elapsed().as_secs(),
     };
     f.begin(m);
     // the simulator checks its initial states as the breadth-first search does, and reads the

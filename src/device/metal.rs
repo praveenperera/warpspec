@@ -49,6 +49,8 @@ fn admit(request: &DeviceRequest<'_>, sealed: Option<&RunnableGpu>) -> Result<()
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod available {
+    use std::time::{Duration, Instant};
+
     use warpspec_metal::Model;
     use warpspec_metal::live::{self, TableFull, TooLarge};
     use warpspec_metal::runtime::ArchiveUse;
@@ -95,13 +97,16 @@ mod available {
         }
         let searched = warpspec_metal::bfs::search(model, opts);
         let archive = searched.as_ref().ok().map(|s| s.archive);
+        let build = searched.as_ref().map_or(0.0, |s| s.compile_s);
+        let build = Duration::try_from_secs_f64(build).unwrap_or_default();
         let search = searched.map(|s| s.plain);
         let exit = settle_with(
             request,
             search,
             || Tracer::open(model, MAX_RUN).map(Box::new),
             |size| properties(model, size, opts),
-        );
+        )
+        .map(|exit| exit.built_in(build));
         MetalRun { exit, archive }
     }
 
@@ -121,12 +126,15 @@ mod available {
     /// only for a failing one
     pub fn walk(request: &WalkRequest<'_>, model: &Model) -> Result<DeviceExit, DeviceStop> {
         admit(request.device(), model.sealed())?;
+        let building = Instant::now();
         let mut sim = Simulator::open(model, request.rule()).map_err(DeviceStop::of_search)?;
+        let build = building.elapsed();
         settle_walks(request, &mut sim, || {
             Tracer::open(model, MAX_RUN)
                 .map(Box::new)
                 .map_err(DeviceStop::of_search)
         })
+        .map(|exit| exit.built_in(build))
     }
 }
 

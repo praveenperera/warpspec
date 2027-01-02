@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -1809,6 +1809,9 @@ struct Record {
     version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<Dispatch>,
+    /// How long the search took
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nanoseconds: Option<u64>,
     #[serde(deserialize_with = "object")]
     request: Request,
     #[serde(deserialize_with = "object")]
@@ -1827,6 +1830,19 @@ impl ExitClaim {
         self.0.dispatch
     }
 
+    /// Attach how long the search took, by its own clock: no compilation, startup or table
+    /// allocation. Every engine that searches measures it once, here, and every report reads it
+    pub fn with_elapsed(mut self, elapsed: core::time::Duration) -> Self {
+        self.0.nanoseconds = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        self
+    }
+
+    /// Seconds the search took, 0 for a claim no search made
+    pub fn seconds(&self) -> f64 {
+        let taken = self.0.nanoseconds.unwrap_or(0);
+        core::time::Duration::from_nanos(taken).as_secs_f64()
+    }
+
     /// Admits native evidence under the same rules as JSON
     pub fn new(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
         let (totals, index) = admission::admit(&request, &outcome)?;
@@ -1834,6 +1850,7 @@ impl ExitClaim {
             Record {
                 version: VERSION,
                 dispatch: None,
+                nanoseconds: None,
                 request,
                 outcome,
             },
@@ -1865,6 +1882,7 @@ impl ExitClaim {
         }
         let mut claim = Self::new(record.request, record.outcome)?;
         claim.0.dispatch = record.dispatch;
+        claim.0.nanoseconds = record.nanoseconds;
         Ok(claim)
     }
     /// Claimed history for model replay

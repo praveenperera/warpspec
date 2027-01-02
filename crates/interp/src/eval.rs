@@ -73,6 +73,9 @@ pub(crate) struct Machine<'p> {
     pub prog: &'p Program,
     /// What the machine may do outside its evaluation, fixed when it is made
     pub(crate) authority: crate::capability::Authority<'p>,
+    /// When the run began, which its time limit and TLC's `TLCGet("duration")` count from. How
+    /// long the search took is the search's own measurement (`Stats::seconds`)
+    pub(crate) began: std::time::Instant,
     pub(crate) actions: std::cell::OnceCell<Vec<crate::action::split::Planned<'p>>>,
     /// The constraints startup kept, read through [`Machine::constraints`]
     pub(crate) constraints:
@@ -132,6 +135,7 @@ impl<'p> Machine<'p> {
         Machine {
             prog,
             authority,
+            began: std::time::Instant::now(),
             actions: Default::default(),
             constraints: Default::default(),
             limits: EvalLimits {

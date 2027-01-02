@@ -213,6 +213,19 @@ For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one beha
 
 `backend` and `cpu_backend` identify the search that ran. Both are null if the check ended before search. `notes` records the requested backend and any fallback reason. A stopped check keeps startup prints exactly once, even on a runner fault, but no final totals or verdict. An encoding overflow can include the path and partial counts in `compiled_bfs`. A full table keeps prints up to the stop. If a postcondition caused the stop, `postcondition` describes that check. A false postcondition after an invariant violation does not replace the invariant or its trace.
 
+The times are in seconds, and each part has one field:
+
+| Field | What it measures |
+| --- | --- |
+| `stats.seconds` | The search alone, from its first initial state to its answer, with its check of the temporal properties. `distinct_per_s` and `generated_per_s` divide by it, as `simulation.states_per_s` divides by `simulation.seconds`. It is the same on a cold and a warm cache |
+| `timings.search_s` | The same number, or 0 when the check stopped without an answer |
+| `timings.generate_s` | Compiling the spec to a model, 0 when the cache had the model or the interpreter answered |
+| `timings.build_s` | Compiling the model to machine code or GPU kernels, 0 when the cache had the code or the interpreter answered |
+| `timings.run_s` | The engine that answered, from its start to the report: the search, the trace and the checks after it |
+| `timings.total_s` | The whole check |
+
+After `--recover`, `checkpoint.seconds_total` adds the time the search took before the checkpoint to `stats.seconds`. `TLCGet("duration")` counts whole seconds from the start of the run, so it includes `ASSUME`s and compilation.
+
 When `cache` is present and not null, `cache.hit` tells you whether the check reused compiled code. `cache.inputs_hit` is always false, even when the check skipped startup.
 
 A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue, the rate and the engine that searches: `[interpreter]`, `[Cranelift JIT]` or `[rustc runner]`. The clock starts at the search's first count, so it leaves out compiling the model. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports. A GPU search reports its counts only when it ends.

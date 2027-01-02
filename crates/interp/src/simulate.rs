@@ -171,13 +171,12 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<SimReport, Stop> {
-    let start = Instant::now();
     let cutoff = crate::value::Cutoff {
-        deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
+        deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
-    let r = run_inner(&m, prog, sim, start);
+    let r = run_inner(&m, prog, sim);
     let found = crate::check::settle_result(&m, &limits, r)?;
     Ok(SimReport {
         verdict: found.verdict,
@@ -199,18 +198,13 @@ struct SimResult {
     notes: Vec<String>,
 }
 
-fn run_inner<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    sim: &SimOptions,
-    start: Instant,
-) -> Result<SimResult, Stop> {
+fn run_inner<'a>(m: &Machine<'a>, prog: &'a Program, sim: &SimOptions) -> Result<SimResult, Stop> {
     let mut notes = prog.notes.clone();
     let (verdict, stats, trace) = match run_startup(m, StartupMode::RandomWalk, &mut notes)? {
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
         Begun::Searching(started) => {
             let mut files = Vec::new();
-            let found = search(m, *started, sim, WalkKind::Simulate, start, &mut files)?;
+            let found = search(m, *started, sim, WalkKind::Simulate, &mut files)?;
             for file in files {
                 m.authority
                     .output_file(&file.path)
@@ -239,10 +233,9 @@ pub(crate) fn search<'a>(
     started: Started<'a>,
     sim: &SimOptions,
     kind: WalkKind,
-    start: Instant,
     files: &mut Vec<crate::HeldWrite>,
 ) -> Result<WalkResult, Stop> {
-    walk::walk(m, started, sim, kind, start, files, None)
+    walk::walk(m, started, sim, kind, files, None)
 }
 
 fn rate(n: u64, secs: f64) -> f64 {
@@ -291,7 +284,7 @@ mod tests {
             workers: 1,
             per_worker: None,
         };
-        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        let report = run_inner(&m, &prog, &sim).unwrap();
         assert_eq!(report.verdict, Verdict::Passed);
         assert_eq!(report.stats.traces_completed, 512);
         assert_eq!(report.stats.states_generated, 2049);
@@ -333,7 +326,7 @@ mod tests {
             workers: 1,
             per_worker: None,
         };
-        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        let report = run_inner(&m, &prog, &sim).unwrap();
         assert_eq!(report.verdict, Verdict::Passed);
         assert_eq!(report.stats.traces_completed, 64);
         // one initial state, then three steps in each behavior

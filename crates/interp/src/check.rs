@@ -153,7 +153,6 @@ fn run_with<'a, F: FnMut(Progress)>(
     notes: &mut Vec<String>,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
 ) -> Result<(Found, Option<Finalized>), Stop> {
-    let start = Instant::now();
     let finalizers = match prog.finalizes {
         true => Finalizers::of(prog),
         false => None,
@@ -185,7 +184,6 @@ fn run_with<'a, F: FnMut(Progress)>(
         prog,
         started,
         limits,
-        start,
         progress,
         TraceRequest {
             finalizing,

@@ -142,11 +142,11 @@
       "type": "object",
       "required": ["generate_s", "build_s", "run_s", "search_s", "total_s"],
       "properties": {
-        "generate_s": { "$ref": "#/$defs/seconds" },
-        "build_s": { "$ref": "#/$defs/seconds" },
-        "run_s": { "$ref": "#/$defs/seconds" },
-        "search_s": { "$ref": "#/$defs/seconds" },
-        "total_s": { "$ref": "#/$defs/seconds" }
+        "generate_s": { "$ref": "#/$defs/seconds", "description": "Compiling the spec to a model, 0 when the cache had the model or the interpreter answered" },
+        "build_s": { "$ref": "#/$defs/seconds", "description": "Compiling the model to machine code or GPU kernels, 0 when the cache had the code or the interpreter answered" },
+        "run_s": { "$ref": "#/$defs/seconds", "description": "The engine that answered, from its start to the report: the search, the trace and the checks after it" },
+        "search_s": { "$ref": "#/$defs/seconds", "description": "The search alone, the same number as the `seconds` of `stats` or `simulation`; 0 when the check stopped without an answer" },
+        "total_s": { "$ref": "#/$defs/seconds", "description": "The whole check" }
       }
     },
     "checkpoint": {
@@ -392,7 +392,7 @@
         },
         "queue": { "$ref": "#/$defs/count", "description": "States left on the BFS queue when the search ended" },
         "widest_level": { "$ref": "#/$defs/count" },
-        "seconds": { "$ref": "#/$defs/seconds" },
+        "seconds": { "$ref": "#/$defs/seconds", "description": "The search alone, its check of the temporal properties included: no startup, compilation or trace. Both rates divide by it" },
         "distinct_per_s": { "$ref": "#/$defs/rate" },
         "generated_per_s": { "$ref": "#/$defs/rate" },
         "dfid": {
@@ -439,7 +439,7 @@
         "max_depth_reached": { "$ref": "#/$defs/count" },
         "mean_depth": { "type": "number", "minimum": 0 },
         "failing_trace": { "type": ["integer", "null"], "minimum": 0 },
-        "seconds": { "$ref": "#/$defs/seconds" },
+        "seconds": { "$ref": "#/$defs/seconds", "description": "The walks alone: no startup, compilation or trace. `states_per_s` divides by it" },
         "states_per_s": { "$ref": "#/$defs/rate" }
       },
       "dependentRequired": {
@@ -696,7 +696,7 @@
         "mode": { "type": "string" },
         "recovered_from": { "type": ["string", "null"] },
         "recovered_depth": { "type": ["integer", "null"], "minimum": 0 },
-        "seconds_total": { "$ref": "#/$defs/seconds" }
+        "seconds_total": { "$ref": "#/$defs/seconds", "description": "The search's time in this run and in the runs its checkpoint came from" }
       }
     },
     "found": {

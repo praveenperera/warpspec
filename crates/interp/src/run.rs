@@ -186,7 +186,6 @@ pub struct ReferenceMachine<'run, P: Phase, C: RunGrant> {
     m: Box<Machine<'run>>,
     prog: &'run Program,
     limits: Limits,
-    start: Instant,
     output: Arc<StartupOutput>,
     phase: P,
     grant: PhantomData<C>,
@@ -468,9 +467,8 @@ fn begin<'run, C: RunGrant, T>(
     walk: Option<crate::WalkPlan>,
     run: impl FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
-    let start = Instant::now();
     let cutoff = Cutoff {
-        deadline: Cell::new(limits.max_elapsed.map(|d| start + d)),
+        deadline: Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, host.authority(), cutoff, limits.memory, stack);
@@ -515,7 +513,6 @@ fn begin<'run, C: RunGrant, T>(
         m: Box::new(m),
         prog,
         limits,
-        start,
         output,
         phase: Ready {
             started,
@@ -590,7 +587,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, |words| {
+        let evidence = crate::simulate::Evidence::decode(exit, claim.seconds(), |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
@@ -616,15 +613,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             m,
             &self.limits,
             match evidence {
-                Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
-                None => crate::simulate::search(
-                    m,
-                    *self.phase.started,
-                    sim,
-                    context.kind,
-                    self.start,
-                    &mut files,
-                ),
+                Some(evidence) => evidence.verify(m, *self.phase.started, plan),
+                None => {
+                    crate::simulate::search(m, *self.phase.started, sim, context.kind, &mut files)
+                }
             },
         )?;
         context.completed =
@@ -899,7 +891,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 prog,
                 started,
                 self.limits.clone(),
-                self.start,
                 |_, _| progress,
             )
         };
@@ -927,14 +918,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
-                let mut stats = stats.install(&self.m);
+                let stats = stats.install(&self.m);
                 if let Some(regs) = lookups.registers {
                     *self.m.registers.values.borrow_mut() = regs;
                 }
                 if let SeenInput::Supplied(seen) = lookups.seen {
                     *self.m.seen_states.borrow_mut() = seen;
                 }
-                stats.seconds = self.start.elapsed().as_secs_f64();
                 Ok(Some((
                     (
                         Verdict::Passed,
@@ -1002,7 +992,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             m: self.m,
             prog: self.prog,
             limits: self.limits,
-            start: self.start,
             output: self.output,
             phase: Searched,
             grant: PhantomData,
