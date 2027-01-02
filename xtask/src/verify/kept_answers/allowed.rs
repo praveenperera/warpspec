@@ -48,85 +48,78 @@ const EVERY_WAY: &[Way] = &[
     Way::Generate,
 ];
 
+const fn java_string_order(case: &'static str, jit: &'static [Way], flip: Flip) -> Entry {
+    Entry {
+        case,
+        ground: Ground::JavaStringOrder { jit, flip },
+    }
+}
+
+const fn init_error_totals(case: &'static str) -> Entry {
+    Entry {
+        case,
+        ground: Ground::InitErrorTotals { ways: WITH_TOTALS },
+    }
+}
+
 pub(super) const ENTRIES: &[Entry] = &[
-    Entry {
-        case: "SetInternOrder",
-        ground: Ground::JavaStringOrder {
-            jit: OF_AN_INIT_ERROR,
-            flip: Flip {
-                from: "VARIABLE s",
-                to: "yq == 0\nVARIABLE s",
-                exits: (75, 0),
-            },
+    java_string_order(
+        "SetInternOrder",
+        OF_AN_INIT_ERROR,
+        Flip {
+            from: "VARIABLE s",
+            to: "yq == 0\nVARIABLE s",
+            exits: (75, 0),
         },
-    },
-    Entry {
-        case: "SetInternOrderReverse",
-        ground: Ground::JavaStringOrder {
-            jit: EVERY_WAY,
-            flip: Flip {
-                from: "yq == 0\n",
-                to: "",
-                exits: (0, 75),
-            },
+    ),
+    java_string_order(
+        "SetInternOrderReverse",
+        EVERY_WAY,
+        Flip {
+            from: "yq == 0\n",
+            to: "",
+            exits: (0, 75),
         },
-    },
-    Entry {
-        case: "FieldOrderReverse",
-        ground: Ground::JavaStringOrder {
-            jit: EVERY_WAY,
-            flip: Flip {
-                from: "VARIABLE x",
-                to: "aaaField == 0\nVARIABLE x",
-                exits: (0, 75),
-            },
+    ),
+    java_string_order(
+        "FieldOrderReverse",
+        EVERY_WAY,
+        Flip {
+            from: "VARIABLE x",
+            to: "aaaField == 0\nVARIABLE x",
+            exits: (0, 75),
         },
-    },
-    Entry {
-        case: "FieldImport",
-        ground: Ground::JavaStringOrder {
-            jit: EVERY_WAY,
-            flip: Flip {
-                from: "EXTENDS FieldImportParent",
-                to: "EXTENDS FieldImportParent\naaa == 0",
-                exits: (0, 75),
-            },
+    ),
+    java_string_order(
+        "FieldImport",
+        EVERY_WAY,
+        Flip {
+            from: "EXTENDS FieldImportParent",
+            to: "EXTENDS FieldImportParent\naaa == 0",
+            exits: (0, 75),
         },
-    },
-    Entry {
-        case: "SetSymbolOrder",
-        ground: Ground::JavaStringOrder {
-            jit: EVERY_WAY,
-            flip: Flip {
-                from: "\"-\"",
-                to: "\"zq\"",
-                exits: (0, 75),
-            },
+    ),
+    java_string_order(
+        "SetSymbolOrder",
+        EVERY_WAY,
+        Flip {
+            from: "\"-\"",
+            to: "\"zq\"",
+            exits: (0, 75),
         },
-    },
-    Entry {
-        case: "SetSymbolOrderStop",
-        ground: Ground::JavaStringOrder {
-            jit: OF_AN_INIT_ERROR,
-            flip: Flip {
-                from: "\"[\"",
-                to: "\"zq\"",
-                exits: (75, 0),
-            },
+    ),
+    java_string_order(
+        "SetSymbolOrderStop",
+        OF_AN_INIT_ERROR,
+        Flip {
+            from: "\"[\"",
+            to: "\"zq\"",
+            exits: (75, 0),
         },
-    },
-    Entry {
-        case: "MapClashCmpBool",
-        ground: Ground::InitErrorTotals { ways: WITH_TOTALS },
-    },
-    Entry {
-        case: "MapClashCmpModel",
-        ground: Ground::InitErrorTotals { ways: WITH_TOTALS },
-    },
-    Entry {
-        case: "MapCmpErrCmpInt",
-        ground: Ground::InitErrorTotals { ways: WITH_TOTALS },
-    },
+    ),
+    init_error_totals("MapClashCmpBool"),
+    init_error_totals("MapClashCmpModel"),
+    init_error_totals("MapCmpErrCmpInt"),
     Entry {
         case: "ViewPass",
         ground: Ground::TlcBug {
@@ -167,32 +160,37 @@ pub(super) struct Flip {
 }
 
 impl Entry {
+    fn matches(&self, case: &CaseId, mode: Mode) -> bool {
+        self.ground.ways().contains(&mode.way()) && case.to_string() == self.case
+    }
+
     pub fn covers(&self, case: &CaseId, mode: Mode) -> bool {
-        let covered = match self.ground {
-            Ground::JavaStringOrder { jit, .. } => {
-                mode.engine() == Engine::Jit && jit.contains(&mode.way())
-            }
-            Ground::InitErrorTotals { ways } | Ground::TlcBug { ways, .. } => {
-                ways.contains(&mode.way())
-            }
+        let engine_ok = match self.ground {
+            Ground::JavaStringOrder { .. } => mode.engine() == Engine::Jit,
+            Ground::InitErrorTotals { .. } | Ground::TlcBug { .. } => true,
         };
-        covered && case.to_string() == self.case
+        engine_ok && self.matches(case, mode)
     }
 
     /// Whether the default engine may answer from the interpreter, as the compiled model stops
     pub fn sends_to_interp(&self, case: &CaseId, mode: Mode) -> bool {
-        match self.ground {
-            Ground::JavaStringOrder { jit, .. } => {
-                mode.engine() != Engine::Jit
-                    && jit.contains(&mode.way())
-                    && case.to_string() == self.case
-            }
+        let engine_ok = match self.ground {
+            Ground::JavaStringOrder { .. } => mode.engine() != Engine::Jit,
             Ground::InitErrorTotals { .. } | Ground::TlcBug { .. } => false,
-        }
+        };
+        engine_ok && self.matches(case, mode)
     }
 }
 
 impl Ground {
+    /// The ways to search that this ground applies to
+    fn ways(self) -> &'static [Way] {
+        match self {
+            Self::JavaStringOrder { jit, .. } => jit,
+            Self::InitErrorTotals { ways } | Self::TlcBug { ways, .. } => ways,
+        }
+    }
+
     /// The document that states the rule, and its words
     pub fn rule(self) -> (&'static str, &'static str) {
         match self {
@@ -215,6 +213,24 @@ impl fmt::Display for Ground {
             Self::JavaStringOrder { .. } => f.write_str("the order of Java's strings"),
             Self::InitErrorTotals { .. } => f.write_str("totals after an initial state's error"),
             Self::TlcBug { bug, .. } => write!(f, "TLC's {bug} bug"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn way_sets_nest_and_cover_every_mode_way() {
+        for way in WITH_TOTALS {
+            assert!(OF_AN_INIT_ERROR.contains(way));
+        }
+        for way in OF_AN_INIT_ERROR {
+            assert!(EVERY_WAY.contains(way));
+        }
+        for mode in Mode::ALL {
+            assert!(EVERY_WAY.contains(&mode.way()));
         }
     }
 }
