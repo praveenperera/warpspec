@@ -22,7 +22,7 @@ fn bin() -> &'static str {
 
 fn command(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(bin());
-    cmd.args(args)
+    cmd.args_on(args)
         .current_dir(cwd)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_CACHE_MAX", "2G")
@@ -2397,7 +2397,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
 
         let json_out = Command::new(bin())
             .current_dir(d)
-            .args([
+            .args_on(&[
                 "check",
                 "--cpu",
                 "--cpu-backend",
@@ -2436,7 +2436,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
         for backend in ["interp", "auto", "jit", "rustc"] {
             let out = Command::new(bin())
                 .current_dir(d)
-                .args([
+                .args_on(&[
                     "check",
                     "--cpu",
                     "--cpu-backend",
