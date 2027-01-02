@@ -22,7 +22,6 @@ use crate::list::List;
 use crate::load::Program;
 use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::Value;
-use warpspec_abi::search_counts::WalkRoots;
 
 pub(crate) use evidence::Evidence;
 
@@ -50,7 +49,7 @@ pub struct SimStats {
     /// Temporal branches checked on each behavior
     pub temporal_checks: usize,
     /// Generated and retained initial states when simulation reached the walk
-    pub initial: Option<WalkRoots>,
+    pub initial: Option<(u64, u64)>,
     pub traces_completed: u64,
     pub states_generated: u64,
     pub max_depth_reached: u64,

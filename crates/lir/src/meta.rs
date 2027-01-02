@@ -582,14 +582,6 @@ impl ModelMeta {
         self.init.len() / self.words.max(1)
     }
 
-    /// The initial states a random walk starts with
-    pub fn walk_roots(&self) -> warpspec_abi::search_counts::WalkRoots {
-        warpspec_abi::search_counts::WalkRoots {
-            generated: self.init_generated,
-            kept: self.init_states() as u64,
-        }
-    }
-
     /// The failure an `invariants_hold` code names, decoded through `warpspec-abi`
     pub fn inv_failure(&self, code: u32) -> Option<InvFailure> {
         InvFailure::decode_with_flags(code, self.inv_eval_error, self.inv_overflow, |i| {

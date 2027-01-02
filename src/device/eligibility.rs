@@ -17,7 +17,6 @@ use crate::{
 };
 use serde::Serialize;
 use std::{ops::ControlFlow, path::Path as FsPath, sync::Arc, time::Instant};
-use warpspec_abi::search_counts::WalkRoots;
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
@@ -469,7 +468,7 @@ pub(super) fn dispatch_walks<'a>(
         return ready.walk().map(report::Completion::finished);
     }
     ready
-        .accept_walk(&walked.bound, &package, walked.roots, walked.claim)
+        .accept_walk(&walked.bound, &package, walked.init, walked.claim)
         .map(report::Completion::finished)
 }
 
@@ -538,7 +537,7 @@ pub(super) fn walk_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker>
 /// A device's walks with the run they are bound to
 struct Walked<'run, 's> {
     bound: BoundInput<'run, 's>,
-    roots: WalkRoots,
+    init: warpspec_interp::InitCount,
     claim: ExitClaim,
 }
 
@@ -564,11 +563,12 @@ fn walks<'run, 's>(
         |_| {},
         output,
     )?;
-    Ok(Walked {
-        bound,
-        roots: lir(package)?.meta.walk_roots(),
-        claim,
-    })
+    let (generated, distinct) = lir(package)?.meta.init_counts();
+    let init = warpspec_interp::InitCount {
+        generated,
+        distinct,
+    };
+    Ok(Walked { bound, init, claim })
 }
 
 /// The walks' request of `package`, which has an initial state a GPU can start from

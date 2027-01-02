@@ -96,7 +96,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use warpspec_abi::search_counts::{ClosingTotals, WalkRoots};
+use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
@@ -573,7 +573,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
-        roots: WalkRoots,
+        init: crate::InitCount,
         claim: claim::ExitClaim,
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
@@ -586,11 +586,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let claim::SearchExit::Simulate(exit) = claim.outcome() else {
             return Err(self.rejected());
         };
-        if roots.generated == 0 || exit.stats.initial != roots {
+        // with every initial state pruned, no behavior starts and only one of them can fail
+        let starts = init.distinct > 0 || matches!(exit.end, claim::WalkEnd::Init(_));
+        if init.generated == 0 || exit.stats.initial != init.generated || !starts {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, |words| {
+        let evidence = crate::simulate::Evidence::decode(exit, init.distinct, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
@@ -631,10 +633,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
         m.search.walk.set(Some(context));
         let stats = crate::Stats {
-            init: found.stats.initial.map(|roots| crate::InitCount {
-                generated: roots.generated,
-                distinct: roots.kept,
-            }),
+            init: found
+                .stats
+                .initial
+                .map(|(generated, distinct)| crate::InitCount {
+                    generated,
+                    distinct,
+                }),
             seconds: found.stats.seconds,
             ..Default::default()
         };

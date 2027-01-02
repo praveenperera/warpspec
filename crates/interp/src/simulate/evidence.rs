@@ -10,7 +10,7 @@ use crate::error::R;
 use crate::eval::{Machine, Stage};
 use crate::startup::Started;
 use crate::value::Value;
-use warpspec_abi::search_counts::{WalkRoots, WalkStats};
+use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::wire::claim;
 
 pub(super) fn invalid() -> Stop {
@@ -56,8 +56,9 @@ pub(super) enum Claimed {
 }
 
 pub(super) struct Witness {
-    pub(super) roots: WalkRoots,
-    /// The first state's place among Init's, kept and pruned alike
+    /// Initial states Init generated, and how many of them the CONSTRAINT keeps
+    pub(super) generated: u64,
+    pub(super) kept: u64,
     pub(super) ordinal: u64,
     pub(super) initial: Vec<Value>,
     pub(super) steps: Vec<Transition>,
@@ -66,6 +67,16 @@ pub(super) struct Witness {
 }
 
 impl Witness {
+    /// Whether drawing the kept state `draw` can give the claimed one, whose place counts the
+    /// pruned states before it
+    pub(super) fn draws(&self, draw: u64) -> bool {
+        let pruned = self.generated.checked_sub(self.kept);
+        let before = self.ordinal.checked_sub(draw);
+        before
+            .zip(pruned)
+            .is_some_and(|(before, pruned)| before <= pruned)
+    }
+
     /// Successors the failing step generated, counting one a constraint raised on
     pub(super) fn generated(&self) -> u64 {
         self.successors.len() as u64 + u64::from(matches!(self.end, Claimed::Constraint(..)))
@@ -94,12 +105,15 @@ impl Witness {
 /// Admitted counts and, only on failure, the behavior to replay
 pub(crate) struct Evidence {
     stats: WalkStats,
+    /// Initial states the CONSTRAINT keeps, which a behavior draws from
+    kept: u64,
     witness: Option<Witness>,
 }
 
 impl Evidence {
     pub(crate) fn decode(
         exit: &claim::SimulationExit,
+        kept: u64,
         mut decode: impl FnMut(&[u64]) -> Result<Vec<Value>, Stop>,
     ) -> Result<Self, Stop> {
         use claim::{ExpansionFault, InitialCheck, Predicate, SuccessorCheck, WalkEnd, WalkInit};
@@ -108,6 +122,7 @@ impl Evidence {
             WalkEnd::Completed => {
                 return Ok(Self {
                     stats,
+                    kept,
                     witness: None,
                 });
             }
@@ -160,8 +175,10 @@ impl Evidence {
         };
         Ok(Self {
             stats,
+            kept,
             witness: Some(Witness {
-                roots: stats.initial,
+                generated: stats.initial,
+                kept,
                 ordinal: initial.ordinal,
                 initial: state,
                 steps: steps
@@ -276,7 +293,7 @@ impl Evidence {
             WalkResult {
                 verdict: Verdict::Passed,
                 stats: SimStats {
-                    initial: Some(stats.initial),
+                    initial: Some((stats.initial, self.kept)),
                     ..Default::default()
                 },
                 trace: None,
@@ -285,7 +302,7 @@ impl Evidence {
         };
         let seconds = start.elapsed().as_secs_f64();
         found.stats = SimStats {
-            initial: found.stats.initial.map(|_| stats.initial),
+            initial: found.stats.initial.map(|_| (stats.initial, self.kept)),
             traces_completed: stats.completed_walks,
             states_generated: stats.generated,
             max_depth_reached: stats.max_depth_reached,

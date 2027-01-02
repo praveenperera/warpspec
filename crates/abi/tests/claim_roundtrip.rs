@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::num::NonZeroU64;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{
-    BfsFrontier, ClosingTotals, DfidCounts, DfidIteration, WalkRoots, WalkStats, WorkerStop,
+    BfsFrontier, ClosingTotals, DfidCounts, DfidIteration, WalkStats, WorkerStop,
 };
 use warpspec_abi::wire::claim::*;
 use warpspec_abi::wire::{NonEmpty, RunnerSummary};
@@ -531,13 +531,7 @@ fn walks(selected_walk: Option<u64>) -> Search {
 fn sim(initial: u64, generated: u64, completed_walks: u64, end: WalkEnd) -> SearchExit {
     SearchExit::Simulate(SimulationExit {
         stats: WalkStats {
-            initial: match end {
-                WalkEnd::AllPrunedInit => WalkRoots {
-                    generated: initial,
-                    kept: 0,
-                },
-                _ => WalkRoots::all(initial),
-            },
+            initial,
             generated,
             completed_walks,
             max_depth_reached: 0,
@@ -551,7 +545,7 @@ fn walk_depth_totals_cover_only_completed_behaviors() {
     let completed = |max_depth_reached, total_depth| {
         SearchExit::Simulate(SimulationExit {
             stats: WalkStats {
-                initial: WalkRoots::all(2),
+                initial: 2,
                 generated: 6,
                 completed_walks: 5,
                 max_depth_reached,
@@ -587,53 +581,6 @@ fn replay_selects_one_of_five_walks_and_walks_can_have_no_steps() {
             ClosingTotals::Unavailable
         );
         reject(walks(None), sim(3 - n, 3 - n, 0, end));
-    }
-}
-#[test]
-fn walks_start_from_the_initial_states_the_constraints_keep() {
-    let exit = |generated, kept, completed_walks, end: WalkEnd| {
-        SearchExit::Simulate(SimulationExit {
-            stats: WalkStats {
-                initial: WalkRoots { generated, kept },
-                generated,
-                completed_walks,
-                max_depth_reached: 0,
-                total_depth: 0,
-            },
-            end,
-        })
-    };
-    let failed = |ordinal, fate| {
-        WalkEnd::Init(WalkInit::Check {
-            initial: Initial {
-                ordinal,
-                state: vec![0],
-            },
-            failure: InitialCheck::Invariant {
-                which: check(),
-                fate,
-                predicate: Predicate::Violated {},
-            },
-        })
-    };
-    for good in [
-        exit(4, 1, 5, WalkEnd::Completed),
-        exit(3, 0, 0, WalkEnd::AllPrunedInit),
-        // the state fails before a constraint could prune it
-        exit(3, 0, 0, failed(2, Fate::Kept)),
-        exit(3, 3, 0, failed(2, Fate::Kept)),
-    ] {
-        assert_eq!(round(walks(None), good), ClosingTotals::Unavailable);
-    }
-    for bad in [
-        // no state to start from, more kept than generated, a failure after the constraints pruned it
-        exit(4, 0, 5, WalkEnd::Completed),
-        exit(4, 5, 5, WalkEnd::Completed),
-        exit(3, 1, 0, WalkEnd::AllPrunedInit),
-        exit(3, 1, 0, failed(2, Fate::Pruned)),
-        exit(3, 1, 0, failed(3, Fate::Kept)),
-    ] {
-        reject(walks(None), bad);
     }
 }
 #[test]

@@ -1014,7 +1014,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/backend_contract::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1036,7 +1036,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/check::cuda_fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1064,7 +1064,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/check::metal_fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1086,7 +1086,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/cuda_matrix::fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1114,7 +1114,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/cuda_package::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1136,7 +1136,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/device_result::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1158,7 +1158,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/device_walks::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1180,7 +1180,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/metal_matrix::fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
@@ -1202,7 +1202,7 @@ reason = "It lost the message that refused a compact or spilled search, which a 
 
 [[replaced]]
 test = "warpspec/metal_package::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
 protected_by = [
     "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
     "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",

@@ -10,7 +10,6 @@ use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use std::time::Instant;
-use warpspec_abi::search_counts::WalkRoots;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::{Registers, SeenStates};
@@ -209,7 +208,7 @@ fn execute(
             Source::Generated(Box::new(package))
         }
     };
-    let Walkable { roots, supported } = Walkable::of(&source)?;
+    let Walkable { init, supported } = Walkable::of(&source)?;
     if !supported {
         return decline(
             ready,
@@ -281,7 +280,7 @@ fn execute(
             ExecModel::Cached(c) => &c.meta.invariant_names,
         };
         let which = &fault.which;
-        if fault.generated <= roots.generated
+        if fault.generated <= init.generated
             || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
         {
             return Err(Stop::Fault(
@@ -294,7 +293,7 @@ fn execute(
         } if invariant == which.name.as_str())
             || !finished.simulation.as_ref().is_some_and(|simulation| {
                 let replay = &simulation.stats;
-                replay.initial == Some(roots)
+                replay.initial == Some((init.generated, init.distinct))
                     && replay.states_generated == fault.generated
                     && replay.failing_trace == Some(fault.behavior)
             })
@@ -356,7 +355,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, roots, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, init, claim)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -369,31 +368,34 @@ fn execute(
 
 /// What a model lets compiled walks do, read the same way from either origin
 struct Walkable {
-    roots: WalkRoots,
+    init: interp::InitCount,
     /// Whether the walks need no more than safety checks and Init's complete vector
     supported: bool,
 }
 
 impl Walkable {
     fn of(source: &Source) -> Result<Self, Stop> {
-        Ok(match source {
+        let (meta, safety) = match source {
             Source::Generated(package) => {
                 let lir = package
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
-                Self {
-                    roots: lir.meta.walk_roots(),
-                    supported: !package.checks_liveness()
-                        && matches!(lir.live, warpspec_lir::ir::Liveness::Off)
-                        && lir.meta.walkable_init(),
-                }
+                let safety = !package.checks_liveness()
+                    && matches!(lir.live, warpspec_lir::ir::Liveness::Off);
+                (&lir.meta, safety)
             }
-            Source::Cached(warm) => Self {
-                roots: warm.model.meta.walk_roots(),
-                supported: !warm.model.checks_liveness
-                    && warm.model.meta.liveness.is_none()
-                    && warm.artifact.model.meta().walkable_init(),
+            Source::Cached(warm) => {
+                let safety = !warm.model.checks_liveness && warm.model.meta.liveness.is_none();
+                (warm.artifact.model.meta(), safety)
+            }
+        };
+        let (generated, distinct) = meta.init_counts();
+        Ok(Self {
+            init: interp::InitCount {
+                generated,
+                distinct,
             },
+            supported: safety && meta.walkable_init(),
         })
     }
 }

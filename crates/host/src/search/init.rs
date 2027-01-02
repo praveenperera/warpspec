@@ -6,7 +6,7 @@ use std::mem::take;
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate, InitBatch};
-use warpspec_abi::search_counts::{WalkRoots, WalkStats};
+use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::wire::claim::{
     Admission, BfsExit, ContinueExit, DfidExit, Event, FatalEvent, Initial, InitExit, InitFault, InitTail,
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, UnkeyedInit, WalkEnd, WalkInit,
@@ -232,7 +232,7 @@ pub(super) fn admit<P: Spec>(
                 Search::Generate(_) | Search::Simulate(_) => {
                     return Ok(Some(SearchExit::Simulate(SimulationExit {
                         stats: WalkStats {
-                            initial: WalkRoots { generated: meta.init_generated, kept: P::init().len() as u64 },
+                            initial: meta.init_generated,
                             generated: meta.init_generated,
                             completed_walks: 0,
                             max_depth_reached: 0,
