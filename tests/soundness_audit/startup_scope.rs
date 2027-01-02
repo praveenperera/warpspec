@@ -1240,7 +1240,51 @@ fn local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc() {
     type MultiCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, Option<&'a str>);
     let beh = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let body = "\nVARIABLE x\nInit == x = 0\nNext == x' = x";
+    let lib = (
+        "Lib",
+        "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nLOCAL Cap == 6\nBump(n) == IF Step(n) > Cap THEN 0 ELSE Step(n)",
+    );
     let cases: &[MultiCase] = &[
+        (
+            "extends",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals, Lib\nStep(n) == n + 1\nCap == 3\nASSUME Bump(5) = 0 /\\ Bump(3) = 5 /\\ Step(3) = 4 /\\ Cap = 3",
+                ),
+                lib,
+            ],
+            "",
+            None,
+        ),
+        (
+            "instance",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nINSTANCE Lib\nStep(n) == n + 1\nCap == 3\nASSUME Bump(5) = 0 /\\ Bump(3) = 5 /\\ Step(3) = 4 /\\ Cap = 3",
+                ),
+                lib,
+            ],
+            "",
+            None,
+        ),
+        (
+            "localinstance",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals, Mid\nCap == 3\nASSUME Wrap(4) = 5 /\\ Wrap(5) = 0 /\\ Cap = 3",
+                ),
+                (
+                    "Mid",
+                    "EXTENDS Naturals\nLOCAL INSTANCE Caps\nWrap(n) == IF n + 1 > Cap THEN 0 ELSE n + 1",
+                ),
+                ("Caps", "Cap == 5"),
+            ],
+            "",
+            None,
+        ),
         (
             "with",
             &[
@@ -1251,6 +1295,65 @@ fn local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc() {
                 (
                     "Sub",
                     "EXTENDS Naturals\nCONSTANT c\nLOCAL Step == 1\nVal == c + Step",
+                ),
+            ],
+            "",
+            None,
+        ),
+        (
+            "assume",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Outer\nINSTANCE Inner\nASSUME Pick = 9 /\\ Read = 1",
+                ),
+                ("Outer", "Pick == 9"),
+                ("Inner", "LOCAL Pick == 1\nRead == Pick"),
+            ],
+            "",
+            None,
+        ),
+        (
+            "localinfix",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Integers, Lib\na ++ b == a + b\nASSUME Val = 103 /\\ 1 ++ 2 = 3 /\\ -2 = 0 - 2",
+                ),
+                (
+                    "Lib",
+                    "EXTENDS Naturals\nLOCAL a ++ b == a + b + 10\nLOCAL -. a == 100 - a\nVal == (1 ++ 2) + -10",
+                ),
+            ],
+            "",
+            None,
+        ),
+        (
+            "localstandard",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Sequences, Lib\nASSUME Val = 5 /\\ Len(<<1, 2>>) = 2",
+                ),
+                ("Lib", "LOCAL Len(s) == 5\nVal == Len(<<1, 2>>)"),
+            ],
+            "",
+            None,
+        ),
+        (
+            "group",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals\nI == INSTANCE Child\nASSUME I!Value = 2 /\\ I!Scale(0) = 2 /\\ I!Both = 5",
+                ),
+                (
+                    "Parent",
+                    "EXTENDS Naturals\nLOCAL Scale(v) == v + 1\nLOCAL a ** b == a + b\nValue == Scale(1)",
+                ),
+                (
+                    "Child",
+                    "EXTENDS Parent, Naturals\nScale(v) == v + 2\na ** b == a * b\nBoth == Value + (1 ** 3)",
                 ),
             ],
             "",
@@ -1268,6 +1371,25 @@ fn local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc() {
                     "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nINSTANCE Lib\nBump(n) == Step(n)",
                 ),
                 ("Lib", "Any == \\E Step \\in {1} : Step = 1"),
+            ],
+            "",
+            None,
+        ),
+        (
+            "copied",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Wrap\na + b == 8\nASSUME Read = 4 /\\ 1 + 1 = 8",
+                ),
+                (
+                    "Wrap",
+                    "LOCAL a + b == 7\nLOCAL Len(s) == 9\nI == INSTANCE Lib\nRead == I!Read",
+                ),
+                (
+                    "Lib",
+                    "EXTENDS Naturals, Sequences\nRead == 1 + 2 + Len(<<1>>)",
+                ),
             ],
             "",
             None,
@@ -1461,9 +1583,27 @@ fn hidden_local_definitions_and_non_set_function_domains_match_tlc() {
 
 #[test]
 fn parameterized_instance_false_assumes_match_tlc() {
-    type AssumeCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    type AssumeCase<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a str,
+        bool,
+        i32,
+        &'a str,
+        &'a str,
+    );
     let body = "\nVARIABLE x\nInit == x = 0\nNext == x' = x";
+    let m = ("M", "EXTENDS Naturals\nCONSTANT k\nGet == k");
     let cases: &[AssumeCase] = &[
+        (
+            "arity",
+            &[("Main", "P(k) == INSTANCE M\nASSUME P(1, 2)!Get = 1"), m],
+            "",
+            false,
+            150,
+            "spec",
+            "The operator P requires 1 arguments",
+        ),
         (
             "opsubst",
             &[
@@ -1473,6 +1613,10 @@ fn parameterized_instance_false_assumes_match_tlc() {
                 ),
                 ("N", "CONSTANTS k, F(_)\nGet == F(k)"),
             ],
+            NO_INV_CFG,
+            true,
+            10,
+            "assumption",
             "Assumption line 6, col 8 to line 6, col 19 of module Main is false",
         ),
         (
@@ -1485,6 +1629,10 @@ fn parameterized_instance_false_assumes_match_tlc() {
                 ),
                 ("Child", "EXTENDS Parent, Naturals\nScale(v) == v + 2"),
             ],
+            NO_INV_CFG,
+            true,
+            10,
+            "assumption",
             "Assumption line 3, col 8 to line 3, col 21 of module Main is false",
         ),
         (
@@ -1499,14 +1647,54 @@ fn parameterized_instance_false_assumes_match_tlc() {
                     "EXTENDS Naturals\nCONSTANT k\na \\oplus b == a * b\nGet == k \\oplus 2",
                 ),
             ],
+            NO_INV_CFG,
+            true,
+            10,
+            "assumption",
             "Assumption line 5, col 8 to line 5, col 19 of module Main is false",
+        ),
+        (
+            "behavior",
+            &[
+                (
+                    "Main",
+                    "VARIABLE x\nP(k) == INSTANCE M\nASSUME FALSE\nInit == x = P(1)!Get\nNext == UNCHANGED x",
+                ),
+                m,
+            ],
+            "INIT Init\nNEXT Next\n",
+            false,
+            10,
+            "assumption",
+            "of module Main is false",
+        ),
+        (
+            "unassigned",
+            &[("Main", "CONSTANT Unused\nASSUME TRUE")],
+            "",
+            false,
+            151,
+            "config",
+            "constant parameter Unused",
+        ),
+        (
+            "implicit",
+            &[
+                ("Main", "P(k) == INSTANCE N\nASSUME TRUE"),
+                ("N", "CONSTANTS k, C\nGet == C"),
+            ],
+            "",
+            false,
+            150,
+            "spec",
+            "Substitution missing for symbol C",
         ),
     ];
 
-    for &(name, files, want) in cases {
+    for &(name, files, cfg, add_beh, exit, kind, want) in cases {
         let dir = tempfile::tempdir().expect("temp dir");
         for &(module, src) in files {
-            let full = if module == "Main" {
+            let full = if module == "Main" && add_beh {
                 format!("---- MODULE {module} ----\n{src}{body}\n====\n")
             } else {
                 format!("---- MODULE {module} ----\n{src}\n====\n")
@@ -1515,13 +1703,13 @@ fn parameterized_instance_false_assumes_match_tlc() {
         }
         let spec = dir.path().join("Main.tla");
         let conf = dir.path().join("Main.cfg");
-        std::fs::write(&conf, NO_INV_CFG).unwrap();
+        std::fs::write(&conf, cfg).unwrap();
 
         for backend in ["interp", AUTO_COLD, "jit"] {
             let (code, v) =
                 crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
-            assert_eq!(code, Some(10), "{name} on {backend}: {v}");
-            assert_eq!(v["error"]["kind"], "assumption", "{name} on {backend}: {v}");
+            assert_eq!(code, Some(exit), "{name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{name} on {backend}: {v}");
             let msg = v["error"]["message"].as_str().expect("error message");
             assert!(msg.contains(want), "{name} on {backend}: {msg}");
         }
