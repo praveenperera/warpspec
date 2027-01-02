@@ -8,6 +8,7 @@ use super::super::env::{Bound, Env, Source};
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
+use super::access::never_function;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
@@ -143,6 +144,11 @@ impl<'a> Spec<'a> {
         };
         let (f, graph) = match base {
             UpdateBase::InDomain(f) => (f, None),
+            // TLC selects the old value, and so fails, before it evaluates the new one
+            UpdateBase::Graph(f) if never_function(&sorts::of(&f)) => {
+                let label = "An EXCEPT was applied to a value that is no function".to_owned();
+                return self.fail(FaultCause::EvalError, label, id);
+            }
             UpdateBase::Graph(f) => {
                 let depth = clause.path.len() - keys.len();
                 let kind = self.func_kind_at(st, clause, env, depth);

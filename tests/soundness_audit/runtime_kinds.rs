@@ -1467,3 +1467,333 @@ Inv == [[i \in D |-> [j \in D |-> Bad(j)]] EXCEPT ![1][1] = 5][2][1] = 1"#,
         want: Want::Passes((3, 3, 3)),
     },
 }
+
+crate::support::case_tests! {
+    /// The same for keys of other kinds, and TLC's error where the value is no function, before it
+    /// reads the new value
+    updated_values, agrees;
+    an_integer => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [n EXCEPT ![1] = 2] = 1"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    a_set => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [{1} EXCEPT ![1] = 2] = 1"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    part_of_a_record => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [[p |-> 1] EXCEPT !.p[1] = 2] = [p |-> 1]"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    part_of_a_tuple => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [<<1, {2}>> EXCEPT ![2][3] = 2] = <<1>>"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    after_a_failing_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [n EXCEPT ![<<>>[1]] = 2] = 1"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    before_a_failing_value => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [n EXCEPT ![1] = Assert(FALSE, "no")] = 1"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    a_model_value => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [a EXCEPT ![1] = 2] = 1"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"f":"[p |-> 0, q |-> 0]","n":"0","s":"({1} :> 0 @@ {2} :> 0)","d":"1"}"#]),
+    },
+    a_string_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick(f, Str(n)) EXCEPT !["p"] = 7]["p"] = 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_field => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick(f, Str(n)) EXCEPT !.p = 7].q < 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_missing_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick(f, Str(n)) EXCEPT ![IF n = 1 THEN "p" ELSE "z"] = 7]["q"] < 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_record_or_a_function => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick([p |-> 3, q |-> 4], Str(n)) EXCEPT !["p"] = @ + 7]["p"] > 6"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_set_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick(s, Sets(n)) EXCEPT ![{n}] = 7][{2}] \in 0..7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_model_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick(Mod(1), [Mod(n) EXCEPT ![a] = 3]) EXCEPT ![b] = 7][b] = 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_boolean_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick([x \in BOOLEAN |-> 1], [Bl(n) EXCEPT ![TRUE] = 3]) EXCEPT ![n = 1] = 7][n = 1] = 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    a_tuple_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [Pick(Tu(1), [Tu(n) EXCEPT ![<<1,2>>] = 3]) EXCEPT ![<<2,1>>] = 7][2,1] = 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    an_integer_key => Case {
+        body: r#"VARIABLES f, n, s, d
+CONSTANTS a, b
+D == {1, 2}
+Init == f = [i \in {"p","q"} |-> 0] /\ n = 0 /\ s = [i \in {{1},{2}} |-> 0] /\ d = 1
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED <<f, s>> /\ d' = IF n = 0 THEN [i \in D |-> n] ELSE [p |-> n]
+Str(x) == [i \in {"p","q"} |-> x]
+Sets(x) == [i \in {{1},{2}} |-> x]
+Mod(x) == [i \in {a, b} |-> x]
+Bl(x) == [i \in BOOLEAN |-> x]
+Tu(x) == [i \in {<<1,2>>,<<2,1>>} |-> x]
+Pick(x, y) == IF n = 1 THEN x ELSE y
+Inv == [[i \in {"p"} |-> [j \in {4, 7} |-> j]].p EXCEPT ![n + 4] = 9][7] = 7"#,
+        cfg: "CONSTANTS a = a b = b\nINVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// A field or DOMAIN of a value that is no function is TLC's error
+    parts_of_non_functions, agrees;
+    a_field_of_an_integer => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d.a = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"d":"0"}"#]),
+    },
+    a_field_of_a_set => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d = 0 \/ {d}.a = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    a_field_of_a_model_value => Case {
+        body: r#"CONSTANT m
+VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d = 0 \/ [a |-> m].a.b = d"#,
+        cfg: "CONSTANT m = m\nINVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    domain_of_an_integer => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d = 0 \/ DOMAIN d = {}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    domain_of_a_set => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == d = 0 \/ 1 \in DOMAIN {d}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (2, 2, 1), &[r#"{"d":"1"}"#]),
+    },
+    never_reached => Case {
+        body: r#"VARIABLES d
+Init == d \in {0, 1}
+Next == UNCHANGED d
+Inv == (d = 2 /\ DOMAIN d = {}) \/ d < 5"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    a_field_in_an_assignment => Case {
+        body: "VARIABLES d
+Init == d = 0
+Next == d' = d.a",
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"d":"0"}"#]),
+    },
+    domain_in_a_bound => Case {
+        body: r#"VARIABLES d
+Init == d = 0
+Next == \E i \in DOMAIN d : d' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"d":"0"}"#]),
+    },
+}

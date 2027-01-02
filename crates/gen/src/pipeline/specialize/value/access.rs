@@ -135,6 +135,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let r = self.value(record, env, st)?;
+        if never_function(&sorts::of(&r)) {
+            let label = "A field of a value that is no record was read".to_owned();
+            return self.fail(FaultCause::EvalError, label, id);
+        }
         let k = CoreVal::Static(self.string(name)?);
         self.apply(r, k, id)
     }
@@ -203,14 +207,13 @@ impl<'a> Spec<'a> {
             Sort::Dynamic | Sort::Symbol if self.has_arena() => {
                 return self.on_arena(ArenaOp::Domain, [f], id);
             }
-            Sort::Bottom
-            | Sort::Bool
-            | Sort::Int
-            | Sort::Str
-            | Sort::Symbol
-            | Sort::Model
-            | Sort::Set(_)
-            | Sort::Dynamic => return unsupported("DOMAIN of a value whose sort is no function"),
+            Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model | Sort::Set(_) => {
+                let label = "DOMAIN was applied to a value that is no function".to_owned();
+                return self.fail(FaultCause::EvalError, label, id);
+            }
+            Sort::Bottom | Sort::Dynamic => {
+                return unsupported("DOMAIN of a value whose sort is no function");
+            }
         };
         Ok(self.bind(
             CoreExpr::Unary(CoreUnOp::Domain, f),
@@ -721,5 +724,19 @@ impl<'a> Spec<'a> {
             && self
                 .known_domain(f)
                 .is_some_and(|d| matches!(d.node(), Node::Set(xs) if xs.contains(key)))
+    }
+}
+
+/// Whether no value of the sort is a function to TLC
+pub(super) fn never_function(sort: &Sort) -> bool {
+    match sort {
+        Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Symbol | Sort::Set(_) => true,
+        Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. }
+        | Sort::Dynamic
+        | Sort::Bottom => false,
     }
 }
