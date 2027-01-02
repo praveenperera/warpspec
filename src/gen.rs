@@ -140,7 +140,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         let input = snap
             .compiler_input(CompileRequest::verdict(target))
             .map_err(|e| eyre!("{e}"))?;
-        let package = plan.compile(&input).map_err(|e| eyre!("{e:?}"))?;
+        let package = plan.compile(&input).map_err(|e| eyre!("{e}"))?;
         let m = package
             .lir()
             .ok_or_else(|| eyre!("expected a verdict module"))?;

@@ -4386,6 +4386,75 @@ fn printt_with_fairness_is_refused() {
     }
 }
 
+/// A recursion over a runtime value too deep for the compiler is refused with the line that
+/// defines the operator, by a check and by `gen`, and the interpreter answers it with TLC's counts
+#[test]
+fn runtime_recursion_refusal_names_the_definition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = |name: &str| dir.path().join(name).display().to_string();
+    let (spec, cfg) = (file("Main.tla"), file("Main.cfg"));
+    let body = "EXTENDS Integers\nVARIABLE x\nRECURSIVE Sum(_)\nSum(n) == IF n = 0 THEN 0 ELSE n + Sum(n - 1)\nInit == x = 0\nNext == x' = IF x >= 993 THEN x - 993 ELSE x + 7\nTypeOK == x \\in 0..999\nInv == Sum(x) >= 0";
+    std::fs::write(&spec, format!("---- MODULE Main ----\n{body}\n====\n")).expect("spec");
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
+    )
+    .expect("cfg");
+    let named = "unbounded recursion in Sum (Main.tla:5:1): ";
+
+    let jit = run(&["check", &spec, "--cpu-backend", "jit", "--json"]);
+    assert_stopped("jit", &jit, &json(&jit), ("generation", named));
+    let generated = run(&["gen", &spec, &cfg, &file("out.rs")]);
+    assert_eq!(generated.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&generated.stderr);
+    assert!(err.contains(named), "{err}");
+
+    for backend in ["interp", "auto"] {
+        let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1001, 1000, 1000), "{backend}: {v}");
+    }
+}
+
+/// A recursion that never ends stops the check with the operator that does not end, not the
+/// helper its last call entered, wherever it is defined
+#[test]
+fn an_endless_recursion_is_named() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Endless.tla").display().to_string();
+    std::fs::write(
+        dir.path().join("Endless.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("cfg");
+    for (definitions, inv, named) in [
+        (
+            "RECURSIVE Down(_)\nStep(n) == n + 1\nDown(n) == IF n < 0 THEN 0 ELSE Down(Step(n))",
+            "Down(x) = 0",
+            "in Down (Endless.tla:6:1)",
+        ),
+        (
+            "Walk(n) ==\n  LET RECURSIVE Go(_)\n      Go(m) == IF m < 0 THEN 0 ELSE Go(m + 1)\n  IN Go(n)",
+            "Walk(x) = 0",
+            "in Go (Endless.tla:6:7)",
+        ),
+    ] {
+        let text = format!(
+            "---- MODULE Endless ----\nEXTENDS Integers\nVARIABLE x\n{definitions}\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("spec");
+        for backend in ["interp", "jit", "auto"] {
+            let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(named), "{backend}: {v}");
+        }
+    }
+}
+
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
 /// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
 #[test]

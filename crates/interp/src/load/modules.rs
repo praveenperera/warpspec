@@ -233,25 +233,39 @@ impl super::SourceDeps {
     }
 }
 
-/// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
-/// the modules nested in them, by name
-fn parsed_modules(checked: &Checked) -> HashMap<String, Rc<warpspec_syntax::ast::Module>> {
-    fn add(
-        m: &Rc<warpspec_syntax::ast::Module>,
-        out: &mut HashMap<String, Rc<warpspec_syntax::ast::Module>>,
-    ) {
-        out.insert(m.name.name.to_string(), m.clone());
+/// The modules a spec loaded beyond the standard ones, and those nested in them, by name
+#[derive(Default)]
+struct WrittenModules {
+    /// Their parsed syntax trees
+    parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// The name of the file each is written in
+    files: HashMap<String, String>,
+}
+
+impl WrittenModules {
+    fn of(checked: &Checked) -> Self {
+        let mut written = Self::default();
+        for f in checked.sources().iter().filter(|f| !f.standard) {
+            let file = (f.path.as_deref())
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy());
+            written.add(&f.module, file.as_deref());
+        }
+        written
+    }
+
+    fn add(&mut self, m: &Rc<warpspec_syntax::ast::Module>, file: Option<&str>) {
+        let name = m.name.name.to_string();
+        if let Some(file) = file {
+            self.files.insert(name.clone(), file.into());
+        }
+        self.parsed.insert(name, m.clone());
         for u in &m.units {
             if let warpspec_syntax::ast::Unit::Module(inner) = u {
-                add(&Rc::new((**inner).clone()), out);
+                self.add(&Rc::new((**inner).clone()), file);
             }
         }
     }
-    let mut out = HashMap::new();
-    for f in checked.sources().iter().filter(|f| !f.standard) {
-        add(&f.module, &mut out);
-    }
-    out
 }
 
 /// Loads the spec `spec` under the cfg `cfg_path` for `mode`
@@ -355,7 +369,7 @@ pub(crate) fn load_under(
     let sany = LoadedModules::of(&resolved, &loaded).map_err(plan_error)?;
     let plan =
         SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
-    let parsed = parsed_modules(checked);
+    let written = WrittenModules::of(checked);
     let bindings = bindings::Bindings::new(&scopes, &plan, &option_only);
     let mut scope = LoadScope {
         bindings: &bindings,
@@ -444,7 +458,8 @@ pub(crate) fn load_under(
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(checked);
     loader.substitutions = substitutions;
-    loader.parsed = parsed;
+    loader.parsed = written.parsed;
+    loader.files = written.files;
     let mut program = loader.finish(cfg, opts, mode, &fresh, &bindings)?;
     program.modules = checked
         .sources()

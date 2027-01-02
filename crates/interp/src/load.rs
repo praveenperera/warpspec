@@ -209,6 +209,8 @@ struct Loader<'a> {
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// The name of the file each of those modules is written in
+    files: HashMap<String, String>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -273,6 +275,7 @@ impl<'a> Loader<'a> {
             replaced_defs: HashMap::new(),
             cfg_overrides,
             parsed: HashMap::new(),
+            files: HashMap::new(),
         };
         let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
             bindings.affects(n)

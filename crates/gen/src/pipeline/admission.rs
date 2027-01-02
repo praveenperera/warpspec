@@ -18,6 +18,7 @@ use std::fmt;
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_sema::startup::Definition;
 use warpspec_value::canon::AdmissionError;
 use warpspec_value::error::ResourceStop;
 
@@ -123,7 +124,10 @@ pub enum DeclineReason {
     /// compiled runtime
     UnsupportedEffect { op: Option<OpId>, why: String },
     /// A recursive operator cycle cannot be compiled cleanly within static or loop bounds
-    UnboundedRecursion { scc: Vec<OpId>, why: String },
+    UnboundedRecursion {
+        operator: Option<Definition>,
+        why: String,
+    },
     /// The device cannot resolve a handle held by this state variable or temporary
     InternedHandle { variable: Option<(VarId, String)> },
     /// State or field encoding exceeds checked bit-width or word limits
@@ -234,7 +238,14 @@ impl fmt::Display for DeclineReason {
                 write!(f, "startup {slot} is not canonical: {err}")
             }
             Self::UnsupportedEffect { why, .. } => write!(f, "unsupported effect: {why}"),
-            Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
+            Self::UnboundedRecursion {
+                operator: Some(operator),
+                why,
+            } => write!(f, "unbounded recursion in {operator}: {why}"),
+            Self::UnboundedRecursion {
+                operator: None,
+                why,
+            } => write!(f, "unbounded recursion: {why}"),
             Self::InternedHandle { variable } => match variable {
                 Some((_, name)) => write!(
                     f,

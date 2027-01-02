@@ -419,7 +419,7 @@ impl<'a> Spec<'a> {
     ) -> R<T> {
         if self.depth >= MAX_UNFOLD {
             return Err(Halt::from(DeclineReason::UnboundedRecursion {
-                scc: Vec::new(),
+                operator: self.most_nested(),
                 why: format!("operator calls nest past {MAX_UNFOLD} levels"),
             }));
         }

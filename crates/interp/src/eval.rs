@@ -4,6 +4,7 @@
 mod call;
 mod closures;
 mod context;
+mod depth;
 mod effects;
 mod elements;
 mod env;
@@ -142,6 +143,7 @@ impl<'p> Machine<'p> {
                 stack_base: stack_here(),
                 stack_budget: stack_budget(stack),
                 memory: Rc::new(Gate::new(memory)),
+                unwinding: RefCell::default(),
             },
             output: Output::default(),
             registers: Registers::default(),
@@ -220,9 +222,7 @@ impl<'p> Machine<'p> {
         let d = self.limits.depth.get() + 1;
         if d > MAX_DEPTH || self.limits.stack_base.abs_diff(stack_here()) > self.limits.stack_budget
         {
-            return Err(Fault::unsupported(
-                "evaluation recursed deeper than the interpreter allows",
-            ));
+            return Err(self.limits.unwinding.borrow_mut().start());
         }
         self.limits.depth.set(d);
         Ok(DepthGuard(&self.limits.depth))
@@ -254,14 +254,16 @@ impl<'p> Machine<'p> {
     pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         // Tool.eval passes the target's control to every operand, including Java
         // arguments. Only the target of an application adds KeepLazy
-        let result = self.frame(e, || {
-            if self.lazy.keep.get() {
-                self.eval_component(e, env, cx)
-            } else {
-                let _g = self.enter()?;
-                self.eval_node(e, env, cx)
-            }
-        });
+        let result = self
+            .frame(e, || {
+                if self.lazy.keep.get() {
+                    self.eval_component(e, env, cx)
+                } else {
+                    let _g = self.enter()?;
+                    self.eval_node(e, env, cx)
+                }
+            })
+            .map_err(|f| self.leaves_call(e, env, f));
         self.prog
             .interner
             .check_order()

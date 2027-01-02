@@ -808,6 +808,7 @@ unsafe impl StartupSource for StartupSnapshot {
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
             let_groups,
+            definitions: &self.program.locations,
             request,
         })
     }
