@@ -272,7 +272,10 @@ impl<'a> Spec<'a> {
     }
 
     /// Runs `f` and keeps nothing of it where it declines, so another way can be tried
-    pub(super) fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    pub(in crate::pipeline::specialize) fn attempt<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> R<T> {
         let mark = self.mark();
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         let work = (self.budget, self.unrolled);
@@ -583,11 +586,11 @@ impl<'a> Spec<'a> {
     }
 
     /// The constant definition a walk of `e` reaches through the wrappers
-    /// [`unwrap_set`](crate::pipeline::analysis::unwrap_set) follows, where its value may enumerate repeats. TLC computes such a definition once and
-    /// shares its value, and any use that converts it in place (`Cardinality`, an equality, a
-    /// fingerprint, a listing elsewhere in the spec) makes every later walk meet each member
-    /// once, which the compiled walk cannot follow; a LET definition is computed again at each
-    /// use, so no use builds another's value
+    /// [`unwrap_set`](crate::pipeline::analysis::unwrap_set) follows, where its value may
+    /// enumerate repeats and some use may build it. TLC computes such a definition once and
+    /// shares its value, so a use that builds it in place makes every later walk meet each
+    /// member once, which the compiled walk cannot follow. A LET definition is computed again
+    /// at each use, so no use builds another's value
     fn shared_repeats(
         &mut self,
         st: &St,
@@ -621,7 +624,10 @@ impl<'a> Spec<'a> {
             && args.is_empty()
         {
             let def = &self.input.program.ops[*op];
-            if def.startup == Startup::Value && !self.enumerates_distinct(st, e, env) {
+            if def.startup == Startup::Value
+                && !self.facts.shared.only_enumerated(*op)
+                && !self.enumerates_distinct(st, e, env)
+            {
                 return Ok(Some(*op));
             }
             if def.params.is_empty() && !def.rec_fn {

@@ -12,7 +12,7 @@ use super::super::analysis;
 use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
-    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Initial, Invariant, Judge,
+    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Initial, Invariant,
     LiveProgram, Slot, StateAtom, StateValue, StepAtom, action_needs_runtime, action_raises,
     judge_needs_runtime,
 };

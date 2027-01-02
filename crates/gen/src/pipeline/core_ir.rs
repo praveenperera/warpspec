@@ -61,7 +61,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
 pub use super::schema::Sort;
-pub use initial::{Initial, Opening};
+pub use initial::{Initial, InitialSource, Opening};
 pub use term::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
     SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,

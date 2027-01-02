@@ -3,7 +3,7 @@
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::{Action, CoreVal, Domain, Generated, Judge, stmts_raise};
+use super::{Action, CoreVal, Def, Domain, Generated, Judge, Stmt, each_action_stmt, stmts_raise};
 
 /// Init as a run walks it, apart from the checks on the states it generates
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +12,16 @@ pub struct Initial {
     pub walk: Action,
     /// The CONSTRAINTs on one of its states, read back from the words it is stored in
     pub judge: Judge,
+}
+
+/// What the states a walk generates depend on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialSource {
+    /// The model alone: another walk generates the same states in the same order
+    Model,
+    /// Registers as the walk reaches them, which the search changes, so another walk may
+    /// generate other states
+    Registers,
 }
 
 /// What a walk meets first
@@ -43,6 +53,30 @@ impl Initial {
             });
         });
         seen.unwrap_or_else(|| vec![None; vars.len()])
+    }
+
+    /// What the walk's states depend on. A CONSTRAINT that reads a register changes which states
+    /// are kept and not which are generated
+    pub fn source(&self) -> InitialSource {
+        let mut reads = false;
+        each_action_stmt(&self.walk, &mut |s| {
+            reads |= match s {
+                Stmt::Let { def, .. } => match def {
+                    Def::ReadRegister { .. } => true,
+                    Def::Expr(_) => false,
+                },
+                Stmt::Check { .. }
+                | Stmt::Effect { .. }
+                | Stmt::If { .. }
+                | Stmt::Fold { .. }
+                | Stmt::Witness { .. } => false,
+            };
+        });
+        if reads {
+            InitialSource::Registers
+        } else {
+            InitialSource::Model
+        }
     }
 
     /// What a run of the walk meets first

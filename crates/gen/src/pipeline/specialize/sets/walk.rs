@@ -4,14 +4,17 @@
 //! is the order of the normalized set too, so an assignment and a quantifier meet the same one
 
 use warpspec_sema::hir::{Bind, Expr, ExprId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, OpError, ops};
 
 use super::super::action::choose;
 use super::super::env::Env;
 use super::super::value::static_domain;
-use super::super::{Halt, Mode, R, Spec, St, members, too_large, unsupported};
+use super::super::{
+    Halt, MAX_UNROLL, Mode, R, Spec, St, members, static_int, too_large, unsupported,
+};
 use super::SetVal;
-use crate::pipeline::core_ir::{Action, CoreVal, Domain, IterPlan, LoopPlan};
+use crate::pipeline::analysis::{LazyForm, SetClass};
+use crate::pipeline::core_ir::{Action, CoreBinOp, CoreVal, Domain, IterPlan, LoopPlan};
 
 /// What the walk does with a member
 type Visit<'v, 'a> = &'v dyn Fn(&mut Spec<'a>, CoreVal) -> R<Action>;
@@ -24,7 +27,10 @@ impl SetVal<'_> {
     fn walks_apart(&self) -> bool {
         match self {
             SetVal::Sourced(inner) => inner.walks_apart(),
-            SetVal::Interval(..) | SetVal::FuncSet(..) | SetVal::RecordSet(_) => true,
+            SetVal::Interval(..)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Subset(_) => true,
             SetVal::Product(factors) => !factors.is_empty(),
             SetVal::Value(_)
             | SetVal::Opaque
@@ -34,12 +40,31 @@ impl SetVal<'_> {
             | SetVal::Int
             | SetVal::Strings
             | SetVal::Sequences(_)
-            | SetVal::Subset(_)
             | SetVal::Union(_)
             | SetVal::Intersect(..)
             | SetVal::Difference(..)
             | SetVal::Filter { .. } => false,
         }
+    }
+}
+
+/// The most members of a set whose subsets are listed
+const LISTED_BASE: usize = MAX_UNROLL.ilog2() as usize;
+
+impl SetVal<'_> {
+    fn is_large_powerset(&self) -> bool {
+        let base = match self {
+            SetVal::Sourced(set) => return set.is_large_powerset(),
+            SetVal::Subset(base) => base,
+            _ => return false,
+        };
+        let size = match &**base {
+            SetVal::Value(CoreVal::Static(set)) => members(set).map(|xs| xs.len()),
+            SetVal::Interval(lo, hi) => (static_int(lo).zip(static_int(hi)))
+                .and_then(|(lo, hi)| usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()),
+            _ => None,
+        };
+        size.is_some_and(|size| size > LISTED_BASE)
     }
 }
 
@@ -77,7 +102,7 @@ impl<'a> Spec<'a> {
                 self.each_in(domain, visit)
             }
             SetVal::FuncSet(keys, range) => {
-                let keys = self.static_keys(keys, id)?;
+                let keys = self.static_members(keys, id)?;
                 let factors = vec![&**range; keys.len()];
                 self.each_row(&factors, Vec::new(), id, &|s, row| {
                     let f = s.make_function(keys.iter().cloned().zip(row).collect(), id)?;
@@ -102,7 +127,10 @@ impl<'a> Spec<'a> {
                     visit(s, tuple)
                 })
             }
-            SetVal::Subset(_) => unsupported("walking every subset of a set in Init"),
+            SetVal::Subset(base) => {
+                let base = self.static_members(base, id)?;
+                self.each_subset(base, id, visit)
+            }
             SetVal::Opaque
             | SetVal::Doubtful(_)
             | SetVal::Union(_)
@@ -117,10 +145,11 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The keys of a set of functions, in the order TLC ranks them
-    fn static_keys(&mut self, keys: &SetVal<'a>, id: Option<ExprId>) -> R<Vec<CanonValue>> {
-        let set = match keys {
-            SetVal::Sourced(keys) => return self.static_keys(keys, id),
+    /// The members of the domain of a set of functions or of the base of a powerset, in the
+    /// order TLC ranks them
+    fn static_members(&mut self, set: &SetVal<'a>, id: Option<ExprId>) -> R<Vec<CanonValue>> {
+        let set = match set {
+            SetVal::Sourced(set) => return self.static_members(set, id),
             SetVal::Value(set) => Domain::Set(set.clone()),
             SetVal::Interval(lo, hi) => self.walked_interval(lo.clone(), hi.clone(), id)?,
             SetVal::Opaque
@@ -138,12 +167,12 @@ impl<'a> Spec<'a> {
             | SetVal::Difference(..)
             | SetVal::Product(_)
             | SetVal::Filter { .. } => {
-                return unsupported("walking functions over a domain TLC keeps lazily in Init");
+                return unsupported("walking a product of a set TLC keeps lazily in Init");
             }
         };
         match static_domain(&set).as_ref().and_then(members) {
-            Some(keys) => Ok(keys),
-            None => unsupported("walking functions over a domain known only at run time in Init"),
+            Some(xs) => Ok(xs),
+            None => unsupported("walking a product of a set known only at run time in Init"),
         }
     }
 
@@ -174,6 +203,11 @@ impl<'a> Spec<'a> {
                 .collect::<R<Vec<_>>>()?;
             return Ok(choose(alts));
         }
+        self.each_looped(domain, visit)
+    }
+
+    /// Visits the members of `domain` by one loop
+    fn each_looped(&mut self, domain: Domain, visit: Visit<'_, 'a>) -> R<Action> {
         let (bound, x) = self.bound(domain);
         let body = self.looped(|s| s.region(|s| visit(s, x)))?;
         Ok(Action::ForEach {
@@ -181,6 +215,76 @@ impl<'a> Spec<'a> {
                 bounds: vec![bound],
             }),
             body: Box::new(body),
+        })
+    }
+
+    /// Visits the subsets of the sorted `base`, by size and then by the positions of their members,
+    /// as `ops::subset` lists them
+    fn each_subset(
+        &mut self,
+        base: Vec<CanonValue>,
+        id: Option<ExprId>,
+        visit: Visit<'_, 'a>,
+    ) -> R<Action> {
+        let n = base.len();
+        if n <= LISTED_BASE {
+            let base = self.op(self.tree.set(base), id)?;
+            let all = self.op(ops::subset::<_, OpError>(self.tree, &base), id)?;
+            return self.each_in(Domain::Set(CoreVal::Static(all)), visit);
+        }
+        let members = CoreVal::Static(self.op(self.tree.seq(base), id)?);
+        let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        let empty = self.region(|s| visit(s, empty))?;
+        let sizes = Domain::Interval {
+            lo: self.int(1)?,
+            hi: self.int(n)?,
+        };
+        let sized = self.each_looped(sizes, &|s, size| {
+            s.each_pick(&members, n, &size, Vec::new(), id, visit)
+        })?;
+        Ok(choose(vec![empty, sized]))
+    }
+
+    /// Visits the subsets of `size` of the `n` `members` that start with those at the positions
+    /// `picked`. A position past `size` takes the first again, which the set holds once
+    fn each_pick(
+        &mut self,
+        members: &CoreVal,
+        n: usize,
+        size: &CoreVal,
+        picked: Vec<CoreVal>,
+        id: Option<ExprId>,
+        visit: Visit<'_, 'a>,
+    ) -> R<Action> {
+        let at = picked.len() + 1;
+        if at > n {
+            let xs = (picked.into_iter())
+                .map(|i| self.apply(members.clone(), i, id))
+                .collect::<R<_>>()?;
+            let set = self.make_set(xs, id)?;
+            return visit(self, set);
+        }
+        // the last position that leaves room for the rest, by size
+        let last = (1..=n)
+            .map(|size| self.int(if at <= size { n - (size - at) } else { n }))
+            .collect::<R<_>>()?;
+        let last = self.make_seq(last, id)?;
+        let last = self.apply(last, size.clone(), id)?;
+        let (lo, hi) = match (picked.first(), picked.last()) {
+            (Some(first), Some(before)) => {
+                let within = self.compare(CoreBinOp::Le, self.int(at)?, size.clone(), id)?;
+                let next = self.arith(CoreBinOp::Add, before.clone(), self.int(1)?, id)?;
+                (
+                    self.select(within.clone(), next, first.clone())?,
+                    self.select(within, last, first.clone())?,
+                )
+            }
+            _ => (self.int(1)?, last),
+        };
+        self.each_looped(Domain::Interval { lo, hi }, &|s, i| {
+            let mut picked = picked.clone();
+            picked.push(i);
+            s.each_pick(members, n, size, picked, id, visit)
         })
     }
 
@@ -260,6 +364,13 @@ impl<'a> Spec<'a> {
     ) -> R<T> {
         if !self.runs_init(st) {
             return list(self);
+        }
+        // a value may hold a powerset of more members than a walk lists
+        if matches!(self.form(st, e, env), SetClass::Lazy(LazyForm::Subset))
+            && let Ok(set) = self.attempt(|s| s.set_val(e, env, st))
+            && set.is_large_powerset()
+        {
+            return Ok(walk(set));
         }
         match self.attempt(list) {
             Err(Halt::Decline(whole)) => match self.attempt(|s| s.set_val(e, env, st)) {

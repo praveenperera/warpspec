@@ -35,7 +35,7 @@ use crate::pipeline::core_ir::{CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
 pub(super) use access::SEQ_ROOM;
-pub(super) use build::{all_static, static_domains};
+pub(super) use build::{all_static, static_domain, static_domains};
 pub(super) use compare::{comparable, contains_model, mixed};
 pub(super) use quantify::INIT_LISTED;
 

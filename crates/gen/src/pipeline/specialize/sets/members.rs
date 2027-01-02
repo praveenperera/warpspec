@@ -149,6 +149,10 @@ impl<'a> Spec<'a> {
         match self.value(s, env, st)? {
             CoreVal::Static(c) => {
                 if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {
+                    if self.runs_init(st) {
+                        let base = Box::new(SetVal::Value(CoreVal::Static(c)));
+                        return Ok(Stream::Walked(SetVal::Subset(base)));
+                    }
                     return too_large("SUBSET of a set", Some(n), id);
                 }
                 let all = ops::subset::<_, OpError>(self.tree, &c);

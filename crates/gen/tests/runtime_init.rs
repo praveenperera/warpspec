@@ -308,6 +308,30 @@ fn sets_too_large_to_write_out_keep_their_order() {
 }
 
 #[test]
+fn a_large_powerset_is_walked_by_size_and_then_by_member() {
+    let whole = walks(
+        "Powerset",
+        "VARIABLE s\nInit == s \\in SUBSET (1..13)\nNext == UNCHANGED s",
+        INIT_NEXT,
+    );
+    assert_eq!(whole.states.len(), 8192);
+    let factor = walks(
+        "Factor",
+        "VARIABLE s\n\
+         Init == s \\in {3, 1} \\X SUBSET (4..16)\n\
+         Next == UNCHANGED s",
+        INIT_NEXT,
+    );
+    assert_eq!(factor.states.len(), 2 * 8192);
+    let subsets = walks(
+        "Subsets",
+        "VARIABLE s\nInit == s \\subseteq {\"m\"} \\cup {\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\", \"j\", \"k\", \"l\"}\nNext == UNCHANGED s",
+        INIT_NEXT,
+    );
+    assert_eq!(subsets.states.len(), 8192);
+}
+
+#[test]
 fn a_filter_of_a_large_set_keeps_its_members_as_listed() {
     let w = walks(
         "Filtered",

@@ -18,7 +18,7 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -841,7 +841,7 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
 }
 
 /// The set `domain` is when its members are known at compile time
-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
+pub(in crate::pipeline::specialize) fn static_domain(domain: &Domain) -> Option<CanonValue> {
     match domain {
         Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
         Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,

@@ -211,6 +211,9 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
     CoreProgram {
         vars: 1,
         init: Action::Disabled,
+        initial: Err(DeclineReason::UnsupportedFeature {
+            why: "no Init".into(),
+        }),
         next: vec![],
         invariants: vec![],
         live: None,

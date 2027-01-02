@@ -1570,6 +1570,7 @@ impl<'a> Spec<'a> {
                 site,
             }));
         }
+        let judged = !self.runs_init(&st);
         let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
         self.open();
         // a register holds the value as the variable's stored form does
@@ -1584,11 +1585,11 @@ impl<'a> Spec<'a> {
             .collect();
         let stmts = self.close();
         let checks = &self.input.checks;
-        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = if self.runs_init(&st) {
+        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = if judged {
+            self.constraints()
+        } else {
             // the walk hands over each state as Init reaches it, and the run judges it then
             Vec::new()
-        } else {
-            self.constraints()
         };
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
