@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use warpspec_sema::hir::{Expr, OpDef};
+use warpspec_sema::hir::{Expr, ExprKind, OpDef, OpId};
 use warpspec_sema::startup::ActiveConstraint;
 
 use crate::check::StateCheck;
@@ -20,6 +20,16 @@ struct Written {
     /// The cfg's name, none for a predicate that `_POSSIBLE` tracks
     name: Option<String>,
     expr: Expr,
+}
+
+impl Written {
+    /// The operator that counts a `_POSSIBLE` predicate and the predicate, where this tracks one
+    fn tracked(&self) -> Option<(OpId, &Expr)> {
+        match (&self.name, &self.expr.kind) {
+            (None, ExprKind::Call(track, args)) => Some((*track, args.first()?)),
+            _ => None,
+        }
+    }
 }
 
 /// The constraints of one kind the loader lowered, those the cfg names before those that
@@ -213,6 +223,27 @@ impl<'p> Machine<'p> {
         let written = &self.prog.written_constraints.action;
         let active = &self.constraints().action;
         active.asked(written, asked).map(|w| &w.expr)
+    }
+
+    /// Each `_POSSIBLE` predicate the constraints track, after the operator that counts it
+    pub(crate) fn tracked_predicates(&self) -> impl Iterator<Item = (OpId, &'p Expr)> {
+        let written = &self.prog.written_constraints;
+        let active = self.constraints();
+        (active.state.asked(&written.state, Asked::All))
+            .chain(active.action.asked(&written.action, Asked::All))
+            .filter_map(Written::tracked)
+    }
+
+    /// What decides whether a successor is kept and which state it is: [`Self::successor_reads`]
+    /// without what only counts `_POSSIBLE` predicates
+    pub(crate) fn deciding_reads(&self) -> impl Iterator<Item = &'p Expr> {
+        let written = &self.prog.written_constraints.state;
+        let cfg = self.constraints().state.asked(written, Asked::Cfg);
+        let plan = &self.prog.plan;
+        (plan.next.iter())
+            .chain(cfg.map(|w| &w.expr))
+            .chain(self.action_constraints(Asked::Cfg))
+            .chain(plan.identity_reads())
     }
 
     /// Next and the expressions that filter and identify each successor
