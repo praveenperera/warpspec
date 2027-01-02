@@ -996,7 +996,7 @@ reason = "No CI job has what it needs, and without that it passed unrun. docs/re
 test = "warpspec/check::a_cuda_violation_is_traced_without_cargo"
 change = { weakened = "4f909c8f471bbf6e6a42fda0b8a3365714042e094b1fdd0c77843c306253bd85" }
 protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
-reason = "It only lost the ways to pass without running"
+reason = "It lost the ways to pass without running. The GPU rebuilds the trace itself now, so the test requires the trace the JIT prints, all 7 states, in place of the note that a CPU runner made it"
 
 [[replaced]]
 test = "warpspec/check::an_initial_state_the_constraint_prunes_fails_on_cuda"

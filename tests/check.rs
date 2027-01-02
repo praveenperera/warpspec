@@ -954,7 +954,8 @@ struct OrbitCase {
 
 /// The flags that keep one state's five successors from fitting the CPU's compact search
 const CPU_TIGHT: &[&str] = &["--slots", "4"];
-/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table
+/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table and,
+/// under SYMMETRY, its candidate buffer
 #[cfg(all(target_os = "macos", feature = "metal"))]
 const GPU_TIGHT: Option<u64> = Some(2);
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -1253,8 +1254,13 @@ fn device_orbit_checks(dir: &Path) {
                     dir: dir.into(),
                     ram: 0,
                 });
-                if let Some(slots) = c.gpu {
-                    (opts.slots, opts.max_slots) = (slots, slots);
+                if let Some(states) = c.gpu {
+                    (opts.slots, opts.max_slots) = (states, states);
+                    // a level under SYMMETRY skips the level table, and the candidate buffer,
+                    // as long as the frontier, is what bounds it
+                    if model.meta().symmetry {
+                        (opts.frontier, opts.max_frontier) = (states, states);
+                    }
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
                 let out = search::run(&kernels, &opts);
@@ -5674,9 +5680,8 @@ fn nvrtc_names_a_target_it_does_not_support() {
     );
 }
 
-/// A violation the exhaustive CUDA search finds gets its counterexample trace from the
-/// zero-rustc CPU runner, with no cargo on PATH: the search's rerun lowers the model for the
-/// Cranelift JIT as a CPU check does
+/// The GPU rebuilds the counterexample of a violation its exhaustive search finds, the one the
+/// JIT prints, with no CPU runner and no cargo on PATH
 #[test]
 #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(target_os = "linux")]
@@ -5702,14 +5707,18 @@ fn a_cuda_violation_is_traced_without_cargo() {
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert!(v["trace"].as_array().is_some_and(|t| t.len() > 1), "{v}");
-    assert!(
-        v["notes"]
-            .to_string()
-            .contains("the CPU runner reconstructed its trace"),
-        "{v}"
-    );
+    assert!(v["cpu_backend"].is_null(), "{v}");
+    let jit = [
+        "check",
+        "tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ];
+    let cpu = json(&run(&jit));
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{v}");
+    assert_eq!(v["trace"], cpu["trace"], "{v}");
 }
 
 /// `warpspec check` of TracePruned with `backend`, and the exit code it gives
