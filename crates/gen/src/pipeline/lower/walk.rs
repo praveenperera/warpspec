@@ -592,15 +592,16 @@ impl<'m> Ctx<'m> {
                 k.hold(x.bind(at, position, Rep::Int))?;
                 k.hold(x.block_then(b, body, &|cx, b, v| {
                     let v = cx.operand_in(b, v, elem)?;
-                    Ok(match pack {
+                    match pack {
                         Some(pack) => {
                             let fits =
                                 &|b: &mut BlockBuilder<'_, '_>, ok| cx.guard_fail(b, ok, None);
                             let longer = pack.append(b, &local.get(), &v, fits)?;
-                            b.assign_local(&local, longer)?
+                            b.assign_local(&local, longer)?;
                         }
                         None => b.assign(local.place().field(1)?.index(i.clone())?, v)?,
-                    })
+                    }
+                    Ok(())
                 }))
             })
         })?;

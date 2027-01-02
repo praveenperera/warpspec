@@ -121,6 +121,9 @@ fn current(a: &Action, reads: &mut HashMap<TempId, VarId>) {
     }
 }
 
+/// Walks one branch of a conditional up to the continuation it is given
+type Arm<'f, 'a> = dyn Fn(&mut Spec<'a>, Rc<Cont<'a>>, St<'a>) -> R<Action> + 'f;
+
 impl<'a> Spec<'a> {
     /// Walks `then` where `c`, known only at run time, holds and `els` elsewhere, each going on
     /// with `k`. `site` names the conditional
@@ -193,10 +196,10 @@ impl<'a> Spec<'a> {
         c: &CoreVal,
         k: &Rc<Cont<'a>>,
         st: &St<'a>,
-        then: &impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> R<Action>,
-        els: &impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> R<Action>,
+        then: &Arm<'_, 'a>,
+        els: &Arm<'_, 'a>,
     ) -> R<Option<(CoreVal, Row<'a>)>> {
-        let arm = |s: &mut Self, f: &dyn Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> R<Action>| {
+        let arm = |s: &mut Self, f: &Arm<'_, 'a>| {
             let ends = Rc::new(Arrivals {
                 paths: RefCell::default(),
                 apart: Cell::new(false),
