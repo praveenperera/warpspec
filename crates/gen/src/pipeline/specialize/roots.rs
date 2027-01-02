@@ -17,7 +17,7 @@ use super::super::core_ir::{
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
 use super::sites::Raising;
-use super::{LeftByInit, Mode, R, RegisterValue, Spec, St, env, static_bool};
+use super::{InitRegisters, LeftByInit, Mode, R, RegisterValue, Spec, St, env, static_bool};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
 /// different subsets of the slots. Index each result by exactly the inputs
@@ -77,25 +77,30 @@ impl<'a> InitTest<'a> {
 
 impl<'a> Spec<'a> {
     /// The registers startup left that a compiled search can read
-    pub(super) fn startup_registers(&self) -> BTreeMap<RunRegister, RegisterValue> {
+    fn startup_registers(&self) -> BTreeMap<RunRegister, RegisterValue> {
         (self.input.startup.registers.iter())
             .filter_map(|(key, value)| Some((run_register(key)?, value.clone())))
             .collect()
     }
 
+    /// The registers as the walk of `init` finds them
+    pub(super) fn init_registers(&self, init: &'a Expr) -> InitRegisters {
+        InitRegisters {
+            values: self.startup_registers(),
+            change: self.effects_of(init, &None).writes_registers,
+        }
+    }
+
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
-        self.regs = Some(self.startup_registers());
+        self.regs = Some(self.init_registers(init));
         self.phase = EffectPhase::Init;
         let st = St {
             mode: Mode::Init,
             primed: vec![None; self.vars()],
         };
         let r = self.action_root(init, &None, st).map_err(refused);
-        let left = self.regs.take().unwrap_or_default();
-        self.init_left = left
-            .into_iter()
-            .map(|(key, v)| (key, LeftByInit::of(&v)))
-            .collect();
+        let left = self.regs.take().into_iter().flat_map(|r| r.values);
+        self.init_left = left.map(|(key, v)| (key, LeftByInit::of(&v))).collect();
         r
     }
 

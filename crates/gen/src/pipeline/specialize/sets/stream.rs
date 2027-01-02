@@ -21,6 +21,7 @@ use crate::pipeline::types::DeclineReason;
 pub(super) const UNSIZED_ROOM: u32 = 64;
 
 /// The members `x' \in S` assigns, in TLC's order
+#[derive(Clone)]
 pub(in crate::pipeline::specialize) enum Stream<'a> {
     Walked(Members),
     /// A lazy `\cap`, `\` or filter tests each member as the walk reaches it, in this order,
@@ -38,6 +39,7 @@ pub(in crate::pipeline::specialize) struct Test<'a> {
 }
 
 /// The members a walk visits, in TLC's order
+#[derive(Clone)]
 pub(in crate::pipeline::specialize) enum Members {
     /// Known at compile time, repeats included
     Static(Vec<CanonValue>),
@@ -48,6 +50,20 @@ pub(in crate::pipeline::specialize) enum Members {
 impl<'a> Stream<'a> {
     pub(super) fn listed(ms: Vec<CanonValue>) -> Self {
         Self::Walked(Members::Static(ms))
+    }
+
+    /// These members and then `next`'s, without deduplicating their overlap
+    pub(super) fn then(self, next: Self, id: Option<ExprId>) -> R<Self> {
+        match (self, next) {
+            (Self::Walked(Members::Static(mut p)), Self::Walked(Members::Static(q))) => {
+                p.extend(q);
+                if p.len() > MAX_UNROLL {
+                    return too_large("a union", Some(p.len()), id);
+                }
+                Ok(Self::listed(p))
+            }
+            (first, second) => Ok(Self::Concat(Box::new([first, second]))),
+        }
     }
 
     /// The members `test` admits too, each after the tests it already has
@@ -121,6 +137,11 @@ impl<'a> Spec<'a> {
         };
         let env = &source;
         let id = Some(e.id());
+        if self.effects_of(e, env).any()
+            && let Some(body) = self.evaluated_at_each_use(e)
+        {
+            return self.unfold(|s| s.stream(body, &None, st));
+        }
         // evaluating the call as a canonical set would discard repeated assignments
         if let ExprKind::Call(_, args) = &e.kind
             && !args.is_empty()
@@ -155,9 +176,20 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
             && let [a, b] = args.as_slice()
         {
-            let interleaves = self.effects_of(a, env).any() && class.reduces() == Some(false);
+            let tests = self.effects_of(b, env).any();
+            let interleaves =
+                (tests || self.effects_of(a, env).any()) && class.reduces() == Some(false);
             if !interleaves && !self.narrows_lazily(st, e, a, class, env)? {
                 return self.whole_stream(e, env, st);
+            }
+            // TLC lists the right operand where the left has no members to list
+            if interleaves
+                && *op == BuiltinId::Intersect
+                && self.form(st, a, env) == SetClass::Lazy(LazyForm::Infinite)
+            {
+                return unsupported(
+                    "a lazy intersection with effects that lists its right operand",
+                );
             }
             let base = self.stream(a, env, st)?;
             let s = self.set_val(b, env, st)?;
@@ -166,7 +198,7 @@ impl<'a> Spec<'a> {
             } else {
                 Keep::In(s)
             };
-            return self.kept_stream(base, keep, st, e.id());
+            return self.kept_stream(base, keep, tests, st, e.id());
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
             if st.mode == super::super::Mode::Init
@@ -182,13 +214,8 @@ impl<'a> Spec<'a> {
             let base = self.stream(&b.set, env, st)?;
             self.binds_tuples(st, std::slice::from_ref(b), env)?;
             let keep = Keep::Pred(b, p, env.clone());
-            return match self.effects_under(p, 1, env).any() {
-                true => Ok(base.tested(&Test {
-                    keep: Rc::new(keep),
-                    site: e.id(),
-                })),
-                false => self.kept_stream(base, keep, st, e.id()),
-            };
+            let effects = self.effects_under(p, 1, env).any();
+            return self.kept_stream(base, keep, effects, st, e.id());
         }
         self.whole_stream(e, env, st)
     }
@@ -326,16 +353,8 @@ impl<'a> Spec<'a> {
         };
         let x = self.stream(a, env, st)?;
         let y = self.stream(b, env, st)?;
-        match if swapped { (y, x) } else { (x, y) } {
-            (Stream::Walked(Members::Static(mut p)), Stream::Walked(Members::Static(q))) => {
-                p.extend(q);
-                if p.len() > MAX_UNROLL {
-                    return too_large("a union", Some(p.len()), id);
-                }
-                Ok(Stream::listed(p))
-            }
-            (first, second) => Ok(Stream::Concat(Box::new([first, second]))),
-        }
+        let (first, second) = if swapped { (y, x) } else { (x, y) };
+        first.then(second, id)
     }
 
     /// Whether `e`, a `\cap`, `\` or filter of the enumerated operand `base`, must enumerate
@@ -364,16 +383,18 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The members of `base` that `keep`, which has no effect, admits in `base`'s order,
-    /// repeats included. Members the test of each is known for leave no test to the walk
+    /// The members of `base` that `keep` admits in `base`'s order, repeats included. Members
+    /// the test of each is known for leave no test to the walk, unless the test has `effects`
     fn kept_stream(
         &mut self,
         base: Stream<'a>,
         keep: Keep<'a>,
+        effects: bool,
         st: &St<'a>,
         site: ExprId,
     ) -> R<Stream<'a>> {
-        if let Stream::Walked(Members::Static(ms)) = &base
+        if !effects
+            && let Stream::Walked(Members::Static(ms)) = &base
             && let Some(kept) = self.kept_members(ms, &keep, st, Some(site))?
         {
             return Ok(Stream::listed(kept));

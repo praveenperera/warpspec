@@ -295,7 +295,7 @@ impl<'a> Spec<'a> {
             self.init_reads = true;
             // Init runs in TLC's order, so the registers it reads are those startup and the
             // Init walk so far left
-            return match regs.get(&reg) {
+            return match regs.values.get(&reg) {
                 Some(Ok(v)) => Ok(CoreVal::Static(v.clone())),
                 Some(Err(err)) => Err(super::super::admission(format!("register {reg:?}"), err)),
                 None => self.fail(FaultCause::EvalError, unset(), id),
@@ -330,6 +330,26 @@ impl<'a> Spec<'a> {
         }
         let site = self.effect_site();
         Ok(self.b.read_register(reg, site))
+    }
+
+    /// Declines the body `e` of a set or function TLC keeps lazily, `frames` of bounds inside
+    /// `env`, where it reads a register Init's walk may write before TLC evaluates it: the walk
+    /// has the registers only as they are where it stands
+    pub(in crate::pipeline::specialize) fn read_later(
+        &self,
+        e: &'a Expr,
+        frames: u32,
+        env: &Env<'a>,
+    ) -> R<()> {
+        if self.regs.as_ref().is_some_and(|r| r.change)
+            && self.effects_under(e, frames, env).reads_registers
+        {
+            return Err(Halt::from(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "a register Init writes, read in a set or function TLC evaluates later".into(),
+            }));
+        }
+        Ok(())
     }
 
     /// What a read of how the run was started gives in every state
@@ -495,7 +515,7 @@ impl<'a> Spec<'a> {
         let held = self.truth(predicate, &None, st, "an IF condition")?;
         let reg = RunRegister::Witnesses(place);
         let before = match &self.regs {
-            Some(regs) => match regs.get(&reg) {
+            Some(regs) => match regs.values.get(&reg) {
                 Some(Ok(v)) => CoreVal::Static(v.clone()),
                 Some(Err(err)) => {
                     return Err(super::super::admission(format!("register {reg:?}"), err));
@@ -524,7 +544,7 @@ impl<'a> Spec<'a> {
                     },
                     mode,
                 )?;
-                let regs = self.regs.as_mut().expect("Init register write");
+                let regs = &mut self.regs.as_mut().expect("Init register write").values;
                 let previous = regs.insert(reg, Ok(v.clone()));
                 if let Some(log) = &mut self.changes {
                     log.registers.push((reg, previous));

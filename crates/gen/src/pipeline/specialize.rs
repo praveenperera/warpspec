@@ -43,6 +43,7 @@ mod json;
 mod kinds;
 mod lazy;
 mod lexical;
+mod order;
 mod outcome;
 mod product;
 mod roots;
@@ -208,6 +209,7 @@ struct Assignment<'a> {
     /// How many run-time loops are around it
     loops: u32,
     facts: Binding<'a>,
+    order: order::WalkOrder,
 }
 
 #[derive(Clone)]
@@ -222,6 +224,7 @@ impl<'a> Binding<'a> {
             value,
             loops,
             facts: self.clone(),
+            order: order::WalkOrder::Unknown,
         }
     }
 }
@@ -276,6 +279,7 @@ enum UnionOrder {
 
 impl Assignment<'_> {
     fn observe(&self) -> &CoreVal {
+        self.order.used();
         if let Binding::Witness(w) = &self.facts
             && let Some(union) = &w.union
         {
@@ -286,6 +290,14 @@ impl Assignment<'_> {
 }
 
 type RegisterValue = Result<CanonValue, AdmissionError>;
+
+/// The registers Init's walk reads and writes as it goes
+#[derive(Clone, Debug, PartialEq)]
+struct InitRegisters {
+    values: BTreeMap<RunRegister, RegisterValue>,
+    /// Whether Init writes a register, so that a read means another value later in the walk
+    change: bool,
+}
 
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
@@ -374,7 +386,7 @@ pub(crate) struct Spec<'a> {
     unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
-    regs: Option<BTreeMap<RunRegister, RegisterValue>>,
+    regs: Option<InitRegisters>,
     /// What Init and startup left in each register they set. The search writes only integers, so
     /// a register they left unset holds one once it is set
     init_left: BTreeMap<RunRegister, LeftByInit>,

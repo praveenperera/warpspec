@@ -5,6 +5,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
+use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
@@ -60,7 +61,7 @@ impl<'a> Spec<'a> {
                 Some(_) | None => {
                     let v = match self.kept_domains.get(&b.set.id()) {
                         Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
+                        None => self.value_by(&b.set, env, st, Demand::Listed)?,
                     };
                     self.enumerable(v, id)?
                 }
@@ -108,7 +109,7 @@ impl<'a> Spec<'a> {
                     self.walked_interval(lo, hi, at)?
                 }
                 _ => {
-                    let v = self.value(&b.set, env, st)?;
+                    let v = self.value_by(&b.set, env, st, Demand::Listed)?;
                     Domain::Set(self.enumerable(v, id)?)
                 }
             };

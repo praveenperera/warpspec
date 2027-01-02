@@ -22,6 +22,7 @@
 
 mod arms;
 mod binds;
+mod chosen;
 mod filter;
 mod masks;
 mod members;
