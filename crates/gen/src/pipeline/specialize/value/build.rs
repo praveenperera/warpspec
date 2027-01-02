@@ -17,10 +17,10 @@ use super::super::{
 use super::Demand;
 use super::access::SEQ_ROOM;
 use super::compare::{comparable, mixed};
-use super::quantify::{CHOOSE_NONE, INIT_LISTED};
+use super::quantify::{CHOOSE_NONE, LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -211,16 +211,17 @@ impl<'a> Spec<'a> {
         if contexts > super::super::MAX_UNROLL {
             let of = RowBody {
                 kind: Collect::Map,
-                binds,
-                width: TupleWidth::Exact,
-                body,
+                value: &|s, row| {
+                    let inner = s.bind_loop(binds, row, TupleWidth::Exact, env, id)?;
+                    s.value(body, &inner, st)
+                },
             };
             let most = self.rows_before_stop(plan);
-            return match self.known_rows(&of, &statics, most, env, st, id)? {
+            return match self.known_rows(&of, &statics, most, id)? {
                 Rows::Known { kept, failing } => {
                     self.check_appended(plan, |s| s.int(kept.len()), id)?;
                     if let Some(row) = failing {
-                        return self.raise_row(&of, row, env, st);
+                        return self.raise_row(&of, row);
                     }
                     let sort = sorts::join_all(kept.iter().map(sorts::of_value));
                     self.compared(&sort, &sort, id, |s| {
@@ -740,11 +741,7 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
-        };
-        let rows = ops::product_rows(factors, most, what);
+        let rows = ops::product_rows(factors, LISTED, what);
         let rows = self.op(rows, id)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {

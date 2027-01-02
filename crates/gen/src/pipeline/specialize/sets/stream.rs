@@ -9,13 +9,14 @@ use warpspec_value::canon::CanonValue;
 use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
+use super::each::{RowBody, Rows};
 use super::{SetVal, member_frames};
 use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{
     Application, FuncKind, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
     private_union,
 };
-use crate::pipeline::core_ir::CoreVal;
+use crate::pipeline::core_ir::{Collect, CoreVal};
 use crate::pipeline::types::DeclineReason;
 
 /// Most members a register has room for of a set no stored form bounds
@@ -483,7 +484,27 @@ impl<'a> Spec<'a> {
         test: MemberTest<'a>,
         st: &St<'a>,
     ) -> R<Stream<'a>> {
-        if let Stream::Static(ms) = &base {
+        if let Stream::Static(ms) = &base
+            && ms.len() > MAX_UNROLL
+        {
+            let keeps = |s: &mut Self, row: Vec<CoreVal>| {
+                let [x] = <[CoreVal; 1]>::try_from(row)
+                    .or_else(|_| unsupported("a member of several parts"))?;
+                s.keeps(x, &test, st)
+            };
+            let of = RowBody {
+                kind: Collect::Filter,
+                value: &keeps,
+            };
+            // TLC tests each member as it reaches it, so where one fails the walk has to
+            if let Rows::Known {
+                kept,
+                failing: None,
+            } = self.listed_rows(&of, ms)?
+            {
+                return Ok(Stream::Static(kept));
+            }
+        } else if let Stream::Static(ms) = &base {
             let kept = self.try_fold(|s| {
                 let mut kept = Vec::with_capacity(ms.len());
                 for m in ms {

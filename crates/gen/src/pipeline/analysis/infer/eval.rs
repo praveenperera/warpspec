@@ -175,9 +175,10 @@ impl<'a> Infer<'a, '_> {
                         self.enumeration(xs)
                     }
                     None => {
-                        let env = self.bind(binds, cx, |i| BinderSite::SetMap(e.id(), i));
+                        let site = |i| BinderSite::SetMap(e.id(), i);
+                        let (env, contexts) = self.bind_counted(binds, cx, site);
                         let elem = self.eval(body, Cx { env, ..cx });
-                        self.s.set(elem, None)
+                        self.s.set(elem, contexts)
                     }
                 }
             }
@@ -396,7 +397,18 @@ impl<'a> Infer<'a, '_> {
         cx: Cx,
         site: impl Fn(u32) -> BinderSite,
     ) -> EnvId {
+        self.bind_counted(binds, cx, site).0
+    }
+
+    /// [`Self::bind`] and the most contexts the bounds have, where the sets' shapes bound them
+    fn bind_counted(
+        &mut self,
+        binds: &'a [Bind],
+        cx: Cx,
+        site: impl Fn(u32) -> BinderSite,
+    ) -> (EnvId, Option<u32>) {
         let mut env = cx.env;
+        let mut contexts = Some(1u32);
         let mut prev = None;
         for (idx, b) in binds.iter().enumerate() {
             let set = match prev {
@@ -407,8 +419,9 @@ impl<'a> Infer<'a, '_> {
             let x = self.s.elem(set);
             let bind_site = site(u32::try_from(idx).unwrap_or(u32::MAX));
             env = self.bind_one(b, x, env, bind_site);
+            contexts = contexts.and_then(|n| n.checked_mul(self.s.most(set)?));
         }
-        env
+        (env, contexts)
     }
 
     pub(super) fn bind_one(&mut self, b: &Bind, x: ShapeId, env: EnvId, site: BinderSite) -> EnvId {

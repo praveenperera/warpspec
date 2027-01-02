@@ -12,8 +12,8 @@ use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
 };
 
-/// Most members a set of functions, records or tuples may list in Init, whose walk runs once
-pub(in crate::pipeline::specialize) const INIT_LISTED: usize = 1 << 20;
+/// Most members a set of functions, records or tuples may list
+pub(in crate::pipeline::specialize) const LISTED: usize = 1 << 20;
 
 pub(super) const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
                            but no element of S satisfied P";

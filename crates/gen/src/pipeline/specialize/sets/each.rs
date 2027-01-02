@@ -8,14 +8,12 @@
 use std::cmp::Ordering;
 
 use warpspec_lir::budget::NODE_LIMIT;
-use warpspec_sema::hir::{Bind, Expr, ExprId};
+use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::action::choose;
 use super::super::entries::SetMaterializationPlan;
-use super::super::env::Env;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, Trial, sorts, too_large, unsupported};
-use super::binds::TupleWidth;
 use crate::pipeline::core_ir::eval::{Evaluator, Stop};
 use crate::pipeline::core_ir::{
     Action, Collect, CoreVal, Domain, IterPlan, LoopPlan, Sort, TempId,
@@ -38,39 +36,20 @@ pub(in crate::pipeline::specialize) enum Rows<T> {
     Runtime,
 }
 
-/// A row's body: a filter's predicate or a map's expression under the bounds `binds`
-pub(in crate::pipeline::specialize) struct RowBody<'a> {
+/// What a row gives: whether a filter keeps its member, or a map's value
+pub(in crate::pipeline::specialize) struct RowBody<'r, 'a> {
     pub kind: Collect,
-    pub binds: &'a [Bind],
-    pub width: TupleWidth,
-    pub body: &'a Expr,
+    pub value: &'r dyn Fn(&mut Spec<'a>, Vec<CoreVal>) -> R<CoreVal>,
 }
 
 impl<'a> Spec<'a> {
-    /// The value the body gives one row, whose bounds have the values `row`
-    pub(super) fn row_value(
-        &mut self,
-        of: &RowBody<'a>,
-        row: Vec<CoreVal>,
-        env: &Env<'a>,
-        st: &St,
-    ) -> R<CoreVal> {
-        let inner = self.bind_loop(of.binds, row, of.width, env, Some(of.body.id()))?;
-        match of.kind {
-            Collect::Filter => self.truth(of.body, &inner, st, "a set filter's predicate"),
-            Collect::Map => self.value(of.body, &inner, st),
-        }
-    }
-
     /// What the contexts of `sets` give under `of`, the first bound varying fastest, up to
     /// `most` kept: a filter's members, a map's values with their repeats
     pub(in crate::pipeline::specialize) fn known_rows(
         &mut self,
-        of: &RowBody<'a>,
+        of: &RowBody<'_, 'a>,
         sets: &[CanonValue],
         most: usize,
-        env: &Env<'a>,
-        st: &St,
         id: Option<ExprId>,
     ) -> R<Rows<CanonValue>> {
         let sorts: Vec<Sort> = sets
@@ -85,7 +64,7 @@ impl<'a> Spec<'a> {
             ops::product_rows(dims.clone(), KNOWN, "the contexts of a bound"),
             id,
         )?;
-        match self.shared_rows(of, &sorts, rows.map(Ok), most, env, st)? {
+        match self.shared_rows(of, &sorts, rows.map(Ok), most)? {
             Rows::Runtime => {}
             known @ Rows::Known { .. } => return Ok(known),
         }
@@ -93,19 +72,31 @@ impl<'a> Spec<'a> {
             ops::product_rows(dims, KNOWN, "the contexts of a bound"),
             id,
         )?;
-        self.separate_rows(of, rows, most, env, st)
+        self.separate_rows(of, rows, most)
+    }
+
+    /// What the members `listed`, repeats included, give under `of`
+    pub(super) fn listed_rows(
+        &mut self,
+        of: &RowBody<'_, 'a>,
+        listed: &[CanonValue],
+    ) -> R<Rows<CanonValue>> {
+        let sort = [sorts::join_all(listed.iter().map(sorts::of_value))];
+        let rows = || listed.iter().map(|x| vec![x.clone()]);
+        match self.shared_rows(of, &sort, rows().map(Ok), usize::MAX)? {
+            Rows::Runtime => self.separate_rows(of, rows(), usize::MAX),
+            known @ Rows::Known { .. } => Ok(known),
+        }
     }
 
     /// Specializes the body once and evaluates what it writes at each row. No code and no fault
     /// site of this trial is kept. [`Rows::Runtime`] where the one body does not serve every row
     pub(super) fn shared_rows(
         &mut self,
-        of: &RowBody<'a>,
+        of: &RowBody<'_, 'a>,
         members: &[Sort],
         rows: impl Iterator<Item = Result<Vec<CanonValue>, OpError>>,
         most: usize,
-        env: &Env<'a>,
-        st: &St,
     ) -> R<Rows<CanonValue>> {
         if members.iter().any(sorts::has_dynamic) {
             return Ok(Rows::Runtime);
@@ -120,7 +111,7 @@ impl<'a> Spec<'a> {
             };
             let row = temps.iter().zip(members);
             let row = row.map(|(t, sort)| CoreVal::Dynamic(*t, sort.clone()));
-            let body = s.block(|s| s.row_value(of, row.collect(), env, st))?;
+            let body = s.block(|s| (of.value)(s, row.collect()))?;
             let mut at = Evaluator::new(s.tree, base);
             let mut kept = Vec::new();
             for row in rows {
@@ -162,11 +153,9 @@ impl<'a> Spec<'a> {
     /// [`ROW_WORK`] instead of the model's own allowance
     fn separate_rows(
         &mut self,
-        of: &RowBody<'a>,
+        of: &RowBody<'_, 'a>,
         rows: impl Iterator<Item = Vec<CanonValue>>,
         most: usize,
-        env: &Env<'a>,
-        st: &St,
     ) -> R<Rows<CanonValue>> {
         let saved = (self.budget, self.unrolled);
         let mut left = ROW_WORK;
@@ -174,7 +163,7 @@ impl<'a> Spec<'a> {
         for row in rows {
             let value = self.probe(|s| {
                 let known = row.iter().cloned().map(CoreVal::Static).collect();
-                let v = s.row_value(of, known, env, st)?;
+                let v = (of.value)(s, known)?;
                 Ok(match (v, s.b.top_stmts().is_empty()) {
                     (CoreVal::Static(v), true) => Trial::Folded(Some(v)),
                     _ => Trial::Proof(None),
@@ -226,13 +215,11 @@ impl<'a> Spec<'a> {
     /// Raises the error of the row `row`, whose evaluation failed
     pub(in crate::pipeline::specialize) fn raise_row<T>(
         &mut self,
-        of: &RowBody<'a>,
+        of: &RowBody<'_, 'a>,
         row: Vec<CanonValue>,
-        env: &Env<'a>,
-        st: &St,
     ) -> R<T> {
         let row = row.into_iter().map(CoreVal::Static).collect();
-        self.row_value(of, row, env, st)?;
+        (of.value)(self, row)?;
         unsupported("a large known set whose row fails only as a run evaluates it")
     }
 }
@@ -241,8 +228,31 @@ impl<'a> Spec<'a> {
 type Visit<'v, 'a> = &'v dyn Fn(&mut Spec<'a>, CoreVal) -> R<Action>;
 
 impl<'a> Spec<'a> {
-    /// Visits `listed`, more members than code is written for, in the order given, repeats
-    /// included: one loop for each stretch a set holds in the same order
+    /// Whether the walk from `st` visits `listed` in loops rather than writing code for each
+    pub(in crate::pipeline::specialize) fn loops_over(
+        &mut self,
+        listed: &[CanonValue],
+        st: &St,
+    ) -> bool {
+        if listed.len() > MAX_UNROLL {
+            return true;
+        }
+        if !st.mode.action() {
+            return false;
+        }
+        if listed.len() > self.unroll {
+            // a loop holds each member in one form
+            let sort = sorts::join_all(listed.iter().map(sorts::of_value));
+            if !matches!(sort, Sort::Bottom | Sort::Dynamic) {
+                return true;
+            }
+        }
+        self.unrolled = self.unrolled.max(listed.len());
+        false
+    }
+
+    /// Visits `listed` in the order given, repeats included: one loop for each stretch a set
+    /// holds in the same order
     pub(in crate::pipeline::specialize) fn each_listed(
         &mut self,
         listed: Vec<CanonValue>,

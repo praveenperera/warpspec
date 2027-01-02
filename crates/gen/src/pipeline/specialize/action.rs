@@ -970,7 +970,7 @@ impl<'a> Spec<'a> {
                 {
                     return Ok(each);
                 }
-                if ms.len() > MAX_UNROLL {
+                if self.loops_over(&ms, &st) {
                     return self
                         .each_listed(ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()));
                 }
@@ -1045,7 +1045,7 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
-            Stream::Static(ms) if ms.len() > MAX_UNROLL => self.each_listed(ms, &|s, x| {
+            Stream::Static(ms) if self.loops_over(&ms, &st) => self.each_listed(ms, &|s, x| {
                 s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
             }),
             Stream::Static(ms) => {
@@ -1170,7 +1170,12 @@ impl<'a> Spec<'a> {
         let statics = if st.mode.action() {
             self.unrolled(&domains)
         } else {
-            static_domains(&domains)
+            static_domains(&domains).filter(|sets| {
+                let sizes = sets
+                    .iter()
+                    .map(|s| super::members(s).map_or(0, |xs| xs.len()));
+                sizes.fold(1, usize::saturating_mul) <= MAX_UNROLL
+            })
         };
         match statics {
             Some(statics) => {

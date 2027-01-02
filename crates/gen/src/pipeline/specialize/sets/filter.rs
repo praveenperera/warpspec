@@ -4,7 +4,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::Env;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_bool, too_large};
+use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_bool, too_large, unsupported};
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::each::{RowBody, Rows};
@@ -33,6 +33,25 @@ impl<'a> Spec<'a> {
                 let ms = self.set_members(&s, id)?.to_vec();
                 if ms.is_empty() {
                     return Ok(CoreVal::Static(s));
+                }
+                if ms.len() > MAX_UNROLL {
+                    let of = RowBody {
+                        kind: Collect::Filter,
+                        value: &|s, row| {
+                            let [x] = <[CoreVal; 1]>::try_from(row)
+                                .or_else(|_| unsupported("a member of several parts"))?;
+                            let inside = s.member_of_operand(x, target, member_kind, st, id)?;
+                            Ok(if keep_in { inside } else { s.not(inside) })
+                        },
+                    };
+                    let sets = std::slice::from_ref(&s);
+                    return match self.known_rows(&of, sets, usize::MAX, id)? {
+                        Rows::Known { kept, failing } => match failing {
+                            Some(row) => self.raise_row(&of, row),
+                            None => self.op(self.tree.set(kept), id).map(CoreVal::Static),
+                        },
+                        Rows::Runtime => too_large("a set temporary", None, id),
+                    };
                 }
                 let mut kept: Vec<CanonValue> = Vec::new();
                 let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
@@ -147,14 +166,12 @@ impl<'a> Spec<'a> {
                 .map(|v| s.set_members(v, id))
                 .collect::<R<Vec<_>>>()?;
             // product_rows advances its first coordinate fastest, TLC its last.
-            let rows = match ops::product_rows(
-                factors,
-                super::super::value::INIT_LISTED,
-                "an initial product",
-            ) {
-                Ok(rows) => rows,
-                Err(stop) => return Ok(Some(Err(stop))),
-            };
+            let rows =
+                match ops::product_rows(factors, super::super::value::LISTED, "an initial product")
+                {
+                    Ok(rows) => rows,
+                    Err(stop) => return Ok(Some(Err(stop))),
+                };
             let tree = s.tree;
             let mut members = rows
                 .map(|row| tree.function(keys.iter().cloned().zip(row.into_iter().rev()).collect()))
@@ -165,23 +182,23 @@ impl<'a> Spec<'a> {
             let sort = sorts::of_value(first);
             let of = RowBody {
                 kind: Collect::Filter,
-                binds: std::slice::from_ref(bind),
-                width: TupleWidth::Exact,
-                body: pred,
+                value: &|s, row| {
+                    let bind = std::slice::from_ref(bind);
+                    let inner = s.bind_loop(bind, row, TupleWidth::Exact, env, id)?;
+                    s.truth(pred, &inner, st, "a set filter's predicate")
+                },
             };
             let members = members.map(|member| member.map(|member| vec![member]));
-            Ok(
-                match s.shared_rows(&of, &[sort], members, usize::MAX, env, st)? {
-                    Rows::Known {
-                        kept,
-                        failing: None,
-                    } => Some(Ok(kept)),
-                    Rows::Known {
-                        failing: Some(_), ..
-                    }
-                    | Rows::Runtime => None,
-                },
-            )
+            Ok(match s.shared_rows(&of, &[sort], members, usize::MAX)? {
+                Rows::Known {
+                    kept,
+                    failing: None,
+                } => Some(Ok(kept)),
+                Rows::Known {
+                    failing: Some(_), ..
+                }
+                | Rows::Runtime => None,
+            })
         });
         match result {
             Ok(rows) => self.op(rows.transpose(), id),
@@ -232,17 +249,18 @@ impl<'a> Spec<'a> {
         if self.set_members(&set, id)?.len() > MAX_UNROLL {
             let of = RowBody {
                 kind: Collect::Filter,
-                binds: std::slice::from_ref(b),
-                width,
-                body: p,
+                value: &|s, row| {
+                    let inner = s.bind_loop(std::slice::from_ref(b), row, width, env, id)?;
+                    s.truth(p, &inner, st, "a set filter's predicate")
+                },
             };
             let most = self.rows_before_stop(plan);
             let sets = std::slice::from_ref(&set);
-            return match self.known_rows(&of, sets, most, env, st, id)? {
+            return match self.known_rows(&of, sets, most, id)? {
                 Rows::Known { kept, failing } => {
                     self.check_appended(plan, |s| s.int(kept.len()), id)?;
                     if let Some(row) = failing {
-                        return self.raise_row(&of, row, env, st);
+                        return self.raise_row(&of, row);
                     }
                     self.op(self.tree.set(kept), id).map(CoreVal::Static)
                 }
