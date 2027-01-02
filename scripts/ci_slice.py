@@ -11,6 +11,8 @@ A path that reaches every job is handed to the full plan. A path that no rule ex
 apart from it, since nothing then says which tests answer for it.
 """
 
+from __future__ import annotations
+
 import re
 import subprocess
 import sys

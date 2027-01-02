@@ -4,6 +4,8 @@ This splits a file at its braces after blanking comments and literals. It expand
 resolves no names, so a caller must treat what it cannot place as reaching everything.
 """
 
+from __future__ import annotations
+
 import os
 import re
 from bisect import bisect_right

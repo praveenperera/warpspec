@@ -1,9 +1,14 @@
 """Selection checks for the CI test runner"""
 
+from __future__ import annotations
+
+import ast
+import contextlib
 import io
 import json
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -25,6 +30,78 @@ import ci_tests as ci
 
 def binary(suite: str, names: list[str]) -> ci.TestBinary:
     return ci.TestBinary(suite, Path("test-binary"), names)
+
+
+class Annotations(unittest.TestCase):
+    """CI runs Python 3.12 and 3.13, which evaluate an annotation where it stands. 3.14 does not"""
+
+    IMPORT = "from __future__ import annotations"
+
+    def unguarded(self, source):
+        tree = ast.parse(source)
+        annotated = any(isinstance(node, ast.AnnAssign) or getattr(node, "annotation", None)
+                        or getattr(node, "returns", None) for node in ast.walk(tree))
+        return annotated and not any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                                     and any(name.name == "annotations" for name in node.names)
+                                     for node in tree.body)
+
+    def test_every_script_with_annotations_defers_them(self):
+        paths = sorted((ci.ROOT / "scripts").rglob("*.py"))
+        self.assertIn(ci.ROOT / "scripts/ci_tests.py", paths)
+        self.assertEqual([str(path.relative_to(ci.ROOT)) for path in paths
+                          if self.unguarded(path.read_text())], [], f"add `{self.IMPORT}` to them")
+
+    def test_an_annotation_without_the_import_is_found(self):
+        for source in ("def checks() -> Check: ...\n", "def run(check: Check): ...\n",
+                       "class Plan:\n    check: Check\n", "def run(*checks: Check): ...\n"):
+            self.assertTrue(self.unguarded(source), source)
+            self.assertFalse(self.unguarded(f"{self.IMPORT}\n{source}"), source)
+        self.assertFalse(self.unguarded("def run(check): ...\n"))
+
+
+class WorkflowCommands(unittest.TestCase):
+    """Each ci_tests.py command of a workflow is one the script accepts"""
+
+    HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
+                "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run",
+                "slice_plan", "run_slice")
+
+    def commands(self):
+        for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
+            for line in path.read_text().splitlines():
+                if found := re.match(r"(?:- )?(?:run: )?(?:out=\$\()?python3 scripts/ci_tests\.py ([^|>]+)",
+                                     line.strip()):
+                    yield path.name, found[1].strip().removesuffix(")")
+
+    def test_every_command_of_a_workflow_has_a_handler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "modules").write_text("alias\n")
+            values = {"RUNNER_TEMP": tmp, "PART": "cli", "SHARD": "1/2"}
+            seen = set()
+            for workflow, command in self.commands():
+                # ${NAME:+words} stands for its words, as in a run where NAME is set
+                command = re.sub(r"\$\{\w+:\+([^}]*)\}", r"\1", command)
+                argv = shlex.split(re.sub(r"\$(\w+)", lambda name: values.get(name[1], name[1]), command))
+                with contextlib.ExitStack() as stack, redirect_stderr(io.StringIO()) as err:
+                    handlers = [stack.enter_context(patch.object(ci, name)) for name in self.HANDLERS]
+                    try:
+                        ci.dispatch(argv)
+                    except SystemExit:
+                        self.fail(f"{workflow}: {command}: {err.getvalue()}")
+                self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
+                seen.add(argv[0])
+        self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
+                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice"}, seen)
+
+    def test_a_full_batch_is_planned_with_and_without_the_audit(self):
+        for extra, audits in (([], 0), (["--include-soundness"], ci.ALL_SHARDED["soundness_audit"])):
+            with redirect_stdout(io.StringIO()) as out:
+                ci.main(["pr-plan", "--full", *extra])
+            plan = dict(line.split("=", 1) for line in out.getvalue().splitlines())
+            self.assertEqual(plan["scope"], "full")
+            jobs = [job["part"] for job in json.loads(plan["matrix"])["include"]]
+            self.assertEqual(jobs.count("soundness_audit"), audits)
+            self.assertIn("crates-gen", jobs)
 
 
 class FastLocal(unittest.TestCase):
@@ -1541,13 +1618,15 @@ class JobShards(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], [tests] * 2)
         self.assertEqual(sorted(n for call in run.call_args_list for n in call.args[1]), names)
 
-    def test_the_rustc_cells_and_the_rest_of_cross_product_are_two_jobs(self):
+    def test_the_rustc_job_leaves_out_only_the_cells_of_other_backends(self):
         source = (ci.ROOT / "tests/cross_product.rs").read_text()
         cells = re.findall(r'^    (\w+): &\w+, (?:"(\w+)"|AUTO_COLD);$', source, re.M)
         self.assertEqual(len(cells), 12)
         self.assertEqual({name for name, _ in cells if name.endswith(ci.RUSTC_CELL)},
                          {name for name, backend in cells if backend == "rustc"})
-        names = [*(name for name, _ in cells), "a_new_test"]
+        others = re.findall(r"^ *#\[test\]\n *fn (\w+)\(", source, re.M)
+        self.assertIn("four_workers_keep_the_recorded_first_failure", others)
+        names = [*(name for name, _ in cells), *others, "a_new_test"]
         tests = binary("cross_product", names)
         ran = {}
         with patch.object(ci, "listed", return_value=tests), patch.dict(os.environ), \
@@ -1557,8 +1636,10 @@ class JobShards(unittest.TestCase):
                 ran[part] = run.call_args.args[1]
         self.assertCountEqual(ran["rustc-cross_product"],
                               ["interned_on_rustc", "nullable_on_rustc", "packed_on_rustc",
-                               "sparse_on_rustc"])
-        self.assertEqual(sorted(ran["cross_product"] + ran["rustc-cross_product"]), sorted(names))
+                               "sparse_on_rustc", *others, "a_new_test"])
+        self.assertCountEqual(ran["cross_product"],
+                              [*(name for name, backend in cells if backend != "rustc"),
+                               *others, "a_new_test"])
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/3"], ["4/3"], ["1/6"], ["1/3", "--", "filter"],

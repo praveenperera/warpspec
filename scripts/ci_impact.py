@@ -10,6 +10,8 @@ reaches the tests whose sources name it. `Workspace.claim` answers with one of
   Untested    no test on a pull request can fail because of it, with the reason
 """
 
+from __future__ import annotations
+
 import os
 import re
 import tomllib

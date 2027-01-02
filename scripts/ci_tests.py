@@ -142,8 +142,10 @@ SHARDED_PARTS = {
 }
 
 # cross_product names a test for each backend, so its rustc cells are a job of their own. They
-# took 10 of the suite's 13 minutes
+# took 10 of the suite's 13 minutes. Its tests named for no backend go through several, so both
+# jobs run them
 RUSTC_CELL = "_on_rustc"
+OTHER_CELLS = ("_on_jit", "_on_auto_cold")
 
 # The parts that build nothing of the workspace themselves: they wait for build-linux and run its
 # binaries, which WARPSPEC_PREBUILT_MANIFEST names. Every suite of warpspec is among them
@@ -1105,8 +1107,10 @@ def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
         return [name for name in names if "metal" not in name and "real_rustc" not in name]
-    if part in {"cross_product", "rustc-cross_product"}:
-        return [name for name in names if name.endswith(RUSTC_CELL) == (part in RUSTC_SHARDS)]
+    if part == "cross_product":
+        return [name for name in names if not name.endswith(RUSTC_CELL)]
+    if part == "rustc-cross_product":
+        return [name for name in names if not name.endswith(OTHER_CELLS)]
     return names
 
 
@@ -1917,7 +1921,8 @@ def dispatch(argv: list[str]) -> None:
     if "--" in argv:
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
-    full = args[-1:] == ["--full"]
+    # a plan's --full asks for every job, not for audits above the local limit
+    full = args[-1:] == ["--full"] and args[0] != "pr-plan"
     if full:
         if args[0] not in AUDIT_COMMANDS and args[:2] != ["run", "soundness_audit"]:
             fail("--full applies only to audit runs")
