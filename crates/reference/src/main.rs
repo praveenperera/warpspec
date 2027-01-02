@@ -31,6 +31,7 @@ pub mod product {
     pub(crate) mod generate;
     pub(crate) mod install;
     pub(crate) mod java;
+    pub(crate) mod nvrtc;
     pub(crate) mod pcal;
     pub(crate) mod progress;
     pub(crate) mod report;

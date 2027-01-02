@@ -190,7 +190,9 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
             format!("v1/runtime/{hash}"),
             ".complete",
             // the SHA-256 of 1000 zero bytes
-            format!("warpspec-tree-v1\nruntime {hash}\n541b3e9daa09b20bf85fa273e5cbd3e80185aa4ec298e765db87742b70138a53 1000 lib.rs\n"),
+            format!(
+                "warpspec-tree-v1\nruntime {hash}\n541b3e9daa09b20bf85fa273e5cbd3e80185aa4ec298e765db87742b70138a53 1000 lib.rs\n"
+            ),
         ),
     ];
     let leave = |target_bytes: u64| {
@@ -202,10 +204,7 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
             let held = entry.join(held);
             fs::create_dir_all(held.parent().unwrap()).unwrap();
             fs::write(entry.join(marker), text).unwrap();
-            fs::File::create(held)
-                .unwrap()
-                .set_len(bytes)
-                .unwrap();
+            fs::File::create(held).unwrap().set_len(bytes).unwrap();
         }
     };
     let left = || old.each_ref().map(|(entry, ..)| cache.join(entry).exists());
@@ -1837,6 +1836,8 @@ fn symlinked_code_dir_never_reads_touches_writes_or_removes_external_files() {
     assert_eq!(images(&cache).len(), 1);
     assert_eq!(fs::read(&outside).unwrap(), fs::read(&image).unwrap());
     assert_eq!(modified(&outside), before);
+}
+
 /// Drops what differs between two runs of one command: times, rates and the cache's own state
 fn untimed(v: &mut Value) {
     match v {

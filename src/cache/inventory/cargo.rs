@@ -7,7 +7,7 @@ use warpspec_cachefile::CacheDir;
 /// Whether `dir`, which the marker file `marker` marks, holds only a build of runners: this
 /// release's `models/`, `runtime/` and `target/`, or the cargo target directory itself, as older
 /// releases marked it
-pub(in crate::cache) fn is_build_tree(dir: &Path, marker: &str) -> bool {
+pub(in super::super) fn is_build_tree(dir: &Path, marker: &str) -> bool {
     every_child(dir, |kind, name, path| match (kind, name) {
         (Kind::File, _) => name == marker || is_target_file(name),
         (Kind::Dir, "models") => every_child(path, |kind, name, path| {
@@ -26,7 +26,7 @@ pub(in crate::cache) fn is_build_tree(dir: &Path, marker: &str) -> bool {
 
 /// Whether the cargo target directory `dir` was tagged by cargo and built a runner. An older
 /// release's build directory has no marker, and only this tells it from another project's
-pub(in crate::cache) fn holds_host_artifact(dir: &Path) -> bool {
+pub(in super::super) fn holds_host_artifact(dir: &Path) -> bool {
     let is_tagged = fs::symlink_metadata(dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file());
     is_tagged
         && fs::read_dir(dir.join("release")).is_ok_and(|files| {
@@ -64,7 +64,7 @@ fn is_generated_model(dir: &Path) -> bool {
 
 /// Whether `dir` is a tree of runtime sources from the first releases, whose marker names the
 /// tree `name` and lists nothing
-pub(in crate::cache) fn is_named_runtime(dir: &Path, name: &str) -> bool {
+pub(in super::super) fn is_named_runtime(dir: &Path, name: &str) -> bool {
     const MARKER: &str = ".complete";
     let is_named = CacheDir::root(dir).open_regular(MARKER).is_ok_and(|file| {
         let mut text = String::new();

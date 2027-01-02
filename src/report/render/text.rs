@@ -120,7 +120,7 @@ fn alias_notices(a: &Answer) {
 }
 
 /// The report's first line: what was checked and where. A check no engine took has none
-pub(in crate::report) fn heading(output: &Output, searched: Option<NonZeroU32>) {
+pub(in super::super) fn heading(output: &Output, searched: Option<NonZeroU32>) {
     let (Some(request), Some(ran)) = (&output.request, Ran::of(output, searched)) else {
         return;
     };

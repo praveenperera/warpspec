@@ -1613,7 +1613,7 @@ Inv == \\A i \\in {{x + 1}} : {inv}
         );
         check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
             if forced_run(at) && name == "PrintsSetInState" {
-                Decline::Effects.assert(at, code, v);
+                Decline::HeldRecord.assert(at, code, v);
                 return;
             }
             assert_eq!(code, Some(0), "{at}: {v}");

@@ -2,13 +2,9 @@
 
 use std::fs;
 
-<<<<<<< HEAD
 use xtask::bench::host::py_round;
-||||||| 3e86a7b80
-=======
 use serde_json::json;
 
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use xtask::util::{Catalog, Counts, ManifestModel, load_manifest, py_splitlines, slug, tail_lines};
 use xtask::verify::checked::{Answer, Checked};
 use xtask::verify::conformance::Engine;

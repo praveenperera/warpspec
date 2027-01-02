@@ -223,32 +223,13 @@ fn doctor(bin: &Path, cache: &Path) -> Result<()> {
             .args(["doctor", "--json", "--cache-dir"])
             .arg(cache),
     )?;
-    println!("doctor: jit {}", v["jit"]);
+    println!("doctor: jit {}", v["cpu"]["cranelift"]);
     ensure!(v["ok"] == true, "doctor reported not ok: {v}");
-<<<<<<< HEAD
     ensure!(
-        v["runtime"]["embedded"] == true,
-        "runtime not embedded: {v}"
+        v["cpu"]["cranelift"]["ok"] == true,
+        "the JIT is unavailable: {v}"
     );
-    v["runtime"]["hash"]
-        .as_str()
-        .filter(|hash| !hash.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| eyre!("runtime hash missing: {v}"))
-||||||| 3e86a7b80
-    ensure!(
-        v["runtime"]["available"] == true,
-        "runtime not embedded: {v}"
-    );
-    v["runtime"]["hash"]
-        .as_str()
-        .filter(|hash| !hash.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| eyre!("runtime hash missing: {v}"))
-=======
-    ensure!(v["jit"]["available"] == true, "the JIT is unavailable: {v}");
     Ok(())
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 /// The installed binary checks the spec on the JIT, outside the checkout, with TLC's

@@ -53,8 +53,7 @@ fn a_ready_machine_is_described_in_full() {
     assert_eq!(report["generator"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["generator"]["path"], report["warpspec"]["path"]);
     assert_eq!(report["generator"]["error"], Value::Null);
-    assert_eq!(report["runtime"]["embedded"], true);
-    assert_eq!(report["runtime"]["error"], Value::Null);
+    assert!(report.get("runtime").is_none(), "{report}");
     let cpu = &report["cpu"];
     assert_eq!(cpu["arch"], std::env::consts::ARCH);
     assert_eq!(cpu["os"], std::env::consts::OS);
@@ -64,7 +63,7 @@ fn a_ready_machine_is_described_in_full() {
     // the triple alone, without Cranelift's settings
     let target = cpu["cranelift"]["target"].as_str().unwrap();
     assert!(target.contains('-') && !target.contains(' '), "{target}");
-    assert!(report["rust"]["note"].is_string());
+    assert!(report.get("rust").is_none(), "{report}");
 
     let status = cache.ok(&["status"]);
     let found = &report["cache"];
@@ -193,7 +192,7 @@ fn an_invalid_limit_fails_the_doctor_and_names_the_variable() {
 
 /// The directories and locks a check opens, which it opens without following a symlink
 const AREAS: [&str; 7] = ["code", "meta", "warm", "models", "targets", "ptx", "cuda"];
-const LOCKS: [&str; 3] = ["cache.lock", "publish.lock", "targets.lock"];
+const LOCKS: [&str; 2] = ["cache.lock", "publish.lock"];
 
 #[test]
 fn a_layout_part_of_the_wrong_kind_fails_the_doctor() {

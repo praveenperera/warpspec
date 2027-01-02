@@ -3654,7 +3654,6 @@ protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_uncha
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
 
 [[replaced]]
-<<<<<<< HEAD
 test = "warpspec-abi/lib::trace_recovery::tests::a_printer_exception_preempts_successor_error_replay"
 change = "deleted"
 protected_by = ["warpspec-abi/lib::trace_recovery::tests::a_printer_exception_leaves_the_successor_error_to_its_replay"]
@@ -5606,8 +5605,8 @@ protected_by = [
     "warpspec/soundness_audit::startup::substituted_invariant_definition_evaluates_on_states",
 ]
 reason = "The compiled engines refused these invariants. They must now give the error TLC gives, as the interpreter does"
-||||||| 3e86a7b80
-=======
+
+[[replaced]]
 test = "warpspec-host/lib::search::visited::tests::automatic_storage_stays_in_memory_and_takes_the_key_the_model_allows"
 change = "deleted"
 protected_by = ["warpspec-host/lib::search::visited::tests::automatic_storage_starts_in_memory_and_takes_the_key_the_model_allows"]
@@ -6137,4 +6136,3 @@ test = "warpspec/check::a_pruned_successor_past_its_cap_passes_or_names_what_ove
 change = "deleted"
 protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes", "warpspec/trap_reasons::each_value_that_outgrows_its_room_is_named"]
 reason = "The same models in the same modes. The wide one now passes with TLC's totals where it stopped, as its bound is proven. A sequence past an open bound still stops and is named"
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f

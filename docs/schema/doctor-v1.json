@@ -8,10 +8,8 @@
     "ok",
     "warpspec",
     "generator",
-    "runtime",
     "cpu",
     "gpu",
-    "rust",
     "cache",
     "hints"
   ],
@@ -62,29 +60,6 @@
           ]
         },
         "version": {
-          "type": "string"
-        },
-        "error": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      }
-    },
-    "runtime": {
-      "type": "object",
-      "required": [
-        "embedded",
-        "hash",
-        "error"
-      ],
-      "properties": {
-        "embedded": {
-          "type": "boolean",
-          "description": "Whether the program carries the sources `--cpu-backend rustc` builds with"
-        },
-        "hash": {
           "type": "string"
         },
         "error": {
@@ -234,36 +209,6 @@
             "null"
           ],
           "description": "Why there is no usable GPU"
-        }
-      }
-    },
-    "rust": {
-      "type": "object",
-      "required": [
-        "cargo",
-        "rustc",
-        "available",
-        "note"
-      ],
-      "properties": {
-        "cargo": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rustc": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "available": {
-          "type": "boolean",
-          "description": "Whether `--cpu-backend rustc` has all it needs"
-        },
-        "note": {
-          "type": "string"
         }
       }
     },

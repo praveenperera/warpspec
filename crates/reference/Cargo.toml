@@ -85,3 +85,4 @@ sha2 = "0.10"
 # as the tests of src/runner.rs need it, which tests/units.rs mounts
 [dev-dependencies]
 warpspec-gen = { workspace = true, features = ["fixtures"] }
+jsonschema = { version = "0.56", default-features = false }

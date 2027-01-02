@@ -50,13 +50,7 @@ npm i -g warpspec
 npx warpspec check Spec.tla
 ```
 
-<<<<<<< HEAD
-The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to see what this machine can check on, without creating a cache.
-||||||| 3e86a7b80
-The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
-=======
-The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to see what this machine can check on, without creating a cache.
 
 For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. The [install script](scripts/install.sh) installs the [agent skill](skills/warpspec/SKILL.md) when you pass `--skill-dir DIR`.
 

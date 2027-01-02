@@ -455,7 +455,7 @@ fn error(integers: IntegerPolicy, v: &Verdict, message: &str) -> Value {
 }
 
 /// The `error.kind` of an error computing or admitting a successor, by what raised it
-pub(in crate::report) fn next_kind(cause: NextCause) -> &'static str {
+pub(in super::super) fn next_kind(cause: NextCause) -> &'static str {
     match cause {
         NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
         NextCause::Composed => "composed_evaluation",
