@@ -7,7 +7,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Upgrading from 0.4.0
 
 - `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts.
-- A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
+- A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone. `warpspec tlc -lncheck off`, which searches for no cycle, still answers, unless the merged states disagree on a safety part such as `~<>P`.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
 - Checkpoints saved by earlier versions are refused. Start those checks again.
@@ -51,7 +51,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Checks and TLC parity
 
 - A cfg set with more entries than `-maxSetSize` allows, or a declared constant's cfg set whose members TLC cannot compare, exits 255 at startup, as in TLC. Repeats written in a cfg set or an `INSTANCE ... WITH` count toward the limit wherever TLC keeps them. The size error comes before any later cfg error and every error in the spec, including a syntax error.
-- With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict.
+- With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict, unless the cycle only makes logs grow behind a prefix, or moves numbers by a fixed amount, and nothing in the model can measure how far.
 - `UNCHANGED` across substitutions, such as `UNCHANGED I!vars` with `I == INSTANCE L WITH v <- x`, follows TLC's evaluation order, inside `ENABLED` too.
 - `TLCEval` of a set too large for TLC to list, such as `SUBSET (1..32)` or `[1..90 -> BOOLEAN]`, exits 75, as in TLC.
 - `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state.

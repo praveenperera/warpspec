@@ -931,7 +931,7 @@ impl CorpusRuns {
                 invalid(format!("{label} unknown corpus model {name}"));
                 continue;
             };
-            match judge_pair(name, config, pair, result.success()) {
+            match judge_pair(config, pair, result.success()) {
                 Ok(PairResult::Verified) => verified += 1,
                 Ok(PairResult::NoEvidence) => {}
                 Ok(PairResult::StoppedAtLimit { limit, stop }) => {
@@ -1044,16 +1044,14 @@ pub(super) enum Limit {
     Memory,
 }
 
-/// One pair of `model`'s runs in `config`, against TLC's success where the oracle records one:
+/// One pair of a model's runs in `config`, against TLC's success where the oracle records one:
 /// whether the candidate is verified evidence, or why the pair fails. A candidate that
 /// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
 /// stop may replace a wrong answer. Without an oracle a candidate may only repeat the
-/// baseline's answer, replace a refuted counterexample with a confirmed one or a narrow
-/// refusal, or give a reviewed refusal ([`refusals::accepts`]) in place of an unsound answer.
-/// None of these changes count as evidence. With or without an oracle, prints that differ from
+/// baseline's answer, or replace a refuted counterexample with a confirmed one or a narrow
+/// refusal. Neither change counts as evidence. With or without an oracle, prints that differ from
 /// the baseline's pass only when TLC's own run printed exactly the candidate's
 pub(super) fn judge_pair(
-    model: &str,
     config: CorpusConfig,
     pair: &Pair,
     oracle: Option<&Totals>,
@@ -1100,7 +1098,6 @@ pub(super) fn judge_pair(
             (Some(b), None) if b.refuted() && matches!(pair.candidate, Outcome::Stopped { .. }) => {
                 Ok(PairResult::NoEvidence)
             }
-            (Some(_), None) if refusals::accepts(model, config, pair) => Ok(PairResult::NoEvidence),
             (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(PairResult::NoEvidence),
             (Some(b), _) if !same(b) => Err("changed an answer no oracle can judge".into()),
             _ => Ok(PairResult::NoEvidence),

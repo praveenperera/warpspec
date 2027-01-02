@@ -57,13 +57,12 @@ pub(crate) use effects::diagnostic_has_effects;
 use modules::Scoping;
 pub(crate) use modules::{load, load_under};
 pub use options::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
+    AfterAssigned, CycleSearch, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption,
+    WorkerChoice,
 };
 pub(crate) use possible::ProgramCheck;
 pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
-pub(crate) use program::{
-    InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
-};
+pub(crate) use program::{InitNode, InitSource, LoadMode, PropPart, SpecConstant, SpecEntry};
 use repeats::{Difference, LoadedNames, Place, Repeat};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it

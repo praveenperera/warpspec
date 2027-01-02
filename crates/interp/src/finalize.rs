@@ -1202,6 +1202,13 @@ pub(crate) struct LassoStates {
     pub(crate) back: Option<Label>,
 }
 
+/// The states of a finite path to a violated safety part of a temporal property
+pub(crate) struct PrefixStates {
+    pub(crate) states: Vec<List<Value>>,
+    /// The action into each state after the first
+    pub(crate) actions: Vec<Option<Label>>,
+}
+
 impl LassoStates {
     /// The step it closes with. TLC records a stutter with the action that reached the state
     pub(crate) fn closing(&self) -> ClosingStep {
@@ -1893,6 +1900,19 @@ fn finish(
             };
             finalizers
                 .print_liveness(m, lasso, (&walk.states, steps), counts, &mut Unreplayed)
+                .map_err(stop)
+        }
+        Ending::Prefix(path) => {
+            let prefix = Lasso::safety_prefix(path.states.len(), follow(CheckEnd::Answered))
+                .ok_or_else(|| Stop::Unsupported("an empty safety-temporal trace".into()))?;
+            let steps = TraceSteps {
+                actions: &path.actions,
+                reported: true,
+                close: None,
+            };
+            // the search over every state requires a recovery that does nothing observable
+            finalizers
+                .print_liveness(m, prefix, (&path.states, steps), counts, &mut Unreplayed)
                 .map_err(stop)
         }
         // TLC returns before postconditions when Init succeeds with no actions.

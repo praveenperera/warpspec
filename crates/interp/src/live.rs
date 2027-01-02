@@ -20,6 +20,7 @@ mod labels;
 mod numbered;
 mod order;
 mod product;
+mod shift;
 
 pub(crate) use ahead::{ReadAhead, ReadPlan, Reader, StepRow};
 pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
@@ -37,12 +38,14 @@ use crate::finalize::{
 use crate::list::List;
 use crate::render::show_state;
 use crate::value::Value;
+use warpspec_abi::check_order::CycleSearch;
 use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts};
 use warpspec_tableau::Tf;
 
 pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Nodes, Recorder, settled};
 pub(crate) use numbered::{NumberedWalk, Regenerated, RowEnd};
+pub(crate) use shift::Growth;
 
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met
@@ -242,6 +245,28 @@ pub(crate) enum Recovery<'a> {
     Rerun(&'a crate::uses::ExecutionPlan),
 }
 
+/// [`check`] over the graph a finished breadth-first search recorded, or None where the run
+/// searches for no cycle. The search itself evaluated every predicate and checked every step
+pub(crate) fn check_finished<'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
+    replay: Option<&dyn Replay>,
+    exec: &crate::uses::ExecutionPlan,
+) -> R<Option<Violation>> {
+    match m.prog.cycle_search {
+        CycleSearch::Run => check(m, g, replay, Recovery::Rerun(exec)),
+        // the search passed the safety parts on the states it kept for the merged ones
+        CycleSearch::Skip if g.view() && g.plan.has_safety_part() => agrees(g).map(|()| None),
+        CycleSearch::Skip => Ok(None),
+    }
+}
+
+/// Requires the merged states of a graph that passes to agree on the temporal predicates
+fn agrees(g: &Recorder<'_>) -> R<()> {
+    let pass = g.agreement.require_pass();
+    pass.map_err(|why| product::view_refusal(format!(": {why}")))
+}
+
 /// The first check that fails over the graph `g` records, with its PROPERTY, its lasso and
 /// the lasso's states, or None when every check holds; a graph of views replays its lasso
 /// through `replay`. A graph that keeps TLC's schedule leaves the lasso's recovery to
@@ -295,9 +320,7 @@ pub(crate) fn check<'p>(
             walk,
         }));
     }
-    g.agreement
-        .require_pass()
-        .map_err(|why| product::view_refusal(format!(": {why}")))?;
+    agrees(g)?;
     Ok(None)
 }
 
@@ -332,23 +355,26 @@ fn render<'p>(
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
 ) -> R<(Lasso, LassoStates, Vec<u32>)> {
-    normalize_walk(&mut stem, &mut cycle);
+    let back = cycle[0];
+    normalize_walk(&mut stem, &mut cycle, back);
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
-    let (lasso, states) = render_walk(m, property, &g.states, &all, stem.len(), |s, t| {
-        g.edge_between(s, t).and_then(|e| g.labels.get(e))
-    })?;
+    let label = |s, t| g.edge_between(s, t).and_then(|e| g.labels.get(e));
+    let (lasso, states) = render_walk(m, property, &g.states, &all, stem.len(), back, label)?;
     Ok((lasso, states, all))
 }
 
 pub(crate) use warpspec_tableau::product::normalize_walk;
 
-/// Render a checked behavior using only its indexed states and action labels
+/// Render a checked behavior using only its indexed states and action labels. Its last step
+/// reaches `back`, the state the cycle starts at or, under a VIEW, one the cycle goes on from
+/// alike
 pub(crate) fn render_walk<'a>(
     m: &Machine<'_>,
     property: &str,
     states: &[List<Value>],
     all: &[u32],
     stem: usize,
+    back: u32,
     lookup: impl Fn(u32, u32) -> Option<&'a Label>,
 ) -> R<(Lasso, LassoStates)> {
     let cycle = all.len() - stem;
@@ -377,7 +403,7 @@ pub(crate) fn render_walk<'a>(
     }
     let (first, last) = (stem + 1, all.len());
     let back = (cycle != 1)
-        .then(|| label(all[last - 1], all[stem]))
+        .then(|| label(all[last - 1], back))
         .transpose()?;
     let behavior = lasso_behavior(
         all.iter().map(|&s| states[s as usize].clone()).collect(),
@@ -415,7 +441,13 @@ pub(crate) fn render_walk<'a>(
     ))
 }
 
-/// Replay the selected view walk until a concrete cycle closes
+/// The refusal of a cycle of views whose trips met no state every later trip goes alike from
+pub(crate) fn never_closed() -> Fault {
+    product::view_refusal(": no concrete cycle closed in 64 trips")
+}
+
+/// Replay the selected view walk until a concrete cycle closes, or until a trip ends in a state
+/// from which it can go on for ever ([`shift`])
 fn render_views<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
@@ -424,21 +456,24 @@ fn render_views<'p>(
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
 ) -> R<(Lasso, LassoStates)> {
-    normalize_walk(&mut stem, &mut cycle);
+    let back = cycle[0];
+    normalize_walk(&mut stem, &mut cycle, back);
     let initial = rp.initial(stem.first().copied().unwrap_or(cycle[0]))?;
+    let growth = Growth::new(m, &g.plan);
     let witness = warpspec_tableau::product::replay_view(
         &stem,
         &cycle,
         initial,
-        u32::eq,
+        |&s, &t| s == t || growth.repeats(&rp.state(s), &rp.state(t)),
         |&s, to| {
             rp.first_of_view(s, to)?.ok_or_else(|| {
                 product::view_refusal(": replay has no concrete successor in the next view")
             })
         },
         |from, to, &s, &t| g.check_view_step(m, from, to, &rp.state(s), &rp.state(t)),
-        || product::view_refusal(": no concrete cycle closed in 64 trips"),
-    )?;
+        never_closed,
+    )
+    .map_err(|walk| walk.why)?;
     let shown: Vec<_> = witness
         .path
         .into_iter()

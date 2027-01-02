@@ -630,7 +630,7 @@ pub(crate) fn check_view_symmetry_order(
                      variable order",
                 ));
             }
-            value::fingerprinted(v);
+            value::fingerprinted(v)?;
         }
     }
     Ok(())

@@ -2267,6 +2267,7 @@ fn a_liveness_pass_settles_as_the_search_or_as_its_lasso() {
                 node(2, real(back)),
             ],
             close_to: 1,
+            views: None,
             acceptance: Acceptance::Unconditional {},
         }
     );

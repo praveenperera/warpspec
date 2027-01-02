@@ -7,7 +7,6 @@ use crate::error::{Fault, R};
 use crate::eval::{KeptValues, SearchClosures, TemporalRoots};
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
-use crate::load::OnFull;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::value::{Budget, Dom, Items, Value};
 use warpspec_tlc_value::order;
@@ -290,16 +289,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok(Admitted::New(id))
     }
 
-    /// Keeps `node`, a distinct state. Where `--slots` has no slot left for it, the compiled
-    /// checker's fixed table is full: the search stops at once ([`OnFull::Stop`]), or keeps
-    /// the state, which the level's end never expands, to check the level in TLC's order
-    /// ([`OnFull::EndOfLevel`])
+    /// Keeps `node`, a distinct state. Past the `--slots` bound the search goes on to the
+    /// level's end, so a failure there is TLC's first, and expands no state of the next level
     pub(super) fn keep(&mut self, node: Node) -> R<u32> {
         let index = self.nodes.len();
         if E::LIVE
-            && let Some(bound) = self.prog.slots
+            && let Some(most) = self.prog.slots
             && self.props.bounded_by_slots()
-            && self.stats.distinct >= bound.max
+            && self.stats.distinct >= most
         {
             // the table the search by orbits filled no further is the compiled checker's,
             // whose liveness pass keeps the states of every orbit apart from it
@@ -309,10 +306,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                      state keeps more states than the table holds",
                 ));
             }
-            match bound.on_full {
-                OnFull::Stop => return Err(self.table_full()),
-                OnFull::EndOfLevel => self.past_slots = true,
-            }
+            self.past_slots = true;
         }
         let id = node_id(index)?;
         self.stats.admit(self.m, self.checks, node.level)?;
@@ -320,19 +314,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok(id)
     }
 
-    /// Stops the search with `table full`
-    fn table_full(&mut self) -> Fault {
-        self.full = true;
-        Fault::Unsupported("table full".into())
-    }
-
     /// Stops the search with `table full` at the end of a level, Init's included, that kept
     /// a state past the `--slots` bound and found no failure
     pub(super) fn end_of_level(&mut self) -> R<()> {
-        match self.past_slots {
-            true => Err(self.table_full()),
-            false => Ok(()),
+        if !self.past_slots {
+            return Ok(());
         }
+        self.full = true;
+        Err(Fault::Unsupported("table full".into()))
     }
 
     /// Makes room to keep one more state in the search's budgeted tables and in `queue`, where

@@ -1461,7 +1461,7 @@ mod tests {
                     candidate: candidate.clone(),
                     tlc_prints: ask(baseline, candidate),
                 };
-                summaries::judge_pair("model", CorpusConfig::Jit, &pair, None)
+                summaries::judge_pair(CorpusConfig::Jit, &pair, None)
             };
             assert_eq!(
                 judge(&one_line, &wrapped),
@@ -1488,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
+    fn a_refusal_in_place_of_a_growing_views_lasso_is_a_lost_answer() {
         use summaries::{PairResult, judge_pair};
         // the fields of both releases' reports of the model
         let baseline = json!({
@@ -1504,24 +1504,33 @@ mod tests {
             "trace": null, "lasso_trace": null, "prints": [],
             "error": {"kind": "generation", "reason": "unsupported", "message": "no concrete cycle"},
         });
-        let judge = |baseline: &Value| {
+        let judge = |config, candidate: &Value, exit| {
             let run = |side, raw: &Value, exit| {
                 answer(side, raw.clone(), Some(exit), |_| WitnessCheck::Unavailable)
                     .unwrap()
                     .outcome()
             };
             let pair = Pair {
-                baseline: run(Side::Baseline, baseline, 13),
-                candidate: run(Side::Candidate, &candidate, 1),
+                baseline: run(Side::Baseline, &baseline, 13),
+                candidate: run(Side::Candidate, candidate, exit),
                 tlc_prints: None,
             };
-            let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
-            judge_pair(model, CorpusConfig::Cpu, &pair, None)
+            judge_pair(config, &pair, None)
         };
-        assert_eq!(judge(&baseline), Ok(PairResult::NoEvidence));
-        let mut other = baseline;
-        other["violation"]["property"] = json!("AllExtending");
-        assert!(judge(&other).is_err());
+        let mut same = baseline.clone();
+        same["version"] = json!("0.5.0");
+        for config in [CorpusConfig::Default, CorpusConfig::Cpu] {
+            assert_eq!(
+                judge(config, &candidate, 1),
+                Err("changed an answer no oracle can judge".into()),
+                "{config:?}"
+            );
+            assert_eq!(
+                judge(config, &same, 13),
+                Ok(PairResult::NoEvidence),
+                "{config:?}"
+            );
+        }
     }
 
     #[test]

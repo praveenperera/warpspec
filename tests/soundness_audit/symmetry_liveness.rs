@@ -201,6 +201,75 @@ fn an_error_on_a_state_only_the_search_over_every_state_keeps_stops_the_check() 
     }
 }
 
+/// A safety part of a temporal PROPERTY, `~<>P` beside `<>[]Q` here, that names two of the
+/// symmetric values. TLC asks it on the states it keeps for their classes, where `x = {b}` never
+/// comes up and a step from `x = {a}` can be taken for one from `x = {b}`. TLC `-workers 1
+/// -deadlock` passes `MissedPath` and exits 12 on `SpuriousPath` with a path through `x = {a}`,
+/// 6 states generated, 3 distinct, depth 3 both times. Without the SYMMETRY it exits 12 on
+/// `MissedPath`, 9 generated, 7 distinct, with the path below, and passes `SpuriousPath`, 10
+/// generated, 7 distinct. Every engine gives the verdict of the concrete states and TLC's
+/// reduced counts
+#[test]
+fn a_safety_part_under_symmetry_is_checked_on_every_state() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = |name: &str, never: &str| {
+        let module = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+CONSTANTS S, a, b
+VARIABLES x, y, n
+vars == <<x, y, n>>
+Init == x = S /\ y = {{}} /\ n = 0
+Next == \/ n = 0 /\ n' = 1 /\ \E v \in S : x' = {{v}} /\ y' = {{}}
+        \/ n = 1 /\ n' = 2 /\ y' = x /\ x' = {{}}
+        \/ n = 2 /\ UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+Perms == Permutations(S)
+Prop == (~<>({never})) /\ <>[](n < 9)
+====
+"
+        );
+        let cfg = "CONSTANTS a = a b = b S = {a, b, c}\nSPECIFICATION Spec\nSYMMETRY Perms\n\
+                   PROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        write_spec(dir.path(), name, &module, cfg)
+    };
+    let missed = spec("MissedPath", r"x = {b} /\ <>(y = {b})");
+    let spurious = spec("SpuriousPath", r"x = {b} /\ <>(y = {a})");
+    let path = json!([
+        {"x": ["a", "b", "c"], "y": [], "n": 0},
+        {"x": ["b"], "y": [], "n": 1},
+        {"x": [], "y": ["b"], "n": 2},
+    ]);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let spill = dir.path().join(format!("spill-{backend}"));
+        let storages: &[&[&str]] = if backend == "interp" {
+            &[&[]]
+        } else {
+            &[&[], &["--spill", arg(&spill)], &["--compact", "16"]]
+        };
+        for storage in storages {
+            let at = format!("{backend} {storage:?}");
+            let check = |(tla, cfg): &(std::path::PathBuf, std::path::PathBuf)| {
+                let args = ["check", arg(tla), arg(cfg), "--cpu", "--threads", "1"];
+                let engine = ["--cpu-backend", backend, "--json"];
+                let out = run(&[&args[..], &engine, storage].concat());
+                (out.status.code(), json(&out))
+            };
+            let (code, v) = check(&missed);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["kind"], "safety_temporal", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}: {v}");
+            assert_eq!(counts(&v), (3, 6, 3), "{at}: {v}");
+            let states = v["trace"].as_array().expect("a trace");
+            let shown: Value = states.iter().map(|s| s["vars"].clone()).collect();
+            assert_eq!(shown, path, "{at}: {v}");
+            let (code, v) = check(&spurious);
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (3, 6, 3), "{at}: {v}");
+        }
+    }
+}
+
 /// Asymmetric initial, state and action safety checks run only on the reduced search, never on
 /// non-representative concrete states visited during the full-state temporal pass
 #[test]

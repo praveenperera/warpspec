@@ -34,6 +34,21 @@ pub(super) enum WalkFor {
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Whether `generated` is the state `kept`. A state kept under a VIEW still holds its sets
+    /// as its step built them, so the values are compared, not their forms
+    pub(super) fn same_state(&self, generated: &List<Value>, kept: &List<Value>) -> R<bool> {
+        if generated == kept {
+            return Ok(true);
+        }
+        let m = self.m;
+        let _deferred = m.defer(Deferral::Verification);
+        let same = m.fast_tool(|| compare_held_state(kept, generated, m.budget()));
+        Ok(matches!(
+            same.map_err(recovered_fault)?,
+            HeldComparison::Equal
+        ))
+    }
+
     /// The states from an initial one to `at`, each with the action into it
     pub(in crate::check) fn path(&self, at: &At) -> Vec<Step> {
         let mut out = Vec::new();
@@ -114,20 +129,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             key
         };
-        let same_state = |a: &List<Value>, b: &List<Value>| -> R<bool> {
-            if a.len() != b.len() {
-                return Ok(false);
-            }
-            for (left, right) in a.iter().zip(b.iter()) {
-                if left != right
-                    && left.graph_copy(m.budget()).map_err(recovered_fault)?
-                        != right.graph_copy(m.budget()).map_err(recovered_fault)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
         if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
             m.set_rng_state(self.init_rng);
             let want = stored(first);
@@ -152,7 +153,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(true);
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
-                    if !same_state(effective, want_state)? {
+                    if !self.same_state(effective, want_state)? {
                         if counts_only {
                             *alike = Some(effective.clone());
                             *found = true;
@@ -287,7 +288,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             return Ok(true);
                         }
                         let effective = norm_t.as_ref().unwrap_or(&t);
-                        let same = same_state(effective, to)?;
+                        let same = self.same_state(effective, to)?;
                         if counts_only && !same {
                             *alike = Some(effective.clone());
                         }

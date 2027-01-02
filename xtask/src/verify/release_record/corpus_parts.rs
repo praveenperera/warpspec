@@ -974,7 +974,6 @@ mod tests {
     use super::*;
     use summaries::{PairResult, judge_pair};
 
-    const MODEL: &str = "specifications/transaction_commit/PaxosCommit.cfg";
 
     fn ok(counts: &Counts) -> RawRun {
         let report = json!({
@@ -1009,7 +1008,6 @@ mod tests {
                 tlc_prints: None,
             };
             judge_pair(
-                MODEL,
                 CorpusConfig::Jit,
                 &pair,
                 Some(&Totals::Counts(counts.clone())),

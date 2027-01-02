@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use warpspec_abi::check_order::CycleSearch;
 use warpspec_abi::finalization::{self, CheckEnd};
 use warpspec_sema::hir::Expr;
 
@@ -12,7 +13,7 @@ use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Machine, St};
 use crate::finalize::{
-    LassoStates, LivenessRecovery, TraceSteps, Unreplayed, liveness_postconditions,
+    LassoStates, LivenessRecovery, PrefixStates, TraceSteps, Unreplayed, liveness_postconditions,
     recover_liveness,
 };
 use crate::list::List;
@@ -24,10 +25,10 @@ use crate::value::Value;
 use crate::check::failure::Failure;
 use crate::check::judge::{Checks, InModel};
 use crate::check::limits::Limits;
-use crate::check::recovery::CompletedDisplay;
 use crate::check::recovery::lasso::{Recovered, regenerate};
 use crate::check::recovery::render::Head;
 use crate::check::recovery::view::ViewReplay;
+use crate::check::recovery::{CompletedDisplay, Step};
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
@@ -47,6 +48,14 @@ pub(super) enum Unrecorded<'p> {
     Claimed(Box<Plan<'p>>),
 }
 
+/// A violation the search over every state found
+pub(super) enum Unreduced {
+    /// A cycle that violates the PROPERTY, and the states of its lasso
+    Lasso(String, Lasso, LassoStates),
+    /// A finite path that violates the safety part of one, with its verdict
+    Prefix(Verdict, Option<Trace>, PrefixStates),
+}
+
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
 /// orbits passed: a second search, with no SYMMETRY, that records the graph and makes no
 /// other check, under the first one's limits from `start`. It runs no effect, as it expands
@@ -59,7 +68,7 @@ pub(super) fn unreduced_liveness<'p>(
     exec: crate::uses::ExecutionPlan,
     limits: Limits,
     start: Instant,
-) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
+) -> Result<Option<Unreduced>, Stop> {
     let prog = m.prog;
     let mut s = Search {
         init_rng: m.rng_state(),
@@ -85,6 +94,7 @@ pub(super) fn unreduced_liveness<'p>(
         graph: None,
         cont: None,
         finalizing: None,
+        prefix: None,
         evidence: Live,
         dfid: None,
     };
@@ -101,8 +111,21 @@ pub(super) fn unreduced_liveness<'p>(
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
-    let met = match r.map_err(stop)?.0 {
+    let (verdict, trace) = r.map_err(stop)?;
+    let met = match verdict {
         Verdict::Passed => None,
+        violated @ Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        } => {
+            // this search runs no effect, so the recovery it stands for may have none
+            let recovery = s.exec.unwalked_recovery();
+            recovery.map_err(|r| Stop::Unsupported(r.to_string()))?;
+            let path = s.prefix.take().ok_or_else(|| {
+                Stop::Fault("a safety-temporal violation without its path".into())
+            })?;
+            return Ok(Some(Unreduced::Prefix(violated, trace, path)));
+        }
         Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
         Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
         v @ (Verdict::NoNextAction
@@ -131,11 +154,11 @@ pub(super) fn unreduced_liveness<'p>(
     drop(s);
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
-    let found = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)?;
+    let found = live::check_finished(m, &g, None, &exec).map_err(stop)?;
     if let Some(found) = &found {
         regenerate(m, init, found.states.recovered(), None).map_err(stop)?;
     }
-    Ok(found.map(|f| (f.property, f.lasso, f.states)))
+    Ok(found.map(|f| Unreduced::Lasso(f.property, f.lasso, f.states)))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -166,16 +189,24 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .property_naming()
             .map_err(|r| Fault::unsupported(r.to_string()))?;
         // the trace is the search's own path, so Init and Next run again along it whatever
-        // order the graph evaluated its atoms in; a graph of views recovers its concrete
-        // states without repeating what they print
-        let replayed = !g.view();
+        // order the graph evaluated its atoms in; a graph of merged states recovers its
+        // concrete states without repeating what they print
+        let replayed = !g.merges();
         if !replayed {
             self.exec
                 .unwalked_recovery()
                 .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
-        let steps = if g.view() {
-            ViewReplay::new(self).safety_path(path)?
+        let steps = if g.merges() {
+            let replay = ViewReplay::new(self);
+            let steps = replay.safety_path(path)?;
+            if !self.violates(&g.plan, &property, &steps) && !replay.merges_nothing(path, &steps)? {
+                return Err(Fault::unsupported(format!(
+                    "TLC's counterexample to {property} is a path of merged states, and the \
+                     behavior recovered from it does not violate {property}"
+                )));
+            }
+            steps
         } else {
             let mut steps = Vec::with_capacity(path.len());
             for (pos, &sid) in path.iter().enumerate() {
@@ -240,9 +271,47 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 recover_liveness(lasso, &states, recovery)
             })?,
         }
+        self.prefix = Some(PrefixStates { states, actions });
         let kind = PropertyKind::SafetyTemporal;
         let trace = self.render(&steps, Head::Property(kind, &property))?;
         Ok((Verdict::PropertyViolated { kind, property }, Some(trace)))
+    }
+
+    /// Whether `path`, which TLC reports against the safety part of temporal `property`, joins
+    /// states of an orbit into no behavior that violates it, or whether the run looks for cycles
+    /// too, which only the search over every state can. This one then goes on without a liveness
+    /// step for TLC's counts, and the one over every state decides
+    pub(super) fn left_to_every_state(&mut self, property: &str, path: &[u32]) -> R<bool> {
+        let Some(g) = self.live.as_ref().filter(|g| g.orbits()) else {
+            return Ok(false);
+        };
+        match self.prog.cycle_search {
+            CycleSearch::Run => {}
+            CycleSearch::Skip => {
+                let replay = ViewReplay::new(self);
+                let steps = replay.safety_path(path)?;
+                if self.violates(&g.plan, property, &steps)
+                    || replay.merges_nothing(path, &steps)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(g) = self.live.take() {
+            let why = format!("a finite counterexample to {property} through orbits");
+            self.leave_undecided(g, why)?;
+        }
+        Ok(true)
+    }
+
+    /// Whether the recovered states violate the safety part of temporal `property`. A node of
+    /// the graph stands for every state of its view or orbit, and TLC follows the tableau from a
+    /// successor to the state its node stands for, so its path need not be one behavior
+    fn violates(&self, plan: &Plan<'p>, property: &str, steps: &[Step]) -> bool {
+        let states: Vec<&[Value]> = steps.iter().map(|step| &step.0[..]).collect();
+        let _deferred = self.m.defer_as(crate::eval::Deferral::Liveness);
+        let mut named = (0..plan.checks.len()).filter(|&i| plan.checks[i].property == property);
+        named.any(|i| plan.ends_badly(self.m, i, &states))
     }
 
     /// TLC's liveness step on expanded state `from`, whose Next `finished` unless a failure
@@ -262,14 +331,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             true => m.output.regenerated.of_orbits(OrbitWalk::Recorded, step),
             false => step(),
         };
-        if finished
-            && g.orbits()
-            && let Ok(Expansion::SafetyHit { property, .. }) = &result
-        {
-            let why = format!("a finite counterexample to {property} through orbits");
-            self.leave_undecided(g, why)?;
-            return Ok(Expansion::Complete);
-        }
         self.recorded(g, result, Expansion::Complete)
     }
 

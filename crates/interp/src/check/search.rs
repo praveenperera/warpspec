@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::UnderSymmetry;
@@ -9,7 +10,7 @@ use warpspec_sema::startup::UnderSymmetry;
 use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
-use crate::finalize::LassoStates;
+use crate::finalize::{LassoStates, PrefixStates};
 use crate::live::{self, Nodes, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
@@ -22,7 +23,7 @@ use crate::check::Found;
 use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
-use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
+use crate::check::liveness_step::{Unrecorded, Unreduced, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::Trace;
@@ -52,11 +53,10 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) start: Instant,
     /// The limit the search passed
     pub(super) limit: Option<String>,
-    /// Whether the search kept as many states as `--slots` allows and met another, and
-    /// stopped on it
+    /// Whether the search stopped at the end of a level that passed the `--slots` bound
     pub(super) full: bool,
     /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
-    /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
+    /// TLC does to the level's end before it stops with `table full`
     pub(super) past_slots: bool,
     /// States kept since the memory the process holds was last read
     pub(super) since_measured: u32,
@@ -75,6 +75,8 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     pub(super) finalizing: Option<Finalizing>,
+    /// The path of the safety-temporal violation the search met, for a caller to finalize
+    pub(super) prefix: Option<PrefixStates>,
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
@@ -224,17 +226,16 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         perms,
     } = started;
     m.scope_predicate_closures(&props);
-    use warpspec_abi::check_order::TemporalGraph;
     let live = match plan {
         None => None,
         Some(p) => {
-            let view = prog.plan.view.is_some();
-            let nodes = match TemporalGraph::select(!perms.is_empty(), view)
-                .map_err(|why| Stop::Unsupported(why.into()))?
-            {
-                TemporalGraph::Direct if view => Nodes::Views,
-                TemporalGraph::Direct => Nodes::States,
-                TemporalGraph::FullStates => Nodes::Orbits,
+            let (symmetry, view) = (!perms.is_empty(), prog.plan.view.is_some());
+            TemporalGraph::select(prog.cycle_search, symmetry, view)
+                .map_err(|why| Stop::Unsupported(why.into()))?;
+            let nodes = match (symmetry, view) {
+                (_, true) => Nodes::Views,
+                (true, false) => Nodes::Orbits,
+                (false, false) => Nodes::States,
             };
             Some(Recorder::new(p, nodes, &exec))
         }
@@ -277,6 +278,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         graph,
         cont,
         finalizing,
+        prefix: None,
         evidence,
         dfid,
     };
@@ -305,7 +307,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let Some(answer) = r.map_err(stop)? else {
         return Ok(None);
     };
-    let (mut verdict, trace) = match answer {
+    let (mut verdict, mut trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
             s.regenerate(states.recovered()).map_err(stop)?;
@@ -316,27 +318,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             )));
         }
     };
-    if prog.plan.alias.is_some()
-        && let Some(actions) = m.actions.get()
-    {
-        m.name_actions(actions);
-    } else if (matches!(
-        trace.as_ref().and_then(Trace::failure),
-        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
-    ) || matches!(
-        verdict,
-        Verdict::PropertyViolated {
-            kind: PropertyKind::SafetyTemporal,
-            ..
-        }
-    )) && let Some([action]) = prog.spec_info.actions.as_deref()
-    {
-        m.output
-            .messages
-            .borrow_mut()
-            .diagnostic_actions
-            .insert(action.name.clone(), Some(action.loc.location()));
-    }
+    name_action(m, prog, &verdict, trace.as_ref());
     if m.search.queue.get() == crate::eval::Queue::Finished
         && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry { .. })))
     {
@@ -363,9 +345,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         && !g.orbits()
     {
         let rp = ViewReplay::new(&s);
-        if let Some(found) =
-            live::check(m, g, Some(&rp), live::Recovery::Rerun(&s.exec)).map_err(stop)?
-        {
+        if let Some(found) = live::check_finished(m, g, Some(&rp), &s.exec).map_err(stop)? {
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
@@ -386,16 +366,32 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let unreduced = match s.unrecorded.take() {
         Some(Unrecorded::Symmetry { plan, .. }) => Some(*plan),
         Some(Unrecorded::Claimed(_)) => None,
-        None => s.live.take().filter(Recorder::orbits).map(|g| g.plan),
+        None => {
+            let plan = (s.live.take().filter(Recorder::orbits)).map(|g| g.plan);
+            match prog.cycle_search {
+                CycleSearch::Run => plan,
+                // the search passed the safety parts of the temporal PROPERTIES on one state of
+                // each orbit alone
+                CycleSearch::Skip => plan.filter(live::Plan::has_safety_part),
+            }
+        }
     };
     let stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, states)) =
-            unreduced_liveness(m, &props, init, plan, exec, limits, start)?
+        && let Some(found) = unreduced_liveness(m, &props, init, plan, exec, limits, start)?
     {
-        verdict = Verdict::LivenessViolated { property, lasso };
-        ending = ending.map(|_| Ending::Lasso(states));
+        match found {
+            Unreduced::Lasso(property, lasso, states) => {
+                verdict = Verdict::LivenessViolated { property, lasso };
+                ending = ending.map(|_| Ending::Lasso(states));
+            }
+            Unreduced::Prefix(violated, shown, path) => {
+                (verdict, trace) = (violated, shown);
+                name_action(m, prog, &verdict, trace.as_ref());
+                ending = ending.map(|_| Ending::Prefix(path));
+            }
+        }
     }
     let stats = stats.finish(start.elapsed().as_secs_f64());
     Ok(Some((
@@ -409,6 +405,31 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         ),
         ending,
     )))
+}
+
+/// Notes where the actions of the counterexample are defined, for the lines that name them
+fn name_action<'p>(m: &Machine<'p>, prog: &Program, verdict: &Verdict, trace: Option<&Trace>) {
+    if prog.plan.alias.is_some()
+        && let Some(actions) = m.actions.get()
+    {
+        m.name_actions(actions);
+    } else if (matches!(
+        trace.and_then(Trace::failure),
+        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
+    ) || matches!(
+        verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        }
+    )) && let Some([action]) = prog.spec_info.actions.as_deref()
+    {
+        m.output
+            .messages
+            .borrow_mut()
+            .diagnostic_actions
+            .insert(action.name.clone(), Some(action.loc.location()));
+    }
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

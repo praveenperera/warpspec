@@ -992,6 +992,7 @@ fn product_lasso(
         initial,
         nodes,
         close_to: walk.close as u64,
+        views: None,
         acceptance: if witnesses.is_empty() {
             Acceptance::Unconditional {}
         } else {

@@ -1168,11 +1168,6 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some("compiled search hit an encoding overflow".into()),
             },
-            Ok(Completion::Encoding { name, limit }) => Self {
-                outcome: CompiledCompareOutcome::EncodingOverflow,
-                answer: None,
-                detail: Some(format!("compiled encoding limit on {name}: {limit}")),
-            },
             Ok(Completion::RunnerEncoding { message, .. }) => Self {
                 outcome: CompiledCompareOutcome::EncodingOverflow,
                 answer: None,

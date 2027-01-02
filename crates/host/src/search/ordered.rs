@@ -16,8 +16,8 @@ use warpspec_abi::wire::claim::{
 
 use super::bitmap;
 use super::evidence::{
-    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
-    later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
+    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, followed_lasso, full, lasso_claim, lasso_from_lineage,
+    later_successors, raised_step, raised_step_on, refused, root_of, stop_path, stopped,
 };
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
@@ -278,7 +278,9 @@ impl<P: Spec> Search<'_, P> {
         };
         let closed = prefix.close().ok_or_else(|| eyre!("invalid Init counts"))?;
         let mut cursor = Cursor::begin(prefix, closed);
-        self.table.start_level(self.seen.states.len());
+        if let Err(stop) = self.table.start_level(self.seen.states.len()) {
+            return full(stop);
+        }
         if let Some(saved) = resume {
             let cursor = cursor.as_mut().ok_or_else(|| eyre!("a checkpoint of no states"))?;
             if let Some(exit) = self.recover(&saved, cursor)? {
@@ -352,14 +354,18 @@ impl<P: Spec> Search<'_, P> {
                         return full(stop);
                     }
                 }
-                self.table.start_level(cursor.end());
+                if let Err(stop) = self.table.start_level(cursor.end()) {
+                    return full(stop);
+                }
             }
             let mut deepened = false;
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
                 let before = iterations.progress();
                 let Some(next) = iterations.next() else { break };
                 deepened = iterations.progress() != before;
-                self.table.start_level(iterations.level_start());
+                if let Err(stop) = self.table.start_level(iterations.level_start()) {
+                    return full(stop);
+                }
                 next
             } else if expanded < self.seen.states.len() {
                 (expanded, Visit::Dequeue)
@@ -370,7 +376,9 @@ impl<P: Spec> Search<'_, P> {
             if dfid.is_none() && index == cursor.end() {
                 boundary = true;
                 cursor.next_level()?;
-                self.table.start_level(cursor.end());
+                if let Err(stop) = self.table.start_level(cursor.end()) {
+                    return full(stop);
+                }
             }
             if boundary {
                 self.seen.states.start_level(!keep_states);
@@ -576,9 +584,16 @@ impl<P: Spec> Search<'_, P> {
             self.seen.liveness = Some(stats);
             if let Some(cycle) = cycle {
                 if self.rows.listed {
-                    let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                    let lasso = lasso_claim(&self.history, meta.live.checks[cycle.check].0, &cycle, &states)
-                        .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+                    let property = meta.live.checks[cycle.check].0;
+                    let leaves = || eyre!("a temporal counterexample leaves the search");
+                    let lasso = if let Some(followed) = &cycle.followed {
+                        let first = cycle.nodes.first().ok_or_else(leaves)?.0;
+                        let initial = root_of(&self.history, first as usize).ok_or_else(leaves)?;
+                        followed_lasso::<P>(property, &cycle, followed, initial)?
+                    } else {
+                        let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+                        lasso_claim(&self.history, property, &cycle, &states).ok_or_else(leaves)?
+                    };
                     return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
                         history: self.history,
                         lasso,
@@ -637,18 +652,29 @@ impl<P: Spec> Search<'_, P> {
                 unreduced::Outcome::Passed { stats } => {
                     self.seen.liveness = Some(stats);
                 }
+                unreduced::Outcome::Lasso { stats, .. } | unreduced::Outcome::Prefix { stats, .. } if self.rows.listed => {
+                    self.seen.liveness = Some(stats);
+                    return refused(
+                        crate::HostStop::unsupported("a violated temporal PROPERTY under SYMMETRY with listed history")
+                            .into(),
+                    );
+                }
                 unreduced::Outcome::Lasso { lasso, stats } => {
                     self.seen.liveness = Some(stats);
-                    if self.rows.listed {
-                        return refused(
-                            crate::HostStop::unsupported("a violated temporal PROPERTY under SYMMETRY with listed history")
-                                .into(),
-                        );
-                    }
                     let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
                     return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
                         stop,
                         lasso,
+                        status: TemporalStatus::Complete,
+                    })));
+                }
+                unreduced::Outcome::Prefix { property, path, stats } => {
+                    self.seen.liveness = Some(stats);
+                    let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: a finite path without expanded row"))?;
+                    return Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop {
+                        stop,
+                        property,
+                        path,
                         status: TemporalStatus::Complete,
                     })));
                 }
@@ -936,7 +962,9 @@ impl<P: Spec> Search<'_, P> {
             queue: saved.states,
             diameter: saved.tot.depth,
         };
-        self.table.start_level(cursor.end());
+        if let Err(stop) = self.table.start_level(cursor.end()) {
+            return full(stop).map(Some);
+        }
         self.seen.tally = Tally { roots: saved.tot.init, kept: saved.tot.gen_in, widest: saved.tot.widest };
         Ok(None)
     }

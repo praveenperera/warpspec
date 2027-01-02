@@ -9,7 +9,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Expansion, Plan, Recorder};
+use crate::live::{AtomFault, Expansion, Plan};
 use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
@@ -212,19 +212,30 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
                 WitnessMismatch::ContinuedCycleHasEarlierEvents { count }
             })?;
         }
-        let full_states = self.live.as_ref().is_some_and(Recorder::orbits);
-        if full_states {
+        let full_states = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => g.orbits(),
+            (None, Some(Unrecorded::Symmetry { .. })) => true,
+            (None, Some(Unrecorded::Claimed(_)) | None) => {
+                return Err(WitnessMismatch::MissingLivenessPlan.into_fault());
+            }
+        };
+        if full_states || lasso.views.is_some() {
             // an unreduced SYMMETRY lasso walks concrete states that were not orbit
-            // representatives, so safety checks do not run on them during replay
+            // representatives, and a walk of views goes through states the search saw as another
+            // of their view, on neither of which TLC checks an invariant or action property
             self.checks = Checks::Temporal;
         }
-        let Some(g) = &self.live else {
-            return Err(WitnessMismatch::MissingLivenessPlan.into_fault());
+        let plan = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => &g.plan,
+            (None, Some(Unrecorded::Symmetry { plan, .. })) => plan,
+            (None, Some(Unrecorded::Claimed(_)) | None) => {
+                return Err(WitnessMismatch::MissingLivenessPlan.into_fault());
+            }
         };
         let (verdict, states) =
             self.evidence
                 .0
-                .cycle(self, &g.plan, source, lasso, status, full_states)?;
+                .cycle(self, plan, source, lasso, status, full_states)?;
         self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
     }

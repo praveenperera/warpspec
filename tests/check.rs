@@ -1619,10 +1619,10 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
             .map(|s| s["tla"]["x"].as_str().expect("x").to_string())
             .collect()
     };
-    // a table the states before the failure fill stops the check with no answer, and one that
-    // holds them gives TLC's failure, at Init (a kept or a pruned state) and after it, in every
-    // search. A level's deadlock wins over an invariant another worker found failed: on
-    // WorkerFailures TLC stops on the deadlock at x = 0, the first state it expands
+    // a level's failed invariant wins over the slots the level passes, at Init (a kept or a
+    // pruned state) and after it, and its deadlock over an invariant another worker found failed,
+    // in every search, as TLC weighs them: on WorkerFailures it stops on the deadlock at x = 0,
+    // the first state it expands
     let dir = target().join("spill-full-table");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
@@ -1631,50 +1631,42 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         &["--compact", "4096"][..],
         &["--compact", "4096", "--spill", spill][..],
     ];
-    // which of the three modes a table of so many slots stops
-    let (none, all) = ([false; 3], [true; 3]);
-    let plain = [true, false, false];
-    let exact = [true, true, false];
-    for (spec, cfg, name, trace, slots, full) in [
-        ("FullInit", "FullInitKept", "Kept", &["0"][..], "2", none),
-        (
-            "FullInit",
-            "FullInitPruned",
-            "Pruned",
-            &["3"][..],
-            "2",
-            exact,
-        ),
-        (
-            "FullInit",
-            "FullInitPruned",
-            "Pruned",
-            &["3"][..],
-            "4",
-            none,
-        ),
-        ("FullSpan", "FullSpan", "Inv", &["0", "1"][..], "2", none),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "2", all),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "4", plain),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "8", none),
+    for (spec, cfg, name, trace, slots) in [
+        ("FullInit", "FullInitKept", "Kept", &["0"][..], "2"),
+        ("FullInit", "FullInitPruned", "Pruned", &["3"][..], "2"),
+        ("FullInit", "FullInitPruned", "Pruned", &["3"][..], "4"),
+        ("FullSpan", "FullSpan", "Inv", &["0", "1"][..], "2"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "2"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "4"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "8"),
     ] {
         let (spec, cfg) = (
             format!("tests/specs/{spec}.tla"),
             format!("tests/specs/{cfg}.cfg"),
         );
-        let sized = ["--slots", slots, "--threads", "1"];
-        for (mode, full) in modes.into_iter().zip(full) {
-            let args = [&["check", &spec, &cfg, "--cpu", "--json"][..], &sized, mode].concat();
-            let out = run(&args);
-            let v = json(&out);
-            if full {
-                let why = ("capacity", "table_full");
-                assert_stopped(&format!("{args:?}"), &out, &v, why);
-                continue;
+        for backend in ["auto", "jit"] {
+            for (mode, threads) in modes.iter().flat_map(|m| [(m, "1"), (m, "4")]) {
+                let sized = ["--slots", slots, "--threads", threads];
+                let args = [
+                    &[
+                        "check",
+                        &spec,
+                        &cfg,
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--json",
+                    ][..],
+                    &sized,
+                    mode,
+                ]
+                .concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
+                assert_eq!(xs(&v), trace, "{args:?}: {v}");
             }
-            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            assert_eq!(xs(&v), trace, "{args:?}: {v}");
         }
     }
     // the compiled searches hold no interval of WorkerFailures' 20,001 members, so they check
@@ -1902,17 +1894,14 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             let at = format!("{backend} {extra:?}");
             assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
         }
-        // a limit under the bound's room stops before the search and names the field
-        let extra = ["--no-auto-widen", "--set-cap", "16"];
-        let (out, v) = check("SparseOverflowBounded", backend, &extra);
-        let why = ("encoding_overflow", "s needs 18 set members, has 16");
-        assert_stopped(backend, &out, &v, why);
-
-        let (out, v) = check("SparseOverflowBounded", backend, &[]);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(v["cpu_backend"], backend, "{v}");
-        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        // the proven Cardinality bound keeps its room past a smaller selected capacity
+        for extra in [&[][..], &["--no-auto-widen", "--set-cap", "16"]] {
+            let (out, v) = check("SparseOverflowBounded", backend, extra);
+            assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(v["result"], "ok", "{backend} {extra:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{extra:?}: {v}");
+            assert_eq!(counts(&v), tlc, "{backend} {extra:?}: {v}");
+        }
     }
     // the default check goes on to the interpreter, which has no such layout
     let (out, v) = check("SparseOverflow", "auto", &[]);
@@ -8211,37 +8200,39 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
             }
         }
     }
-    // two trips around the view cycle return to the initial concrete state, which a compiled
-    // search's replay, one trip long, does not reach
-    let v = declined_then_answered_with(
-        &[
+    // two trips around the view cycle return to the initial concrete state, on every engine
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let spec = [
             "specs/regress/ViewLive.tla",
             "specs/regress/ViewLiveFail.cfg",
-        ],
-        ("runner", "replay of the counterexample to Settles reaches"),
-        13,
-        (2, 3, 2),
-    );
-    let lasso = &v["lasso_trace"];
-    let states: Vec<_> = lasso["cycle"]
-        .as_array()
-        .expect("a cycle")
-        .iter()
-        .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
-        .collect();
-    assert_eq!(
-        states,
-        [
-            (serde_json::json!(0), serde_json::json!(0)),
-            (serde_json::json!(1), serde_json::json!(1)),
-            (serde_json::json!(0), serde_json::json!(2)),
-            (serde_json::json!(1), serde_json::json!(3))
-        ],
-        "{v}"
-    );
-    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
-    assert_eq!(lasso["back_to"]["state"], 1, "{v}");
-    assert_eq!(lasso["back_to"]["action"], "Next", "{v}");
+        ];
+        let on = ["--cpu", "--cpu-backend", backend, "--json"];
+        let o = run(&[&["check"][..], &spec, &on].concat());
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Settles", "{backend}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<_> = lasso["cycle"]
+            .as_array()
+            .expect("a cycle")
+            .iter()
+            .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (serde_json::json!(0), serde_json::json!(0)),
+                (serde_json::json!(1), serde_json::json!(1)),
+                (serde_json::json!(0), serde_json::json!(2)),
+                (serde_json::json!(1), serde_json::json!(3))
+            ],
+            "{backend}: {v}"
+        );
+        assert_eq!(lasso["stem"], serde_json::json!([]), "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["state"], 1, "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "Next", "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -10362,39 +10353,20 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor's sequence one element past Cap's cap is stored whole, so the check
-/// passes as TLC does, with 1 distinct state of 2 generated. Where its wide elements leave no
-/// room for the 13th, the compiled check without widening stops as an encoding overflow and
-/// names it, and the interpreter answers unless the check asked for a compact set
+/// passes as TLC does, with 1 distinct state of 2 generated. Wide elements leave the default
+/// room too small for the 13th. Its bound is proven, so the check gives it the room it needs,
+/// with and without widening
 #[test]
-fn a_pruned_successor_past_its_cap_passes_or_names_what_overflowed() {
+fn a_pruned_successor_past_its_cap_passes() {
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        for (spec, widen, compiles) in [
-            ("PrunedTruncated", false, true),
-            ("PrunedTruncated", true, true),
-            ("PrunedTruncatedWide", false, false),
-            ("PrunedTruncatedWide", true, true),
-        ] {
-            // the interpreter has no compact set to answer with
-            let fits = compiles || mode != ["--compact", "1024"];
-            let what = format!("{spec} {mode:?} widen {widen}");
-            let path = format!("tests/specs/{spec}.tla");
-            let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
-            args.extend(mode);
-            if !widen {
-                args.push("--no-auto-widen");
-            }
-            let out = run(&args);
-            let v = json(&out);
-            if fits {
-                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{what}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-                assert_eq!(v["result"], "stopped", "{what}: {v}");
-                assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["at"], "s", "{what}: {v}");
-                assert!(v["stats"].is_null(), "{what}: {v}");
+        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
+            for widen in [&["--no-auto-widen"][..], &[]] {
+                let path = format!("tests/specs/{spec}.tla");
+                let args = [&["check", path.as_str(), "--cpu", "--json"], mode, widen].concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{args:?}: {v}");
             }
         }
     }
@@ -16026,30 +15998,6 @@ fn a_model_value_key_on_an_initial_tuple_is_tlcs_error() {
 /// process run at startup already sees
 #[test]
 fn community_io_and_visualization_match_tlc() {
-    // columns out of TLC's order of their names ("b" comes before "a" in CommunityIO, whose
-    // strings TLC interned in that order) make a record the interpreter does not lay out as
-    // TLC does, so it stops at that read, with what ran before it done. The same reads with the
-    // columns in TLC's order pass on both, below
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let fixture = |f: &str| std::fs::read_to_string(repo().join("tests/specs").join(f)).expect(f);
-    let write = |f: &str, text: &str| std::fs::write(dir.path().join(f), text).expect(f);
-    write("CommunityIO.tla", &fixture("CommunityIO.tla"));
-    write("CommunityIO.cfg", &fixture("CommunityIO.cfg"));
-    let out = warpspec(&["check", "CommunityIO.tla", "--cpu", "--json"])
-        .current_dir(dir.path())
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    let why = (
-        "generation",
-        "CSVRead of 3 lines whose columns are not in TLC's order of their names",
-    );
-    assert_stopped("CommunityIO", &out, &v, why);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    let csv = std::fs::read_to_string(dir.path().join("out.csv")).expect("out.csv");
-    assert_eq!(csv, "1#\"x\"\nb#a\n{1, 2}#7\n");
-    assert!(!dir.path().join("note.txt").exists());
-
     for spec in [
         "CommunityIO",
         "CommunityViz",
@@ -16069,31 +16017,6 @@ fn community_io_and_visualization_match_tlc() {
             )
             .expect("copy the fixture");
         }
-        if spec == "CommunityIO" {
-            let mut text = fixture("CommunityIO.tla");
-            for (from, to, times) in [
-                (r#"CSVRead(<<"a", "b">>"#, r#"CSVRead(<<"b", "a">>"#, 3),
-                (
-                    r#"r[1].a = "1" /\ r[1].b = "\"x\"""#,
-                    r#"r[1].b = "1" /\ r[1].a = "\"x\"""#,
-                    1,
-                ),
-                (
-                    r#"r[2].a = "b" /\ r[2].b = "a""#,
-                    r#"r[2].b = "b" /\ r[2].a = "a""#,
-                    1,
-                ),
-                (
-                    r#"r[3].a = "{1, 2}" /\ r[3].b = "7""#,
-                    r#"r[3].b = "{1, 2}" /\ r[3].a = "7""#,
-                    1,
-                ),
-            ] {
-                assert_eq!(text.matches(from).count(), times, "{from}");
-                text = text.replace(from, to);
-            }
-            std::fs::write(dir.path().join("CommunityIO.tla"), text).expect("write the fixture");
-        }
         let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
             .current_dir(dir.path())
             .output()
@@ -16110,7 +16033,7 @@ fn community_io_and_visualization_match_tlc() {
             assert_eq!(read("note.txt"), "hello\nmore");
             assert!(
                 text.contains(
-                    "<<[b |-> \"1\", a |-> \"\\\"x\\\"\"], [b |-> \"b\", a |-> \"a\"], [b |-> \"{1, 2}\", a |-> \"7\"]>>"
+                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
                 ),
                 "{text}"
             );
@@ -16191,8 +16114,7 @@ fn community_io_and_visualization_match_tlc() {
 }
 
 /// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
-/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `ExecShapeBuilt`, which TLC passes, is
-/// refused (1) rather than printed in an order that may not be TLC's
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails
 #[test]
 fn review_fixtures_exit_as_tlc_does() {
     let mut wrong = Vec::new();
@@ -16208,7 +16130,7 @@ fn review_fixtures_exit_as_tlc_does() {
         // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
         ("ChiSquareZero", 10),
         // records Java builds print in its order, records the spec writes in TLC's
-        ("ExecShapeBuilt", 1),
+        ("ExecShapeBuilt", 0),
         ("ExecShapeLiteral", 10),
         ("CounterExampleLiteral", 10),
         // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
@@ -16281,10 +16203,6 @@ fn review_fixtures_exit_as_tlc_does() {
         if out.status.code() != Some(code) {
             let exit = out.status.code();
             wrong.push(format!("{spec}: {exit:?}, want {code}: {}", stdout(&out)));
-        }
-        if spec == "ExecShapeBuilt" {
-            let text = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
-            assert!(text.contains("result record taken whole"), "{text}");
         }
         if spec == "TextErrors" {
             assert_eq!(
