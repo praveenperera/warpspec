@@ -9,7 +9,7 @@ The jobs of `matrix` and `pr-plan` run these parts:
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
   cache_eviction     cross_product, cache_eviction and upgrade, each with its own cache
-  macos-cli K/2, windows-cli K/3
+  macos-cli K/2, windows-cli K/2
                      what the full batch runs of warpspec on hosted macOS and Windows: the suites in
                      PLATFORM_CLI, the unit tests and tlc.rs, packed by recorded duration
   macos-core, windows-core
@@ -124,7 +124,7 @@ PLATFORM_GENERATED = ("io_replay", "parallel_cdot_count_parity", "pipeline_cli",
 PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
 # The jobs they share, each of which builds warpspec: 10 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
-PLATFORM_SHARDS = {"macos": 2, "windows": 3}
+PLATFORM_SHARDS = {"macos": 2, "windows": 2}
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator")}
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
