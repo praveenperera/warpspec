@@ -503,6 +503,8 @@ pub(crate) struct Session {
     /// The model's arena, saved with each checkpoint, when its states hold interned handles
     intern: Option<InternHooks>,
     resume: Option<Loaded>,
+    /// Whether `--recover` takes what this session saves ([`REGISTERS`])
+    resumable: bool,
     /// `--recover`'s directory and depth, for the report
     resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
@@ -978,6 +980,7 @@ impl Session {
             resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
+            resumable: true,
             _locks: locks,
             _signals: signals,
         }))
@@ -1102,11 +1105,16 @@ impl Session {
         self.committed.map(|c| c.seq).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
+    /// Records that the search writes registers, which no checkpoint holds ([`REGISTERS`])
+    pub(crate) fn loses_registers(&mut self) {
+        self.resumable = false;
+    }
+
     /// The checkpointing report of a search that ended with its visited set in `index`
     pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
-            depth: self.committed.map(|c| c.depth), mode: Some(mode(index).into()),
+            depth: self.committed.map(|c| c.depth), resumable: self.resumable, mode: Some(mode(index).into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),

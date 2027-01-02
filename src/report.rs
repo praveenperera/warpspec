@@ -563,7 +563,7 @@ impl Output {
         match run {
             Ok(Completion::Paused { saved, prints }) => {
                 let code = self.renderer().paused(&saved, &prints.into_values());
-                lines_shown(Some(&saved));
+                self.saved(&saved);
                 code
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
@@ -653,8 +653,26 @@ impl Output {
             resolved: &resolved,
             evidence,
         });
-        lines_shown(evidence.checkpoint.as_ref());
+        if let Some(saved) = &evidence.checkpoint {
+            self.saved(saved);
+        }
         code
+    }
+
+    /// Tells the checkpoint `saved` of a search whose lines are on standard output that they are,
+    /// so the run that recovers it prints only what follows, and the reader where none can
+    fn saved(&self, saved: &CheckpointReport) {
+        if let Err(e) = warpspec_host::lines_shown(saved) {
+            eprintln!(
+                "warpspec: recovering {} will print its lines again: {e}",
+                saved.dir.as_str()
+            );
+        }
+        if !self.json
+            && let Some(why) = cannot_resume(saved)
+        {
+            eprintln!("{why}");
+        }
     }
 
     /// The one renderer of this check's report
@@ -667,17 +685,14 @@ impl Output {
     }
 }
 
-/// Tells the checkpoint of a search whose lines are on standard output that they are, so the run
-/// that recovers it prints only what follows
-fn lines_shown(checkpoint: Option<&CheckpointReport>) {
-    if let Some(saved) = checkpoint
-        && let Err(e) = warpspec_host::lines_shown(saved)
-    {
-        eprintln!(
-            "warpspec: recovering {} will print its lines again: {e}",
+/// Why no later check can resume from `saved`, where it cannot
+fn cannot_resume(saved: &CheckpointReport) -> Option<String> {
+    (!saved.resumable).then(|| {
+        format!(
+            "No check can resume from the checkpoint in {}: it does not hold the registers the model sets with TLCSet",
             saved.dir.as_str()
-        );
-    }
+        )
+    })
 }
 
 impl Completion {

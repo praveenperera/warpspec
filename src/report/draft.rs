@@ -56,7 +56,7 @@ impl<'a> Kind<'a> {
                 evidence.write(out);
             }
             Self::Built => out["cache"] = cache_entry(output),
-            Self::Paused(saved) => out["checkpoint"] = json!(saved),
+            Self::Paused(saved) => checkpoint(out, saved),
             Self::Rejected | Self::Stopped(_) => {}
         }
     }
@@ -70,7 +70,9 @@ impl SearchEvidence {
             liveness,
             checkpoint,
         } = self;
-        out["checkpoint"] = json!(checkpoint);
+        if let Some(saved) = checkpoint {
+            self::checkpoint(out, saved);
+        }
         if let Some(index) = index {
             out["runner"] = json!({"index":index});
         }
@@ -80,6 +82,13 @@ impl SearchEvidence {
         if *handles {
             note(out, "Interned values are held as handles");
         }
+    }
+}
+
+fn checkpoint(out: &mut Value, saved: &CheckpointReport) {
+    out["checkpoint"] = json!(saved);
+    if let Some(why) = super::cannot_resume(saved) {
+        note(out, why);
     }
 }
 
@@ -405,6 +414,7 @@ mod tests {
             saves: Some(2),
             save_s: None,
             depth: Some(4),
+            resumable: false,
             mode: None,
             recovered_from: None,
             recovered_depth: None,
@@ -423,11 +433,19 @@ mod tests {
         assert_eq!(searched["runner"], json!({"index":{"kind":"bitmap"}}));
         assert_eq!(searched["checkpoint"]["saves"], 2);
         assert_eq!(searched["checkpoint"]["depth"], 4);
-        assert_eq!(searched["notes"], json!([note]));
+        let lost = super::super::cannot_resume(&saved).expect("a checkpoint without its registers");
+        assert_eq!(searched["notes"], json!([lost, note]));
 
         let paused = super::paused(&output, &saved, 3, &[]);
         assert_eq!(paused["result"], "paused");
         assert_eq!(paused["checkpoint"]["dir"], "/saved");
+        assert_eq!(paused["notes"], json!([lost]));
+        let whole = CheckpointReport {
+            resumable: true,
+            ..saved.clone()
+        };
+        let paused = super::paused(&output, &whole, 3, &[]);
+        assert_eq!(paused["notes"], json!([]));
         assert!(paused["runner"].is_null(), "{paused}");
 
         let none = SearchEvidence::default();

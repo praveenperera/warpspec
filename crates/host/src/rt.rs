@@ -220,6 +220,9 @@ enum Authority {
 #[derive(Default)]
 struct Owner {
     registers: RegisterFile,
+    /// The registers startup left before Init, where the model says which of its start's effects
+    /// are startup's
+    startup: Option<RegisterFile>,
     /// The registers as the search started, once Init had set them
     start: RegisterFile,
     /// Init's effects [`record_start`] kept, which a replay from Init steps through again in
@@ -251,6 +254,7 @@ impl Owner {
     fn rehearsal(&self) -> Self {
         Self {
             registers: self.registers.clone(),
+            startup: self.startup.clone(),
             start: self.start.clone(),
             init: Arc::clone(&self.init),
             init_in_order: self.init_in_order,
@@ -556,6 +560,22 @@ pub(crate) fn rehearse_row<T>(registers: RegisterFile, level: u64, f: impl FnOnc
         expand_begin();
         f()
     })
+}
+
+/// `f`, which walks Init again and checks its states, as a rehearsal from the registers startup
+/// left: `f` reads what it and its checks write, and nothing it does outlives it. `None` where
+/// the model does not say what startup left
+pub fn rehearse_init<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let startup = with_owner(|o| o.startup.clone())?;
+    Some(rehearse(|| {
+        with_owner(|o| {
+            o.registers = startup;
+            o.pending.clear();
+        });
+        set_level(0);
+        expand_begin();
+        f()
+    }))
 }
 
 /// Marks where a depth-first search starts exploring behaviors of `depth` states
@@ -1034,10 +1054,20 @@ fn collect_start(start: impl FnOnce()) -> Vec<(u64, Effect)> {
 }
 
 /// Runs the model's start, `start`, keeping Init's effects rather than doing them, for the
-/// search to do in Init's order with [`start_through`] and [`start_rest`]
-pub fn record_start(start: fn()) {
+/// search to do in Init's order with [`start_through`] and [`start_rest`]. The first `seeds` of
+/// them are startup's, where the model counts them
+pub fn record_start(start: fn(), seeds: Option<usize>) {
     let done = collect_start(start);
     with_owner(|o| {
+        o.startup = seeds.map(|seeds| {
+            let mut left = RegisterFile::new();
+            for (_, effect) in done.iter().take(seeds) {
+                if let Effect::Set(key, value) = effect {
+                    left.insert(*key, *value);
+                }
+            }
+            left
+        });
         o.pending = done.iter().cloned().collect();
         o.init = Arc::new(done);
     });
@@ -1650,7 +1680,7 @@ mod tests {
             reg_set(true, 1, 0, 3, 9);
             print(2, 7);
         }
-        record_start(start);
+        record_start(start, None);
         let pending = || with_owner(|o| o.pending.clone());
         let init = pending();
         assert_eq!(init, [(1, Effect::Set(3, 9)), (2, Effect::Print(vec!["7".into()]))]);
@@ -1686,6 +1716,47 @@ mod tests {
     }
 
     #[test]
+    fn a_second_walk_of_init_starts_from_startup_and_leaves_nothing() {
+        let _runtime = runtime_alone();
+        // startup sets register 2 alone
+        fn start() {
+            reg_set(true, 1, 0, 2, 7);
+        }
+        // a state of Init writes what it read, then a check of that state does
+        let init = || {
+            let first = (reg_has(0, 0, 1), reg_get(0, 0, 2));
+            reg_set(true, 0, 0, 1, 10);
+            print(0, 1);
+            reg_set(true, 0, 0, 2, reg_get(0, 0, 1) + 1);
+            (first, reg_get(0, 0, 1), reg_get(0, 0, 2))
+        };
+        record_start(start, Some(1));
+        start_rest();
+        let walked = init();
+        started();
+        reg_set(true, 0, 0, 1, 99);
+        set_level(5);
+        let (found, effects) = (snapshot(), thread(|t| t.effects));
+
+        assert_eq!(rehearse_init(init), Some(walked));
+        assert_eq!(walked, ((false, 7), 10, 11));
+        assert_eq!(rehearse_init(|| { init(); started(); halt(); }), Some(()));
+        assert!(std::panic::catch_unwind(|| rehearse_init(|| { init(); panic!("Init raises") })).is_err());
+
+        assert_eq!((snapshot(), thread(|t| t.effects), level(), halted()), (found, effects, 5, false));
+        replay_from_start();
+        assert_eq!(snapshot(), RegisterFile::from([(1, 10), (2, 11)]));
+        assert_eq!(finish().unwrap().prints, initial(lines(&["1"])));
+    }
+
+    #[test]
+    fn init_is_not_walked_again_from_registers_the_model_does_not_tell() {
+        let _runtime = runtime_alone();
+        record_start(|| (), None);
+        assert_eq!(rehearse_init(|| ()), None);
+    }
+
+    #[test]
     fn a_replay_from_init_writes_init_s_registers_again() {
         let _runtime = runtime_alone();
         // startup sets register 2, then Init sets register 1 as it generates each state
@@ -1695,7 +1766,7 @@ mod tests {
             reg_set(true, 3, 0, 1, 2);
         }
         set_init_in_order(true);
-        record_start(start);
+        record_start(start, Some(1));
         assert!(init_writes(1));
         assert!(!init_writes(3));
         start_rest();

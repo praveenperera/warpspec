@@ -687,12 +687,13 @@
     },
     "checkpoint": {
       "type": "object",
-      "required": ["dir", "saves", "save_s", "depth", "mode", "recovered_from", "recovered_depth", "seconds_total"],
+      "required": ["dir", "saves", "save_s", "depth", "resumable", "mode", "recovered_from", "recovered_depth", "seconds_total"],
       "properties": {
         "dir": { "type": "string" },
         "saves": { "$ref": "#/$defs/count" },
         "save_s": { "$ref": "#/$defs/seconds" },
         "depth": { "type": ["integer", "null"], "minimum": 0 },
+        "resumable": { "type": "boolean", "description": "Whether --recover takes this checkpoint. False for a model that calls TLCSet, whose registers a checkpoint does not hold" },
         "mode": { "type": "string" },
         "recovered_from": { "type": ["string", "null"] },
         "recovered_depth": { "type": ["integer", "null"], "minimum": 0 },

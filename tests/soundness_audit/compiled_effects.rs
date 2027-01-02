@@ -210,6 +210,8 @@ fn a_recovered_search_prints_what_follows_the_paused_one() {
                 "{at}: {v}"
             );
             assert_eq!(v["prints"], value!(chain_lines(depth - 1)), "{at}: {v}");
+            assert_eq!(v["checkpoint"]["resumable"], true, "{at}: {v}");
+            assert_eq!(lost_registers(&v), 0, "{at}: {v}");
 
             let recover = [&backend[..], &["--recover", arg(&saved)]].concat();
             for time in ["once", "again"] {
@@ -219,6 +221,16 @@ fn a_recovered_search_prints_what_follows_the_paused_one() {
             }
         }
     }
+}
+
+/// How many of the report's notes say its checkpoint cannot be resumed
+fn lost_registers(v: &Value) -> usize {
+    let notes = v["notes"].as_array().expect("the report's notes");
+    let says = |n: &&Value| {
+        n.as_str()
+            .is_some_and(|n| n.starts_with("No check can resume from the checkpoint in "))
+    };
+    notes.iter().filter(says).count()
 }
 
 /// A checkpoint holds no registers, so the check that resumes a model that writes one stops, as
@@ -246,6 +258,8 @@ fn a_model_that_writes_a_register_does_not_resume() {
                     .env("TLAGPU_PAUSE_AT_DEPTH", "5"),
             );
             assert_eq!(code, Some(3), "{name} {backend:?}: {v}");
+            assert_eq!(v["checkpoint"]["resumable"], false, "{name}: {v}");
+            assert_eq!(lost_registers(&v), 1, "{name}: {v}");
 
             let recover = [&backend[..], &["--recover", arg(&saved)]].concat();
             let (code, v) = report(&mut warpspec(&arguments(&files, &recover)));

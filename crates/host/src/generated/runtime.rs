@@ -52,7 +52,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
         return Ok(threads);
     };
     crate::rt::set_init_in_order(matches!(fx, InitEffects::InOrder));
-    crate::rt::record_start(rt.start);
+    crate::rt::record_start(rt.start, rt.recovery.map(|r| r.seeds));
     match fx {
         InitEffects::InOrder => {}
         InitEffects::InitFirst => crate::rt::start_init_own(),

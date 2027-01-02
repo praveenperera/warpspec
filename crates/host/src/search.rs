@@ -268,8 +268,13 @@ fn begin<P: Spec>(
         return Ok(refusal("depth-first initial states exceed max-set-size", Progress::Unavailable));
     }
     rt_begin::<P>(1, if batch { InitEffects::InitFirst } else { InitEffects::InOrder })?;
-    if resume.is_some() && replays_registers::<P>() {
-        return refused(crate::HostStop::unsupported(crate::checkpoint::REGISTERS).into());
+    if let Some(ck) = &mut seen.checkpoint
+        && replays_registers::<P>()
+    {
+        if resume.is_some() {
+            return refused(crate::HostStop::unsupported(crate::checkpoint::REGISTERS).into());
+        }
+        ck.loses_registers();
     }
     let mut rows = Rows {
         mode,
