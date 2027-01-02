@@ -298,15 +298,14 @@ fn pruned_stop<P: Spec>(mode: CheckMode, check: DecodedPrunedCode) -> RowStop {
 /// successor left unassigned, an unknown fault or a site its fault never carries is evidence
 /// the claim does not carry
 pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> RowStop {
-    match FaultKind::from_code(fault) {
-        Some(kind) => match build_stop(kind, site, occurrence) {
-            RowStop::Fault(ExpansionFault::Fingerprint { .. }) => {
-                RowStop::Refusal("a successor TLC's simulator does not fingerprint")
-            }
-            stop => stop,
-        },
-        None => RowStop::Damaged("unknown build fault"),
+    let Some(kind) = FaultKind::from_code(fault) else {
+        return RowStop::Damaged("unknown build fault");
+    };
+    let stop = build_stop(kind, site, occurrence);
+    if matches!(stop, RowStop::Fault(ExpansionFault::Fingerprint { .. })) {
+        return RowStop::Refusal("a successor TLC's simulator does not fingerprint");
     }
+    stop
 }
 
 fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
