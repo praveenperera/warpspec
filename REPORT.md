@@ -1,16 +1,65 @@
-READY: bd59ad7120877ef47d93cc89238c011b931242f3
+READY: 1394746084e5dc70d8730086750503a4a2f610bc
 Mode: 1 "permissionMode":"auto"
 
 # CLI losses
 
-**This commit can be merged.** The base `simplify/local-reasoning` and the other branches are not merged into it.
+**This commit can be merged, with the gaps in "Left open".** It replaces `bd59ad7`. I stopped here as told, so this is not `DONE`. The base `simplify/local-reasoning` and the other branches are not merged into it.
 
-- **It closes:** the brief, the `conform` task, the two smaller items, the retired interfaces, both parts of message 5, and message 6. No known wrong answer is left in this work.
-- **Checks:** clean so far, in the table "Checks of the finished work". The only failures are 8 tests that need the example corpus, which this machine lacks.
-- **Still running:** the rest of that table. I will push a new report when it ends.
-- **Not right tonight:** the losses 1, 2, 3, 5, 6, 7, 8 and 9 in "Losses for the owner to approve or reject". None is accepted. Each says why it stops.
+- **New: loss 8 answers again on `interp`, `jit` and default**, by the rule and not by the one shape. Two smaller kinds of it still stop.
+- **Most suites have not run on this commit.** They ran on `bd59ad7`. The fix touches how every expression is evaluated, so run them before the release.
+- **No wrong answer is known.**
 
 All messages are quoted at the end.
+
+## Left open
+
+No row here is accepted.
+
+| # | What | TLC | 0.4.0 | Now | With |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Forced `jit`, `--compact`, `--compact --spill` and `--frontier`, on a safety spec that reads `TLCGet("level")` | exit 0 | exit 0 | exit 1. Default: 0. Only `jit` and default were repeated on this commit | compiled effects, storage options |
+| 2 | Forced `jit` walks with a `PROPERTY`, or with `tlc -seed` on a runtime draw | answers | answered | exit 1. `auto` and `interp` answer | walks |
+| 3 | `conform`: a mismatch after an action raised | none, TLC has no `conform` | 21 on `jit` and `auto`, 1 on `interp` | exit 1 | question to Praveen |
+| 5 | `warpspec-gen` options with no equivalent in `warpspec gen` | none | had them | gone | approved removals, says the root |
+| 6 | `warpspec-gen --max-code-mb` default | none | retry past 16 MB, refusal past 64 MB | no limit | approved removals, says the root |
+| 7 | The `alternatives` field and the `--skip-liveness` note | none | had them | gone | approved removals, says the root |
+| 8a | A misread field whose two values both raise an error, such as `(b.exitValue \in {"", "b"}) => (b.exitValue = 0)` after `false` | evaluation error, exit 10 | exit 10, with other values in the text | exit 1 on all three engines | this branch |
+| 8b | A misread field of a command that runs inside the same test: `IOExec(..).stdout \in STRING`. With the command in a definition it answers | `TRUE`, exit 0 | same | exit 1 on all three engines | this branch |
+| 9 | Forced `jit` with an invariant that reads a register an `ASSUME` set | answers | answered | exit 1, "granted no effects". `auto` and `interp` answer. Not repeated on this commit. An unset register answers on `jit` too: 75, as TLC | compiled effects |
+
+Rows 8a and 8b were lost at `bd59ad7` too. 8a needs a rule for when two errors count as one. 8b needs the operand's value kept between the two readings.
+
+**Did not run on this commit:**
+
+- `soundness_audit` beyond `intern_order` and the one `value_order` test: `startup`, `startup_effects`, `replay_raise`, `tool_answers`, `print_order`, `exit_codes`, `after_run`, `conformance` and the rest listed below.
+- All root suites, `--bins`, every `warpspec-gen` test, and the integration tests of `warpspec-interp` and `warpspec-tlc-value`.
+- `iorecords.sh`, clippy for `xtask` and `crates/host`, and the speed comparison. At `bd59ad7` speed was unchanged (12.92 s and 12.99 s). The new code runs only once a spec has sorted an IOUtils record, but that is not measured.
+
+**Never ran here:** two slow tests of `check`, the unfiltered `soundness_audit`, its `view_identity` module, other root suites, GPU and macOS. Eight `warpspec-interp` and two `check` tests need the example corpus, which this machine lacks.
+
+## Loss 8: a misread field stops only where the answer shows it
+
+A field whose name TLC sorted away from its value now carries both values. Tuples, records, `EXCEPT`, arguments, definitions and registers pass it on. An expression that looks into it is evaluated under each reading. The check goes on where both give one value and sort the same lists. It refuses where they differ and the answer shows it, and before any effect that depends on the reading.
+
+| Random specs against TLC | Hidden from the answer, 0.4.0 right, now lost (default) | Wrong |
+| --- | --- | --- |
+| Changed records, 420 specs | 0 on a build before the last rewrite | 0 |
+| Functions, recursion, definitions, 90 specs | 0 | 0 |
+| The same, 150 more, on the build before `b11ccf73` | 1, row 8a | 0 |
+| Conditions, 70 specs | 2, row 8a | 0 |
+| Conditions, 300 more, on the build before `b11ccf73` | 9, row 8a | 0 |
+
+- **By hand:** of 24 hidden cases, 22 answer as TLC. At `bd59ad7` it was 2. One of the others is row 8b, and 0.4.0 was wrong on the last. All 35 cases that do show the value stop; 0.4.0 was wrong on 33 of them.
+- **New tests:** `a_misread_field_no_result_shows_stops_nothing` and `a_misread_field_a_result_shows_is_refused` in `intern_order`. I did not run them against the old binary. I ran most of their expressions there, and it stopped on them.
+- **Changed tests, both stricter:** the unit test `a_shared_array_of_names_is_sorted_for_its_first_record` now expects the refusal at the look, not at the pick. `excessive_format_precision_is_a_refusal` is now `excessive_format_precision_cuts_and_excessive_width_is_a_refusal`, as TLC answers the precision case.
+- **Do not bisect onto `b11ccf73`:** its unit tests do not compile. The next commit repairs that.
+
+| Check on this commit | Result |
+| --- | --- |
+| fmt, clippy for the workspace, `check-arch` | clean |
+| `check-internal-ids` | clean, on the commit before the last, which restored one file |
+| `--lib` of `warpspec-interp` 146, `warpspec-tlc-value` 84 | passed |
+| `intern_order` 27, the `value_order` test above | passed, on the build before the last rename |
 
 ## New since the check of `5e7762be`
 
@@ -58,9 +107,9 @@ Before, `FROM=0` lost seed 140 on all three engines, and 314 and 392 on `jit`. `
 ### What WarpSpec does with it
 
 - It answers whatever the sort cannot change: the record the array was sorted for, everything before the sort, field names, a field whose value equals the one that moved there, a field `EXCEPT` replaces, and a record nobody reads.
-- It stops where the spec reads a field that stands beside another field's value.
+- It stops where the answer shows a field that stands beside another field's value.
 - **Why that stop stays.** The Java does fix the value there, but it is the wrong one: after the sort, `Echo("b").exitValue` gives the value of another field. `AGENTS.md` forbids copying a shared array's accident, and giving the right value would contradict TLC's verdict. 0.4.0 was WRONG or stopped on all of them in the 800 specs.
-- **One stop is wider than it has to be.** `DOMAIN [b EXCEPT !.stdout = @]`, with `b` sorted under, stops: `@` is read, though the result never shows it. 0.4.0 answered it on `jit` and default. I found this with a spec of my own, and it is not in the 800. It is loss 8 below.
+- **One stop was wider than it had to be,** `DOMAIN [b EXCEPT !.stdout = @]`. It answers now: see "Loss 8" above.
 
 ### Decisions
 
@@ -139,7 +188,7 @@ Exit codes that differ from TLC, as in 0.4.0: where TLC's printer throws, items 
 
 ## Losses for the owner to approve or reject
 
-Only number 4 is fixed here, and none has approval.
+Number 4 is fixed, and number 8 but for the rows 8a and 8b in "Left open". The root wrote that 5, 6 and 7 are covered by approved removals.
 
 1. `check --compact`, `--compact --spill` and `--frontier`, and a forced `jit`, on a safety spec that reads `TLCGet("level")`: 0.4.0 exit 0, now exit 1. The default run answers.
 2. Forced `--cpu-backend jit` walks with a `PROPERTY`, or with `tlc -seed` on a runtime draw: 0.4.0 answered, now exit 1. `auto` and `interp` answer. The test `forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties` expects the stop.
@@ -149,7 +198,7 @@ Only number 4 is fixed here, and none has approval.
 6. `warpspec-gen --max-code-mb` defaulted to a retry past 16 MB and a refusal past 64 MB. `gen` has no default limit.
 7. The `alternatives` field and the stderr note naming `--skip-liveness` that came with orbit checking are gone with it.
 
-8. `DOMAIN [b EXCEPT !.stdout = @]` on an IOUtils record another one was sorted over: 0.4.0 answered as TLC on `jit` and default, now exit 1 (see message 6 above).
+8. `DOMAIN [b EXCEPT !.stdout = @]` on an IOUtils record another one was sorted over: answers again, as TLC and 0.4.0. Rows 8a and 8b at the top remain.
 9. Forced `--cpu-backend jit` with an invariant that reads any register, such as `TLCGet(2) = 5`: 0.4.0 answered, now exit 1. `auto` and `interp` answer. It was so before my first change: a forced JIT search is granted no effects, and tests expect the stop.
 
 ## Lost-tests table
@@ -191,25 +240,24 @@ Other tests that went:
 - `WARPSPEC_CACHE_MAX=unlimited warpspec cache prune` removes nothing and exits 0. 0.4.0 exited 1 and asked for `--max-bytes` or `--max-age`. I did not change it.
 - Differences that change no answer: TLC prints variables in its own hash order, wraps long values, and drops stuttering steps from simulated traces.
 
-`results/release-inventory.json` needs its lists refreshed on each platform: `soundness_audit` gained, lost and renamed tests in `conformance`, `init_order`, `intern_order`, `interacting_failures` and `sim_order`. I did not edit it.
+`results/release-inventory.json` needs its lists refreshed on each platform: `soundness_audit` gained, lost and renamed tests in `conformance`, `init_order`, `intern_order`, `interacting_failures`, `replay_raise`, `value_order` and `sim_order`. I did not edit it.
 
 ## Checks of the finished work
 
-At `bd59ad7`. "Running" means started or queued, with no failure so far.
+At `bd59ad7`, all finished. What ran on the newer commit is at the top.
 
 | Check | Result |
 | --- | --- |
-| `cargo fmt --all -- --check`, `check-arch`, `check-internal-ids` | clean |
-| Clippy with `-D warnings`: workspace, `xtask`, `crates/host` | clean |
+| fmt, clippy for the workspace, `xtask` and `crates/host`, `check-arch`, `check-internal-ids` | clean |
 | `iorecords.sh`, `FROM=0` and `FROM=400` | no WRONG, nothing lost |
 | `warpspec-sema`, `warpspec-tlc-value`, all tests | passed |
 | `warpspec-interp`, all tests | passed but for 8 in `community` (1), `parity` (3) and `scoped_corpus` (4), which need the example corpus |
-| `soundness_audit`: `interval_set_rep` 90, `tool_answers` 29, `tier0_values` 15, `conformance` 12 | passed |
-| `soundness_audit`: `intern_order` | 21 passed on the build before `cb2a152`. Running again, with one test more |
-| `soundness_audit`: `exit_codes`, `interacting_failures`, `after_run`, `gen_error_class`, `replay_raise`, `startup_effects`, `value_order`, `startup`, `print_order` | running |
-| `conform` 47, `cli_surface` 45, `dfid` 41, `schema` 26, `progress` 20, `alias` 19, `print_order` 15, `eval_errors` 11, `finalize_fixtures` 8, `effect_grants` 4, `forced_backends` 2 | passed |
-| `tier0`, `tier0_io`, `tlc`, `tool_frames`, `check`, `--bins`, all tests of `warpspec-gen` | running |
-| Speed before and after | running |
+| `soundness_audit`: `interval_set_rep` 90, `startup` 52, `gen_error_class` 46, `startup_effects` 38, `interacting_failures` 32, `tool_answers` 29, `exit_codes` 29, `intern_order` 22, `after_run` 18, `replay_raise` 18, `tier0_values` 15, `conformance` 12, `print_order` 10 | passed |
+| `soundness_audit`: `value_order` | 20 of 21. The last expected a stop where TLC answers. Corrected in `149e41ce`, and passes |
+| `tlc` 130, `tool_frames` 72, `conform` 47, `cli_surface` 45, `dfid` 41, `tier0` 41, `schema` 26, `progress` 20, `alias` 19, `tier0_io` 16, `print_order` 15, `eval_errors` 11, `finalize_fixtures` 8, `effect_grants` 4, `forced_backends` 2, `--bins` 204 | passed |
+| `check` | 222 passed, 4 failed, 2 slow ones not run. `dump_dot_and_coverage_match_tlc` and `interned_corpus_models_check_without_a_rust_toolchain` need the corpus. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` belong to another session |
+| `warpspec-gen`, all tests | passed |
+| Speed, release build, `interp`, one thread | 12.92 s before, 12.99 s after |
 
 **New tests fail without the fix.** Run against the binary of `5e7762be`, these fail: both new `conform` tests, `replay_raise::an_invariant_that_is_no_boolean..`, `startup::substituted_invariant..`, the `pruned` case of `interval_set_rep::mixed_boolean_value..`, and the four new or changed tests in `intern_order`.
 
@@ -320,6 +368,14 @@ In order and in full. I was also told once that the worker process had restarted
 ### 8. Ship tonight (an automated message "from the root", 2 January)
 
 > From the root: the release owner wants code complete TONIGHT (January 2, US Central), integration first. Integration owners now merge the current tip of your branch early and resolve conflicts with the base and the other branches; do NOT merge the base or other branches yourself unless you are already half done with it. Please: (1) commit and push what is finished and right now, apart from what is not. (2) Put as the first line of REPORT.md on your report branch: READY: <full sha>, then what it closes, which checks ran, and what is still missing; repeat after each finished part. DONE: stays for the end. (3) Order: wrong answers, then lost answers many models share, then the rest; long sweeps and polish after the merge. First READY by 2:00 PM CT, last commits for tonight 9:00 PM CT. (4) The bar stays: no dropped test, no accepted loss, no wrong answer to make the date. If a part cannot be right tonight, say so in the report with the reason. (5) Run small affected tests first; rerun one failed test alone.
+
+### 9. Loss 8 is not accepted (a message "from the root")
+
+> From the root: your READY commit bd59ad712 is with the front integrator, thank you. Your losses: 1 and 9 belong to compiled effects and storage-options, 2 to the walks owner, 3 is a question to Praveen, 5, 6 and 7 are covered by approved removals. 8 is not accepted: DOMAIN [b EXCEPT !.stdout = @] on a record another one was sorted over must answer as TLC again on default and jit, as v0.4.0 did, because the result never shows the value @ reads. Fix it by the rule (a read that no result can show does not stop), not by this one shape, with random neighbours against TLC. Then finish the table of running checks and put the new READY line in REPORT.md.
+
+### 10. Stop at the next clean point (an automated message, "Root")
+
+> Root: your last READY commit is with the integrators. To save usage, stop at the next clean point: do not start new suites or new work. Commit and push what is finished, write in REPORT.md under 'Left open' what is missing (each row with TLC's and v0.4.0's answer, no row dropped or called accepted) and which checks did not run, set the first line to DONE: <sha> if nothing of the brief is open, else READY: <sha>, and end. If a failure or wrong answer of your own commits is known, fix that first.
 
 ## Appendix: the probes
 
