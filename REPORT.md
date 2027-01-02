@@ -1,15 +1,77 @@
-WORKING
+HANDOVER: aebaa757d432722d2ea0a4e3b1d0cc3eb0888022
 
 # Removal of the production rustc CPU backend
 
-## Machine and references
-- Clone: works. Base is `7e32ce302792ae7a87953215552dada455f66dd8` (`cloud/cranelift-only`).
-- Push: works (this file).
-- Toolchain: rustc and cargo 1.100.1 stable, preinstalled.
-- TLC: `tla2tools.jar` built from tlaplus `faafd1753ce53f89ea378419a697cfd2c905f3b7` with Java 21 and Ant 1.10.15 (checksum matches the workflow). CommunityModules 202612012002 (checksum matches).
-- WarpSpec v0.4.0 x86_64 Linux binary: downloaded, checksum matches, runs (`warpspec 0.4.0`).
-- Free disk: 60 GB.
-- `cargo check --locked -p warpspec --tests` from an empty target: 42.9 s.
+Written for a session that has the brief and none of my memory. The product work is finished. What is left is one small test fix, the rest of the audit modules, and the final checks. Nothing is running and nothing is uncommitted. `cloud/cranelift-only` is at the commit above, and it builds.
+
+## State in short
+- **Done:** the gap table, the removal, the reference, the tests of the removal, docs, schemas, changelog, tools and the workflows I may edit.
+- **In progress:** `tests/generate_mode.rs` has 3 failing tests because its two ways to start a program do not route to the reference. I found this at the end, did not change the file, and describe the fix in step 1 below.
+- **Not finished:** 56 of 62 `soundness_audit` modules, 3 root suites and the final checks on the last commit.
+- **Blocked:** nothing.
+
+## Remaining steps, in order
+1. **Fix `tests/generate_mode.rs`.** 26 of 29 pass. These fail with "--cpu-backend rustc was removed in 0.5.0": `forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties` (line 837), `seeded_walks_replay_the_same_failure_across_cpu_backends` (1862), `simulation_stops_after_first_enabled_action_matching_tlc_counts` (2418).
+   - `command()` at line 23 uses `cmd.args(args)`. It should be `cmd.args_on(args)`, from the trait `SelectCpu` in `tests/support/harness.rs`, which runs the reference when the arguments name `rustc`.
+   - `Command::new(bin())` at line 2398 passes `"--cpu-backend", backend` itself. Use `.args_on(&[...])` there too. Look at the other direct uses at 2259, 2290, 2320 and 2437.
+   - This is the same omission as in `tool_frames` (`bfcec8f5`). It was never a weaker check, only a loud failure. Assertions must not change.
+2. **Run the 3 root suites not finished:** `view_identity` (cut off while running), `warm_traced_cache`, `widen`. Rerun `generate_mode`.
+3. **Run the 56 audit modules left**, each as `cargo test -p warpspec --test soundness_audit MODULE::`. Never run the suite unfiltered. Finished ones took 0 to 410 s each. `trace_rebuild` was cut off, so it is in the list:
+   `after_run bag_dispatch check_order check_order_table chi_square_boundary config_props conformance connected_components continue_invariants effect_order emitted_stop exit_codes first_stop full_table gen_error_class generator_record hostile_text init_effects interacting_failures intern_order invariant_order java_folds let_effects liveness_schedule membership membership_kinds possible_dump print_order property_setup pruned_invariant record_order replay_raise runtime_class_sets runtime_effects skipped_liveness speculative standard_replacement startup startup_checks startup_effects startup_errors stop_cause stop_counts stop_order_totals stop_totals symmetry_liveness symmetry_storage tableau_constants temporal_shape tier0_race tier0_values tlc_seed tlcget_keys tlcget_modes tool_answers trace_rebuild`.
+   This is the list `cargo xtask select-audit` gives for this branch.
+4. **Crate tests, optional:** I have no result for the other integration tests of `crates/gen` (such as `pipeline_values`) or for `crates/cranelift` and `crates/ptx`. This branch changes nothing in the last two, and in `crates/gen` only its README and seven test files, which all pass.
+5. **Optional:** rewrap the doc comment at the top of `crates/host/build.rs`, one line of which is overlong. Any edit there invalidates every stored reference runner, so do it after all suites or not at all.
+6. **Final checks on the last commit:** `cargo fmt --all -- --check` and the same for `xtask/Cargo.toml`; `cargo clippy --locked --workspace --all-targets -- -D warnings` and the same for `xtask`; `cargo xtask check-arch`; `cargo xtask check-internal-ids`. They passed earlier, but clippy and the two `xtask` checks were not repeated after `b732d92c`.
+7. **Finish this report** and set its first line to `DONE: <full SHA>`.
+
+## Commits (base `7e32ce302792ae7a87953215552dada455f66dd8`)
+| Commit | What |
+|---|---|
+| `b4ce5525` Add the rustc reference checker | `crates/reference`, unpublished, builds `warpspec-reference` |
+| `6e3834cf` Run rustc comparisons on the reference | test routing in `tests/support/harness.rs` and `tests/support/reference.rs` |
+| `076c5b86` Remove the rustc backend from the product | types, runner, runtime tree, cache writer, report and doctor fields; `src/engine.rs` is the seam |
+| `e3c9ef87` Test the removal of the rustc backend | `tests/removed_cpu_backend.rs`, old cache entries |
+| `52a599ef` Run the fuzzer's rustc checks on the reference | `xtask/src/fuzz` |
+| `3189ab19` Annotate a closure the new rustc cannot infer | `xtask/src/sentinel.rs`, did not compile before this task |
+| `625c336b` WIP: move tools and workflows off product rustc | it builds; finished by the next commits |
+| `adb45507` Document the removal of the rustc backend | docs, schemas, changelog, AGENTS.md |
+| `6fdbd3b4` Track a child before a signal can miss it | `src/proc.rs` and its restored tests |
+| `93126a04` Name the flag a full store needs raised | `Output::capacity_stop` |
+| `7631743b` Expect a warm build from the JIT alone | `tests/compiled_stop.rs` |
+| `8b56ce1b` Select the audits a runner change reaches | `xtask/src/audit.rs` |
+| `ef09855e` Fix three check tests the move broke | `tests/check.rs` |
+| `b732d92c` Name the rustc reference in two comments | comments only |
+| `bfcec8f5` Run a tool frame test's rustc half on the reference | `tests/tool_frames.rs` |
+| `aebaa757` Stand in for the reference in fuzz report tests | `xtask/tests/fuzz_diff.rs` |
+
+## What changed
+- `crates/reference` builds `warpspec-reference`, unpublished and in no product dependency (`check-arch` enforces it). It mounts the product's `src/` and swaps one module, `src/engine.rs`, for one that compiles the verified package with rustc and decodes the same typed claim. All test binaries and the fuzzer share its runners under `target/reference`; the key covers the package, the runner crates' sources, `rustc -vV` and the cargo configuration that reaches the build.
+- The product has `Cpu::{Auto, Jit, Interp}` only. No rustc or cargo code, embedded runtime sources, hidden flag or dead variant is left in `src/`.
+- `--cpu-backend rustc` and `rust` (any case) and `WARPSPEC_CPU_BACKEND=rustc` and `=rust` exit 1 before any work in `check`, `tlc` and `conform`, naming `jit`, `interp` and `auto`.
+- Runners, build directories and runtime trees 0.4.0 left in the cache are counted in the default limit and evicted first.
+- The fuzzer, `verify-conformance --backend rustc` and the TLC suite run the reference from beside `--warpspec`. `package-smoke` checks on the JIT.
+- `xtask select-audit`, which CI and `just pre-push` use, stopped on any change under `crates/reference` ("unmapped audit path"). It now maps that crate and `src/engine.rs` to the audits of the CPU runners.
+- Docs, schema descriptions, changelog, AGENTS.md, skill, npm README, install scripts and the workflows that are mine are updated.
+- The "check it with the rustc runner" hints now name `--cpu-backend interp` or the JIT.
+
+- Release binary (x86_64 Linux, same profile): 47,192,296 bytes before, 43,005,400 after, 8.9 % smaller. v0.4.0's was 97,502,552.
+
+## Decisions
+- **Refusal exit code**: 1, as every other refused value of that flag.
+- **Runtime tree repair** (v0.4.0 rewrote a damaged tree, the base stopped): the tree left the product with the rustc runners, so the repair has nothing left to act on.
+- **Old cache directories count in the default limit**, which used to leave build directories out. They are dead weight now, so the next trim removes them. `v1/bundled`, `digests` and `inputs` of 0.4.0 were not counted before and still are not.
+- **Schema**: `cpu_backend` keeps `rustc` as it keeps `c`, described as a value of older releases, so schema v1 still accepts their reports.
+- **A signal during a child's start**: v0.4.0 covered this only for rustc builds. `proc::Group` now holds the signals while any child (an `IOExec` command) starts, so none outlives `warpspec`.
+- **Capacity hints**: v0.4.0 named the flag to raise for a full compact set or frontier; the base had lost both hints. They are back in one place, `Output::capacity_stop`.
+- **Engine seam:** the reference mounts the product's own `src/` by `#[path]` and replaces only `src/engine.rs`, so a rustc comparison goes through the product's dispatch and report. The alternative, a second copy of dispatch, would have drifted. This is why some `pub(in crate::...)` became `pub(in super::super)`.
+- **The reference refuses `jit`** and calls its engine `rustc`, so a test cannot compare an engine with itself by mistake.
+- **`conform` reads the backend choice before the log**, so a refused engine stops before any work.
+- **`crates/host/src/search/evidence.rs` lines 274 and 292 still say "rustc runners"**: other branches change that area, and it stays true of the reference.
+- **`scripts/ci_test_timings.json` left alone**: it was already stale on the base.
+
+## Findings checked
+- The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
+- The unpacked runtime tree is only used by the rustc runners, so it and its lost repair leave the product together.
 
 ## Gap table (base `7e32ce302`, nothing removed yet)
 
@@ -67,30 +129,6 @@ Base binary, 2 threads, median of three warm runs on a shared VM with other work
 
 Totals agree on every run. A user loses 10 to 40 % of search speed on a model already built, and saves the build.
 
-## Findings checked
-- The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
-- The unpacked runtime tree is only used by the rustc runners, so it and its lost repair leave the product together.
-
-## What changed
-- `crates/reference` builds `warpspec-reference`, unpublished and in no product dependency (`check-arch` enforces it). It mounts the product's `src/` and swaps one module, `src/engine.rs`, for one that compiles the verified package with rustc and decodes the same typed claim. All test binaries and the fuzzer share its runners under `target/reference`; the key covers the package, the runner crates' sources, `rustc -vV` and the cargo configuration that reaches the build.
-- The product has `Cpu::{Auto, Jit, Interp}` only. No rustc or cargo code, embedded runtime sources, hidden flag or dead variant is left in `src/`.
-- `--cpu-backend rustc` and `rust` (any case) and `WARPSPEC_CPU_BACKEND=rustc` and `=rust` exit 1 before any work in `check`, `tlc` and `conform`, naming `jit`, `interp` and `auto`.
-- Runners, build directories and runtime trees 0.4.0 left in the cache are counted in the default limit and evicted first.
-- The fuzzer, `verify-conformance --backend rustc` and the TLC suite run the reference from beside `--warpspec`. `package-smoke` checks on the JIT.
-- `xtask select-audit`, which CI and `just pre-push` use, stopped on any change under `crates/reference` ("unmapped audit path"). It now maps that crate and `src/engine.rs` to the audits of the CPU runners.
-- Docs, schema descriptions, changelog, AGENTS.md, skill, npm README, install scripts and the workflows that are mine are updated.
-- The "check it with the rustc runner" hints now name `--cpu-backend interp` or the JIT.
-
-- Release binary (x86_64 Linux, same profile): 47,192,296 bytes before, 43,005,400 after, 8.9 % smaller. v0.4.0's was 97,502,552.
-
-## Decisions
-- **Refusal exit code**: 1, as every other refused value of that flag.
-- **Runtime tree repair** (v0.4.0 rewrote a damaged tree, the base stopped): the tree left the product with the rustc runners, so the repair has nothing left to act on.
-- **Old cache directories count in the default limit**, which used to leave build directories out. They are dead weight now, so the next trim removes them. `v1/bundled`, `digests` and `inputs` of 0.4.0 were not counted before and still are not.
-- **Schema**: `cpu_backend` keeps `rustc` as it keeps `c`, described as a value of older releases, so schema v1 still accepts their reports.
-- **A signal during a child's start**: v0.4.0 covered this only for rustc builds. `proc::Group` now holds the signals while any child (an `IOExec` command) starts, so none outlives `warpspec`.
-- **Capacity hints**: v0.4.0 named the flag to raise for a full compact set or frontier; the base had lost both hints. They are back in one place, `Output::capacity_stop`.
-
 ## v0.4.0 tests on my list (`cranelift-only.tsv`)
 | v0.4.0 test | Now |
 |---|---|
@@ -130,38 +168,95 @@ Each restored process test was shown to fail with its behavior removed (six muta
 - **`soundness-audit.yml`, `nightly-soundness.yml`, `docs/fast-feedback.md`**: nothing.
 
 ## Checks
+### Passed
 | Check | Result |
 |---|---|
-| `cargo clippy --locked --workspace --all-targets -- -D warnings`, the same for `xtask` | passed (to be repeated on the final commit) |
-| `cargo xtask check-arch`, `check-internal-ids`, `package-check`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed |
-| `warpspec` unit tests | 193 passed |
-| `check` | 226 tests: 219 passed at first, 3 more after I fixed my own edits to them, 4 fail (below) |
-| `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `dfid` 42, `progress` 20, `tier0` 41, `tlc` 126, `trap_reasons` 4, `varying_maps` 19, `runner_wire` 23, `rustc_package` 22, `effect_grants` 4, `dispatch_faults` 3 | passed |
-| `upgrade` | 20 of 21 passed, 1 fails (below) |
-| `single_binary` | 2 passed, one of them not on every run (below) |
-| `warpspec-lir` with `diff_fuzz`, `warpspec-gen --lib`, `warpspec-reference`, and the intern, value, abi, store, tableau, trace and modules crates | passed |
-| `tool_frames` | 71 of 72 passed; the one failure was a call I had not moved to the reference, fixed, rerun queued |
-| `warpspec-gen` `finite_domains` 13, `io_replay` 6, `perf_builtins` 3, `perf_cdot_mccrdt` 8, `perf_fast_symmetry` 4, `perf_small_shapes` 16, `pipeline_e2e` 18 | passed |
-| `crates/host`: clippy and 229 unit tests, as CI runs them | passed |
-| `xtask --lib` 526 | passed with `_JAVA_OPTIONS` unset; this machine sets it, and then 3 `tlc_cache` tests fail |
-| `xtask` integration: `cli` 6, `completion_gate` 4, `package_check` 9, `process` 4, `release_corpus` 3, `soundness_oracles` 10, `tlc_bench` 6, `verdicts` 11, `workflows` 6, `fuzz` 5, `fuzz_soundness_templates` 3, `bench_cli` 41, `trace_validate` 50 | passed |
-| `xtask` `fuzz_diff` | 13 of 19 passed. Five failed because their fake `warpspec` had no fake reference beside it (fixed, rerun in progress); I am looking at the sixth, `every_template_checks_fixed_inputs_without_sampling_until_agreement` |
-| `cross_product` | 22 passed: every representation, feature and storage mode on the interpreter, the JIT and the reference |
-| `crates/host` chaos 8, worker liveness 1 | passed |
+| `cargo fmt --check` | workspace at `bfcec8f5`, `xtask` at `aebaa757` |
+| clippy `-D warnings`, workspace and `xtask` | passed before the last test edits; repeat (step 6) |
+| `check-arch`, `check-internal-ids`, `package-check`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed before the last test edits; repeat the first two |
+| `warpspec` unit tests | 193 |
+| Root suites, first part | `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `dfid` 42, `integer_policy`, `perf_temp_set_masks_cli`, `progress` 20, `tier0` 41, `tlc` 126, `trap_reasons` 4, `varying_maps` 19, `runner_wire` 23, `rustc_package` 22, `effect_grants` 4, `dispatch_faults` 3 |
+| `cross_product` | 22: every representation, feature and storage mode on the interpreter, the JIT and the reference |
+| Root suites, second part | `alias` 15, `applied_actions` 4, `applied_values` 5, `bag_bounds_parity` 12, `bitwise_jit` 9, `claim_decode_and_view_replay` 18, `codegen_budget` 4, `cold_selection` 5, `compiled_admission` 28, `composite_lazy_eq_parity` 8, `device_capabilities` 9, `device_capacity_mock` 7, `device_emission` 4, `device_result` 29, `dispatch_soundness` 11, `display_matrix` 12, `duplicate_init` 18, `emission_order` 1, `eval_errors` 11, `everystate_cli_parity` 9, `finalize_fixtures` 8, `fixture_startup` 6, `forced_backends` 2, `fp128` 18, `function_domain_error_parity` 9, `fv_parallel_interp_liveness` 10, `fv_speculation_adoption` 8, `gen_outputs` 6, `gpu_report` 14, `init_constraint` 2, `instance` 4, `invariant_startup` 3, `lazy_product_read_ahead` 5, `live_spill` 4, `metal_package` 6, `metamorphic` 8, `native_package` 22, `nested_temporal` 4, `parallel_cdot_count_parity` 3, `parallel_search` 7, `parity_modes_and_determinism` 8, `pcal` 11, `perf_interp_scaling` 6, `perf_packed_queues_cli` 3, `pre_freeze_soundness` 6, `print_order` 15, `protocol_models` 9, `pruned_init` 11, `pruned_sim_and_rep_join` 2, `rereadable_inputs` 8, `sany` 11, `seq_errors` 7, `shape_union_soundness` 6, `sparse_limits` 9, `symmetry` 2, `symmetry_generated` 10, `syntax_pcal_lowering` 3, `tier0_io` 16, `tier0_liveness` 7, `tlc_ints` 8, `tool_frames` 72 (after its fix), `v050_boundary_parity` 9 |
+| `soundness_audit`, 6 of 62 modules | `widths` 5, `warm_cache` 1, `view_symmetry_cmp` 17, `value_order` 21, `unfiltered_guard` 2, `trace_validation` 6 |
+| Crates | `warpspec-lir` with `diff_fuzz` 17, `warpspec-gen --lib` 85, `warpspec-reference` 21, and intern, value, abi, store, tableau, trace and modules |
+| `warpspec-gen` integration | `finite_domains` 13, `io_replay` 6, `perf_builtins` 3, `perf_cdot_mccrdt` 8, `perf_fast_symmetry` 4, `perf_small_shapes` 16, `pipeline_e2e` 18 |
+| `crates/host`, as CI runs it | clippy, 229 unit tests, chaos 8, worker liveness 1 |
+| `xtask --lib` | 526, with `_JAVA_OPTIONS` unset |
+| `xtask` integration | `cli` 6, `completion_gate` 4, `package_check` 9, `process` 4, `release_corpus` 3, `soundness_oracles` 10, `tlc_bench` 6, `verdicts` 11, `workflows` 6, `fuzz` 5, `fuzz_diff` 19, `fuzz_soundness_templates` 3, `bench_cli` 41, `trace_validate` 50 |
 
-Tests that fail here:
-- `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `check::random_walks_check_several_temporal_properties`: the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
-- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access is limited to this one, so they are **not verified**.
-- `upgrade::release_without_a_working_binary_is_refused`: `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified** here; the code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
-- `single_binary::single_binary_without_cargo_or_path_checks_all_modes`: failed 2 of 14 runs here and 2 of 14 runs of the unchanged base, side by side under load, when the JIT answers a four-state model before tier 0 does. Both answers are right; the test was already unstable.
+`fuzz_diff`: the last whole run gave 18 of 19. `every_template_checks_fixed_inputs_without_sampling_until_agreement` failed there on `HostileText` because this machine has no locale set and Java then prints non-ASCII text wrongly. It passes alone with `LC_ALL=C.UTF-8`.
 
-Running now: the remaining root suites and the 62 `soundness_audit` modules `select-audit` names. The rustc builds of these tests run one at a time, which is what takes the time. Nothing blocks me.
+### Fail here
+- `generate_mode`: 3 of 29, my omission, step 1.
+- `check`: 222 of 226 pass. `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` fail because the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
+- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access covers this repository only. **Not verified.**
+- `upgrade::release_without_a_working_binary_is_refused` (20 of 21 pass): `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified.** The code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
+- `single_binary::single_binary_without_cargo_or_path_checks_all_modes` is unstable: it failed 2 of 14 runs here and 2 of 14 runs of the unchanged base, side by side under load. The JIT sometimes answers a four-state model before tier 0. Both answers are right.
 
-## Left
-Those results, final fmt, clippy and architecture check, last review of the diff.
+### Not run
+- Everything in steps 1 to 4 and 6 above.
+- GPU tests (`cuda_matrix` 27, `metal_matrix` 1, `device_walks` 5 and `cuda_package` 1 ignored): no GPU and no `ptxas`.
+- The ignored tests of `trace_validate` (33) and `xtask --lib` (4), `xtask package-smoke`, and the release-only checks of `AGENTS.md`.
+- Windows and macOS. The `pub(in super::super)` edits in `src/upgrade/platform/windows.rs` were never compiled.
+
+## What the code does not show
+- **Setup.** Rust 1.100.1. `tla2tools.jar` built from tlaplus `faafd1753ce53f89ea378419a697cfd2c905f3b7` with Java 21 and Ant 1.10.15, put at `tools/tla2tools.jar` and named by `TLA2TOOLS_JAR`; CommunityModules 202612012002. Both checksums match the workflow. The v0.4.0 release binary and a build of the base served as references outside the checkout, so a new machine must fetch and build them again. The regression and speed rows need no rerun.
+- **Environment for tests.** Besides the brief's variables: `LC_ALL=C.UTF-8`, and unset `_JAVA_OPTIONS` and `JAVA_TOOL_OPTIONS`. With `_JAVA_OPTIONS` set, 3 `tlc_cache` tests fail.
+- **`diff_fuzz` needs the clang ASan runtime.** Without it 9 tests fail. CI installs it; here it was `apt-get install libclang-rt-18-dev`.
+- **The runner store makes tests slow.** Runners are kept under `target/reference/runners` and built one at a time under `build.lock`, about 5 to 15 s each and minutes for the largest. A new checkout starts empty (this one held over 560). Editing the `src`, `Cargo.toml` or `build.rs` of abi, host, intern, store, tableau, trace or value, the root `Cargo.toml` or the host `Cargo.lock` invalidates all of them.
+- **Quiet is not hung.** A suite can give no output for minutes while runners build. Look for a running `rustc --crate-name warpspec_host`.
+- **Two checkouts can test at once** if each has its own `target`. Two cargo commands in one checkout block each other.
+- **Host crate tests** compile only with CI's commands: `--release --features lean --lib`, and `--test chaos --test perf_worker_liveness`.
+- **Finding a missed route.** Search the tests for `CARGO_BIN_EXE_warpspec` near `"rustc"`. `cpu_backend_env`, `cpu_backend_arg`, `args_on` and `harness::warpspec` route; plain `.args` does not. I read the audit modules that start the binary directly, and they all route by `cpu_backend_env`.
+- **Last review.** I reread the whole diff of `src/` after the last product commit and found nothing to change. I also searched the release binary with `strings`, but looked only at the first 30 matches: the compiler's own version and library paths, nothing of ours. Tests, docs and `xtask` did not get that second full reading.
+- The container restarted twice and sat idle for about two hours each time. No data was lost.
 
 ## Open points
 - **Losses against v0.4.0 already in the base, for their owner:** `specs/regress/RuntimeTupleModelKey` (v0.4.0 and TLC: exit 75; base: stops, "a value whose source the interpreter does not track") and `--simulate` or `--generate` with several temporal properties (`LiveCounter` with `ReachesN InfOftenZero ZeroLeadsToN Steps`; v0.4.0: ok; base: stops, "needs TLC's joint violation report").
 - `check --frontier N` with the JIT and no `--cpu`: v0.4.0 ignored a small `N` on the CPU and passed a 10,000-state model with `--frontier 4`; the base stops with `frontier_full`. Not caused by this task and not changed here.
 - `xtask` unit tests did not compile with rustc 1.100.1 before this task (an uninferred closure argument in `xtask/src/sentinel.rs`); fixed in a commit of its own.
-- The container restarted twice and sat idle for about two hours each time. No data was lost.
+
+## Messages after the brief, in full
+The times are UTC on January 2, 2027. Messages that only said a tool was loaded are left out.
+
+### 01:01
+> Two corrections to your task.
+> 1. Checkpoints: I was wrong that a checkpoint saved by v0.4.0 must still resume. This branch refuses every v0.4.0 checkpoint since commit 4a15ea2f5 (format version), on every engine, and that is decided elsewhere. Do not try to restore it, and do not edit crates/host/src/checkpoint.rs beyond what a rustc type forces. Your requirement is now: a checkpoint saved by this build resumes on the JIT to TLC's totals.
+> 2. Gap table: add GitHub issue 202's first blocker. States wider than warpspec_abi::MAX_WORDS (512 words) cannot run on Cranelift, and v0.4.0's hint told users to pass --cpu-backend rustc for them. Measure with at least two models just above the limit what `auto` and `jit` do now and what v0.4.0 did, and make sure no message still recommends rustc. Report it even if `auto` answers through the interpreter, with the slowdown.
+> Everything else stays. Continue.
+
+### 01:08 (sent twice; the second copy only adds "Ignore this if you already received it")
+> Two findings for your reference build of rustc. (1) A reader of the code reports that the runner's cache key no longer includes the cargo configuration, so changed rustflags could reuse an old runner (v0.4.0 included them). Check it, and make the key of the shared reference build include everything that changes its output. (2) v0.4.0 repaired an unpacked runtime tree with missing files; this branch stops ("holds other files than this warpspec embeds"). If that tree leaves the product with the rustc runners, say so in the report. If anything in the product still unpacks it, restore the repair with a test.
+
+### 01:12
+> A case for your gap table, item 2 of my last message: Width with --int-bits 32, a state of about 515 words (find Width.tla in the repository's fixtures). v0.4.0's rustc answered it, the JIT stops in both versions, and auto and interp give TLC's 3 generated, 3 distinct, depth 3. Another check over about 50 rewritten test expectations found no case where only rustc gave TLC's answer. That covers those cases only, so your own run over all specs/regress configurations is still needed.
+
+### 09:01, after a restart
+> This session's worker process was restarted. If your previous turn was already complete, take no action and wait for the next event. Otherwise, continue from where you left off.
+
+### 09:01 (its first part, up to "given up that way", also came alone at 06:03)
+> You are resumed: an earlier limit or pause is over. Continue from your pushed state. Two additions to your rules:
+> 1. Tests of v0.4.0 without a full replacement are listed per session: `git fetch origin cloud/data`, then `git show origin/cloud/data:NAME.tsv`, with the name of your branch after `cloud/`. If the file exists, each listed test is yours: bring its assertion back, or name the current test that would fail if the behavior broke. Report every name. The table comes from reading and is wrong in places. Never merge that branch.
+> 2. The project's owner puts compatibility of old interfaces (a flag, an environment variable, a program name, a C or Rust interface) behind correctness, simplicity, one typed owner and ease of reasoning. What the checker can do, its speed and its test coverage are never given up that way.
+>
+> Status check from the coordinator: nothing was pushed for two hours. Push what you have now, as a commit marked work in progress if it is unfinished, and add to REPORT.md what is done, what is running, and what blocks you, if anything. Then go on without waiting for an answer. If a long regression run is holding you up, split it into parts and push the finished rows; docs, schemas, xtask and workflows do not need to wait for it. Keep pushing at least once an hour. For the workflow part: another branch now rewrites .github/workflows/ci.yml, soundness-audit.yml, nightly-soundness.yml, scripts/ci_tests.py and docs/fast-feedback.md, so do not edit those five files. List the changes they need in REPORT.md instead.
+
+### 11:00
+> Status check: your branch has had no push for over 90 minutes, so from outside I cannot tell work from a stall. Please do this first, before you continue:
+> 1. Commit what you have, unfinished parts included (subject starts with WIP if it does not build), and push it to your branch.
+> 2. Push REPORT.md to your report branch, first line WORKING, with: what is done, what you are doing now, what is left, and anything that blocks or slows you (a command that hangs, a missing file, memory, disk).
+> Then go on with your task. From now on push both at least every 45 minutes, also in the middle of a long test run. Start a command that takes longer than 10 minutes in the background with a time limit, and do not wait on one that gives no output.
+
+### 13:44
+> This session has to continue in a new one that runs without approval prompts. Nothing is wrong with your work. Please do only this now:
+> 1. Start nothing new. Let a check that is already running finish only if it needs less than 5 more minutes, otherwise stop it.
+> 2. Commit work in progress and push it to your cloud/ branch, even if it does not build (say so in the commit subject).
+> 3. Rewrite REPORT.md on your report branch for a reader who has none of this session's memory: what is done with commits, what is in progress and its exact state, every decision with its reason, what you learned that the code does not show, every check with its result and which are still to run, each remaining step in order, and the full text of every task or answer you were given by message after the brief. If all your work is really finished and checked, its first line is the usual DONE line. Otherwise its first line is: HANDOVER: full commit SHA of your cloud/ branch.
+> 4. Push the report last. After that push nothing more and do nothing more, whatever message arrives: another session then writes to this branch.
+
+### How these were handled
+- 01:01: `crates/host/src/checkpoint.rs` is unchanged. `handles` proves that checkpoints of this build resume on the JIT to TLC's totals. Wide states: gap table, part 2.
+- 01:08 and 01:12: "Findings checked" and gap table, part 2.
+- 06:03 and 09:01: the eight listed tests are in the table of v0.4.0 tests. The five files were not edited; what they need is listed above.
+- 13:44: this report.
