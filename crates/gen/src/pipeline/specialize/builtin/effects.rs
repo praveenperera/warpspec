@@ -39,9 +39,12 @@ impl<'a> Spec<'a> {
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
         // the conversion lists the keys of a function no one else has
-        let target = match &operand.kind {
-            ExprKind::FuncCons(binds, _) if binds.len() == 1 => FunctionTarget::Reduce,
-            _ => self.target,
+        let target = if let ExprKind::FuncCons(binds, _) = &operand.kind
+            && binds.len() == 1
+        {
+            FunctionTarget::Reduce
+        } else {
+            self.target
         };
         let result = self.raising(self.raising.caught(), |s| {
             s.with_target(target, |s| s.operand(operand, env, st))
