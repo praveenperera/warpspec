@@ -6578,12 +6578,6 @@ mod tests {
         {
             for seed in 0..300 {
                 let c = t.generate(seed).unwrap();
-                assert!(
-                    c.module.starts_with("---- MODULE Fuzz ----\n"),
-                    "{}",
-                    c.module
-                );
-                assert!(c.module.ends_with("====\n"), "{}", c.module);
                 // the module override cases give values to names the root may lack on purpose
                 let values = t != Template::ModuleOverrides;
                 cases.push((t, seed, c, values));
@@ -6618,6 +6612,12 @@ mod tests {
             }
         }
         for ((t, seed, c, _), outcome) in cases.iter().zip(outcomes) {
+            assert!(
+                c.module.starts_with("---- MODULE Fuzz ----\n"),
+                "{}",
+                c.module
+            );
+            assert!(c.module.ends_with("====\n"), "{}", c.module);
             match outcome.expect("every generated case is checked") {
                 CheckOutcome::SanyRejected(msg) | CheckOutcome::CfgError(msg) => panic!("{msg}"),
                 CheckOutcome::Missing(missing) => assert!(
