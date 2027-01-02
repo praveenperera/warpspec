@@ -391,7 +391,7 @@ warpspec tlc -help
 
 Set `WARPSPEC_TLC_STOP_TAG=1` to also write the stop reason or kind and message to standard error when a check stops with exit 1. This leaves the TLC transcript unchanged. The prefix is the JSON error reason when present, otherwise the error kind. An internal failure prints `fault:` (JSON kind `runner`, reason `fault`). A value outside the compiled encoding prints `encoding_overflow:` (JSON kind `encoding_overflow`).
 
-Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. The flag overrides `WARPSPEC_CPU_BACKEND`. An explicit `--cpu-backend jit` or `--cpu-backend rustc` requires that compiler. The check stops with exit 1 if only the interpreter can produce TLC's output, for example when the search prints, uses a register or checks a temporal property or `_POSSIBLE`.
+Use `--cpu-backend auto|interp|jit|rustc` to select the CPU backend. The flag overrides `WARPSPEC_CPU_BACKEND`. An explicit `--cpu-backend jit` or `--cpu-backend rustc` requires that compiler. The check stops with exit 1 if only the interpreter can produce TLC's output, for example when it checks a temporal property, reads the host or draws random values.
 
 For a plain breadth-first `warpspec tlc` search, setting `WARPSPEC_CPU_BACKEND=jit` or `rustc` without the flag lets the interpreter handle those cases. With `-dfid`, `-simulate`, `-generate` or `-continue`, and in `warpspec check`, the variable works like the flag.
 
