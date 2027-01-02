@@ -1096,16 +1096,6 @@ mod tests {
             }
             lines.join("\n")
         };
-        // a line cut from the end of an object leaves a comma before the brace
-        let closed = |text: String| {
-            let mut lines: Vec<&str> = text.lines().collect();
-            for i in 1..lines.len() {
-                if lines[i].trim_start().starts_with('}') {
-                    lines[i - 1] = lines[i - 1].trim_end_matches(',');
-                }
-            }
-            lines.join("\n")
-        };
         let mut edits = vec![
             (keep.replacen("\"identity\": {", "\"identity\": { \"extra\": 1,", 1), "unknown field `extra`"),
             (keep.replacen("\"totals\": {", "\"totals\": { \"extra\": 1,", 1), "unknown field `extra`"),

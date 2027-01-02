@@ -5,11 +5,8 @@
 
 mod support;
 
-use std::process::Command;
-
-use std::path::PathBuf;
-
 use serde_json::Value;
+use support::runner::warpspec_host;
 use support::{End, Job, fresh, path};
 use warpspec_abi::CapacityKind;
 use warpspec_abi::wire::claim::{Completion, InitFault, InitialCheck, Stop};
@@ -29,24 +26,6 @@ fn modes(model: &str) -> Vec<(&'static str, Job)> {
 /// The storage of a claim search no flag places
 fn default_storage() -> warpspec_host::ResolvedStorage {
     warpspec_host::Storage::default().resolve().unwrap()
-}
-
-/// `gen-cpu-bfs --model model` in `mode` with `extra`
-fn run(model: &str, mode: &[String], extra: &[&str]) -> (bool, String, String) {
-    let mut args = vec!["gen-cpu-bfs", "--model", model, "--skip-liveness"];
-    args.extend(mode.iter().map(String::as_str));
-    args.extend(extra);
-    host(&args)
-}
-
-/// The `checker error:` line of a stopped run
-fn error(stderr: &str) -> Option<String> {
-    stderr.lines().find_map(|l| l.split_once("checker error: ")).map(|(_, e)| e.trim_end_matches("\u{1b}[0m").to_string())
-}
-
-/// The trace JSON a stopped run prints on stdout
-fn trace(stdout: &str) -> Value {
-    stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or(Value::Null)
 }
 
 #[test]

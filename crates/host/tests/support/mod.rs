@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-mod runner;
+pub mod runner;
 
 #[cfg(target_os = "linux")]
 use std::io::Read as _;
