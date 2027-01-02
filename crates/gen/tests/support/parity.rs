@@ -589,11 +589,8 @@ fn compile(
         }
         LowerError::Internal(why) => panic!("{name}: a compiler defect: {why}"),
     };
-    let package = pipeline::compile(&input, options).map_err(declined)?;
-    // the same passes without the optimizer, whose output must be the package's
-    let solved = analyze(&input, options).expect("a second analysis");
-    let core = verify_core(specialize(infer_schema(solved).expect("a layout")).expect("Core"))
-        .expect("verified Core");
+    let (package, core) = pipeline::compile_with_core(&input, options).map_err(declined)?;
+    // the same program without the optimizer, whose output must be the package's
     let (CompiledArtifact::Verdict(raw), layout) = lower_raw(&core).expect("raw LIR") else {
         panic!("{name}: a verdict request gives a verdict module");
     };
