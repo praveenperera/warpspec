@@ -31,7 +31,7 @@ class Trigger(Enum):
     FULL_BATCH = ("`full-ci` label or push to `master`",
                   r"^  push:\n    branches: \[master\]$",
                   r"^ +FULL_BATCH: .*event_name != 'pull_request'.*'full-ci'")
-    PUSH = "push to `master`", r"^  push:\n    branches: \[master\]$"
+    PUSH = "push to `master`", r"^  push:\n    branches: \[(?:master|measure/cache-base)\]$"
     MASTER = "push to `master`", r"^  push:\n    branches:\n      - master\n    tags:"
     MASTER_PATHS = ("push to `master` that changes those paths",
                     r"^  push:\n    branches: \[master\]\n    paths:")
