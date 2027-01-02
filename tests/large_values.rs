@@ -410,3 +410,13 @@ fn sets_of_functions_and_joined_copies_have_room() {
     )];
     holds("Copies", behavior, &tests, (2, 2, 2));
 }
+
+/// `x \subseteq S` gives an unassigned `x` each subset of `S`, as `x \in SUBSET S` does
+#[test]
+fn a_variable_takes_each_subset_of_thirteen() {
+    let tests = [("Inv", "Cardinality(x) <= 13")];
+    let init = "Init == x \\subseteq 1..13\nNext == UNCHANGED x\n";
+    holds("SubsetInit", init, &tests, (8_192, 16_384, 1));
+    let next = "Init == x = {1}\nNext == x = {1} /\\ x' \\subseteq 1..13\n";
+    holds("SubsetNext", next, &tests, (8_192, 8_193, 2));
+}
