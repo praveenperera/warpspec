@@ -4,8 +4,9 @@
 //!
 //! TLC counts in `Tool.getInitStates` and `Tool.getNextStates`, so every call counts whoever
 //! makes it. Init counts each state as it gives it, and beside them each candidate it rejects:
-//! one whose variables all have a value where a conjunct left to take is false. An action counts its successors once it has
-//! built them all, those a CONSTRAINT would prune included, and none where building them raises
+//! one whose variables all have a value where a conjunct left to take is false. An action counts
+//! its successors once it has built them all, those a CONSTRAINT would prune included, and none
+//! where building them raises
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
