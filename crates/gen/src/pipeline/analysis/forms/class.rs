@@ -471,7 +471,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .into_iter()
                     .all(|part| self.enumerates_distinct(part, effects, &env, next));
             }
-            SetClass::Lazy(LazyForm::Union | LazyForm::Infinite) => return false,
+            SetClass::Lazy(LazyForm::Union | LazyForm::Infinite) | SetClass::NoSet => {
+                return false;
+            }
             SetClass::Lazy(LazyForm::Intersect | LazyForm::Difference | LazyForm::Filter)
             | SetClass::Unknown => {}
         }

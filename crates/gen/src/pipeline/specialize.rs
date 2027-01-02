@@ -78,9 +78,7 @@ use super::admission::order_sensitive;
 use super::analysis;
 use super::analysis::{Capture, FrozenVars, ProgramFacts, ShapeId, Shapes};
 use super::control::{ControlledError, Polling};
-use super::core_ir::{
-    Action, Block, CoreBuilder, CoreProgram, EffectPhase, End, SiteCause, Stmt, TempId,
-};
+use super::core_ir::{Action, CoreBuilder, CoreProgram, EffectPhase, SiteCause, Stmt, TempId};
 use super::schema::Layout;
 use super::types::{CoreVal, DeclineReason, EffectGrant, LayoutPlan, Sort};
 

@@ -251,7 +251,7 @@ impl<'a> Spec<'a> {
                 let both = match op {
                     SetOp::Union => s.united(left, right, fresh, id)?,
                     SetOp::Intersect | SetOp::Difference => {
-                        s.narrowed(op, [(left, a), (right, b)], (env, st), fresh, id)?
+                        s.narrowed_operands(op, [(left, a), (right, b)], (env, st), fresh, id)?
                     }
                 };
                 then(s, both)
@@ -262,7 +262,7 @@ impl<'a> Spec<'a> {
     /// `left \cap right` or `left \ right` as TLC holds it. The first operand it computed at once
     /// that may list the result does, testing each of its members against the other. Where there
     /// is none, each test of a member asks both
-    fn narrowed(
+    fn narrowed_operands(
         &mut self,
         op: SetOp,
         [(left, a), (right, b)]: [(Operand<'a>, &'a Expr); 2],
