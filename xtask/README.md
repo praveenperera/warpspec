@@ -607,6 +607,7 @@ cargo xtask verify kept-answers judge FILE...        # judge what check --eviden
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
 cargo xtask verify kept-answers history --base REF   # no row changed, no open loss added without an entry
 cargo xtask verify kept-answers open-losses FILE...  # write the open losses from a full check's evidence
+cargo xtask verify kept-answers closes --branch NAME --commit SHA --build DIR  # name the branch that gives them back
 ```
 
 For a pull request there is `--scope engines`, which no workflow runs yet. It has four modes: `interp`, `auto` with
@@ -632,7 +633,7 @@ earlier pass to compare, it runs. `--always` makes it run, as for a release.
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
 | `OPEN` | `--scope release` only: `open-losses.toml` has entries. The other scopes print how many they passed over |
 | `BROKEN` | The run ran out of time or memory, or wrote no readable report |
-| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record. `STALE` also names an entry that no longer applies |
+| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit, or the case's row changed after the run. `STALE` also names an entry that no longer applies |
 | `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
 | `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
 | `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
@@ -682,11 +683,17 @@ while its ground does:
 An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose.
 
 `results/kept-answers/open-losses.toml` lists the answers that are lost today. An entry has a case,
-its modes, what the build gives instead and a reason. An entry fails once its case answers again
+its modes, TLC's answer and revision, the release that gave it, what the build gives instead, the
+owner and a reason. The check fails where the answer is not the record's. An entry fails once its case answers again
 or gives something else, so the list only shrinks, and `history` refuses a new entry without an
 `[[open_loss]]` in `changes.toml`. A `WRONG` answer cannot be listed. With `--scope release` a
 list with any entry fails. `open-losses` writes the file from the evidence of every part of a
-`--scope full` check of one commit, and fails if anything else is wrong in it.
+`--scope full` check of one commit, and fails if anything else is wrong in it. A case whose row
+changed needs only a new run of its own, which replaces the older one.
+
+The owner is the branch whose build gives the answer back, or `nobody`. `closes` runs the listed
+answers on that build, writes the owners and prints each wrong answer it met. The first branch that
+closes an entry keeps it while its build does.
 
 #### Which cases a GPU takes
 
@@ -709,7 +716,8 @@ until its search is compared with TLC and the entry is removed.
 
 A case v0.4.0 took and the build does not is `LOST`, whether the build refuses it, stops, or
 answers the check at startup so that no model is compiled. It can be listed in `open-losses.toml`
-under `gpu_cuda` or `gpu_metal`, by the same rules as an answer. A case v0.4.0 did not take is no
+under `gpu_cuda` or `gpu_metal`, by the same rules as an answer, except that the entry names no
+answer of TLC's. `closes` asks a branch's build about these cases too. A case v0.4.0 did not take is no
 loss. v0.4.0 cannot be told which GPU to report on, so `baseline` asks it only about the system's own.
 
 An accepted case shows only that the compiler takes the model. It does not show that a GPU gives
@@ -759,9 +767,10 @@ The same rules hold for the helpers and tables tests share. To replace a test, a
 must exist and run in CI. If the code a deleted test named is gone too, name that code in
 `code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
 the code is there. For a test of a removed command or file, write `words_gone = ["verify old-suite"]`
-with words its strings have in a row. The entry fails while a file under `xtask`, `src`, `crates`
-or `scripts` other than Markdown has them, tests included, or while each word still names code. One word
-that is no path is refused. An entry for a weakened test holds the digest of its new expectations,
+with words its strings have in a row. The entry fails while a tracked source, test, workflow or
+document other than `CHANGELOG.md` and the recorded `results` has them, or while the command lines
+still accept each word. One word that is neither a path nor an option such as `--old-option`, and
+fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads

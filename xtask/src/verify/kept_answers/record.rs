@@ -338,6 +338,20 @@ pub(super) enum Tlc {
     NotCaptured(Limit),
 }
 
+impl fmt::Display for Tlc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answered(answer) => answer.fmt(f),
+            Self::Walks(verdicts) => {
+                let verdicts: Vec<_> = verdicts.iter().map(ToString::to_string).collect();
+                write!(f, "by its seed {}", verdicts.join(", or "))
+            }
+            Self::NoAnswer { exit, .. } => write!(f, "no answer, exit {exit}"),
+            Self::NotCaptured(limit) => write!(f, "not known, out of {limit}"),
+        }
+    }
+}
+
 impl Tlc {
     /// What random walks under several seeds show: one answer where the seed changes nothing
     pub fn of_walks(answers: Vec<Self>) -> Self {
@@ -536,6 +550,9 @@ pub(super) struct Record {
     pub false_yes: Vec<FalseYes>,
 }
 
+/// What evidence of each case and option list is tied to
+pub(super) type Digests = BTreeMap<CaseId, Sha256Digest>;
+
 /// A case without a row, and the files its model loads now. They have no recorded digest: a
 /// change makes `baseline` ask the release again
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -685,6 +702,14 @@ impl Panel {
 }
 
 impl Record {
+    /// Only the cases and option lists `wanted` names
+    pub fn only(mut self, wanted: impl Fn(&CaseId) -> bool) -> Self {
+        self.rows.retain(|id, _| wanted(id));
+        self.options.retain(|id, _| wanted(id));
+        self.gpu_only.retain(|only| wanted(&only.case.id));
+        self
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
@@ -802,7 +827,24 @@ impl Record {
             .map(|entry| entry.gave)
     }
 
-    /// The digest that ties evidence to this record
+    /// The digest of each row, and of each case without one, which ties evidence to it
+    pub fn digests(&self) -> Result<Digests> {
+        fn of<T: Serialize>(rows: &BTreeMap<CaseId, T>) -> Result<Vec<(CaseId, Sha256Digest)>> {
+            let digest =
+                |(id, row): (&CaseId, &T)| Ok((id.clone(), sha256(&serde_json::to_vec(row)?)));
+            rows.iter().map(digest).collect()
+        }
+        let gpu_only = (self.gpu_only.iter())
+            .map(|only| (only.case.id.clone(), only))
+            .collect();
+        Ok(of(&self.rows)?
+            .into_iter()
+            .chain(of(&self.options)?)
+            .chain(of(&gpu_only)?)
+            .collect())
+    }
+
+    /// The digest of every row
     pub fn digest(&self) -> Result<Sha256Digest> {
         let rows: Vec<_> = self.rows.values().collect();
         let options: Vec<_> = self.options.values().collect();

@@ -38,7 +38,7 @@ enum Ground {
     ProtectedBy(Vec<TestId>),
     /// It tested this code, which no longer exists
     CodeGone(Vec<String>),
-    /// It ran the commands or files its strings name in these words, which no source has now
+    /// It ran the commands or files its strings name in these words, which no tracked text has now
     WordsGone(Vec<Phrase>),
 }
 
@@ -128,8 +128,8 @@ impl Replaced {
                             bail!("{test}: {path} still has {phrase}");
                         }
                         ensure!(
-                            !phrase.names_only(&now.code),
-                            "{test}: each word of {phrase} still names code"
+                            !phrase.is_accepted(&now.commands),
+                            "{test}: the command lines still accept each word of {phrase}"
                         );
                     }
                     continue;

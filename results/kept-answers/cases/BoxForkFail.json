@@ -71,30 +71,16 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Fails"
-          ]
-        },
-        "trace": [
-          {
-            "pc": "<<\"b0\", \"b0\", \"b0\", \"b0\", \"b0\", \"b0\">>"
-          },
-          {
-            "pc": "<<\"b0\", \"b0\", \"b1\", \"b0\", \"b0\", \"b0\">>"
-          },
-          {
-            "pc": "<<\"b1\", \"b0\", \"b1\", \"b0\", \"b0\", \"b0\">>"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Fails"
+            ]
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
       "walks": [
