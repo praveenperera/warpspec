@@ -741,6 +741,10 @@ others that `xtask/src/verify/kept_answers/matrix.rs` names. That file writes th
 fail at their third step. Command lines add what no mode has, such as `--coverage` or two options
 together. The rows are in `results/kept-answers/matrix/`, one file for each outcome. A new outcome,
 feature or setting in that file fails the record's test until `capture` has written its rows.
+A model that TLC ends in another way than its name says is refused. The exceptions are two models
+that violate `(n = 3) ~> (n = 0)` and that TLC passes for most seeds, because it merges states under
+`SYMMETRY` or `VIEW`. Their rows keep TLC's pass, which then fails a build, and the same model
+without the reduction shows the violation. A build must report that violation or stop.
 `--scope engines` leaves the matrix out.
 
 #### Which cases a GPU takes

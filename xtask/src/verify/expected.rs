@@ -79,12 +79,14 @@ pub enum BugSource {
     TlcSuiteBaseline,
     /// An inline model whose integration test asserts the sound result
     IntegrationTest,
+    /// A model that `kept-answers` writes and holds to the sound result
+    KeptAnswers,
 }
 
 /// Every model `docs/tlc-compatibility.md` lists as a confirmed TLC soundness bug, with where
 /// its expectation is recorded
 pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
-    use BugSource::{IntegrationTest, RegressManifest, TlcSuiteBaseline};
+    use BugSource::{IntegrationTest, KeptAnswers, RegressManifest, TlcSuiteBaseline};
     use TlcBug::{
         LazyExcept, NonPermutationSymmetry, SimulationInitialProperty, SymmetryLiveness,
         TemporalDnfLimit, UnicodeFingerprint, ViewLiveness,
@@ -114,6 +116,16 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             SymmetryLiveness,
         ),
         ("symmetry/NQ/MC", TlcSuiteBaseline, SymmetryLiveness),
+        (
+            "cross-false-temporal-property--symmetry--fairness",
+            KeptAnswers,
+            SymmetryLiveness,
+        ),
+        (
+            "cross-false-temporal-property--view--fairness",
+            KeptAnswers,
+            ViewLiveness,
+        ),
         ("NotPerm", IntegrationTest, NonPermutationSymmetry),
         ("Github1515Enabled", TlcSuiteBaseline, LazyExcept),
         ("Github1515Initial", TlcSuiteBaseline, LazyExcept),
@@ -589,7 +601,9 @@ mod tests {
                     .unwrap()
                     .strip_suffix(".cfg")
                     .unwrap(),
-                BugSource::TlcSuiteBaseline | BugSource::IntegrationTest => model,
+                BugSource::TlcSuiteBaseline
+                | BugSource::IntegrationTest
+                | BugSource::KeptAnswers => model,
             })
             .collect();
         assert_eq!(registered.len(), DOCUMENTED_TLC_BUGS.len());

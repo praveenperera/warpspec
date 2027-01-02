@@ -10,6 +10,7 @@ use super::allowed::{Entry, Ground};
 use super::answer::{Answer, Aspect, Fallback, Limit, Part, Run};
 use super::differences::{Differences, Known};
 use super::gpu::{GpuBackend, GpuGave, GpuSaid, Said, Was as GpuWas};
+use super::matrix::matrix;
 use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
 use super::record::{Case, CaseId, Digests, Mode, Record, Row, Scope, Tlc, Was};
@@ -188,6 +189,8 @@ pub(super) enum Loss {
     NotTheBaselines(Vec<Aspect>),
     /// TLC's answer, where it is a documented soundness bug's
     TlcsWrongAnswer(TlcBug),
+    /// A failure other than the model's own, where TLC's answer is a documented bug's
+    NotSound(TlcBug),
     /// The model has no such behavior, or it does not end in the failure
     IllegalTrace(String),
     /// Any legal trace is right, and TLC could not replay this one
@@ -318,6 +321,7 @@ impl Loss {
             Self::NotTlcs(_)
             | Self::NotTheBaselines(_)
             | Self::TlcsWrongAnswer(_)
+            | Self::NotSound(_)
             | Self::IllegalTrace(_) => true,
             Self::Stopped { .. }
             | Self::UnjudgedTrace(_)
@@ -340,6 +344,7 @@ impl Loss {
             Self::NotTlcs(_)
             | Self::NotTheBaselines(_)
             | Self::TlcsWrongAnswer(_)
+            | Self::NotSound(_)
             | Self::IllegalTrace(_) => "WRONG",
             Self::UnjudgedTrace(_) | Self::CutOff(_) | Self::NoReport(_) => "BROKEN",
         }
@@ -359,6 +364,10 @@ impl fmt::Display for Loss {
                 list(aspects)
             ),
             Self::TlcsWrongAnswer(bug) => write!(f, "TLC's wrong answer ({bug})"),
+            Self::NotSound(bug) => write!(
+                f,
+                "not the failure TLC finds in the model without what its bug needs ({bug})"
+            ),
             Self::IllegalTrace(why) => write!(f, "TLC refuses the trace: {why}"),
             Self::UnjudgedTrace(why) => write!(f, "TLC could not replay the trace: {why}"),
             Self::CutOff(limit) => write!(f, "ran out of {limit}"),
@@ -888,6 +897,12 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                 Reference::Baseline { answer, .. } => {
                     let differs = beside_one(answer, got, mode.search(), mode);
                     (Some(differs), Loss::NotTheBaselines)
+                }
+                Reference::OnlyTlcsWrong(bug)
+                    if (matrix().sound(&row.case.id))
+                        .is_some_and(|sound| got.failure.as_ref() != Some(sound)) =>
+                {
+                    return Finding::Lost(Loss::NotSound(bug));
                 }
                 Reference::OnlyTlcsWrong(_) | Reference::None => (None, Loss::NotTlcs),
             };

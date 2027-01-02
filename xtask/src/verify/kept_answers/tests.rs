@@ -2854,6 +2854,73 @@ fn a_model_tlc_ends_otherwise_is_in_no_cell() {
     assert!(refused(no_control).ends_with("and cross-pass does not pass"));
 }
 
+#[test]
+fn a_crossing_tlc_passes_by_a_bug_is_held_to_its_violation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let rows = || matrix::Rows::load(root).unwrap();
+    for (feature, bug) in [
+        ("symmetry", TlcBug::SymmetryLiveness),
+        ("view", TlcBug::ViewLiveness),
+    ] {
+        let of = |feature: &str| id(&format!("cross-false-temporal-property{feature}--fairness"));
+        let (wrong, without) = (of(&format!("--{feature}")), of(""));
+        let all = rows();
+        assert_eq!(all.ended[&wrong], Outcome::Pass, "{wrong}");
+        assert_eq!(all.ended[&without], Outcome::FalseTemporalProperty);
+        let row = all.cases[&wrong].clone();
+
+        let mut tlc_right = rows();
+        (tlc_right.ended).insert(wrong.clone(), Outcome::FalseTemporalProperty);
+        let mut no_evidence = rows();
+        no_evidence.ended.remove(&without);
+        no_evidence.cases.remove(&without);
+        for rows in [tlc_right, no_evidence] {
+            assert!(
+                rows.check()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("{without} does not show that as a bug"))
+            );
+        }
+
+        let record = Record {
+            rows: [(wrong.clone(), row)].into(),
+            ..record()
+        };
+        let found = |run: Run| -> Vec<Loss> {
+            let mut evidence = kept(&record);
+            evidence.runs = [(wrong.clone(), [(Mode::Jit, run)].into())].into();
+            (judged(&record, &evidence).into_iter())
+                .filter_map(|failure| match failure {
+                    Failure::Mode {
+                        mode: Mode::Jit,
+                        why,
+                        ..
+                    } => Some(why),
+                    _ => None,
+                })
+                .collect()
+        };
+        let gives = |exit: i32, failure: serde_json::Value| {
+            let mut given = answer();
+            given["exit"] = exit.into();
+            given["failure"] = failure;
+            gave(given)
+        };
+        let passed = gives(0, serde_json::Value::Null);
+        assert_eq!(found(passed), [Loss::TlcsWrongAnswer(bug)], "{wrong}");
+        assert!(
+            !found(gives(11, "deadlock".into())).is_empty(),
+            "{wrong}: a failure the model does not have"
+        );
+        if feature == "view" {
+            assert_eq!(found(stop()), []);
+            let violated = serde_json::json!({"properties": ["Returns"]});
+            assert_eq!(found(gives(13, violated)), []);
+        }
+    }
+}
+
 fn refused(kind: &str) -> Said {
     Said::Refused {
         kind: kind.to_owned(),

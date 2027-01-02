@@ -133,6 +133,7 @@ impl Loss {
             Self::NotTlcs(_)
             | Self::NotTheBaselines(_)
             | Self::TlcsWrongAnswer(_)
+            | Self::NotSound(_)
             | Self::IllegalTrace(_)
             | Self::UnjudgedTrace(_)
             | Self::CutOff(_)

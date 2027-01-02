@@ -19,6 +19,7 @@ use strum_macros::Display;
 use super::answer::{self, BEHAVIOR, Failure};
 use super::options::{self, List};
 use super::record::{Case, CaseId, DIR, Flags, Row, Search, Tlc};
+use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 
 /// The module and configuration of every crossing
 const MODEL: &str = "Crossing";
@@ -150,6 +151,21 @@ impl Setting {
         let is_search = |one| matches!(one, Self::Continue | Self::Dfid | Self::Simulate);
         let is_table = |one| matches!(one, Self::Compact | Self::Spill);
         !(is_search(self) && is_search(other) || is_table(self) && is_table(other))
+    }
+}
+
+impl Feature {
+    /// What a model needs to meet `bug`
+    fn of(bug: TlcBug) -> Option<Self> {
+        match bug {
+            TlcBug::SymmetryLiveness => Some(Self::Symmetry),
+            TlcBug::ViewLiveness => Some(Self::View),
+            TlcBug::LazyExcept
+            | TlcBug::UnicodeFingerprint
+            | TlcBug::TemporalDnfLimit
+            | TlcBug::SimulationInitialProperty
+            | TlcBug::NonPermutationSymmetry => None,
+        }
     }
 }
 
@@ -395,8 +411,6 @@ pub(super) struct Matrix {
 }
 
 struct Model {
-    /// The case of this model, which a command line's id is not
-    case: CaseId,
     outcome: Outcome,
     files: BTreeMap<String, Vec<u8>>,
 }
@@ -413,7 +427,6 @@ static MATRIX: LazyLock<Matrix> = LazyLock::new(|| {
         let case = id(one.name());
         let mut add = |id: &CaseId| {
             let model = Model {
-                case: case.clone(),
                 outcome: one.outcome,
                 files: one.files(),
             };
@@ -468,6 +481,14 @@ impl Matrix {
         self.models.get(id).map(|model| model.outcome)
     }
 
+    /// The failure of the crossing `id`, where a documented bug makes TLC give another answer
+    pub fn sound(&self, id: &CaseId) -> Option<&Failure> {
+        static RETURNS: LazyLock<Failure> =
+            LazyLock::new(|| Failure::Properties(vec!["Returns".to_owned()]));
+        documented_bug(BugSource::KeptAnswers, &id.to_string())?;
+        (self.outcome(id) == Some(Outcome::FalseTemporalProperty)).then(|| &*RETURNS)
+    }
+
     pub fn has(&self, id: &CaseId) -> bool {
         self.models.contains_key(id)
     }
@@ -479,9 +500,6 @@ impl Matrix {
 pub(super) struct Rows {
     /// How each model's search ended, as TLC's output says, and where its error was raised
     pub ended: BTreeMap<CaseId, Outcome>,
-    /// The models TLC ends in another way than they were written for, and that way. They are in no
-    /// cell of the matrix
-    dropped: BTreeMap<CaseId, Option<Outcome>>,
     pub cases: BTreeMap<CaseId, Row>,
     pub options: BTreeMap<CaseId, options::Row>,
 }
@@ -498,33 +516,33 @@ impl Rows {
             let text = fs::read_to_string(&path)?;
             let Self {
                 ended,
-                dropped,
                 cases,
                 options,
             } = serde_json::from_str(&text)
                 .wrap_err_with(|| format!("parsing {}", path.display()))?;
             all.ended.extend(ended);
-            all.dropped.extend(dropped);
             all.cases.extend(cases);
             all.options.extend(options);
         }
         Ok(all)
     }
 
-    /// How many models TLC ends in another way than they were written for
-    pub fn dropped(&self) -> usize {
-        self.dropped.len()
-    }
-
-    /// Whether the record has no cell for the crossing `id`
-    pub fn drops(&self, id: &CaseId) -> bool {
-        (MATRIX.models.get(id)).is_some_and(|model| self.dropped.contains_key(&model.case))
-    }
-
-    /// Fails on a row whose model TLC did not end as its name says
+    /// Fails on a row whose model TLC did not end as its name says, except by a documented bug
+    /// that the same model without the bug's feature does not meet
     pub fn check(&self) -> Result<()> {
-        for id in self.cases.keys() {
+        for (id, row) in &self.cases {
             let (ended, named) = (self.ended.get(id).copied(), MATRIX.outcome(id));
+            if let Some(bug) = row.case.tlc_bug(Search::Breadth) {
+                let without = Feature::of(bug)
+                    .map(|feature| id.to_string().replacen(&format!("--{feature}"), "", 1))
+                    .ok_or_else(|| eyre!("{id}: no feature of a model meets TLC's {bug} bug"))?;
+                let without = CaseId::try_from(without).map_err(|e| eyre!(e))?;
+                ensure!(
+                    ended.is_some() && ended != named && self.ended.get(&without) == named.as_ref(),
+                    "{id}: TLC ended it as {ended:?}, and {without} does not show that as a bug"
+                );
+                continue;
+            }
             ensure!(
                 ended.is_some() && ended == named,
                 "{id}: TLC ended it as {ended:?}, so it is in no such cell"
@@ -544,26 +562,16 @@ impl Rows {
                 );
             }
         }
-        for (id, ended) in &self.dropped {
-            ensure!(*ended != MATRIX.outcome(id), "{id} is dropped for nothing");
-        }
         Ok(())
     }
 
     /// Adds a row and writes its outcome's file, whole or not at all
     pub fn add(&mut self, root: &Path, row: Crossed) -> Result<()> {
         let id = match row {
-            Crossed::Case(row) => {
+            Crossed::Case(row, ended) => {
                 let id = row.case.id.clone();
-                let ended = MATRIX
-                    .outcome(&id)
-                    .ok_or_else(|| eyre!("{id} is no crossing"))?;
                 self.ended.insert(id.clone(), ended);
                 self.cases.insert(id.clone(), *row);
-                id
-            }
-            Crossed::Dropped(id, ended) => {
-                self.dropped.insert(id.clone(), ended);
                 id
             }
             Crossed::Options(row) => {
@@ -576,16 +584,11 @@ impl Rows {
             .outcome(&id)
             .ok_or_else(|| eyre!("{id} is no crossing"))?;
         let is_its = |id: &CaseId| MATRIX.outcome(id) == Some(outcome);
-        let [ended, dropped] = [lines(&self.ended, is_its)?, lines(&self.dropped, is_its)?];
+        let ended = lines(&self.ended, is_its)?;
         let [cases, options] = [lines(&self.cases, is_its)?, lines(&self.options, is_its)?];
-        let text = [
-            ("ended", ended),
-            ("dropped", dropped),
-            ("cases", cases),
-            ("options", options),
-        ]
-        .map(|(part, rows)| format!("\"{part}\": {{\n{rows}\n}}"))
-        .join(", ");
+        let text = [("ended", ended), ("cases", cases), ("options", options)]
+            .map(|(part, rows)| format!("\"{part}\": {{\n{rows}\n}}"))
+            .join(", ");
         let text = format!("{{{text}}}\n");
         let dir = root.join(DIR).join("matrix");
         fs::create_dir_all(&dir)?;
@@ -600,9 +603,8 @@ impl Rows {
 
 /// A row of a crossing
 pub(super) enum Crossed {
-    Case(Box<Row>),
-    /// A model TLC ends in this other way
-    Dropped(CaseId, Option<Outcome>),
+    /// With the way TLC ended it
+    Case(Box<Row>, Outcome),
     Options(Box<options::Row>),
 }
 

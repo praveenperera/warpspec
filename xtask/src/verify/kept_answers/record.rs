@@ -733,9 +733,7 @@ impl Panel {
         for case in panel.cases.iter().chain(&matrix().cases) {
             ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
         }
-        let crossed = matrix::Rows::load(root)?;
-        let cases = (matrix().cases.iter()).filter(|case| !crossed.drops(&case.id));
-        panel.cases.extend(cases.cloned());
+        panel.cases.extend(matrix().cases.iter().cloned());
         Ok(panel)
     }
 
@@ -956,9 +954,7 @@ pub(super) fn option_lists(root: &Path) -> Result<Vec<List>> {
     for list in lists.runs.iter().chain(&matrix().lists) {
         ensure!(ids.insert(&list.id), "{} is listed twice", list.id);
     }
-    let crossed = matrix::Rows::load(root)?;
-    let crossings = (matrix().lists.iter()).filter(|list| !crossed.drops(&list.id));
-    lists.runs.extend(crossings.cloned());
+    lists.runs.extend(matrix().lists.iter().cloned());
     Ok(lists.runs)
 }
 
@@ -1139,6 +1135,10 @@ impl Case {
 
     /// The documented soundness bug that makes TLC's answer to this search wrong
     pub fn tlc_bug(&self, search: Search) -> Option<TlcBug> {
+        // the walks of these models end with the same liveness check of merged states
+        if let Some(bug) = documented_bug(BugSource::KeptAnswers, &self.id.to_string()) {
+            return Some(bug);
+        }
         let cfg = self.cfg_path();
         let bug = documented_bug(BugSource::RegressManifest, cfg.to_str()?)
             .or_else(|| documented_bug(BugSource::IntegrationTest, &self.cfg))?;

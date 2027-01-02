@@ -32,7 +32,7 @@ use std::process::Command as Process;
 use std::sync::Mutex;
 
 use clap::{Args, Subcommand};
-use color_eyre::eyre::{Report, Result, WrapErr, ensure};
+use color_eyre::eyre::{Report, Result, WrapErr, ensure, eyre};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -471,7 +471,6 @@ fn closes(root: &Path, args: &ClosesArgs) -> Result<()> {
         record,
         differences,
         mut open,
-        ..
     } = shipped(root, Record::load(root)?)?;
     let named: BTreeSet<_> = open.cells().map(|cell| cell.place().0.clone()).collect();
     let record = record.only(|id| named.contains(id));
@@ -519,8 +518,6 @@ fn closes(root: &Path, args: &ClosesArgs) -> Result<()> {
 
 /// Everything a build is judged against, as the checkout has it
 struct Shipped {
-    /// The models of the matrix that TLC ends in another way than they were written for
-    dropped: usize,
     record: Record,
     differences: Differences,
     open: OpenLosses,
@@ -542,7 +539,6 @@ fn shipped(root: &Path, record: Record) -> Result<Shipped> {
     let open = OpenLosses::load(root)?;
     open.check(&record)?;
     Ok(Shipped {
-        dropped: matrix::Rows::load(root)?.dropped(),
         record,
         differences,
         open,
@@ -551,7 +547,6 @@ fn shipped(root: &Path, record: Record) -> Result<Shipped> {
 
 fn report(
     Shipped {
-        dropped,
         record,
         differences,
         open,
@@ -594,11 +589,6 @@ fn report(
         .map(|row| scope.modes().len() - row.modes(scope).count())
         .sum();
     println!("not run: {unknown} searches that TLC or the previous release did not finish");
-    if *dropped > 0 {
-        println!(
-            "not in the matrix: {dropped} models TLC ends in another way than they were written for"
-        );
-    }
     let left_out: Vec<_> = scope.leaves_out().map(|mode| mode.to_string()).collect();
     if !left_out.is_empty() {
         println!("not run: {}", left_out.join(", "));
@@ -802,7 +792,7 @@ fn release(baseline: &Baseline, dir: &Path) -> Result<PathBuf> {
     let bin = [out.join(&name).join("warpspec"), out.join("warpspec")]
         .into_iter()
         .find(|path| path.is_file());
-    bin.ok_or_else(|| color_eyre::eyre::eyre!("{name}.tar.gz holds no warpspec"))
+    bin.ok_or_else(|| eyre!("{name}.tar.gz holds no warpspec"))
 }
 
 fn release_commit(root: &Path, baseline: &Baseline) -> Result<CommitSha> {
@@ -819,7 +809,7 @@ fn host_column(root: &Path, baseline: &Baseline, cases: &[&Case]) -> Result<Colu
         .into_iter()
         .map(|(case, said)| match said.was() {
             Some(was) => Ok((case, was)),
-            None => Err(color_eyre::eyre::eyre!("{case}: {said}")),
+            None => Err(eyre!("{case}: {said}")),
         })
         .collect::<Result<_>>()?;
     Ok(Column {
@@ -934,12 +924,15 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
     let oracle = judge.oracle();
     let case = |case: &Case| -> Result<()> {
         let inputs = record::inputs(root, case)?;
-        if let Some(wanted) = matrix().outcome(&case.id) {
-            let ended = run::ended(oracle, case, &inputs)?;
-            if ended != Some(wanted) {
-                return cross(Crossed::Dropped(case.id.clone(), ended));
+        let ended = match matrix().outcome(&case.id) {
+            Some(wanted) => {
+                let ended = run::ended(oracle, case, &inputs)?;
+                let meets_a_bug = case.tlc_bug(record::Search::Breadth).is_some();
+                let ended = ended.filter(|one| *one == wanted || meets_a_bug);
+                Some(ended.ok_or_else(|| eyre!("TLC does not end it as {wanted}"))?)
             }
-        }
+            None => None,
+        };
         let tlc = run::tlc(&judge, case, &inputs)?;
         let replays = Replays::new(&judge, case, &inputs)?;
         let was = PerMode::try_from_fn(|mode| {
@@ -956,8 +949,8 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             baseline: panel.baseline.version.clone(),
             was,
         };
-        if matrix().has(&case.id) {
-            return cross(Crossed::Case(Box::new(row)));
+        if let Some(ended) = ended {
+            return cross(Crossed::Case(Box::new(row), ended));
         }
         write_row(&cases_dir, &case.id, &row)
     };
@@ -977,14 +970,11 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
         }
         write_row(&options_dir, &list.id, &row)
     };
-    let drops = |list: &List| crossed.lock().expect("no writer panics").drops(&list.id);
     let failures: Vec<_> = pool(args.jobs)?.install(|| {
         let cases: Vec<_> = (missing_cases.par_iter())
             .filter_map(|one| case(one).err().map(|e| format!("{}: {e:#}", one.id)))
             .collect();
-        // a model TLC ends in another way has no command lines either
         let lists = (missing_lists.par_iter())
-            .filter(|one| !drops(one))
             .filter_map(|one| list(one).err().map(|e| format!("{}: {e:#}", one.id)));
         cases.into_par_iter().chain(lists).collect()
     });
