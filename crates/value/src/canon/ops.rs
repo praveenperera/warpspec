@@ -4,9 +4,9 @@
 //! collection, failing where TLC's evaluation fails whatever form TLC holds the operands in: an
 //! operand of the wrong kind, `Head(<<>>)`, an index or `SubSeq` bound outside the sequence, a
 //! function applied outside its domain, `CHOOSE` over the empty set or integer overflow
-//! ([`OpFault`]). Every comparison an operator makes is of a pair proven comparable: a set
-//! operation, membership test, lookup or merge whose operands' sorts do not join is declined
-//! ([`Decline`]), never answered with TLC's error, which TLC may raise only for one receiver.
+//! ([`OpFault`]). An operator compares through [`compare`], and a set sorts as `every_two`
+//! tells. It raises TLC's error where TLC does, and declines ([`Decline`]) only what depends on
+//! the class or the order TLC holds a value in.
 //! A store that cannot hold a result stops ([`ResourceStop`]). The error type is the caller's,
 //! so an operator taking a callback (a set filter's predicate) passes the callback's own
 //! errors on

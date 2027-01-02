@@ -32,8 +32,13 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
 
+- The compiled CPU backends compare values of different kinds as TLC does. `{FALSE, 1}` or `{<<1>>, [a |-> 1]}` raises TLC's error where TLC sorts the set, and nowhere else: `{} = ({FALSE, x} \X {})` is TRUE and `x \in {x, FALSE}` finds `x`. `--cpu-backend jit`, `--compact` and `--spill` stopped on such specs.
+- A successor or a `VIEW` that holds a set TLC cannot sort stops the check with TLC's error and totals, also where the `VIEW` leaves the set out.
+- `EXCEPT` on a member of a set in the state compiles, as in `{[m EXCEPT !.seen = TRUE] : m \in msgs}`.
+
 ### Interpreter
 
+- The interpreter sorts the keys of a function as TLC does, so `TLCEval([k \in {<<0>>, [a |-> 0, b |-> 0]} |-> 5])` raises TLC's error.
 - Models with temporal properties share their search among the interpreter's workers, including the second search under `SYMMETRY`. Counts, errors, effects and traces are those of one worker.
 - Members of a lazy filter are tested one at a time as TLC's walk reaches them, so `Print`, `TLCSet` and errors in a predicate come in TLC's order. The check stops if a filter whose predicate has an effect is read again after it was listed.
 - `x \in {p \in S : P}` where `S` is itself a filter, `\`, `\cap` or `UNION` of listed sets runs `P` on every member, as TLC does. An error on another member no longer goes unreported.

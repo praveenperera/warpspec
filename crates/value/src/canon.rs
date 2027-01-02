@@ -1,5 +1,5 @@
 //! Canonical values: immutable TLA+ values in their one normalized form, checked as they are
-//! built, compared only where the comparison is proven to be TLC's
+//! built, and compared as TLC compares them
 //!
 //! A canonical value is a mathematical value with none of the history TLC's Java heap keeps
 //! beside it: sets are sorted in TLC's order without duplicates, a function on `1..n` (or on
@@ -11,13 +11,14 @@
 //!
 //! - A value proves its representation valid. Every compound value is built from a checked
 //!   collection ([`CheckedSet`], [`CheckedSeq`], [`CheckedFields`], [`CheckedGraph`]), whose
-//!   members or keys are strictly ordered, unique, and of one sort across the whole
-//!   collection ([`sort`]). A store's constructors for compound values take a token only this
-//!   module can make, so no other path builds one.
-//! - A comparison proves its operands comparable. TLC's order and equality are defined here
-//!   only on a [`ComparablePair`], whose sorts join, where they are total and agree with TLC's
-//!   `compareTo` and `equals` whichever operand is the receiver. Any other pair is declined
-//!   ([`Decline`]), never reported as TLC's error. Whether two values are one value
+//!   members or keys are strictly ordered and unique. A set TLC fails to sort is a value too
+//!   ([`Node::Unsorted`]), as TLC raises nothing for a set it never sorts. A store's
+//!   constructors for compound values take a token only this module can make, so no other path
+//!   builds one.
+//! - One function compares. [`compare`] walks two values, the first the receiver, as TLC's
+//!   `equals` and `compareTo` do and returns a [`Compared`]: an order, TLC's error, or
+//!   [`Compared::Unfixed`] where the answer depends on the class TLC holds a value in, the only
+//!   answer a caller may decline ([`Decline`]). Whether two values are one value
 //!   ([`Read::identical`]) is a separate question, for storage.
 //!
 //! [`Store`] is what holds canonical values: the hash-consed arena of `warpspec-intern`, whose

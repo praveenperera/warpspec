@@ -1,11 +1,12 @@
 //! Sorts: what TLC's comparison of two canonical values may depend on, and the one rule for
-//! when two values are proven comparable
+//! when two values compare whichever is the receiver
 //!
 //! Every canonical value has a sort, interned in its store's [`Sorts`] as a [`SortId`]. Two
 //! values are comparable when their sorts join ([`Sorts::join`]): then TLC's `compareTo` and
 //! `equals` give one answer whichever value is the receiver, with no error, and that answer is
-//! this crate's [`super::ComparablePair`]. A collection's members (or a function's keys) have
-//! the join of their sorts, so any two of them are comparable, not only neighbours.
+//! this crate's order. Where they do not join, [`super::compare`] walks the two values to tell.
+//! A sorted collection whose members (or a function's keys) have a joint sort has it as its
+//! element sort, so any two of them are comparable, not only neighbours.
 //!
 //! The rule is conservative, from what TLC's Java classes do with the class each canonical
 //! form stands for (`TupleValue`, `RecordValue`, `FcnRcdValue` on a listed domain and a

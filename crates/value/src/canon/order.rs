@@ -1,14 +1,14 @@
-//! TLC's order and equality on canonical values proven comparable
+//! What TLC makes of comparing two canonical values, and of sorting a set of them
 //!
 //! As TLC's `compareTo`: Booleans FALSE before TRUE, integers by value, strings and model
 //! values by when TLC first interned their names, an untyped model value before every value
 //! but another model value, sets by size then member by member, and functions by domain size,
-//! then the domains key by key, then the values. That order is defined here only on a
-//! [`ComparablePair`], whose sorts join ([`super::sort`]): there it is total, cannot fail,
-//! and is TLC's whichever operand is the receiver. Equality there is identity of the
-//! canonical forms. A pair whose sorts do not join is TLC's error when their kinds clash
-//! ([`super::Sorts::clash`]), and declined ([`Decline`]) otherwise, never answered with a
-//! guess
+//! then the domains key by key, then the values. [`compare`] is that walk, and every
+//! comparison in the compiler and the arena goes through it. Where the sorts of the two values
+//! join ([`super::sort`]) the order is total, cannot fail and is the same whichever is the
+//! receiver, and equality is identity of the canonical forms. Elsewhere the walk stops at the
+//! first part that differs, or at TLC's error, over every pair of classes TLC may hold the two
+//! in ([`Held`]). Where those disagree the answer is [`Compared::Unfixed`]
 
 use std::cmp::Ordering;
 
