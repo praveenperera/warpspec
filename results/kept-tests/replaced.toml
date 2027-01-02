@@ -1141,3 +1141,21 @@ test = "xtask/release_corpus::release_record_reuses_only_complete_unchanged_capt
 change = { weakened = "6c911f7e98c0b7e60dc08cea119cd2c04da5c1b083307ab418ef52024c0631e6" }
 protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"]
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
+
+[[replaced]]
+test = "warpspec-abi/lib::trace_recovery::tests::a_printer_exception_preempts_successor_error_replay"
+change = "deleted"
+protected_by = ["warpspec-abi/lib::trace_recovery::tests::a_printer_exception_leaves_the_successor_error_to_its_replay"]
+reason = "It required no outcome where TLC has one. `ModelChecker.printTraceAndStop` catches what the trace printer throws, so TLC goes on to the replay that gives its exit. The other test requires that outcome for the same failures and displays, and none where a second trace differs from the first"
+
+[[replaced]]
+test = "warpspec-interp/temporal_schedule::a_safety_hit_waits_for_the_rest_of_the_liveness_step"
+change = "deleted"
+protected_by = ["warpspec-interp/temporal_schedule::a_safety_hit_ends_the_liveness_step"]
+reason = "The other test checks the same four models. Two had to stop and must now give TLC's answer: an error in a later solution, which TLC never evaluates, and the violation after a false invariant, which TLC names second. The one that prints must still stop"
+
+[[replaced]]
+test = "warpspec/soundness_audit::pruned_invariant::pruned_invariant_errors_are_classified_as_tlc_raises_them"
+change = { weakened = "2698b2495d9a00ec9c806c80caae84e0be7a05c21b2a58de412357cb13685eba" }
+protected_by = ["warpspec/soundness_audit::pruned_invariant::pruned_invariant_errors_are_classified_as_tlc_raises_them"]
+reason = "PrunedLazy had to stop on every engine. The interpreter and the default check must now give TLC's exit 14, and the compiled engines must still stop. The other models keep their expected exits"
