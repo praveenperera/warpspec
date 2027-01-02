@@ -415,6 +415,9 @@ mod tests {
             univ: Vec::new(),
             depth: 0,
             steps: steps(input),
+            composes: false,
+            rests: Vec::new(),
+            rest_ids: HashMap::new(),
         }
     }
 

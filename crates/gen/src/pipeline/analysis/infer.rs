@@ -15,7 +15,7 @@ mod step;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use frames::{BinderSite, Frame, SlotKey};
+use frames::{BinderSite, Frame, Scoped, SlotKey};
 use hold::UnivBind;
 use rounds::{Searched, steps};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
@@ -60,6 +60,28 @@ struct Cx {
     now: ShapeId,
     next: ShapeId,
     init: bool,
+    /// The conjuncts that follow the action being walked, which a composition in it walks too
+    rest: RestId,
+    /// Whether `now` is a state a composition left, which the conjuncts after it read
+    walked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RestId(u32);
+
+/// A conjunct still to walk, and those after it
+#[derive(Clone, Copy)]
+struct Rest<'a> {
+    conjunct: Scoped<'a>,
+    then: RestId,
+}
+
+/// What walking an action leaves
+#[derive(Clone, Copy)]
+struct End {
+    next: ShapeId,
+    /// The current state of the conjuncts that follow, where a composition moved it
+    walked: Option<ShapeId>,
 }
 
 pub(super) struct Infer<'a, 'c> {
@@ -71,7 +93,7 @@ pub(super) struct Infer<'a, 'c> {
     frames: Vec<Frame<'a>>,
     env_ids: HashMap<(EnvId, BinderSite, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
-    acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
+    acted: HashMap<(ExprId, Cx), Option<End>>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
@@ -83,9 +105,16 @@ pub(super) struct Infer<'a, 'c> {
     steps: Vec<i64>,
     /// The check reaches an action composition
     composes: bool,
+    rests: Vec<Rest<'a>>,
+    rest_ids: HashMap<(ExprId, EnvId, RestId), RestId>,
 }
 
 const ROOT: EnvId = EnvId(0);
+const NO_REST: RestId = RestId(u32::MAX);
+
+/// How many lists of following conjuncts are told apart. Past it a composition is walked
+/// without them, which can cost room in the layout but never a wrong answer
+const MAX_RESTS: usize = 4096;
 
 /// The shapes of the state variables `input`'s search generates
 pub(super) fn infer<'a>(
@@ -114,6 +143,8 @@ pub(super) fn infer<'a>(
         depth: 0,
         steps: steps(input),
         composes,
+        rests: Vec::new(),
+        rest_ids: HashMap::new(),
     };
     let Searched {
         states,
@@ -138,6 +169,8 @@ pub(super) fn infer<'a>(
                 now: states,
                 next: states,
                 init: false,
+                rest: NO_REST,
+                walked: false,
             };
             run.eval(view, read)
         })

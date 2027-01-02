@@ -10,7 +10,7 @@ use super::super::shape::{MAX_SET_BITS, Shape, ShapeId, Shapes, Span};
 use super::super::{BagCall, BagQuery, BagScan, FoldMethod};
 use super::frames::{BinderSite, Callee, Scoped, Slot};
 use super::rounds::{EXACT_ROUNDS, STEP_ROUNDS};
-use super::{Cx, EnvId, Infer, ROOT};
+use super::{Cx, EnvId, Infer, NO_REST, ROOT};
 
 /// Members of a known set a body is run for one at a time
 const EACH_MEMBER: usize = 256;
@@ -24,6 +24,12 @@ impl<'a> Infer<'a, '_> {
             self.halted = Some(halt);
             return Shapes::BOTTOM;
         }
+        // a value reads no conjunct after it
+        let cx = Cx {
+            rest: NO_REST,
+            walked: false,
+            ..cx
+        };
         let key = (e.id(), cx);
         if let Some(id) = self.memo.get(&key) {
             return *id;

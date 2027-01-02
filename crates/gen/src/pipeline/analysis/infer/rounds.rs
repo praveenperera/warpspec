@@ -7,7 +7,7 @@ use warpspec_value::canon::Node;
 use super::super::search::SearchPlan;
 use super::super::shape::{ShapeId, Shapes};
 use super::frames::Scoped;
-use super::{BoundProof, Cx, Infer, ROOT};
+use super::{BoundProof, Cx, Infer, NO_REST, ROOT};
 
 /// Rounds over Next before a growing range is moved out to a constant the model names
 pub(super) const EXACT_ROUNDS: usize = 4;
@@ -64,8 +64,10 @@ impl<'a> Infer<'a, '_> {
             now: none,
             next: none,
             init: true,
+            rest: NO_REST,
+            walked: false,
         };
-        let first = self.act(search.init, start).unwrap_or(none);
+        let first = self.act(search.init, start).map_or(none, |end| end.next);
         let first_kept = self.kept(first, none);
         let actions: Vec<Scoped<'a>> = (search.actions.iter().enumerate())
             .map(|(action_idx, a)| Scoped {
@@ -123,9 +125,11 @@ impl<'a> Infer<'a, '_> {
                 now,
                 next: none,
                 init: false,
+                rest: NO_REST,
+                walked: false,
             };
-            if let Some(next) = self.act(action.expr, cx) {
-                made = self.join_states(made, next);
+            if let Some(end) = self.act(action.expr, cx) {
+                made = self.join_states(made, end.next);
             }
         }
         made
@@ -139,6 +143,8 @@ impl<'a> Infer<'a, '_> {
             now: made,
             next: made,
             init: true,
+            rest: NO_REST,
+            walked: false,
         };
         let kept = checks.constraints.iter().map(|c| c.expr);
         let stopping = match (self.input.config.expansion, self.input.request.purpose()) {
@@ -158,6 +164,8 @@ impl<'a> Infer<'a, '_> {
             now: from,
             next: cx.next,
             init: false,
+            rest: NO_REST,
+            walked: false,
         };
         for c in &checks.action_constraints {
             match self.assume(c.expr, true, step, 0) {

@@ -7,8 +7,23 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, VarId};
 
 use super::super::callgraph::kept;
 use super::super::shape::{ShapeId, Shapes};
-use super::frames::{BinderSite, Callee, InferHost, Slot};
-use super::{Cx, Infer, MAX_DEPTH};
+use super::frames::{BinderSite, Callee, InferHost, Scoped, Slot};
+use super::{Cx, End, EnvId, Infer, MAX_DEPTH, MAX_RESTS, NO_REST, Rest, RestId};
+
+/// Where the conjuncts after a walk from `cx` are read
+fn after(cx: Cx, end: End) -> Cx {
+    Cx {
+        now: end.walked.unwrap_or(cx.now),
+        next: end.next,
+        walked: cx.walked || end.walked.is_some(),
+        ..cx
+    }
+}
+
+/// A walk that leaves the state the conjuncts after it read
+fn stays(next: ShapeId) -> End {
+    End { next, walked: None }
+}
 
 impl<'a> Infer<'a, '_> {
     // actions
@@ -19,9 +34,73 @@ impl<'a> Infer<'a, '_> {
             .entry(&self.parts(cx.next), |slot| *slot != Shapes::BOTTOM)
     }
 
-    /// The next state after the action `e`, none where it takes no step
-    pub(super) fn act(&mut self, e: &'a Expr, cx: Cx) -> Option<ShapeId> {
-        self.step(e, cx).map(|cx| cx.next)
+    /// What the action `e` leaves, none where it takes no step
+    pub(super) fn act(&mut self, e: &'a Expr, cx: Cx) -> Option<End> {
+        (self.step(
+            e,
+            Cx {
+                walked: false,
+                ..cx
+            },
+        ))
+        .map(|cx| End {
+            next: cx.next,
+            walked: cx.walked.then_some(cx.now),
+        })
+    }
+
+    /// `then` after the conjunct `e` read from `env`
+    fn before(&mut self, e: &'a Expr, env: EnvId, then: RestId) -> RestId {
+        if !self.composes {
+            return NO_REST;
+        }
+        let key = (e.id(), env, then);
+        if let Some(id) = self.rest_ids.get(&key) {
+            return *id;
+        }
+        if self.rests.len() >= MAX_RESTS {
+            return then;
+        }
+        let id = RestId(u32::try_from(self.rests.len()).unwrap_or(u32::MAX));
+        self.rests.push(Rest {
+            conjunct: Scoped { expr: e, env },
+            then,
+        });
+        self.rest_ids.insert(key, id);
+        id
+    }
+
+    /// The conjuncts `xs`, each with those that follow it and then `rest`
+    fn followers(
+        &mut self,
+        xs: impl DoubleEndedIterator<Item = Scoped<'a>>,
+        mut rest: RestId,
+    ) -> Vec<(Scoped<'a>, RestId)> {
+        let mut all = Vec::new();
+        for x in xs.rev() {
+            all.push((x, rest));
+            rest = self.before(x.expr, x.env, rest);
+        }
+        all.reverse();
+        all
+    }
+
+    /// The state the first action of a composition and the conjuncts after the composition
+    /// leave together
+    fn followed(&mut self, end: End, cx: Cx) -> Option<ShapeId> {
+        let mut at = after(cx, end);
+        while let Some(rest) = self.rests.get(at.rest.0 as usize).copied() {
+            let inner = Cx {
+                env: rest.conjunct.env,
+                rest: rest.then,
+                ..at
+            };
+            at = Cx {
+                rest: rest.then,
+                ..self.step(rest.conjunct.expr, inner)?
+            };
+        }
+        Some(at.next)
     }
 
     /// Where the conjuncts after the action `e` are read
@@ -29,7 +108,7 @@ impl<'a> Infer<'a, '_> {
         if self.halted.is_some() {
             return None;
         }
-        let next = |next: ShapeId| Cx { next, ..cx };
+        let end = |end: End| after(cx, end);
         match &e.kind {
             // once every variable is assigned the composition is a Boolean, whose own walk
             // starts from no assignment
@@ -44,24 +123,39 @@ impl<'a> Infer<'a, '_> {
                     }
                 }
                 let seed = self.state(seed);
-                let now = self.act(left, next(seed))?;
-                self.act(right, Cx { now, ..cx }).map(next)
+                // TLC hands the conjuncts that follow to both operands, each from the state
+                // its own walk starts in
+                let first = Cx { next: seed, ..cx };
+                let left = self.act(left, first)?;
+                let now = self.followed(left, first)?;
+                let right = self.act(right, Cx { now, ..cx })?;
+                Some(after(
+                    cx,
+                    End {
+                        next: right.next,
+                        walked: right.walked.or(Some(now)),
+                    },
+                ))
             }
             ExprKind::And(xs) => {
                 let mut at = cx;
-                for x in xs {
-                    at = self.step(x, at)?;
+                let xs = xs.iter().map(|expr| Scoped { expr, env: cx.env });
+                for (x, rest) in self.followers(xs, cx.rest) {
+                    at = self.step(x.expr, Cx { rest, ..at })?;
                 }
-                Some(at)
+                Some(Cx {
+                    rest: cx.rest,
+                    ..at
+                })
             }
             ExprKind::Or(xs) => {
-                let made: Vec<ShapeId> = xs.iter().filter_map(|x| self.act(x, cx)).collect();
-                self.either(made).map(next)
+                let made = xs.iter().filter_map(|x| self.act(x, cx)).collect();
+                self.either(made, cx)
             }
             ExprKind::Label(x) => self.step(x, cx),
             ExprKind::Let(g, body) => {
                 let env = self.let_frame(g, cx.env, BinderSite::Let(e.id()));
-                self.act(body, Cx { env, ..cx }).map(next)
+                self.act(body, Cx { env, ..cx }).map(end)
             }
             ExprKind::If(c, a, b) => {
                 let taken = self.eval(c, cx);
@@ -74,7 +168,7 @@ impl<'a> Infer<'a, '_> {
                         made.extend(self.act(arm, cx));
                     }
                 }
-                self.either(made).map(next)
+                self.either(made, cx)
             }
             ExprKind::Case(arms, other) => {
                 let mut made = Vec::new();
@@ -86,7 +180,7 @@ impl<'a> Infer<'a, '_> {
                 if let Some(o) = other {
                     made.extend(self.act(o, cx));
                 }
-                self.either(made).map(next)
+                self.either(made, cx)
             }
             ExprKind::Implies(a, b) => {
                 let mut made = Vec::new();
@@ -94,40 +188,39 @@ impl<'a> Infer<'a, '_> {
                     made.extend(self.act(b, cx));
                 }
                 if self.assume(a, false, cx, 0).is_some() {
-                    made.push(cx.next);
+                    made.push(stays(cx.next));
                 }
-                self.either(made).map(next)
+                self.either(made, cx)
             }
             ExprKind::Quant(false, binds, body) => {
                 let env = self.bind(binds, cx, |i| BinderSite::Quant(e.id(), i));
-                self.act(body, Cx { env, ..cx }).map(next)
+                self.act(body, Cx { env, ..cx }).map(end)
             }
             ExprKind::Quant(true, binds, body) => {
                 let site = |i| BinderSite::Quant(e.id(), i);
                 match self.contexts(binds, cx, site) {
                     Some(envs) => {
-                        let mut at = cx.next;
-                        for env in envs {
-                            at = self.act(
-                                body,
-                                Cx {
-                                    env,
-                                    next: at,
-                                    ..cx
-                                },
-                            )?;
+                        let mut at = cx;
+                        let xs = envs.into_iter().map(|env| Scoped { expr: body, env });
+                        for (x, rest) in self.followers(xs, cx.rest) {
+                            let inner = Cx {
+                                env: x.env,
+                                rest,
+                                ..at
+                            };
+                            at = after(at, self.act(x.expr, inner)?);
                         }
-                        Some(next(at))
+                        Some(at)
                     }
                     None => {
                         let env = self.bind(binds, cx, site);
-                        self.act(body, Cx { env, ..cx }).map(next)
+                        self.act(body, Cx { env, ..cx }).map(end)
                     }
                 }
             }
             ExprKind::Call(op, args) if !kept(self.input, *op) => {
                 let (body, inner) = self.enter(Callee::Global(*op), args, cx)?;
-                self.called(body, inner).map(next)
+                self.called(body, inner).map(end)
             }
             ExprKind::Local(slot) | ExprKind::CallLocal(slot, _) => {
                 let args: &'a [Expr] = match &e.kind {
@@ -143,14 +236,14 @@ impl<'a> Infer<'a, '_> {
                                 ..cx
                             },
                         )
-                        .map(next),
+                        .map(end),
                     Some((Slot::Let(d), at)) => {
                         let (body, inner) = self.enter(Callee::Let(d, at), args, cx)?;
-                        self.called(body, inner).map(next)
+                        self.called(body, inner).map(end)
                     }
                     Some((Slot::Op(c), _)) => {
                         let (body, inner) = self.enter(c, args, cx)?;
-                        self.called(body, inner).map(next)
+                        self.called(body, inner).map(end)
                     }
                     Some((Slot::Shape(_), _)) | None => self.guard(e, cx),
                 }
@@ -192,15 +285,15 @@ impl<'a> Infer<'a, '_> {
                         ))
                     });
                 match made {
-                    Some((body, env)) => self.called(body, Cx { env, ..cx }).map(next),
+                    Some((body, env)) => self.called(body, Cx { env, ..cx }).map(end),
                     None => self.guard(e, cx),
                 }
             }
-            ExprKind::Unchanged(x) => Some(next(self.unchanged(x, cx, 0))),
+            ExprKind::Unchanged(x) => Some(end(stays(self.unchanged(x, cx, 0)))),
             ExprKind::SquareAct(a, v) => {
                 let stay = self.unchanged(v, cx, 0);
-                let made = self.act(a, cx).into_iter().chain([stay]).collect();
-                self.either(made).map(next)
+                let made = self.act(a, cx).into_iter().chain([stays(stay)]).collect();
+                self.either(made, cx)
             }
             ExprKind::AngleAct(a, _) => self.step(a, cx),
             _ => self.guard(e, cx),
@@ -208,7 +301,11 @@ impl<'a> Infer<'a, '_> {
     }
 
     /// An action definition's body, read once for each place it is read from
-    pub(super) fn called(&mut self, body: &'a Expr, cx: Cx) -> Option<ShapeId> {
+    pub(super) fn called(&mut self, body: &'a Expr, cx: Cx) -> Option<End> {
+        let cx = Cx {
+            walked: false,
+            ..cx
+        };
         let key = (body.id(), cx);
         if let Some(got) = self.acted.get(&key) {
             return *got;
@@ -223,8 +320,17 @@ impl<'a> Infer<'a, '_> {
         got
     }
 
-    fn either(&mut self, made: Vec<ShapeId>) -> Option<ShapeId> {
-        made.into_iter().reduce(|a, b| self.join_states(a, b))
+    /// Where the conjuncts after a choice between the steps `made` from `cx` are read
+    fn either(&mut self, made: Vec<End>, cx: Cx) -> Option<Cx> {
+        (made.into_iter())
+            .reduce(|a, b| End {
+                next: self.join_states(a.next, b.next),
+                walked: match (a.walked, b.walked) {
+                    (None, None) => None,
+                    (a, b) => Some(self.join_states(a.unwrap_or(cx.now), b.unwrap_or(cx.now))),
+                },
+            })
+            .map(|end| after(cx, end))
     }
 
     pub(super) fn assign(&mut self, v: VarId, x: ShapeId, cx: Cx) -> Option<Cx> {
