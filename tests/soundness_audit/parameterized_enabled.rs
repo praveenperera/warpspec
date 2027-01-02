@@ -1273,3 +1273,36 @@ Local == LET S == ENABLED (c' = 7 /\ c = 7) IN []S";
         }
     }
 }
+
+/// TLC answers an ENABLED, WF or SF through an INSTANCE in a LET. WarpSpec refuses it on every
+/// engine, as v0.4.0 did, and answers the instance's other definitions and the same ENABLED
+/// through an INSTANCE the module states
+#[test]
+fn an_enabled_of_a_let_instance_is_refused() {
+    for (global, stated, local, name, with) in [
+        ("Q(k)", "Q(x)", "P(k)", "P(x)", "k"),
+        ("J", "J", "I", "I", "x"),
+    ] {
+        let of = format!("INSTANCE D WITH c <- {with}, d <- {with}");
+        let main = format!(
+            "{COUNT}{global} == {of}\nInv == {stated}!CanGo
+Inner == LET {local} == {of} IN {name}!CanGo
+Other == LET {local} == {of} IN {name}!vars = <<x, x>>"
+        );
+        for supported in ["Inv", "Other"] {
+            let cfg = format!("{STEPS}INVARIANT {supported}\n");
+            let want = Want::Passes(3, 3, 3);
+            assert_answer(local, &main, &cfg, &[("D", D)], JIT, want);
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = format!("{STEPS}INVARIANT Inner\n");
+        let (tla, cfg) = spec(dir.path(), &main, &cfg, &[("D", D)]);
+        for &backend in JIT {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{local} on {backend}: {v}");
+            assert_eq!((code, &v["result"]), (Some(1), &"stopped".into()), "{at}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+            assert!(v["violation"].is_null() && v["stats"].is_null(), "{at}");
+        }
+    }
+}

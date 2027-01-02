@@ -860,7 +860,7 @@ warpspec departs from TLC's exit codes in these places:
 
 ### Local instances
 
-A call to `I!F(a)` in `LET I == INSTANCE M` uses the copied body of `F`. An unscoped configuration replacement for the original operator still applies to references to that declaration inside other copied bodies. Local instance parameters precede operator arguments. An unused fairness definition in the module does not prevent a call to an unrelated operator. A reference to a configuration replacement that needs a nonidentity substitution context stops expansion.
+A call to `I!F(a)` in `LET I == INSTANCE M` uses the copied body of `F`. An unscoped configuration replacement for the original operator still applies to references to that declaration inside other copied bodies. Local instance parameters precede operator arguments. A call that reaches an `ENABLED`, `WF` or `SF` of a module with variables through an INSTANCE in a `LET` is refused, with or without parameters: the loader records the instances enclosing a definition (`load::Apart`) only for those a module states. An unused fairness definition in the module does not prevent a call to an unrelated operator. A reference to a configuration replacement that needs a nonidentity substitution context stops expansion.
 
 ### Integer arithmetic and storage
 
