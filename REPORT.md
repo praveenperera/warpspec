@@ -7,6 +7,16 @@ Mode: 1 "permissionMode":"auto"
 
 Written for a session that has the brief and none of my memory. The product work is finished. What is left is one small test fix, the rest of the audit modules, and the final checks. Nothing is running and nothing is uncommitted. `cloud/cranelift-only` is at the commit above, and it builds.
 
+<!--run-->
+## Runs of this session
+| Suite or audit module | Commit | Result | Time |
+|---|---|---|---|
+| `warm_traced_cache` | aebaa75 | 7 passed, 0 failed, 0 ignored | 6s |
+| `widen` | c3d611e | 8 passed, 0 failed, 0 ignored | 324s |
+| `generate_mode` | c3d611e | 29 passed, 0 failed, 0 ignored | 659s |
+| `soundness_audit.after_run` | c3d611e | 18 passed, 0 failed, 0 ignored | 520s |
+<!--/run-->
+
 ## State in short
 - **Done:** the gap table, the removal, the reference, the tests of the removal, docs, schemas, changelog, tools and the workflows I may edit.
 - **In progress:** `tests/generate_mode.rs` has 3 failing tests because its two ways to start a program do not route to the reference. I found this at the end, did not change the file, and describe the fix in step 1 below.
