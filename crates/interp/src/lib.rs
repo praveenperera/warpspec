@@ -96,7 +96,7 @@ pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
 pub use eval::Draws;
 pub use finalize::{
     AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
-    PostconditionHeld, PostconditionOutcome, Postconditions, Transcript, WitnessOutcome,
+    PostconditionHeld, PostconditionOutcome, Postconditions, RowFault, Transcript, WitnessOutcome,
 };
 pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};

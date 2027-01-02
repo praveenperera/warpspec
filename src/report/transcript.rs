@@ -16,10 +16,10 @@ use warpspec_abi::trace_recovery::{
 };
 use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
-    CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount, InitDiagnostic, InitReported,
-    InitStep, InvariantErrorAt, Lasso, PostconditionHeld, PostconditionOutcome, PrintAt, PrintLog,
-    PrintPhase, PropertyKind, RepeatedDisplay, Replay, Report, Simulation, SpecLoc, Stats,
-    TableauError, Trace, Verdict,
+    CoverageReport, DiagnosticStack, DisplayRow, EvaluationDiagnostic, InitCount, InitDiagnostic,
+    InitReported, InitStep, InvariantErrorAt, Lasso, PostconditionHeld, PostconditionOutcome,
+    PrintAt, PrintLog, PrintPhase, PropertyKind, RepeatedDisplay, Replay, Report, RowFault,
+    Simulation, SpecLoc, Stats, TableauError, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -43,6 +43,18 @@ pub(crate) enum Item<'a> {
     Coverage(&'a CoverageReport),
     /// The closing totals
     Summary(&'a Stats),
+    /// What TLC leaves out because Java threw as its trace printer wrote a state
+    PastThrow(Box<Item<'a>>),
+}
+
+impl<'a> Item<'a> {
+    /// The item itself, whether or not TLC leaves it out
+    pub(crate) fn told(&self) -> &Item<'a> {
+        match self {
+            Item::PastThrow(item) => item.told(),
+            item => item,
+        }
+    }
 }
 
 /// What a trace is of
@@ -68,6 +80,8 @@ pub(crate) struct TraceRow<'a> {
     pub(crate) in_header: bool,
     /// Whether it follows [`Behavior::ErrorState`]
     pub(crate) alone: bool,
+    /// Why it is shown by its variables in place of what TLC's printer came to
+    pub(crate) fault: Option<&'a RowFault>,
 }
 
 /// An action as TLC captions it: its name and where the spec writes it
@@ -119,6 +133,11 @@ pub(crate) enum Message<'a> {
     Found(&'a [ContinueFailure]),
     /// The trace ends early, with the error that kept its next state from being rebuilt
     Unrecovered(Interruption<'a>),
+    /// The next state is shown by its variables, for a reason that may also end TLC's trace
+    Unwritten {
+        number: u64,
+        fault: &'a RowFault,
+    },
     /// A POSTCONDITION that could not be called
     Unresolved(&'a Unresolved),
     Walked(Walked<'a>),
@@ -278,6 +297,22 @@ impl<'a> OrderedTranscript<'a> {
         };
         let mut out = Builder::new(&report.prints, resolved.answer.simulation());
         out.finished(resolved, report)?;
+        // TLC's liveness checker and its simulator end the run on the exception, while a worker
+        // catches it and goes on to what follows its trace
+        if let Some(at) = out.threw
+            && (resolved.answer.simulation().is_some()
+                || matches!(
+                    Counterexample::of(&report.verdict),
+                    Counterexample::Lasso(_)
+                ))
+        {
+            for item in &mut out.items[at..] {
+                if !matches!(item, Item::Print { .. } | Item::PastThrow(_)) {
+                    let past = std::mem::replace(item, Item::Message(Message::Completed));
+                    *item = Item::PastThrow(Box::new(past));
+                }
+            }
+        }
         Ok(out.finish())
     }
 
@@ -424,6 +459,8 @@ struct Builder<'a> {
     checks_at: Option<usize>,
     /// Whether the checks after the search have their place among the items
     checked: bool,
+    /// Where the items begin that follow an exception of TLC's trace printer
+    threw: Option<usize>,
 }
 
 /// One failure's place in the finalizers' events
@@ -450,6 +487,7 @@ impl<'a> Builder<'a> {
             simulation,
             checks_at: None,
             checked: false,
+            threw: None,
         }
     }
 
@@ -958,6 +996,7 @@ impl<'a> Builder<'a> {
         let mut rows = states.0.into_iter().peekable();
         let mut pending = None;
         let mut header = false;
+        let mut threw = false;
         for event in events {
             match event {
                 OutputEvent::Header => {
@@ -987,7 +1026,14 @@ impl<'a> Builder<'a> {
                 OutputEvent::Row => {
                     let row = rows.next().ok_or(TranscriptError::MissingRow)?;
                     let last = rows.peek().is_none();
+                    let from = self.items.len();
                     if last || !alone {
+                        if let (Some(fault), false) = (row.fault, threw) {
+                            self.message(Message::Unwritten {
+                                number: row.number,
+                                fault,
+                            });
+                        }
                         self.items.push(Item::Row(TraceRow {
                             in_header,
                             alone,
@@ -996,6 +1042,11 @@ impl<'a> Builder<'a> {
                     }
                     if last && let Counterexample::Lasso(lasso) = Counterexample::of(verdict) {
                         self.close_loop(lasso, loop_source, warn_stuttering)?;
+                    }
+                    if threw {
+                        let past = self.items.split_off(from).into_iter();
+                        self.items
+                            .extend(past.map(|item| Item::PastThrow(Box::new(item))));
                     }
                     if last {
                         self.checks_at = Some(self.items.len());
@@ -1019,6 +1070,15 @@ impl<'a> Builder<'a> {
                     // TLC prints no state past the one it could not rebuild, though the trace the
                     // search found may hold more
                     rows.by_ref().for_each(drop);
+                }
+                OutputEvent::Threw => {
+                    let row = rows.peek().ok_or(TranscriptError::MissingRow)?;
+                    let fault = row.fault.filter(|f| f.throws());
+                    let fault = fault.ok_or(TranscriptError::InvalidRow)?;
+                    let number = row.number;
+                    self.message(Message::Unwritten { number, fault });
+                    self.threw = Some(self.items.len());
+                    threw = true;
                 }
                 OutputEvent::Checking => {
                     self.checked = true;
@@ -1436,7 +1496,7 @@ fn fields(variables: &str) -> Vec<(String, String)> {
 }
 
 /// The rows TLC shows the trace of `f` by, where the cfg has an ALIAS or `-view`
-fn shown_by(f: &ContinueFailure) -> Option<&AliasedTrace> {
+pub(super) fn shown_by(f: &ContinueFailure) -> Option<&AliasedTrace> {
     f.display.as_ref().and_then(|d| d.first.alias())
 }
 
@@ -1509,7 +1569,8 @@ impl<'a> States<'a> {
                 if number != rows.0.len() as u64 + 1 {
                     return None;
                 }
-                let variables = if let Some(row) = displayed.next() {
+                let displayed = displayed.next();
+                let variables = if let Some(row) = displayed {
                     let mut text = row.shown.text.clone();
                     if !matches!(row.kind, warpspec_interp::DisplayKind::Formatted)
                         && !text.is_empty()
@@ -1533,6 +1594,7 @@ impl<'a> States<'a> {
                     variables,
                     in_header: false,
                     alone: false,
+                    fault: displayed.and_then(DisplayRow::fault),
                 });
             }
             Some(())

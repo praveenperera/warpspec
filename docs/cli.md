@@ -292,9 +292,9 @@ Compiled checks keep these tests when the tested value is proven comparable with
 
 Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, and liveness violations print the lasso's stem and cycle. Each state prints through the cfg's `ALIAS` when it names one, as TLC prints it.
 
-An ALIAS record replaces the displayed variables for that state. A non-record leaves the variables visible. A caught evaluation error also adds `_ALIASEvalError`. Later states still use the ALIAS. A string field named `_format` controls how the other fields print. An unsupported format stops the check with exit 1 and no answer.
+An ALIAS record replaces the displayed variables for that state. A non-record leaves the variables visible. A caught evaluation error also adds `_ALIASEvalError`. Later states still use the ALIAS. A string field named `_format` controls how the other fields print. A format Java rejects does not change the verdict or the exit code. `warpspec check` shows such a state by its variables and gives the reason before the trace, or in `alias.error` with `--json`. `warpspec tlc` prints the states before it and then TLC's exception, as TLC does. TLC itself exits with the code of that exception on an initial state (75), on a lasso (1), in a simulation (255) and with `-continue`, where `warpspec tlc` keeps the code of the violation it found.
 
-With `--json`, the displayed fields appear in `vars` and `tla`. The original variables stay in `unaliased.vars` and `unaliased.tla`. Read `tla` to distinguish equal sets such as `1..2` and `{1, 2}`. Both have the JSON value `[1, 2]`. The report lists ALIAS warnings with the affected state numbers, except with `--continue`, where only the rows show them.
+With `--json`, the displayed fields appear in `vars` and `tla`. The original variables stay in `unaliased.vars` and `unaliased.tla`. Read `tla` to distinguish equal sets such as `1..2` and `{1, 2}`. Both have the JSON value `[1, 2]`. The report lists ALIAS warnings with the affected state numbers.
 
 The cfg's `POSTCONDITION`s are checked once the search is done. A search that stops on an error also checks them when TLC does: with deadlock checking on, the error came from evaluating `Next` on a state with no successors yet, and TLC goes on to check that state for a deadlock. They read the totals at the error and a `CounterExample` with `console |-> FALSE`. Its `_POSSIBLE` predicates, state predicates and actions the search must witness at least once, are counted as TLC counts them, with TLC's error and exit code 10 for one never witnessed.
 
@@ -415,7 +415,7 @@ The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` an
 
 - the tuple names two or more constants, since TLC keeps the one that comes first in a Java hash set
 - the `VIEW` prints, writes, reads the clock, a file or the search's state, or draws a random value after startup
-- the `VIEW` fails on a state of the counterexample
+- the `VIEW` fails on a violating initial state. On a later state the trace ends there with the error, as in TLC, and the exit code stays the violation's
 - TLC would print an initial state that failed to evaluate
 - it is combined with `-continue`, `-dfid`, `-simulate`, `-generate` or `-dump`, or with both `-difftrace` and an `ALIAS`
 

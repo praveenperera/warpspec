@@ -1,7 +1,7 @@
 //! `warpspec check` for people
 use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
 use crate::dispatch::Path;
-use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
+use crate::report::answer::{Answer, CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
@@ -26,6 +26,7 @@ impl Render for Text<'_> {
         let traced = finished.display == TraceDisplay::Shown
             && (a.alias().is_some() || has_counterexample(a.verdict()) || a.simulation().is_some());
         if let Verdict::Continued(_) = a.verdict() {
+            alias_notices(a);
             self.kinds(finished);
         } else if traced {
             traced_answer(finished);
@@ -81,18 +82,27 @@ impl Render for Text<'_> {
     }
 }
 
+/// What to know of the ALIAS's rows before they are shown
+fn alias_notices(a: &Answer) {
+    let aliased = a.aliased();
+    if let Some(error) = json::alias_error(&aliased) {
+        println!("Error: {error}.");
+    }
+    for warning in json::alias_warnings(&aliased) {
+        println!("Warning: {warning}");
+    }
+}
+
 /// An answer with its counterexample, in TLC's plain wording without its startup messages
 fn traced_answer(finished: &Finished<'_>) {
     let resolved = finished.resolved;
     let a = resolved.answer;
-    for warning in a.alias().map(json::alias_warnings).unwrap_or_default() {
-        println!("Warning: {warning}");
-    }
+    alias_notices(a);
     let plain = tlc::PLAIN;
     // a simulation's error names no initial state, so the state is listed after it
     let mut unnamed = false;
     for item in finished.transcript.items() {
-        match item {
+        match item.told() {
             Item::Print { values, .. } => print(values),
             Item::Message(Message::Failed(failure)) => {
                 pruner(resolved);
@@ -127,11 +137,13 @@ fn traced_answer(finished: &Finished<'_>) {
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
+                | Message::Unwritten { .. }
                 | Message::Walked(_)
                 | Message::Completed
                 | Message::Stack(_)
                 | Message::Outdegree(..),
-            ) => {}
+            )
+            | Item::PastThrow(_) => {}
         }
     }
 }
@@ -161,7 +173,7 @@ impl Text<'_> {
     /// An item of an answer whose counterexample, if any, is one block of text
     fn brief(&self, finished: &Finished<'_>, item: &Item<'_>) {
         let resolved = finished.resolved;
-        match item {
+        match item.told() {
             Item::Print { values, .. } => print(values),
             Item::Message(Message::ComputingInit) => self.depth_first(),
             // what is false beside a temporal property's error is no message of its own
@@ -199,11 +211,13 @@ impl Text<'_> {
                 | Message::LivenessChecked
                 | Message::Found(_)
                 | Message::Unrecovered(_)
+                | Message::Unwritten { .. }
                 | Message::Walked(_)
                 | Message::Completed
                 | Message::Stack(_)
                 | Message::Outdegree(..),
-            ) => {}
+            )
+            | Item::PastThrow(_) => {}
         }
     }
 

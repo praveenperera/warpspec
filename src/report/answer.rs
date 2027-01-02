@@ -94,6 +94,16 @@ impl Answer {
             Self::Finished(r) => r.simulation.as_ref(),
         }
     }
+    /// The rows of every trace the report shows: the answer's, or one for each failure a search
+    /// went on from
+    pub(crate) fn aliased(&self) -> Vec<&warpspec_interp::AliasedTrace> {
+        let mut aliased: Vec<_> = self.alias().into_iter().collect();
+        if let Verdict::Continued(failures) = self.verdict() {
+            aliased.extend(failures.iter().filter_map(super::transcript::shown_by));
+        }
+        aliased
+    }
+
     pub(crate) fn alias(&self) -> Option<&warpspec_interp::AliasedTrace> {
         match self {
             Self::Settled(_) => None,

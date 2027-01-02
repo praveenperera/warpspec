@@ -21,7 +21,7 @@ use warpspec_abi::wire::{StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
     EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
-    PostconditionHeld, PostconditionOutcome, SpecLoc, Stats, TableauError,
+    PostconditionHeld, PostconditionOutcome, RowFault, SpecLoc, Stats, TableauError,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
@@ -318,6 +318,21 @@ impl Stream {
         }
     }
 
+    /// The exception that ends TLC's trace at the state `fault` is about
+    fn threw(self, fault: &RowFault) {
+        match fault {
+            RowFault::Format { thrown, .. } => self.unexpected(thrown.class, 1000, thrown),
+            RowFault::View(error) => {
+                let class = match error.class().tlc_exception() {
+                    Some(TlcException::Runtime) | None => "java.lang.RuntimeException",
+                    Some(e @ (TlcException::Eval | TlcException::Fingerprint)) => e.java_class(),
+                };
+                self.unexpected(class, fault_code(error), error);
+            }
+            RowFault::Unreproduced { .. } => {}
+        }
+    }
+
     pub(super) fn unresolved(self, unresolved: &Unresolved) {
         let Unresolved {
             message,
@@ -352,6 +367,7 @@ impl Stream {
             variables,
             in_header: _,
             alone,
+            fault: _,
         } = row;
         match source {
             _ if *alone => self.emit(2216, 4, format_args!(":\n{variables}")),
@@ -798,6 +814,7 @@ impl Tlc<'_> {
                     self.warning(2257, "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
                 }
             }
+            Item::PastThrow(_) => {}
             Item::InitDone(count) if dfid => s.dfid_init(*count),
             Item::InitDone(count) => s.init(*count),
             Item::Deepening(level) => s.deepening(level),
@@ -841,6 +858,17 @@ impl Tlc<'_> {
             // TLC lists every failure where it met it
             Message::Found(_) => {}
             Message::Unrecovered(error) => s.unrecovered(*error),
+            Message::Unwritten {
+                number,
+                fault: RowFault::Unreproduced { format, why },
+            } => self.warning(
+                1000,
+                format_args!(
+                    "State {number} prints its variables, as the ALIAS's _format {format} is not \
+                     reproduced: {why}."
+                ),
+            ),
+            Message::Unwritten { fault, .. } => s.threw(fault),
             Message::Unresolved(unresolved) => s.unresolved(unresolved),
             Message::Walked(walked) => s.walked(walked),
             Message::Completed => s.emit(

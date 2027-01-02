@@ -10,7 +10,7 @@ use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::trace_recovery::{RecoveryFailureKind, RecoveryPhase, TraceRecoveryOutcome};
 use warpspec_interp::{
     AliasedTrace, DisplayKind, InitReported, PostconditionHeld, Postconditions, PrintPhase,
-    PropertyKind, Trace, Verdict,
+    PropertyKind, RowFault, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -84,8 +84,13 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
     if let Some(post) = checks(a.post(), transcript.prints_in(PrintPhase::Checks)) {
         out["postcondition"] = post;
     }
-    if let Some(alias) = a.alias() {
-        out["alias"] = json!({"name":alias.name,"error":null,"warnings":alias_warnings(alias)});
+    let aliased = a.aliased();
+    if let Some(alias) = aliased.first() {
+        out["alias"] = json!({
+            "name": alias.name,
+            "error": alias_error(&aliased),
+            "warnings": alias_warnings(&aliased),
+        });
     }
     let v = a.verdict();
     if let Some(s) = &resolved.stats {
@@ -211,8 +216,57 @@ pub(in crate::report) fn rebuild_error(trace: &Trace) -> Option<&'static str> {
     }
 }
 
+/// The states shown by their variables because TLC's printer threw on what shows them, or
+/// because its text is not reproduced, and why
+pub(super) fn alias_error(aliased: &[&AliasedTrace]) -> Option<String> {
+    let mut errors: Vec<_> = aliased.iter().filter_map(|a| trace_error(a)).collect();
+    errors.dedup();
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+fn trace_error(alias: &AliasedTrace) -> Option<String> {
+    let faulty = || (alias.rows.iter().enumerate()).filter_map(|(i, row)| Some((i, row.fault()?)));
+    let mut causes: Vec<&RowFault> = Vec::new();
+    for (_, fault) in faulty() {
+        if !causes.contains(&fault) {
+            causes.push(fault);
+        }
+    }
+    let causes = causes.into_iter().map(|cause| {
+        let why = match cause {
+            RowFault::Format { format, thrown } => format!(
+                "the ALIAS's _format {format} makes Java throw {}: {thrown}",
+                thrown.class
+            ),
+            RowFault::View(error) => format!("the VIEW raises an error: {error}"),
+            RowFault::Unreproduced { format, why } => {
+                format!("the ALIAS's _format {format} is not reproduced: {why}")
+            }
+        };
+        let states: Vec<_> = faulty()
+            .filter(|(_, fault)| *fault == cause)
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+        match &states[..] {
+            [state] => format!("{why}; on state {state}, that state prints its variables"),
+            states => format!(
+                "{why}; on states {}, those states print their variables",
+                states.join(", ")
+            ),
+        }
+    });
+    let causes: Vec<_> = causes.collect();
+    (!causes.is_empty()).then(|| format!("ALIAS {}: {}", alias.name, causes.join("; ")))
+}
+
 /// The states whose ALIAS TLC shows as their variables
-pub(super) fn alias_warnings(alias: &AliasedTrace) -> Vec<String> {
+pub(super) fn alias_warnings(aliased: &[&AliasedTrace]) -> Vec<String> {
+    let mut warnings: Vec<_> = aliased.iter().flat_map(|a| trace_warnings(a)).collect();
+    warnings.dedup();
+    warnings
+}
+
+fn trace_warnings(alias: &AliasedTrace) -> Vec<String> {
     let reasons = [
         (DisplayKind::NonRecord, "is no record"),
         (DisplayKind::EvalError, "raised an evaluation error"),

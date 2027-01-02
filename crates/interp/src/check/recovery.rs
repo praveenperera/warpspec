@@ -12,8 +12,8 @@ use std::rc::Rc;
 
 use warpspec_abi::check_order::{CheckMode, KeepCallStack, ReplayRule};
 use warpspec_abi::finalization::{
-    self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, SearchCounts, WalkEnd, Witness,
-    WitnessPlan, WorkerFailure,
+    self, CheckEnd, FiniteEnd, FiniteTrace, InitialFailure, PrinterFailure, SearchCounts, WalkEnd,
+    Witness, WitnessPlan, WorkerFailure,
 };
 use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
@@ -476,9 +476,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // where no action gives the last step again, TLC's printer has no state to show,
                 // but the search's own path is still the counterexample
                 let interrupted = match &printed {
-                    finalization::DisplayEnd::Interrupted(_, failure) => {
-                        failure.kind() != tr::RecoveryFailureKind::NullSuccessor
-                    }
+                    finalization::DisplayEnd::Interrupted(_, failure) => match failure {
+                        PrinterFailure::Recovery { kind, .. } => {
+                            *kind != tr::RecoveryFailureKind::NullSuccessor
+                        }
+                        PrinterFailure::Row { .. } => false,
+                    },
                     finalization::DisplayEnd::Complete(_) | finalization::DisplayEnd::Exited(_) => {
                         false
                     }

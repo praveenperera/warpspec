@@ -874,6 +874,23 @@ impl RecoveryPlan {
         self.requirements.takes(phase)
     }
 
+    /// The evidence of a pass over the states TLC's printer recovers, which ended early because
+    /// the printer threw on a state it had recovered: nothing it recovers failed
+    pub const fn printed_pass(&self) -> PassEvidence {
+        const fn clean(taken: bool) -> StepEvidence {
+            if taken {
+                StepEvidence::Clean
+            } else {
+                StepEvidence::NotRequired
+            }
+        }
+        PassEvidence {
+            prefix: clean(self.evidence_required(RecoveryPhase::PrefixRecovery)),
+            last_state: clean(self.evidence_required(RecoveryPhase::LastStateRecovery)),
+            final_step: clean(self.evidence_required(RecoveryPhase::FinalActionRebuild)),
+        }
+    }
+
     /// The failure after exhausting every action without finding the held successor
     ///
     /// TLCTrace passes a missing successor of an initial state to the printer, which

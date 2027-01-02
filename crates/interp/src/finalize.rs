@@ -23,6 +23,7 @@ use warpspec_abi::finalization::{
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
 use warpspec_sema::hir::{Expr, OpId};
 use warpspec_sema::plan::CfgOp;
+use warpspec_tlc_value::formats::FormatException;
 use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
 
@@ -35,7 +36,7 @@ use crate::check::{
 use crate::diag::{
     ContinueFailure, ContinueKind, RepeatedDisplay, RepeatedViolation, TraceDump, TraceFormat,
 };
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
 use crate::fingerprint::{view_uses, view_value};
@@ -58,7 +59,7 @@ pub struct DisplayRow {
 }
 
 /// How TLC obtained a displayed row
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplayKind {
     /// A state the printer shows without evaluating ALIAS
     Raw,
@@ -70,6 +71,52 @@ pub enum DisplayKind {
     Record,
     /// A record whose format controls line endings
     Formatted,
+    /// The state itself, in place of a row that has no text
+    Unwritten(RowFault),
+}
+
+/// Why a row TLC's printer came to has no text, which changes nothing of the verdict the trace
+/// is for
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowFault {
+    /// Java threw as it formatted a record by its `_format`, written here as a TLA+ value
+    Format {
+        format: String,
+        thrown: FormatException,
+    },
+    /// The VIEW that `-view` shows the state by raised
+    View(TlcError),
+    /// TLC prints the record by its `_format`, in a text that is not reproduced
+    Unreproduced { format: String, why: String },
+}
+
+impl RowFault {
+    /// Whether TLC's printer throws on the row and so ends the trace there
+    pub fn throws(&self) -> bool {
+        match self {
+            Self::Format { .. } | Self::View(_) => true,
+            Self::Unreproduced { .. } => false,
+        }
+    }
+}
+
+impl DisplayRow {
+    /// Why the row shows the state's variables in place of what TLC's printer came to
+    pub fn fault(&self) -> Option<&RowFault> {
+        match &self.kind {
+            DisplayKind::Unwritten(fault) => Some(fault),
+            DisplayKind::Raw
+            | DisplayKind::NonRecord
+            | DisplayKind::EvalError
+            | DisplayKind::Record
+            | DisplayKind::Formatted => None,
+        }
+    }
+
+    /// Whether TLC's printer throws on the row
+    fn throws(&self) -> bool {
+        self.fault().is_some_and(RowFault::throws)
+    }
 }
 
 /// Whether TLC's printer shows a trace's last state whole under `-difftrace`, as its
@@ -338,6 +385,7 @@ impl Transcript {
             | OutputEvent::Behavior
             | OutputEvent::Row
             | OutputEvent::Interrupted
+            | OutputEvent::Threw
             | OutputEvent::Checking
             | OutputEvent::Checked => None,
         })
@@ -613,16 +661,36 @@ impl Finalizers {
         match value {
             WitnessValue::Row(AliasRow::Shown(fields)) => {
                 let fields = fields_in_tlc_order(fields).cloned().collect::<Vec<_>>();
-                show_record(m.prog, m.budget(), &fields)
+                match show_record(m.prog, m.budget(), &fields)? {
+                    Ok(row) => Ok(row),
+                    Err(fault) => unwritten_row(m, state, fault),
+                }
             }
-            WitnessValue::NonRecord => Ok(DisplayRow {
-                kind: DisplayKind::NonRecord,
-                ..state_row(m, state)?
-            }),
-            WitnessValue::Row(AliasRow::EvalError(message)) => Ok(DisplayRow {
-                kind: DisplayKind::EvalError,
-                ..show_record(m.prog, m.budget(), &eval_error_fields(m, state, message)?)?
-            }),
+            WitnessValue::NonRecord => {
+                let row = state_row(m, state)?;
+                Ok(match row.kind {
+                    DisplayKind::Unwritten(_) => row,
+                    DisplayKind::Raw
+                    | DisplayKind::NonRecord
+                    | DisplayKind::EvalError
+                    | DisplayKind::Record
+                    | DisplayKind::Formatted => DisplayRow {
+                        kind: DisplayKind::NonRecord,
+                        ..row
+                    },
+                })
+            }
+            WitnessValue::Row(AliasRow::EvalError(message)) => {
+                // the state's variables name no `_format`, unless one is called so
+                let fields = eval_error_fields(m, state, message)?;
+                match show_record(m.prog, m.budget(), &fields)? {
+                    Ok(row) => Ok(DisplayRow {
+                        kind: DisplayKind::EvalError,
+                        ..row
+                    }),
+                    Err(fault) => unwritten_row(m, state, fault),
+                }
+            }
             WitnessValue::LookupRaised => Err(Fault::unsupported(
                 "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
                  message the interpreter does not know",
@@ -865,19 +933,6 @@ impl DumpedTrace {
     }
 }
 
-/// What a VIEW that failed with `f` on a state `-view` prints stops the check with. An internal
-/// fault stays one, never an input this declines
-fn view_fault(view: &str, f: Fault) -> Fault {
-    if matches!(f, Fault::Internal(_)) || f.is_refusal() {
-        return f;
-    }
-    // TLC stops its trace at this state with a general error
-    Fault::unsupported(format!(
-        "-view with the VIEW {view} failing on a state it prints: {}",
-        f.message()
-    ))
-}
-
 /// Refuses `-view` with a VIEW that may give or do something else each time TLC evaluates it to
 /// print a state. Startup has run, so a definition TLC computed there is the value it holds
 pub(crate) fn admit_view(m: &Machine<'_>) -> Result<(), Stop> {
@@ -904,7 +959,13 @@ fn state_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
         |why: String| Fault::unsupported(format!("-view with the VIEW {} {why}", trace.name));
     let drawn = || (m.rng_state(), m.random.enumerable.get());
     let before = drawn();
-    let value = view_value(m, state).map_err(|f| view_fault(&trace.name, f))?;
+    let value = match view_value(m, state) {
+        Ok(value) => value,
+        Err(f) => match TlcError::of(&f) {
+            Some(error) => return unwritten_row(m, state, RowFault::View(error)),
+            None => return Err(f),
+        },
+    };
     let Some(value) = value else {
         return raw_row(m, state);
     };
@@ -972,6 +1033,14 @@ fn changed_row(m: &Machine<'_>, before: &List<Value>, state: &List<Value>) -> R<
     Ok(DisplayRow {
         kind: DisplayKind::Formatted,
         shown: ShownState::text(text),
+    })
+}
+
+/// The row of a state shown by its variables because of `fault`
+fn unwritten_row(m: &Machine<'_>, state: &List<Value>, fault: RowFault) -> R<DisplayRow> {
+    Ok(DisplayRow {
+        kind: DisplayKind::Unwritten(fault),
+        ..raw_row(m, state)?
     })
 }
 
@@ -1210,6 +1279,36 @@ impl Finalizers {
         }
     }
 
+    /// The row a report shows for a state past the one TLC's printer threw on, for which TLC
+    /// evaluates nothing: by the ALIAS where evaluating it leaves no trace of itself, and by the
+    /// state's variables otherwise
+    fn row_past(
+        &self,
+        m: &Machine<'_>,
+        request: ShowRequest<'_>,
+        states: &[List<Value>],
+        counts: SearchCounts,
+    ) -> R<DisplayRow> {
+        let k = request.state();
+        let quiet = match &self.alias {
+            Some(cfg) => cfg.op().is_none_or(|op| {
+                let uses = Analysis::after_startup(m.prog).op(op);
+                !uses.without(Uses::PRINTS).observable()
+            }),
+            None => true,
+        };
+        if !quiet {
+            return raw_row(m, &states[k]);
+        }
+        let before = m.output.prints.len();
+        let row = self.row(m, request, states, counts, WholeLast::Yes);
+        m.output.prints.split_off(before);
+        match row {
+            Err(f) if !matches!(f, Fault::Internal(_)) => raw_row(m, &states[k]),
+            row => row,
+        }
+    }
+
     /// What the POSTCONDITIONs did where TLC runs none: nothing, or nothing for a cfg naming any
     pub(crate) fn not_run(&self) -> Postconditions {
         if self.has_cfg_checks() {
@@ -1320,23 +1419,40 @@ impl Finalizers {
             Some(request) => self.row(m, request, states, counts, WholeLast::Yes)?,
             None => raw_row(m, state)?,
         };
+        if self.view && self.alias.is_none() && row.throws() {
+            return Err(Fault::unsupported(format!(
+                "-view with the VIEW {} failing on an initial state, where TLC reports the VIEW's \
+                 error in place of the state's",
+                m.prog.view_trace.as_ref().map_or("", |v| &v.name)
+            )));
+        }
+        let threw = row.throws();
         let (row, witness) = show.shown(row);
         // TLC shows the state inside its error, after the ALIAS printed
         self.emit(m, OutputEvent::Header);
+        if threw {
+            self.emit(m, OutputEvent::Threw);
+        }
         self.emit(m, OutputEvent::Row);
         let trace = (states, TraceSteps::INITIAL);
         self.after_witness(m, Some(Rows(vec![row])), witness, trace, counts)
     }
 
-    /// The header and rows TLC's liveness printer prints once it has evaluated every row
-    fn print_rows(&self, m: &Machine<'_>, rows: usize, safety: bool) {
+    /// The header and rows TLC's liveness printer prints once it has evaluated every row, and
+    /// whether Java threw as it wrote one
+    fn print_rows(&self, m: &Machine<'_>, rows: &Rows, safety: bool) -> bool {
         self.emit(m, OutputEvent::Header);
         if safety {
             self.emit(m, OutputEvent::Behavior);
         }
-        for _ in 0..rows {
+        let threw = rows.0.iter().position(DisplayRow::throws);
+        for k in 0..rows.0.len() {
+            if threw == Some(k) {
+                self.emit(m, OutputEvent::Threw);
+            }
             self.emit(m, OutputEvent::Row);
         }
+        threw.is_some()
     }
 
     /// The witness ALIAS on each state of the worker's counterexample over `states`
@@ -1495,7 +1611,11 @@ impl Finalizers {
                 // TLC names the property before it prints its error and the rows
                 LassoNext::Name(n) => {
                     recovery.name(n.safety_prefix())?;
-                    f.print_rows(m, states.len(), n.safety_prefix());
+                    if f.print_rows(m, n.rows(), n.safety_prefix()) {
+                        let (rows, witness) = n.threw();
+                        let trace = (walk.states(), steps);
+                        return f.after_witness(m, Some(rows), witness, trace, counts);
+                    }
                     n.named()
                 }
                 // and recovers the closing step once it printed them, before "Back to state"
@@ -1564,6 +1684,8 @@ pub(crate) struct Printer<'f, 'p> {
     behavior_emitted: Cell<bool>,
     /// The prints and register writes its rows made, which are not the walk's effects
     made: Cell<(usize, u64)>,
+    /// Whether the printer threw on a row, after which TLC recovers no more states for it
+    threw: Cell<bool>,
 }
 
 enum PrinterAt<'p> {
@@ -1592,6 +1714,7 @@ impl<'f, 'p> Printer<'f, 'p> {
             at: None,
             behavior_emitted: Cell::new(false),
             made: Cell::new((0, 0)),
+            threw: Cell::new(false),
         };
         printer.at = Some(printer.advance(m, display)?);
         Ok(printer)
@@ -1606,6 +1729,14 @@ impl<'f, 'p> Printer<'f, 'p> {
                     if !self.behavior_emitted.replace(true) {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
+                    if !pending.printed() {
+                        let request = pending.request();
+                        let row =
+                            (self.finalizers).row_past(m, request, self.states, self.counts)?;
+                        self.finalizers.emit(m, OutputEvent::Row);
+                        display = pending.shown(row);
+                        continue;
+                    }
                     let before = (m.output.prints.len(), m.registers.writes.get());
                     let row = self.finalizers.row(
                         m,
@@ -1619,7 +1750,13 @@ impl<'f, 'p> Printer<'f, 'p> {
                         prints + m.output.prints.len() - before.0,
                         writes + (m.registers.writes.get() - before.1),
                     ));
-                    display = pending.shown(row);
+                    display = if row.throws() {
+                        self.threw.set(true);
+                        self.finalizers.emit(m, OutputEvent::Threw);
+                        pending.threw(row)
+                    } else {
+                        pending.shown(row)
+                    };
                     self.finalizers.emit(m, OutputEvent::Row);
                 }
                 DisplayNext::Raw(pending) => {
@@ -1627,7 +1764,13 @@ impl<'f, 'p> Printer<'f, 'p> {
                         self.finalizers.emit(m, OutputEvent::Behavior);
                     }
                     let row = state_row(m, &self.states[0])?;
-                    display = pending.shown(row);
+                    display = if row.throws() {
+                        self.threw.set(true);
+                        self.finalizers.emit(m, OutputEvent::Threw);
+                        pending.threw(row)
+                    } else {
+                        pending.shown(row)
+                    };
                     self.finalizers.emit(m, OutputEvent::Row);
                 }
                 DisplayNext::Done(end) => return Ok(PrinterAt::Ended(end)),
@@ -1638,6 +1781,11 @@ impl<'f, 'p> Printer<'f, 'p> {
     /// The prints and register writes the rows shown so far made
     pub(crate) fn made(&self) -> (usize, u64) {
         self.made.get()
+    }
+
+    /// Whether the printer threw on a row, so that the walk it waits on ends there
+    pub(crate) fn threw(&self) -> bool {
+        self.threw.get()
     }
 
     /// The walk recovered the state at `k`, and every state before it
@@ -1956,6 +2104,7 @@ pub(crate) fn finish_walk(
     let started = walk.stats.initial.is_some();
     let failed = !matches!(walk.verdict, Verdict::Passed);
     let mut rows = None;
+    let mut threw = false;
     if failed {
         f.emit(m, OutputEvent::Header);
         if started
@@ -1969,8 +2118,15 @@ pub(crate) fn finish_walk(
         }
         for k in 0..states.len() {
             if let Some(rows) = &mut rows {
-                let row = f.simulated(k, states, |r| f.row(m, r, states, counts, WholeLast::Yes));
-                rows.push(row.map_err(stop)?);
+                let row = f.simulated(k, states, |r| match threw {
+                    false => f.row(m, r, states, counts, WholeLast::Yes),
+                    true => f.row_past(m, r, states, counts),
+                });
+                let row = row.map_err(stop)?;
+                if row.throws() && !std::mem::replace(&mut threw, true) {
+                    f.emit(m, OutputEvent::Threw);
+                }
+                rows.push(row);
             }
             f.emit(m, OutputEvent::Row);
         }
@@ -1980,6 +2136,14 @@ pub(crate) fn finish_walk(
         rows: rows.0,
     });
     let end = verdict_end(&walk.verdict);
+    // the exception ends the simulation, which then records no counterexample
+    if threw {
+        return Ok(Finalized {
+            alias,
+            transcript: f.transcript(m),
+            ..Finalized::nothing(f.not_run())
+        });
+    }
     let counterexample = match started {
         true => f.simulated_counterexample(m, &walk.walked, end, counts),
         false => Ok(Counterexample::Empty),
@@ -2065,28 +2229,5 @@ impl Finalizers {
                 Counterexample::States(steps.behavior(records(m, &lasso.states)?)?)
             }
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::view_fault;
-    use crate::error::Fault;
-
-    /// A VIEW's TLC error is declined, while an internal fault and a refusal keep their class
-    #[test]
-    fn a_view_that_fails_on_a_printed_state_keeps_internal_faults() {
-        assert_eq!(
-            view_fault("V", Fault::Internal("broken".into())),
-            Fault::Internal("broken".into())
-        );
-        assert_eq!(
-            view_fault("V", Fault::unsupported("a lazy value")),
-            Fault::unsupported("a lazy value")
-        );
-        assert_eq!(
-            view_fault("V", Fault::Eval("no value".into())),
-            Fault::unsupported("-view with the VIEW V failing on a state it prints: no value")
-        );
     }
 }

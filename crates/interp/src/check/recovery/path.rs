@@ -151,6 +151,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 evidence.prefix = StepEvidence::Clean;
                 if let Some(p) = printer.as_deref_mut() {
                     p.reached(m, 0)?;
+                    if p.threw() {
+                        return Ok(plan.printed_pass());
+                    }
                 }
             } else {
                 evidence.prefix =
@@ -355,6 +358,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             *step = StepEvidence::Clean;
             if let Some(p) = printer.as_deref_mut() {
                 p.reached(m, j + 1)?;
+                if p.threw() {
+                    return Ok(plan.printed_pass());
+                }
             }
         }
         Ok(evidence)

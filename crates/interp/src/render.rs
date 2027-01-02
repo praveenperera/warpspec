@@ -1,12 +1,13 @@
 //! A trace row keeps TLC's text and the corresponding JSON from the same concrete values
 
 use serde_json::{Map, Value as Json, json};
-use warpspec_tlc_value::formats::java_format;
+use warpspec_tlc_value::cast_message;
+use warpspec_tlc_value::formats::{FormatException, FormatFailure, format_strings};
 use warpspec_value::kind::value_vec_limit;
 
 use crate::check::Trace;
 use crate::error::{Fault, R};
-use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow};
+use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow, RowFault};
 use crate::load::Program;
 use crate::value::{Atom, Budget, Lazy, Value, lazy_len};
 
@@ -86,12 +87,9 @@ pub(crate) fn show_state<'v>(
     s: impl ExactSizeIterator<Item = Option<&'v Value>>,
 ) -> R<(String, Json, Json)> {
     check_width(prog, s.len())?;
-    let shown = render(
-        prog,
-        b,
-        prog.hir.vars.iter().map(String::as_str).zip(s),
-        None,
-    )?;
+    let fields = prog.hir.vars.iter().map(String::as_str).zip(s);
+    let shown = render(prog, b, fields, None)?
+        .map_err(|_| Fault::Internal("a state formatted by a _format".into()))?;
     Ok((shown.text, shown.vars, shown.tla))
 }
 
@@ -145,38 +143,44 @@ impl Trace {
     }
 }
 
-/// A record in TLC field order, with the optional format applied only to the printed fields
+/// The field of an ALIAS's record that formats the others
+const FORMAT: &str = "_format";
+
+/// A record in TLC field order, with the optional format applied only to the printed fields, or
+/// why that format gives no text
 pub(crate) fn show_record(
     prog: &Program,
     b: Budget<'_>,
     fields: &[(Atom, Value)],
-) -> R<DisplayRow> {
-    let format = fields.iter().find(|(k, _)| k.as_str() == "_format");
+) -> R<Result<DisplayRow, RowFault>> {
+    let format = fields.iter().find(|(k, _)| k.as_str() == FORMAT);
     let template = match format {
         None => None,
-        Some((_, Value::Str(s))) => Some(s.as_str()),
-        Some(_) => return Err(Fault::unsupported("ALIAS _format is not a string")),
+        Some((_, v @ Value::Str(s))) => Some((s.as_str(), v)),
+        Some((_, v)) => {
+            return Ok(Err(RowFault::Format {
+                format: shown_value(prog, v),
+                thrown: FormatException {
+                    class: "java.lang.ClassCastException",
+                    message: cast_message(v, "StringValue"),
+                },
+            }));
+        }
     };
-    let fields = fields
-        .iter()
-        .filter(|(k, _)| k.as_str() != "_format")
-        .map(|(k, v)| (k.as_str(), Some(v)));
-    Ok(DisplayRow {
-        kind: if template.is_some() {
-            DisplayKind::Formatted
-        } else {
-            DisplayKind::Record
-        },
-        shown: render(prog, b, fields, template)?,
-    })
+    let fields = fields.iter().map(|(k, v)| (k.as_str(), Some(v)));
+    let kind = match template {
+        Some(_) => DisplayKind::Formatted,
+        None => DisplayKind::Record,
+    };
+    Ok(render(prog, b, fields, template)?.map(|shown| DisplayRow { kind, shown }))
 }
 
 fn render<'a, 'v>(
     prog: &Program,
     b: Budget<'_>,
     fields: impl Iterator<Item = (&'a str, Option<&'v Value>)>,
-    template: Option<&str>,
-) -> R<ShownState> {
+    template: Option<(&str, &Value)>,
+) -> R<Result<ShownState, RowFault>> {
     let mut vars = Map::new();
     let mut tla = Map::new();
     let mut text = String::new();
@@ -202,11 +206,25 @@ fn render<'a, 'v>(
             }
             None => ("null".into(), Json::Null),
         };
-        if let Some(template) = template {
-            let line = java_format(template, &[name.to_owned(), shown.clone()]).map_err(|_| {
-                Fault::unsupported(format!("unsupported ALIAS _format {template:?}"))
-            })?;
-            text.push_str(&line);
+        if let Some((template, format)) = template {
+            // the format shows every other field
+            if name == FORMAT {
+                vars.insert(name.to_owned(), json);
+                tla.insert(name.to_owned(), Json::String(shown));
+                continue;
+            }
+            let format = || format.to_string();
+            match format_strings(template, &[name.to_owned(), shown.clone()]) {
+                Ok(line) => text.push_str(&line),
+                Err(FormatFailure::Thrown(thrown)) => {
+                    let format = format();
+                    return Ok(Err(RowFault::Format { format, thrown }));
+                }
+                Err(FormatFailure::Unwritten(why)) => {
+                    let format = format();
+                    return Ok(Err(RowFault::Unreproduced { format, why }));
+                }
+            }
         } else {
             if !vars.is_empty() {
                 text.push('\n');
@@ -221,9 +239,9 @@ fn render<'a, 'v>(
         vars.insert(name.to_owned(), json);
         tla.insert(name.to_owned(), Json::String(shown));
     }
-    Ok(ShownState {
+    Ok(Ok(ShownState {
         text,
         vars: Json::Object(vars),
         tla: Json::Object(tla),
-    })
+    }))
 }

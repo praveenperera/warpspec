@@ -396,19 +396,247 @@ fn alias_reads_distinct_after_search() {
     }
 }
 
-/// TLC's formatter throws before the first row. A stopped run publishes no partial answer
+/// A `_format` Java rejects, which stops TLC's trace, prints each state's variables and says
+/// why, without padding a field to an absurd width
 #[test]
-fn invalid_alias_format_stops_before_output() {
-    for alias in ["ZeroWidth", "HugeWidth"] {
-        let out = run(&["check", SHAPES, &shapes(alias), "--cpu", "--json"]);
+fn a_format_java_rejects_prints_the_variables() {
+    for (alias, spec) in [
+        ("ZeroWidth", "\"%0s\""),
+        ("HugeWidth", "\"%18446744073709551615s\""),
+    ] {
+        let out = check(&["check", SHAPES, &shapes(alias), "--cpu", "--json"]);
+        assert_eq!(out.status.code(), Some(12));
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{v}");
-        assert_eq!(v["result"], "stopped");
-        assert_eq!(v["error"]["reason"], "unsupported");
-        assert_eq!(v["prints"], serde_json::json!([]));
-        for k in ["trace", "alias", "stats", "violation"] {
-            assert!(v[k].is_null(), "{v}");
+        assert_eq!(v["violation"]["property"], "Small");
+        assert_eq!(counts(&v), (3, 3, 3));
+        let e = v["alias"]["error"].as_str().expect("an error");
+        assert!(
+            e.starts_with(&format!("ALIAS {alias}: the ALIAS's _format {spec}"))
+                && e.ends_with("on states 1, 2, 3, those states print their variables"),
+            "{e}"
+        );
+        for (x, row) in v["trace"].as_array().expect("a trace").iter().enumerate() {
+            assert_eq!(row["vars"], serde_json::json!({"mv": "Nat", "x": x}));
+            assert_eq!(row["unaliased"]["vars"], row["vars"]);
         }
+        let text = stdout(&check(&["check", SHAPES, &shapes(alias), "--cpu"]));
+        assert!(text.contains(&format!("Error: {e}.\n")), "{text}");
+        assert!(text.contains("\nState 3: <Next>\n/\\ x = 2\n"), "{text}");
+    }
+}
+
+/// TLC's exception where Java throws as its trace printer writes a state
+fn thrown(class: &str, message: &str) -> String {
+    format!(
+        "Error: TLC threw an unexpected exception.\nThis was probably caused by an error in the \
+         spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe \
+         exception was a java.{class}\n: {message}\n"
+    )
+}
+
+/// What a `tlc` run of `AliasThrows` with the cfg `cfg` exits with and says from its first
+/// error on, without the fingerprint and time lines, by each CPU engine
+fn throws(cfg: &str, options: &[&str]) -> [(&'static str, Option<i32>, String); 3] {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("AliasThrows.cfg");
+    std::fs::write(&path, cfg).expect("the cfg");
+    let path = path.to_str().expect("utf-8 path");
+    ["interp", "jit", "auto"].map(|backend| {
+        let mut args = vec!["tlc", "-workers", "1", "-noTE", "--cpu-backend", backend];
+        args.extend(options);
+        args.extend(["-config", path, "tests/specs/AliasThrows"]);
+        let out = run(&args);
+        let text = stdout(&out);
+        let from = text.find("Error: ").unwrap_or(text.len());
+        let said = text[from..]
+            .lines()
+            .take_while(|l| !l.starts_with("Finished in "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        (backend, out.status.code(), said)
+    })
+}
+
+/// Java throws as TLC writes a later state by its `_format`: TLC shows the states before it and
+/// the exception under the verdict's exit code, then runs the POSTCONDITIONs (TLC 2026.11.28)
+#[test]
+fn a_format_java_rejects_ends_tlcs_trace() {
+    let flag = thrown(
+        "util.FormatFlagsConversionMismatchException",
+        "Conversion = s, Flags = 0",
+    );
+    let cast = thrown(
+        "lang.ClassCastException",
+        "class tlc2.value.impl.IntValue cannot be cast to class tlc2.value.impl.StringValue \
+         (tlc2.value.impl.IntValue and tlc2.value.impl.StringValue are in unnamed module of \
+         loader 'app')",
+    );
+    let conversion = thrown(
+        "util.IllegalFormatConversionException",
+        "d != java.lang.String",
+    );
+    let behavior = "Error: The behavior up to this point is:\n";
+    let first = "State 1: <Initial predicate>\nx=0\n\n";
+    let small = format!("Error: Invariant Small is violated.\n{behavior}");
+    let raised = format!(
+        "Error: Evaluating invariant Raises failed.\nThe first argument of Assert evaluated to \
+         FALSE; the second argument was:\n\"raised\"\n{behavior}{first}{flag}"
+    );
+    // the POSTCONDITION's counterexample evaluates the ALIAS on every state again
+    let counterexample = "<<\"alias\", 0>>\n<<\"alias\", 1>>\n<<\"alias\", 2>>\n";
+    let next = "INIT Init\nNEXT Next\n";
+    let stop = "INIT Init\nNEXT Stop\n";
+    for (cfg, code, said) in [
+        (
+            format!("{next}INVARIANT Small\nALIAS Later\n"),
+            12,
+            format!("{small}{first}{flag}"),
+        ),
+        (
+            format!("{next}INVARIANT Small\nALIAS Number\n"),
+            12,
+            format!("{small}{first}{cast}"),
+        ),
+        (
+            format!("{next}INVARIANT Small\nALIAS Printing\nPOSTCONDITION Post\n"),
+            12,
+            format!("{small}<<\"alias\", 0>>\n{conversion}{counterexample}"),
+        ),
+        (
+            format!("{next}INVARIANT Small\nALIAS Later\nPOSTCONDITION PostFalse\n"),
+            12,
+            format!("{small}{first}{flag}Error: Postcondition PostFalse at "),
+        ),
+        (
+            format!("{stop}ALIAS Later\n"),
+            11,
+            format!("Error: Deadlock reached.\n{behavior}{first}{flag}"),
+        ),
+        (format!("{next}INVARIANT Raises\nALIAS Later\n"), 76, raised),
+    ] {
+        for (backend, exit, text) in throws(&cfg, &[]) {
+            assert_eq!(exit, Some(code), "{backend} {cfg}: {text}");
+            assert!(text.starts_with(&said), "{backend} {cfg}: {text}");
+            assert!(!text.contains("State 2:"), "{backend} {cfg}: {text}");
+            assert!(
+                text.contains("3 states generated, 3 distinct states found, "),
+                "{backend} {cfg}: {text}"
+            );
+        }
+    }
+}
+
+/// The exit code of a trace TLC cannot finish printing stays the verdict's where TLC gives its
+/// own formatter's exception one: on an initial state (TLC exits 75), on a lasso (1) and in a
+/// simulation (255). The text ends with TLC's exception
+#[test]
+fn a_format_java_rejects_keeps_the_verdict() {
+    let flag = thrown(
+        "util.FormatFlagsConversionMismatchException",
+        "Conversion = s, Flags = 0",
+    );
+    let conversion = thrown(
+        "util.IllegalFormatConversionException",
+        "d != java.lang.String",
+    );
+    let first = "State 1: <Initial predicate>\nx=0\n\n";
+    for (cfg, options, code, said) in [
+        (
+            "INIT Init\nNEXT Next\nINVARIANT Start\nALIAS Printing\n",
+            &[][..],
+            12,
+            format!(
+                "Error: Invariant Start is violated by the initial state:\nx = 0\n\n{conversion}"
+            ),
+        ),
+        (
+            "SPECIFICATION Fair\nPROPERTY Far\nALIAS Later\n",
+            &[],
+            13,
+            format!(
+                "Error: Temporal property Far was violated.\n\nError: The following behavior \
+                 constitutes a counter-example:\n\n{first}{flag}"
+            ),
+        ),
+        (
+            "INIT Init\nNEXT Next\nINVARIANT Small\nALIAS Later\n",
+            &["-simulate", "num=1", "-depth", "4", "-seed", "1"],
+            12,
+            format!(
+                "Error: Invariant Small is violated.\nError: The behavior up to this point \
+                 is:\n{}{flag}",
+                first.replace(
+                    "Initial predicate",
+                    "Init line 8, col 9 to line 8, col 13 of module AliasThrows"
+                )
+            ),
+        ),
+    ] {
+        for (backend, exit, text) in throws(cfg, options) {
+            // TLC's output for a temporal property and for a simulation needs the interpreter
+            if backend == "jit" && !cfg.contains("Start") {
+                assert_eq!(exit, Some(1), "{text}");
+                continue;
+            }
+            assert_eq!(exit, Some(code), "{backend} {cfg}: {text}");
+            assert!(text.starts_with(&said), "{backend} {cfg}: {text}");
+            for absent in [
+                "State 2:",
+                "Back to state",
+                "The number of states generated",
+            ] {
+                assert!(!text.contains(absent), "{backend} {cfg}: {text}");
+            }
+        }
+    }
+}
+
+/// A `_format` past what is written, which TLC prints in full, leaves the states' variables in
+/// its place and says so, on every state
+#[test]
+fn a_format_too_wide_to_write_prints_the_variables() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Small\nALIAS Wide\n";
+    for (backend, exit, text) in throws(cfg, &[]) {
+        assert_eq!(exit, Some(12), "{backend}: {text}");
+        for (k, x) in [(1, 0), (2, 1), (3, 2)] {
+            assert!(
+                text.contains(&format!(
+                    "Warning: State {k} prints its variables, as the ALIAS's _format \
+                     \"%2000000s%n\" is not reproduced: "
+                )),
+                "{backend}: {text}"
+            );
+            assert!(text.contains(&format!(">\nx = {x}\n")), "{backend}: {text}");
+        }
+        assert!(!text.contains("unexpected exception"), "{backend}: {text}");
+    }
+}
+
+/// `check --continue` shows every violation by its states and says why in `alias.error`
+#[test]
+fn a_format_java_rejects_leaves_continued_violations() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("AliasThrows.cfg");
+    let cfg = "INIT Init\nNEXT Stop\nINVARIANT Small\nALIAS Later\n";
+    std::fs::write(&path, cfg).expect("the cfg");
+    let path = path.to_str().expect("utf-8 path");
+    let spec = "tests/specs/AliasThrows.tla";
+    for backend in ["interp", "jit", "auto"] {
+        let engine = ["--cpu", "--cpu-backend", backend, "--continue", "--json"];
+        let out = run(&[&["check", spec, path][..], &engine].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(11), "{backend}: {v}");
+        let error = v["alias"]["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"));
+        assert!(
+            error.starts_with("ALIAS Later: the ALIAS's _format \"%0s\"")
+                && error.ends_with("on state 2, that state prints its variables"),
+            "{backend}: {error}"
+        );
+        let kinds = v["failures_before_stop"].as_array().expect("the failures");
+        let kinds: Vec<_> = kinds.iter().map(|k| &k["kind"]).collect();
+        assert_eq!(kinds, ["invariant", "deadlock"], "{backend}: {v}");
     }
 }
 

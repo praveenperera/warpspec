@@ -4282,26 +4282,34 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
     }
 }
 
-/// TLC stops a trace under -view at the first state whose VIEW fails to evaluate, with that
-/// error under the violation's exit code (TLC 2026.11.28 prints state 1 as `1`, then
-/// `The second argument of \div is 0.`, exit 12). The check stops with no answer rather than
-/// print part of a trace as a whole one
+/// -view stops printing the trace at the first state whose VIEW fails to evaluate, with that
+/// error, and the violation's exit code stands (TLC 2026.11.28 prints state 1 as `1`, then
+/// `The second argument of \div is 0.`, exit 12)
 #[test]
-fn view_printing_refuses_a_state_whose_view_fails() {
-    for backend in [None, Some("rustc")] {
+fn view_printing_stops_at_a_state_whose_view_fails() {
+    for backend in [None, Some("interp"), Some("jit")] {
         let spec = format!("{DIR}/BadView");
-        let args = ["-workers", "1", "-view", spec.as_str()];
-        let out = match backend {
-            Some(b) => tlc_on(b, &repo(), &args),
-            None => tlc(&args),
-        };
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend:?}: {text}");
-        assert!(
-            text.contains("Error: -view with the VIEW V failing on a state it prints: The second argument of \\div is 0.\n"),
-            "{backend:?}: {text}"
-        );
-        assert!(!text.contains("State 1:"), "{backend:?}: {text}");
+        for options in [&["-view"][..], &["-view", "-difftrace"]] {
+            let args = [&["-workers", "1"][..], options, &[spec.as_str()]].concat();
+            let out = match backend {
+                Some(b) => tlc_on(b, &repo(), &args),
+                None => tlc(&args),
+            };
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
+            assert!(
+                text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0.\n"),
+                "{backend:?}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue.\n"
+                ),
+                "{backend:?}: {text}"
+            );
+            assert!(!text.contains("State 2:"), "{backend:?}: {text}");
+            assert!(!text.contains("x = 0"), "{backend:?}: {text}");
+        }
     }
 }
 
