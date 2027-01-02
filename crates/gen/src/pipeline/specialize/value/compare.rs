@@ -258,14 +258,16 @@ impl<'a> Spec<'a> {
                     [vec![d.0.clone()], vec![e.0.clone()]],
                     [vec![r.0.clone()], vec![s.0.clone()]],
                 ];
-                (tested, Some(vec![[d, e], [r, s]]))
+                (tested, (vec![[d, e], [r, s]], true))
             }
             (LazyParts::Tuples(a), LazyParts::Tuples(b)) => {
                 let a = self.lazy_parts(a, st)?;
                 let b = self.lazy_parts(b, st)?;
                 let tested = vec![[&a, &b].map(|xs| xs.iter().map(|x| x.0.clone()).collect())];
-                let pairs = (a.len() == b.len())
-                    .then(|| a.into_iter().zip(b).map(|(a, b)| [a, b]).collect());
+                let pairs = match a.len() == b.len() {
+                    true => (a.into_iter().zip(b).map(|(a, b)| [a, b]).collect(), true),
+                    false => (Vec::new(), false),
+                };
                 (tested, pairs)
             }
             (LazyParts::Records(a), LazyParts::Records(b)) => {
@@ -284,13 +286,17 @@ impl<'a> Spec<'a> {
                         .map(|(_, x)| x.0.clone())
                         .collect::<Vec<_>>()
                 })];
-                let names = |i: usize| sides[i].iter().map(|(n, _)| n);
-                let pairs = names(0).eq(names(1)).then(|| {
-                    (sides[0].iter().zip(sides[1].iter()))
+                // TLC compares each name and then its two sets, so those before the first name
+                // that differs are compared too
+                let fields = || sides[0].iter().zip(sides[1].iter());
+                let pairs: Vec<_> = match sides[0].len() == sides[1].len() {
+                    true => (fields().take_while(|((m, _), (n, _))| m == n))
                         .map(|((_, a), (_, b))| [a.clone(), b.clone()])
-                        .collect()
-                });
-                (tested, pairs)
+                        .collect(),
+                    false => Vec::new(),
+                };
+                let same = pairs.len() == sides[0].len() && pairs.len() == sides[1].len();
+                (tested, (pairs, same))
             }
             (
                 LazyParts::Subset(_)
@@ -303,12 +309,12 @@ impl<'a> Spec<'a> {
         self.by_parts(tested.into(), pairs, st, id).map(Some)
     }
 
-    /// The first set of `tested` that is empty on one side decides, and then the `pairs`, none
-    /// where the sides have different parts
+    /// The first set of `tested` that is empty on one side decides, and then the `pairs` and
+    /// whether the sides have no other parts
     fn by_parts(
         &mut self,
         mut tested: VecDeque<[Vec<CoreVal>; 2]>,
-        pairs: Option<Vec<[Part<'a>; 2]>>,
+        (pairs, same): (Vec<[Part<'a>; 2]>, bool),
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
@@ -321,15 +327,19 @@ impl<'a> Spec<'a> {
                 |_| Ok(b),
                 |s| {
                     let differ = s.bool(false);
-                    s.cond(other, |_| Ok(differ), |s| s.by_parts(tested, pairs, st, id))
+                    s.cond(
+                        other,
+                        |_| Ok(differ),
+                        |s| s.by_parts(tested, (pairs, same), st, id),
+                    )
                 },
             );
         }
-        let mut equal = self.bool(pairs.is_some());
-        for pair in pairs.into_iter().flatten() {
+        let mut equal = self.bool(true);
+        for pair in pairs {
             equal = self.short(true, equal, |s| s.equal_parts(pair, st, id))?;
         }
-        Ok(equal)
+        self.short(true, equal, |s| Ok(s.bool(same)))
     }
 
     fn lazy_part(&mut self, (e, env): (&'a Expr, Env<'a>), st: &St) -> R<Part<'a>> {
