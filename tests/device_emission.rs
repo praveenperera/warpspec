@@ -160,6 +160,31 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
 }
 
 #[test]
+fn a_composition_beside_an_action_constraint_emits_every_dialect() {
+    for (name, tla, cfg) in [
+        (
+            "AcCdot",
+            include_str!("../specs/regress/AcCdot.tla"),
+            include_str!("../specs/regress/AcCdot.cfg"),
+        ),
+        (
+            "AcCdotMemo",
+            include_str!("../specs/regress/AcCdotMemo.tla"),
+            include_str!("../specs/regress/AcCdotMemo.cfg"),
+        ),
+    ] {
+        let pkg = package(name, tla, cfg, GPU);
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let run = pkg.runnable_gpu(dialect).unwrap();
+            assert_eq!(run.meta().name, name);
+            check_model_checks(run.meta()).unwrap();
+            assert!(run.code().contains("m_successors("), "{dialect:?} {name}");
+        }
+        ptx(&pkg, 89);
+    }
+}
+
+#[test]
 fn a_scalar_counter_emits_every_dialect_without_pruned_checks() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Bound\nCHECK_DEADLOCK FALSE\n";
     let pkg = package("Counter", COUNTER, cfg, GPU);
