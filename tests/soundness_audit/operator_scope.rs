@@ -5,6 +5,7 @@
 
 use serde_json::json;
 
+use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, Verdict, assert_every_run, assert_run, assert_verdict, check_modes,
 };
@@ -657,4 +658,59 @@ INSTANCE Counter
         &[("Counter", counter)],
         Verdict::Ok(4, 5),
     );
+}
+
+/// A module INSTANCE imports, and a spec that repeats its definitions, `repeated`
+fn repeated_in_instance(repeated: &str) -> (String, String) {
+    let head = "EXTENDS Naturals\nCONSTANT Most\nVARIABLE x";
+    (
+        format!("---- MODULE M ----\n{head}\n{repeated}\nINSTANCE Counter\n====\n"),
+        format!(
+            "---- MODULE Counter ----\n{head}\n{repeated}\nInit == x = 0\n\
+             Next == x' = IF x < Most THEN Step(x) ELSE x\nInv == x \\in 0..Most\n====\n"
+        ),
+    )
+}
+
+const REPEATED_CFG: &str = "CONSTANT Most = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+/// Two definitions whose texts are alike are one operator when everything they read is alike
+/// too, which a definition that reads itself must not leave open (TLC: exit 0, 4 distinct,
+/// 5 generated for each)
+#[test]
+fn a_repeated_operator_is_one_through_what_it_reads() {
+    for (what, repeated) in [
+        (
+            "a repeated operator that calls one",
+            "Inc(n) == n + 1\nStep(n) == Inc(n)",
+        ),
+        (
+            "a repeated recursive operator",
+            "RECURSIVE Step(_)\nStep(n) == IF n = 0 THEN 1 ELSE Step(n - 1) + 1",
+        ),
+    ] {
+        let (tla, counter) = repeated_in_instance(repeated);
+        assert_all_backends(
+            what,
+            &tla,
+            REPEATED_CFG,
+            &[("Counter", &counter)],
+            Verdict::Ok(4, 5),
+        );
+    }
+}
+
+/// The same for definitions that read back through each other (TLC: exit 0, 4 distinct,
+/// 5 generated), which the interpreter and the default check answer
+#[test]
+fn repeated_operators_that_call_each_other_are_one() {
+    let (tla, counter) = repeated_in_instance(
+        "RECURSIVE Even(_), Odd(_)\nEven(n) == IF n = 0 THEN 0 ELSE Odd(n - 1) + 1\n\
+         Odd(n) == IF n = 0 THEN 0 ELSE Even(n - 1) + 1\nStep(n) == Even(n) + 1",
+    );
+    for backend in ["interp", AUTO_COLD] {
+        for (at, (code, v)) in check_modes(&tla, REPEATED_CFG, &[("Counter", &counter)], backend) {
+            assert_run(&at, code, &v, Verdict::Ok(4, 5));
+        }
+    }
 }

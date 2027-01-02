@@ -234,10 +234,8 @@ impl<'p> Machine<'p> {
                 ))),
             })
             .collect::<R<Vec<Atom>>>()?;
-        let lines = formats::java_lines(&text);
-        formats::csv_names_shared(&names, lines.len())?;
-        let mut out = Vec::new();
-        for line in lines {
+        let mut rows = Vec::new();
+        for line in formats::java_lines(&text) {
             let vals = formats::java_split(line, delim)?;
             // TLC's Java pairs the names and the values as given, which leaves a record it
             // cannot use when their counts differ
@@ -249,19 +247,19 @@ impl<'p> Machine<'p> {
                 )));
             }
             let i = &self.prog.interner;
-            out.push(if names.is_empty() {
-                Value::empty_seq()
-            } else {
-                Value::insertion_record(
-                    names
-                        .iter()
-                        .cloned()
-                        .zip(vals.iter().map(|v| Value::Str(i.atom(v))))
-                        .collect(),
-                    self.budget(),
-                )?
-            });
+            let vals = vals.iter().map(|v| Value::Str(i.atom(v)));
+            rows.push(names.iter().cloned().zip(vals).collect::<Vec<_>>());
         }
+        // TLC's Java builds every row on one array of names
+        let record = match rows.len() {
+            0 | 1 => Value::insertion_record,
+            _ => Value::shared_names_record,
+        };
+        let row = |fields: Vec<_>| match fields.len() {
+            0 => Ok(Value::empty_seq()),
+            _ => record(fields, self.budget()),
+        };
+        let out = rows.into_iter().map(row).collect::<R<Vec<_>>>()?;
         Value::seq(out, self.budget())
     }
 

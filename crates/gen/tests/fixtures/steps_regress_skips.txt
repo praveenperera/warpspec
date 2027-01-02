@@ -103,7 +103,7 @@ RuntimeAssertEq: the compiler declines: unsupported effect: an effect in an inva
 RuntimeFcn: the compiler declines: unsupported feature: a function over more than 64 values of one kind
 RuntimeTupleModelKey: the compiler declines: identity-sensitive: an EXCEPT whose key's kind depends on the function's form
 SameLevel: its state space is too large
-ScopedValue: startup stops: parameterized instance changes the arguments to Q!None in ScopedNone
+ScopedValue: the interpreter stops: semantic error in module Probe at line 3, col 18 to line 3, col 21: Unknown operator: `none'.
 SelectSeqRuntime: its state space is too large
 SeqCons: its state space is too large
 SeqElemKindError: its states hold interned values

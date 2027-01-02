@@ -1,0 +1,242 @@
+{
+  "case": {
+    "id": "SeedReplayExec",
+    "spec": "tests/specs/tlc/SeedReplayExec.tla",
+    "cfg": "SeedReplayExec"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Post.tla": "16bdc9e5b55eceae6e8be6c40f0653796f08bfe5e2908ce1cf328574d3e34646",
+    "SeedReplayExec.cfg": "782f9e945d4627a31e54cebdce7f10c2913173bc2f9b91a367a6eff0bccb5114",
+    "SeedReplayExec.tla": "356bb99223986bb0ba6c529214c90f8412d5486d8e32afd26a657116f86bf34a"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:run\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:run\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:run\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:run\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 75 of module SeedReplayExec (TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support"
+      }
+    }
+  }
+}

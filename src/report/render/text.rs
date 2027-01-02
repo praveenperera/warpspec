@@ -14,7 +14,7 @@ use warpspec_interp::{
     Stats, Verdict,
 };
 
-pub(in crate::report) struct Text<'o>(pub(in crate::report) &'o Output);
+pub(in super::super) struct Text<'o>(pub(in super::super) &'o Output);
 
 impl Render for Text<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {
@@ -60,7 +60,6 @@ impl Render for Text<'_> {
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
             | StopCause::Config { .. }
-            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::FullTable(_) => None,
@@ -124,6 +123,7 @@ fn traced_answer(finished: &Finished<'_>) {
                 Message::Startup(_)
                 | Message::ComputingInit
                 | Message::SimulationInit(_)
+                | Message::SearchedLiveness(_)
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
@@ -195,6 +195,7 @@ impl Text<'_> {
             | Item::Message(
                 Message::Startup(_)
                 | Message::SimulationInit(_)
+                | Message::SearchedLiveness(_)
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
@@ -272,7 +273,7 @@ impl Text<'_> {
                 match self.0.path.as_ref().map(|started| &started.path) {
                     Some(Path::Device(_, name)) => name.as_str(),
                     Some(
-                        Path::Compiled(_)
+                        Path::Compiled
                         | Path::Interpreter
                         | Path::Fallback(_)
                         | Path::InitialStates(_),

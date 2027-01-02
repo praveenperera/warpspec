@@ -1129,6 +1129,8 @@ fn with_report(dir: &Path, code: i32) -> Oracles {
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // it stands in for the reference too, which the rustc checks run
+    oracles.warpspec.reference = script.clone();
     oracles.warpspec.bin = WarpspecBin::resolve(&script).unwrap();
     oracles
 }

@@ -1,7 +1,7 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
-    deadline_from_gpu, execute, interpret, tier0,
+    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Fallback, MayInterpret, Path, deadline_from_gpu,
+    execute, interpret, tier0,
 };
 use crate::{
     device::{
@@ -247,7 +247,7 @@ impl Route {
             Selection::Cpu(cpu) => Self::Cpu(cpu),
             // an explicit non-auto --cpu-backend selects that CPU engine directly
             Selection::Automatic {
-                cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
+                cpu: cpu @ (Cpu::Interp | Cpu::Jit),
                 ..
             } => Self::Cpu(cpu),
             Selection::Automatic {
@@ -554,7 +554,7 @@ fn check_warm_cpu_image<'a>(
     let Ok(input) = snap.compiler_input(CPU_REQUEST) else {
         return false;
     };
-    let key = Engine::Jit.input_key(engines.cache, ready, &input, opts);
+    let key = crate::engine::input_key(engines.cache, ready, &input, opts);
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
@@ -623,9 +623,6 @@ pub(super) fn compile_error(error: DeclineReason) -> Blocker {
             return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name);
         }
         DeclineReason::DeviceLiveness(why) => return why.blocker("GPU"),
-        DeclineReason::Encoding { name, .. } => {
-            return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
-        }
         DeclineReason::InternedHandle { variable } => {
             let blocker = cpu_blocker(Kind::InternedHandle, &error);
             return match variable {
@@ -971,7 +968,7 @@ mod tests {
 
     #[test]
     fn generation_and_layout_limits_are_capacity_blockers_before_search() {
-        use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit};
+        use warpspec_gen::pipeline::types::{Budget, GenerationLimit};
         for what in [Budget::CodeBytes, Budget::Temporaries] {
             let blocker = compile_error(DeclineReason::Budget {
                 what,
@@ -983,18 +980,11 @@ mod tests {
         let mut budget = warpspec_lir::budget::NodeBudget::default();
         let err = budget.charge(u64::MAX).unwrap_err();
         assert_eq!(compile_error(err.into()).kind, Kind::Capacity);
-        let blocker = compile_error(DeclineReason::Encoding {
-            name: "x".into(),
-            limit: EncodingLimit::Integer {
-                source: warpspec_gen::pipeline::types::LimitSource::Requested,
-                bits: 7,
-                available: 6,
-            },
-        });
-        assert_eq!(blocker.kind, Kind::Capacity);
+        let blocker = compile_error(DeclineReason::UncompiledTemporal { name: "P".into() });
+        assert_eq!(blocker.kind, Kind::Liveness);
         let subject = blocker.subject.unwrap();
-        assert_eq!(subject.kind, SubjectKind::Variable);
-        assert_eq!(subject.name, "x");
+        assert_eq!(subject.kind, SubjectKind::Property);
+        assert_eq!(subject.name, "P");
         assert_eq!(
             compile_error(DeclineReason::InitialEvaluation).kind,
             Kind::Mode

@@ -944,7 +944,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
     // the bound is read once, as every behavior's product is small and checked many times
-    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
+    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::standalone(None)?) } else { None };
     let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws, generate };
     let traced = !args.trace.no_trace;
     let start = Instant::now();

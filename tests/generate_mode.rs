@@ -5,6 +5,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 #[path = "../src/runner.rs"]
 pub mod runner;
 
@@ -25,7 +27,7 @@ fn bin() -> &'static str {
 
 fn command(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(bin());
-    cmd.args(args)
+    cmd.args_on(args)
         .current_dir(cwd)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_CACHE_MAX", "2G")
@@ -123,25 +125,15 @@ fn repo_checkout(rel: &str) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
-fn tla2tools_jar() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
-}
-
 fn run_real_tlc(cwd: &Path, args: &[&str]) -> Option<Output> {
-    let jar = tla2tools_jar()?;
+    let jar = live_tlc::jar()?;
     let mut cmd = Command::new("java");
     cmd.arg("-cp")
         .arg(jar)
         .arg("tlc2.TLC")
         .args(args)
         .current_dir(cwd);
-    cmd.output().ok()
+    Some(cmd.output().expect("run java"))
 }
 
 /// TLC's simulator exits 255 with "There is no state satisfying the initial state predicate."
@@ -1275,28 +1267,21 @@ fn generate_postcondition_liveness_and_soundness_guards() {
         };
         // warpspec cannot report NoLivelock and NoStarvation jointly. TLC checks both
         // on generated behaviors even with exhaustive cycle checking disabled
-        let refused = run("DiningPhilosophers.cfg", &["-tool"]);
-        let text = stdout(&refused);
-        assert_eq!(refused.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
-            "{text}"
-        );
-        let off = run("DiningPhilosophers.cfg", &["-tool", "-lncheck", "off"]);
-        let text = stdout(&off);
-        assert_eq!(off.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains("@!@!@STARTMSG 1102:1 @!@!@")
-                && text.contains("the TLC option -lncheck off is not supported")
-                && !text.contains("@!@!@STARTMSG 2185:"),
-            "{text}"
-        );
+        for options in [&["-tool"][..], &["-tool", "-lncheck", "off"]] {
+            let refused = run("DiningPhilosophers.cfg", options);
+            let text = stdout(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{text}");
+            assert!(
+                text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
+                "{text}"
+            );
+        }
         let safety = write_file(
             dir.path(),
             "Safety.cfg",
             "CONSTANTS N = 5\nSPECIFICATION Spec\nINVARIANT TypeOK NoDeadlock\n",
         );
-        let out = run(safety.to_str().unwrap(), &[]);
+        let out = run(safety.to_str().unwrap(), &["-lncheck", "off"]);
         let text = stdout(&out);
         assert_eq!(
             out.status.code(),
@@ -1605,13 +1590,10 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             );
         }
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
-        let mut env = vec![
+        let env = [
             ("WARPSPEC_SIMULATE_GENERATE", "1"),
             ("WARPSPEC_TIER0", "off"),
         ];
-        if backend == "rustc" {
-            env.push(("WARPSPEC_CPU_BACKEND", "rustc"));
-        }
         let sim = command(
             dir.path(),
             &[
@@ -2403,7 +2385,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
 
         let json_out = Command::new(bin())
             .current_dir(d)
-            .args([
+            .args_on(&[
                 "check",
                 "--cpu",
                 "--cpu-backend",
@@ -2442,7 +2424,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
         for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let out = Command::new(bin())
                 .current_dir(d)
-                .args([
+                .args_on(&[
                     "check",
                     "--cpu",
                     "--cpu-backend",

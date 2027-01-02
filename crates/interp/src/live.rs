@@ -36,6 +36,7 @@ use crate::finalize::{
 use crate::list::List;
 use crate::render::show_state;
 use crate::value::Value;
+use warpspec_abi::check_order::CycleSearch;
 use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts};
 use warpspec_tableau::Tf;
 
@@ -233,6 +234,20 @@ pub(crate) enum Recovery<'a> {
     Own,
     /// TLC runs Init, Next and the tableau again, which the check does under this plan
     Rerun(&'a crate::uses::ExecutionPlan),
+}
+
+/// [`check`] over the graph a finished breadth-first search recorded, or None where the run
+/// searches for no cycle. The search itself evaluated every predicate and checked every step
+pub(crate) fn check_finished<'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
+    replay: Option<&dyn Replay>,
+    exec: &crate::uses::ExecutionPlan,
+) -> R<Option<Violation>> {
+    match m.prog.cycle_search {
+        CycleSearch::Run => check(m, g, replay, Recovery::Rerun(exec)),
+        CycleSearch::Skip => Ok(None),
+    }
 }
 
 /// The first check that fails over the graph `g` records, with its PROPERTY, its lasso and

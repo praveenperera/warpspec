@@ -1,9 +1,10 @@
 //! Match one captured log against the model from one recorded startup
 
 use crate::{
-    cache::{RunnerDir, Store},
+    cache::Store,
+    engine,
     request::{self, Cpu},
-    runner::{Conformance, conform_child, jit::JitRun, rustc},
+    runner::Conformance,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,7 @@ struct Input {
     #[command(flatten)]
     options: MatchOptions,
     /// CPU execution backend
-    #[arg(long, value_enum)]
+    #[arg(long, value_parser = request::CpuParser)]
     cpu_backend: Option<Cpu>,
     /// Directory for compiled models
     #[arg(long)]
@@ -241,10 +242,6 @@ impl From<crate::dispatch::Run> for Failure {
         match error {
             crate::dispatch::Run::Declined(why) => Self::declined(why),
             crate::dispatch::Run::Failed(why) => Self::from(Stop::Fault(why)),
-            crate::dispatch::Run::NoCargo => Self {
-                kind: StopKind::Build,
-                message: format!("{}; {}", rustc::NoCargo, rustc::NoCargo::HINT),
-            },
         }
     }
 }
@@ -565,11 +562,12 @@ pub(crate) fn usage(message: &str) {
 
 impl Execution {
     fn check(&mut self, args: &Input, generator: request::GeneratorFlags) -> Result<Run> {
+        // a refused engine stops the command before it reads anything
+        let env = |key: &str| std::env::var_os(key);
+        let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
         let text = std::fs::read_to_string(&args.log)
             .map_err(|e| Failure::usage(format!("read log {}: {e}", args.log.display())))?;
         let log = RawLog::parse(&text).map_err(Failure::usage)?;
-        let env = |key: &str| std::env::var_os(key);
-        let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
         let cache =
             request::Cache::parse(args.cache_dir.clone(), args.cache_max, args.no_cache, &env)
                 .map_err(Failure::usage)?;
@@ -673,38 +671,13 @@ impl Execution {
         self.generate_s = start.elapsed().as_secs_f64();
         let build = Instant::now();
         let keyed = store.and_then(|s| s.keyed(ready.source_deps(), &input, plan, &package));
-        if cpu == Cpu::Rustc {
-            let source = rustc::prepare(&package, &request)
-                .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
-            self.backend = Some("rustc");
-            let built = |e: color_eyre::Report| match e.is::<rustc::NoCargo>() {
-                true => Failure::from(crate::dispatch::Run::NoCargo),
-                false => Failure::runner(format!("{e:#}")),
-            };
-            let finish = |runner: &rustc::Runner| {
-                conform_child(runner, job, text)
-                    .map_err(Failure::runner)
-                    .and_then(Conformance::finish)
-            };
-            if let Some(keyed) = keyed.as_ref().filter(|k| k.keeps_runners()) {
-                let held = keyed.runner(&source).map_err(built)?;
-                self.build_s = build.elapsed().as_secs_f64();
-                return finish(&held.runner);
-            }
-            let scratch = RunnerDir::build_scratch(store, &source).map_err(built)?;
-            self.build_s = build.elapsed().as_secs_f64();
-            finish(&scratch.runner)
-        } else {
-            let jit = JitRun::with_image(&package, &request, || {
-                keyed.as_ref()?.image().map(|(artifact, _)| artifact)
-            })
-            .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
-            self.backend = Some("jit");
-            self.build_s = build.elapsed().as_secs_f64();
-            let value = jit.conform(job).map_err(Failure::runner)?;
-            serde_json::from_value::<Conformance<Run>>(value)
-                .map_err(Failure::runner)?
-                .finish()
-        }
+        let prepared = engine::Prepared::conforming(&package, &request, keyed.as_ref())
+            .map_err(Failure::from)?;
+        self.backend = Some(engine::NAME);
+        self.build_s = build.elapsed().as_secs_f64();
+        prepared
+            .conform(job, text)
+            .map_err(Failure::runner)?
+            .finish()
     }
 }

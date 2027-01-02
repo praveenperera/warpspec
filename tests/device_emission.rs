@@ -6,10 +6,12 @@
 mod pipeline;
 
 use pipeline::{CompileError, Fixture};
+use warpspec_abi::FaultKind;
 use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant, ProbePlatform,
 };
+use warpspec_lir::ir::{Misfit, MisfitKind};
 use warpspec_lir::meta::{ChecksRefusal, InitEmission, Pruned, check_model_checks};
 use warpspec_lir::{Dialect, RunnableGpu};
 
@@ -136,8 +138,21 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
     assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
     assert!(!m.meta.dropped_checks && !m.meta.runtime);
     // `(x + 1) % 3` on `x \in 0..2` cannot overflow 64-bit arithmetic and divides by a
-    // positive literal, so neither partial operation needs a dead fault site
-    assert!(m.meta.sites.is_empty(), "{:?}", m.meta.sites);
+    // positive literal, so neither partial operation needs a dead fault site. The one site is
+    // the check that the next value fits the two bits of `x`
+    let [site] = m.meta.sites.as_slice() else {
+        panic!("{:?}", m.meta.sites);
+    };
+    assert_eq!(site.fault, FaultKind::EncodingLimit);
+    assert_eq!(
+        site.misfit,
+        Some(Misfit {
+            kind: MisfitKind::Int,
+            at: "x".into(),
+            detail: "0 to 2".into(),
+            stored: Some(0),
+        })
+    );
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let run = emitted(&pkg, "Cut", dialect);
         // the successor the CONSTRAINT discards is rebuilt and checked, never dropped

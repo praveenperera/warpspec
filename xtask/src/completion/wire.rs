@@ -7,10 +7,10 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Deserializer};
 
-use super::super::{CheckReport, CpuEngine, Exited, RawEngine, RawReport, RawResult, Stop};
+use super::super::{Answer, CheckReport, CpuEngine, Exited, RawEngine, RawReport, RawResult, Stop};
 use super::{
-    BuildReceipt, Capture, Cause, Completion, DeclineKind, Receipts, Release, Route, RunReceipt,
-    SearchReceipt, Words,
+    Admission, BuildReceipt, Capture, Cause, Completion, DeclineKind, Gap, Partial, Receipts,
+    Release, Route, RunReceipt, SearchReceipt, Words,
 };
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use warpspec_abi::{
@@ -130,6 +130,8 @@ fn refusal(typed: Option<Outcome>, version: Release, stop: &Stop, build: bool) -
     match (typed, stop.tag) {
         (Some(Outcome::Declined { reason }), StopTag::Declined) => Ok(Cause::Declined(reason)),
         (Some(Outcome::Limit), StopTag::Kind(StopKind::Capacity)) => Ok(Cause::Limit),
+        // a build alone stops as a refusal, whatever kept it from building
+        (Some(Outcome::Limit), StopTag::Declined) if build => Ok(Cause::Limit),
         (None, _) => legacy_decline(version, stop, build).map(Cause::Declined),
         _ => bail!("compile outcome disagrees with forced stop"),
     }
@@ -298,6 +300,61 @@ impl BuildReceipt {
         let version = Release::try_from(raw.version.clone()).map_err(|e| eyre!(e))?;
         let words = raw.layout()?.map(|(words, _)| words);
         Ok((build_receipt(raw, process, version)?, words))
+    }
+}
+
+impl Gap {
+    /// Why `capture` holds no answer, if it ran out of time or refused the model. A crash, an
+    /// unreadable report and a stop that is a fault are no such gap
+    pub fn of(capture: &Capture) -> Option<Self> {
+        let process = match capture {
+            Capture::TimedOut => return Some(Self::Timeout),
+            Capture::Faulted { .. } => return None,
+            Capture::Exited(process) => process,
+        };
+        match CheckReport::parse(process).ok()? {
+            CheckReport::Stopped(stop) => match stop.tag {
+                StopTag::Declined
+                | StopTag::Reason(StopDisposition::Unsupported)
+                | StopTag::Kind(StopKind::Usage) => Some(Self::Refusal),
+                StopTag::Reason(_) | StopTag::Kind(_) => None,
+            },
+            CheckReport::Ran(_) | CheckReport::Settled(_) => None,
+        }
+    }
+}
+
+impl Partial {
+    pub fn parse(build: &Capture, run: &Capture, auto: &Capture) -> Self {
+        let build = BuildReceipt::parse(build)
+            .ok()
+            .map(|(receipt, words)| match receipt {
+                BuildReceipt::Built => Admission::Compiled(words),
+                BuildReceipt::Declined(_)
+                | BuildReceipt::Refused
+                | BuildReceipt::Limit
+                | BuildReceipt::Settled => Admission::Off,
+            });
+        let forced = || -> Result<(Admission, Option<Answer>)> {
+            let process = run.exited()?;
+            let raw = RawReport::parse(process)?;
+            let version = Release::try_from(raw.version.clone()).map_err(|e| eyre!(e))?;
+            let run = run_receipt(raw, process, version)?;
+            let admission = match run.completion {
+                Completion::Compiled { words, .. } => Admission::Compiled(Some(words)),
+                Completion::Fallback(_)
+                | Completion::Interpreted
+                | Completion::Settled
+                | Completion::Refused => Admission::Off,
+                Completion::TimedOut => bail!("timed out"),
+            };
+            Ok((admission, run.answer))
+        };
+        Self {
+            build,
+            run: forced().ok(),
+            auto: SearchReceipt::parse(auto).ok(),
+        }
     }
 }
 

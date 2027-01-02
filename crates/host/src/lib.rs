@@ -45,7 +45,8 @@ mod simulate;
 pub mod model_abi;
 mod spill;
 mod storage;
-pub use storage::{BucketCount, Storage, Table as StorageTable, default_ram};
+pub use storage::{BucketCount, ResolvedStorage, Storage, Table as StorageTable};
+pub use warpspec_store::memory::Memory;
 pub mod trace;
 
 pub use color_eyre::eyre::Result as ModelResult;
@@ -1173,10 +1174,45 @@ impl HostExit {
 pub fn generated_claim<M: Registry>(
     model: &str,
     request: &warpspec_abi::wire::claim::Request,
-    storage: &Storage,
+    storage: &ResolvedStorage,
 ) -> Result<Vec<u8>> {
     if model != request.installed_model() {
         color_eyre::eyre::bail!("request does not identify the installed model");
     }
     M::with(model, generated::ClaimSearch { model, request, storage })??.encode()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_past_the_replay_limit_is_a_recount_limit_stop() {
+        let msg = "the run failed in a level past the 4194304-state replay limit, so warpspec cannot recount TLC's totals at the failure; rerun with --threads 1 and without --compact or --spill";
+        let stop = HostStop {
+            reason: warpspec_abi::StopReason::RecountLimit,
+            ..HostStop::usage(msg, None)
+        };
+        let report = color_eyre::Report::new(stop);
+        let wire = runner_stop(&report);
+        assert_eq!(wire.kind, warpspec_abi::StopReason::RecountLimit);
+        assert_eq!(wire.message.as_deref(), Some(msg));
+        assert_eq!(wire.hint, None);
+
+        let summary = warpspec_abi::wire::RunnerSummary::try_from(json!({
+            "runner_stop": wire,
+        }))
+        .expect("recount_limit runner summary");
+        assert!(
+            matches!(summary.status, warpspec_abi::wire::RunnerStatus::RecountLimit),
+            "{:?}",
+            summary.status
+        );
+        assert_eq!(summary.exit_code(), 1);
+        assert!(summary.cutoff.is_none());
+        assert!(summary.totals.is_none());
+        let decoded_stop = summary.stop.as_ref().expect("runner_stop preserved");
+        assert_eq!(decoded_stop.kind, warpspec_abi::StopReason::RecountLimit);
+        assert_eq!(decoded_stop.message.as_deref(), Some(msg));
+    }
 }

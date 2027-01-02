@@ -59,13 +59,9 @@ mod tests {
 
     /// Loads the driver library and resolves every entry point, calling none of them
     #[test]
+    #[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
     fn driver_resolves_every_entry_point() {
-        match Driver::load() {
-            Ok(d) => assert!(!d.path().is_empty()),
-            Err(DriverError::Missing(tried)) => {
-                eprintln!("skipped: no CUDA driver; tried {tried:?}")
-            }
-            Err(e) => panic!("{e}"),
-        }
+        let driver = Driver::load().unwrap_or_else(|e| panic!("{e}"));
+        assert!(!driver.path().is_empty());
     }
 }

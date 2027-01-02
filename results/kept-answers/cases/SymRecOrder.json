@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "SymRecOrder",
+    "spec": "specs/regress/SymRecOrder.tla",
+    "cfg": "SymRecOrder"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymRecOrder.cfg": "4e46b181ad3be26c900fbe6da3c2ecaeb02d065b80da70934be95d21e16e099e",
+    "SymRecOrder.tla": "8e06425a7fc6817294f60019bdaa73c251dc0e682a6c6f7070f294807a35d193"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "f: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+      }
+    }
+  }
+}

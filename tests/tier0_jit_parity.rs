@@ -437,7 +437,6 @@ fn compare_both_refuses_the_options_it_cannot_compare() {
         &["--checkpoint", &saved],
         &["--max-temps", "5000"],
         &["--max-code-mb", "5"],
-        &["--no-auto-widen", "--int-bits", "16"],
         &["--coverage"],
         &["--dump-states", &dump],
         &["--dump-dot", &dot],
@@ -457,13 +456,64 @@ fn compare_both_refuses_the_options_it_cannot_compare() {
         assert!(v["tier0"].is_null(), "{extra:?}: {v}");
     }
 
-    // a table both engines keep is still compared
-    for extra in [&["--slots", "1024"][..], &["--threads", "2"]] {
+    // a table both engines keep is still compared, and so is a proven bound, which keeps its
+    // room whatever capacity is selected
+    for extra in [
+        &["--slots", "1024"][..],
+        &["--threads", "2"],
+        &["--no-auto-widen", "--int-bits", "16"],
+    ] {
         let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", extra);
         assert_eq!(code, Some(0), "{extra:?}: {v}");
         assert_eq!(v["tier0"]["compare"]["status"], "agreed", "{extra:?}: {v}");
         assert_eq!(counts(&v), (5, 6, 5), "{extra:?}: {v}");
     }
+}
+
+/// A selected capacity limits a bound the analysis leaves open: past it the compiled engine has
+/// no answer, so nothing is compared. TLC finds no error in 21 states
+#[test]
+fn compare_both_stops_where_an_open_bound_outgrows_the_selected_capacity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (tla, cfg) = (
+        dir.path().join("Doubles.tla"),
+        dir.path().join("Doubles.cfg"),
+    );
+    fs::write(
+        &tla,
+        "---- MODULE Doubles ----\nEXTENDS Integers\nVARIABLES x, y\n\
+         Init == x = 0 /\\ y = 20\nNext == y > 0 /\\ y' = y - 1 /\\ x' = 2 * x + 1\n\
+         Inv == x >= 0\n====\n",
+    )
+    .expect("write tla");
+    fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    for bits in ["8", "16"] {
+        for widen in [&[][..], &["--no-auto-widen"]] {
+            let extra = [&["--int-bits", bits][..], widen].concat();
+            let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", &extra);
+            assert_eq!(code, Some(1), "{extra:?}: {v}");
+            assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "runner", "{extra:?}: {v}");
+            let compare = &v["tier0"]["compare"];
+            assert_eq!(compare["status"], "mismatch", "{extra:?}: {v}");
+            assert_eq!(compare["mismatch"], "compiled_unanswered", "{extra:?}: {v}");
+            assert!(v["stats"].is_null(), "{extra:?}: {v}");
+
+            let (code, v) = run_with_policy(&tla, &cfg, "jit", "first-wins", &extra);
+            assert_eq!(code, Some(1), "{extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{extra:?}: {v}");
+            assert!(v["stats"].is_null(), "{extra:?}: {v}");
+        }
+    }
+    let extra = ["--no-auto-widen", "--int-bits", "30"];
+    let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", &extra);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["tier0"]["compare"]["status"], "agreed", "{v}");
+    assert_eq!(counts(&v), (21, 21, 21), "{v}");
 }
 
 /// A check only one engine can answer stops, whoever that engine is

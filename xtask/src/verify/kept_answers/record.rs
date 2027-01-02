@@ -80,7 +80,7 @@ impl fmt::Display for CaseId {
     }
 }
 
-/// WarpSpec options that could change the answer, none of which TLC has
+/// What a case's runs need beside its mode
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct Flags {
@@ -99,6 +99,9 @@ pub(super) struct Flags {
     /// WarpSpec's `--no-auto-widen`: a value past its room stops the check
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_auto_widen: bool,
+    /// The model reads how many workers run, so every mode has one, as TLC does
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_worker: bool,
 }
 
 impl Flags {
@@ -118,16 +121,6 @@ pub(super) enum Engine {
     /// The default choice without the probe, so it shows whether the compiled model answers
     AutoUnprobed,
     Jit,
-}
-
-impl Engine {
-    /// Whether two engines race, so that either may answer
-    pub fn is_race(self) -> bool {
-        match self {
-            Self::AutoCold | Self::AutoWarm => true,
-            Self::Interp | Self::AutoUnprobed | Self::Jit => false,
-        }
-    }
 }
 
 /// How a check searches and where it keeps what it has seen
@@ -243,6 +236,28 @@ every_mode!(
 );
 
 impl Mode {
+    /// Whether the interpreter's probe races the compiled model, so that either may answer. Only a
+    /// plain breadth-first check starts one (`docs/cli.md`)
+    pub fn is_race(self) -> bool {
+        let probed = match self.engine() {
+            Engine::AutoCold | Engine::AutoWarm => true,
+            Engine::Interp | Engine::AutoUnprobed | Engine::Jit => false,
+        };
+        let plain = match self.way() {
+            Way::Plain | Way::Fp128 => true,
+            Way::Table
+            | Way::Compact
+            | Way::Spill
+            | Way::Checkpoint
+            | Way::Recover
+            | Way::Continue
+            | Way::Dfid
+            | Way::Simulate
+            | Way::Generate => false,
+        };
+        probed && plain
+    }
+
     pub fn search(self) -> Search {
         match self.way() {
             Way::Plain
@@ -261,21 +276,35 @@ impl Mode {
 }
 
 /// The modes one check runs every case in
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, strum_macros::Display)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    strum_macros::Display,
+)]
+#[serde(rename_all = "kebab-case")]
 #[strum(serialize_all = "kebab-case")]
 pub enum Scope {
     /// Each engine's plain search, for pull requests
     Engines,
-    /// Every engine, storage and search, for releases
+    /// Every engine, storage and search, for the nightly run
     #[default]
     Full,
+    /// The same, where only a documented difference from TLC is accepted
+    Release,
 }
 
 impl Scope {
     pub(super) fn modes(self) -> &'static [Mode] {
         match self {
             Self::Engines => &[Mode::Interp, Mode::AutoCold, Mode::AutoUnprobed, Mode::Jit],
-            Self::Full => Mode::ALL,
+            Self::Full | Self::Release => Mode::ALL,
         }
     }
 
@@ -338,6 +367,8 @@ impl Tlc {
             Self::Answered(tlc) => Some(tlc.differences(got, mode)),
             Self::Walks(verdicts) => {
                 let verdict = got.verdict();
+                let verdicts: Vec<_> =
+                    (verdicts.iter().cloned().map(|v| v.in_mode(mode))).collect();
                 Some(if verdicts.contains(&verdict) {
                     Vec::new()
                 } else if verdicts.iter().any(|v| v.exit == verdict.exit) {
@@ -431,6 +462,21 @@ impl Row {
         Ok(())
     }
 
+    /// The modes of `scope` in which the row has an answer, or a stop, to hold a build to. It has
+    /// none where TLC did not finish, as on a search `-continue` never ends: what the baseline gave
+    /// there is not known to be right
+    pub fn modes(&self, scope: Scope) -> impl Iterator<Item = Mode> {
+        scope
+            .modes()
+            .iter()
+            .copied()
+            .filter(|&mode| match self.tlc.get(mode.search()) {
+                Tlc::NotCaptured(_) => false,
+                Tlc::NoAnswer { .. } => !matches!(self.was.get(mode), Was::NotCaptured(_)),
+                Tlc::Answered(_) | Tlc::Walks(_) => true,
+            })
+    }
+
     /// Where a run of the baseline release departs from what the row says it did
     pub fn baseline_drift(&self, mode: Mode, run: &Run) -> Option<String> {
         let now = match classify(self.tlc.get(mode.search()), mode, run.clone()) {
@@ -438,7 +484,7 @@ impl Row {
             Err(unread) => return Some(format!("{unread:#}")),
         };
         let was = self.was.get(mode);
-        let same_engine = |a: &By, b: &By| mode.engine().is_race() || a.engine == b.engine;
+        let same_engine = |a: &By, b: &By| mode.is_race() || a.engine == b.engine;
         let same = match (was, &now) {
             (Was::Stopped { kind: a, .. }, Was::Stopped { kind: b, .. }) => a == b,
             (Was::MatchedTlc(a), Was::MatchedTlc(b)) => same_engine(a, b),
@@ -499,7 +545,15 @@ impl Panel {
 }
 
 impl Record {
+    /// The record, for models that are all as TLC answered them
     pub fn load(root: &Path) -> Result<Self> {
+        let record = Self::read(root)?;
+        record.ensure_inputs(root, |_| true)?;
+        Ok(record)
+    }
+
+    /// The record alone, whose rows agree with the panel and the option lists. It reads no model
+    pub fn read(root: &Path) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
         let record = Self {
@@ -510,7 +564,12 @@ impl Record {
             })?,
         };
         record.check(&lists)?;
-        for row in record.rows.values() {
+        Ok(record)
+    }
+
+    /// The models of the cases that `of` picks are as TLC answered them
+    pub fn ensure_inputs(&self, root: &Path, of: impl Fn(&Case) -> bool) -> Result<()> {
+        for row in self.rows.values().filter(|row| of(&row.case)) {
             let now = inputs(root, &row.case)?;
             ensure!(
                 now.digests() == row.inputs,
@@ -518,14 +577,14 @@ impl Record {
                 row.case.id
             );
         }
-        for row in record.options.values() {
+        for row in self.options.values().filter(|row| of(&row.list.case())) {
             ensure!(
                 row.list.inputs(root)?.digests() == row.inputs,
                 "{}: its model changed since TLC answered",
                 row.list.id
             );
         }
-        Ok(record)
+        Ok(())
     }
 
     fn check(&self, lists: &[List]) -> Result<()> {
@@ -687,8 +746,18 @@ impl Inputs {
 
     /// Whether the model may draw values at random, with an operator of `TLC` or `Randomization`
     pub fn draw_values(&self) -> bool {
-        const DRAWS: &[u8] = b"Random";
-        (self.0.values()).any(|text| text.windows(DRAWS.len()).any(|word| word == DRAWS))
+        self.mention("Random")
+    }
+
+    /// Whether the model loads TLAPS's library, which holds other versions of `Bags` and
+    /// `FiniteSets` than TLC does
+    pub fn use_proofs(&self) -> bool {
+        self.mention("TLAPS")
+    }
+
+    fn mention(&self, word: &str) -> bool {
+        let word = word.as_bytes();
+        (self.0.values()).any(|text| text.windows(word.len()).any(|found| found == word))
     }
 
     /// Writes a private copy, since runs leave files beside the spec

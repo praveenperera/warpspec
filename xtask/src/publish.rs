@@ -1,9 +1,10 @@
 //! The crates a release publishes to crates.io and the order they go up in, derived from
 //! `cargo metadata` rather than listed by hand: the root workspace's members and the path
 //! dependencies they reach outside it (warpspec-host, which builds as its own workspace so
-//! `warpspec check` can build runners against a copy of it). A crate goes up only after every
-//! crate it depends on, dev-dependencies that keep a version included, since crates.io refuses
-//! a crate whose dependencies it does not have
+//! crates/reference can build it beside one generated model), without the development tools
+//! [`DEVELOPMENT_ONLY`] names. A crate goes up only after every crate it depends on,
+//! dev-dependencies that keep a version included, since crates.io refuses a crate whose
+//! dependencies it does not have
 //!
 //! `cargo xtask publish-order` prints the order; `cargo xtask publish` publishes in it, skipping
 //! the versions crates.io already has, so a rerun of a partly published release finishes it.
@@ -20,6 +21,11 @@ use serde::Deserialize;
 use crate::util;
 
 pub(crate) const REGISTRATION_HELP: &str = "To add a crate to an existing release series, use a clean commit that includes the new crate before the workspace version bump, not the new release tag. Use the last published workspace version for the new crate and pin its internal dependencies to that same published version. Run `cargo xtask publish --allow-new` with a token that can publish new crates. Configure the crate's trusted publisher for praveenperera/warpspec, release.yml, environment crates-io. Then bump all versions and pins together and let the release workflow publish the tag.";
+
+/// The workspace members no release publishes. Each is named, since a crate marked
+/// `publish = false` by mistake must stop a release rather than stay out of it, and it still
+/// needs that mark to be left out
+const DEVELOPMENT_ONLY: &[&str] = &["warpspec-reference"];
 
 /// A crate the release publishes
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,8 +111,9 @@ fn metadata(manifest: &Path) -> Result<Metadata> {
     serde_json::from_slice(&output.stdout).wrap_err("parsing cargo metadata")
 }
 
-/// Every crate the release publishes, by name: the members of the workspace at `root` and
-/// the path dependencies they reach outside it, with theirs
+/// Every crate the release publishes, by name: the members of the workspace at `root` but the
+/// [`DEVELOPMENT_ONLY`] ones, and the path dependencies they reach outside it, with theirs.
+/// Fails on a crate that depends on one left out
 pub fn crates(root: &Path) -> Result<BTreeMap<String, Crate>> {
     let mut found: BTreeMap<String, Crate> = BTreeMap::new();
     let mut pending = vec![(root.join("Cargo.toml"), true)];
@@ -122,7 +129,9 @@ pub fn crates(root: &Path) -> Result<BTreeMap<String, Crate>> {
             .iter()
             .filter(|p| members.contains(p.id.as_str()))
         {
-            if found.contains_key(&package.name) {
+            let publishable = !package.publish.as_ref().is_some_and(Vec::is_empty);
+            let left_out = !publishable && DEVELOPMENT_ONLY.contains(&package.name.as_str());
+            if left_out || found.contains_key(&package.name) {
                 continue;
             }
             let mut deps = BTreeSet::new();
@@ -138,7 +147,7 @@ pub fn crates(root: &Path) -> Result<BTreeMap<String, Crate>> {
                     version: package.version.clone(),
                     manifest: package.manifest_path.clone(),
                     member: root_workspace,
-                    publishable: !package.publish.as_ref().is_some_and(Vec::is_empty),
+                    publishable,
                     deps,
                 },
             );
@@ -147,7 +156,7 @@ pub fn crates(root: &Path) -> Result<BTreeMap<String, Crate>> {
     for krate in found.values() {
         if let Some(missing) = krate.deps.iter().find(|d| !found.contains_key(*d)) {
             bail!(
-                "{} depends on {missing} by path, which is no crate found",
+                "{} depends on {missing} by path, which is no crate the release publishes",
                 krate.name
             );
         }
@@ -511,6 +520,64 @@ mod tests {
             .map(|c| c.name)
             .collect();
         assert_eq!(names, ["intern", "store", "host", "syntax", "gen", "cli"]);
+    }
+
+    #[test]
+    fn a_release_of_this_checkout_leaves_out_only_the_reference() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let members: BTreeSet<String> = metadata(&root.join("Cargo.toml"))
+            .unwrap()
+            .packages
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let published: BTreeSet<String> = ordered(&root)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let left_out: Vec<_> = members.difference(&published).collect();
+        assert_eq!(left_out, ["warpspec-reference"]);
+    }
+
+    /// Only the mark and the name together leave a crate out, and only where nothing published
+    /// needs it
+    #[test]
+    fn an_unpublished_crate_stops_a_release_unless_it_is_a_development_tool() {
+        let names = |tool: &str, tool_publish: bool, app_deps: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |path: &str, text: String| {
+                let path = dir.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(
+                "Cargo.toml",
+                format!(
+                    "[workspace]\nmembers = [\"tool\"]\n\
+                     [package]\nname = \"app\"\nversion = \"1.0.0\"\n[dependencies]\n{app_deps}"
+                ),
+            );
+            write(
+                "tool/Cargo.toml",
+                format!(
+                    "[package]\nname = \"{tool}\"\nversion = \"1.0.0\"\npublish = {tool_publish}\n"
+                ),
+            );
+            write("src/lib.rs", String::new());
+            write("tool/src/lib.rs", String::new());
+            ordered(dir.path())
+                .map(|crates| crates.into_iter().map(|c| c.name).collect::<Vec<_>>())
+                .map_err(|e| e.to_string())
+        };
+        let reference = DEVELOPMENT_ONLY[0];
+        assert_eq!(names(reference, false, "").unwrap(), ["app"]);
+        assert_eq!(names(reference, true, "").unwrap(), ["app", reference]);
+        let marked = names("other", false, "").unwrap_err();
+        assert!(marked.contains("is publish = false"), "{marked}");
+        let needed = format!("{reference} = {{ path = \"tool\", version = \"1.0.0\" }}\n");
+        let needed = names(reference, false, &needed).unwrap_err();
+        assert!(needed.contains("app depends on"), "{needed}");
     }
 
     #[test]

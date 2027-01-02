@@ -3247,7 +3247,8 @@ mod tests {
                 seen_states: false,
                 search,
             };
-            search::run::<P>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
+            let storage = crate::Storage::default().resolve().unwrap();
+            search::run::<P>(&mut Discoveries::new(&storage).unwrap(), &request, &storage).unwrap()
         }
 
         fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
@@ -3402,7 +3403,7 @@ mod tests {
             assert_eq!(damage(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
         }
 
-        fn indexed_claim(storage: &crate::Storage, word: u64) -> SearchExit {
+        fn indexed_claim(storage: &crate::ResolvedStorage, word: u64) -> SearchExit {
             SCRIPT.with_borrow_mut(|s| *s = Script {
                 builds: vec![(0, 2, KEPT, word), (1, 1, KEPT, 9)], count: Count::Exact, malformed: false,
             });
@@ -3423,7 +3424,7 @@ mod tests {
         #[test]
         fn bitmap_returns_the_original_discovery() {
             let _runtime = crate::rt::test_support::runtime_alone();
-            let exit = indexed_claim(&Default::default(), 255);
+            let exit = indexed_claim(&crate::Storage::default().resolve().unwrap(), 255);
             let row = &expansion(&exit).path.last;
             assert_eq!(row.emissions[0].candidate.admission, Admission::New);
             assert_eq!(row.emissions[1].candidate.admission, Admission::Visited);
@@ -3433,11 +3434,11 @@ mod tests {
         #[test]
         fn wide_claims_keep_colliding_low_words_after_the_index_moves_to_disk() {
             let _runtime = crate::rt::test_support::runtime_alone();
-            use crate::{Storage, StorageTable};
+            use crate::{Memory, Storage, StorageTable};
             let dir = std::env::temp_dir().join(format!("warpspec-wide-{}", std::process::id()));
             // x = 256 has the same low hash as the root but a different high word
-            for spill in [None, Some((dir.clone(), 32))] {
-                let storage = Storage { table: StorageTable::Wide, spill, ..Default::default() };
+            for memory in [Memory::Automatic, Memory::Spill { dir: dir.clone(), ram: Some(32) }] {
+                let storage = Storage { table: StorageTable::Wide, memory, ..Default::default() }.resolve().unwrap();
                 let exit = indexed_claim(&storage, 256);
                 let row = &expansion(&exit).path.last;
                 assert_eq!(row.emissions[0].candidate.admission, Admission::New);
@@ -3676,7 +3677,8 @@ mod tests {
                 seen_states: false,
                 search: Search::Bfs,
             };
-            let exit = search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
+            let storage = crate::Storage::default().resolve().unwrap();
+            let exit = search::run::<Scripted>(&mut Discoveries::new(&storage).unwrap(), &request, &storage).unwrap();
             assert_eq!(damage(&exit), "malformed original build evidence");
         }
 

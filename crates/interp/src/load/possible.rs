@@ -116,10 +116,9 @@ impl Loader<'_> {
                         && self.origins[i].0 == written.0
                         && self.origins[i].1 == written.1
                 });
-                let hidden = self
-                    .dropped
-                    .iter()
-                    .any(|(at, d)| *at == home && d.name == bindings::lowered(operator));
+                let name = bindings::lowered(operator);
+                let hidden = self.ambiguous.contains_key(name)
+                    && (self.dropped.iter()).any(|d| d.home == home && d.def.name == name);
                 match (id, hidden) {
                     (Some(id), false) => Some(Ok(OpId::from_index(id))),
                     (_, true) => Some(Err(unread())),

@@ -2,9 +2,9 @@
 //! Cranelift JIT compiles in-process from the IR, so checking it runs no rustc
 //!
 //! [`lower_cpu_module`] packages the typed module and gives the IR with the metadata the drivers
-//! need, or the blocker that sends the model to the rustc runner: liveness atoms the lowering
-//! cannot translate (the rustc runner runs the Rust atoms, so a liveness check is never
-//! dropped), a state wider than the drivers hold, or invariant flags not at the ABI's bits
+//! need, or the blocker that keeps the model off the JIT: liveness atoms the lowering cannot
+//! translate (so a liveness check is never dropped), a state wider than the drivers hold, or
+//! invariant flags not at the ABI's bits
 
 use crate::gpu::{Blocker, Kind};
 use crate::interp::{Error, Value};
@@ -35,7 +35,7 @@ pub fn check_width(words: usize) -> Result<(), Blocker> {
         return Err(Blocker::new(
             Kind::Capacity,
             format!("a state of {words} words, past the {MAX_WORDS} the model ABI's drivers hold"),
-            "narrow the state with bounds in TypeOK or a smaller --int-bits, or check it with the rustc runner",
+            "narrow the state with bounds in TypeOK or a smaller --int-bits, or check it with --cpu-backend interp",
         ));
     }
     Ok(())

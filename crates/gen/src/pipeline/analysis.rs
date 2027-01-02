@@ -28,6 +28,7 @@ mod shape;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use warpspec_abi::check_order::{Reductions, TemporalGraph};
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
@@ -40,7 +41,7 @@ pub(crate) use self::effects::EffectFacts;
 pub use self::effects::EffectSummary;
 pub(crate) use self::forms::{
     Assignment, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm,
-    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms,
+    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionForm, ValueForm, VarForms,
     WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
     lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };
@@ -923,12 +924,14 @@ fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
     })
 }
 
-/// The temporal checks startup prepared, none where the compiled search leaves them out: under
-/// both a VIEW and a SYMMETRY the liveness pass, which walks single states under a SYMMETRY,
-/// would have to tell apart states the VIEW merges
+/// The temporal checks startup prepared, none where no graph answers them under the cfg's VIEW
+/// and the permutations in effect
 pub(super) fn temporal_plan<'i, 's>(input: &'i CompilerInput<'s>) -> Option<&'i TemporalPlan<'s>> {
-    let merged = input.plan.view.is_some() && input.plan.symmetry.is_some();
-    input.temporal.as_ref().filter(|_| !merged)
+    let graph = TemporalGraph::select(Reductions {
+        view: input.plan.view.is_some(),
+        permutes: !input.symmetry.is_empty(),
+    });
+    input.temporal.as_ref().filter(|_| graph.is_ok())
 }
 
 /// Whether the compiled search evaluates any PROPERTY, which its liveness tables then state
