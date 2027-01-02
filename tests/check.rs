@@ -11244,9 +11244,11 @@ Check == ~IsInjective(P)
 Sort == Cardinality(P) = 2
 Absent == [a |-> 1] \notin P
 ====";
-    for (name, body) in [
+    // a compiled graph can lose the order Java uses for IsInjective
+    for (name, compiled_declines, body) in [
         (
             "FilterOrder",
+            true,
             r"VARIABLES x, y
 F == {g \in [{1} -> {(20 :> x @@ 30 :> 1 @@ 10 :> TRUE)}] : TRUE}
 Init == x = 1 /\ y = 0
@@ -11256,6 +11258,7 @@ Next == /\ \E g \in F : Cardinality({g[1], (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)})
         ),
         (
             "SubOrder",
+            true,
             r"VARIABLE x
 S == INSTANCE Sub WITH P <- (20 :> x @@ 30 :> 1 @@ 10 :> TRUE)
 Init == x = 1
@@ -11263,6 +11266,7 @@ Next == S!Norm /\ S!Check /\ UNCHANGED x",
         ),
         (
             "SubMembers",
+            false,
             r"VARIABLE x
 S == INSTANCE Sub WITH P <- {<<x, 2>>, <<2, 3>>}
 Init == x = 1
@@ -11289,12 +11293,12 @@ Next == S!Sort /\ S!Absent /\ UNCHANGED x",
                 "--json",
             ]);
             let v = json(&out);
-            // a compiled graph can lose the order Java uses for IsInjective, or the member TLC
-            // compares first
-            if matches!(backend, "jit" | "rustc") && out.status.code() == Some(1) {
-                assert_eq!(v["result"], "stopped");
-                assert_eq!(v["error"]["reason"], "unsupported");
-                assert!(v["stats"].is_null() && v["trace"].is_null());
+            if compiled_declines && matches!(backend, "jit" | "rustc") {
+                let at = format!("{name} {backend}: {v}");
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
             } else {
                 assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
                 assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
