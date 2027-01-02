@@ -363,6 +363,9 @@ pub(crate) struct Spec<'a> {
     /// Whether a conditional copied the rest of a path, or a function its body, that
     /// [`expansion::Written::Once`] might write once
     copies: bool,
+    /// Whether the body of a function runs in a loop, which keeps less of each entry than a copy
+    /// for each key does
+    walks_keys: bool,
     /// Whether a recursion was unfolded past the calls the values of its first one allow
     deepens: bool,
     /// The traps for a result wider than an integer register. Each depends on nothing but the
@@ -463,6 +466,7 @@ impl<'a> Spec<'a> {
             branching: HashSet::new(),
             written: expansion::Written::Copied,
             copies: false,
+            walks_keys: false,
             deepens: false,
             overflows: Vec::new(),
             unjoined: HashSet::new(),

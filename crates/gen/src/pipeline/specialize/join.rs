@@ -129,7 +129,7 @@ impl<'a> Spec<'a> {
         els: impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> R<Action>,
     ) -> R<Action> {
         match self.written {
-            Written::Copied => self.copies |= !k.short(),
+            Written::Copied | Written::Apart => self.copies |= !k.short(),
             Written::Once | Written::Shallow => {
                 if let Some((joined, row)) = self.join_branches(&c, site, k, st, &then, &els)? {
                     return self.leave_joined(joined, row, k, st.clone());

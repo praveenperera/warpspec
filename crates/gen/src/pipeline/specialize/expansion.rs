@@ -16,6 +16,8 @@ pub(super) enum Written {
     /// The rest of a path once in each branch of a conditional action, and the body of a short
     /// function once for each key
     Copied,
+    /// As [`Self::Copied`], with the body of a long function copied for each key too
+    Apart,
     /// The rest of a path once after the branches, where they join, and the body of a function
     /// in a loop
     Once,
@@ -25,7 +27,9 @@ pub(super) enum Written {
 }
 
 /// Specializes the check with all code copied that may be, and with less only where no limit
-/// gives a program the compiler has room for
+/// gives a program the compiler has room for. A loop over the keys of a function may leave too
+/// little known of an entry for what reads it, so a program with one that is declined is tried
+/// with the entries written out
 pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -36,6 +40,7 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
 ) -> Result<T, ControlledError> {
     let mut less = Less::default();
     let mut written = Written::Copied;
+    let mut declined = None;
     loop {
         let made = under_limits(
             layout.clone(),
@@ -46,23 +51,29 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
             &fits,
             &under,
         );
-        written = match (&made, written) {
-            (
-                Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))),
-                Written::Copied,
-            ) if less.once => Written::Once,
-            (
-                Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))),
-                Written::Copied | Written::Once,
-            ) if less.shallow => Written::Shallow,
-            _ => return made,
+        let Err(ControlledError::Lower(LowerError::Declined(why))) = &made else {
+            return made;
+        };
+        let outgrown = matches!(why, DeclineReason::Expansion(_));
+        written = match written {
+            Written::Copied if outgrown && less.once => Written::Once,
+            Written::Copied | Written::Once if outgrown && less.shallow => Written::Shallow,
+            Written::Copied if !outgrown && less.apart => {
+                declined = Some(made);
+                Written::Apart
+            }
+            // why the program with its loops is declined says more than its size without them
+            Written::Apart => return declined.unwrap_or(made),
+            Written::Copied | Written::Once | Written::Shallow => return made,
         };
     }
 }
 
-/// What would make a program that outgrew the compiler smaller
+/// What a program that is declined may gain by being written in another way
 #[derive(Default)]
 struct Less {
+    /// [`Written::Apart`], which is not smaller but knows more
+    apart: bool,
     /// [`Written::Once`]
     once: bool,
     /// [`Written::Shallow`]
@@ -70,7 +81,7 @@ struct Less {
 }
 
 /// Expand Init with its own unroll limit before trying smaller search expansions. `less`
-/// takes what would make the program smaller than `written` does
+/// takes what may help a program `written` is declined for
 fn under_limits<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -115,6 +126,7 @@ fn under_limits<'i, 's, T>(
         };
         s.written = written;
         let parts = searched(&layout, &mut s, init, unroll);
+        less.apart |= s.walks_keys;
         less.once |= s.copies;
         less.shallow |= s.deepens;
         if let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) =

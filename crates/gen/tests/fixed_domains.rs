@@ -268,3 +268,33 @@ Next == n < 4 /\ n' = n + 1 /\ q' = <<n>>
         .compiles(End::Pass, (5, 5, 5));
     });
 }
+
+/// A loop keeps less of each entry than a copy of the body for each key. Where a later use
+/// needs more, the entries are written out
+#[test]
+fn a_use_the_loop_does_not_serve_has_its_entries_written_out() {
+    on_checker_stack(|| {
+        for (name, value) in [
+            (
+                "SelectedDomain",
+                r"Cardinality(DOMAIN SelectSeq(F(n), LAMBDA z : z % 2 = 0))",
+            ),
+            (
+                "SelectedMember",
+                r"Cardinality({j \in DOMAIN SelectSeq(F(n), LAMBDA z : z > 60) : j > 1})",
+            ),
+            ("PartDomain", "Cardinality(DOMAIN SubSeq(F(n), 2, 60 + n))"),
+        ] {
+            Case::new(
+                name,
+                &format!(
+                    "EXTENDS Integers, Sequences, FiniteSets\nVARIABLES n, y\n\
+                     F(k) == [i \\in 1..66 |-> i + k]\nInit == n = 0 /\\ y = 0\n\
+                     Next == n < 4 /\\ n' = n + 1 /\\ y' = {value}"
+                ),
+                CFG,
+            )
+            .compiles(End::Pass, (5, 5, 5));
+        }
+    });
+}

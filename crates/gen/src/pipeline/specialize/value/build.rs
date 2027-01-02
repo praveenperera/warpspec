@@ -364,6 +364,7 @@ impl<'a> Spec<'a> {
         entry: &impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<Option<CoreVal>> {
         let written = match self.written {
+            Written::Apart => return Ok(None),
             Written::Copied => WRITTEN,
             Written::Once | Written::Shallow => COMPUTED,
         };
@@ -404,6 +405,7 @@ impl<'a> Spec<'a> {
             at: bound.elem,
             keys,
         };
+        self.walks_keys = true;
         let sort = plan.sort();
         let acc = self.temp(sort.clone(), shape);
         self.b.push(Stmt::Fold { acc, plan, body });
