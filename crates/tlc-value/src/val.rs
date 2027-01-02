@@ -466,7 +466,7 @@ impl Value {
                 (SetSource::Expression, _) => None,
             },
             Self::LazyFun(_) => None,
-            Self::Misread(m) => match m.readings().map(Self::sourced) {
+            Self::Misread(m) => match m.both().map(Self::sourced) {
                 [own, beside] if own == beside => own,
                 _ => None,
             },

@@ -288,7 +288,8 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let mut v = self.eval(f, env, cx)?;
+        // the parts no path names are passed on
+        let mut v = self.taken_whole(self.held(f, env, cx)?)?;
         let mut anew = false;
         for (path, x) in ups {
             let keys = path

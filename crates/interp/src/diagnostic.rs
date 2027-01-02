@@ -361,7 +361,7 @@ pub(crate) fn is_built_function(v: &Value) -> bool {
 /// tuples, records and sets it builds, and none to a function
 fn holds_no_source(v: &Value) -> bool {
     match v {
-        Value::Misread(m) => m.readings().into_iter().all(holds_no_source),
+        Value::Misread(m) => m.both().into_iter().all(holds_no_source),
         v => is_scalar(v) || is_built_function(v) && parts_hold_no_source(v),
     }
 }
@@ -376,7 +376,7 @@ fn parts_hold_no_source(v: &Value) -> bool {
             .iter()
             .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
         Value::Lazy(_) | Value::LazyFun(_) => false,
-        Value::Misread(m) => m.readings().into_iter().all(parts_hold_no_source),
+        Value::Misread(m) => m.both().into_iter().all(parts_hold_no_source),
     }
 }
 
@@ -418,7 +418,7 @@ fn tracked_without_source(v: &Value) -> bool {
             Value::Fun(kv, _) => kv
                 .iter()
                 .all(|(k, x)| tracked_without_source(k) && tracked_without_source(x)),
-            Value::Misread(m) => m.readings().into_iter().all(tracked_without_source),
+            Value::Misread(m) => m.both().into_iter().all(tracked_without_source),
             Value::Lazy(_) | Value::LazyFun(_) => false,
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         }
@@ -1106,7 +1106,7 @@ impl Machine<'_> {
                 Some(xs) => xs.iter().any(part),
                 None => true,
             },
-            Value::Misread(m) => m.readings().into_iter().any(part),
+            Value::Misread(m) => m.both().into_iter().any(part),
             Value::LazyFun(_) => true,
         }
     }
@@ -1224,7 +1224,7 @@ impl Machine<'_> {
                     self.converts_without_source(k) && self.converts_without_source(x)
                 }),
                 Value::Misread(m) => {
-                    (m.readings().into_iter()).all(|x| self.converts_without_source(x))
+                    (m.both().into_iter()).all(|x| self.converts_without_source(x))
                 }
                 Value::Bool(_)
                 | Value::Int(_)

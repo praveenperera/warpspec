@@ -1289,7 +1289,7 @@ fn result_records(
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = format!(
         "---- MODULE {name} ----
-EXTENDS Integers, TLC, IOUtils, Json
+EXTENDS Integers, Sequences, TLC, IOUtils, Json
 Seed == [stderr |-> \"\", exitValue |-> 1, stdout |-> \"\"]
 Echo(s) == IOExec(<<\"echo\", \"-n\", s>>)
 A == [exitValue |-> 0, stdout |-> \"a\", stderr |-> \"\"]
@@ -1477,6 +1477,100 @@ fn a_result_record_beside_a_sorted_one_answers_what_the_sort_left() {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
             assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
+        });
+    }
+}
+
+/// A misread field stops the check only where the answer shows which value TLC read. Each
+/// expression here over the record `b`, whose names TLC sorted away from its values, gives one
+/// value whichever it is. TLC 2026.11.28 (`-workers 1`)
+#[test]
+#[cfg(unix)]
+fn a_misread_field_no_result_shows_stops_nothing() {
+    let names = r#"{"stderr", "exitValue", "stdout"}"#;
+    for (at, (expression, want)) in [
+        ("DOMAIN [b EXCEPT !.stdout = @]", names),
+        ("DOMAIN [b EXCEPT !.stdout = <<@, 1>>]", names),
+        ("<<b.stdout, 1>>[2]", "1"),
+        ("LET v == b.stdout IN v = v", "TRUE"),
+        ("b = b", "TRUE"),
+        ("LET r == <<b.stdout, 1>> IN r = r", "TRUE"),
+        ("b.stdout \\in STRING", "TRUE"),
+        // the comparison sorts the record, which the change then copies
+        (
+            "LET s == [stdout |-> b.stdout, stderr |-> 1] IN <<s = s, ToString([s EXCEPT !.stdout = 1])>>",
+            r#"<<TRUE, "[stderr |-> 1, stdout |-> 1]">>"#,
+        ),
+        (r#"b.stdout = "b" \/ b.stdout = """#, "TRUE"),
+        (r#"IF b.stdout = "b" THEN 1 ELSE 1"#, "1"),
+        (r#"(IF b.stdout = "b" THEN <<1>> ELSE <<1, 2>>)[1]"#, "1"),
+        (
+            r#"CASE b.stdout = "b" -> "x" [] b.stdout = "" -> "x" [] OTHER -> "y""#,
+            r#""x""#,
+        ),
+        (r#"\E z \in {"", "b"} : z = b.stdout"#, "TRUE"),
+        (r#"{b.stdout, "", "b"}"#, r#"{"b", ""}"#),
+        (
+            r#"LET f[i \in 0..2] == IF i = 0 THEN b.stdout ELSE f[i - 1] IN f[2] # "q""#,
+            "TRUE",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assumes =
+            format!("ASSUME Echo(\"a\") = A\nASSUME LET b == Echo(\"b\") IN PrintT({expression})");
+        result_records(&format!("MisreadHidden{at}"), &assumes, |at, code, v| {
+            assert_eq!(code, Some(0), "{expression} {at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{expression} {at}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!([want]),
+                "{expression} {at}: {v}"
+            );
+        });
+    }
+}
+
+/// The neighbours of [`a_misread_field_no_result_shows_stops_nothing`] whose answer is another
+/// one for the value TLC reads, which the check refuses without a print made for either
+#[test]
+#[cfg(unix)]
+fn a_misread_field_a_result_shows_is_refused() {
+    for (at, expression) in [
+        "[b EXCEPT !.stdout = @].stdout",
+        "<<b.stdout, 1>>[1]",
+        r#"b.stdout = "b""#,
+        r#"LET r == [f |-> b.stdout] IN r.f = "b""#,
+        r#"b.stdout = "b" \/ b.stdout = "q""#,
+        r#"IF b.stdout = "b" THEN 1 ELSE 2"#,
+        r#"DOMAIN (IF b.stdout = "b" THEN <<1>> ELSE <<1, 2>>)"#,
+        r#"\E z \in {"b"} : z = b.stdout"#,
+        r#"{z \in {"", "b"} : z = b.stdout}"#,
+        r#"CHOOSE z \in {"", "b"} : z = b.stdout"#,
+        r#"{b.stdout, "b"}"#,
+        r#"LET f[i \in 0..2] == IF i = 0 THEN b.stdout ELSE f[i - 1] IN f[2] = "b""#,
+        // both readings give TRUE, and TLC prints what one of them alone does
+        r#"IF b.stdout = "b" THEN PrintT("own") ELSE TRUE"#,
+        // equal records, which TLC writes as it built them
+        r#"ToString(IF b.stdout = "b" THEN [stderr |-> 1, stdout |-> 2] ELSE [stdout |-> 2, stderr |-> 1])"#,
+        // one branch alone sorts the record the next element writes
+        r#"LET s == [stdout |-> 2, stderr |-> 1] IN <<IF b.stdout = "b" THEN s = [stderr |-> 1, stdout |-> 2] ELSE TRUE, ToString(s)>>"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assumes =
+            format!("ASSUME Echo(\"a\") = A\nASSUME LET b == Echo(\"b\") IN PrintT({expression})");
+        result_records(&format!("MisreadShown{at}"), &assumes, |at, code, v| {
+            assert_eq!(code, Some(1), "{expression} {at}: {v}");
+            assert_eq!(v["result"], "stopped", "{expression} {at}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{expression} {at}: {v}"
+            );
+            let prints = v["prints"].as_array();
+            assert!(prints.is_none_or(Vec::is_empty), "{expression} {at}: {v}");
         });
     }
 }
