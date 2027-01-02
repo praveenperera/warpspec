@@ -190,10 +190,7 @@ impl PackedModel for CachedModel {
     }
 
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
-        self.layout
-            .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
-            .into_iter()
-            .map(|(_, v)| warpspec_gen::pipeline::types::canon(v, tree))
-            .collect()
+        let handle = |id| self.resolve_handle(id);
+        warpspec_gen::pipeline::types::canon_state(&self.layout, state, &handle, tree)
     }
 }

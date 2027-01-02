@@ -10,7 +10,7 @@ pub use super::input_key::feed_compiler_input;
 pub use super::options::{
     CompileOptions, CompilePlan, GenerationLimit, LimitSource, SuccessorSink,
 };
-pub use super::package::{CompiledArtifact, CompiledPackage, canon};
+pub use super::package::{CompiledArtifact, CompiledPackage, canon, canon_state};
 pub(crate) use super::schema::INT_SET;
 pub use super::schema::{
     Bounds, LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, Sort, StateSchema, VarRepr,
