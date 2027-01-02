@@ -1,7 +1,7 @@
-READY: e57d1c05f7674d243bcdf9e7390cfbd4f576b3aa
+READY: 86fdde745f17c4b71ffea9c2e12c0023a20e5880
 Mode:       1 permissionMode:auto
 
-Composition `A \cdot B` is lowered as an action like any other on every compiled CPU backend. This tip can be merged now, with one known red test, named under "Still missing".
+Composition `A \cdot B` is lowered as an action like any other on every compiled CPU backend. This tip can be merged now. No test is known to fail on it.
 
 ## What it closes
 - **All 15 rows of the brief** match TLC on `jit`, `interp`, `auto`, `--compact` and `--spill` in exit, generated, distinct and trace, and in depth where the search finishes: in `ENABLED`, fairness, temporal checks, nested, and beside an ACTION_CONSTRAINT or action property.
@@ -24,19 +24,20 @@ Composition `A \cdot B` is lowered as an action like any other on every compiled
 | New `soundness_audit/composition_places` (207 cases, 15 tests; each test has cases that fail on the base binary) | pass |
 | `soundness_audit` tests matching `composition`; the two updated tests in `assigned` and `first_failure` | pass |
 | `warpspec-interp`, library and all integration tests | pass. 8 tests first failed because the example specs were missing, and passed when rerun with them |
-| `warpspec-gen`, library and integration tests | no failure; a few binaries are still running |
+| `warpspec-gen`, library and all integration tests | pass |
+| `tests/check.rs`, `spec_parts_action_properties_cdot_and_primes_match_tlc`: v0.4.0's answers expected again, on `jit` and `rustc`, exact, compact and spilled | pass |
 | `warpspec-ptx` library and `migrated_packed`, `ptxas` without the tool | pass |
-| `warpspec` library and 15 root suites, among them `tlc_ints` and `nested_temporal` | pass |
+| `warpspec` library and 25 root suites, among them `tlc_ints`, `nested_temporal`, `parallel_cdot_count_parity`, `forced_backends`, `eval_errors`, `symmetry_generated` and `tool_frames` | pass |
+| The 15 rows and 225 neighbours again on the binary of `e57d1c05f`, the last change to product code | same results |
 | `cargo fmt --check`, `check-arch`, `check-internal-ids` | pass |
 | clippy `-D warnings` | workspace passes on Rust 1.100.1, `xtask` on 1.101.0. On 1.100.1 `xtask/src/sentinel.rs:518`, which this branch does not touch, fails to compile its tests |
 | `xtask` library and `bench_cli` | pass. 3 `tlc_cache` tests fail only because this container sets `_JAVA_OPTIONS`, and pass without it |
 
-The last commit only renames a function; the suites ran on the same code before it, in part.
+Some suites ran before the last commits. After `3c5eafecc` only the name of one function changes in product code.
 
 ## Still missing
-- **Known red at this tip:** `tests/check.rs`, `spec_parts_action_properties_cdot_and_primes_match_tlc`, still expects the old stops. Its new expectations are written and running now, and are the next push.
-- Not finished or not run yet: the rest of `tests/check.rs`, `parallel_cdot_count_parity`, `cross_product`, `forced_backends`, `symmetry`, `live_spill` and other root suites; the other `soundness_audit` modules the change reaches (`instance_enabled`, `startup`, `stop_counts`, `stored_sets`, `liveness_atoms`, `jvm_properties`, `evaluation_order`).
-- Compile time and peak memory against the base: being measured.
+- Not finished or not run yet: the rest of `tests/check.rs`, `cross_product`, `symmetry`, `live_spill` and some other root suites; the other `soundness_audit` modules the change reaches (`instance_enabled`, `startup`, `stop_counts`, `stored_sets`, `liveness_atoms`, `jvm_properties`, `evaluation_order`).
+- Compile time and peak memory against the base, 74 models: peak memory is the same (sum 6.0 GB on both). Compile time sums to 22.0 s on the base and 22.5 s here, on a busy machine where single models vary by 30% both ways. It is measured again once the machine is quiet.
 
 ## For the merge
 - `crates/gen/src/pipeline/specialize/action.rs` and `analysis/infer/{step,eval}.rs` are also changed on `corpus-budget`, `enabled-in-instances`, `gpu-maps`, `jit-representation`, `jit-comparisons`, `known-sets`, `default-checks-b` and `union-lazy-operands`.
