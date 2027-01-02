@@ -260,6 +260,8 @@ pub enum ArenaOp {
     In,
     SubsetEq,
     Combine(SetOp),
+    /// `lo..hi`, whose ends are integers in registers
+    Interval,
     Flatten,
     Power,
     /// Core set-size check used to bound sets for `SUBSET`, `UNION`, `\cup`/`\cap`/`\`, set maps,
@@ -318,6 +320,7 @@ impl ArenaOp {
             | Self::Merge => (&[ANY, ANY], ANY),
             Self::Except => (&[ANY, ANY, ANY], ANY),
             Self::SubSeq => (&[ANY, Sort::Int, Sort::Int], ANY),
+            Self::Interval => (&[Sort::Int, Sort::Int], ANY),
         }
     }
 
@@ -330,6 +333,7 @@ impl ArenaOp {
             | Self::SubsetEq
             | Self::IsEmptySet
             | Self::Combine(_)
+            | Self::Interval
             | Self::Flatten
             | Self::Power
             | Self::SetSize

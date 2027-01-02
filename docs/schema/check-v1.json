@@ -615,7 +615,8 @@
         "seq_words": { "type": ["integer", "null"], "minimum": 1, "maximum": 16, "description": "null: the generator's own choice of one or two words" },
         "seq_cap_room": { "type": "boolean", "description": "Whether a sequence a CONSTRAINT caps held one element past its cap (--seq-cap-room)" },
         "set_cap": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "description": "Member capacity for unbounded sparse sets (--set-cap)" },
-        "set_range": { "type": "boolean", "description": "Whether a set of no known size had one bit for each of the few integers it can hold, which no member outgrows" }
+        "set_range": { "type": "boolean", "description": "Whether a set of no known size had one bit for each of the few integers it can hold, which no member outgrows" },
+        "set_whole": { "type": "boolean", "description": "Whether each set of no known size was kept whole outside the state, which has room for any" }
       }
     },
     "stop": {

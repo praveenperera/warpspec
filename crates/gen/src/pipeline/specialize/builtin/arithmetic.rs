@@ -9,7 +9,7 @@ use warpspec_value::{Fault, FaultClass};
 use super::super::{Halt, MAX_LISTED, R, Spec, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
@@ -56,6 +56,12 @@ impl<'a> Spec<'a> {
             (None, Some(h)) => (h.saturating_sub(INTERVAL_ROOM - 1), h),
             (None, None) => (0, INTERVAL_ROOM - 1),
         };
+        if (a.lo.is_none() || b.hi.is_none())
+            && self.facts.options().wider.set_whole
+            && self.has_arena()
+        {
+            return self.on_arena_or_trap(ArenaOp::Interval, [lo, hi], id);
+        }
         let int = |s: &Self, i: i64| i32::try_from(i).map(|i| CoreVal::Static(s.tree.int(i)));
         let (Ok(low), Ok(high)) = (int(self, least), int(self, most)) else {
             return super::super::too_large("an interval", None, id);

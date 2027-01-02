@@ -788,6 +788,7 @@ impl Spec<'_> {
             ArenaOp::Combine(SetOp::Union) => B::Union,
             ArenaOp::Combine(SetOp::Intersect) => B::Intersect,
             ArenaOp::Combine(SetOp::Difference) => B::SetMinus,
+            ArenaOp::Interval => B::Range,
             ArenaOp::Flatten => B::BigUnion,
             ArenaOp::Power => B::Subset,
             ArenaOp::SetSize | ArenaOp::Card => B::Cardinality,

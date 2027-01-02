@@ -12,6 +12,8 @@ pub(crate) struct Room {
     pub(crate) set_cap: u32,
     /// One bit for each value a set of no known size draws from
     pub(crate) set_range: bool,
+    /// Each set of no known size whole in the run's arena
+    pub(crate) set_whole: bool,
     pub(crate) seq_cap: bool,
 }
 
@@ -23,6 +25,7 @@ impl Room {
             "seq_cap_room": self.seq_cap,
             "set_cap": self.set_cap,
             "set_range": self.set_range,
+            "set_whole": self.set_whole,
         })
     }
 
@@ -43,6 +46,9 @@ impl Room {
         }
         if self.set_range != to.set_range {
             moved.push("one bit for each value a set can hold".into());
+        }
+        if self.set_whole != to.set_whole {
+            moved.push("sets of any size kept outside the state".into());
         }
         if self.seq_cap != to.seq_cap {
             moved.push("--seq-cap-room".into());

@@ -43,6 +43,8 @@ pub struct Room {
     pub set_cap: Option<u32>,
     /// One bit for each value a set of no known size draws from, where those are few enough
     pub set_range: bool,
+    /// Each set of no known size whole in the arena, which has room for any
+    pub set_whole: bool,
     /// One element past a constrained sequence's cap
     pub seq_cap: bool,
 }

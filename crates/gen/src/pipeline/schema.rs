@@ -270,6 +270,44 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
     .collect()
 }
 
+/// Gives the arena each set of no known size whose members the state would list, and says whether
+/// there was one. The sort changes with the bounds, so that operators work on the set there
+fn whole_sets(
+    sort: &mut Sort,
+    bounds: &mut Bounds,
+    listed: &impl Fn(&Sort, &Bounds) -> bool,
+) -> bool {
+    let open = matches!(bounds, Bounds::SetCap { max_len, .. } if max_len.is_open());
+    if open && listed(sort, bounds) {
+        *sort = Sort::Dynamic;
+        *bounds = Bounds::Dynamic;
+        return true;
+    }
+    match (sort, bounds) {
+        (Sort::Set(sort), Bounds::SetCap { elem, .. }) => whole_sets(sort, elem, listed),
+        (Sort::Seq(sort), Bounds::SeqLen { elem: slots, .. })
+        | (Sort::Function { range: sort, .. }, Bounds::Function { range: slots, .. }) => {
+            // the slots have one sort, so a set in any of them moves from all
+            let mut all = (**slots).clone();
+            let moved = whole_sets(sort, &mut all, listed);
+            if moved {
+                *slots = Slots::alike(all);
+            }
+            moved
+        }
+        (Sort::Tuple(sorts), Bounds::Tuple(parts)) => (sorts.iter_mut().zip(parts))
+            .fold(false, |moved, (sort, part)| {
+                whole_sets(sort, part, listed) | moved
+            }),
+        (Sort::Record(sorts), Bounds::Record(parts)) => (sorts.values_mut())
+            .zip(parts.values_mut())
+            .fold(false, |moved, (sort, part)| {
+                whole_sets(sort, part, listed) | moved
+            }),
+        _ => false,
+    }
+}
+
 /// The storage of one variable, before it has a place. `constrained` where a CONSTRAINT bounds its
 /// sequences
 fn choose(
@@ -316,6 +354,13 @@ fn choose(
         **range = Sort::Dynamic;
         *values = Slots::alike(Bounds::Dynamic);
         whole_sequences = true;
+    }
+    if opts.wider.set_whole && !input.request.target().is_gpu() {
+        let listed = |sort: &Sort, bounds: &Bounds| {
+            let repr = repr::repr_of(sort, bounds, opts, input, tree, Some(var));
+            matches!(repr, Ok((VarRepr::SparseSet { .. }, _)))
+        };
+        whole_sets(&mut sort, &mut bounds, &listed);
     }
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, opts, input.config.integers)?;

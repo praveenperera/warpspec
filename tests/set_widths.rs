@@ -130,6 +130,77 @@ fn a_set_that_outgrows_its_guess_gets_a_bit_for_each_integer() {
     }
 }
 
+/// No list and no row of bits holds these sets, so the search keeps them outside the state
+#[test]
+fn a_set_that_outgrows_every_list_is_kept_whole() {
+    let next = "x' = [x EXCEPT ![p] = 1..(Cardinality(@) * 2 + 1)]";
+    let sets = format!(
+        "VARIABLE x\n\
+         Sym == Permutations(P)\n\
+         Init == x = [p \\in P |-> {{}}]\n\
+         Next == \\E p \\in P : Cardinality(x[p]) < 300 /\\ {next}\n\
+         Inv == \\A p \\in P : Cardinality(x[p]) < 600\n"
+    );
+    for (name, body, cfg, code, totals) in [
+        (
+            "Interval",
+            "VARIABLE x\n\
+             Init == x = {}\n\
+             Next == Cardinality(x) < 5000 /\\ x' = 1..(Cardinality(x) * 2 + 1)\n\
+             Inv == x \\subseteq 1..100000\n",
+            "",
+            0,
+            (14, 14, 14),
+        ),
+        (
+            "InRecord",
+            "VARIABLE x\n\
+             Init == x = [a |-> {}, b |-> 0]\n\
+             Next == x.b < 9 /\\ x' = [x EXCEPT !.a = 1..(Cardinality(@) * 2 + 1), !.b = @ + 1]\n\
+             Inv == \\A i \\in x.a : i < 600\n",
+            "",
+            0,
+            (10, 10, 10),
+        ),
+        (
+            "InSet",
+            "VARIABLE x\n\
+             Init == x = {{}}\n\
+             Next == \\E s \\in x : Cardinality(s) < 9000 /\\ x' = {1..(Cardinality(s) * 2 + 1)}\n\
+             Inv == \\A s \\in x : Cardinality(s) < 5000\n",
+            "",
+            12,
+            (14, 14, 14),
+        ),
+        (
+            "Pairs",
+            "VARIABLE x\n\
+             Init == x = {}\n\
+             Next == /\\ Cardinality(x) < 300\n\
+             \x20       /\\ x' = {<<i, 0 - i>> : i \\in 1..(Cardinality(x) * 2 + 1)}\n\
+             Inv == \\A y \\in x : y[1] < 200\n",
+            "",
+            12,
+            (9, 9, 9),
+        ),
+        ("InFunction", &sets, "", 0, (100, 181, 19)),
+        ("Symmetric", &sets, "SYMMETRY Sym\n", 0, (55, 100, 19)),
+    ] {
+        for v in answers((name, body, cfg), code, totals) {
+            let steps = v["auto_widen"]["steps"].as_array().unwrap();
+            assert_eq!(
+                steps.last().unwrap()["to"]["set_whole"],
+                true,
+                "{name}: {v}"
+            );
+            if code == 12 {
+                let trace = v["trace"].as_array().unwrap();
+                assert_eq!(trace.len() as u64, totals.2, "{name}");
+            }
+        }
+    }
+}
+
 /// How many records there are says nothing of how many the sets hold
 #[test]
 fn a_small_set_of_many_possible_members_starts_small() {

@@ -92,6 +92,7 @@ impl Ctx<'_> {
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,
             ArenaOp::Combine(SetOp::Intersect) => ArenaFn::Inter,
             ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,
+            ArenaOp::Interval => ArenaFn::Interval,
             ArenaOp::Flatten => ArenaFn::BigUnion,
             ArenaOp::Power => ArenaFn::Powerset,
             ArenaOp::SetSize | ArenaOp::Card => ArenaFn::Card,

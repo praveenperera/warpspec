@@ -202,7 +202,8 @@ impl Widening {
 /// The layouts to try for a value that outgrew one of `guess`, of all the layout's guesses
 /// `all`, in order. Every guess that may be at fault grows at once, then each alone, since
 /// one that grows for no need can leave too little room for another. Wider integers leave an
-/// open sequence of them fewer elements, so they come with more words if need be
+/// open sequence of them fewer elements, so they come with more words if need be. A set that
+/// outgrows every list goes to the arena, which has room for any but is slower to work on
 fn candidates(
     now: CompileOptions,
     guess: &Guess,
@@ -256,6 +257,11 @@ fn candidates(
             }
         }
     }
+    if guess.set && !now.wider.set_whole {
+        let mut options = now;
+        options.wider.set_whole = true;
+        tried.push(options);
+    }
     tried
 }
 
@@ -274,6 +280,7 @@ fn room(options: CompileOptions, integers: IntegerPolicy) -> Room {
         seq_words: options.seq_room(),
         set_cap: options.set_room(),
         set_range: options.wider.set_range,
+        set_whole: options.wider.set_whole,
         seq_cap: options.cap_room(),
     }
 }
@@ -373,6 +380,7 @@ mod tests {
             now = next;
             steps.push(sizes(&now));
         }
+        assert_eq!(now.wider.set_whole, guess.set, "{guess:?}");
         steps
     }
 
@@ -428,7 +436,12 @@ mod tests {
         );
         assert_eq!(
             steps(start, &set()),
-            [(5, None, 32, false), (5, None, 64, false)]
+            [
+                (5, None, 32, false),
+                (5, None, 64, false),
+                // the same room, with each open set in the arena
+                (5, None, 64, false)
+            ]
         );
         let cap = Guess {
             seq_cap: true,
@@ -450,17 +463,21 @@ mod tests {
                 .map(|options| options.wider.set_range)
                 .collect()
         };
-        // the listed form is left for a model whose bits take too many words
-        assert_eq!(ranges(start), [true, false]);
+        // the listed form and the arena are left for a model whose bits take too many words
+        assert_eq!(ranges(start), [true, false, false]);
         assert_eq!(
             tried(start, &guess, &guess),
-            [(5, None, 32, false), (5, None, 32, false)]
+            [
+                (5, None, 32, false),
+                (5, None, 32, false),
+                (5, None, 16, false)
+            ]
         );
         let full = CompileOptions {
             set_cap: Some(MAX_SET_CAP),
             ..start
         };
-        assert_eq!(ranges(full), [true]);
+        assert_eq!(ranges(full), [true, false]);
     }
 
     #[test]
@@ -476,6 +493,10 @@ mod tests {
             int_bits: Some(40),
             seq_words: Some(16),
             set_cap: Some(64),
+            wider: pipeline::Room {
+                set_whole: true,
+                ..pipeline::Room::default()
+            },
             ..CompileOptions::default()
         };
         let sized = Guess {
@@ -502,6 +523,7 @@ mod tests {
                 (10, None, 16, false),
                 (5, None, 32, false),
                 (5, None, 16, true),
+                (5, None, 16, false),
             ]
         );
     }
