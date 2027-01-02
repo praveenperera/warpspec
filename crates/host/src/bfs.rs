@@ -387,7 +387,8 @@ impl Failure {
             | BfsExit::SafetyTemporal(_)
             | BfsExit::SafetyTemporalStop(_)
             | BfsExit::Lasso(_)
-            | BfsExit::LassoStop(_) => Self::Property(PropertyFailure::Other),
+            | BfsExit::LassoStop(_)
+            | BfsExit::OrbitsRaised(_) => Self::Property(PropertyFailure::Other),
             BfsExit::ExpansionFailure(e) => Self::expansion_fault::<P>(&e.failure)?,
             BfsExit::ExpansionStop(e) => Self::expansion_fault::<P>(&e.failure)?,
         })

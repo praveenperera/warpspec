@@ -215,6 +215,11 @@ pub(crate) enum BoundEvidence {
         graph: Option<Box<WireReplay>>,
     },
     Witness(Box<WireReplay>),
+    /// A temporal predicate raised on a state a SYMMETRY merges, which the run's own search
+    /// places
+    OrbitsRaised {
+        dispatch: Option<claim::Dispatch>,
+    },
 }
 
 /// The candidate and the error have both matched before insertion

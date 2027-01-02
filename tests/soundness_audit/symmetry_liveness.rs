@@ -142,10 +142,11 @@ fn tier0_leaves_the_check_over_orbits_to_the_compiled_pipeline() {
 }
 
 /// `Next` divides by zero from `x = {p2}`, a state only the search over every state keeps, as
-/// `{p1}` stands for its orbit. TLC (2026.11.28, `-workers 1 -fp 0`) never meets the error:
-/// with `WF_x(Next)` Full holds (3 distinct states, 4 generated, depth 3), and without it Full
-/// is violated, stuttering at `{p1}`. The check over every state meets it, so no backend may
-/// pass or report a violation there: each stops with an error
+/// `{p1}` stands for its orbit. TLC (2026.11.28, `-workers 1 -fp 0`) never meets the error there:
+/// with `WF_x(Next)` Full holds (3 distinct states, 4 generated), and without it Full is violated,
+/// stuttering at `{p1}`. Without the SYMMETRY it exits 255 on `{p2}` both times. The fairness
+/// condition raises that error, so it is the answer, with the counts of the search by orbits. An
+/// error of `Next` itself stops the check, as the search by orbits owns what Next gives
 const SYM_ERR: &str = "---- MODULE SymErr ----
 EXTENDS TLC, Integers
 CONSTANT P
@@ -161,43 +162,33 @@ Sym == Permutations(P)
 ";
 
 #[test]
-fn an_error_on_a_state_only_the_search_over_every_state_keeps_stops_the_check() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    for spec in ["Fair", "Unfair"] {
+fn an_error_on_a_state_only_the_search_over_every_state_keeps_never_passes() {
+    let model = |spec: &str| {
+        let name = format!("SymErr{spec}");
+        let text = SYM_ERR.replace("MODULE SymErr ", &format!("MODULE {name} "));
         let cfg = format!(
             "CONSTANT P = {{p1, p2}}\nSYMMETRY Sym\nSPECIFICATION {spec}\nPROPERTY Full\nCHECK_DEADLOCK FALSE\n"
         );
-        let name = format!("SymErr{spec}");
-        let text = SYM_ERR.replace("MODULE SymErr ", &format!("MODULE {name} "));
-        let (tla, conf) = write_spec(dir.path(), &name, &text, &cfg);
-        for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let args = [
-                "check",
-                arg(&tla),
-                arg(&conf),
-                "--cpu",
-                "--threads",
-                "1",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ];
-            let out = run(&args);
-            let v = json(&out);
-            let at = format!("{spec} {backend}");
-            assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            assert_eq!(v["lasso_trace"], Value::Null, "{at}: {v}");
-            // without fairness no ENABLED meets the error first, so the interpreter's
-            // second search does
-            if backend == "interp" && spec == "Unfair" {
-                let message = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    message.contains("a state the search by orbits did not stand for"),
-                    "{at}: {v}"
-                );
-            }
-        }
+        (name, text, cfg)
+    };
+    let (name, text, cfg) = model("Fair");
+    stopped_under_symmetry(&name, &text, &cfg, (255, (3, 4, 3), 2));
+
+    let (name, text, cfg) = model("Unfair");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, conf) = write_spec(dir.path(), &name, &text, &cfg);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = support::check(&tla, &conf, backend, &[]);
+        let at = format!("{backend}: {v}");
+        assert_eq!(code, Some(1), "{at}");
+        assert_eq!(v["result"], "stopped", "{at}");
+        assert_eq!(v["lasso_trace"], Value::Null, "{at}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            backend != "interp"
+                || message.contains("a state the search by orbits did not stand for"),
+            "{at}"
+        );
     }
 }
 
@@ -603,53 +594,67 @@ fn states_of_one_orbit_found_by_one_step_leave_the_stop_after_it_the_answer() {
     }
 }
 
-/// From `b` the search by orbits steps to `{p2}`, which `{p1}` stands for and was expanded
-/// before the tableau of Prop reached `b`. TLC (2026.11.28, `-workers 1 -fp 0`) expands it again
-/// as `{p2}`, where the fairness condition divides by zero, so it exits 255 before the search
-/// meets the false invariant. Which state of an orbit it expands again, and so which error it
-/// meets, can follow the order of its fingerprints, so no engine names the invariant or guesses
-/// the error. Without the steps through `b` TLC never expands `{p2}` and exits 0
-#[test]
-fn an_error_on_a_merged_state_tlc_expands_again_is_never_passed_over() {
-    let text = "---- MODULE BackAgain ----
+/// `{p1}` stands for `{p2}`, where the fairness condition divides by zero. From `b` the search by
+/// orbits steps to `{p2}` after it expanded `{p1}`, so TLC (2026.11.28, `-workers 1`, `-fp` 0, 7, 23
+/// and 61) expands it again as `{p2}` and exits 255 there, with 6 states generated and 4 distinct,
+/// before the search meets the false invariant. Without the SYMMETRY it exits 255 too, with 6 and 6
+fn merged_raise(name: &str, next: &str) -> String {
+    format!(
+        "---- MODULE {name} ----
 EXTENDS TLC, Integers
 CONSTANTS P, p2
 VARIABLES x, n, b
 vars == <<x, n, b>>
-Init == x = {} /\\ n = 0 /\\ b = FALSE
-Add == x = {} /\\ ~b /\\ \\E p \\in P : x' = {p} /\\ UNCHANGED <<n, b>>
-Mark == x = {} /\\ ~b /\\ b' = TRUE /\\ UNCHANGED <<x, n>>
-AddOther == b /\\ b' = FALSE /\\ x' = {p2} /\\ UNCHANGED n
-Count == x # {} /\\ n < 3 /\\ n' = n + 1 /\\ UNCHANGED <<x, b>>
-Next == Add \\/ Mark \\/ AddOther \\/ Count
-Bad == Next /\\ 1 \\div (IF x = {p2} THEN 0 ELSE 1) = 1
+Init == x = {{}} /\\ n = 0 /\\ b = FALSE
+Add == x = {{}} /\\ ~b /\\ \\E p \\in P : x' = {{p}} /\\ UNCHANGED <<n, b>>
+Mark == x = {{}} /\\ ~b /\\ b' = TRUE /\\ UNCHANGED <<x, n>>
+AddOther == b /\\ b' = FALSE /\\ x' = {{p2}} /\\ UNCHANGED n
+Count == x # {{}} /\\ n < 3 /\\ n' = n + 1 /\\ UNCHANGED <<x, b>>
+Next == {next}
+Bad == Next /\\ 1 \\div (IF x = {{p2}} THEN 0 ELSE 1) = 1
 Spec == Init /\\ [][Next]_vars /\\ WF_vars(Bad)
 Prop == b ~> n = 9
 Inv == n < 3
 Perms == Permutations(P)
 ====
-";
-    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANTS\nP = {p1, p2}\np2 = p2\n\
-               CHECK_DEADLOCK FALSE\nSYMMETRY Perms\nINVARIANT Inv\n";
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (tla, conf) = write_spec(dir.path(), "BackAgain", text, cfg);
-    for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let out = run(&[
-            "check",
-            arg(&tla),
-            arg(&conf),
-            "--cpu",
-            "--threads",
-            "1",
-            "--cpu-backend",
-            backend,
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-        assert!(v["violation"].is_null(), "{backend}: {v}");
+"
+    )
+}
+
+const MERGED_RAISE: &str = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANTS\nP = {p1, p2}\np2 = p2\n\
+                            CHECK_DEADLOCK FALSE\n";
+
+#[test]
+fn an_error_on_a_merged_state_tlc_expands_again_is_the_answer() {
+    let text = merged_raise("BackAgain", "Add \\/ Mark \\/ AddOther \\/ Count");
+    for inv in ["", "INVARIANT Inv\n"] {
+        for (symmetry, want) in [
+            ("SYMMETRY Perms\n", (255, (4, 6, 3), 2)),
+            ("", (255, (6, 6, 3), 2)),
+        ] {
+            let cfg = format!("{MERGED_RAISE}{symmetry}{inv}");
+            for v in stopped_under_symmetry("BackAgain", &text, &cfg, want) {
+                assert_eq!(v["trace"][1]["action"], "Mark", "{v}");
+            }
+        }
+    }
+}
+
+/// Without the steps through `b` TLC never expands `{p2}` under the SYMMETRY. It then exits 0 with
+/// 6 states generated and 5 distinct, though it exits 255 for the same error without the SYMMETRY
+/// (5 and 5). The error is on a behavior of the spec, so the check over every state gives it, with
+/// the counts of the search by orbits. That search meets a false invariant first, as TLC's does
+#[test]
+fn an_error_on_a_merged_state_tlc_never_expands_is_the_answer() {
+    let text = merged_raise("BackNever", "Add \\/ Count");
+    for (rest, want) in [
+        ("SYMMETRY Perms\n", (255, (5, 6, 5), 2)),
+        ("SYMMETRY Perms\nINVARIANT Inv\n", (12, (5, 6, 5), 5)),
+        ("", (255, (5, 5, 3), 2)),
+        ("INVARIANT Inv\n", (255, (5, 5, 3), 2)),
+    ] {
+        let cfg = format!("{MERGED_RAISE}{rest}");
+        stopped_under_symmetry("BackNever", &text, &cfg, want);
     }
 }
 

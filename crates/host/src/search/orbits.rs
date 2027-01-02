@@ -12,7 +12,7 @@ use color_eyre::eyre::{Report, Result, eyre};
 use super::frontier::Discovered;
 use super::row::check_ordered_walk;
 use super::visited::Visited;
-use crate::check_order::{NextStateOutcome, walk_next_state_solutions};
+use crate::check_order::{AtomRaised, NextStateOutcome, walk_next_state_solutions};
 use crate::generated::{BuildOutcome, Spec};
 use crate::liveness::claim::Next;
 
@@ -83,15 +83,18 @@ fn distinct<P: Spec>(kept: impl Iterator<Item = P::St>, from: &P::St) -> Vec<P::
 }
 
 /// What TLC's liveness step may have met before the error a search by orbits met
-pub(super) enum Before {
-    Raised,
+pub(super) enum Before<St> {
+    /// A temporal atom raised on a state the SYMMETRY merges
+    Atom(AtomRaised<St>),
+    /// Something else failed there
+    Failed,
     Violated,
 }
 
 /// The refusal of a search by orbits whose answer `before` leaves open
-pub(super) fn unsettled(before: &Before) -> Report {
+pub(super) fn unsettled<St>(before: &Before<St>) -> Report {
     let why = match before {
-        Before::Raised => "an error on a state the SYMMETRY merges, which TLC's liveness step may meet before the one found",
+        Before::Atom(_) | Before::Failed => "an error on a state the SYMMETRY merges, which TLC's liveness step may meet before the one found",
         Before::Violated => "a finite counterexample through orbits, which TLC's liveness step meets before the error found",
     };
     crate::HostStop::unsupported(why).into()
@@ -101,9 +104,9 @@ pub(super) fn unsettled(before: &Before) -> Report {
 /// discoveries again from another state of its orbit. TLC does so while it steps from a
 /// discovery, for an orbit it has stepped from by then, and for those the state leads to. Reads
 /// each such state once, of which TLC expands those a new tableau node needs
-pub(super) fn before<P: Spec>(states: &Discovered<P>, table: &Visited, rows: usize) -> Result<Option<Before>> {
+pub(super) fn before<P: Spec>(states: &Discovered<P>, table: &Visited, rows: usize) -> Result<Option<Before<P::St>>> {
     if P::meta().runtime.is_some() {
-        return Ok(Some(Before::Raised));
+        return Ok(Some(Before::Failed));
     }
     let mut met: HashSet<Vec<u64>> = HashSet::new();
     let mut again: Vec<P::St> = Vec::new();
@@ -125,11 +128,12 @@ pub(super) fn before<P: Spec>(states: &Discovered<P>, table: &Visited, rows: usi
                 continue;
             }
             if failed {
-                return Ok(Some(Before::Raised));
+                return Ok(Some(Before::Failed));
             }
             match step_on::<P>(&s, false, next.iter().copied())? {
                 Next::Passed => {}
-                Next::Atom(_) | Next::Safety { .. } => return Ok(Some(Before::Raised)),
+                Next::Atom(raised) => return Ok(Some(Before::Atom(raised))),
+                Next::Safety { .. } => return Ok(Some(Before::Failed)),
             }
         }
     }

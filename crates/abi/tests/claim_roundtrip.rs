@@ -1921,6 +1921,21 @@ fn a_failed_expansion_carries_only_the_liveness_step_its_search_makes() {
 }
 
 #[test]
+fn an_error_beside_the_kept_orbits_needs_liveness_and_an_evaluation_error() {
+    let exit = |site| {
+        SearchExit::Bfs(BfsExit::OrbitsRaised(OrbitsRaised {
+            atom: check(),
+            fault: Fault { site, ..fault() },
+        }))
+    };
+    assert_eq!(round(Search::Bfs, exit(17)), ClosingTotals::Unavailable);
+    reject(Search::Bfs, exit(INCOMPLETE_SITE));
+    let mut unchecked = request(Search::Bfs);
+    unchecked.liveness = false;
+    assert!(ExitClaim::new(unchecked, exit(17)).is_err());
+}
+
+#[test]
 fn dfid_exhaustion_requires_an_iteration_even_without_roots() {
     for distinct in [0, 1] {
         let exit = |bound| {

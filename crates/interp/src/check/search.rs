@@ -21,7 +21,7 @@ use crate::check::Found;
 use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
-use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
+use crate::check::liveness_step::{Unrecorded, Unreduced, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::Trace;
@@ -298,7 +298,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let Some(answer) = r.map_err(stop)? else {
         return Ok(None);
     };
-    let (mut verdict, trace) = match answer {
+    let (mut verdict, mut trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
             let stats = s.stats.finish(start.elapsed().as_secs_f64());
@@ -312,22 +312,8 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         && let Some(actions) = m.actions.get()
     {
         m.name_actions(actions);
-    } else if (matches!(
-        trace.as_ref().and_then(Trace::failure),
-        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
-    ) || matches!(
-        verdict,
-        Verdict::PropertyViolated {
-            kind: PropertyKind::SafetyTemporal,
-            ..
-        }
-    )) && let Some([action]) = prog.spec_info.actions.as_deref()
-    {
-        m.output
-            .messages
-            .borrow_mut()
-            .diagnostic_actions
-            .insert(action.name.clone(), Some(action.loc.location()));
+    } else {
+        name_lone_action(m, prog, &verdict, trace.as_ref());
     }
     if m.search.queue.get() == crate::eval::Queue::Finished
         && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry { .. })))
@@ -372,19 +358,32 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     }
     E::finish(&s, &verdict).map_err(stop)?;
-    let unreduced = match s.unrecorded.take() {
-        Some(Unrecorded::Symmetry { plan, .. }) => Some(*plan),
-        Some(Unrecorded::Claimed(_)) => None,
-        None => s.live.take().filter(Recorder::orbits).map(|g| g.plan),
+    let (unreduced, undecided) = match s.unrecorded.take() {
+        Some(Unrecorded::Symmetry { plan, why }) => (Some(*plan), Some(why)),
+        Some(Unrecorded::Claimed(_)) => (None, None),
+        None => (s.live.take().filter(Recorder::orbits).map(|g| g.plan), None),
     };
     let stats = std::mem::take(&mut s.stats);
     drop(s);
-    if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, states)) =
-            unreduced_liveness(m, &props, init, plan, exec, limits, start)?
-    {
-        verdict = Verdict::LivenessViolated { property, lasso };
-        ending = ending.map(|_| Ending::Lasso(states));
+    if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced) {
+        match unreduced_liveness(m, &props, init, plan, exec, limits, start)? {
+            Unreduced::Passed => {}
+            Unreduced::Lasso(property, lasso, states) => {
+                verdict = Verdict::LivenessViolated { property, lasso };
+                ending = ending.map(|_| Ending::Lasso(states));
+            }
+            Unreduced::Raised(raised, path) => {
+                if let Some(why) = raised_beside(undecided, ending.is_some()) {
+                    return Err(Stop::Unsupported(format!(
+                        "under the SYMMETRY, the search over every state for the temporal \
+                         PROPERTIES met an error on a state the search by orbits did not stand \
+                         for, {why}"
+                    )));
+                }
+                name_lone_action(m, prog, &raised, path.as_ref());
+                (verdict, trace) = (raised, path);
+            }
+        }
     }
     let stats = stats.finish(start.elapsed().as_secs_f64());
     Ok(Some((
@@ -398,6 +397,37 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         ),
         ending,
     )))
+}
+
+/// Names the one action of a Next with no disjunct by its place, as TLC's trace to an evaluation
+/// error or a finite counterexample does
+fn name_lone_action(m: &Machine<'_>, prog: &Program, verdict: &Verdict, trace: Option<&Trace>) {
+    let raised = matches!(
+        trace.and_then(Trace::failure),
+        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
+    );
+    let finite = matches!(
+        verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        }
+    );
+    if let Some([action]) = prog.spec_info.actions.as_deref()
+        && (raised || finite)
+    {
+        (m.output.messages.borrow_mut().diagnostic_actions)
+            .insert(action.name.clone(), Some(action.loc.location()));
+    }
+}
+
+/// Why an error the search over every state raised leaves the check with no answer: TLC's search
+/// by orbits may have met it first, or what runs after the search reads its counts
+fn raised_beside(undecided: Option<String>, finalizes: bool) -> Option<String> {
+    if let Some(why) = undecided {
+        return Some(format!("and TLC's search by orbits is undecided: {why}"));
+    }
+    finalizes.then(|| "which a POSTCONDITION or an ALIAS would finalize".to_owned())
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

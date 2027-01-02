@@ -45,6 +45,15 @@ pub(super) enum Unrecorded<'p> {
     Claimed(Box<Plan<'p>>),
 }
 
+/// What the search over every state of a spec with a SYMMETRY found of its temporal PROPERTIES
+pub(super) enum Unreduced {
+    Passed,
+    Lasso(String, Lasso, LassoStates),
+    /// A temporal predicate raised on a state or step no orbit's state stood for, with the trace
+    /// to the state expanded
+    Raised(Verdict, Option<Trace>),
+}
+
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
 /// orbits passed: a second search, with no SYMMETRY, that records the graph and makes no
 /// other check, under the first one's limits from `start`. It runs no effect, as it expands
@@ -57,7 +66,7 @@ pub(super) fn unreduced_liveness<'p>(
     exec: crate::uses::ExecutionPlan,
     limits: Limits,
     start: Instant,
-) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
+) -> Result<Unreduced, Stop> {
     let prog = m.prog;
     let mut s = Search {
         init_rng: m.rng_state(),
@@ -99,8 +108,13 @@ pub(super) fn unreduced_liveness<'p>(
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
-    let met = match r.map_err(stop)?.0 {
+    let (verdict, trace) = r.map_err(stop)?;
+    let met = match verdict {
         Verdict::Passed => None,
+        // the error is on a behavior of the spec, which a pass over the orbits only missed
+        v @ (Verdict::LivenessError { .. } | Verdict::InitTemporalError { .. }) => {
+            return Ok(Unreduced::Raised(v, trace));
+        }
         Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
         Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
         v @ (Verdict::NoNextAction
@@ -108,11 +122,9 @@ pub(super) fn unreduced_liveness<'p>(
         | Verdict::InvariantError { .. }
         | Verdict::Deadlock
         | Verdict::PropertyViolated { .. }
-        | Verdict::LivenessError { .. }
         | Verdict::Assumption { .. }
         | Verdict::LivenessViolated { .. }
         | Verdict::InitPropertyError { .. }
-        | Verdict::InitTemporalError { .. }
         | Verdict::ActionPropertyError { .. }
         | Verdict::TemporalError { .. }
         | Verdict::SpecError { .. }
@@ -130,7 +142,10 @@ pub(super) fn unreduced_liveness<'p>(
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
     let found = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)?;
-    Ok(found.map(|f| (f.property, f.lasso, f.states)))
+    Ok(match found {
+        None => Unreduced::Passed,
+        Some(f) => Unreduced::Lasso(f.property, f.lasso, f.states),
+    })
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

@@ -16,15 +16,17 @@ use super::lineage::Lineage;
 use super::row::check_ordered_walk;
 use super::visited::{Admitted, IndexStop, Numbering, Visited};
 use crate::Storage;
-use crate::check_order::Item;
+use crate::check_order::{AtomRaised, Item};
 use crate::generated::{BuildOutcome, Spec};
 use crate::init_order::{ClaimRoot, claim_roots};
 use crate::liveness::claim::{Generated, Next, Recorder};
 
 /// Outcome of the unreduced concrete-state liveness pass
-pub(super) enum Outcome {
+pub(super) enum Outcome<St> {
     Passed { stats: LivenessStats },
     Lasso { lasso: Lasso, stats: LivenessStats },
+    /// A temporal atom raised
+    Raised(AtomRaised<St>),
     Full(IndexStop),
 }
 
@@ -56,7 +58,7 @@ fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
 }
 
 /// Checks temporal PROPERTIES over the full concrete state graph
-pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
+pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome<P::St>> {
     let meta = P::meta();
     if meta.runtime.is_some_and(|rt| rt.one_worker) {
         return Err(crate::HostStop::unsupported(
@@ -85,8 +87,8 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
             Ok(Admitted::New) => {
                 states.push(&state)?;
                 lineage.push_root(ordinal, u32::try_from(init_index)?)?;
-                if recorder.admit(&state, true)?.is_some() {
-                    return Err(unreduced_stop("evaluating a temporal property on an initial state"));
+                if let Some(raised) = recorder.admit(&state, true)? {
+                    return Ok(Outcome::Raised(raised));
                 }
             }
             Ok(Admitted::Repeat(_)) => {}
@@ -123,6 +125,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         let mut build_failed: Option<&'static str> = None;
         let mut storage_stop: Option<IndexStop> = None;
         let mut host_err: Option<color_eyre::eyre::Report> = None;
+        let mut atom_raised: Option<AtomRaised<P::St>> = None;
 
         let walked = P::ordered_builds(&state, &mut |b| {
             if b.copies == 0 {
@@ -157,8 +160,8 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
                                 }
                                 match recorder.admit(&t, false) {
                                     Ok(None) => {}
-                                    Ok(Some(_)) => {
-                                        host_err = Some(unreduced_stop("evaluating a temporal property"));
+                                    Ok(Some(raised)) => {
+                                        atom_raised = Some(raised);
                                         return true;
                                     }
                                     Err(e) => {
@@ -204,6 +207,9 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         if let Some(e) = host_err {
             return Err(e);
         }
+        if let Some(raised) = atom_raised {
+            return Ok(Outcome::Raised(raised));
+        }
         if let Some(why) = build_failed {
             return Err(unreduced_stop(why));
         }
@@ -214,7 +220,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
         let initial = (index as u64) < init_count;
         match recorder.expanded(index as u32, &state, initial, &kept)? {
             Next::Passed => {}
-            Next::Atom(_) => return Err(unreduced_stop("evaluating a temporal property")),
+            Next::Atom(raised) => return Ok(Outcome::Raised(raised)),
             Next::Safety { .. } => return Err(unreduced_stop("a safety-temporal violation")),
         }
         expanded += 1;
@@ -597,6 +603,7 @@ mod tests {
                     assert_eq!(stats.edges, 2);
                 }
                 Outcome::Lasso { .. } => panic!("unexpected lasso"),
+                Outcome::Raised(_) => panic!("unexpected atom error"),
                 Outcome::Full(stop) => panic!("unexpected capacity stop: {stop:?}"),
             }
         }

@@ -193,7 +193,7 @@ fn holds<P: Spec>(lits: &[u32], s: &P::St, bits: &mut [u64]) -> Result<bool, Hal
 impl Halt {
     fn report(self) -> Report {
         match self {
-            Self::Raised => unsettled(&Before::Raised),
+            Self::Raised => unsettled::<()>(&Before::Failed),
             Self::Failed(e) => e,
         }
     }

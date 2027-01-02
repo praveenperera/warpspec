@@ -109,7 +109,7 @@ use crate::capability::{RunGrant, host_of};
 use crate::check::{
     BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    settle_result, stop,
+    mismatch, settle_result, stop,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
@@ -960,6 +960,22 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     )
                 })
             }
+            // only TLC's graph of orbits tells where its search meets the error, or whether it
+            // stops before it, and no compiled search records one
+            SearchInput::Compiled(BoundEvidence::OrbitsRaised { dispatch }) => {
+                run(*self.phase.started, finalizing, SearchInput::Full).and_then(|answer| {
+                    answer
+                        .map(|(mut found, ending)| {
+                            if matches!(found.0, Verdict::Passed | Verdict::LivenessViolated { .. })
+                            {
+                                return Err(stop(mismatch()));
+                            }
+                            found.1.dispatch = dispatch;
+                            Ok((found, ending))
+                        })
+                        .transpose()
+                })
+            }
             SearchInput::Dfid(depth) => {
                 run(*self.phase.started, finalizing, SearchInput::Dfid(depth))
             }
@@ -1121,6 +1137,15 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             .ok_or_else(|| self.rejected())?;
         let claim = matched.claim();
         let made_strings = packed.map_or(MadeStrings::None, PackedModel::made_strings);
+        if let claim::SearchExit::Bfs(claim::BfsExit::OrbitsRaised(_)) = claim.outcome() {
+            return Ok(BoundClaim {
+                made_strings,
+                evidence: BoundEvidence::OrbitsRaised {
+                    dispatch: claim.dispatch(),
+                },
+                brand: PhantomData,
+            });
+        }
         let value = self.decoder(input, made_strings);
         let lookups = self.decode_lookups(registers, seen, self.counts_witness(claim), value)?;
         let states = match packed {
