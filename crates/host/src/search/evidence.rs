@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use color_eyre::eyre::{Report, Result, bail, eyre};
 use warpspec_abi::{CapacityKind, StopReason};
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
-    Acceptance, Admission, Candidate, Edge, Emission, EngineStop, Expansion, History, Initial, Lasso, Later, Node,
-    Passed, Path, Progress, RaisedStep, SearchExit, Standing, Step, Stop, StopPath, Visit,
+    Acceptance, Admission, Candidate, Edge, Emission, EngineStop, Expansion, History, Initial, Lasso, LassoStates, Later,
+    Node, Occurrence, Passed, Path, Progress, RaisedStep, SearchExit, Standing, Step, Stop, StopPath, Visit,
 };
 
 use super::Discoveries;
@@ -17,7 +17,7 @@ use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, check_ordered_walk, named_check,
 use super::visited::{IndexStop, Visited};
 use crate::check_order::{AtomOn, AtomRaised};
 use crate::generated::{BuildOutcome, Spec, claim_refusal};
-use crate::liveness::claim::Cycle;
+use crate::liveness::claim::{Cycle, CycleWalk};
 
 /// The successors `parent` generates after its first `listed`, up to a build that raises, with
 /// what the search made of each. None from a model whose effects a second expansion repeats
@@ -198,9 +198,26 @@ fn edge_in(emissions: &[Emission], from: &[u64], words: &[u64]) -> Option<Edge> 
 
 /// Replays `from` via `ordered_builds` to locate the first kept occurrence reaching `to_words`
 fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Result<Option<Edge>> {
+    let to = |s: &P::St| &s.as_ref()[..P::words()] == to_words;
+    Ok(match first_successor::<P>(from, level, to)?.found {
+        Some((occurrence, _)) => Some(Edge::Real { occurrence }),
+        None => to(from).then_some(Edge::Stutter {}),
+    })
+}
+
+/// What [`first_successor`] met
+pub(crate) struct FirstSuccessor<St> {
+    /// The first wanted successor the constraints keep, and the occurrence that built it
+    pub found: Option<(Occurrence, St)>,
+    /// Whether the constraints pruned a successor ahead of it
+    pub past_pruned: bool,
+}
+
+/// The first kept successor of `from`, at 1-based `level` of its behavior, that is `wanted`
+pub(crate) fn first_successor<P: Spec>(from: &P::St, level: u64, wanted: impl Fn(&P::St) -> bool) -> Result<FirstSuccessor<P::St>> {
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
-    let mut found: Option<Edge> = None;
+    let mut met = FirstSuccessor { found: None, past_pruned: false };
     let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
     let walked = lineage::at_replay_level::<P, _>(level, || {
@@ -222,14 +239,15 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
                             bad = Some(ACTIONS_OUT_OF_ORDER);
                             return true;
                         };
-                        if &b.state.as_ref()[..P::words()] == to_words {
-                            found = Some(Edge::Real { occurrence: occurrence(action, number, &b, copy) });
+                        if wanted(b.state) {
+                            met.found = Some((occurrence(action, number, &b, copy), *b.state));
                             return true;
                         }
                     }
                     false
                 }
                 BuildOutcome::Pruned { .. } => {
+                    met.past_pruned = true;
                     for _ in 0..b.copies {
                         if counter.number(action).is_none() {
                             bad = Some(ACTIONS_OUT_OF_ORDER);
@@ -248,10 +266,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
     if let Err(why) = check_ordered_walk(walked, built) {
         bail!("checker error: {why} rebuilding temporal edge");
     }
-    if found.is_some() {
-        return Ok(found);
-    }
-    Ok((&from.as_ref()[..P::words()] == to_words).then_some(Edge::Stutter {}))
+    Ok(met)
 }
 
 /// The Init occurrence that found discovery `id`, an initial state
@@ -403,29 +418,60 @@ pub(crate) fn finite_path_from_lineage<P: Spec>(
     })
 }
 
-/// The product walk of a fair accepting cycle, whose nodes' states are `states`. A step from
-/// a state to itself is claimed as stuttering, which every behavior may do whether or not
-/// Next makes it
-pub(crate) fn lasso_claim(
-    history: &History,
+/// The claim of a fair accepting cycle, whose first state's Init occurrence `root` gives.
+/// `steps` lists the nodes of a walk the search found, closing at an index
+fn lasso(
     property: &str,
-    cycle: &Cycle,
-    states: &[Vec<u64>],
-) -> Option<Lasso> {
-    let next = |i: usize| if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 };
-    let mut nodes = Vec::with_capacity(cycle.nodes.len());
-    for (i, &(id, tableau)) in cycle.nodes.iter().enumerate() {
-        let (state, to) = (states.get(i)?, next(i));
-        let edge = if cycle.nodes[to].0 == id { Edge::Stutter {} } else { edge_to(history, id as usize, state, states.get(to)?)? };
-        nodes.push(Node { state: state.clone(), tableau, edge });
-    }
-    let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
-    Some(Lasso {
-        property: named_check(cycle.check, property)?,
-        initial: root_of(history, cycle.nodes.first()?.0 as usize)?,
+    cycle: Cycle,
+    root: impl FnOnce(u32) -> Option<u64>,
+    steps: impl FnOnce(&[(u32, u32)], usize) -> Result<Vec<Node>>,
+) -> Result<Lasso> {
+    let Cycle { check, walk, close, witnesses } = cycle;
+    let (states, first, nodes) = match walk {
+        CycleWalk::Found(found) => {
+            let &(first, _) = found.first().ok_or_else(|| eyre!("a temporal counterexample has no nodes"))?;
+            (LassoStates::Found, first, steps(&found, close)?)
+        }
+        CycleWalk::Replayed { root, nodes } => (LassoStates::Replayed, root, nodes),
+    };
+    let witnesses: Vec<u64> = witnesses.iter().map(|&i| i as u64).collect();
+    Ok(Lasso {
+        property: named_check(check, property).ok_or_else(|| eyre!("missing temporal property"))?,
+        initial: root(first).ok_or_else(|| eyre!("a temporal counterexample starts at a non-root state"))?,
+        states,
         nodes,
-        close_to: cycle.close as u64,
+        close_to: close as u64,
         acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
+    })
+}
+
+/// The nodes of the walk `found`, each with its state and the step `edge` gives from it to the
+/// next. A step from a state to itself is claimed as stuttering, which every behavior may do
+/// whether or not Next makes it
+fn walk_nodes(
+    found: &[(u32, u32)],
+    close: usize,
+    state: impl Fn(u32) -> Result<Vec<u64>>,
+    edge: impl Fn(u32, &[u64], &[u64]) -> Result<Option<Edge>>,
+) -> Result<Vec<Node>> {
+    let states = found.iter().map(|&(id, _)| state(id)).collect::<Result<Vec<_>>>()?;
+    let mut nodes = Vec::with_capacity(found.len());
+    for (i, &(id, tableau)) in found.iter().enumerate() {
+        let to = if i + 1 == found.len() { close } else { i + 1 };
+        let edge = if found[to].0 == id {
+            Edge::Stutter {}
+        } else {
+            edge(id, &states[i], &states[to])?.ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?
+        };
+        nodes.push((tableau, edge));
+    }
+    Ok(states.into_iter().zip(nodes).map(|(state, (tableau, edge))| Node { state, tableau, edge }).collect())
+}
+
+/// The claim of a fair accepting cycle by the steps `history` lists between `seen`'s states
+pub(crate) fn lasso_claim<P: Spec>(history: &History, seen: &Discovered<P>, property: &str, cycle: Cycle) -> Result<Lasso> {
+    lasso(property, cycle, |id| root_of(history, id as usize), |found, close| {
+        walk_nodes(found, close, |id| seen.words(id as usize), |id, from, to| Ok(edge_to(history, id as usize, from, to)))
     })
 }
 
@@ -434,39 +480,18 @@ pub(crate) fn lasso_from_lineage<P: Spec>(
     lineage: &Lineage,
     visited: &Visited,
     property: &str,
-    cycle: &Cycle,
+    cycle: Cycle,
 ) -> Result<Lasso> {
-    ensure!(!cycle.nodes.is_empty(), "a temporal counterexample has no nodes");
-    let mut recovered: HashMap<u64, (P::St, u64)> = HashMap::new();
-    for &(id, _) in &cycle.nodes {
-        lineage::resolve_node::<P>(lineage, visited, u64::from(id), &mut recovered)?;
-    }
-    let words = |s: &P::St| s.as_ref()[..P::words()].to_vec();
-    let next = |i: usize| if i + 1 == cycle.nodes.len() { cycle.close } else { i + 1 };
-    let mut nodes = Vec::with_capacity(cycle.nodes.len());
-    for (i, &(id, tableau)) in cycle.nodes.iter().enumerate() {
-        let (from_state, from_level) = recovered[&u64::from(id)];
-        let to = next(i);
-        let to_id = cycle.nodes[to].0;
-        let edge = if to_id == id {
-            Edge::Stutter {}
-        } else {
-            let to_words = words(&recovered[&u64::from(to_id)].0);
-            edge_from_state::<P>(&from_state, &to_words, from_level)?
-                .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?
-        };
-        nodes.push(Node { state: words(&from_state), tableau, edge });
-    }
-    let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
-    let initial = lineage
-        .root_ordinal(u64::from(cycle.nodes[0].0))
-        .ok_or_else(|| eyre!("a temporal counterexample starts at a non-root state"))?;
-    Ok(Lasso {
-        property: named_check(cycle.check, property).ok_or_else(|| eyre!("missing temporal property"))?,
-        initial,
-        nodes,
-        close_to: cycle.close as u64,
-        acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
+    lasso(property, cycle, |id| lineage.root_ordinal(u64::from(id)), |found, close| {
+        let mut recovered: HashMap<u64, (P::St, u64)> = HashMap::new();
+        for &(id, _) in found {
+            lineage::resolve_node::<P>(lineage, visited, u64::from(id), &mut recovered)?;
+        }
+        let at = |id: u32| recovered[&u64::from(id)];
+        walk_nodes(found, close, |id| Ok(at(id).0.as_ref()[..P::words()].to_vec()), |id, _, to| {
+            let (from, level) = at(id);
+            edge_from_state::<P>(&from, to, level)
+        })
     })
 }
 

@@ -1554,7 +1554,7 @@ mod parity {
     use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
     use serde_json::Value;
-    use warpspec_abi::wire::claim::{BfsExit, EngineStop, Request, Search, SearchExit, Stop, WalkRequest};
+    use warpspec_abi::wire::claim::{BfsExit, EngineStop, LassoStates, Request, Search, SearchExit, Stop, WalkRequest};
 
     use super::*;
     use crate::generated::{self, ClaimSearch};
@@ -2061,6 +2061,7 @@ mod parity {
                 }
             })
         };
+        assert_eq!(lasso(&ring(false).unwrap()), (0, 4));
         let why = refusal(ring(true));
         assert!(why.contains("VIEW"), "{why}");
     }
@@ -2079,7 +2080,10 @@ mod parity {
         assert_eq!(lasso(&states), (1, 2));
         for table in [StorageTable::Exact, StorageTable::Wide] {
             let views = search::<P>(&storage(table), |facts, _| facts.view = true).unwrap();
-            assert_eq!(views.claim().outcome(), states.claim().outcome(), "{table:?}");
+            let mut want = states.claim().outcome().clone();
+            let SearchExit::Bfs(BfsExit::LassoStop(found)) = &mut want else { panic!("{want:?}") };
+            found.lasso.states = LassoStates::Replayed;
+            assert_eq!(views.claim().outcome(), &want, "{table:?}");
         }
         let why = refusal(search::<P>(&storage(StorageTable::Exact), |facts, _| (facts.view, facts.symmetry) = (true, true)));
         assert!(why.contains("temporal PROPERTIES with both VIEW and SYMMETRY"), "{why}");

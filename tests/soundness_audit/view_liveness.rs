@@ -190,6 +190,41 @@ fn a_view_lasso_with_unreplayable_step_is_refused() {
     }
 }
 
+/// A `[][A]_v` property beside the one that fails takes no part in the lasso's replay: TLC
+/// reports Lands violated on ViewBoxLasso, with 4 states generated, 3 distinct and depth 3
+/// (results/tlc/regress/view_box_lasso-w1.log)
+#[test]
+fn a_view_lasso_replays_beside_a_box_action_property() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in BACKENDS {
+        for mode in modes(dir.path(), backend) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let (code, v) = check("ViewBoxLasso", "ViewBoxLasso", backend, &mode);
+            let at = format!("{backend} {mode:?}");
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Lands", "{at}: {v}");
+            assert_eq!(counts(&v), (3, 4, 3), "{at}: {v}");
+            assert_tier0(backend, &mode, &v, &at);
+            let states = |part: &str| -> Vec<(u64, u64)> {
+                let states = v["lasso_trace"][part].as_array();
+                let states = states.unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"));
+                let var = |s: &Value, name| s["vars"][name].as_u64().expect("a number");
+                states.iter().map(|s| (var(s, "x"), var(s, "n"))).collect()
+            };
+            let (stem, cycle) = (states("stem"), states("cycle"));
+            assert_eq!(stem.first().or(cycle.first()), Some(&(0, 0)), "{at}: {v}");
+            let path: Vec<_> = stem.iter().chain(&cycle).chain(cycle.first()).collect();
+            for step in path.windows(2) {
+                let &[&(x, n), &(to_x, to_n)] = step else {
+                    unreachable!()
+                };
+                let want = if x < 2 { x + 1 } else { 1 };
+                assert_eq!((to_x, to_n), (want, (n + 1) % 3), "{at}: {v}");
+            }
+        }
+    }
+}
+
 /// Under VIEW, TLC replays a stem it finds by a breadth-first search whose successor order
 /// follows its fingerprints. On ViewStemReplay, `x = 3` and `x = 4` share a view and both
 /// `x = 1` and `x = 2` step into it: under `-fp 0` TLC replays `0 -> 1 -> 3 -> 5` and reports
@@ -478,8 +513,7 @@ fn unbounded_sequences_under_a_view_require_concrete_closure() {
 ///
 /// A log that empties after length 127 returns to its first state on the 64th trip, so there
 /// the property fails and tier 0's lasso holds all 128 states: TLC exits 13 without the VIEW
-/// too, 129 generated, 128 distinct, depth 128. The compiled backends report no lasso through
-/// a state other than the one its view stands for, so they do not answer that spec
+/// too, 129 generated, 128 distinct, depth 128. The compiled backends replay the same walk
 #[test]
 fn a_walk_that_outgrows_the_replay_is_no_lasso() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -539,6 +573,9 @@ P == <>[](Len(log) = 200)
         ("interp", &[][..]),
         ("interp", &["--no-trace"]),
         (AUTO_COLD, &[]),
+        ("jit", &[]),
+        ("jit", &["--no-trace"]),
+        ("rustc", &[]),
     ] {
         let at = format!("{backend} {mode:?}");
         let (code, v) = check(&ring, backend, mode);
@@ -594,7 +631,9 @@ fn xy_states(v: &Value, at: &str) -> Vec<(Value, Value, Value)> {
 /// (view_pruned_init-w1.log), whose ACTION_CONSTRAINT prunes nothing
 /// (view_pruned_init_act-w1.log). The compiled pipeline's model generates the kept states
 /// alone, and once its search pruned one it refuses the counterexample rather than print a
-/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC does
+/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC
+/// does. Where nothing was pruned every backend replays the lasso through `<<1, 4>>`, which
+/// the search merged into `<<1, 1>>`
 #[test]
 fn a_view_lasso_replays_through_states_the_constraints_prune() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -617,9 +656,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
                 let compiled = matches!(backend, "jit" | "rustc") || mode.contains(&"--spill");
-                if compiled {
-                    // even with no pruned state a compiled loop must return to its
-                    // concrete representative, not merely to a state with the same view
+                if compiled && pruned {
                     assert_eq!(code, Some(1), "{at}: {v}");
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
@@ -629,8 +666,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                     );
                     let message = v["error"]["message"].as_str().unwrap_or_default();
                     assert!(
-                        message.contains("VIEW")
-                            && message.contains(if pruned { "CONSTRAINT" } else { "replay" }),
+                        message.contains("VIEW") && message.contains("CONSTRAINT"),
                         "{at}: {v}"
                     );
                     continue;

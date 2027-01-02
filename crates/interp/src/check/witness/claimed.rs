@@ -214,9 +214,9 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
         }
         let full_states =
             self.live.is_none() && matches!(self.unrecorded, Some(Unrecorded::Symmetry(_)));
-        if full_states {
-            // an unreduced SYMMETRY lasso walks concrete states that were not orbit
-            // representatives, so safety checks do not run on them during replay
+        if full_states || lasso.states == claim::LassoStates::Replayed {
+            // these lassos walk concrete states the search need not have found, as one of their
+            // orbit or view stood for them, so safety checks do not run on them during replay
             self.checks = Checks::Temporal;
         }
         let (verdict, states) = match (&self.live, &self.unrecorded) {

@@ -261,6 +261,9 @@ pub(crate) enum WitnessMismatch {
     InvalidCycleClose {
         close_to: u64,
     },
+    CycleStatesUnderView {
+        replayed: bool,
+    },
     CycleDistinctOverflow {
         nodes: usize,
         distinct: u64,
@@ -681,6 +684,12 @@ impl fmt::Display for WitnessMismatch {
             }
             Self::InvalidCycleClose { close_to } => {
                 write!(f, "cycle close index {close_to} out of index range")
+            }
+            Self::CycleStatesUnderView { replayed: true } => {
+                write!(f, "cycle replayed without a VIEW")
+            }
+            Self::CycleStatesUnderView { replayed: false } => {
+                write!(f, "cycle under a VIEW not replayed")
             }
             Self::CycleDistinctOverflow { nodes, distinct } => write!(
                 f,

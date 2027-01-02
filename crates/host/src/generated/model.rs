@@ -523,6 +523,14 @@ impl LiveMeta {
         self.fair.is_empty() && self.safety_sinks.iter().any(|&s| s != u32::MAX)
     }
 
+    /// Whether a fairness constraint, a tableau or a solution reads step atom `k`, beside any
+    /// `[][A]_v` conjunct it is
+    pub fn temporal_reads_step(&self, k: u32) -> bool {
+        self.fair.iter().any(|&(_, _, step)| step == k)
+            || self.checks.iter().any(|(_, nodes, _)| nodes.iter().any(|(_, literals, _)| literals.iter().any(|&l| l & 2 != 0 && l >> 2 == k)))
+            || self.solutions.iter().any(|(action, ..)| action.contains(&(k << 1 | 1)))
+    }
+
     /// When TLC first evaluates the state atom of `code`, a live function's 1-based error
     /// code, on an initial state (`initial`) or another, given `bit` reading the atoms
     /// evaluated before it; `None` for no error

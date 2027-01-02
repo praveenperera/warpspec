@@ -771,6 +771,7 @@ impl<'a> AdmissionContext<'a> {
         if let Some(h) = history {
             self.graph.root(l.initial, &l.nodes[0].state, h)?
         }
+        let found = history.is_some() && l.states == LassoStates::Found;
         let mut edges = HashMap::new();
         for (i, n) in l.nodes.iter().enumerate() {
             self.state(&n.state)?;
@@ -779,7 +780,7 @@ impl<'a> AdmissionContext<'a> {
             match &n.edge {
                 Edge::Stutter {} => {
                     require(n.state == *target)?;
-                    if history.is_some() {
+                    if found {
                         // BFS dequeues a prefix of the discovery order
                         let id = *self
                             .graph
@@ -790,7 +791,7 @@ impl<'a> AdmissionContext<'a> {
                     }
                 }
                 Edge::Real { occurrence: o } => {
-                    if history.is_some() {
+                    if found {
                         require(
                             self.graph.transitions.get(&(&n.state, o)) == Some(&target.as_slice()),
                         )?

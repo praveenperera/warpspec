@@ -22,8 +22,8 @@ use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, BfsExit, Candidate as Checked, Check, ClaimError, Edge, Emission,
     EngineStop, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault,
-    InitTail, InitialCheck, Lasso, Node, Occurrence, Predicate, Progress, Request, Search,
-    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
+    InitTail, InitialCheck, Lasso, LassoStates, Node, Occurrence, Predicate, Progress, Request,
+    Search, SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{CapacityKind, RaisedKind};
 use warpspec_gpu::abi::{
@@ -2255,6 +2255,7 @@ fn a_liveness_pass_settles_as_the_search_or_as_its_lasso() {
                 name: "Live".to_owned().try_into().unwrap(),
             },
             initial: 0,
+            states: LassoStates::Found,
             nodes: vec![
                 node(0, real(at(0, 0, 1, Admission::New))),
                 node(1, real(at(1, 0, 2, Admission::New))),

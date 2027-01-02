@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -701,6 +701,17 @@ pub enum Acceptance {
     Sets { witnesses: Vec<u64> },
 }
 
+/// Which states a temporal counterexample passes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LassoStates {
+    /// States the search found, each step one it expanded
+    Found,
+    /// States Next reaches from the first one under a VIEW, of each of which the search may
+    /// have found only another state with the same view
+    Replayed,
+}
+
 /// A temporal counterexample, without a duplicate copy of the closing state
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -710,6 +721,8 @@ pub struct Lasso {
     pub property: Check,
     /// Zero-based Init occurrence of the first node
     pub initial: u64,
+    /// Whether the search itself found the nodes' states
+    pub states: LassoStates,
     /// Stem followed by one complete turn of the cycle
     #[serde(deserialize_with = "objects")]
     pub nodes: Vec<Node>,
