@@ -54,6 +54,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** the LIR (`crates/lir/src/verify.rs`), Cranelift, rustc, PTX, CUDA C++ and Metal.
 - **Tests:** `tests/compiled_admission.rs`, `tests/compiled_stop.rs`, `tests/trap_reasons.rs`, `crates/gen/tests/pipeline_parity.rs` and the cases in `specs/completion/cases.toml`.
 
+### Values TLC may not have built yet
+
+- **Must hold:** a compiled check never depends on a guess of whether TLC has listed a set or built a function.
+- **Owners:** `SetForm` and `FormScope` in `crates/gen/src/pipeline/analysis/forms.rs` and `crates/gen/src/pipeline/analysis/forms/scope.rs` name the form where the spec decides it. `Spec::either_form` in `crates/gen/src/pipeline/specialize/kinds.rs` decides whether the two forms answer a use alike.
+- **On failure:** a use the two forms could answer differently declines or traps and gives no answer.
+- **Affects:** set membership, filters, unions, function application and `EXCEPT` in every compiled backend.
+- **Tests:** `tests/value_forms.rs`, and `stored_sets`, `membership` and `lazy_apply` in `tests/soundness_audit.rs`.
+
 ### Trace rows and failing successors
 
 - **Must hold:** nothing emitted after the first failure of a parent is read, and a state that trapped has no fingerprint to look up.
@@ -638,7 +646,7 @@ The specializer (`crates/gen/src/pipeline/specialize.rs`) walks the resolved pro
 - **Actions.** Conjuncts run from left to right and disjuncts in order. The rest of a path is specialized inside each branch, so the compiler knows which primed variables each path has assigned (`crates/gen/src/pipeline/specialize/action.rs`).
 - **Sets.** `crates/gen/src/pipeline/analysis/forms.rs` records whether TLC computes a set at once or keeps it lazy, and answers `SetClass::Unknown` when the syntax does not tell. `crates/gen/src/pipeline/specialize/sets.rs` walks bound domains, membership tests and `x' \in S` in TLC's order. A set over a small finite universe is held as one bit per member (`crates/gen/src/pipeline/lower/mask.rs`); any other set keeps a count and its ordered members (`crates/gen/src/pipeline/lower/rep.rs`).
 - **Functions.** An application whose function is a constructor evaluates only the entry it names, as TLC does (`crates/gen/src/pipeline/specialize/apply.rs`). `crates/gen/src/pipeline/specialize/steps.rs` lets an action apply a function only where every way TLC may hold it gives the same steps.
-- **Recursion.** `crates/gen/src/pipeline/analysis/recursion.rs` reads which argument every recursive call makes smaller. The specializer unfolds the calls to the depth that argument allows, and a call past that depth is a trap. A wrong depth can stop a run but never answer for it.
+- **Recursion.** `crates/gen/src/pipeline/analysis/recursion.rs` reads which argument every recursive call makes smaller. The specializer unfolds the calls to the depth that argument allows, and a call past that depth is a trap. Where no stored form bounds the argument, it unfolds 16 levels, or fewer in a program that would be too large. A wrong depth can stop a run but never answer for it.
 - **Varying shapes.** A value whose shape changes between states is held whole, as a handle into the run's arena (`crates/gen/src/pipeline/specialize/varying.rs`, [Interned values](#interned-values)).
 
 A construct the walk cannot compile exactly is a `DeclineReason` for the whole check, and automatic selection leaves the check to the interpreter. Where only some paths reach the construct, those paths are traps and the rest of the check compiles.
@@ -696,8 +704,8 @@ A `Shape` (`crates/gen/src/pipeline/analysis/shape.rs`) is a set of canonical va
 
 What TLC may hold unbuilt or unlisted comes from the syntax, never from a shape:
 
-- A startup constant is the value startup admitted (`Value::to_canon`), which refuses a lazy set other than an interval, an unbuilt function or an unnormalized order anywhere inside. The compiler never evaluates the definition again.
-- A set read from a state has a known class only where every assignment to that variable writes sets TLC computes at once. Any other is `SetClass::Unknown`, and a use that depends on the class declines.
+- A startup constant is the value startup admitted (`Value::to_canon`), which refuses a lazy set other than an interval, an unbuilt function or an unnormalized order anywhere inside. The compiler never evaluates the definition again. Where startup kept a lazy value whose definition still describes it, such as a filter of a listed set, the compiler reads that definition. Every use shares the one value, so a filter counts as listed or not, whichever an earlier use left.
+- A set read from a state has a known class only where every assignment to that variable writes sets TLC computes at once. Any other is `SetClass::Unknown`, and a use that the two forms could answer differently declines. TLC lists a filter as it fingerprints the state that holds it, so without `SYMMETRY` or a `VIEW` a stored filter is read as its members.
 - An action that applies a function TLC keeps unbuilt, such as one over a powerset, walks its body as an action and takes a step for each way it holds. A function TLC has built gives one value. Whether TLC leaves it unbuilt depends on the `KeepLazy` flag of `EvalControl`, and on every earlier use of a shared argument or LET value (`LazyValue`). The compiler proves that the function is built or that both ways give the same steps, or it declines.
 - TLC reduces `SUBSET A \subseteq SUBSET B` to `A \subseteq B` and walks `A` as it holds it, so the compiled powerset walk stands for it only where `A` lists canonically.
 
