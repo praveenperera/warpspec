@@ -42,22 +42,12 @@
       }
     },
     "continue": {
-      "not_captured": "memory"
+      "not_captured": "time"
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 75,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "The exception was a tlc2.tool.EvalException"
       }
     },
     "simulate": {
@@ -66,12 +56,25 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "original search required"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": {
+            "unjudged": "original search required"
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -81,12 +84,25 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "original search required"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": {
+            "unjudged": "original search required"
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -276,69 +292,15 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "1"
-            },
-            {
-              "x": "2"
-            },
-            {
-              "x": "3"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "1"
-            },
-            {
-              "x": "2"
-            },
-            {
-              "x": "3"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {

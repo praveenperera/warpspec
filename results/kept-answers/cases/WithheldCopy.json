@@ -76,12 +76,21 @@
             "invariant": "First"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "j": "0",
+                  "p": "1100",
+                  "x": "a"
+                }
+              ],
+              "back_to": null
+            }
           },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "states": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
@@ -89,12 +98,12 @@
             "invariant": "Second"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: state 1 satisfies Second (NoFailure)"
           },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "states": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -234,15 +243,67 @@
       }
     },
     "auto_dfid": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Second"
+          },
+          "trace": [
+            {
+              "j": "0",
+              "p": "1",
+              "x": "a"
+            },
+            {
+              "j": "1",
+              "p": "1",
+              "x": "a"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": "legal"
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_dfid": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Second"
+          },
+          "trace": [
+            {
+              "j": "0",
+              "p": "1",
+              "x": "a"
+            },
+            {
+              "j": "1",
+              "p": "1",
+              "x": "a"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": "legal"
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "auto_simulate": {

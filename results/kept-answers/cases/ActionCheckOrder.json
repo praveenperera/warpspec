@@ -111,27 +111,21 @@
       }
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [
-          {
-            "x": "0"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           },
-          {
-            "x": "2"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

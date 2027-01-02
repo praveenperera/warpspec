@@ -92,25 +92,33 @@
             "invariant": "IA"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "IB"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     },
@@ -122,25 +130,33 @@
             "invariant": "IA"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "IB"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     }
@@ -268,7 +284,8 @@
             "\"B\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -301,7 +318,8 @@
             "\"B\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

@@ -42,7 +42,7 @@
       }
     },
     "continue": {
-      "not_captured": "memory"
+      "not_captured": "time"
     },
     "deepening": {
       "answered": {
@@ -101,17 +101,29 @@
     "generate": {
       "walks": [
         {
+          "exit": 0,
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
           "exit": 12,
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -147,7 +159,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "unsupported printed TLA+ value for fn"
+          }
         },
         "by": {
           "engine": "interp",
@@ -184,7 +199,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "unsupported printed TLA+ value for fn"
+          }
         },
         "by": {
           "engine": "interp",
@@ -245,7 +263,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "unsupported printed TLA+ value for fn"
+          }
         },
         "by": {
           "engine": "interp",

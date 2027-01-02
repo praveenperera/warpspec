@@ -51,19 +51,9 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 75,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "The exception was a tlc2.tool.EvalException"
       }
     },
     "simulate": {

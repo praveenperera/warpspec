@@ -65,23 +65,19 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "Inv"
-        },
-        "trace": [
-          {
-            "x": "NULL",
-            "y": "(2 :> 2)"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": "replayed",
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -89,25 +85,26 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -117,25 +114,26 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -251,61 +249,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "NULL",
-              "y": "<<1>>"
-            },
-            {
-              "x": "NULL",
-              "y": "NULL"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "NULL",
-              "y": "<<1>>"
-            },
-            {
-              "x": "NULL",
-              "y": "NULL"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {

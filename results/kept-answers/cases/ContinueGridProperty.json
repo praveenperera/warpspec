@@ -106,13 +106,11 @@
           "failure": {
             "invariant": "line 23, col 9 to line 23, col 17 of module ContinueGrid"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -123,13 +121,11 @@
           "failure": {
             "invariant": "line 23, col 9 to line 23, col 17 of module ContinueGrid"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

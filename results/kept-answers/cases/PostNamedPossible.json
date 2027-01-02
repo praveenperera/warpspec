@@ -50,19 +50,9 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 10,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "Evaluating assumption line 6, col 8 to line 6, col 27 of module PostNamed failed."
       }
     },
     "simulate": {

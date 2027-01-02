@@ -42,7 +42,7 @@
       }
     },
     "continue": {
-      "not_captured": "memory"
+      "not_captured": "time"
     },
     "deepening": {
       "answered": {
@@ -78,13 +78,22 @@
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "TypeOK"
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -95,13 +104,22 @@
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "TypeOK"
+          },
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

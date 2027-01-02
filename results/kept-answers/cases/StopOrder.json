@@ -61,19 +61,7 @@
         {
           "exit": 11,
           "failure": "deadlock",
-          "trace": {
-            "only": {
-              "states": [
-                {
-                  "x": "0"
-                },
-                {
-                  "x": "1"
-                }
-              ],
-              "back_to": null
-            }
-          },
+          "trace": "replayed",
           "states": 2,
           "prints": [],
           "trace_prints": [],

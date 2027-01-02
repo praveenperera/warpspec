@@ -36,12 +36,12 @@
             "properties": []
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: the lasso satisfies null (Property)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 13,
@@ -51,12 +51,12 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: the closing step 3 -> 2 (null) is not a step of the model (Transition)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -68,12 +68,12 @@
             "properties": []
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: the lasso satisfies null (Property)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 13,
@@ -83,12 +83,12 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: the closing step 3 -> 2 (null) is not a step of the model (Transition)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

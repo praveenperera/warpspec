@@ -95,12 +95,12 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: state 2 has Evaluation CdotProp, not Failure[kind=Property, name=CdotProp] (DifferentFailure)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 255,
@@ -110,12 +110,19 @@
             }
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -129,12 +136,12 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: state 2 has Evaluation CdotProp, not Failure[kind=Property, name=CdotProp] (DifferentFailure)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 255,
@@ -144,12 +151,19 @@
             }
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -277,27 +291,131 @@
       }
     },
     "auto_simulate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "CdotProp"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 2 has Evaluation CdotProp, not Failure[kind=Property, name=CdotProp] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_simulate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "CdotProp"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 2 has Evaluation CdotProp, not Failure[kind=Property, name=CdotProp] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "auto_generate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "CdotProp"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 2 has Evaluation CdotProp, not Failure[kind=Property, name=CdotProp] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_generate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "CdotProp"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 2 has Evaluation CdotProp, not Failure[kind=Property, name=CdotProp] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     }
   }

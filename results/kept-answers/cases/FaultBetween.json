@@ -83,30 +83,24 @@
         {
           "exit": 255,
           "failure": {
-            "possible": "Witness"
-          },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
-        },
-        {
-          "exit": 255,
-          "failure": {
             "error": {
               "invariant": null
             }
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
+          "prints": [],
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     },
@@ -115,30 +109,24 @@
         {
           "exit": 255,
           "failure": {
-            "possible": "Witness"
-          },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
-        },
-        {
-          "exit": 255,
-          "failure": {
             "error": {
               "invariant": null
             }
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
+          "prints": [],
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     }

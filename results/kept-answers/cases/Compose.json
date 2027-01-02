@@ -60,12 +60,12 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "util.Assert$TLCDetailedRuntimeException: The current version of TLC does not support action composition.  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -253,7 +253,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "util.Assert$TLCDetailedRuntimeException: The current version of TLC does not support action composition.  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
+          }
         },
         "by": {
           "engine": "jit",
@@ -304,7 +307,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "util.Assert$TLCDetailedRuntimeException: The current version of TLC does not support action composition.  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
+          }
         },
         "by": {
           "engine": "jit",

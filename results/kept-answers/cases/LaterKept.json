@@ -59,25 +59,42 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "Preferred"
-        },
-        "trace": [
-          {
-            "x": "1"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "EarlierSeen"
           },
-          {
-            "x": "7"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Preferred"
+          },
+          "trace": "replayed",
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -86,13 +103,11 @@
           "failure": {
             "invariant": "EarlierSeen"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
@@ -100,12 +115,22 @@
             "invariant": "Preferred"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "1"
+                },
+                {
+                  "x": "7"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -114,26 +139,22 @@
         {
           "exit": 11,
           "failure": "deadlock",
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "EarlierSeen"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
@@ -141,12 +162,22 @@
             "invariant": "Preferred"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "1"
+                },
+                {
+                  "x": "7"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -272,7 +303,8 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -303,7 +335,8 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -312,57 +345,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "EarlierSeen"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "EarlierSeen"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {

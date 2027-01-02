@@ -69,29 +69,21 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [
-          {
-            "n": "11",
-            "x": "0"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           },
-          {
-            "n": "11",
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": "replayed",
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -102,13 +94,11 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -121,13 +111,11 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

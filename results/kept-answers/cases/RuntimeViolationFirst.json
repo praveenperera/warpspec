@@ -70,13 +70,11 @@
         {
           "exit": 11,
           "failure": "deadlock",
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
-          "states": null,
+          "trace": "replayed",
+          "states": 1,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 12,
@@ -84,12 +82,24 @@
             "invariant": "Inv"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
           },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "states": 2,
+          "prints": [
+            "<<\"next\", 0>>"
+          ],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -99,25 +109,30 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     },
@@ -127,25 +142,30 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         },
         {
           "exit": 12,
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     }
@@ -544,7 +564,8 @@
             "<<\"next\", 1>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -578,7 +599,8 @@
             "<<\"next\", 1>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

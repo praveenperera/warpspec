@@ -69,42 +69,28 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "owner": "(\"a\" :> None @@ \"b\" :> None)",
-            "pc": "(P :> 0 @@ Q :> 0)"
-          },
-          {
-            "owner": "(\"a\" :> P @@ \"b\" :> None)",
-            "pc": "(P :> 1 @@ Q :> 0)"
-          },
-          {
-            "owner": "(\"a\" :> P @@ \"b\" :> Q)",
-            "pc": "(P :> 1 @@ Q :> 1)"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": "replayed",
+          "states": 3,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
         {
           "exit": 11,
           "failure": "deadlock",
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -113,13 +99,11 @@
         {
           "exit": 11,
           "failure": "deadlock",
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

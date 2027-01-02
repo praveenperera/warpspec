@@ -122,55 +122,21 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "NotBothFull"
-        },
-        "trace": [
-          {
-            "a": "0",
-            "b": "0",
-            "f": "<<0, 0>>",
-            "sum": "0"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "NotBothFull"
           },
-          {
-            "a": "1",
-            "b": "0",
-            "f": "<<0, 0>>",
-            "sum": "1"
+          "trace": {
+            "unjudged": "the model reads random or external values"
           },
-          {
-            "a": "2",
-            "b": "0",
-            "f": "<<0, 0>>",
-            "sum": "2"
-          },
-          {
-            "a": "2",
-            "b": "1",
-            "f": "<<0, 0>>",
-            "sum": "3"
-          },
-          {
-            "a": "2",
-            "b": "2",
-            "f": "<<0, 0>>",
-            "sum": "4"
-          },
-          {
-            "a": "2",
-            "b": "3",
-            "f": "<<0, 0>>",
-            "sum": "5"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "states": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -180,12 +146,12 @@
             "invariant": "NotBothFull"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -197,12 +163,12 @@
             "invariant": "NotBothFull"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

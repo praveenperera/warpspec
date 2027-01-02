@@ -65,13 +65,11 @@
               "Live"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -84,13 +82,11 @@
               "Live"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -218,27 +214,119 @@
       }
     },
     "auto_simulate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 1 has Evaluation FailsOnZero, not Failure[kind=Temporal, name=Live] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_simulate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 1 has Evaluation FailsOnZero, not Failure[kind=Temporal, name=Live] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "auto_generate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 1 has Evaluation FailsOnZero, not Failure[kind=Temporal, name=Live] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_generate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 1 has Evaluation FailsOnZero, not Failure[kind=Temporal, name=Live] (DifferentFailure)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     }
   }

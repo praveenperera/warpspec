@@ -81,12 +81,12 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "could not load model: Unknown { reason: \"tlc2.tool.ConfigFileException: TLC found an error in the configuration file at line 3\\nIt was expecting a keyword, but did not find it.\" }"
           },
           "states": null,
-          "prints": null,
+          "prints": [],
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     },
@@ -96,12 +96,12 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "could not load model: Unknown { reason: \"tlc2.tool.ConfigFileException: TLC found an error in the configuration file at line 3\\nIt was expecting a keyword, but did not find it.\" }"
           },
           "states": null,
-          "prints": null,
+          "prints": [],
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     }

@@ -123,13 +123,15 @@
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [
+            "1",
+            "2",
+            "3"
+          ],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -140,13 +142,15 @@
           "failure": {
             "invariant": "Inv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [
+            "1",
+            "2",
+            "3"
+          ],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

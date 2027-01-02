@@ -104,22 +104,16 @@
         {
           "exit": 13,
           "failure": {
-            "properties": [
-              "Back"
-            ]
+            "properties": []
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
-        }
-      ]
-    },
-    "generate": {
-      "walks": [
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
         {
           "exit": 13,
           "failure": {
@@ -128,12 +122,44 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": []
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Back"
+            ]
+          },
+          "trace": {
+            "unjudged": "the model reads random or external values"
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

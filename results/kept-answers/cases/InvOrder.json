@@ -63,23 +63,9 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 75,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [
-          {
-            "x": "0"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "Attempted to apply the operator overridden by the Java method"
       }
     },
     "simulate": {
@@ -90,12 +76,24 @@
             "invariant": "A"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [
+            "[Seen |-> 0, Late |-> 0]"
+          ],
+          "registers": []
         },
         {
           "exit": 12,
@@ -103,12 +101,12 @@
             "invariant": "B"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
+          "prints": [],
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     },
@@ -120,12 +118,24 @@
             "invariant": "A"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "2"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [
+            "[Seen |-> 0, Late |-> 0]"
+          ],
+          "registers": []
         },
         {
           "exit": 12,
@@ -133,12 +143,12 @@
             "invariant": "B"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
+          "prints": [],
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     }

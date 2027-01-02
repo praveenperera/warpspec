@@ -85,37 +85,21 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Small"
-          ]
-        },
-        "trace": [
-          {
-            "x": "0",
-            "y": "0"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Small"
+            ]
           },
-          {
-            "x": "1",
-            "y": "0"
-          },
-          {
-            "x": "2",
-            "y": "0"
-          },
-          {
-            "x": "3",
-            "y": "0"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": "replayed",
+          "states": 4,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -126,13 +110,11 @@
               "Small"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -145,13 +127,11 @@
               "Small"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

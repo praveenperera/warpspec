@@ -101,12 +101,12 @@
             "invariant": "Inv"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -118,12 +118,12 @@
             "invariant": "Inv"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "the model reads random or external values"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

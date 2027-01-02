@@ -97,13 +97,11 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace": "replayed",
+          "states": 4,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -116,13 +114,11 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -135,13 +131,11 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

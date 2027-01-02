@@ -157,7 +157,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -190,7 +193,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -223,7 +229,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -256,7 +265,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -289,7 +301,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -322,7 +337,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -355,7 +373,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -388,7 +409,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -421,7 +445,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -454,7 +481,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -487,7 +517,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -544,7 +577,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",
@@ -577,7 +613,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "tlc2.tool.EvalException: The second argument of \\div is 0."
+          }
         },
         "by": {
           "engine": "jit",

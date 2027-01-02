@@ -63,27 +63,19 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "NextInv"
-        },
-        "trace": [
-          {
-            "x": "(\"f\" :> \"zz_q\")",
-            "y": "<<>>"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "NextInv"
           },
-          {
-            "x": "(\"f\" :> \"zz_q\")",
-            "y": "<<\"zz_n\", \"zz_n\">>"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": "replayed",
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -92,13 +84,11 @@
           "failure": {
             "invariant": "NextInv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -109,13 +99,11 @@
           "failure": {
             "invariant": "NextInv"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

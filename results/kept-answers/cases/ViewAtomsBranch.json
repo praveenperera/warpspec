@@ -86,40 +86,33 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: the closing step 3 -> 2 (null) is not a step of the model (Transition)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "P"
-          ]
-        },
-        "trace": [
-          {
-            "x": "0"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "P"
+            ]
           },
-          {
-            "x": "2"
+          "trace": {
+            "unjudged": "TLC refuses its own trace: the closing step 3 -> 2 (null) is not a step of the model (Transition)"
           },
-          {
-            "x": "1"
-          }
-        ],
-        "back_to": 2,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

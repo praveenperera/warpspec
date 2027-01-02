@@ -85,13 +85,11 @@
           "failure": {
             "invariant": "Calm"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
-          "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace": "replayed",
+          "states": 3,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -102,13 +100,11 @@
           "failure": {
             "invariant": "Calm"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -119,13 +115,11 @@
           "failure": {
             "invariant": "Calm"
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

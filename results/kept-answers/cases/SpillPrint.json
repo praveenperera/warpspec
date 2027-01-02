@@ -73,8 +73,8 @@
           "<<\"check\", 3>>",
           "<<\"expand\", 2>>",
           "<<\"check\", 4>>",
-          "<<\"expand\", 1>>",
-          "<<\"expand\", 2>>"
+          "<<\"expand\", 2>>",
+          "<<\"expand\", 1>>"
         ],
         "trace_prints": [],
         "registers": []
@@ -86,12 +86,15 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -101,12 +104,15 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

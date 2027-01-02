@@ -124,7 +124,7 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "TLC refuses its own trace: state 2 is not a deadlock (NotDeadlocked)"
+            "unjudged": "TLC refuses its own trace: state 4 is not a deadlock (NotDeadlocked)"
           },
           "states": null,
           "prints": [],

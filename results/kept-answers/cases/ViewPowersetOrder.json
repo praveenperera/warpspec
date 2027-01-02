@@ -84,12 +84,15 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 13,
@@ -98,13 +101,11 @@
               "P"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -114,12 +115,15 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 13,
@@ -129,12 +133,26 @@
             ]
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "phase": "0",
+                  "s": "{1, 2, 3, 4, 5}",
+                  "x": "0"
+                },
+                {
+                  "phase": "1",
+                  "s": "{1, 2, 3, 4, 5}",
+                  "x": "1"
+                }
+              ],
+              "back_to": 2
+            }
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

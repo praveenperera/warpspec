@@ -127,12 +127,25 @@
             "invariant": "Inv"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                },
+                {
+                  "x": "3"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     },
@@ -144,12 +157,25 @@
             "invariant": "Inv"
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                },
+                {
+                  "x": "3"
+                }
+              ],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
           "trace_prints": null,
-          "registers": null
+          "registers": []
         }
       ]
     }

@@ -83,13 +83,20 @@
               "Live"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\""
+          ],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -102,13 +109,20 @@
               "Live"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\"",
+            "\"check 257\""
+          ],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -139,7 +153,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -171,7 +186,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -203,7 +219,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -235,7 +252,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -267,7 +285,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -299,7 +318,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -331,7 +351,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -363,7 +384,8 @@
             "\"check 257\""
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

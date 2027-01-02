@@ -96,19 +96,31 @@
     "simulate": {
       "walks": [
         {
+          "exit": 0,
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
           "exit": 76,
           "failure": {
             "error": {
               "invariant": "Inv"
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 255,
@@ -117,32 +129,42 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
     "generate": {
       "walks": [
         {
+          "exit": 0,
+          "failure": null,
+          "trace": {
+            "only": {
+              "states": [],
+              "back_to": null
+            }
+          },
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
           "exit": 76,
           "failure": {
             "error": {
               "invariant": "Inv"
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 255,
@@ -151,13 +173,11 @@
               "invariant": null
             }
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

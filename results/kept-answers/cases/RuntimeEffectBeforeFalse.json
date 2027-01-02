@@ -49,19 +49,9 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 75,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "The exception was a tlc2.tool.EvalException"
       }
     },
     "simulate": {
@@ -70,12 +60,15 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -85,12 +78,15 @@
           "exit": 0,
           "failure": null,
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "only": {
+              "states": [],
+              "back_to": null
+            }
           },
           "states": null,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
