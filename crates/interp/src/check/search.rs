@@ -1,5 +1,6 @@
 //! The search itself: its state, how far it may go, and how it starts and ends
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
@@ -23,7 +24,7 @@ use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
-use crate::check::recovery::{Ending, Finalizing};
+use crate::check::recovery::{Ending, Finalizing, PrintedPrefix};
 use crate::check::report::Trace;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Node, Pool, Seen};
@@ -74,6 +75,8 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     pub(super) finalizing: Option<Finalizing>,
+    /// Where TLC's printing of the trace recovered last ended early
+    pub(super) interrupted: Cell<Option<PrintedPrefix>>,
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
@@ -270,6 +273,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         graph,
         cont,
         finalizing,
+        interrupted: Cell::new(None),
         evidence,
         dfid,
     };

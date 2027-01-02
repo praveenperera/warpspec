@@ -233,6 +233,9 @@ mod full_table;
 #[path = "soundness_audit/unlistable_successor.rs"]
 mod unlistable_successor;
 
+#[path = "soundness_audit/trace_end.rs"]
+mod trace_end;
+
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;
 

@@ -34,7 +34,7 @@ pub use crate::value::Cancel;
 pub use limits::{Limits, Progress};
 pub use report::{
     CheckMessages, InitCount, InitialAction, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
-    PrintAt, PrintEntry, PrintLog, PrintPhase, RecoveredTrace, Report, Stats, Trace,
+    PrintAt, PrintEntry, PrintLog, PrintPhase, RecoveredTrace, Report, Stats, Trace, Unshown,
 };
 pub use stop::{NumeralSite, SpecError, Stop};
 pub use verdict::{

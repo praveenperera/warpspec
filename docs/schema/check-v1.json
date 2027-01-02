@@ -66,6 +66,10 @@
       "enum": ["assert", "error", "module", "undefined", "unknown", "too_many_next_states", "null_successor", "recovered_null"],
       "description": "What TLC encountered rebuilding the final trace step, omitted on success"
     },
+    "trace_unshown": {
+      "enum": ["assert", "error", "module", "undefined", "unknown"],
+      "description": "What TLC raised writing or fingerprinting the state after the last one in `trace`, which it prints no row for. Omitted where it printed every state"
+    },
     "lasso_trace": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/lasso_trace" }],
       "description": "A liveness counterexample: a stem, a cycle, and the step that closes it"

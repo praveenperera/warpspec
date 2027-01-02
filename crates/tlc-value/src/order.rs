@@ -473,6 +473,55 @@ pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
     Ok(Settled(v))
 }
 
+/// The error TLC raises fingerprinting `v`, which the search does not keep, or None where it
+/// raises none. TLC fingerprints a `SUBSET` of more members than the interpreter lists too,
+/// whatever the heap that takes, so only what its base holds can fail there
+pub fn fingerprint_error(v: &Value, b: Budget<'_>) -> R<Option<Fault>> {
+    let refused = match settle_listed(v.clone(), b) {
+        Ok(_) => return Ok(None),
+        Err(f) if f.is_tlc_error() => return Ok(Some(f)),
+        Err(f) => f,
+    };
+    let first = |parts: &mut dyn Iterator<Item = &Value>| {
+        for part in parts {
+            if let Some(f) = fingerprint_error(part, b)? {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    };
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            Err(refused)
+        }
+        Value::Set(xs) | Value::Seq(xs, _) => first(&mut xs.iter()),
+        Value::Rec(fs, _) => first(&mut fs.iter().map(|(_, x)| x)),
+        Value::Fun(kv, _) => first(&mut kv.iter().flat_map(|(k, x)| [k, x])),
+        Value::Lazy(l) => match &**l {
+            Lazy::Subset(base) if crate::listing_size(v, b).is_ok() => fingerprint_error(base, b),
+            Lazy::Any
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Seq(_)
+            | Lazy::Interval(..)
+            | Lazy::Subset(_)
+            | Lazy::Perms(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cup(..)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Union(_)
+            | Lazy::Filter(_)
+            | Lazy::Unreduced(..)
+            | Lazy::Held(..)
+            | Lazy::FailedFilter(..) => Err(refused),
+        },
+    }
+}
+
 /// A settled value in the form the search keeps it, or None where it already is. TLC sorted
 /// every set enumeration in place as it settled the value, and built every function it
 /// fingerprinted, so each reads as its sorted set or its graph from then on. Holding those

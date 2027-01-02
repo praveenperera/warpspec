@@ -36,6 +36,7 @@
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
+use crate::RaisedKind;
 use crate::check_order::CheckMode;
 use crate::trace_recovery::{CounterexampleRecovery, RecoveryFailureKind, TlcRecoveryEffect};
 
@@ -1059,6 +1060,25 @@ impl<'r, B: RowSink> PendingShow<'r, B> {
         self.display.at = self.display.after_show(k);
         self.display
     }
+
+    /// TLC raises `raised` fingerprinting the state it shows, which it does before it prints
+    /// it (`StatePrinter.printInvariantViolationStateTraceState`), so it prints neither this
+    /// row nor a later one
+    pub fn unshown(self, raised: RaisedKind) -> DisplayEnd<'r, B> {
+        let d = self.display;
+        DisplayEnd::Unshown(
+            PrintedPrefix {
+                rows: d.rows,
+                builds: d.builds,
+                trace: d.trace,
+                brand: PhantomData,
+            },
+            UnshownRow {
+                state: self.request.state,
+                raised,
+            },
+        )
+    }
 }
 
 impl<'r, B: RowSink> PendingRaw<'r, B> {
@@ -1106,6 +1126,26 @@ impl PrinterFailure {
     }
 }
 
+/// The state whose row ended TLC's printing of the trace, and the error that did, which TLC
+/// reports as an exception and goes on from to the worker's walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UnshownRow {
+    state: usize,
+    raised: RaisedKind,
+}
+
+impl UnshownRow {
+    /// The index of the first state TLC prints no row for
+    pub const fn state(&self) -> usize {
+        self.state
+    }
+
+    /// What fingerprinting it raised
+    pub const fn raised(&self) -> RaisedKind {
+        self.raised
+    }
+}
+
 /// A recovery failure on which TLC exits (`System.exit(1)`), running nothing after it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExitFailure {
@@ -1125,6 +1165,8 @@ pub enum DisplayEnd<'r, B> {
     Complete(Printed<'r, B>),
     /// A recovery failure ended the printing after these rows
     Interrupted(PrintedPrefix<'r, B>, PrinterFailure),
+    /// A state TLC could not fingerprint ended the printing after these rows
+    Unshown(PrintedPrefix<'r, B>, UnshownRow),
     /// TLC exited in the recovery
     Exited(ExitFailure),
 }
@@ -1134,13 +1176,17 @@ impl<'r, B> DisplayEnd<'r, B> {
     /// which the worker decides from how the printer's recovery ended, where the failure's
     /// worker builds a counterexample at all
     pub fn into_witness(self, plan: WitnessPlan) -> (Option<B>, Witness<'r>) {
-        let start = |trace, builds| match builds {
-            Builds::Counterexample => Witness::start(trace, plan),
+        let start = |trace, builds, last| match builds {
+            Builds::Counterexample => Witness::start(trace, plan, last),
             Builds::Nothing => Witness::NotScheduled(WitnessEnd::NotScheduled),
         };
         match self {
-            DisplayEnd::Complete(p) => (Some(p.rows), start(p.trace, p.builds)),
-            DisplayEnd::Interrupted(p, _) => (Some(p.rows), start(p.trace, p.builds)),
+            DisplayEnd::Complete(p) => (Some(p.rows), start(p.trace, p.builds, true)),
+            DisplayEnd::Interrupted(p, _) => (Some(p.rows), start(p.trace, p.builds, false)),
+            DisplayEnd::Unshown(p, row) => {
+                let last = row.state + 1 == p.trace.states;
+                (Some(p.rows), start(p.trace, p.builds, last))
+            }
             DisplayEnd::Exited(_) => (None, Witness::NotScheduled(WitnessEnd::NotScheduled)),
         }
     }
@@ -1347,7 +1393,8 @@ pub enum Witness<'r> {
 }
 
 impl<'r> Witness<'r> {
-    fn start(trace: FiniteTrace, plan: WitnessPlan) -> Self {
+    /// `last` is whether the printer came to show the trace's last state
+    fn start(trace: FiniteTrace, plan: WitnessPlan, last: bool) -> Self {
         match plan {
             WitnessPlan::Walk {
                 walk,
@@ -1358,6 +1405,7 @@ impl<'r> Witness<'r> {
                 walk,
                 alias,
                 postconditions,
+                last,
                 brand: PhantomData,
             }),
             WitnessPlan::None => Witness::NotScheduled(WitnessEnd::NotScheduled),
@@ -1371,6 +1419,7 @@ pub struct PendingWalk<'r> {
     walk: CounterexampleRecovery,
     alias: bool,
     postconditions: bool,
+    last: bool,
     brand: Brand<'r>,
 }
 
@@ -1391,6 +1440,20 @@ impl<'r> PendingWalk<'r> {
     /// The trace the walk recovers
     pub const fn trace(&self) -> FiniteTrace {
         self.trace
+    }
+
+    /// The state whose fingerprint TLC reads before its worker recovers anything, where that is
+    /// one the search did not keep. `ConcurrentTLCTrace.getTrace` seeds its random draws anew
+    /// from the thread's current state, which the printer's last ALIAS left at the pruned
+    /// successor. The worker calls it only for an expanded state that is not initial. Where
+    /// the fingerprint fails, so does the walk ([`Self::failed`])
+    pub const fn seed(&self) -> Option<usize> {
+        match self.trace.end {
+            FiniteEnd::Pruned if self.alias && self.last && self.trace.expanded() > 0 => {
+                self.trace.successor()
+            }
+            FiniteEnd::Pruned | FiniteEnd::Stored | FiniteEnd::Expanded => None,
+        }
     }
 
     /// The walk recovered every state, as the search found them; the witness ALIAS follows
@@ -2096,7 +2159,9 @@ mod tests {
                             .expect("a modeled failure")
                         {
                             DisplayEnd::Interrupted(p, _) => return (ops, p.rows),
-                            DisplayEnd::Complete(_) | DisplayEnd::Exited(_) => {
+                            DisplayEnd::Complete(_)
+                            | DisplayEnd::Unshown(..)
+                            | DisplayEnd::Exited(_) => {
                                 panic!("an interrupted printer")
                             }
                         }
@@ -2166,6 +2231,75 @@ mod tests {
         assert_eq!(rows.0.len(), 1);
     }
 
+    /// Prints `trace` up to state `at`, which TLC cannot fingerprint, and starts the worker
+    fn unshown(trace: FiniteTrace, at: usize, plan: WitnessPlan) -> (usize, Witness<'static>) {
+        let mut d = WorkerFailure::new(trace).display(Rows::default());
+        loop {
+            d = match d.next() {
+                DisplayNext::Recover(r) => r.recovered(),
+                DisplayNext::Show(s) if s.request().state() == at => {
+                    let end = s.unshown(crate::RaisedKind::Core);
+                    let DisplayEnd::Unshown(_, row) = &end else {
+                        panic!("an unshown row")
+                    };
+                    assert_eq!((row.state(), row.raised()), (at, crate::RaisedKind::Core));
+                    let (rows, witness) = end.into_witness(plan);
+                    return (rows.expect("the rows before it").0.len(), witness);
+                }
+                DisplayNext::Show(s) => {
+                    let q = s.request();
+                    s.shown((q.state(), q.paired(), None))
+                }
+                DisplayNext::Raw(_) | DisplayNext::Done(_) => panic!("state {at} first"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_with_no_fingerprint_ends_the_rows_but_not_the_worker() {
+        let plan = |alias| WitnessPlan::Walk {
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias,
+            postconditions: true,
+        };
+        let pruned = FiniteTrace::new(5, FiniteEnd::Pruned).unwrap();
+        for at in 0..5 {
+            for alias in [false, true] {
+                let (rows, witness) = unshown(pruned, at, plan(alias));
+                assert_eq!(rows, at);
+                let Witness::Walk(walk) = witness else {
+                    panic!("the worker walks the trace")
+                };
+                // only an ALIAS of the last state leaves the thread at the pruned successor
+                let seed = (alias && at == 4).then_some(4);
+                assert_eq!(walk.seed(), seed, "state {at}, ALIAS {alias}");
+            }
+        }
+        let (rows, witness) = unshown(pruned, 4, WitnessPlan::None);
+        assert_eq!(rows, 4);
+        assert!(matches!(witness, Witness::NotScheduled(_)));
+    }
+
+    #[test]
+    fn the_worker_seeds_from_a_pruned_successor_of_a_later_state_only() {
+        let plan = WitnessPlan::Walk {
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias: true,
+            postconditions: true,
+        };
+        for (states, end, seed) in [
+            (3, FiniteEnd::Pruned, Some(2)),
+            (2, FiniteEnd::Pruned, None),
+            (3, FiniteEnd::Stored, None),
+        ] {
+            let trace = FiniteTrace::new(states, end).unwrap();
+            let Witness::Walk(walk) = unshown(trace, states - 1, plan).1 else {
+                panic!("the worker walks the trace")
+            };
+            assert_eq!(walk.seed(), seed, "{states} states ending {end:?}");
+        }
+    }
+
     #[test]
     fn a_missing_transition_exits_with_no_witness() {
         let two = FiniteTrace::new(3, FiniteEnd::Stored).unwrap();
@@ -2197,6 +2331,7 @@ mod tests {
             walk: CounterexampleRecovery::KeptSuccessor,
             alias: true,
             postconditions: true,
+            last: true,
             brand: PhantomData,
         };
         let WalkEnd::Aliases(mut a) = walk.recovered(Rows::default()) else {
@@ -2421,6 +2556,7 @@ mod tests {
             walk: CounterexampleRecovery::KeptSuccessor,
             alias: false,
             postconditions: true,
+            last: true,
             brand: PhantomData,
         };
         let WalkEnd::Done(WitnessEnd::Ready(cx)) = walk.recovered(NoValues) else {
@@ -2471,6 +2607,7 @@ mod tests {
             walk: CounterexampleRecovery::KeptSuccessor,
             alias: true,
             postconditions: true,
+            last: true,
             brand: PhantomData,
         };
         let WalkEnd::Aliases(aliases) = witness_walk.recovered(Rows::default()) else {

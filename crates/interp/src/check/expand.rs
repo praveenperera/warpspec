@@ -623,6 +623,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     } else {
                         self.evidence.failed_fingerprint(&f)?;
                     }
+                    // TLC's depth-first worker traces the successor too, which its breadth-first
+                    // one leaves out as it does for an error computing it
+                    if self.deepens() && f.is_tlc_error() {
+                        self.evidence.generated(Some(act.split()))?;
+                        let (message, cause) = CheckError::generation(f, false, false)?;
+                        return broken(message, cause);
+                    }
                     return Err(f);
                 }
             };

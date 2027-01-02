@@ -1,5 +1,6 @@
 //! TLC's liveness step on an expanded state, and the temporal check past a SYMMETRY
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -83,6 +84,7 @@ pub(super) fn unreduced_liveness<'p>(
         graph: None,
         cont: None,
         finalizing: None,
+        interrupted: Cell::new(None),
         evidence: Live,
         dfid: None,
     };

@@ -148,6 +148,14 @@ pub(super) struct Broken {
     pub(super) then_deadlocked: bool,
 }
 
+impl Broken {
+    /// Whether the successor TLC traces assigns every variable, so that checking or keeping it
+    /// failed, and not Next
+    pub(super) fn generated(&self) -> bool {
+        self.successor.is_some() && self.cause != NextCause::Incomplete
+    }
+}
+
 impl Machine<'_> {
     /// TLC names the action only when Next split into more than one action, and lists the
     /// variables by name, whatever order the spec declares them in (`TLCStateMut.getUnassigned`)
@@ -311,12 +319,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             Failure::Next(b) => {
                 let path = self.path(&At::Kept(b.from));
+                let generated = b.generated();
                 let action = b.action.map(|a| a.to_string());
                 let head = Head::Next(action.as_deref(), b.cause);
-                let constraint = b.cause.constraint();
                 let last = b
                     .successor
-                    .map(|(vars, label)| (vars, Some(label), constraint));
+                    .map(|(vars, label)| (vars, Some(label), generated));
                 let t = self.render_with(&path, last.as_ref(), head)?;
                 let message = placed(b.message);
                 (

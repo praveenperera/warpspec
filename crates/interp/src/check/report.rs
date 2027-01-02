@@ -6,16 +6,17 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use serde_json::{Value as Json, json};
+use warpspec_abi::RaisedKind;
 use warpspec_abi::trace_recovery::{self as tr, TraceFailure};
 use warpspec_sema::startup::UnderSymmetry;
 
 use crate::EvaluationDiagnostic;
-use crate::error::TlcError;
+use crate::error::{Fault, R, TlcError};
 use crate::eval::{Draws, Machine};
 use crate::finalize::Finalized;
 use crate::value::Value;
 
-use crate::check::verdict::{InitDiagnostic, NamedState, Verdict};
+use crate::check::verdict::{CheckRaised, InitDiagnostic, NamedState, Verdict};
 
 /// What a search counted where it stopped, as TLC's closing totals count it: for a failure,
 /// up to and with the state that failed
@@ -57,6 +58,32 @@ pub struct RecoveredTrace {
     /// The error TLC raises evaluating the last step's action again, exactly where the
     /// recovery fails like TLC with an evaluation fault
     pub rebuild_error: Option<TlcError>,
+    /// The error that kept TLC from printing the state after the trace's last one
+    pub unshown: Option<Unshown>,
+}
+
+/// The error TLC raises fingerprinting a state, or writing its text, before it prints the
+/// state's row, which ends its trace at the row before
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unshown {
+    pub raised: RaisedKind,
+    pub error: TlcError,
+    /// Whether TLC prints the error. Its depth-first worker drops it
+    pub printed: bool,
+}
+
+impl Unshown {
+    pub(crate) fn of(f: &Fault) -> R<Self> {
+        let raised = CheckRaised::of(f).and_then(CheckRaised::kind);
+        raised
+            .zip(TlcError::of(f))
+            .map(|(raised, error)| Self {
+                raised,
+                error,
+                printed: true,
+            })
+            .ok_or_else(|| Fault::Internal("a fingerprint error of no class".into()))
+    }
 }
 
 /// A counterexample: TLC's text, and the runner's JSON (`violation` and `trace`)

@@ -920,6 +920,7 @@ mod tests {
         warpspec_interp::RecoveredTrace {
             decided: decided.with_worker(last(worker)).unwrap_or(decided),
             rebuild_error: None,
+            unshown: None,
         }
     }
 

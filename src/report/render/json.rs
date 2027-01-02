@@ -180,6 +180,9 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
             if let Some(met) = rebuild_error(t) {
                 out["trace_rebuild"] = json!(met);
             }
+            if let Some(met) = t.recovery.as_ref().and_then(|r| r.unshown.as_ref()) {
+                out["trace_unshown"] = json!(met.raised.as_wire());
+            }
         }
         Some(CheckTrace::Initial(_)) | None => {}
     }

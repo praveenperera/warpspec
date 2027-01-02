@@ -117,7 +117,8 @@ pub(crate) enum Message<'a> {
     Failed(Failure<'a>),
     /// Every kind of failure `check --continue` went on past
     Found(&'a [ContinueFailure]),
-    /// The trace ends early, with the error that kept its next state from being rebuilt
+    /// The trace ends early, with the error that kept its next state from being rebuilt or
+    /// fingerprinted
     Unrecovered(Interruption<'a>),
     /// A POSTCONDITION that could not be called
     Unresolved(&'a Unresolved),
@@ -813,7 +814,7 @@ impl<'a> Builder<'a> {
             if let Some(display) = &f.display {
                 self.walk_again(answer, f, init, display.first.events(), rows)?;
             } else if !rows.0.is_empty() {
-                self.behavior(rows);
+                self.behavior(rows, f.trace.as_ref());
             }
         }
         if let K::InvariantError {
@@ -832,7 +833,7 @@ impl<'a> Builder<'a> {
                 self.initial(InitCheck::Invariant(name), rows.0.first())?;
             } else {
                 self.failed(Failure::Invariant(name));
-                self.behavior(rows);
+                self.behavior(rows, Some(trace));
             }
         }
         if let Some(diagnostic) = replay
@@ -858,9 +859,14 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn behavior(&mut self, rows: States<'a>) {
+    fn behavior(&mut self, rows: States<'a>, trace: Option<&'a Trace>) {
         self.items.push(Item::Behavior(Behavior::Prefix));
         self.items.extend(rows.0.into_iter().map(Item::Row));
+        if let Some(met) = trace.and_then(|t| t.recovery.as_ref()?.unshown.as_ref())
+            && met.printed
+        {
+            self.message(Message::Unrecovered(Interruption::Raised(&met.error)));
+        }
     }
 
     /// One trace TLC printed for a failure `-continue` went on from
@@ -897,7 +903,7 @@ impl<'a> Builder<'a> {
             States::with_trace(answer, f.trace.as_ref()).ok_or(TranscriptError::InvalidRow)?;
         match f.display.as_ref().and_then(|d| d.repeated.as_ref()) {
             Some(again) => self.walk_again(answer, f, None, again.events(), rows)?,
-            None => self.behavior(rows),
+            None => self.behavior(rows, f.trace.as_ref()),
         }
         Ok(())
     }
@@ -974,7 +980,10 @@ impl<'a> Builder<'a> {
                 OutputEvent::Interrupted => {
                     let recovery = trace.and_then(|t| t.recovery.as_ref());
                     let met = match recovery {
-                        Some(r) if let Some(error) = &r.rebuild_error => {
+                        Some(r)
+                            if let Some(error) = (r.unshown.as_ref().map(|u| &u.error))
+                                .or(r.rebuild_error.as_ref()) =>
+                        {
                             Interruption::Raised(error)
                         }
                         Some(r)
@@ -1529,7 +1538,11 @@ impl<'a> States<'a> {
             | Verdict::InitTemporalError { .. }
             | Verdict::Continued(_) => false,
         };
-        (!rows.0.is_empty() || !needs_state).then_some(rows)
+        // an ALIAS whose first record TLC fails to print leaves no row
+        let unshown = trace
+            .and_then(|t| t.recovery.as_ref())
+            .is_some_and(|r| r.unshown.is_some());
+        (!rows.0.is_empty() || !needs_state || unshown).then_some(rows)
     }
 }
 

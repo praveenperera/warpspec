@@ -83,7 +83,7 @@ pub use check::{
     InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit,
     NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
     PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace,
-    Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Unshown, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
