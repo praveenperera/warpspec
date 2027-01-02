@@ -60,7 +60,7 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Owners:** `SetForm` and `FormScope` in `crates/gen/src/pipeline/analysis/forms.rs` and `crates/gen/src/pipeline/analysis/forms/scope.rs` name the form where the spec decides it. `Spec::either_form` in `crates/gen/src/pipeline/specialize/kinds.rs` decides whether the two forms answer a use alike.
 - **On failure:** a use the two forms could answer differently declines or traps and gives no answer.
 - **Affects:** set membership, filters, unions, function application and `EXCEPT` in every compiled backend.
-- **Tests:** `tests/value_forms.rs`, and `stored_sets`, `membership` and `lazy_apply` in `tests/soundness_audit.rs`.
+- **Tests:** `tests/value_forms.rs`, `crates/gen/tests/gpu_forms.rs` for a GPU's own package, and `stored_sets`, `membership` and `lazy_apply` in `tests/soundness_audit.rs`.
 
 ### Trace rows and failing successors
 
