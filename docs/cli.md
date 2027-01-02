@@ -157,7 +157,7 @@ One run keeps all its spill files in one place: the visited index, the frontier,
 3. `--no-cache` and a cache limit of 0 change nothing here. The run reads and keeps no cache entry, but its spill files still go to the cache directory, because the system's temporary directory may be in memory.
 4. The system's temporary directory takes the files only if there is no cache directory, or if a link or a file stands at `v1` or `v1/spill`.
 
-A search that fits in its budget makes no directory. A spill directory that cannot be made stops the search with exit 1 and no answer. The files go when the run ends, whether it passes, finds a violation, stops or gets a signal it can handle.
+A search that fits in its budget makes no spill files or directories of its own. A spill directory that cannot be made stops the search with exit 1 and no answer. The files go when the run ends, whether it passes, finds a violation, stops or gets a signal it can handle.
 
 `--dfid N` and `warpspec tlc -dfid N` check safety on one CPU worker, including the initial state in the bound. N must be at least 2: `check --dfid 1` is a usage error, and `warpspec tlc -dfid 1` stops without an answer (both exit 1). A deadlock is visible only when the search expands the state. `stats.dfid.complete` is true after a passing iteration with no new states. Use `--skip-liveness` to request safety alone. DFID refuses a non-identity `VIEW` because TLC randomizes which state represents a merged view class; identity views are supported. It does not accept fixed slots, a fixed frontier, compact storage, a spill budget, or checkpoints.
 
