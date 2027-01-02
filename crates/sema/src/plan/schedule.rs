@@ -77,6 +77,19 @@ impl StartupStorage {
         matches!(self.0.get(id.index()), Some(Some(v)) if v.first <= at)
     }
 
+    /// The definitions of the walk, in the order of their first visits
+    pub fn in_order(&self) -> Vec<OpId> {
+        let visited = self.0.iter().enumerate();
+        let mut visits: Vec<_> = visited
+            .filter_map(|(i, v)| Some((v.as_ref()?.first, i)))
+            .collect();
+        visits.sort_unstable();
+        visits
+            .into_iter()
+            .map(|(_, i)| OpId::from_index(i))
+            .collect()
+    }
+
     /// Whether the definition is evaluated in the startup walk
     pub fn is_eager(&self, id: OpId) -> bool {
         matches!(self.0.get(id.index()), Some(Some(v)) if v.eager)

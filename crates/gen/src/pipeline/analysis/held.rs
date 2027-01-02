@@ -1,4 +1,4 @@
-//! What TLC holds of a function startup kept unbuilt, at each operation that can tell
+//! What TLC holds of a function startup k(steps.iter().map(|e| e.id()))pt unbuilt, at each operation that can tell
 //!
 //! TLC keeps `[x \in S |-> e]` unbuilt over a set it does not list, until an operation reads
 //! the whole function. From then on every holder of it reads its graph. Three operations tell
@@ -14,13 +14,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, Name, OpId, PathEl};
-use warpspec_sema::plan::StartupStep;
 use warpspec_sema::resolve::frame_reads;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{AdmissionError, Decline, LazyState};
 
 use super::callgraph::{CallGraph, kept};
-use super::search::PreparedPlan;
+use super::forms::{FormScope, constructed_unbuilt};
 
 /// The form in which an operation finds a function
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +54,11 @@ pub(crate) struct KeptFunctions {
 impl KeptFunctions {
     pub(super) fn of(
         input: &CompilerInput<'_>,
-        plan: &PreparedPlan<'_>,
+        steps: &[&Expr],
         graph: &CallGraph<'_>,
+        constants: FormScope<'_>,
     ) -> Self {
-        let functions = functions(input);
+        let functions = functions(input, constants);
         let mut held = Self {
             functions,
             read_whole: HashSet::new(),
@@ -68,7 +68,7 @@ impl KeptFunctions {
             return held;
         }
         held.find_readers(input);
-        held.order(input, plan, graph);
+        held.order(input, steps, graph);
         held
     }
 
@@ -271,9 +271,9 @@ impl KeptFunctions {
     }
 
     /// Finds what TLC has built before each operation, from the roots down
-    fn order(&mut self, input: &CompilerInput<'_>, plan: &PreparedPlan<'_>, graph: &CallGraph<'_>) {
+    fn order(&mut self, input: &CompilerInput<'_>, steps: &[&Expr], graph: &CallGraph<'_>) {
         let initial = self.built_by_init(input);
-        let after_init: HashSet<ExprId> = (plan.steps().iter().map(|e| e.id()))
+        let after_init: HashSet<ExprId> = (steps.iter().map(|e| e.id()))
             .chain(input.checks.invariants.iter().map(|c| c.expr.id()))
             .collect();
         let mut called = HashMap::new();
@@ -408,36 +408,51 @@ pub(super) fn lazy_state(input: &CompilerInput<'_>, op: OpId) -> Option<LazyStat
     }
 }
 
-/// Every function startup kept unbuilt as the value of a definition
-fn functions(input: &CompilerInput<'_>) -> HashMap<OpId, Function> {
+/// Every function TLC keeps as the value of a definition it computes at startup
+fn functions(input: &CompilerInput<'_>, constants: FormScope<'_>) -> HashMap<OpId, Function> {
+    let storage = &input.plan.startup.storage;
     let mut functions = HashMap::new();
     // a definition finds the value of an earlier one, and evaluates a later one itself
-    for step in &input.plan.startup.steps {
-        if let StartupStep::Define(site, _) = step
-            && let Some(state) = lazy_state(input, site.op)
-            && let def = &input.program.ops[site.op]
-            && !def.recursive
-            && !def.rec_fn
-            && let Some((owner, bounds)) = definition(&def.body, site.op, &functions)
-        {
-            functions.entry(site.op).or_insert(Function {
-                owner,
-                bounds,
-                state,
-            });
+    for op in storage.in_order() {
+        let def = &input.program.ops[op];
+        if def.recursive || def.rec_fn || !def.startup.keeps_value() {
+            continue;
+        }
+        let Some(made) = constructed(input, constants, &def.body, op, &functions) else {
+            continue;
+        };
+        let state = match input.startup.memos.get(op.index()) {
+            Some(Some(_)) => lazy_state(input, op),
+            // startup leaves to the first use a function that nothing before the search reads
+            _ => (!storage.is_eager(op) && !def.startup_reads_state).then_some(made.state),
+        };
+        if let Some(state) = state {
+            functions.insert(op, Function { state, ..made });
         }
     }
     functions
 }
 
-/// The owner of the function that `body`, which defines `op`, gives and how many bounds it has
-fn definition(body: &Expr, op: OpId, earlier: &HashMap<OpId, Function>) -> Option<(OpId, usize)> {
+/// The function that `body`, which defines `op`, gives, in the form TLC constructs it
+fn constructed(
+    input: &CompilerInput<'_>,
+    constants: FormScope<'_>,
+    body: &Expr,
+    op: OpId,
+    earlier: &HashMap<OpId, Function>,
+) -> Option<Function> {
     match &body.kind {
-        ExprKind::Label(x) => definition(x, op, earlier),
-        ExprKind::FuncCons(binds, _) => Some((op, binds.len())),
-        ExprKind::Call(other, args) if args.is_empty() => {
-            earlier.get(other).map(|f| (f.owner, f.bounds))
-        }
+        ExprKind::Label(x) => constructed(input, constants, x, op, earlier),
+        ExprKind::FuncCons(binds, _) => Some(Function {
+            owner: op,
+            bounds: binds.len(),
+            // TLC drops a function it computes where an entry fails, and then constructs it anew
+            state: match constructed_unbuilt(input, constants, binds) {
+                true => LazyState::Unbuilt,
+                false => LazyState::Unsettled,
+            },
+        }),
+        ExprKind::Call(other, args) if args.is_empty() => earlier.get(other).copied(),
         _ => None,
     }
 }
