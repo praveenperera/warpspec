@@ -176,7 +176,7 @@ pub(super) fn encoding(
     limit: EncodingLimit,
 ) -> ExitCode {
     let tag = StopTag::Kind(StopKind::EncodingOverflow);
-    let message = format!("Encoding overflow: {name} {limit}");
+    let message = format!("Encoding overflow: {} in {name} ({limit})", limit.kind());
     let cause = StopCause::Encoding { name, limit };
     publish(output, tag, &message, None, startup, cause)
 }
@@ -473,6 +473,7 @@ mod tests {
                         kind: warpspec_lir::ir::MisfitKind::SeqLen,
                         at: "q".into(),
                         detail: "at most 92 elements".into(),
+                        stored: Some(0),
                     }),
                 }),
                 Ok(Completion::Overflow(Overflow {

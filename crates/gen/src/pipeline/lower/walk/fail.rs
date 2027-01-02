@@ -5,15 +5,16 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
 use warpspec_lir::ir::{Int, Misfit, MisfitKind, Pass, SiteNumber, Ty};
+use warpspec_sema::hir::VarId;
 
 use super::super::stop::{LR, bug, carry};
 use super::super::words_ty;
 use super::action::{Delivery, Measurement, Role};
-use super::{Ctx, Ending, Lowering, Making, one, u64v};
-use crate::pipeline::core_ir::{
-    Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, SetOp, SetSource,
-};
-use crate::pipeline::lower::state::Field;
+use super::made::{Lengthens, Making};
+use super::{Ctx, Ending, Lowering, one, u64v};
+use crate::pipeline::core_ir::{Block, CoreVal, FaultSiteId};
+use crate::pipeline::lower::rep::Rep;
+use crate::pipeline::lower::state::{Field, Room};
 
 /// Where a walk stops
 #[derive(Clone, Copy, Debug)]
@@ -24,70 +25,6 @@ pub(super) enum At {
     Room(Room),
     /// At a successor made more times than a claim can count
     Copies,
-}
-
-/// The values there is a place for
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Room {
-    Integer {
-        min: i64,
-        max: i64,
-    },
-    /// Sequences up to this long
-    Elements(u32),
-    /// Sets up to this large
-    Members(u32),
-    /// Those the form has a code for
-    Forms,
-}
-
-impl Room {
-    /// What `field` holds
-    pub(super) fn of(field: &Field) -> Self {
-        if let Field::Int { min, max, .. } = field {
-            Self::Integer {
-                min: *min,
-                max: *max,
-            }
-        } else {
-            Self::Forms
-        }
-    }
-}
-
-/// The operator of `e` as TLA+ writes it, in words where it has no name
-pub(super) fn operator(e: &CoreExpr) -> &'static str {
-    match e {
-        CoreExpr::Binary(CoreBinOp::Append, ..) => "Append",
-        CoreExpr::Binary(CoreBinOp::Concat, ..) => r"\o",
-        CoreExpr::Unary(CoreUnOp::Tail, _) => "Tail",
-        CoreExpr::Except { .. } => "EXCEPT",
-        CoreExpr::MakeSeq(_) => "a tuple",
-        CoreExpr::MakeRecord(_) => "a record",
-        CoreExpr::Insert { .. } => "a function",
-        CoreExpr::Set(set) => match &set.source {
-            SetSource::Listed(_) => "a listed set",
-            SetSource::Combine(SetOp::Union, ..) => r"\cup",
-            SetSource::Combine(SetOp::Intersect, ..) => r"\cap",
-            SetSource::Combine(SetOp::Difference, ..) => r"\",
-            SetSource::Flatten(_) => "UNION",
-            SetSource::Power(_) => "SUBSET",
-            SetSource::Image { .. } => "a set map",
-            SetSource::Comprehension { kind, .. } => match kind {
-                Collect::Filter => "a set filter",
-                Collect::Map => "a set map",
-            },
-        },
-        CoreExpr::Val(_)
-        | CoreExpr::ReadVar(_)
-        | CoreExpr::ReadPrime(_)
-        | CoreExpr::Unary(..)
-        | CoreExpr::Binary(..)
-        | CoreExpr::Select { .. }
-        | CoreExpr::First(_)
-        | CoreExpr::Convert { .. }
-        | CoreExpr::Arena { .. } => "an expression",
-    }
 }
 
 /// Where a slot walk's result holds the code of the fault that ended it, above its outcome
@@ -156,6 +93,67 @@ impl PrunedChecks {
     }
 }
 
+impl Lowering<'_> {
+    /// What a stop says of the value `making`, which has no `room`. It names the variable the
+    /// value is for, or the operator that makes it where there is none. A sequence `\o` joined is
+    /// named by `\o`, and one `Append` made by `Append` where the words that hold it are full:
+    /// there the variable has no longer sequence to give
+    fn misfit(&self, making: Making, room: Room) -> LR<Misfit> {
+        let longer = match (making, room) {
+            (
+                Making::Value {
+                    lengthens, home, ..
+                },
+                Room::Elements { full, .. },
+            ) => lengthens.zip(Some(home.map_or(full, |h| h.full))),
+            (Making::Stored { lengthens, .. }, Room::Elements { full, .. }) => {
+                lengthens.zip(Some(full))
+            }
+            (Making::Value { .. } | Making::Stored { .. } | Making::View, _) => None,
+        };
+        let longer = longer.and_then(|(operator, full)| match operator {
+            Lengthens::Concat => Some(r"\o"),
+            Lengthens::Append => full.then_some("Append"),
+        });
+        let name = |var: VarId| match self.names.get(var.index()) {
+            Some(name) => Ok(name.as_str()),
+            None => bug("a value of an unknown variable"),
+        };
+        let at = match (longer, making) {
+            (Some(operator), _) => operator,
+            (
+                None,
+                Making::Value {
+                    operator, variable, ..
+                },
+            ) => match variable {
+                Some(var) => name(var)?,
+                None => operator,
+            },
+            (None, Making::Stored { variable, .. }) => name(variable)?,
+            (None, Making::View) => "VIEW",
+        };
+        let (kind, detail) = match room {
+            Room::Integer { min, max } => (MisfitKind::Int, format!("{min} to {max}")),
+            Room::Elements { most, .. } => (MisfitKind::SeqLen, format!("at most {most} elements")),
+            Room::Members(n) => (MisfitKind::SetCap, format!("at most {n} members")),
+            Room::Range { min, max } => (MisfitKind::Value, format!("members from {min} to {max}")),
+            Room::Universe => (MisfitKind::Value, "members of its universe".into()),
+            Room::Forms => (MisfitKind::Value, "the values its type holds".into()),
+        };
+        let stored = match making {
+            Making::Stored { variable, .. } => Some(super::super::rep::index(variable.index())?),
+            Making::Value { .. } | Making::View => None,
+        };
+        Ok(Misfit {
+            kind,
+            at: at.into(),
+            detail,
+            stored,
+        })
+    }
+}
+
 impl<'m> Ctx<'m> {
     /// Fails check `code`'s walk where the Boolean the block yields is false: an invariant's on
     /// `s`, or a PROPERTY's on the step from `s` to `t`
@@ -198,27 +196,18 @@ impl<'m> Ctx<'m> {
         made
     }
 
-    /// The number a build leaves for the value being made, which has no `room`. Only a build
-    /// and the functions it shares say which value it was
+    /// Whether a value that does not fit gets a number. Only a build and the functions it shares
+    /// say which value it was
+    fn numbers_misfits(&self) -> bool {
+        matches!(self.role, Role::Slot(Delivery::Build(_)) | Role::Region(_))
+    }
+
+    /// The number a build leaves for the value being made, which has no `room`
     fn misfit(&self, room: Room) -> LR<SiteRef> {
-        if !matches!(self.role, Role::Slot(Delivery::Build(_)) | Role::Region(_)) {
+        if !self.numbers_misfits() {
             return Ok(SiteRef::None);
         }
-        let at = match self.making.get() {
-            Making::Variable(var) => match self.l.names.get(var.index()) {
-                Some(name) => name.to_string(),
-                None => return bug("a value of an unknown variable"),
-            },
-            Making::Expression(operator) => operator.into(),
-            Making::View => "VIEW".into(),
-        };
-        let (kind, detail) = match room {
-            Room::Integer { min, max } => (MisfitKind::Int, format!("{min} to {max}")),
-            Room::Elements(n) => (MisfitKind::SeqLen, format!("at most {n} elements")),
-            Room::Members(n) => (MisfitKind::SetCap, format!("at most {n} members")),
-            Room::Forms => (MisfitKind::Value, "the values its type holds".into()),
-        };
-        let misfit = Misfit { kind, at, detail };
+        let misfit = self.l.misfit(self.making.get(), room)?;
         let mut misfits = self.l.misfits.borrow_mut();
         let place = match misfits.iter().position(|m| *m == misfit) {
             Some(place) => place,
@@ -231,6 +220,19 @@ impl<'m> Ctx<'m> {
             Some(number) => Ok(number.site()),
             None => self.l.no("more checks than a site number counts"),
         }
+    }
+
+    /// Stops the walk on `v`, which does not fit `field`, at the limit of it that `v` is past
+    pub(super) fn unfit(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        v: &StagedVal,
+        (field, rep): (&Field, &Rep),
+    ) -> LR<()> {
+        if !self.numbers_misfits() {
+            return self.fail(b, At::Room(Room::Forms));
+        }
+        field.outgrown(b, v, rep, self.u(), &|b, room| self.fail(b, At::Room(room)))
     }
 
     /// Stops the walk at `at`

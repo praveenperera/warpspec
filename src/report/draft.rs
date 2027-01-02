@@ -12,8 +12,8 @@ use super::{
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
-use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
+use warpspec_lir::ir::MisfitKind;
 
 /// What a report says of the check, with all of the run it may carry. Only an answer comes with
 /// what its search used
@@ -162,20 +162,15 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
         StopCause::Encoding { name, limit } => {
-            let kind = match limit {
-                EncodingLimit::Integer { .. } => "int",
-                EncodingLimit::Sequence { .. } => "seq_len",
-                EncodingLimit::Set { .. } => "set_cap",
-            };
             out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
+            out["error"]["cause"] = misfit_cause(limit.kind(), name, &limit.to_string());
         }
         StopCause::RunnerEncoding(cause) => {
             out["error"]["invariant"] = Value::Null;
             out["error"]["cause"] = match cause {
                 EncodingCause::Unnamed => Value::Null,
                 EncodingCause::Trap(reason) => trap_cause(Some(*reason)),
-                EncodingCause::Misfit(misfit) => json!(misfit),
+                EncodingCause::Misfit(misfit) => misfit_cause(misfit.kind, &misfit.at, &misfit.detail),
             };
         }
         StopCause::Checks(checks) => {
@@ -219,6 +214,11 @@ fn trap_cause(reason: Option<warpspec_abi::TrapReason>) -> Value {
         Value::Null,
         |trap| json!({"kind":"limit","at":trap.as_wire(),"detail":trap.description()}),
     )
+}
+
+/// The typed cause of a value of `at` that `detail` has no room for
+fn misfit_cause(kind: MisfitKind, at: &str, detail: &str) -> Value {
+    json!({"kind": kind, "at": at, "detail": detail})
 }
 
 /// Notes a trace the report leaves out for its length

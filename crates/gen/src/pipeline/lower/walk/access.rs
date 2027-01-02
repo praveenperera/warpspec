@@ -599,7 +599,8 @@ impl<'m> Ctx<'m> {
                         b.if_then(inside, |b| {
                             if !pack.elem.always_fits() {
                                 let ok = pack.elem.fits(&v)?;
-                                held.hold(self.guard_fail(b, ok, At::Room(Room::Forms)))?;
+                                let room = pack.elem.room();
+                                held.hold(self.guard_fail(b, ok, At::Room(room)))?;
                             }
                             let code = pack.elem.encode(&v)?;
                             let updated = pack.set_raw(b, &s.get(), idx, code)?;
@@ -687,15 +688,14 @@ impl Ctx<'_> {
         let Rep::Seq(e, spec) = rep else {
             return self.l.no("Append in another form");
         };
-        let elements = At::Room(Room::Elements(spec.cap));
         let sv = self.operand_in(b, x, rep)?;
         if let Some(id) = spec.pack {
             let yv = self.operand_in(b, y, e)?;
-            return self
-                .u()
-                .seq_pack(id)
-                .append(b, &sv, &yv, &|b, ok| self.guard_fail(b, ok, elements));
+            return self.u().seq_pack(id).append(b, &sv, &yv, &|b, ok, room| {
+                self.guard_fail(b, ok, At::Room(room))
+            });
         }
+        let elements = At::Room(self.u().seq_room(*spec));
         let s = b.let_val("app", sv)?;
         let n = b.share("len", s.get().field(0)?)?;
         self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, elements)?;
@@ -719,15 +719,14 @@ impl Ctx<'_> {
         let Rep::Seq(_, spec) = rep else {
             return self.l.no("\\o in another form");
         };
-        let elements = At::Room(Room::Elements(spec.cap));
         let lv = self.operand_in(b, x, rep)?;
         let rv = self.operand_in(b, y, rep)?;
         if let Some(id) = spec.pack {
-            return self
-                .u()
-                .seq_pack(id)
-                .concat(b, &lv, &rv, &|b, ok| self.guard_fail(b, ok, elements));
+            return self.u().seq_pack(id).concat(b, &lv, &rv, &|b, ok, room| {
+                self.guard_fail(b, ok, At::Room(room))
+            });
         }
+        let elements = At::Room(self.u().seq_room(*spec));
         let out = b.let_val("cat", lv)?;
         let right = b.let_val("cat_r", rv)?;
         let m = b.share("len", out.get().field(0)?)?;

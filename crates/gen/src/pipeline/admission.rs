@@ -17,6 +17,7 @@
 use std::fmt;
 
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
+use warpspec_lir::ir::MisfitKind;
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
 use warpspec_value::canon::AdmissionError;
@@ -56,6 +57,15 @@ impl EncodingLimit {
             Self::Integer { source, .. }
             | Self::Sequence { source, .. }
             | Self::Set { source, .. } => *source,
+        }
+    }
+
+    /// What about the values does not fit
+    pub fn kind(&self) -> MisfitKind {
+        match self {
+            Self::Integer { .. } => MisfitKind::Int,
+            Self::Sequence { .. } => MisfitKind::SeqLen,
+            Self::Set { .. } => MisfitKind::SetCap,
         }
     }
 }

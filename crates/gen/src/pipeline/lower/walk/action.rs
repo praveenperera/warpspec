@@ -308,11 +308,11 @@ impl<'m> Ctx<'m> {
         part: (&Field, &Rep),
         v: &CoreVal,
     ) -> LR<()> {
-        self.making(Making::Variable(at.0), || {
+        self.making(self.l.made.stored(at.0, v), || {
             let val = self.operand_in(b, v, part.1)?;
             let x = b.let_val(&format!("x{}", at.0.index()), val)?;
             let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| {
-                self.guard_fail(b, fits, At::Room(Room::of(part.0)))
+                carry(|k| b.guard(fits, |b| k.hold(self.unfit(b, &x.get(), part))))
             };
             (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
         })
@@ -377,8 +377,9 @@ impl<'m> Ctx<'m> {
                             };
                             let x = self.operand_in(b, value, cell.rep)?;
                             let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.making(Making::Variable(*var), || {
-                                self.guard_fail(b, fits, At::Room(Room::of(cell.field)))
+                            self.making(self.l.made.stored(*var, value), || {
+                                let part = (cell.field, cell.rep);
+                                carry(|held| b.guard(fits, |b| held.hold(self.unfit(b, &x, part))))
                             })?;
                             return cell.field.store(b, &t.place(), x, cell.rep, self.u());
                         }
@@ -578,13 +579,15 @@ impl<'m> Ctx<'m> {
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
-            let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
-            if let Some(values) = view.alternatives {
-                ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
-            }
-            cx.making(Making::View, || {
-                cx.guard_fail(b, ok, At::Room(Room::of(&view.field)))
-            })
+            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            let Some(values) = view.alternatives else {
+                return cx.making(Making::View, || {
+                    let part = (&view.field, &view.rep);
+                    carry(|k| b.guard(ok, |b| k.hold(cx.unfit(b, &x.get(), part))))
+                });
+            };
+            let ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
+            cx.making(Making::View, || cx.guard_fail(b, ok, At::Room(Room::Forms)))
         };
         self.block_then(b, view.body, &fits)
     }

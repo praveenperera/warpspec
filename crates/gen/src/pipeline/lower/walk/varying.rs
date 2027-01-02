@@ -205,7 +205,7 @@ impl Ctx<'_> {
                     self.guard_fail(
                         b,
                         len.clone().le(u64v(u64::from(tspec.cap)))?,
-                        At::Room(Room::Elements(tspec.cap)),
+                        At::Room(self.u().seq_room(*tspec)),
                     )?;
                 }
                 let out = b.let_val("seq_dst", to.zero(u)?)?;
@@ -220,7 +220,8 @@ impl Ctx<'_> {
                             let item = held.hold(self.recast(b, fe, item, te, site))?;
                             if !tpack.elem.always_fits() {
                                 let ok = tpack.elem.fits(&item)?;
-                                held.hold(self.guard_fail(b, ok, At::Room(Room::Forms)))?;
+                                let room = tpack.elem.room();
+                                held.hold(self.guard_fail(b, ok, At::Room(room)))?;
                             }
                             let code = tpack.elem.encode(&item)?;
                             let updated = tpack.push_raw(b, &out.get(), &i, code)?;
@@ -266,8 +267,8 @@ impl Ctx<'_> {
                     parts.push(self.recast(b, r, item, e, site)?);
                 }
                 match spec.pack {
-                    Some(id) => self.u().seq_pack(id).pack_elems(b, &parts, &|b, ok| {
-                        self.guard_fail(b, ok, At::Room(Room::Forms))
+                    Some(id) => self.u().seq_pack(id).pack_elems(b, &parts, &|b, ok, room| {
+                        self.guard_fail(b, ok, At::Room(room))
                     }),
                     None => Ok(Rep::seq(e, spec.cap, parts, self.u())?),
                 }
@@ -524,14 +525,14 @@ impl Ctx<'_> {
                 self.guard_fail(
                     b,
                     n.clone().le(u64v(u64::from(spec.cap)))?,
-                    At::Room(Room::Elements(spec.cap)),
+                    At::Room(self.u().seq_room(*spec)),
                 )?;
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     self.each_at(b, xs, &|b, i, x| {
                         let x = self.typed(b, x, e, site)?;
                         if !pack.elem.always_fits() {
-                            self.guard_fail(b, pack.elem.fits(&x)?, At::Room(Room::Forms))?;
+                            self.guard_fail(b, pack.elem.fits(&x)?, At::Room(pack.elem.room()))?;
                         }
                         let code = pack.elem.encode(&x)?;
                         let updated = pack.push_raw(b, &out.get(), &i, code)?;

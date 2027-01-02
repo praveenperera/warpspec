@@ -130,8 +130,8 @@ impl<'m> Ctx<'m> {
                     self.tuple_parts(mode, val, sort, rs.iter().map(|r| (r, e.as_ref())))?;
                 match (spec.pack, mode) {
                     (Some(id), Conversion::Block(b)) => {
-                        u.seq_pack(id).pack_elems(b, &parts, &|b, ok| {
-                            self.guard_fail(b, ok, At::Room(Room::Forms))
+                        u.seq_pack(id).pack_elems(b, &parts, &|b, ok, room| {
+                            self.guard_fail(b, ok, At::Room(room))
                         })
                     }
                     (Some(id), Conversion::Pure) => Ok(u.seq_pack(id).pack_elems_pure(&parts)?),
@@ -270,11 +270,11 @@ impl<'m> Ctx<'m> {
                     self.guard_fail(
                         b,
                         len.clone().le(u64v(u64::from(tspec.cap)))?,
-                        At::Room(Room::Elements(tspec.cap)),
+                        At::Room(self.u().seq_room(*tspec)),
                     )?;
                 }
                 if fspec.cap == 0 || tspec.cap == 0 {
-                    self.guard_fail(b, len.eq(u64v(0))?, At::Room(Room::Elements(0)))?;
+                    self.guard_fail(b, len.eq(u64v(0))?, At::Room(Room::elements(0, 0)))?;
                     return Ok(rep.zero(u)?);
                 }
                 let esort = if let Sort::Seq(e) = sort {
@@ -294,7 +294,8 @@ impl<'m> Ctx<'m> {
                             let item = held.hold(self.coerce_in(b, item, fe, esort, te))?;
                             if !tpack.elem.always_fits() {
                                 let ok = tpack.elem.fits(&item)?;
-                                held.hold(self.guard_fail(b, ok, At::Room(Room::Forms)))?;
+                                let room = tpack.elem.room();
+                                held.hold(self.guard_fail(b, ok, At::Room(room)))?;
                             }
                             let code = tpack.elem.encode(&item)?;
                             let updated = tpack.push_raw(b, &out.get(), &i, code)?;

@@ -1284,6 +1284,10 @@ pub struct Misfit {
     pub at: String,
     /// What fits there, such as `at most 92 elements`
     pub detail: String,
+    /// The index of the state variable whose storage was too small, none for a value that outgrew
+    /// a register before any variable was given it
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub stored: Option<u32>,
 }
 
 /// What about a value did not fit
@@ -1300,15 +1304,20 @@ pub enum MisfitKind {
     Value,
 }
 
+impl std::fmt::Display for MisfitKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Int => "an integer",
+            Self::SeqLen => "a sequence",
+            Self::SetCap => "a set",
+            Self::Value => "a value",
+        })
+    }
+}
+
 impl std::fmt::Display for Misfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let what = match self.kind {
-            MisfitKind::Int => "an integer",
-            MisfitKind::SeqLen => "a sequence",
-            MisfitKind::SetCap => "a set",
-            MisfitKind::Value => "a value",
-        };
-        write!(f, "{what} in {} ({})", self.at, self.detail)
+        write!(f, "{} in {} ({})", self.kind, self.at, self.detail)
     }
 }
 

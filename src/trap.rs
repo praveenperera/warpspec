@@ -234,6 +234,7 @@ mod tests {
             kind,
             at: at.into(),
             detail: detail.into(),
+            stored: Some(0),
         };
         let q = misfit(MisfitKind::SeqLen, "q", "at most 92 elements");
         let n = misfit(MisfitKind::Int, "n", "0 to 1023");

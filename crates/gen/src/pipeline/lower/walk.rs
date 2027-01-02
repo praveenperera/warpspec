@@ -32,6 +32,7 @@ mod construct;
 mod effect;
 mod fail;
 mod iterate;
+mod made;
 mod sets;
 mod unary;
 mod varying;
@@ -43,12 +44,13 @@ use std::rc::Rc;
 use access::leading_conjunct;
 use action::Then;
 use coerce::Conversion;
-use fail::{At, Room};
+use fail::At;
 use iterate::Witnesses;
+pub use made::Made;
+use made::Making;
 use warpspec_abi::FaultKind;
 use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
 use warpspec_lir::ir::{Int, Misfit};
-use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::codec::Codecs;
@@ -58,7 +60,7 @@ use super::mask::UniverseId;
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
 use super::rep::{Rep, Universes};
-use super::state::Field;
+use super::state::{Field, Room};
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::control::Polling;
@@ -93,8 +95,8 @@ pub struct Lowering<'m> {
     pub misfits: RefCell<Vec<Misfit>>,
     /// The names of the state variables
     pub names: &'m [String],
-    /// The temporaries a successor gives one variable whole
-    pub stored: &'m HashMap<TempId, VarId>,
+    /// What makes each temporary and where its value goes
+    pub made: &'m Made,
     /// The startup store the universes' values live in, whose name table the lowering only
     /// reads
     pub tree: &'m Tree,
@@ -285,17 +287,6 @@ pub(super) fn u64v(v: u64) -> StagedVal {
     StagedVal::u64(v)
 }
 
-/// What a walk is making
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Making {
-    /// The value of a state variable
-    Variable(VarId),
-    /// The value of an operator, in TLA+ or in words
-    Expression(&'static str),
-    /// The value of the cfg's VIEW
-    View,
-}
-
 /// How the function of a shared statement ends without a value
 #[derive(Clone, Debug)]
 pub(super) struct Ending {
@@ -321,7 +312,7 @@ impl<'m> Ctx<'m> {
             role,
             states,
             generated: false,
-            making: Cell::new(Making::Expression("an expression")),
+            making: Cell::new(Making::of("an expression")),
             found: None,
             temps: HashMap::new(),
             domains: HashMap::new(),
@@ -455,10 +446,9 @@ impl<'m> Ctx<'m> {
             return self.bind_member(b, dst, universe, at);
         }
         let rep = Rep::of(sort, self.u())?;
-        let what = match (self.l.stored.get(&dst), def) {
-            (Some(var), _) => Making::Variable(*var),
-            (None, Def::Expr(e)) => Making::Expression(fail::operator(e)),
-            (None, Def::ReadRegister { .. }) => Making::Expression("TLCGet"),
+        let what = match def {
+            Def::Expr(_) => self.l.made.value(dst).unwrap_or(self.making.get()),
+            Def::ReadRegister { .. } => Making::of("TLCGet"),
         };
         let v = match def {
             Def::Expr(e) => self.making(what, || self.expr(b, dst, e, &rep))?,

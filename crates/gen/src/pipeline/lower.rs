@@ -63,7 +63,7 @@ use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
 use self::compare::Compared;
-use self::parts::{Parts, Vars, stored_whole};
+use self::parts::{Parts, Vars};
 use self::regions::Regions;
 use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
@@ -336,7 +336,7 @@ fn build_raw(
         Repeats::InPlace => Regions::default(),
         Repeats::Called => Regions::of(program, &u, &parts, &tested),
     };
-    let stored = stored_whole(program);
+    let made = walk::Made::by(program, &fields);
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -345,7 +345,7 @@ fn build_raw(
         unsited: RefCell::default(),
         misfits: RefCell::default(),
         names: &input.program.vars,
-        stored: &stored,
+        made: &made,
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),

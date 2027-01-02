@@ -1,0 +1,274 @@
+//! What makes each temporary and where its value goes, which names a value that does not fit
+
+use std::collections::HashMap;
+
+use warpspec_sema::hir::VarId;
+use warpspec_value::canon::{CanonValue, Node};
+
+use crate::pipeline::core_ir::{
+    Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, SetOp, SetSource, TempId,
+};
+use crate::pipeline::lower::rep::{Seen, visit_program};
+use crate::pipeline::lower::state::Field;
+
+/// An operator whose result is a longer sequence than an operand
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lengthens {
+    Append,
+    Concat,
+}
+
+/// What a walk is making
+#[derive(Clone, Copy, Debug)]
+pub enum Making {
+    /// A value `operator` gives, in TLA+ or in words
+    Value {
+        operator: &'static str,
+        /// The operator that lengthened the value or a part of it, where it is one
+        lengthens: Option<Lengthens>,
+        /// Where the next state holds it, where that is one place
+        home: Option<Home>,
+    },
+    /// The next value of a state variable, or a part of it, as the state stores it
+    Stored {
+        variable: VarId,
+        lengthens: Option<Lengthens>,
+    },
+    /// The value of the cfg's VIEW
+    View,
+}
+
+/// The variable whose next value a value is or is part of
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Home {
+    pub variable: VarId,
+    /// Whether it is a sequence there and the words that hold it are full
+    pub full: bool,
+}
+
+/// A temporary whose value another holds, and where
+struct Part {
+    id: TempId,
+    step: Step,
+}
+
+/// The way from a value to a part of it
+enum Step {
+    /// To the value itself
+    Same,
+    /// To the entry at this key
+    Key(CanonValue),
+    /// To an entry only a run knows, or to one of a function, which has one form for all
+    Entry,
+}
+
+impl Step {
+    /// The stored part of `field` this leads to
+    fn from<'f>(&self, field: &'f Field) -> Option<&'f Field> {
+        let place = |key: &CanonValue| match key.node() {
+            Node::Int(i) => usize::try_from(i64::from(i)).ok()?.checked_sub(1),
+            _ => None,
+        };
+        match (self, field) {
+            (Self::Same, _) => Some(field),
+            (Self::Key(key), Field::Record(fs)) => match key.node() {
+                Node::Str(name) => fs.iter().find(|(n, _)| *n == *name).map(|(_, f)| f),
+                _ => None,
+            },
+            (Self::Key(key), Field::Tuple(fs)) => fs.get(place(key)?),
+            (Self::Entry, Field::Record(_) | Field::Tuple(_)) => None,
+            (
+                Self::Key(_) | Self::Entry,
+                Field::Fun { range: fs, .. }
+                | Field::Map { range: fs, .. }
+                | Field::Seq { elems: fs, .. },
+            ) => fs.first(),
+            (
+                Self::Key(_) | Self::Entry,
+                Field::Handle(_)
+                | Field::Bool(_)
+                | Field::Int { .. }
+                | Field::Enum { .. }
+                | Field::BitSet { .. }
+                | Field::Sparse { .. },
+            ) => None,
+        }
+    }
+}
+
+impl Making {
+    pub fn of(operator: &'static str) -> Self {
+        Self::Value {
+            operator,
+            lengthens: None,
+            home: None,
+        }
+    }
+}
+
+/// What a program says of the value of each temporary
+#[derive(Debug, Default)]
+pub struct Made(HashMap<TempId, Making>);
+
+impl Made {
+    /// What `p` says, whose variables are stored as `fields`
+    pub fn by(p: &CoreProgram, fields: &[Field]) -> Self {
+        let mut made = HashMap::new();
+        let mut parts = HashMap::new();
+        let mut stored = Vec::new();
+        visit_program(p, &mut |seen| match seen {
+            Seen::Let(dst, _, e) => {
+                let held = held(e);
+                let lengthens = match e {
+                    CoreExpr::Binary(CoreBinOp::Append, ..) => Some(Lengthens::Append),
+                    CoreExpr::Binary(CoreBinOp::Concat, ..) => Some(Lengthens::Concat),
+                    _ => one(held.iter().filter_map(|part| match made.get(&part.id) {
+                        Some(Making::Value { lengthens, .. }) => *lengthens,
+                        Some(Making::Stored { .. } | Making::View) | None => None,
+                    })),
+                };
+                let value = Making::Value {
+                    operator: operator(e),
+                    lengthens,
+                    home: None,
+                };
+                made.insert(dst, value);
+                parts.insert(dst, held);
+            }
+            Seen::State(i, CoreVal::Dynamic(id, _)) => {
+                stored.push((*id, VarId::from_index(i), fields.get(i)));
+            }
+            Seen::State(..)
+            | Seen::Producer(..)
+            | Seen::Coerce(..)
+            | Seen::Key(_)
+            | Seen::Val(..) => {}
+        });
+        let mut homes: HashMap<TempId, Option<Home>> = HashMap::new();
+        while let Some((id, variable, field)) = stored.pop() {
+            let home = Home {
+                variable,
+                full: field.is_some_and(Field::is_full),
+            };
+            let known = homes.get(&id).copied();
+            let to = known.map_or(Some(home), |held| held.filter(|h| *h == home));
+            if known == Some(to) {
+                continue;
+            }
+            homes.insert(id, to);
+            for part in parts.get(&id).into_iter().flatten() {
+                let at = field.and_then(|f| part.step.from(f));
+                stored.push((part.id, variable, at));
+            }
+        }
+        for (id, to) in homes {
+            if let Some(Making::Value { home, .. }) = made.get_mut(&id) {
+                *home = to;
+            }
+        }
+        Self(made)
+    }
+
+    pub fn value(&self, id: TempId) -> Option<Making> {
+        self.0.get(&id).copied()
+    }
+
+    /// `v` as the state stores it in `variable`
+    pub fn stored(&self, variable: VarId, v: &CoreVal) -> Making {
+        let lengthens = match v {
+            CoreVal::Dynamic(id, _) => match self.0.get(id) {
+                Some(Making::Value { lengthens, .. }) => *lengthens,
+                Some(Making::Stored { .. } | Making::View) | None => None,
+            },
+            CoreVal::Static(_) => None,
+        };
+        Making::Stored {
+            variable,
+            lengthens,
+        }
+    }
+}
+
+/// The temporaries whose values the value of `e` holds as they are
+fn held(e: &CoreExpr) -> Vec<Part> {
+    let part = |v: &CoreVal, step: Step| match v {
+        CoreVal::Dynamic(id, _) => Some(Part { id: *id, step }),
+        CoreVal::Static(_) => None,
+    };
+    match e {
+        CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => {
+            part(v, Step::Same).into_iter().collect()
+        }
+        CoreExpr::Select {
+            then_val, else_val, ..
+        } => ([then_val, else_val].into_iter())
+            .filter_map(|v| part(v, Step::Same))
+            .collect(),
+        CoreExpr::MakeSeq(vs) => (vs.iter().zip(1..))
+            .filter_map(|(v, i)| part(v, Step::Key(CanonValue::int(i))))
+            .collect(),
+        CoreExpr::MakeRecord(fs) => (fs.iter())
+            .filter_map(|(name, v)| part(v, Step::Key(CanonValue::str(name))))
+            .collect(),
+        CoreExpr::Except { base, key, value } => {
+            let step = match key {
+                CoreVal::Static(key) => Step::Key(key.clone()),
+                CoreVal::Dynamic(..) => Step::Entry,
+            };
+            (part(base, Step::Same).into_iter())
+                .chain(part(value, step))
+                .collect()
+        }
+        CoreExpr::Insert { base, key, value } => (part(base, Step::Same).into_iter())
+            .chain(part(value, Step::Key(key.clone())))
+            .collect(),
+        CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Binary(..)
+        | CoreExpr::Set(_)
+        | CoreExpr::First(_)
+        | CoreExpr::Arena { .. } => vec![],
+    }
+}
+
+/// The operator of `e` as TLA+ writes it, in words where it has no name
+fn operator(e: &CoreExpr) -> &'static str {
+    match e {
+        CoreExpr::Binary(CoreBinOp::Append, ..) => "Append",
+        CoreExpr::Binary(CoreBinOp::Concat, ..) => r"\o",
+        CoreExpr::Unary(CoreUnOp::Tail, _) => "Tail",
+        CoreExpr::Except { .. } => "EXCEPT",
+        CoreExpr::MakeSeq(_) => "a tuple",
+        CoreExpr::MakeRecord(_) => "a record",
+        CoreExpr::Insert { .. } => "a function",
+        CoreExpr::Set(set) => match &set.source {
+            SetSource::Listed(_) => "a listed set",
+            SetSource::Combine(SetOp::Union, ..) => r"\cup",
+            SetSource::Combine(SetOp::Intersect, ..) => r"\cap",
+            SetSource::Combine(SetOp::Difference, ..) => r"\",
+            SetSource::Flatten(_) => "UNION",
+            SetSource::Power(_) => "SUBSET",
+            SetSource::Image { .. } => "a set map",
+            SetSource::Comprehension { kind, .. } => match kind {
+                Collect::Filter => "a set filter",
+                Collect::Map => "a set map",
+            },
+        },
+        CoreExpr::Val(_)
+        | CoreExpr::ReadVar(_)
+        | CoreExpr::ReadPrime(_)
+        | CoreExpr::Unary(..)
+        | CoreExpr::Binary(..)
+        | CoreExpr::Select { .. }
+        | CoreExpr::First(_)
+        | CoreExpr::Convert { .. }
+        | CoreExpr::Arena { .. } => "an expression",
+    }
+}
+
+/// The one value `all` are, none where they differ or there are none
+fn one<T: PartialEq>(mut all: impl Iterator<Item = T>) -> Option<T> {
+    let first = all.next()?;
+    all.all(|x| x == first).then_some(first)
+}
