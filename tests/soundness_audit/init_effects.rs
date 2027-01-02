@@ -5,10 +5,9 @@
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{self, assert_declined_after};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
+use crate::support::{BACKENDS, arg, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, with
 /// `extra` flags

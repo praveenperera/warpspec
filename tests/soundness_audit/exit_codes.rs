@@ -291,13 +291,7 @@ fn check(case: &Case, backend: &str, mode: Mode) {
             Site::Constraint | Site::ActionConstraint | Site::InitConstraint { .. }
         ),
     };
-    if left_to_interpreter(
-        &what,
-        backend,
-        interpreter_only,
-        out.status.code(),
-        &v,
-    ) {
+    if left_to_interpreter(&what, backend, interpreter_only, out.status.code(), &v) {
         return;
     }
     let want = match mode {

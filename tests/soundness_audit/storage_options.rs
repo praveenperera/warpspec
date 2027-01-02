@@ -36,7 +36,11 @@ fn check(
         threads,
         "--json",
     ];
-    args.extend(extra.iter().map(|&a| if a == SPILL { arg(&spill) } else { a }));
+    args.extend(
+        extra
+            .iter()
+            .map(|&a| if a == SPILL { arg(&spill) } else { a }),
+    );
     let out = run(&args);
     assert!(
         !holds_files(&spill),
@@ -194,7 +198,14 @@ const FANS_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 fn a_limit_on_states_stops_one_state_short_of_an_answer() {
     let compact_spill = |slots| {
         vec![
-            "--compact", "64", "--slots", slots, "--spill", SPILL, "--spill-ram", "0",
+            "--compact",
+            "64",
+            "--slots",
+            slots,
+            "--spill",
+            SPILL,
+            "--spill-ram",
+            "0",
         ]
     };
     // (width, levels), the options with room and with one state less, and the option to raise
@@ -315,7 +326,10 @@ Ends == <>(x = 2)
         ends_as(backend, code, &v, Ends::Stops);
         assert_eq!(v["prints"], json!([]), "{backend}: {v}");
         let why = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(why.contains("--compact with temporal properties"), "{backend}: {v}");
+        assert!(
+            why.contains("--compact with temporal properties"),
+            "{backend}: {v}"
+        );
 
         // the graph of a check that spills has the states
         let spill = ["--spill", SPILL];

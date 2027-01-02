@@ -27,7 +27,7 @@ use crate::{
     },
     tlc::tool::UserOutput,
 };
-use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
+use std::{process::ExitCode, sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{
     ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
 };

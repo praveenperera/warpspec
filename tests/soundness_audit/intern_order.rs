@@ -440,13 +440,7 @@ fn check_all_modes_writing(
                 .expect("run warpspec");
             let files = CSV_FILES.map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default());
             let at = format!("{name} {backend} {label}");
-            assert_case(
-                &at,
-                forced(backend),
-                out.status.code(),
-                &json(&out),
-                files,
-            );
+            assert_case(&at, forced(backend), out.status.code(), &json(&out), files);
         }
     }
 }
