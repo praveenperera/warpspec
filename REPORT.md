@@ -18,9 +18,11 @@ Clone, fetch and push work. Rust 1.100.1. TLC built from tlaplus `faafd1753` wit
 | `6e95057b` | One owner for every spill directory: `Storage::place` and `spill_dir` in `crates/host/src/storage.rs` |
 | `7dc12467` | `docs/cli.md` has a section on spill files; `docs/architecture.md`, the store README and the `--no-cache` help agree with it |
 | `ad32c36d` | A host test asked for a spill directory that is a file. `resolve` now refuses that at once, so the test settles its storage without that step. Its assertion is the same |
-| next commit | The warm-start test tries every option `check --help` lists, and fails on an option nobody placed |
+| `1628be56` | The warm-start test tries every option `check --help` lists, and fails on an option nobody placed |
 | `a49138cb` | Two more identity symmetries in the `VIEW` audit, so six fixtures |
-| `c0834ace` | 126 storage combinations as one test, and a changelog line that was wrong |
+| `c0834ace`, `07047d24` | 180 storage combinations as one test, and a changelog line that was wrong. With the default budgets a run may or may not write files, depending on free memory, so those rows check only the place |
+| `4859301f` | `docs/cli.md` says what a search that fits leaves alone |
+| `53abcfd4` | A closure in `xtask/src/sentinel.rs` gets its type. Without it `xtask` tests do not compile on Rust 1.100.1. The fault was there before; other branches carry the same fix |
 
 ## 1. `NextWitness` on forced `jit`: a regained answer, no fault
 
@@ -87,13 +89,18 @@ Decisions:
 
 | Check | Result |
 |---|---|
+| clippy `-D warnings`: workspace, host, `xtask`; fmt; `check-arch`; `check-internal-ids` | pass |
 | host `--lib` with `dynamic,lean` | 251 of 251 |
-| `tests/live_spill.rs` before the matrix test | 6 of 6 |
+| host `stops`, `fp128`, `checkpoint`, `model_abi`, `chaos`, `perf_worker_liveness` | 27, 5, 11, 11, 8, 1, all pass |
+| `store`, `abi` | 44 and 102, all pass |
+| `tests/live_spill.rs`, `code_cache.rs`, `fp128.rs`, `action_plan_parity.rs` | 7, 19, 17, 3, all pass |
 | `tests/check.rs`, the five spill and signal tests | 5 of 5 |
-| `a_warm_cache_answers_every_option...` | passes |
-| `only_a_symmetry_that_moves_something...` with six fixtures | passes |
 
-Still to run: the other host tests in release, all root suites, the 59 audit modules `cargo xtask select-audit --base 7e32ce302` names, the `--lib` and integration tests of `abi`, `gen`, `interp` and `store`, fmt, clippy, `check-arch`, `check-internal-ids`.
+Running: `gen`, `interp`, host `spill` and `auto`, the other root suites and the 59 audit modules `cargo xtask select-audit --base 7e32ce302` names.
+
+`trace_n_and_vector_clocks_use_the_log_read_at_startup` (`crates/interp/tests/community.rs`) needs `corpus/examples`, the `tlaplus/Examples` repository. It is not on this machine and this session may read only WarpSpec's repository, so tests that need it do not count here.
+
+An earlier round ran beside a release build of `crates/host`, which takes 8 to 12 GB. About thirty tests stopped for lack of memory. That round is void and was started again.
 
 ## For the merge
 
