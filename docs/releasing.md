@@ -100,6 +100,17 @@ test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$i
 
 Tests that a filter leaves out show as `filtered out`. Those need no GPU, and CI runs them on Linux. A missing or refused GPU fails a test rather than skipping it.
 
+### Check the CUDA kernels under compute-sanitizer
+
+No workflow has an NVIDIA GPU. Once for each candidate, and again after any change to `crates/ptx`, `crates/cuda`, `crates/gpu` or `crates/lir`, run the release binary under compute-sanitizer's three tools. Build `xtask` and get the binary first, then send only the last command through the GPU queue, where it takes a few minutes and can be stopped and started again:
+
+```bash
+cargo build --locked --manifest-path xtask/Cargo.toml
+xtask/target/debug/xtask verify gpu --bin "$candidate" --out "$inputs/gpu"
+```
+
+Keep `$inputs/gpu/gpu.json`. It counts as evidence only if `passed` is true and `binary_sha256` is the candidate's. Report a run marked `not_applicable` as that, not as clean, and what `not_covered` lists as unchecked. `xtask/README.md` says what it covers.
+
 ### Compare with earlier releases
 
 Capture the corpus comparison on the clean release commit before tagging. The collector writes `corpus.json` only if every run passes.
