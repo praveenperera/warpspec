@@ -1,6 +1,7 @@
 //! Operators with effects: prints, asserts and the TLC registers
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{Reader, to_tlc_string};
@@ -37,7 +38,14 @@ impl<'a> Spec<'a> {
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.caught(), |s| s.operand(operand, env, st));
+        // the conversion lists the keys of a function no one else has
+        let target = match &operand.kind {
+            ExprKind::FuncCons(binds, _) if binds.len() == 1 => FunctionTarget::Reduce,
+            _ => self.target,
+        };
+        let result = self.raising(self.raising.caught(), |s| {
+            s.with_target(target, |s| s.operand(operand, env, st))
+        });
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {
