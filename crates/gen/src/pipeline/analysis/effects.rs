@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use warpspec_sema::builtin::{CompilerEffect, CompilerNeeds};
+use warpspec_sema::builtin::{CompilerEffect, CompilerNeeds, StartupLeft};
 use warpspec_sema::hir::{CallFacts, ExprId, OpId};
 use warpspec_sema::startup::CompilerInput;
 
@@ -57,10 +57,23 @@ pub(crate) struct EffectFacts {
     reached: EffectSummary,
 }
 
+/// What startup left the compiled search
+struct Left<'a>(&'a CompilerInput<'a>);
+
+impl StartupLeft for Left<'_> {
+    fn kept(&self, op: OpId) -> bool {
+        kept(self.0, op)
+    }
+
+    fn read(&self, e: ExprId) -> bool {
+        self.0.startup.reads.contains_key(&e)
+    }
+}
+
 impl EffectFacts {
     pub fn of(input: &CompilerInput<'_>, graph: &CallGraph<'_>) -> Self {
         let ops = input.program.ops.as_slice();
-        let calls = CallFacts::in_search(ops, &graph.roots, |id| kept(input, id));
+        let calls = CallFacts::in_search(ops, &graph.roots, Left(input));
         let mut marked = HashMap::new();
         let mut mark = |id: ExprId, needs: CompilerNeeds| {
             if !needs.is_empty() {

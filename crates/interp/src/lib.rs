@@ -45,6 +45,7 @@ mod early;
 mod error;
 mod eval;
 mod execution;
+mod file_reads;
 mod finalize;
 mod fingerprint;
 mod host;

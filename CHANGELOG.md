@@ -27,6 +27,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Code for a listed record writes out only its own shape, so specs with records of dozens of shapes compile again.
 - A set of functions, records or tuples with an infinite part compiles where an empty part makes it finite, as in `[a : {}, b : Nat]`.
 - With `--tlc-ints`, compiled searches compare bags with `\sqsubseteq` by TLC's 32-bit differences, which wrap around. They used to stop there.
+- A search that reads a file, as with `JsonDeserialize`, compiles where the file's path is a constant and the search writes no file. This includes a file that an `ASSUME` writes, which a definition above it cannot keep.
 - A name or an argument read several times in a function TLC keeps unbuilt is expanded once. An invariant with a recursive function over a sequence could pass the compiler's size limit, because the code grew with a power of the length.
 - An equation on a next-state variable assigns it on the paths that had not, as in `(c => x' = 1) /\ x' = 2`. A forced `jit` used to stop there.
 - A spec whose next-state relation has no action ends with TLC's error, totals and exit code on every CPU backend, with `--compact`, `--spill`, `--simulate` and `--skip-liveness` too. It used to stop without an answer there.

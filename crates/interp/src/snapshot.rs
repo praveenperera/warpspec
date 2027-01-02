@@ -61,7 +61,8 @@ pub use warpspec_sema::startup::{
     ProbePlatform, StartupOutput, StartupRegister,
 };
 use warpspec_sema::startup::{
-    CompilerView, ConstantForm, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
+    CompilerView, ConstantForm, FileContent, Permutation, StartupIdentity, StartupSource,
+    UnderSymmetry,
 };
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
@@ -69,6 +70,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
+use crate::file_reads::FileRead;
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value};
 use crate::reach::{Reached, searched_exprs};
@@ -568,6 +570,7 @@ impl FrozenSemanticStore {
     fn canonicalize<T>(
         &self,
         integers: crate::IntegerPolicy,
+        reads: &[FileRead],
         also: impl FnOnce(&dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>) -> T,
     ) -> (CanonStartup, T) {
         let interner = Interner::with_order(self.names.iter().cloned());
@@ -600,12 +603,24 @@ impl FrozenSemanticStore {
             .iter()
             .map(|(k, r)| (k.clone(), admit(r)))
             .collect();
+        // a value the compiler cannot hold leaves its expression as it is
+        let reads = reads
+            .iter()
+            .filter_map(|read| {
+                let content = match &read.value {
+                    Ok(bytes) => FileContent::Value(admit_bytes(bytes).ok()?),
+                    Err(why) => FileContent::Fails(why.clone()),
+                };
+                Some((read.expr, content))
+            })
+            .collect();
         let also = also(&admit_bytes);
         let startup = CanonStartup {
             tree,
             cfg,
             memos,
             rec_doms,
+            reads,
             registers,
             had_effects: self.had_effects,
         };
@@ -620,6 +635,8 @@ pub struct StartupSnapshot {
     identity: StartupIdentity,
     program: Arc<FrozenProgram>,
     store: FrozenSemanticStore,
+    /// The files the search reads, each read once startup ended
+    reads: Vec<FileRead>,
     /// The checks startup made active and Next's actions, as the check resolved them
     checks: FrozenChecks,
     config: CheckerOptions,
@@ -713,6 +730,7 @@ impl StartupSnapshot {
         let reached = Reached::by_check(m);
         let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
         let store = FrozenSemanticStore::freeze(m, holding)?;
+        let reads = FileRead::each(m, store.names.len());
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let permutations = started
             .perms
@@ -726,6 +744,7 @@ impl StartupSnapshot {
             },
             program: Arc::clone(prog.frozen()),
             store,
+            reads,
             checks,
             config: CheckerOptions {
                 admission: if prog.simulate_mode {
@@ -803,9 +822,11 @@ unsafe impl StartupSource for StartupSnapshot {
             return Err(CompileDecline::RuntimeEffectsDenied);
         }
         let (exprs, let_groups) = program_nodes(&self.program);
-        let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {
-            self.checks.project(&self.program, &exprs, admit)
-        });
+        let (startup, thawed) =
+            self.store
+                .canonicalize(self.program.integers, &self.reads, |admit| {
+                    self.checks.project(&self.program, &exprs, admit)
+                });
         let (checks, actions, temporal) = thawed?;
         let permutations = self
             .permutations

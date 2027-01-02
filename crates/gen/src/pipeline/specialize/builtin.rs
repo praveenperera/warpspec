@@ -24,6 +24,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative};
 use warpspec_sema::overrides::BagCheck;
+use warpspec_sema::startup::FileContent;
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::integer::Division;
 
@@ -70,6 +71,9 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         use BuiltinId as B;
+        if let Some(FileContent::Fails(why)) = self.input.startup.reads.get(&e.id()) {
+            return self.fail(FaultCause::EvalError, why.clone(), id);
+        }
         if let Some(call) = java_call(b) {
             if let Some(method) = FoldMethod::of(b) {
                 return self

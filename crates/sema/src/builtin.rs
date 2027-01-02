@@ -5,7 +5,7 @@
 
 mod reach;
 
-pub use reach::{AsWritten, CompilerNeeds, InSearch, Reach, Repeat, RepeatContext};
+pub use reach::{AsWritten, CompilerNeeds, InSearch, Reach, Repeat, RepeatContext, StartupLeft};
 
 use crate::hir::{BuiltinId, JavaNative};
 use crate::level::{JavaOp, LevelSemantics, sany_ignores};
@@ -27,7 +27,7 @@ impl Uses {
     pub const WRITES_REGISTERS: Self = Self(1 << 2);
     /// Consumes random draws
     pub const DRAWS: Self = Self(1 << 3);
-    /// Reads a file, the environment or the clock
+    /// Reads the environment, the clock or what a process gives
     pub const READS_HOST: Self = Self(1 << 4);
     /// Writes a file or runs a process
     pub const WRITES_HOST: Self = Self(1 << 5);
@@ -43,8 +43,10 @@ impl Uses {
     pub const ACTION: Self = Self(1 << 10);
     /// Reads a search statistic
     pub const COUNTERS: Self = Self(1 << 11);
+    /// Reads a file, which holds the same until something writes it
+    pub const READS_FILES: Self = Self(1 << 12);
     /// Every kind, for what the analysis cannot see into
-    pub const ALL: Self = Self((1 << 12) - 1);
+    pub const ALL: Self = Self((1 << 13) - 1);
 
     /// Both sets' kinds
     pub const fn with(self, other: Self) -> Self {
@@ -83,6 +85,7 @@ impl Uses {
         self.any_of(Self(
             Self::DRAWS.0
                 | Self::READS_HOST.0
+                | Self::READS_FILES.0
                 | Self::CONTEXT.0
                 | Self::TRACE.0
                 | Self::LEVEL.0
@@ -207,6 +210,7 @@ impl BuiltinId {
             Some(id) => {
                 let uses = match id.operator().effect {
                     OverrideEffect::Pure => Uses::NONE,
+                    OverrideEffect::Read if id.reads_file() => Uses::READS_FILES,
                     OverrideEffect::Read => Uses::READS_HOST,
                     OverrideEffect::Write => Uses::WRITES_HOST.with(Uses::PRINTS),
                     OverrideEffect::Process => Uses::WRITES_HOST.with(Uses::READS_HOST),

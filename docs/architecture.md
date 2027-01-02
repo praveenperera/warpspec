@@ -54,6 +54,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** the LIR (`crates/lir/src/verify.rs`), Cranelift, rustc, PTX, CUDA C++ and Metal.
 - **Tests:** `tests/compiled_admission.rs`, `tests/compiled_stop.rs`, `tests/trap_reasons.rs`, `crates/gen/tests/pipeline_parity.rs` and the cases in `specs/completion/cases.toml`.
 
+### Files the search reads
+
+- **Must hold:** a compiled search gives a file read the value TLC reads at each use. TLC keeps no value of a definition that reads a file an `ASSUME` writes, as it computes definitions first.
+- **Owner:** `FileRead::each` in `crates/interp/src/file_reads.rs` reads each file once when startup ends, if its path is a constant and nothing the search evaluates writes a file. The compiler takes the value, or TLC's error, from `CanonStartup::reads`.
+- **On failure:** the expression stays a call the compiler has no plan for, and it declines.
+- **Affects:** the compiled backends, and `Uses::READS_FILES` in `crates/sema/src/builtin.rs`, by which the witness check and trace recovery may read the file again.
+- **Tests:** `tests/file_reads.rs`.
+
 ### Trace rows and failing successors
 
 - **Must hold:** nothing emitted after the first failure of a parent is read, and a state that trapped has no fingerprint to look up.

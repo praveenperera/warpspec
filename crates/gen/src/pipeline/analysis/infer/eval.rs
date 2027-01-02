@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, PathEl};
+use warpspec_sema::startup::FileContent;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::callgraph::kept;
@@ -87,7 +88,11 @@ impl<'a> Infer<'a, '_> {
                 }
                 self.call(Callee::Global(*op), args, cx)
             }
-            ExprKind::Builtin(b, args) => self.builtin(*b, args, cx),
+            ExprKind::Builtin(b, args) => match self.input.startup.reads.get(&e.id()) {
+                Some(FileContent::Value(v)) => self.s.value(v.clone()),
+                Some(FileContent::Fails(_)) => Shapes::BOTTOM,
+                None => self.builtin(*b, args, cx),
+            },
             ExprKind::And(xs) => self.junction(true, xs, cx),
             ExprKind::Or(xs) => self.junction(false, xs, cx),
             ExprKind::Not(x) => {

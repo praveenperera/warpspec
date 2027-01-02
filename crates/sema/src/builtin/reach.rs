@@ -3,7 +3,8 @@
 
 use super::{CompilerEffect, Uses};
 use crate::hir::{
-    BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDefinitions, OpDef, OpId, Reached, VarId,
+    BuiltinId, CallFacts, CallHost, Expr, ExprId, ExprKind, LetDefinitions, OpDef, OpId, Reached,
+    VarId,
 };
 use std::collections::BTreeSet;
 
@@ -142,9 +143,18 @@ impl Reach {
     }
 
     /// Adds what every node written in `e` does by itself
-    fn gather(&mut self, e: &Expr) {
-        self.join(&Self::of_node(e));
-        e.each_child(&mut |child| self.gather(child));
+    fn gather(&mut self, e: &Expr, left: &impl StartupLeft) {
+        self.join(&Self::searched(e, left));
+        e.each_child(&mut |child| self.gather(child, left));
+    }
+
+    /// What the node does in a search that reads what startup left
+    fn searched(e: &Expr, left: &impl StartupLeft) -> Self {
+        if left.read(e.id()) {
+            Self::default()
+        } else {
+            Self::of_node(e)
+        }
     }
 
     fn of_node(e: &Expr) -> Self {
@@ -192,22 +202,39 @@ impl CallHost for AsWritten {
     }
 }
 
+/// The values startup left, which a search reads and never computes again
+pub trait StartupLeft {
+    /// Whether startup kept the operator's value
+    fn kept(&self, op: OpId) -> bool;
+
+    /// Whether startup read the file this expression reads, which no search can change
+    fn read(&self, _: ExprId) -> bool {
+        false
+    }
+}
+
+impl<F: Fn(OpId) -> bool> StartupLeft for F {
+    fn kept(&self, op: OpId) -> bool {
+        self(op)
+    }
+}
+
 /// The code a search evaluates once startup has run: a value startup kept is read and never
 /// computed again, a LET definition counts where it is named, and an operator parameter may be
 /// any operator the search passes
 #[derive(Debug)]
 pub struct InSearch<K> {
-    /// Whether startup kept the operator's value
-    pub kept: K,
+    /// What startup left
+    pub left: K,
     /// What the whole search may do, for a call the walk cannot follow
     pub whole: Reach,
 }
 
-impl<K: Fn(OpId) -> bool> CallHost for InSearch<K> {
+impl<K: StartupLeft> CallHost for InSearch<K> {
     type Fact = Reach;
 
     fn direct(&self, e: &Expr) -> Reach {
-        Reach::of_node(e)
+        Reach::searched(e, &self.left)
     }
 
     fn unknown(&self) -> Reach {
@@ -215,7 +242,7 @@ impl<K: Fn(OpId) -> bool> CallHost for InSearch<K> {
     }
 
     fn enters(&self, op: OpId) -> bool {
-        !(self.kept)(op)
+        !self.left.kept(op)
     }
 
     fn lets(&self) -> LetDefinitions {
@@ -230,19 +257,19 @@ impl<'p> CallFacts<'p, AsWritten> {
     }
 }
 
-impl<'p, K: Fn(OpId) -> bool> CallFacts<'p, InSearch<K>> {
-    /// What each of `ops` may do in a search of `roots`, where `kept` says which values startup
+impl<'p, K: StartupLeft> CallFacts<'p, InSearch<K>> {
+    /// What each of `ops` may do in a search of `roots`, where `left` says which values startup
     /// left
-    pub fn in_search(ops: &'p [OpDef], roots: &[&Expr], kept: K) -> Self {
-        let reached = crate::hir::reachable(ops, roots.iter().copied(), |op| !kept(op));
+    pub fn in_search(ops: &'p [OpDef], roots: &[&Expr], left: K) -> Self {
+        let reached = crate::hir::reachable(ops, roots.iter().copied(), |op| !left.kept(op));
         let mut whole = Reach::default();
-        roots.iter().for_each(|e| whole.gather(e));
+        roots.iter().for_each(|e| whole.gather(e, &left));
         for (i, op) in ops.iter().enumerate() {
-            if reached[i] && !kept(OpId::from_index(i)) {
-                whole.gather(&op.body);
+            if reached[i] && !left.kept(OpId::from_index(i)) {
+                whole.gather(&op.body, &left);
             }
         }
-        Self::of(ops, InSearch { kept, whole })
+        Self::of(ops, InSearch { left, whole })
     }
 }
 

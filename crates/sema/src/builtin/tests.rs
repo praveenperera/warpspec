@@ -23,6 +23,12 @@ fn effect_plans_distinguish_reads_writes_and_native_permissions() {
         (B::Java(J::Trace), Uses::TRACE, Replay::Native, C::Unknown),
         (
             B::Java(J::CsvRead),
+            Uses::READS_FILES,
+            Replay::Native,
+            C::Unknown,
+        ),
+        (
+            B::Java(J::IoEnv),
             Uses::READS_HOST,
             Replay::Native,
             C::Unknown,

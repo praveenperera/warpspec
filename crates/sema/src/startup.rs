@@ -111,6 +111,14 @@ impl<'a> IntoIterator for &'a StartupConstants {
     }
 }
 
+/// What an expression that reads a file gives at every use
+#[derive(Clone, Debug)]
+pub enum FileContent {
+    Value(CanonValue),
+    /// TLC's evaluation error, as where no such file is
+    Fails(String),
+}
+
 /// Startup's constant values, operator memos, recursive domains and registers projected once
 /// into a single [`Tree`] ranked in TLC's intern order
 pub struct CanonStartup {
@@ -122,6 +130,9 @@ pub struct CanonStartup {
     pub memos: Vec<Option<Result<CanonValue, AdmissionError>>>,
     /// Memoized recursive function domains, indexed by [`crate::hir::OpId`]
     pub rec_doms: Vec<Option<Vec<Result<CanonValue, AdmissionError>>>>,
+    /// What each file the search reads held once startup ended, by the expression that reads it.
+    /// Only where nothing the search evaluates writes a file
+    pub reads: HashMap<ExprId, FileContent>,
     /// Registers left set by startup, in deterministic key order
     pub registers: StartupRegisters,
     /// Whether startup printed, held a write, left a register set, changed the world, loaded

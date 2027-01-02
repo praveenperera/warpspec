@@ -505,10 +505,11 @@ impl ExecutionPlan {
     }
 
     /// Whether `uses`, evaluated again after the search, can see values other than the
-    /// search's evaluation saw: it draws or reads the host or context, or reads registers that
-    /// `writes` can change
+    /// search's evaluation saw: it draws or reads the host or context, or reads registers or
+    /// files that `writes` can change
     fn may_differ(&self, uses: Uses, writes: Uses) -> bool {
-        uses.varies()
+        uses.without(Uses::READS_FILES).varies()
+            || (uses.any_of(Uses::READS_FILES) && writes.any_of(Uses::WRITES_HOST))
             || (uses.any_of(Uses::READS_REGISTERS) && writes.any_of(Uses::WRITES_REGISTERS))
     }
 
@@ -579,6 +580,7 @@ mod tests {
             Uses::WRITES_REGISTERS,
             Uses::DRAWS,
             Uses::READS_HOST,
+            Uses::READS_FILES,
             Uses::NAMES,
             Uses::CONTEXT,
             Uses::TRACE,
@@ -597,6 +599,29 @@ mod tests {
             assert_eq!(successors.repeats(), Repeats::Evaluated, "{uses:?}");
             assert_eq!(temporal.repeats(), Repeats::Evaluated, "{uses:?}");
         }
+    }
+
+    #[test]
+    fn a_file_read_differs_only_where_some_phase_writes_one() {
+        let reads = ExecutionPlan {
+            successors: Uses::READS_FILES,
+            recovery: Uses::READS_FILES,
+            temporal: Uses::READS_FILES,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(reads.diagnostic_expansion(), Ok(()));
+        assert_eq!(reads.property_naming(), Ok(()));
+        assert_eq!(reads.unwalked_recovery(), Ok(()));
+        let written = ExecutionPlan {
+            finalizers: Uses::WRITES_HOST,
+            ..reads
+        };
+        assert_eq!(
+            written.diagnostic_expansion(),
+            Err(PlanRefusal::DiagnosticExpansion)
+        );
+        assert_eq!(written.property_naming(), Err(PlanRefusal::PropertyNaming));
+        assert_eq!(written.unwalked_recovery(), Err(PlanRefusal::Recovery));
     }
 
     #[test]

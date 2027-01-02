@@ -32,7 +32,7 @@ use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::call::JavaCall;
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
-use warpspec_sema::startup::{CompilerInput, TemporalPlan};
+use warpspec_sema::startup::{CompilerInput, FileContent, TemporalPlan};
 use warpspec_value::canon::method::ValueMethod;
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
@@ -411,7 +411,10 @@ pub(crate) fn application<'p>(
         ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
         // Specialization records unplanned methods at their call site before
         // evaluating any operands, including higher-order arguments.
-        ExprKind::Builtin(b, args) => Ok(Application::Builtin(*b, args)),
+        ExprKind::Builtin(b, args) => Ok(match input.startup.reads.get(&e.id()) {
+            Some(FileContent::Value(v)) => Application::Kept(v),
+            Some(FileContent::Fails(_)) | None => Application::Builtin(*b, args),
+        }),
         ExprKind::And(_)
         | ExprKind::Or(_)
         | ExprKind::Label(_)

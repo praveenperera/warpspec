@@ -348,6 +348,11 @@ impl JavaOverride {
         )
     }
 
+    /// Whether the value is what some file holds, and so the same until something writes the file
+    pub fn reads_file(self) -> bool {
+        self.shows_when_repeated(true) && !self.shows_when_repeated(false)
+    }
+
     /// Whether an extra evaluation can change a value or leave a visible effect
     pub fn shows_when_repeated(self, changes_files: bool) -> bool {
         match self {

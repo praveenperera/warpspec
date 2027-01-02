@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use warpspec_sema::hir::{self, ExprId};
 use warpspec_sema::startup::{
     ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
-    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, Permutation,
-    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
+    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, FileContent,
+    Permutation, StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest,
+    UnderSymmetry,
 };
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
@@ -43,7 +44,11 @@ pub fn feed_compiler_input(
         request,
     } = &**input;
 
-    let mut key = InputEncoder { sink, let_groups };
+    let mut key = InputEncoder {
+        sink,
+        let_groups,
+        reads: &startup.reads,
+    };
     key.bytes(identity.name.as_bytes());
     key.tag(u8::from(jvm.cdot_disabled().is_some()));
     key.startup(startup, names, made_models);
@@ -57,6 +62,7 @@ pub fn feed_compiler_input(
 struct InputEncoder<'a, F> {
     sink: &'a mut F,
     let_groups: &'a HashMap<ExprId, &'a hir::LetGroup>,
+    reads: &'a HashMap<ExprId, FileContent>,
 }
 
 impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
@@ -66,6 +72,8 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
             cfg,
             memos,
             rec_doms,
+            // each is part of the expression that reads it
+            reads: _,
             registers,
             had_effects,
         } = startup;
@@ -464,6 +472,17 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 
     fn expr(&mut self, e: &hir::Expr) {
+        match self.reads.get(&e.id()) {
+            None => {}
+            Some(FileContent::Value(v)) => {
+                self.tag(2);
+                self.canon_value(v);
+            }
+            Some(FileContent::Fails(why)) => {
+                self.tag(3);
+                self.bytes(why.as_bytes());
+            }
+        }
         self.tag(u8::from(e.named_as_variable));
         self.tag(u8::from(e.let_private));
         match e.reference() {
