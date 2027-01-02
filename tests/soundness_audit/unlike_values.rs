@@ -4,7 +4,7 @@
 
 use crate::gen_error_class::Answer;
 use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{check, check_modes, write_spec};
 
 struct Case {
     init: &'static str,
@@ -39,24 +39,25 @@ fn answers(case: Case) {
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\nCHECK_DEADLOCK FALSE\n{named}"
     );
     let answer = Answer::new(exit, counts).trace(trace);
-    let run = |backend: &str, extra: &[&str]| {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
-        let spill = dir.path().join("spill").display().to_string();
-        let extra: Vec<String> = (extra.iter())
-            .map(|flag| flag.replace("SPILL", &spill))
-            .collect();
-        let (code, v) = check(&spec, &conf, backend, &extra);
-        let at = format!("{next} {inv} {view} on {backend} {extra:?}");
-        answer.assert_on(backend, &at, code, &v);
+    let what = format!("{next} {inv} {view}");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+    let run = |backend: &str, extra: &[String]| {
+        let (code, v) = check(&spec, &conf, backend, extra);
+        answer.assert_on(backend, &format!("{what} on {backend} {extra:?}"), code, &v);
     };
-    for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
+    for backend in ["rustc", AUTO_COLD, "interp"] {
         run(backend, &[]);
     }
-    run("jit", &["--spill", "SPILL"]);
-    // --compact takes no VIEW
     if view.is_empty() {
-        run("jit", &["--compact"]);
+        for (at, (code, v)) in check_modes(&tla, &cfg, &[], "jit") {
+            answer.assert_on("jit", &format!("{what} on {at}"), code, &v);
+        }
+    } else {
+        // --compact takes no VIEW
+        let spill = dir.path().join("spill").display().to_string();
+        run("jit", &[]);
+        run("jit", &["--spill".into(), spill]);
     }
 }
 
@@ -76,6 +77,18 @@ crate::support::case_tests! {
     records_stored => Case { init: r"x = 1 /\ y = {}", next: r"x' = x /\ y' = [a : {FALSE, x}, b : {}]", inv: "TRUE", view: "", exit: 0, counts: (1, 2, 1), trace: &[] },
     one_member_has_one_order => Case { init: r"x = 1 /\ y = 0", next: "UNCHANGED <<x, y>>", inv: r"([{} -> {FALSE, x}] \cup {{1}}) # {3}", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 1, y = 0"] },
     no_factor_is_empty => Case { init: r"x = 1 /\ y = 0", next: "UNCHANGED <<x, y>>", inv: r"({FALSE, x} \X {1}) # {3}", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 1, y = 0"] },
+}
+
+crate::support::case_tests! {
+    /// Members of different kinds do not compare, whichever of them TLC sorts first
+    a_union_of_unlike_members_fails_where_tlc_sorts_it, answers;
+    tuple_record_and_set => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: "Cardinality(UNION {{<<x>>}, {[a |-> x]}, {{x}}}) = 3", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    set_record_and_tuple => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: "Cardinality(UNION {{{x}}, {[a |-> x]}, {<<x>>}}) = 3", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    record_and_tuple => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: r"Cardinality({<<x>>} \cup {[a |-> x]}) = 2", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    within_a_record => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: "Cardinality(UNION {{[b |-> <<x>>]}, {[b |-> [a |-> x]]}, {[b |-> {x}]}}) = 3", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    within_a_set => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: "Cardinality(UNION {{{<<x>>}}, {{[a |-> x]}}, {{{x}}}}) = 3", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    member_of_it => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: r"<<x>> \in UNION {{<<x>>}, {[a |-> x]}, {{x}}}", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    after_two_states => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: r"x < 2 \/ Cardinality(UNION {{<<x>>}, {[a |-> x]}, {{x}}}) = 3", view: "", exit: 76, counts: (3, 3, 3), trace: &["x = 0, y = 0", "x = 1, y = 0", "x = 2, y = 0"] },
 }
 
 crate::support::case_tests! {
