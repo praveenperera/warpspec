@@ -5,7 +5,7 @@ use std::fs;
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
 };
-use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
+use warpspec_gen::pipeline::{DeclineReason, DeclineRule, lower::LowerError};
 
 #[test]
 fn invariant_overflow_keeps_the_second_arm_of_one_action() {
@@ -1091,7 +1091,7 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
         op: None,
         why: "print".into(),
     };
-    let feature = || DeclineReason::unsupported("feature");
+    let feature = || DeclineRule::UnprovenOperation.with_detail("feature");
     let barred = NeedsCompiled::Storage;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),

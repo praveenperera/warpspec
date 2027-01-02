@@ -1,5 +1,6 @@
 //! Building a sequence, a record or one more entry of a function, and the first member of a set
 
+use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, StagedVal};
 use warpspec_value::canon::CanonValue;
 
@@ -36,15 +37,24 @@ impl Ctx<'_> {
             let at = b.share("at", bits.first()?)?;
             let listed = u.universe(id);
             if listed.rep() != rep {
-                return self.l.no("CHOOSE member in another form than its universe");
+                return self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    "CHOOSE member in another form than its universe",
+                );
             }
             return Ok(listed.member(b, &at, u)?);
         }
         let Rep::Members(e, _) = &r else {
-            return self.l.no("CHOOSE over an unplaced set");
+            return self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "CHOOSE over an unplaced set",
+            );
         };
         if **e != *rep {
-            return self.l.no("CHOOSE member in another form than its set");
+            return self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "CHOOSE member in another form than its set",
+            );
         }
         // the check before it rules out the empty set
         Ok(self.operand(domain, &r)?.field(1)?.index(u64v(0))?)
@@ -87,7 +97,10 @@ impl Ctx<'_> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
-            | Rep::Seq(..) => self.l.no("a tuple built in another form"),
+            | Rep::Seq(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a tuple built in another form",
+            ),
         }
     }
 
@@ -102,7 +115,10 @@ impl Ctx<'_> {
                 let mut parts = Vec::with_capacity(rs.len());
                 for (n, r) in rs {
                     let Some((_, v)) = fs.iter().find(|(m, _)| m == n) else {
-                        return self.l.no("a record built with other fields");
+                        return self.l.no(
+                            DeclineRule::IncompatibleRegisterForm,
+                            "a record built with other fields",
+                        );
                     };
                     parts.push(self.operand_in(b, v, r)?);
                 }
@@ -119,7 +135,10 @@ impl Ctx<'_> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
-            | Rep::Seq(..) => self.l.no("a record built in another form"),
+            | Rep::Seq(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a record built in another form",
+            ),
         }
     }
 

@@ -1,5 +1,6 @@
 //! Quantifiers, CHOOSE and set filters as values: unrolled over a few known members, or a loop
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
@@ -201,7 +202,10 @@ impl<'a> Spec<'a> {
         self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
         match res {
             Some(r) => Ok(r),
-            None => unsupported("a CHOOSE over no member that a check did not stop"),
+            None => unsupported(
+                DeclineRule::CertainFailure,
+                "a CHOOSE over no member that a check did not stop",
+            ),
         }
     }
 

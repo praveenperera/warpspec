@@ -3,6 +3,7 @@
 //! definitions share one frame, and each bound of a quantifier, CHOOSE, filter, map or function
 //! constructor, an `@` of an EXCEPT and a LAMBDA's parameters open one more
 
+use crate::pipeline::DeclineRule;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
@@ -188,9 +189,8 @@ impl<'a> LazyArgument<'a> {
 
     pub(super) fn uncertain<T>() -> super::R<T> {
         Err(super::Halt::Decline(Decline::check(
-            super::DeclineReason::unsupported(
-                "an action argument evaluated as a value on only some paths",
-            ),
+            DeclineRule::UnsupportedActionEntry
+                .with_detail("an action argument evaluated as a value on only some paths"),
         )))
     }
 }

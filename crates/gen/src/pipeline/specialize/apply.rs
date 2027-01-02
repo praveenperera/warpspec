@@ -10,6 +10,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
@@ -270,7 +271,12 @@ impl<'a> Spec<'a> {
                 } if params.is_empty() && binds.len() == 1 && !binds[0].tuple => {
                     self.set_val(&binds[0].set, &None, st)?
                 }
-                _ => return unsupported("a recursive function without one constant domain"),
+                _ => {
+                    return unsupported(
+                        DeclineRule::UnsupportedSyntax,
+                        "a recursive function without one constant domain",
+                    );
+                }
             },
         };
         let evaluated = self.evaluated(key, env, st, Demand::Value)?;
@@ -307,7 +313,9 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 self.on_arena(ArenaOp::TupleLen, [key.clone()], id)?
             }
-            CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
+            CoreVal::Dynamic(..) => {
+                return unsupported(DeclineRule::OperandSort, "a key of parts that is no tuple");
+            }
         };
         let want = self.int(width)?;
         let extra = match usage {

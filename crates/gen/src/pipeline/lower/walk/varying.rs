@@ -5,6 +5,7 @@
 //! record alternatives hold zeros that name no value, and the arena refuses a handle it never
 //! gave out. The way back checks at each part that the value has the form asked for
 
+use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, BuildError, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, LazySet};
 
@@ -36,10 +37,16 @@ impl Ctx<'_> {
 
     fn needs_arena(&self) -> LR<()> {
         if !self.u().has_arena() {
-            return (self.l).no("a value conversion that needs the runner's arena");
+            return (self.l).no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a value conversion that needs the runner's arena",
+            );
         }
         match self.role {
-            Role::InitialView => (self.l).no("a VIEW computation that needs the runner's arena"),
+            Role::InitialView => (self.l).no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a VIEW computation that needs the runner's arena",
+            ),
             Role::Slot(_)
             | Role::Fault
             | Role::LiveAtom(_)
@@ -174,7 +181,10 @@ impl Ctx<'_> {
             (Rep::Record(rs), Rep::Variants(rows)) => {
                 let row = |row: &Rep| matches!(row, Rep::Record(ts) if same_names(rs, ts));
                 let Some(tag) = rows.iter().position(row) else {
-                    return self.l.no("a record of a shape its alternatives lack");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a record of a shape its alternatives lack",
+                    );
                 };
                 let x = self.recast(b, from, x, &rows[tag], site)?;
                 Ok(Rep::variant(rows, tag, x, self.u())?)
@@ -317,7 +327,10 @@ impl Ctx<'_> {
             Rep::Int => self.intern_call(b, ArenaFn::Int, x, parents),
             Rep::Atom(k) => {
                 let Some(table) = u.handles(Keys::Scalar(*k)) else {
-                    return self.l.no("an atom with no handle table");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "an atom with no handle table",
+                    );
                 };
                 let table = b.const_val(&table)?;
                 Ok(table.index(x.cast(Int::U64)?)?)

@@ -1,5 +1,6 @@
 //! The members of a set expression in the order TLC lists them, repeats kept where it keeps them
 
+use crate::pipeline::DeclineRule;
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_value::canon::CanonValue;
@@ -56,13 +57,19 @@ impl<'a> Spec<'a> {
             if union.order.replace(super::super::UnionOrder::Observed)
                 != super::super::UnionOrder::Fresh
             {
-                return unsupported("enumerating a lazy union after another use of the witness");
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "enumerating a lazy union after another use of the witness",
+                );
             }
             let source = &union.source;
             let before = &union.before;
             // only reuse a pure source. Replaying an effect would run it twice
             if self.facts.effects.at(source.expr.id()).any() {
-                return unsupported("enumerating a previously assigned union with effects");
+                return unsupported(
+                    DeclineRule::EffectPlacement,
+                    "enumerating a previously assigned union with effects",
+                );
             }
             if let Some(body) = private_union(self.input, source.expr)
                 && !self.facts.effects.at(body.id()).any()
@@ -82,7 +89,10 @@ impl<'a> Spec<'a> {
             }));
         }
         let Some((e, source)) = self.unwrap_set_tracked(st, e, env) else {
-            return unsupported("an assignment through deeply nested set definitions");
+            return unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "an assignment through deeply nested set definitions",
+            );
         };
         let env = &source;
         let id = Some(e.id());
@@ -146,7 +156,10 @@ impl<'a> Spec<'a> {
             if !matches!(&base, Stream::Static(xs) if xs.is_empty())
                 && self.facts.effects.at(p.id()).any()
             {
-                return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
+                return unsupported(
+                    DeclineRule::EffectPlacement,
+                    "a filter with effects TLC runs as it enumerates a lazy set",
+                );
             }
             self.binds_tuples(st, std::slice::from_ref(b), env)?;
             return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
@@ -345,7 +358,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Stream> {
         let Stream::Static(ms) = base else {
-            return unsupported("a lazy set narrowed as it enumerates members known at run time");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a lazy set narrowed as it enumerates members known at run time",
+            );
         };
         let mut out = Vec::with_capacity(ms.len());
         for m in ms {
@@ -361,13 +377,17 @@ impl<'a> Spec<'a> {
                     }
                     Some(_) | None => {
                         return unsupported(
+                            DeclineRule::LazyValue,
                             "a lazy set whose member test runs as it enumerates, known only at \
                              run time",
                         );
                     }
                 },
                 Err(Halt::Fails(_)) => {
-                    return unsupported("a lazy set whose member test fails as it enumerates");
+                    return unsupported(
+                        DeclineRule::LazyValue,
+                        "a lazy set whose member test fails as it enumerates",
+                    );
                 }
                 Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
             }
