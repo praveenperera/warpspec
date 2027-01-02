@@ -71,6 +71,11 @@ fn models(models: &[Model]) {
         let dir = tempfile::tempdir().unwrap();
         let spec = dir.path().join(format!("{}.tla", m.name));
         let cfg = dir.path().join(format!("{}.cfg", m.name));
+        // a leading \E takes the whole step, so that TLC splits it into actions at startup
+        let step = match m.next.starts_with(r"\E") {
+            true => format!(r"{} /\ n' = 3 - n /\ r' = ({})", m.next, m.test),
+            false => format!(r"n' = 3 - n /\ {} /\ r' = ({})", m.next, m.test),
+        };
         let text = format!(
             "---- MODULE {} ----\n\
              EXTENDS Integers, Sequences, FiniteSets, TLC\n\
@@ -78,10 +83,10 @@ fn models(models: &[Model]) {
              VARIABLES s, n, r\n\
              {}\n\
              Init == n \\in 1..2 /\\ r = FALSE /\\ {}\n\
-             Next == n' = 3 - n /\\ {} /\\ r' = ({})\n\
+             Next == {}\n\
              Inv == {}\n\
              ====\n",
-            m.name, m.defs, m.init, m.next, m.test, m.inv
+            m.name, m.defs, m.init, step, m.inv
         );
         std::fs::write(&spec, text).unwrap();
         let config = format!(
@@ -108,6 +113,7 @@ fn listed_and_built_sets_are_tested_as_tlc_tests_them() {
         ("tests/specs/ListedSubSeqError", "", (255, (6, 7, 3))),
         ("specs/regress/MapExceptKey", "Holds", (0, (2, 4, 1))),
         ("specs/regress/EmptyExcept", "", (0, (3, 3, 3))),
+        ("specs/regress/SubstScope", "", (0, (18, 76, 5))),
         ("tests/specs/tlc/LazyTupCupFiltMem", "", (11, (2, 2, 2))),
     ] {
         every_engine(&format!("{spec}.tla"), &format!("{spec}{cfg}.cfg"), want);
@@ -559,6 +565,92 @@ fn a_function_with_a_failing_entry_is_applied_elsewhere() {
     ] {
         every_engine(&format!("{spec}.tla"), &format!("{spec}{cfg}.cfg"), want);
     }
+}
+
+/// Startup keeps an empty function without saying whether it is one over an interval, which fails
+/// where the empty tuple does not once it meets a record. It is answered wherever it meets none
+#[test]
+fn an_empty_function_kept_from_startup_has_either_form() {
+    models(&[
+        Model {
+            name: "Captured",
+            defs: r"E == [i \in 1..0 |-> i]
+T == <<>>
+Fs == UNION {[1..k -> {5}] : k \in 0..1}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Fs : s' = f",
+            test: "s = <<>>",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 18, 3)),
+        },
+        Model {
+            name: "CapturedLength",
+            defs: r"E == [i \in 1..0 |-> i]
+T == <<>>
+Fs == UNION {[1..k -> {5}] : k \in 0..1}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Fs : s' = Append(f, n) /\ Len(f) < n",
+            test: "Len(s) = n",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (6, 11, 3)),
+        },
+        Model {
+            name: "CapturedPair",
+            defs: r"E == [i \in 1..0 |-> i]
+T == <<>>
+Fs == UNION {[1..k -> {5}] : k \in 0..1}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in {<<g, 1>> : g \in Fs} : s' = f[1]",
+            test: "s = <<>>",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 18, 3)),
+        },
+        Model {
+            name: "Defined",
+            defs: r"E == [i \in 1..0 |-> i]
+T == <<>>
+Fs == UNION {[1..k -> {5}] : k \in 0..1}
+R == [p |-> 1]",
+            init: "s = E",
+            next: "s' = s",
+            test: "s = <<>>",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "DefinedRecordSwapped",
+            defs: r"E == [i \in 1..0 |-> i]
+T == <<>>
+Fs == UNION {[1..k -> {5}] : k \in 0..1}
+R == [p |-> 1]",
+            init: "s = E",
+            next: "s' = s",
+            test: "R = E",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "StateSequences",
+            defs: r"E == [i \in 1..0 |-> i]
+T == <<>>
+Fs == UNION {[1..k -> {5}] : k \in 0..1}
+R == [p |-> 1]",
+            init: "s = E",
+            next: "s' = s",
+            test: r"s \in Seq({1}) /\ DOMAIN s = {}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+    ]);
 }
 
 /// TLC builds the one entry an application reads, through the operators, LETs, IFs and CASEs that

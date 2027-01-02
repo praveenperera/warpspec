@@ -127,12 +127,12 @@ impl Admit<'_, '_> {
                 let members = self.listed(xs.iter().map(|x| self.value(x)))?;
                 built(self.tree.set(members))
             }
-            // An interval function on 1..n has the tuple's key checks, order and display.
-            // Only the empty tuple also converts to a record. Listed keys do not have
-            // the interval's comparison rules, even when they happen to be 1 through n.
-            Value::Seq(xs, dom)
-                if *dom == Dom::Tuple || (*dom == Dom::Interval && !xs.is_empty()) =>
-            {
+            // An interval function on 1..n has the tuple's key checks, order and display. Only
+            // the empty tuple also converts to a record, and the canonical value does not say
+            // which of the two it was: its reader treats every empty function as either one.
+            // Listed keys do not have the interval's comparison rules, even when they happen to
+            // be 1 through n.
+            Value::Seq(xs, Dom::Tuple | Dom::Interval) => {
                 let elems = self.listed(xs.iter().map(|x| self.value(x)))?;
                 built(self.tree.seq(elems))
             }
