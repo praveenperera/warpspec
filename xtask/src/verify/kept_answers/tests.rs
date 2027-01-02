@@ -9,7 +9,7 @@ use super::answer::{
 use super::differences::Differences;
 use super::history::{self, Change, OpenLoss, Rows};
 use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, judge};
-use super::open_losses::{self, OpenLosses};
+use super::open_losses::{self, Cell, OpenLosses};
 use super::options::{self, Ran};
 use super::record::{
     CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
@@ -138,7 +138,7 @@ fn kept(record: &Record) -> Evidence {
         .collect();
     Evidence {
         commit: commit('a'),
-        record_sha256: record.digest().unwrap(),
+        rows: record.digests().unwrap(),
         runs: [(id("Case"), runs)].into(),
         options: [(id("tlc-metadir"), ran(answer()))].into(),
     }
@@ -174,7 +174,7 @@ fn judgement(record: &Record, evidence: &Evidence) -> Judgement {
 }
 
 fn judgement_with(record: &Record, evidence: &Evidence, entries: &[Entry]) -> Judgement {
-    let digest = record.digest().unwrap();
+    let digest = record.digests().unwrap();
     judge(
         record,
         &digest,
@@ -854,7 +854,7 @@ fn evidence_without_a_mode_or_a_case_is_refused() {
 }
 
 #[test]
-fn evidence_of_another_commit_or_record_is_stale() {
+fn evidence_of_another_commit_or_row_is_stale() {
     let record = record();
     let mut evidence = kept(&record);
     evidence.commit = commit('b');
@@ -866,8 +866,13 @@ fn evidence_of_another_commit_or_record_is_stale() {
         }]
     );
     evidence.commit = commit('a');
-    evidence.record_sha256 = sha256(b"another record");
-    assert_eq!(judged(&record, &evidence), [Failure::OtherRecord]);
+    for case in ["Case", "tlc-metadir"] {
+        let mut evidence = evidence.clone();
+        evidence.rows.insert(id(case), sha256(b"another row"));
+        assert_eq!(judged(&record, &evidence), [Failure::OtherRow(id(case))]);
+        evidence.rows.remove(&id(case));
+        assert_eq!(judged(&record, &evidence), [Failure::OtherRow(id(case))]);
+    }
 }
 
 #[test]
@@ -994,7 +999,7 @@ fn differing(
         differences,
         open: &OpenLosses::default(),
     };
-    let digest = record.digest().unwrap();
+    let digest = record.digests().unwrap();
     let scope = (scope, Shards::ALL);
     judge(&record, &digest, scope, &commit('a'), &evidence, reviewed)
 }
@@ -1612,7 +1617,7 @@ fn the_engines_scope_judges_its_four_modes_and_names_the_rest() {
     let in_scope = |evidence: &Evidence| {
         judge(
             &record,
-            &record.digest().unwrap(),
+            &record.digests().unwrap(),
             (Scope::Engines, Shards::ALL),
             &commit('a'),
             evidence,
@@ -1722,11 +1727,18 @@ fn a_recorded_message_does_not_name_the_random_directory_of_its_run() {
     );
 }
 
+/// The list written for `failures`, read back, and the failures it may not have
+fn listed(failures: Vec<Failure>) -> (OpenLosses, Vec<Failure>) {
+    let (open, others) = OpenLosses::of(failures, &record(), &OpenLosses::default()).unwrap();
+    assert_eq!(OpenLosses::parse(&open.text().unwrap()).unwrap(), open);
+    (open, others)
+}
+
 /// A list with the JIT's stop on the case
 fn jit_stop_listed() -> OpenLosses {
-    let (text, others) = open_losses::write(with_jit(stop())).unwrap();
+    let (open, others) = listed(with_jit(stop()));
     assert_eq!(others, []);
-    OpenLosses::parse(&text).unwrap()
+    open
 }
 
 /// The judgement where the JIT gives `run` and `open` is the list of open losses
@@ -1734,7 +1746,7 @@ fn with_open(run: Run, open: &OpenLosses, scope: Scope) -> Judgement {
     let record = record();
     judge(
         &record,
-        &record.digest().unwrap(),
+        &record.digests().unwrap(),
         (scope, Shards::ALL),
         &commit('a'),
         &kept_but(&record, Mode::Jit, run),
@@ -1792,7 +1804,7 @@ fn a_loss_the_list_does_not_have_fails() {
     runs.insert(Mode::JitCompact, stop());
     let failures = judge(
         &record,
-        &record.digest().unwrap(),
+        &record.digests().unwrap(),
         (Scope::Full, Shards::ALL),
         &commit('a'),
         &evidence,
@@ -1838,17 +1850,28 @@ fn only_a_lost_answer_can_be_written_as_an_open_loss() {
         Loss::CutOff(Limit::Memory),
         Loss::NoReport("no JSON report".to_owned()),
     ] {
-        let (text, others) = open_losses::write(jit(wrong.clone())).unwrap();
-        assert_eq!(others, jit(wrong));
-        assert_eq!(OpenLosses::parse(&text).unwrap(), OpenLosses::default());
+        let (open, others) = listed(jit(wrong.clone()));
+        assert_eq!((open, others), (OpenLosses::default(), jit(wrong)));
     }
     let entry = |gives: &str| {
         format!(
-            "[[loss]]\ncase = \"Case\"\nmodes = [\"jit\"]\ngives = {gives:?}\nreason = \"why\"\n"
+            "[[loss]]\ncase = \"Case\"\nmodes = [\"jit\"]\ntlc = \"exit 0\"\ntlc_revision = \"a\"\n\
+             given_by = \"v0.4.0\"\ngives = {gives:?}\nowner = \"nobody\"\nreason = \"why\"\n"
         )
     };
     assert!(OpenLosses::parse(&entry("stop generation:unsupported")).is_ok());
     assert!(OpenLosses::parse(&entry("wrong counts")).is_err());
+    for (has, lacks) in [
+        ("tlc = \"exit 0\"\n", ""),
+        ("tlc_revision = \"a\"\n", ""),
+        ("given_by = \"v0.4.0\"\n", ""),
+        ("owner = \"nobody\"\n", ""),
+        ("owner = \"nobody\"", "owner = \"\""),
+        ("owner = \"nobody\"", "owner = \"one of us\""),
+    ] {
+        let text = entry("stop a").replace(has, lacks);
+        assert!(OpenLosses::parse(&text).is_err(), "{text}");
+    }
     let twice = entry("stop a") + &entry("stop b");
     assert!(
         OpenLosses::parse(&twice).is_err(),
@@ -1869,13 +1892,103 @@ fn only_a_lost_answer_can_be_written_as_an_open_loss() {
             why: Loss::NotWritten(vec!["a.dot".to_owned(), "b.json".to_owned()]),
         },
     ];
-    let (text, _) = open_losses::write(lost.clone()).unwrap();
-    assert!(text.contains("gives = \"interpreter declined\"\nreason = \"an effect\""));
+    let (open, _) = listed(lost.clone());
+    let text = open.text().unwrap();
+    let gives = "gives = \"interpreter declined\"\nowner = \"nobody\"\nreason = \"an effect\"";
+    assert!(text.contains(gives), "{text}");
     let mut failures = lost;
-    let taken = OpenLosses::parse(&text)
-        .unwrap()
-        .settle(&mut failures, |_| true);
+    let taken = open.settle(&mut failures, |_| true);
     assert_eq!((taken, failures), (2, vec![]));
+}
+
+#[test]
+fn an_open_loss_names_the_answer_the_record_has() {
+    let open = jit_stop_listed();
+    let text = open.text().unwrap();
+    open.check(&record()).unwrap();
+    let named = "tlc = \"exit 12, invariant Inv, 7 generated, 5 distinct, depth 3\"\n\
+                 tlc_revision = \"faafd1753\"\ngiven_by = \"v0.4.0\"\n";
+    assert!(text.contains(named), "{text}");
+    for (is, other) in [
+        ("exit 12", "exit 0"),
+        ("faafd1753", "another"),
+        ("v0.4.0", "v0.3.0"),
+    ] {
+        let edited = OpenLosses::parse(&text.replacen(is, other, 1)).unwrap();
+        let refused = edited.check(&record()).unwrap_err().to_string();
+        assert!(
+            refused.contains("Case jit names another answer"),
+            "{refused}"
+        );
+    }
+    for gone in [text.replace("\"Case\"", "\"Other\""), {
+        text.replace("modes = [\"jit\"]\n", "")
+    }] {
+        let refused = OpenLosses::parse(&gone).unwrap().check(&record());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("the record has no"), "{refused}");
+    }
+}
+
+#[test]
+fn a_branch_owns_the_open_losses_its_build_gives_back() {
+    let cell = |mode| Cell::Case(id("Case"), mode);
+    let mut lost = with_jit(stop());
+    lost.extend(lost.clone().into_iter().map(|failure| match failure {
+        Failure::Mode { case, why, .. } => Failure::Mode {
+            case,
+            mode: Mode::JitCompact,
+            why,
+        },
+        other => other,
+    }));
+    let (mut open, _) = listed(lost.clone());
+    assert_eq!((open.len(), open.without_owner()), (2, 2));
+    let back = open_losses::kept(
+        open.cells().cloned(),
+        &jit(Loss::NotTlcs(vec![Aspect::Exit])),
+    );
+    assert_eq!(
+        back,
+        [cell(Mode::JitCompact)].into(),
+        "a wrong answer is not back"
+    );
+
+    assert_eq!(open.claim("fix/one", &back).unwrap(), 1);
+    assert_eq!(open.without_owner(), 1);
+    let both = [cell(Mode::Jit), cell(Mode::JitCompact)].into();
+    assert_eq!(open.claim("fix/two", &both).unwrap(), 1, "one has an owner");
+    assert_eq!(open.without_owner(), 0);
+    let (again, _) = OpenLosses::of(lost, &record(), &open).unwrap();
+    assert_eq!(again, open, "a new list keeps the owners");
+    assert_eq!(open.claim("fix/one", &[].into()).unwrap(), 0);
+    assert_eq!(open.without_owner(), 1, "the branch lost it again");
+    for refused in ["", "nobody", "two words"] {
+        assert!(open.claim(refused, &both).is_err());
+    }
+}
+
+#[test]
+fn a_run_for_a_changed_row_replaces_the_older_one() {
+    let record = record();
+    let digests = record.digests().unwrap();
+    let newer = kept(&record);
+    let mut older = kept_but(&record, Mode::Jit, stop());
+    older.rows.insert(id("Case"), sha256(b"the old row"));
+    older.options.clear();
+    older.rows.remove(&id("tlc-metadir"));
+    for (mut first, second) in [
+        (older.clone(), newer.clone()),
+        (newer.clone(), older.clone()),
+    ] {
+        first.join(second, &digests).unwrap();
+        assert_eq!(judged(&record, &first), []);
+    }
+    let twice = newer.clone().join(newer.clone(), &digests).unwrap_err();
+    assert!(twice.to_string().starts_with("two parts have "), "{twice}");
+    let mut other = older;
+    other.commit = commit('b');
+    assert!(newer.clone().join(other, &digests).is_err());
 }
 
 #[test]

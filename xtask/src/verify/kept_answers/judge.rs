@@ -21,10 +21,44 @@ use crate::verify::release_record::{CommitSha, Sha256Digest};
 pub(super) struct Evidence {
     /// The commit the build is of
     pub commit: CommitSha,
-    /// The record the cases came from
-    pub record_sha256: Sha256Digest,
+    /// The row each case and option list was run for
+    pub rows: BTreeMap<CaseId, Sha256Digest>,
     pub runs: BTreeMap<CaseId, Runs>,
     pub options: BTreeMap<CaseId, Ran>,
+}
+
+impl Evidence {
+    /// Adds another part of the same build. The run for the row `digests` has replaces an older one
+    pub fn join(&mut self, part: Self, digests: &BTreeMap<CaseId, Sha256Digest>) -> Result<()> {
+        ensure!(
+            part.commit == self.commit,
+            "the evidence is of several builds"
+        );
+        let Self {
+            rows,
+            mut runs,
+            mut options,
+            ..
+        } = part;
+        for (id, digest) in rows {
+            let is_current = |digest| digests.get(&id) == Some(digest);
+            if let Some(known) = self.rows.get(&id) {
+                ensure!(
+                    !(is_current(known) && is_current(&digest)),
+                    "two parts have {id}"
+                );
+                if is_current(known) {
+                    continue;
+                }
+            }
+            self.runs.remove(&id);
+            self.options.remove(&id);
+            self.runs.extend(runs.remove_entry(&id));
+            self.options.extend(options.remove_entry(&id));
+            self.rows.insert(id, digest);
+        }
+        Ok(())
+    }
 }
 
 /// What reviewers accepted in place of TLC's answer
@@ -54,7 +88,8 @@ pub(super) enum Failure {
         evidence: CommitSha,
         expected: CommitSha,
     },
-    OtherRecord,
+    /// Its row changed after the run
+    OtherRow(CaseId),
     MissingCase(CaseId),
     MissingMode {
         case: CaseId,
@@ -139,11 +174,16 @@ pub(super) enum Excuse {
 }
 
 impl Failure {
+    /// Whether a build gave an answer that is not right
+    pub fn is_wrong(&self) -> bool {
+        matches!(self, Self::Mode { why, .. } | Self::Options { why, .. } if why.is_wrong())
+    }
+
     /// Whether it is about the evidence and not about an answer
     pub fn is_of_evidence(&self) -> bool {
         match self {
             Self::StaleCommit { .. }
-            | Self::OtherRecord
+            | Self::OtherRow(_)
             | Self::MissingCase(_)
             | Self::MissingMode { .. }
             | Self::UnknownCase(_) => true,
@@ -164,7 +204,7 @@ impl fmt::Display for Failure {
             Self::StaleCommit { evidence, expected } => {
                 write!(f, "STALE: the evidence is of {evidence}, not {expected}")
             }
-            Self::OtherRecord => f.write_str("STALE: the evidence is of another record"),
+            Self::OtherRow(case) => write!(f, "STALE {case}: its row changed after the run"),
             Self::MissingCase(case) => write!(f, "MISSING {case}: no run"),
             Self::MissingMode { case, mode } => write!(f, "MISSING {case} {mode}: no run"),
             Self::UnknownCase(case) => write!(f, "UNKNOWN {case}: not in the record"),
@@ -196,6 +236,19 @@ impl fmt::Display for Failure {
 }
 
 impl Loss {
+    fn is_wrong(&self) -> bool {
+        match self {
+            Self::NotTlcs(_) | Self::NotTheBaselines(_) | Self::TlcsWrongAnswer(_) => true,
+            Self::Stopped { .. }
+            | Self::CutOff(_)
+            | Self::NoReport(_)
+            | Self::NoLongerCompiled(_)
+            | Self::NotWritten(_)
+            | Self::GroundFails(_)
+            | Self::StaleEntry => false,
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Stopped { .. }
@@ -269,28 +322,22 @@ fn list<T: fmt::Display>(items: &[T]) -> String {
 /// where `reviewed` allows a stop or a difference from TLC
 pub(super) fn judge(
     record: &Record,
-    record_sha256: &Sha256Digest,
+    digests: &BTreeMap<CaseId, Sha256Digest>,
     (scope, shard): (Scope, Shards),
     commit: &CommitSha,
     evidence: &Evidence,
     reviewed: Reviewed<'_>,
 ) -> Judgement {
-    let stale = if evidence.commit != *commit {
-        Some(Failure::StaleCommit {
-            evidence: evidence.commit.clone(),
-            expected: commit.clone(),
-        })
-    } else if evidence.record_sha256 != *record_sha256 {
-        Some(Failure::OtherRecord)
-    } else {
-        None
-    };
-    if let Some(stale) = stale {
+    if evidence.commit != *commit {
         return Judgement {
-            failures: vec![stale],
+            failures: vec![Failure::StaleCommit {
+                evidence: evidence.commit.clone(),
+                expected: commit.clone(),
+            }],
             ..Judgement::default()
         };
     }
+    let current = |id: &CaseId| evidence.rows.get(id) == digests.get(id);
     let rows: BTreeMap<_, _> = shard.of(record).map(|row| (&row.case.id, row)).collect();
     let mut judgement = Judgement::default();
     for (id, row) in &rows {
@@ -298,6 +345,10 @@ pub(super) fn judge(
             judgement.failures.push(Failure::MissingCase((*id).clone()));
             continue;
         };
+        if !current(id) {
+            judgement.failures.push(Failure::OtherRow((*id).clone()));
+            continue;
+        }
         for mode in row.modes(scope) {
             let case = (*id).clone();
             let Some(run) = runs.get(&mode) else {
@@ -327,6 +378,9 @@ pub(super) fn judge(
     for (id, row) in &lists {
         match evidence.options.get(*id) {
             None => judgement.failures.push(Failure::MissingCase((*id).clone())),
+            Some(_) if !current(id) => {
+                judgement.failures.push(Failure::OtherRow((*id).clone()));
+            }
             Some(ran) => {
                 let why = row.loss(ran, reviewed.differences);
                 judgement.failures.extend(why.map(|why| Failure::Options {

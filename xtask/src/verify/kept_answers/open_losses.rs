@@ -12,7 +12,7 @@ use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
 use super::judge::{Failure, Loss};
-use super::record::{CaseId, DIR, Mode};
+use super::record::{CaseId, DIR, Mode, Record, Scope, Tlc};
 
 /// One answer the record has
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,6 +20,14 @@ pub(super) enum Cell {
     Case(CaseId, Mode),
     /// A command line, which has one mode of its own
     Options(CaseId),
+}
+
+impl Cell {
+    pub fn case(&self) -> &CaseId {
+        match self {
+            Self::Case(case, _) | Self::Options(case) => case,
+        }
+    }
 }
 
 impl fmt::Display for Cell {
@@ -109,7 +117,7 @@ impl Failure {
             Self::Mode { case, mode, why } => Some((Cell::Case(case.clone(), *mode), why)),
             Self::Options { list, why } => Some((Cell::Options(list.clone()), why)),
             Self::StaleCommit { .. }
-            | Self::OtherRecord
+            | Self::OtherRow(_)
             | Self::MissingCase(_)
             | Self::MissingMode { .. }
             | Self::UnknownCase(_)
@@ -122,8 +130,81 @@ impl Failure {
     }
 }
 
+/// The answer that is lost, as the record has it
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Kept {
+    tlc: String,
+    tlc_revision: String,
+    /// The release that gave it
+    given_by: String,
+}
+
+impl Kept {
+    fn of(record: &Record, cell: &Cell) -> Option<Self> {
+        let release = |version: &str| format!("v{version}");
+        match cell {
+            Cell::Case(case, mode) => {
+                let row = record.rows.get(case)?;
+                let has = row.modes(Scope::Full).any(|has| has == *mode);
+                has.then(|| Self {
+                    tlc: row.tlc.get(mode.search()).to_string(),
+                    tlc_revision: row.tlc_revision.clone(),
+                    given_by: release(&row.baseline),
+                })
+            }
+            Cell::Options(list) => record.options.get(list).map(|row| Self {
+                tlc: (row.tlc.as_ref())
+                    .map_or_else(|| "no such options".to_owned(), Tlc::to_string),
+                tlc_revision: row.tlc_revision.clone(),
+                given_by: release(&row.baseline),
+            }),
+        }
+    }
+}
+
+/// The branch whose own build gives the answer back. `closes` runs it to find out
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub(super) enum Owner {
+    Nobody,
+    Branch(String),
+}
+
+const NOBODY: &str = "nobody";
+
+impl From<Owner> for String {
+    fn from(owner: Owner) -> Self {
+        match owner {
+            Owner::Nobody => NOBODY.to_owned(),
+            Owner::Branch(name) => name,
+        }
+    }
+}
+
+impl TryFrom<String> for Owner {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        if text == NOBODY {
+            Ok(Self::Nobody)
+        } else if text.is_empty() || text.contains(char::is_whitespace) {
+            Err(format!("{text:?} is no branch"))
+        } else {
+            Ok(Self::Branch(text))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Lost {
+    kept: Kept,
+    gives: Gives,
+    owner: Owner,
+    reason: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct OpenLosses(BTreeMap<Cell, Gives>);
+pub(super) struct OpenLosses(BTreeMap<Cell, Lost>);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,17 +221,22 @@ struct Written {
     /// None for an option list
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     modes: BTreeSet<Mode>,
+    tlc: String,
+    tlc_revision: String,
+    given_by: String,
     gives: Gives,
+    owner: Owner,
     reason: String,
 }
 
 const HEADER: &str = "\
 # The answers of the previous release that are lost today. `cargo xtask verify kept-answers
-# open-losses` writes this file from the evidence of `check`. It may only shrink: a pull request
-# adds no entry, and an entry whose answer is back must go. A release accepts none
+# open-losses` writes this file from the evidence of `check`, and `closes` the owner: the branch whose
+# own build gives the answer back. It may only shrink: a pull request adds no entry, and an entry
+# whose answer is back must go. A release accepts none
 ";
 
-pub(super) fn path(root: &Path) -> PathBuf {
+fn path(root: &Path) -> PathBuf {
     root.join(DIR).join("open-losses.toml")
 }
 
@@ -162,12 +248,21 @@ impl OpenLosses {
         Self::parse(&text)
     }
 
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let path = path(root);
+        fs::write(&path, self.text()?).wrap_err_with(|| format!("writing {}", path.display()))
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let mut cells = BTreeMap::new();
         for Written {
             case,
             modes,
+            tlc,
+            tlc_revision,
+            given_by,
             gives,
+            owner,
             reason,
         } in toml::from_str::<File>(text)
             .wrap_err("reading open-losses.toml")?
@@ -177,6 +272,16 @@ impl OpenLosses {
                 !reason.trim().is_empty(),
                 "{case}: an open loss without a reason"
             );
+            let lost = Lost {
+                kept: Kept {
+                    tlc,
+                    tlc_revision,
+                    given_by,
+                },
+                gives,
+                owner,
+                reason,
+            };
             let named = if modes.is_empty() {
                 vec![Cell::Options(case)]
             } else {
@@ -186,29 +291,104 @@ impl OpenLosses {
                     .collect()
             };
             for cell in named {
-                let twice = cells.insert(cell.clone(), gives.clone());
+                let twice = cells.insert(cell.clone(), lost.clone());
                 ensure!(twice.is_none(), "open-losses.toml has {cell} twice");
             }
         }
         Ok(Self(cells))
     }
 
+    /// The file, with one entry for the modes that lose an answer in the same way
+    pub fn text(&self) -> Result<String> {
+        let mut groups: BTreeMap<(&CaseId, &Lost), BTreeSet<Mode>> = BTreeMap::new();
+        for (cell, lost) in &self.0 {
+            let (case, mode) = match cell {
+                Cell::Case(case, mode) => (case, Some(*mode)),
+                Cell::Options(list) => (list, None),
+            };
+            groups.entry((case, lost)).or_default().extend(mode);
+        }
+        let entries = groups
+            .into_iter()
+            .map(|((case, lost), modes)| {
+                let Lost {
+                    kept:
+                        Kept {
+                            tlc,
+                            tlc_revision,
+                            given_by,
+                        },
+                    gives,
+                    owner,
+                    reason,
+                } = lost.clone();
+                Written {
+                    case: case.clone(),
+                    modes,
+                    tlc,
+                    tlc_revision,
+                    given_by,
+                    gives,
+                    owner,
+                    reason,
+                }
+            })
+            .collect();
+        let mut text = HEADER.to_owned();
+        write!(text, "\n{}", toml::to_string(&File { entries })?)?;
+        Ok(text)
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Fails on an entry for an answer the record does not have
-    pub fn check(&self, has: impl Fn(&Cell) -> bool) -> Result<()> {
-        match self.0.keys().find(|cell| !has(cell)) {
-            Some(cell) => Err(eyre!("open-losses.toml: the record has no {cell}")),
-            None => Ok(()),
+    pub fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.0.keys()
+    }
+
+    /// Fails on an entry that does not name the answer the record has
+    pub fn check(&self, record: &Record) -> Result<()> {
+        for (cell, lost) in &self.0 {
+            let kept = Kept::of(record, cell)
+                .ok_or_else(|| eyre!("open-losses.toml: the record has no {cell}"))?;
+            ensure!(
+                kept == lost.kept,
+                "open-losses.toml: {cell} names another answer than the record's ({}, {}, {})",
+                kept.tlc,
+                kept.tlc_revision,
+                kept.given_by
+            );
         }
+        Ok(())
     }
 
     /// The cells `base` does not have
     pub fn added(&self, base: &Self) -> Vec<Cell> {
         let new = self.0.keys().filter(|cell| !base.0.contains_key(cell));
         new.cloned().collect()
+    }
+
+    /// Makes `branch`, whose build gives the answers of `closed` back, the owner of those that
+    /// have none, and of no other. Returns how many it owns
+    pub fn claim(&mut self, branch: &str, closed: &BTreeSet<Cell>) -> Result<usize> {
+        let branch = Owner::try_from(branch.to_owned()).map_err(|why| eyre!(why))?;
+        ensure!(branch != Owner::Nobody, "{NOBODY} is no branch");
+        let mut owns = 0;
+        for (cell, lost) in &mut self.0 {
+            match (closed.contains(cell), lost.owner == branch) {
+                (true, _) if lost.owner == Owner::Nobody => lost.owner = branch.clone(),
+                (false, true) => lost.owner = Owner::Nobody,
+                (true, _) | (false, false) => {}
+            }
+            owns += usize::from(lost.owner == branch);
+        }
+        Ok(owns)
+    }
+
+    pub fn without_owner(&self) -> usize {
+        let nobody = |lost: &&Lost| lost.owner == Owner::Nobody;
+        self.0.values().filter(nobody).count()
     }
 
     /// Takes the listed losses out of `failures`, and adds a failure for each entry among the
@@ -221,7 +401,7 @@ impl OpenLosses {
             let Some((cell, loss)) = failure.loss() else {
                 return true;
             };
-            let Some(was) = left.remove(&cell) else {
+            let Some(Lost { gives: was, .. }) = left.remove(&cell) else {
                 return true;
             };
             match loss.open() {
@@ -241,41 +421,41 @@ impl OpenLosses {
         failures.extend(left.into_keys().cloned().map(Failure::OpenLossGone));
         listed
     }
+
+    /// The list for the losses among `failures`, with the owners `before` has, and the failures no
+    /// list may have
+    pub fn of(
+        failures: Vec<Failure>,
+        record: &Record,
+        before: &Self,
+    ) -> Result<(Self, Vec<Failure>)> {
+        let mut cells = BTreeMap::new();
+        let mut others = Vec::new();
+        for failure in failures {
+            let Some((cell, (gives, why))) =
+                (failure.loss()).and_then(|(cell, loss)| Some((cell, loss.open()?)))
+            else {
+                others.push(failure);
+                continue;
+            };
+            let lost = Lost {
+                kept: Kept::of(record, &cell).ok_or_else(|| eyre!("the record has no {cell}"))?,
+                gives,
+                owner: (before.0.get(&cell)).map_or(Owner::Nobody, |lost| lost.owner.clone()),
+                reason: one_line(why),
+            };
+            cells.insert(cell, lost);
+        }
+        Ok((Self(cells), others))
+    }
 }
 
-/// The file's text for the losses among `failures`, and the failures it cannot list
-pub(super) fn write(failures: Vec<Failure>) -> Result<(String, Vec<Failure>)> {
-    let mut groups: BTreeMap<(CaseId, Gives), (BTreeSet<Mode>, String)> = BTreeMap::new();
-    let mut others = Vec::new();
-    for failure in failures {
-        let Some((cell, (gives, why))) =
-            (failure.loss()).and_then(|(cell, loss)| Some((cell, loss.open()?)))
-        else {
-            others.push(failure);
-            continue;
-        };
-        let (case, mode) = match cell {
-            Cell::Case(case, mode) => (case, Some(mode)),
-            Cell::Options(list) => (list, None),
-        };
-        let (modes, _) = groups
-            .entry((case, gives))
-            .or_insert_with(|| (BTreeSet::new(), one_line(why)));
-        modes.extend(mode);
-    }
-    let entries = groups
-        .into_iter()
-        .map(|((case, gives), (modes, reason))| Written {
-            case,
-            modes,
-            gives,
-            reason,
-        })
+/// The cells among `ran` whose answer `failures` do not lose
+pub(super) fn kept(ran: impl Iterator<Item = Cell>, failures: &[Failure]) -> BTreeSet<Cell> {
+    let lost: BTreeSet<_> = (failures.iter())
+        .filter_map(|failure| failure.loss().map(|(cell, _)| cell))
         .collect();
-    let mut text = HEADER.to_owned();
-    write!(text, "\n{}", toml::to_string(&File { entries })?)?;
-    OpenLosses::parse(&text)?;
-    Ok((text, others))
+    ran.filter(|cell| !lost.contains(cell)).collect()
 }
 
 /// The first line that says something, short enough to read in a list
