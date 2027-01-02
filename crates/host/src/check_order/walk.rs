@@ -124,8 +124,9 @@ fn behavior<P: Spec>(
 ) -> Result<(u64, End)> {
     let mut rng = Rng::for_trace(w.seed, id);
     let mut retries = Rng::retries(w.seed, id);
-    let ordinal = rng.below(P::init().len() as u64);
-    let mut cur = P::init()[ordinal as usize];
+    let init = P::init();
+    let ordinal = rng.below(init.len() as u64);
+    let mut cur = init[ordinal as usize];
     let mut path = Path {
         initial: Initial {
             ordinal,
@@ -1103,9 +1104,9 @@ mod tests {
             if FAIL_AT == 0 { &PASS } else { &FAIL }
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {

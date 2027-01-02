@@ -521,43 +521,27 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
     Ok(RenderOutcome::Rendered(Rendered { text, json: Value::Array(steps) }))
 }
 
-/// An initial state a check fails on
-pub enum Initial<'a, St> {
-    /// One the search keeps
-    Kept(&'a St),
-    /// The one at this index of `SpecMeta::init_pruned`, which the CONSTRAINT prunes
-    Pruned(usize),
-}
-
-impl<St> Initial<'static, St> {
-    /// The initial state `item` names in Init's order
-    pub fn of<P: Spec<St = St>>(item: crate::init_order::Item) -> Self {
-        match item {
-            crate::init_order::Item::Kept(i) => Self::Kept(&P::init()[i]),
-            crate::init_order::Item::Pruned(j) => Self::Pruned(j),
-        }
-    }
-}
-
-/// The initial state `state` (kept or pruned) that falsifies the state-predicate conjunct of
-/// PROPERTY `property`, as TLC prints it inside its message, and its one-state trace
-pub fn render_initial_property<P: Spec>(property: &str, state: Initial<'_, P::St>) -> Result<Rendered> {
-    render_initial::<P>(&format!("Property {property}"), state)
+/// The initial state `item` names in Init's order (kept or pruned) that falsifies the
+/// state-predicate conjunct of PROPERTY `property`, as TLC prints it inside its message, and its
+/// one-state trace
+pub fn render_initial_property<P: Spec>(property: &str, item: crate::init_order::Item) -> Result<Rendered> {
+    render_initial::<P>(&format!("Property {property}"), item)
 }
 
 /// The one-state counterexample of an initial state, kept or pruned, that fails the invariant
 /// `name`, as TLC prints it where it reports that failure beside another error
 pub fn render_initial_invariant<P: Spec>(name: &str, item: crate::init_order::Item) -> Result<Rendered> {
-    render_initial::<P>(&format!("Invariant {name}"), Initial::of::<P>(item))
+    render_initial::<P>(&format!("Invariant {name}"), item)
 }
 
 /// The one-state counterexample of an initial state, kept or pruned, that `what` (`Property P`
 /// or `Invariant I`) says it violates
-fn render_initial<P: Spec>(what: &str, state: Initial<'_, P::St>) -> Result<Rendered> {
+fn render_initial<P: Spec>(what: &str, item: crate::init_order::Item) -> Result<Rendered> {
     crate::progress::pause();
-    let shown = match state {
-        Initial::Kept(s) => Shown::Kept(s),
-        Initial::Pruned(j) => Shown::Init(j),
+    let init = P::init();
+    let shown = match item {
+        crate::init_order::Item::Kept(i) => Shown::Kept(&init[i]),
+        crate::init_order::Item::Pruned(j) => Shown::Init(j),
     };
     let text = format!(
         "Error: {what} is violated by the initial state:\n{}\n\n",

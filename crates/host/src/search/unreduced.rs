@@ -73,10 +73,11 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
 
     let mut gen_all = meta.init_generated;
     let mut gen_kept = 0u64;
+    let init = P::init();
     for (at, item) in claim_roots::<P>(CheckMode::Bfs) {
         let ordinal = u64::from(at);
         let (state, init_index) = match item {
-            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], index),
+            ClaimRoot::Listed(Item::Kept(index)) => (init[index], index),
             ClaimRoot::Listed(Item::Pruned(_)) | ClaimRoot::Unkeyed(_) => continue,
         };
         gen_kept = gen_kept.checked_add(1).ok_or_else(|| eyre!("generated count overflow"))?;
@@ -292,9 +293,9 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {
@@ -466,12 +467,12 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 2]; 2] = [
                 [0, 0xe9e0_033e_3bad_af36],
                 [0, 0xc25a_bb1c_bd5e_0221],
             ];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {

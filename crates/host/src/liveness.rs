@@ -1243,7 +1243,8 @@ fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Total
 
 fn init_atom_raised<P: Spec>(item: crate::init_order::Item, code: u32) -> Result<Option<warpspec_abi::RaisedKind>> {
     let crate::init_order::Item::Kept(i) = item else { return Ok(None) };
-    let Some(s) = P::init().get(i) else { return Ok(None) };
+    let init = P::init();
+    let Some(s) = init.get(i) else { return Ok(None) };
     crate::check_order::PredicateFault::initial::<P>(s, code).raised::<P>(0, code)
 }
 
@@ -1283,7 +1284,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                 let name = live.init[k].0;
                 let v = PropertyStatus::PropertyViolated { kind: wire::Property::Initial, property: name.into() };
                 let mut out = report(stop.cutoff::<P>(), v.record());
-                shown(text, &mut out, render_initial_property::<P>(name, crate::trace::Initial::of::<P>(stop.item)));
+                shown(text, &mut out, render_initial_property::<P>(name, stop.item));
                 Ok(Some(out))
             }
         },
@@ -1315,7 +1316,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                         (LiveFail::Check(Live::Property(k)), _) => {
                             let property = live.init[k].0;
                             first = Some(wire::Initial::Property(property.to_owned().try_into().expect("property name")));
-                            rendered = Some(render_initial_property::<P>(property, crate::trace::Initial::of::<P>(r.item)));
+                            rendered = Some(render_initial_property::<P>(property, r.item));
                         }
                         // an error the second pass raised, TLC's error computing Init (exit 75)
                         (LiveFail::Check(Live::Safety(f)), None) => {

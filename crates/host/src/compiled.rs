@@ -8,6 +8,7 @@
 //! version number. The facts are parsed once, before any of the code runs, and only the
 //! functions every state passes through are raw entry points ([`Entry`])
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -17,8 +18,8 @@ use color_eyre::eyre::{Result, ensure, eyre};
 
 use crate::HostStop;
 use crate::generated::{
-    Answer, ArenaUnanswered, BuildOutcome, GenSink, InitReplay, InitStop, LiveCheck, LiveMeta, LiveSolution, ModelCode,
-    NextOverflow, OrderedBuild, OrderedWalk, OverflowAction, Spec, SpecMeta, Wide, WithModel,
+    Answer, ArenaUnanswered, BuildOutcome, GenSink, InitReplay, InitStates, InitStop, LiveCheck, LiveMeta,
+    LiveSolution, ModelCode, NextOverflow, OrderedBuild, OrderedWalk, OverflowAction, Spec, SpecMeta, Wide, WithModel,
 };
 use crate::trace;
 use warpspec_abi::{INV_EVAL_ERROR, INV_OVERFLOW, MAX_WORDS, NO_SLOT, PRUNED_TRUNCATED, WIDTHS};
@@ -383,9 +384,9 @@ struct Loaded {
     entry: Entry,
     meta: &'static SpecMeta,
     gap: PrunedGap,
-    /// Init's states padded to each width a `DynamicSpec` asked for. Each list stays where it is
-    /// until the model is freed, as the drivers borrow it for the whole session
-    padded: Mutex<HashMap<usize, Arc<Vec<u64>>>>,
+    /// Init's states padded to each width a `DynamicSpec` asked for, an `Arc<[[u64; W]]>` under
+    /// each `W`
+    padded: Mutex<HashMap<usize, Box<dyn Any + Send>>>,
 }
 
 /// The installed model; a process runs one at a time
@@ -503,10 +504,10 @@ impl Drop for Cleared {
     }
 }
 
-/// Uninstalls the session's model as the session ends, a panic included, and frees it with the
-/// initial states padded for its drivers: the search has returned and its threads have ended,
-/// so nothing borrows them. The model's `SpecMeta` and the names it interned stay, as
-/// `Spec::meta` hands them out as `&'static`
+/// Uninstalls the session's model as the session ends, a panic included, and frees it: the
+/// search has returned and its threads have ended, so nothing borrows it. The initial states
+/// padded for its drivers go with their last [`InitStates`]. The model's `SpecMeta` and the
+/// names it interned stay, as `Spec::meta` hands them out as `&'static`
 struct Installed(*mut Loaded);
 
 impl Drop for Installed {
@@ -853,20 +854,13 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         current().facts.unkeyed_init.clone()
     }
 
-    fn init() -> &'static [[u64; W]] {
+    fn init() -> InitStates<[u64; W]> {
         let l = model::<W>();
-        let words = l.facts.words;
         let mut padded = l.padded.lock().unwrap_or_else(|e| e.into_inner());
-        let flat = Arc::as_ptr(padded.entry(W).or_insert_with(|| {
-            let mut v = vec![0u64; l.facts.init.len() / words * W];
-            for (dst, src) in v.as_chunks_mut::<W>().0.iter_mut().zip(l.facts.init.chunks_exact(words)) {
-                dst[..words].copy_from_slice(src);
-            }
-            Arc::new(v)
-        }));
-        // SAFETY: no entry of `padded` is changed or removed before the model is freed, once its
-        // session's search and threads ended
-        unsafe { &*flat }.as_chunks::<W>().0
+        let states = padded
+            .entry(W)
+            .or_insert_with(|| Box::new(l.facts.init.chunks_exact(l.facts.words).map(pad::<W>).collect::<Arc<[_]>>()));
+        InitStates::shared(Arc::clone(states.downcast_ref::<Arc<[[u64; W]]>>().expect("each width keeps its own states")))
     }
 
     fn load(w: &[u64]) -> [u64; W] {
@@ -1444,7 +1438,7 @@ mod tests {
         );
     }
 
-    /// The model goes with its padded initial states, which the run borrows to its end
+    /// The model goes with its padded initial states, which the run holds to its end
     #[test]
     fn a_session_frees_its_model_however_it_ends() {
         /// Reads the initial states again after the first list was handed out, then ends as told
@@ -1454,7 +1448,7 @@ mod tests {
             type Out = Result<u64>;
             fn run<P: Spec>(self) -> Self::Out {
                 let (first, again) = (P::init(), P::init());
-                assert!(std::ptr::eq(first, again), "one list for each width");
+                assert!(std::ptr::eq(&*first, &*again), "one list for each width");
                 let sum = first.iter().flat_map(|s| s.as_ref()).sum();
                 (self.0)()?;
                 Ok(sum)

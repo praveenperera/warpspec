@@ -170,7 +170,7 @@ impl<P: Spec> Bridge<P> {
     }
 
     unsafe extern "C" fn init(_: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
-        for s in P::init() {
+        for s in &P::init() {
             unsafe { emit(user, s.as_ref().as_ptr()) };
         }
         0

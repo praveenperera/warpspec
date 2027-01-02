@@ -678,9 +678,9 @@ mod tests {
             if INITIAL { &INIT } else { &META }
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {
@@ -890,9 +890,9 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 2] = [[1], [2]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {
@@ -1104,9 +1104,9 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 2] = [[10], [20]];
-            &INIT
+            (&INIT).into()
         }
 
         fn unkeyed_init() -> Vec<UnkeyedInit> {
@@ -1273,9 +1273,9 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {
@@ -1483,9 +1483,9 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 2]; 2] = [[0, 0], [0, 1]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {

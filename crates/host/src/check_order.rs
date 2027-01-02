@@ -740,7 +740,7 @@ fn listed_init_items<P: Spec>() -> impl Iterator<Item = (u32, Item)> {
 pub fn distinct_init<P: Spec>() -> u64 {
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
-    for s in init {
+    for s in &init {
         seen.insert(P::fp(s));
     }
     seen.len() as u64
@@ -1100,7 +1100,7 @@ pub fn simulator_init_property<P: Spec>(mode: CheckMode) -> Result<Option<(P::St
     }
     let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
     crate::rt::rehearse(|| {
-        for s in P::init() {
+        for s in &P::init() {
             match eval_init_props::<P>(s, &mut bits) {
                 InitPropCheck::Holds => {}
                 InitPropCheck::Violated(k) => return Ok(Some((*s, k))),
@@ -1293,11 +1293,12 @@ impl<P: Spec> LiveEval<P> {
 
 /// First invariant code failing in Init's order, with pruned codes filtered by `checked`.
 pub(crate) fn first_init_invariant_code<P: Spec>(checked: impl Fn(u32) -> bool) -> Option<u32> {
-    let mut seen = HashSet::with_capacity(P::init().len());
+    let init = P::init();
+    let mut seen = HashSet::with_capacity(init.len());
     for (_, item) in replay_init::<P>(CheckMode::Bfs) {
         let code = match item {
             Item::Kept(i) => {
-                let s = &P::init()[i];
+                let s = &init[i];
                 if !seen.insert(P::fp(s)) {
                     continue;
                 }
@@ -1320,11 +1321,12 @@ pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
     exploring_again::<P, _>(threads, |_| {
         crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
-        let mut seen = HashSet::with_capacity(P::init().len());
+        let init = P::init();
+        let mut seen = HashSet::with_capacity(init.len());
         for (_, item) in replay_init::<P>(CheckMode::Continue) {
             match item {
                 Item::Kept(i) => {
-                    let s = &P::init()[i];
+                    let s = &init[i];
                     if !seen.insert(P::fp(s)) {
                         continue;
                     }
@@ -1364,10 +1366,11 @@ pub(crate) fn walk_init_dfid<P: Spec>(
     mut on_kept: impl FnMut(),
 ) -> DfidInit<P::St> {
     let mut roots = Vec::new();
+    let init = P::init();
     for (_, item) in replay_init::<P>(CheckMode::Dfid) {
         match item {
             Item::Kept(i) => {
-                let s = &P::init()[i];
+                let s = &init[i];
                 on_kept();
                 let fp = P::fp(s);
                 if discover(fp) {
@@ -2289,12 +2292,12 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             // [10] -> fp 10 (passes InvA/B/C)
             // [11] -> fp 10 (same SYMMETRY orbit as [10], fails InvA!)
             // [20] -> fp 20 (fails InvA and InvC)
             static INIT: [[u64; 1]; 3] = [[10], [11], [20]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {
@@ -2888,9 +2891,9 @@ mod tests {
             }
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[1]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {
@@ -3093,9 +3096,9 @@ mod tests {
                 }
             }
 
-            fn init() -> &'static [Self::St] {
+            fn init() -> crate::generated::InitStates<Self::St> {
                 static INIT: [[u64; 1]; 1] = [[0]];
-                &INIT
+                (&INIT).into()
             }
 
             fn load(w: &[u64]) -> Self::St {

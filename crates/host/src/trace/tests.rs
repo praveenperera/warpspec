@@ -807,9 +807,9 @@ fn first_inv_event_stops_checking_after_first_failure() {
             };
             &META
         }
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
         fn load(w: &[u64]) -> Self::St {
             [w[0]]
@@ -964,9 +964,9 @@ fn settle_past_limit_drops_host_register_snapshots() {
             };
             &META
         }
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
         fn load(w: &[u64]) -> Self::St {
             [w[0]]
@@ -1117,9 +1117,9 @@ fn multi_chunk_view_does_not_miss_later_invariant_failure() {
             };
             &META
         }
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
         fn load(w: &[u64]) -> Self::St {
             [w[0]]

@@ -46,6 +46,57 @@ impl<const W: usize> InitTable<W> for &'static [([u64; W], [u64; W], u64)] {
     }
 }
 
+/// The initial states a model keeps ([`Spec::init`]), which stay at one address while this is
+/// held: a compiled-in model's own table, or a share in the list an installed model padded
+pub struct InitStates<St: 'static>(Held<St>);
+
+enum Held<St: 'static> {
+    Static(&'static [St]),
+    #[cfg(feature = "dynamic")]
+    Shared(std::sync::Arc<[St]>),
+}
+
+impl<St: 'static> InitStates<St> {
+    #[cfg(feature = "dynamic")]
+    pub(crate) fn shared(states: std::sync::Arc<[St]>) -> Self {
+        Self(Held::Shared(states))
+    }
+}
+
+impl<St: 'static> From<&'static [St]> for InitStates<St> {
+    fn from(states: &'static [St]) -> Self {
+        Self(Held::Static(states))
+    }
+}
+
+impl<St: 'static, const N: usize> From<&'static [St; N]> for InitStates<St> {
+    fn from(states: &'static [St; N]) -> Self {
+        Self(Held::Static(states))
+    }
+}
+
+impl<St: 'static> std::ops::Deref for InitStates<St> {
+    type Target = [St];
+
+    #[inline]
+    fn deref(&self) -> &[St] {
+        match &self.0 {
+            Held::Static(states) => states,
+            #[cfg(feature = "dynamic")]
+            Held::Shared(states) => states,
+        }
+    }
+}
+
+impl<'a, St: 'static> IntoIterator for &'a InitStates<St> {
+    type Item = &'a St;
+    type IntoIter = std::slice::Iter<'a, St>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 pub use warpspec_abi::trace_recovery::BuildOutcome;
 
 /// One enabled build the ordered walk reports: the physical slot that made it, the copies
@@ -98,7 +149,7 @@ pub trait Spec: 'static {
     type St: Copy + Send + Sync + AsRef<[u64]> + 'static;
     /// The model's names, counts and liveness tables
     fn meta() -> &'static SpecMeta;
-    fn init() -> &'static [Self::St];
+    fn init() -> InitStates<Self::St>;
     /// Initial occurrences with a concrete row but no visited key
     fn unkeyed_init() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> {
         Vec::new()

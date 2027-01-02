@@ -220,9 +220,9 @@ macro_rules! models {
                     &META
                 }
 
-                fn init() -> &'static [Self::St] {
+                fn init() -> $crate::generated::InitStates<Self::St> {
                     static ONCE: std::sync::OnceLock<Vec<$name::State>> = std::sync::OnceLock::new();
-                    $crate::generated::InitTable::states(&$name::INIT, &ONCE)
+                    $crate::generated::InitTable::states(&$name::INIT, &ONCE).into()
                 }
 
                 fn unkeyed_init() -> Vec<$crate::generated::UnkeyedInit> {

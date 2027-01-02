@@ -300,10 +300,11 @@ impl<P: Spec> Expand for HostExpand<P> {
         let mut pruned_at = Vec::new();
         self.init_failures.clear();
         self.init_at.clear();
+        let init = P::init();
         for (at, item) in crate::init_order::replay::<P>(CheckMode::Bfs) {
             match item {
                 crate::init_order::Item::Kept(k) => {
-                    let s = &P::init()[k];
+                    let s = &init[k];
                     let fp = P::fp(s);
                     // a state Init repeats is checked once, where the search first meets it
                     if seen.insert(fp) {

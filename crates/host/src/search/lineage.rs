@@ -848,9 +848,9 @@ mod tests {
             &META
         }
 
-        fn init() -> &'static [Self::St] {
+        fn init() -> crate::generated::InitStates<Self::St> {
             static INIT: [[u64; 1]; 1] = [[0]];
-            &INIT
+            (&INIT).into()
         }
 
         fn load(w: &[u64]) -> Self::St {

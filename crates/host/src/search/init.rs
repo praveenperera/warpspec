@@ -39,10 +39,11 @@ impl RootIds {
     /// The keys of the roots `lineage` holds
     fn of<P: Spec>(table: &Visited, lineage: &Lineage) -> Result<Self> {
         let mut ids = Self(HashMap::with_capacity(usize::try_from(lineage.roots())?));
+        let init = P::init();
         for id in 0..lineage.roots() {
             let state = lineage
                 .root_init_index(id)
-                .and_then(|at| P::init().get(at as usize))
+                .and_then(|at| init.get(at as usize))
                 .ok_or_else(|| eyre!("missing Init state index"))?;
             ids.add::<P>(table, state, id);
         }
@@ -91,6 +92,7 @@ pub(super) fn admit<P: Spec>(
         })
     };
     let mut root_ids: Option<RootIds> = None;
+    let init = P::init();
     for (at, item) in claim_roots::<P>(mode) {
         let ordinal = u64::from(at);
         // histories require every root, but a walk names the failing state by its
@@ -112,7 +114,7 @@ pub(super) fn admit<P: Spec>(
             }
         }
         let (state, init_index, fate) = match item {
-            ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Some(index), Fate::Kept),
+            ClaimRoot::Listed(Item::Kept(index)) => (init[index], Some(index), Fate::Kept),
             ClaimRoot::Listed(Item::Pruned(_)) => return Ok(Some(refusal(
                 "missing pruned Init state",
                 claim_progress::<P>(mode, roots.len(), seen.states.len()),

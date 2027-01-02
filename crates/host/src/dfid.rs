@@ -1033,7 +1033,7 @@ mod tests {
             };
             if PRINTING { &PRINTING_META } else { &META }
         }
-        fn init() -> &'static [Self::St] { &[[0, 0]] }
+        fn init() -> crate::generated::InitStates<Self::St> { (&[[0, 0]]).into() }
         fn load(w: &[u64]) -> Self::St { [w[0], w[1]] }
         fn fp(s: &Self::St) -> u64 { s[0] + 1 }
         fn fingerprint(s: &Self::St) -> u64 { Self::fp(s) }

@@ -32,7 +32,7 @@ impl<P: Spec> Spec for Wide<P> {
         P::meta()
     }
 
-    fn init() -> &'static [Self::St] {
+    fn init() -> InitStates<Self::St> {
         P::init()
     }
 
