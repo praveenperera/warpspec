@@ -911,6 +911,11 @@ pub(super) trait Evidence: Sized {
         error: &Fault,
     ) -> R<()>;
 
+    /// Whether the claim says that TLC generated the next state and failed to sort a set in it,
+    /// which compiled code does after the constraints and in their stage. Called where
+    /// fingerprinting the state raised
+    fn failed_to_sort(&mut self) -> R<bool>;
+
     /// Check a constraint error on the initial candidate before admission
     fn failed_constraint(
         &mut self,
@@ -1013,6 +1018,11 @@ impl Evidence for Live {
     #[inline]
     fn generated(&mut self, _: Option<u64>) -> R<()> {
         Ok(())
+    }
+
+    #[inline]
+    fn failed_to_sort(&mut self) -> R<bool> {
+        Ok(false)
     }
 
     #[inline]
