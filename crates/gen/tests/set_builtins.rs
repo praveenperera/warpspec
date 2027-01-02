@@ -12,12 +12,14 @@ enum Compiled {
     Counts,
     /// The form TLC holds the set in is not known, so neither are its repeats
     UnknownForm,
+    /// The form is known only to Init, which has the value that decides it
+    UnknownNextForm,
     /// No bound proves the listing fits TLC's limit
     UnknownSize,
     /// No bound known to Init proves the listing fits TLC's limit
     UnknownInitSize,
 }
-use Compiled::{Counts, UnknownForm, UnknownInitSize, UnknownSize};
+use Compiled::{Counts, UnknownForm, UnknownInitSize, UnknownNextForm, UnknownSize};
 
 /// A set of the parameter `m`, with (distinct, generated) over `m` of 2 and 3 for the union of
 /// the set with itself, that union where `m` is 2 and the set alone where it is 3, and the
@@ -36,10 +38,13 @@ const fn lazy(
     union: u64,
     known: bool,
 ) -> [Option<(u64, u64, Compiled)>; 3] {
-    let whole = if known { Counts } else { UnknownForm };
+    let (whole, chosen) = match known {
+        true => (Counts, UnknownNextForm),
+        false => (UnknownForm, UnknownForm),
+    };
     [
         Some((distinct, union, whole)),
-        Some((distinct, branch, UnknownForm)),
+        Some((distinct, branch, chosen)),
         Some((distinct, union, whole)),
     ]
 }
@@ -199,7 +204,7 @@ fn init_draws_each_member_as_often_as_tlc() {
             let case = case(made, context, &init, r"FALSE /\ UNCHANGED <<n, x, y>>");
             let counts = (distinct, generated, 1);
             let answer = match compiled {
-                Counts => Answer::Compiles(End::Pass, counts),
+                Counts | UnknownNextForm => Answer::Compiles(End::Pass, counts),
                 UnknownForm => Answer::Declines(End::Pass, counts, Decline::Identity),
                 UnknownSize | UnknownInitSize => Answer::Declines(End::Pass, counts, Decline::Set),
             };
@@ -217,7 +222,9 @@ fn next_draws_each_member_as_often_as_tlc() {
             let counts = (distinct + 2, generated + 2, 2);
             let answer = match compiled {
                 Counts | UnknownInitSize => Answer::Compiles(End::Pass, counts),
-                UnknownForm => Answer::Stops(End::Pass, counts, Some(TrapReason::SetOrder)),
+                UnknownForm | UnknownNextForm => {
+                    Answer::Stops(End::Pass, counts, Some(TrapReason::SetOrder))
+                }
                 UnknownSize => Answer::Stops(End::Pass, counts, Some(TrapReason::SetCharge)),
             };
             (case(made, context, &init, &next), answer)
