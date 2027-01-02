@@ -66,20 +66,78 @@ fn report(cmd: &mut Command) -> (Option<i32>, Value) {
     (out.status.code(), json(&out))
 }
 
-/// The specs whose effects TLC makes as it evaluates an ENABLED or a fairness condition, which a
-/// compiled search asked for by name declines
-const IN_ENABLED: [&str; 2] = ["PrintInEnabled", "PrintInFairness"];
+/// What a check by a search asked for by name gives instead of TLC's one-worker answer
+enum Instead {
+    Declines(Decline),
+    /// A POSTCONDITION reads a total no search by several workers has where it stopped
+    NoTotals,
+    /// These lines, where TLC adds up the counts each worker started from
+    Prints(&'static [&'static str]),
+}
+
+fn instead(name: &str, workers: u32) -> Option<Instead> {
+    match name {
+        "PrintInEnabled" | "PrintInFairness" | "PrintEveryPlace" => {
+            Some(Instead::Declines(Decline::EffectInCheck))
+        }
+        "PrintInUniversalAction" => Some(Instead::Declines(Decline::EffectInForAll)),
+        "RegisterCountsEveryCheck" => Some(Instead::Declines(Decline::InitReadsCheck)),
+        "PrintOnDeadlock" if workers > 1 => Some(Instead::NoTotals),
+        "PossibleCounts" if workers == 8 => Some(Instead::Prints(&POSSIBLE_COUNTS_OF_8)),
+        _ => None,
+    }
+}
+
+const POSSIBLE_COUNTS_OF_8: [&str; 3] = [
+    "<<\"four\", 4>>",
+    "<<\"four\", 4>>",
+    "[Small |-> 28, Wraps |-> 1, Big |-> 2]",
+];
+
+/// `lines` without what VIEW prints once the search is over. TLC also evaluates a VIEW to hash a
+/// state as it prints a trace, which shows no effect of the model
+fn without_trace_views(lines: &[String]) -> Vec<String> {
+    let checks = ["<<\"invariant\"", "<<\"constraint\"", "<<\"step\""];
+    let searched = lines
+        .iter()
+        .rposition(|line| checks.iter().any(|check| line.starts_with(check)));
+    let (search, trace) = lines.split_at(searched.map_or(0, |last| last + 1));
+    let shown = trace.iter().filter(|line| !line.starts_with("<<\"view\""));
+    search.iter().chain(shown).cloned().collect()
+}
 
 /// Asserts a check with `args` of every spec answers as TLC does
 fn answers_as_tlc(args: &[&str]) {
     let named = args.iter().any(|arg| forced(arg));
-    for (name, tlc) in recorded() {
-        let (code, v) = report(&mut tier0(&arguments(&files(&name), args)));
+    let workers = match args {
+        [.., "--threads", n] => n.parse().expect("a number of threads"),
+        _ => 1,
+    };
+    for (name, mut tlc) in recorded() {
+        let (code, mut v) = report(&mut tier0(&arguments(&files(&name), args)));
         let at = format!("{name} {args:?}");
-        if named && IN_ENABLED.contains(&name.as_str()) {
-            Decline::EffectInCheck.assert(&at, code, &v);
-        } else {
-            tlc.assert(&at, code, &v);
+        if name == "PrintEveryPlace" && v["prints"] != value!([]) {
+            let prints: Vec<String> = Vec::deserialize(&v["prints"]).expect("printed lines");
+            v["prints"] = value!(without_trace_views(&prints));
+            tlc.prints = without_trace_views(&tlc.prints);
+        }
+        match instead(&name, workers).filter(|_| named) {
+            Some(Instead::Declines(why)) => why.assert(&at, code, &v),
+            Some(Instead::NoTotals) => {
+                assert_eq!(
+                    (code, &v["result"]),
+                    (Some(1), &value!("stopped")),
+                    "{at}: {v}"
+                );
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                let why = "TLCGet(distinct) in a POSTCONDITION after a search without TLC's totals";
+                assert!(message.contains(why), "{at}: {v}");
+            }
+            Some(Instead::Prints(lines)) => {
+                tlc.prints = lines.iter().map(|line| line.to_string()).collect();
+                tlc.assert(&at, code, &v);
+            }
+            None => tlc.assert(&at, code, &v),
         }
     }
 }

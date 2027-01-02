@@ -38,6 +38,11 @@ pub(crate) enum Decline {
     /// It prints, or reads or writes TLC's registers, where the search evaluates an expression as
     /// often as it likes
     EffectInCheck,
+    /// An action's `\A` over a set known only at run time has effects, which TLC makes for the
+    /// first member and then from the last to the second
+    EffectInForAll,
+    /// Init or a check of its states reads a register an invariant writes between two of them
+    InitReadsCheck,
     /// `ToString` of a record TLC may hold in the order it was built or sorted by name
     HeldRecord,
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
@@ -57,6 +62,12 @@ impl Decline {
             Self::EffectInCheck => {
                 "an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED"
                     .to_string()
+            }
+            Self::EffectInForAll => {
+                "an effect in a walk of a set whose order the syntax does not tell".to_string()
+            }
+            Self::InitReadsCheck => {
+                "an Init that reads registers beside an invariant that writes them".to_string()
             }
             Self::HeldRecord => {
                 "ToString of a record that TLC may hold, and write, as it was built".to_string()
