@@ -70,4 +70,4 @@ jobs:
         shell: bash
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          cargo test --locked -p warpspec --test tlc
+          cargo test --locked --profile ci-test -p warpspec --test tlc

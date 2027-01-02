@@ -138,7 +138,7 @@ It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC
 
 ### Stock FuzzTLA matrix
 
-`.github/workflows/fuzztla-matrix.yml` splits a stock FuzzTLA campaign into shards (`cargo xtask fuzz matrix-plan`). Each shard runs `cargo xtask fuzz matrix-shard`, which writes `shard-summary.json`, and `cargo xtask fuzz matrix-aggregate` merges the shards. Only a TLC-valid entry can be compared: TLC accepted the spec and gave a verdict, rather than crashing or rejecting the spec or cfg before the search (150/151). Each TLC-valid entry's class becomes one outcome: `agree` is `matched`; `disagree` and `fault` are `mismatched`; `refused` and `encoding_unconfirmed` are `refused`; `timeout` is `timed_out`; `tlc_inconclusive` is `no_reference`; `unchecked` is `skipped`. Each shard's `comparisons` must agree with its per-class TLC-valid counts, or the aggregator stops with an error.
+`.github/workflows/fuzztla-matrix.yml` splits a stock FuzzTLA campaign into shards (`cargo xtask fuzz matrix-plan`). Shard `i` generates its entries from the base seed plus `i`, so a different shard count checks different specs. Each shard runs `cargo xtask fuzz matrix-shard`, which writes `shard-summary.json`, and `cargo xtask fuzz matrix-aggregate` merges the shards. Only a TLC-valid entry can be compared: TLC accepted the spec and gave a verdict, rather than crashing or rejecting the spec or cfg before the search (150/151). Each TLC-valid entry's class becomes one outcome: `agree` is `matched`; `disagree` and `fault` are `mismatched`; `refused` and `encoding_unconfirmed` are `refused`; `timeout` is `timed_out`; `tlc_inconclusive` is `no_reference`; `unchecked` is `skipped`. Each shard's `comparisons` must agree with its per-class TLC-valid counts, or the aggregator stops with an error.
 
 The aggregate fails when any of these holds:
 
@@ -377,12 +377,14 @@ Each reproducer goes to `<out>/mismatches/<seed>-<index>-<check>-<field>/`. It h
 `.github/workflows/nightly-soundness.yml` calls `.github/workflows/fuzztla-nightly.yml` nightly on master. You can also run the fuzz workflow on `workflow_dispatch` with the spec count, seed, parallelism and minimizer budget as inputs. It never runs on pull requests. It does the following:
 
 1. Builds TLC from source at a fixed tlaplus commit (`TLAPLUS_REV`, rev `faafd17`, the TLC of the first campaign), with an Apache Ant checked against its SHA-512. The v1.8.0 release jar is a rolling pre-release whose bytes change under the same URL, and a fetch by full commit SHA is checked by git.
-2. Builds warpspec in release mode.
-3. Runs xtask's TLC-backed tests (`xtask/tests/fuzz_diff.rs`).
-4. Runs a campaign of 300 specs with every check, seeded from the run ID unless a seed is given.
-5. Uploads `summary.json`, `specs.tsv`, the reproducers and any unreproduced cases as an artifact kept for 30 days.
+2. Builds release binaries of warpspec and xtask, and xtask's TLC-backed tests. Every later job uses this one build.
+3. Runs the TLC-backed tests (`xtask/tests/fuzz_diff.rs`).
+4. Runs a random campaign of 300 specs with every check, seeded from the run ID unless a seed is given. `cargo xtask fuzz diff-plan` splits it into four index ranges that run in parallel with `--first` and `--count`. A spec depends only on the seed and its index, so the ranges check the same specs as one run would.
+5. Combines the ranges' `specs.tsv` files with `cargo xtask fuzz diff-cases`, which fails unless every index from 0 to 299 ran exactly once with the campaign's seed.
+6. Runs a campaign of 25 specs for each adversarial template.
+7. Uploads each campaign job's `summary.json`, `specs.tsv`, reproducers and any unreproduced cases, and the combined `specs.tsv`, as artifacts kept for 30 days.
 
-The job fails when any check finds a mismatch or a mandatory check falls short of its coverage threshold.
+A campaign job fails when any check finds a mismatch or a mandatory check falls short of its coverage threshold. Each random range must meet the thresholds itself, which is stricter than meeting them over the whole campaign.
 
 ## Results
 

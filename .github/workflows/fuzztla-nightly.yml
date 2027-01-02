@@ -1,18 +1,20 @@
 # Nightly differential fuzzing against TLC, kept out of pull requests and pushes so PR CI
-# (ci.yml) never waits on it. Two Linux jobs (`diff` for the random campaign and `adversarial`
-# as a parallel matrix across all adversarial template families):
+# (ci.yml) never waits on it.
 #
-#   1. TLC built from a fixed tlaplus commit with a pinned Apache Ant, run with the runner's
-#      preinstalled Temurin 21
-#   2. a release build of warpspec
-#   3. xtask's TLC-backed fuzz_diff tests
-#   4. cargo xtask fuzz diff: generated specs (records, variant records, sequences, functions
-#      and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values,
-#      CONSTRAINT and ACTION_CONSTRAINT) plus every adversarial template family.
-#      Every mismatch is minimized into a reproducer (module, cfg and repro.json)
+#   1. prepare: builds TLC from a fixed tlaplus commit with a pinned Apache Ant, a release
+#      warpspec and xtask, and xtask's TLC-backed fuzz_diff tests, and shares them as one bundle
+#   2. tlc-tests: runs the fuzz_diff tests
+#   3. random: cargo xtask fuzz diff on generated specs (records, variant records, sequences,
+#      functions and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative
+#      values, CONSTRAINT and ACTION_CONSTRAINT), split into index ranges of one seeded campaign
+#   4. random-cases: fails unless the ranges ran every case of that campaign exactly once
+#   5. adversarial: the same command on every adversarial template family
 #
-# The summary, the per-spec table and every reproducer are uploaded as an artifact, and the
-# job fails when any mismatch was found. See docs/fuzzing.md.
+# TLC runs on the runner's preinstalled Temurin 21. Every mismatch is minimized into a
+# reproducer (module, cfg and repro.json).
+#
+# Each campaign job uploads its summary, per-spec table and reproducers as an artifact, and
+# fails when any mismatch was found. See docs/fuzzing.md.
 
 name: FuzzTLA nightly
 
@@ -50,6 +52,7 @@ concurrency:
 
 env:
   WARPSPEC_NO_GPU: "1"
+  RANDOM_SHARDS: "4"
   COMMUNITY_URL: https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps-202612012002.jar
   COMMUNITY_SHA256: 8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d
   CARGO_TERM_COLOR: always
@@ -64,9 +67,11 @@ env:
   ANT_SHA512: d78427aff207592c024ff1552dc04f7b57065a195c42d398fcffe7a0145e8d00cd46786f5aa52e77ab0fdf81334f065eb8011eecd2b48f7228e97ff4cb20d16c
 
 jobs:
-  diff:
+  prepare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
+    outputs:
+      random: ${{ steps.plan.outputs.random }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -100,47 +105,136 @@ jobs:
           "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
             -Dgit.revision="$TLAPLUS_REV" -Dgit.shortRevision="${TLAPLUS_REV:0:7}" \
             compile compile-test dist
-          echo "TLA2TOOLS_JAR=$tools/dist/tla2tools.jar" >> "$GITHUB_ENV"
-          echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
-          "$JAVA_HOME_21_X64/bin/java" -cp "$tools/dist/tla2tools.jar" tlc2.TLC -h | head -n 2
-
-      - name: Build warpspec
-        run: |
-          cargo build --locked --release -p warpspec
-          echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/tools"
+          cp "$tools/dist/tla2tools.jar" "$RUNNER_TEMP/tools/tla2tools.jar"
+          "$JAVA_HOME_21_X64/bin/java" -cp "$RUNNER_TEMP/tools/tla2tools.jar" tlc2.TLC -h | head -n 2
 
       - name: Install CommunityModules for file effects
         run: |
-          jar="$(dirname "$TLA2TOOLS_JAR")/CommunityModules-deps.jar"
+          jar="$RUNNER_TEMP/tools/CommunityModules-deps.jar"
           curl -fsSL --retry 3 -o "$jar" "$COMMUNITY_URL"
           echo "$COMMUNITY_SHA256  $jar" | sha256sum -c -
 
-      # the java on PATH is the runner's default; point the tests at Temurin 21 too
-      - name: TLC-backed fuzz tests
-        id: fuzz-tests
+      - name: Build warpspec, xtask and the TLC-backed fuzz tests
         run: |
-          export PATH="$JAVA_HOME_21_X64/bin:$PATH"
-          cargo test --locked --manifest-path xtask/Cargo.toml --test fuzz_diff
+          cargo build --locked --release -p warpspec
+          cargo build --locked --release --manifest-path xtask/Cargo.toml
+          fuzz_diff=$(cargo test --locked --profile ci-test --manifest-path xtask/Cargo.toml \
+            --test fuzz_diff --no-run --message-format=json-render-diagnostics |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "fuzz_diff") | .executable')
+          cp "$fuzz_diff" "$RUNNER_TEMP/tools/fuzz_diff"
+          cp target/release/warpspec xtask/target/release/xtask "$RUNNER_TEMP/tools/"
 
-      - name: Differential campaign (random)
+      - name: Split the random campaign into index ranges
+        id: plan
         env:
           COUNT: ${{ inputs.count || '300' }}
+        run: |
+          plan=$("$RUNNER_TEMP/tools/xtask" fuzz diff-plan --count "$COUNT" --shards "$RANDOM_SHARDS")
+          echo "random=$plan" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Package the shared tools
+        run: tar -czf "$RUNNER_TEMP/fuzz-tools.tar.gz" -C "$RUNNER_TEMP/tools" .
+
+      - name: Upload the shared tools
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/fuzz-tools.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  tlc-tests:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Download the shared tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/download
+
+      - name: Unpack the shared tools
+        run: |
+          tools="$RUNNER_TEMP/tools"
+          mkdir "$tools"
+          tar -xzf "$RUNNER_TEMP/download/fuzz-tools.tar.gz" -C "$tools"
+          {
+            echo "WARPSPEC_BIN=$tools/warpspec"
+            echo "TLA2TOOLS_JAR=$tools/tla2tools.jar"
+            echo "JAVA=$JAVA_HOME_21_X64/bin/java"
+          } >> "$GITHUB_ENV"
+
+      # the java on PATH is the runner's default; point the tests at Temurin 21 too
+      - name: TLC-backed fuzz tests
+        working-directory: xtask
+        run: |
+          export PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          "$RUNNER_TEMP/tools/fuzz_diff"
+
+  random:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.random) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Download the shared tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/download
+
+      - name: Unpack the shared tools
+        run: |
+          tools="$RUNNER_TEMP/tools"
+          mkdir "$tools"
+          tar -xzf "$RUNNER_TEMP/download/fuzz-tools.tar.gz" -C "$tools"
+          {
+            echo "WARPSPEC_BIN=$tools/warpspec"
+            echo "TLA2TOOLS_JAR=$tools/tla2tools.jar"
+            echo "JAVA=$JAVA_HOME_21_X64/bin/java"
+          } >> "$GITHUB_ENV"
+
+      - name: Differential campaign (random, ${{ matrix.count }} specs from ${{ matrix.first }})
+        env:
+          FIRST: ${{ matrix.first }}
+          COUNT: ${{ matrix.count }}
           SEED: ${{ inputs.seed }}
           JOBS: ${{ inputs.jobs || '4' }}
           BUDGET: ${{ inputs.minimize_budget || '150' }}
           RUN_ID: ${{ github.run_id }}
         run: |
           seed="${SEED:-$RUN_ID}"
-          echo "campaign seed $seed"
-          cargo run --locked --release --manifest-path xtask/Cargo.toml -- \
-            fuzz diff --count "$COUNT" --seed "$seed" --jobs "$JOBS" \
-            --minimize-budget "$BUDGET" --out fuzz-diff
+          echo "campaign seed $seed, specs from $FIRST, count $COUNT"
+          "$RUNNER_TEMP/tools/xtask" fuzz diff --first "$FIRST" --count "$COUNT" --seed "$seed" \
+            --jobs "$JOBS" --minimize-budget "$BUDGET" --out fuzz-diff
 
       - name: Upload the summary and reproducers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-diff-${{ github.run_id }}
+          name: fuzz-diff-random-${{ matrix.first }}-${{ github.run_id }}
           path: |
             fuzz-diff/summary.json
             fuzz-diff/specs.tsv
@@ -149,7 +243,44 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # the ranges must add up to the whole campaign: every index once, each with its own seed
+  random-cases:
+    needs: [prepare, random]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download the shared tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/download
+
+      - name: Download every range's results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-diff-random-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/ranges
+
+      - name: Check that the ranges ran the whole campaign
+        env:
+          COUNT: ${{ inputs.count || '300' }}
+          SEED: ${{ inputs.seed }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          tar -xzf "$RUNNER_TEMP/download/fuzz-tools.tar.gz" ./xtask
+          ./xtask fuzz diff-cases --shards-dir "$RUNNER_TEMP/ranges" \
+            --seed "${SEED:-$RUN_ID}" --count "$COUNT" --out fuzz-diff
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-diff-${{ github.run_id }}
+          path: fuzz-diff/specs.tsv
+          if-no-files-found: error
+          retention-days: 30
+
   adversarial:
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -193,41 +324,22 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Download the shared tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          workspaces: |
-            . -> target
-            xtask -> target
-          shared-key: fuzztla-nightly
+          name: fuzz-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/download
 
-      - name: Build TLC
+      - name: Unpack the shared tools
         run: |
-          export JAVA_HOME="$JAVA_HOME_21_X64"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ant.tar.gz" "$ANT_URL"
-          echo "$ANT_SHA512  $RUNNER_TEMP/ant.tar.gz" | sha512sum -c -
-          tar -xzf "$RUNNER_TEMP/ant.tar.gz" -C "$RUNNER_TEMP"
-          src="$RUNNER_TEMP/tlaplus"
-          git init -q "$src"
-          git -C "$src" fetch -q --depth 1 https://github.com/tlaplus/tlaplus.git "$TLAPLUS_REV"
-          git -C "$src" checkout -q FETCH_HEAD
-          test "$(git -C "$src" rev-parse HEAD)" = "$TLAPLUS_REV"
-          tools="$src/tlatools/org.lamport.tlatools"
-          "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
-            -Dgit.revision="$TLAPLUS_REV" -Dgit.shortRevision="${TLAPLUS_REV:0:7}" \
-            compile compile-test dist
-          echo "TLA2TOOLS_JAR=$tools/dist/tla2tools.jar" >> "$GITHUB_ENV"
-          echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
-
-      - name: Build warpspec
-        run: |
-          cargo build --locked --release -p warpspec
-          echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
-
-      - name: Install CommunityModules for file effects
-        run: |
-          jar="$(dirname "$TLA2TOOLS_JAR")/CommunityModules-deps.jar"
-          curl -fsSL --retry 3 -o "$jar" "$COMMUNITY_URL"
-          echo "$COMMUNITY_SHA256  $jar" | sha256sum -c -
+          tools="$RUNNER_TEMP/tools"
+          mkdir "$tools"
+          tar -xzf "$RUNNER_TEMP/download/fuzz-tools.tar.gz" -C "$tools"
+          {
+            echo "WARPSPEC_BIN=$tools/warpspec"
+            echo "TLA2TOOLS_JAR=$tools/tla2tools.jar"
+            echo "JAVA=$JAVA_HOME_21_X64/bin/java"
+          } >> "$GITHUB_ENV"
 
       - name: Differential campaign (${{ matrix.template }})
         env:
@@ -240,12 +352,11 @@ jobs:
         run: |
           seed="${SEED:-$RUN_ID}"
           echo "adversarial template $TEMPLATE, seed $seed, count $ADV_COUNT"
-          cargo run --locked --release --manifest-path xtask/Cargo.toml -- \
-            fuzz diff --template "$TEMPLATE" --count "$ADV_COUNT" --seed "$seed" \
-            --jobs "$JOBS" --minimize-budget "$BUDGET" \
+          "$RUNNER_TEMP/tools/xtask" fuzz diff --template "$TEMPLATE" --count "$ADV_COUNT" \
+            --seed "$seed" --jobs "$JOBS" --minimize-budget "$BUDGET" \
             --out "fuzz-diff/adversarial/$TEMPLATE"
 
-      - name: Upload adversarial summary and reproducers
+      - name: Upload the summary and reproducers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
