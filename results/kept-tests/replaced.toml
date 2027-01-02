@@ -918,3 +918,66 @@ test = "warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc
 change = { weakened = "1d75a56e9b7851aabb8ac338394573bb5dd6eff9cac458e724a239fdd278b5c2" }
 protected_by = ["warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"]
 reason = "The JIT gives the answer either way. The probe it runs beside stops at the register write, or is outrun before it gets there, and the test requires the typed reason of each"
+
+[[replaced]]
+test = "warpspec/soundness_audit::composition::a_composition_or_an_incomplete_successor_stops_as_tlc_does"
+change = { weakened = "da7172ede70269cd5feeba814b76d652549f9816e39489fd6ed3130b13f1d889" }
+protected_by = ["warpspec/soundness_audit::composition::a_composition_or_an_incomplete_successor_stops_as_tlc_does"]
+reason = "The stop is expected of a forced compiled backend alone. Every other row, the storage ones included, must give TLC's answer"
+
+[[replaced]]
+test = "warpspec/soundness_audit::effect_order::each_successor_prints_in_order_or_compilation_stops_before_init"
+change = { weakened = "81c0f770f58b0a2beb0937cad5a43c5ca1bc0a9c0ded06e999799cba32a890f9" }
+protected_by = [
+    "warpspec/soundness_audit::effect_order::a_table_short_of_room_keeps_tlcs_print_order",
+    "warpspec/soundness_audit::effect_order::each_successor_prints_in_order_or_compilation_stops_before_init",
+]
+reason = "Its checkpoint rows moved to the other test, which requires the answer, every print and the saved checkpoint where they expected a stop"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_order::compact_and_spill_decline_before_init_prints"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::init_order::init_only_prints_run_compact_and_spill_in_init_order"]
+reason = "The same three specs under the same storage options must now answer with TLC's prints on the default backend, and a forced compiled one must still decline before Init prints"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_order::simulation_runs_initial_invariant_effects"
+change = { weakened = "4109ac5583394309d2f4cf23f4c376cf488c107cfd2d3b168fbd04f86c1c2e43" }
+protected_by = ["warpspec/soundness_audit::init_order::simulation_runs_initial_invariant_effects"]
+reason = "The same rows and expectations. Only the helper that names the rows left to the interpreter takes fewer arguments"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_filter_errors::a_filter_raises_its_predicate_errors_where_tlc_does"
+change = { weakened = "2409b23a013fa79ce2f6809d0b3426bba23924374bd33fd90ac8c73496b6792a" }
+protected_by = ["warpspec/soundness_audit::lazy_filter_errors::a_filter_raises_its_predicate_errors_where_tlc_does"]
+reason = "The storage rows of the default backend expected a stop and must now give TLC's answer. With --spill-ram 0 two specs build 362,880 permutations past the 64 MiB the option allows, and stop as capacity where the compiled search declined before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::level_bounds::higher_order_let_properties_preserve_the_operators_level"
+change = { weakened = "d9b1f68ef19187ae2ee7a1f5091ca0338f0b494ca5accd190b4ab8352f147a63" }
+protected_by = ["warpspec/soundness_audit::level_bounds::higher_order_let_properties_preserve_the_operators_level"]
+reason = "The same rows and expectations. Only the helper that names the rows left to the interpreter takes fewer arguments"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_checks::a_constant_false_constraint_is_refused_at_startup"
+change = { weakened = "79ce3261b73bdeb565e19ce7222dac0c7631dda94b77fff262ac81ad97c7ad8c" }
+protected_by = ["warpspec/soundness_audit::startup_checks::a_constant_false_constraint_is_refused_at_startup"]
+reason = "The storage rows lost their expected refusal. They fall to the arm that requires exit 0 and TLC's counts"
+
+[[replaced]]
+test = "warpspec/soundness_audit::symmetry_liveness::listed_history_flags_refuse_compiled_symmetry_liveness_cleanly"
+change = { weakened = "52aa61bfc761322cfc8e8b46476070be5c0395edeb7fa29547e5cb131e314ff1" }
+protected_by = ["warpspec/soundness_audit::symmetry_liveness::listed_history_flags_refuse_compiled_symmetry_liveness_cleanly"]
+reason = "The row of --spill on the default backend must now give the violation, lasso and counts it refused. The forced JIT's refusal is checked as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::a_view_lasso_replays_through_states_the_constraints_prune"
+change = { weakened = "bd3ef4848141f6db94e1f5762a115def6f43ded5053794e1a014cddab5c91005" }
+protected_by = ["warpspec/soundness_audit::view_liveness::a_view_lasso_replays_through_states_the_constraints_prune"]
+reason = "The --spill row of the default backend moved from the expected refusal to the expected answer. The forced compiled backends are checked as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_union::verify_storage"
+change = { weakened = "78e787b40b1c9d10350acc27938a3d426e06eb761cb38b72b1c29a004cb3953a" }
+protected_by = ["warpspec/soundness_audit::lazy_union::view_refuses_enumerating_unflat_state_variable"]
+reason = "The storage modes of the default backend must now answer. Only a forced compiled backend and --compact under a VIEW are still expected to stop"
