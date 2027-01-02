@@ -1316,3 +1316,41 @@ fn listing_sets_larger_than_u64_raises_max_set_size_when_tlc_grows_a_vector() {
         "expected maxSetSize under Math, got {err_math:?}"
     );
 }
+
+/// TLC stores no state holding a set whose size it cannot count in 32 bits, or an infinite one,
+/// under either integer policy and wherever the value holds it
+#[test]
+fn a_value_holding_a_set_tlc_cannot_size_is_never_stored() {
+    use super::size::holds_unsized;
+
+    let lazy = |l| Value::Lazy(LazySet::new(l));
+    let subset = |n| lazy(Lazy::Subset(interval(1, n)));
+    let in_a_tuple = |v: Value| Value::tuple(Items::small(vec![Value::Int(0), v]));
+    let in_a_record = |v: Value| {
+        let names = Interner::default();
+        Value::rec(vec![(names.atom("a"), v)], B).unwrap()
+    };
+    let max = i64::from(i32::MAX);
+    let math = Budget::outside_eval(warpspec_sema::IntegerPolicy::Math);
+    for budget in [B, math] {
+        for unsized_set in [
+            subset(31),
+            subset(32),
+            subset(64),
+            lazy(Lazy::Subset(subset(31))),
+            interval(0, max),
+            lazy(Lazy::Nat),
+            lazy(Lazy::Int),
+            lazy(Lazy::Strings),
+            lazy(Lazy::Seq(interval(1, 2))),
+        ] {
+            assert!(holds_unsized(&unsized_set, budget), "{unsized_set:?}");
+            assert!(holds_unsized(&in_a_tuple(unsized_set.clone()), budget));
+            assert!(holds_unsized(&in_a_record(unsized_set), budget));
+        }
+        for listed in [subset(30), interval(1, max), square(), Value::Int(7)] {
+            assert!(!holds_unsized(&listed, budget), "{listed:?}");
+            assert!(!holds_unsized(&in_a_tuple(listed), budget));
+        }
+    }
+}
