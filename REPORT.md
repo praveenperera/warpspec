@@ -51,13 +51,18 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | Know that an empty sequence has no key | applying a sequence that is always empty is TLC's error, whatever the sort of the entries it never has | `crates/gen/tests/recursion_ends.rs` `an_empty_sequence_has_no_key` |
 | Unfold a recursion less deep before giving up | a body that calls itself twice doubles at each level; a program over the limit is tried again with the depth the first call allows | `crates/gen/tests/recursion_ends.rs` `a_body_that_calls_itself_twice_is_unfolded_less_deep` |
 | Loop over the keys of any range or constant set | the body loop covers any integer range, listed integers and model values. A program over the limit uses it from 9 keys on | `crates/gen/tests/fixed_domains.rs` `a_heavy_body_is_compiled_once_for_keys_of_any_kind`, `a_heavy_stored_function_keeps_its_entries` |
+| Write entries out where a loop is declined | the loop keeps less of each entry than a copy per key. A program with such a loop that is declined for a reason other than its size is tried again with the entries written out, so the loop costs no answer | `crates/gen/tests/fixed_domains.rs` `a_use_the_loop_does_not_serve_has_its_entries_written_out` |
+| Expect an answer for a definition read twice | test only, see below | `crates/gen/tests/pipeline_entries.rs` |
+| Compare the very program a package was made of | tests only: the parity harness specialized again by itself, without the retries, and could compare another program than the package holds | every user of `crates/gen/tests/support/parity.rs` |
 | Check the recursive and branching models on the JIT | test only: LeastCircularSubstring Small and BufferedRandomAccessFile | `tests/corpus_gap.rs` `recursion_and_branches_compile_within_the_limit` |
 
 `crates/gen/tests/maps.rs`: `MapZSeq` and `MapZSeqTrace` were expected to be refused for possible repeats. They now compile and agree with the interpreter and with TLC (547 / 667 depth 5; exit 12 `Bad`, 277 / 280). The assertion got stricter, from "declines" to "compiles".
 
 `crates/gen/tests/step_parity_planted_faults.rs`: the fault `NarrowMask` was planted in the mask an unchanged variable was copied through. That copy no longer exists. The same fault (the unchanged `y` loses its high bit) is now planted in the mask that clears `x` beside it, as `WideClear`. The comparison must name the same state, action, variable and values as before.
 
-The three commits before the last one repair losses of this branch's own earlier commits. An adversarial comparison of about 800 small specs with TLC found them: no wrong answer, but three specs the base answered stopped. Each is now a test that was seen failing without its fix.
+Two rounds of adversarial comparison with TLC, about 1,600 small specs, found no wrong answer. They found four specs the base answered and this branch's own earlier commits stopped on. The commits "Test a key of a long sequence by its length", "Know that an empty sequence has no key", "Unfold a recursion less deep before giving up" and "Write entries out where a loop is declined" repair them. Each is now a test, and each was seen failing before its fix.
+
+`crates/gen/tests/pipeline_entries.rs` `repeated_lazy_operands_are_bounded_before_lowering` expected the limit to stop `A1 == A0 + A0` doubled 20 times. A definition read twice is now walked once, so it answers as TLC does (2 / 3), and the test expects that. The limit is checked with calls whose arguments differ, which still multiply.
 
 # Tests of v0.4.0 without a full replacement (`corpus-budget.tsv`)
 
@@ -110,3 +115,14 @@ Conflicts and what I did with each:
 - `tests/check.rs` `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails. The binary built from the base stops on `RuntimeTupleModelKey` in the same way, automatic and forced.
 
 `results/release-inventory.json` needs nothing: it lists the `cross_product` and `soundness_audit` tests, and I added none there.
+
+# Found beside the task: v0.4.0 answered, the base and this branch stop (forced JIT only)
+
+Automatic selection answers the five of these that were tried. I repaired none of them.
+
+- Recursion over two arguments where one is known at compile time and the other is not, such as `F(a, b) == IF a <= 0 THEN b ELSE IF b <= 0 THEN F(a - 1, 1) ELSE (1 + F(a, b \div 2)) % 5` with `F(2, n % 3)`: "recursion deeper than compiled limit". 14 of 50 random two-argument recursions stop this way.
+- A sequence made longer than 64 entries by `\o` or `Append`: `encoding_overflow`.
+- `Cardinality(DOMAIN Tail(s))` with more than 64 entries, and functions over more than 64 keys that do not start at 1: "a function over more than 64 values of one kind". `cloud/jit-representation` changes that storage.
+- `[h EXCEPT ![n + 1] = @ + 1][n + 1]` with a `LET` function `h` of 70 keys: "unsupported construct".
+- An integer wider than its register at a key TLC never evaluates.
+- A definition that calls itself by 20 levels of two calls with different arguments: 250,000 nodes (v0.4.0: 9 s, 2.1 GB).
