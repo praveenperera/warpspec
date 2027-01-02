@@ -46,31 +46,12 @@ pub(crate) struct Gen {
     /// Extra module search directory, repeatable
     #[arg(long = "lib", value_parser = crate::request::library_dir)]
     pub libs: Vec<PathBuf>,
-    /// Width of open-ended integers
-    #[arg(long,value_parser=clap::value_parser!(u32).range(1..=32))]
-    pub int_bits: Option<u32>,
-    /// Use TLC integer bounds and overflow checks
-    #[arg(long, conflicts_with = "int_bits")]
-    pub tlc_ints: bool,
-    /// Words per unbounded sequence
-    #[arg(long,value_parser=clap::value_parser!(u32).range(1..=16))]
-    pub seq_words: Option<u32>,
-    /// Capacity of unbounded sparse sets
-    #[arg(long,value_parser=clap::value_parser!(u32).range(1..=64))]
-    pub set_cap: Option<u32>,
+    #[command(flatten)]
+    pub limits: crate::request::limits::Limits,
     /// Skip liveness, initial-state and [][A]_v PROPERTY checks (retaining only []P invariants)
     #[arg(long)]
     pub skip_liveness: bool,
     /// Cache directory for compiled code
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
-    /// Maximum Rust output size in MiB, zero for no limit
-    #[arg(long)]
-    pub max_code_mb: Option<u64>,
-    /// Limit the number of lowered temporaries, zero for no limit
-    #[arg(long)]
-    pub max_temps: Option<u64>,
-    /// Reserve one extra element in sequences capped by a constraint
-    #[arg(long)]
-    pub seq_cap_room: bool,
 }

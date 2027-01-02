@@ -130,6 +130,31 @@ Next == x = 0 /\ \E i \in 1..1200 : x' = i
     );
 }
 
+/// `gen` takes the limits `check` takes, with the same bounds and defaults
+#[test]
+fn gen_stops_at_the_limits_of_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.rs");
+    let spec = "tests/specs/WidenCount.tla";
+    let gen_with = |args: &[&str]| {
+        let cfg = "tests/specs/WidenCount.cfg";
+        let out = run(&[&["gen", spec, cfg, model.to_str().unwrap()], args].concat());
+        let said = String::from_utf8(out.stderr).unwrap();
+        let wrote = std::fs::remove_file(&model).is_ok();
+        (out.status.code(), wrote, said)
+    };
+    for flag in ["--max-code-mb", "--max-temps"] {
+        let (code, wrote, said) = gen_with(&[flag, "0"]);
+        assert_eq!((code, wrote), (Some(0), true), "{flag}: {said}");
+    }
+    let (code, wrote, said) = gen_with(&["--max-temps", "1"]);
+    assert_eq!((code, wrote), (Some(1), false), "{said}");
+    // one past the MiB count whose bytes fit 64 bits
+    let (code, wrote, said) = gen_with(&["--max-code-mb", "17592186044416"]);
+    assert_eq!((code, wrote), (Some(1), false), "{said}");
+    assert!(said.contains("--max-code-mb"), "{said}");
+}
+
 /// The generated model of a fold over SUBSET takes one stage per member, not one per subset
 #[test]
 fn a_fold_over_subset_generates_a_bounded_model() {

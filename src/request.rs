@@ -1,6 +1,6 @@
 //! Resolve CLI and environment choices before loading a specification
 pub(crate) mod dumps;
-mod limits;
+pub(crate) mod limits;
 pub(crate) mod settings;
 use crate::{pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
