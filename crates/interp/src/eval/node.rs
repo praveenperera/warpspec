@@ -552,31 +552,29 @@ impl<'p> Machine<'p> {
             // TLC's undefined-identifier error and constant-only ENABLED folds cleanly), or
             // the initial state as far as Init has assigned it, where a variable not yet
             // assigned is TLC's undefined-identifier error
-            ExprKind::Enabled(a) => match cx.cur {
-                St::Full(_) | St::None => {
-                    let base = if cx.primed {
-                        self.next_state_level()
-                    } else {
-                        self.level()
-                    };
-                    self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
-                        .map(Value::Bool)
-                }
-                // a successor checked where the enumeration holds it, an ENABLED's witness or
-                // the initial state being built; never a witness that holds variables an
-                // instance's ENABLED primes apart past the state's own, which the action
-                // would read in place of the expressions they stand for
-                St::Partial(p) if p.len() == self.prog.hir.vars.len() => {
-                    let base = if cx.primed {
-                        self.next_state_level()
-                    } else {
-                        self.level()
-                    };
-                    self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
-                        .map(Value::Bool)
-                }
-                St::Partial(_) => Err(Fault::unsupported("ENABLED outside a state")),
-            },
+            ExprKind::Enabled(a) => {
+                let cur = match cx.cur {
+                    St::Full(_) | St::None => cx.cur,
+                    // a successor checked where the enumeration holds it, an ENABLED's witness,
+                    // the state between two composed actions or the initial state being built.
+                    // Never one that assigns a variable an instance's ENABLED primes apart,
+                    // held past the state's own, which the action would read in place of the
+                    // expression it stands for
+                    St::Partial(p) => match p.split_at_checked(self.prog.hir.vars.len()) {
+                        Some((own, apart)) if apart.iter().all(Option::is_none) => St::Partial(own),
+                        Some(_) | None => {
+                            return Err(Fault::unsupported("ENABLED outside a state"));
+                        }
+                    },
+                };
+                let base = if cx.primed {
+                    self.next_state_level()
+                } else {
+                    self.level()
+                };
+                self.with_levels(base, Some(1), || self.enabled(a, env, cur))
+                    .map(Value::Bool)
+            }
             ExprKind::Temporal(t, _) => Err(Fault::eval(temporal_formula_error(*t))),
         }
     }
