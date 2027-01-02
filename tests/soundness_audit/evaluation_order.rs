@@ -982,7 +982,15 @@ crate::support::case_tests! {
     nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 75, Decline::Incomparable),
 }
 
-fn community_argument((module, expr, exit, declined): (&str, &str, i32, Decline)) {
+fn community_declined((module, expr, exit, declined): (&str, &str, i32, Decline)) {
+    community(module, expr, exit, Some(declined));
+}
+
+fn community_answered((module, expr, exit): (&str, &str, i32)) {
+    community(module, expr, exit, None);
+}
+
+fn community(module: &str, expr: &str, exit: i32, declined: Option<Decline>) {
     let tla = format!(
         "---- MODULE M ----
 EXTENDS Integers, TLC, {module}
@@ -995,8 +1003,8 @@ Next == x' = {expr}
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
-            if forces_compiled(backend) {
-                assert_declined(&mode, code, &v, declined);
+            if let Some(why) = declined.filter(|_| forces_compiled(backend)) {
+                assert_declined(&mode, code, &v, why);
                 continue;
             }
             assert_eq!(code, Some(exit), "{mode}: {v}");
@@ -1017,15 +1025,19 @@ Next == x' = {expr}
 }
 
 crate::support::case_tests! {
-    community_diagnostics, community_argument;
-    select => ("SequencesExt", "SelectInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75, Decline::UnnamedJavaMethod),
-    select_last => ("SequencesExt", "SelectLastInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75, Decline::UnnamedJavaMethod),
-    range => ("SequencesExt", "SelectInSubSeq(<<1>>, 2, 2, LAMBDA a: TRUE)", 255, Decline::UnnamedJavaMethod),
-    first => ("SequencesExt", "IF SelectInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 1 THEN 1 ELSE 0", 0, Decline::UnnamedJavaMethod),
-    last => ("SequencesExt", "IF SelectLastInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 3 THEN 1 ELSE 0", 0, Decline::UnnamedJavaMethod),
-    empty => ("SequencesExt", "IF SelectInSubSeq(<<>>,2,1,LAMBDA k: k=2) = 0 THEN 1 ELSE 0", 0, Decline::UnnamedJavaMethod),
+    community_diagnostics, community_declined;
+    select => ("SequencesExt", "SelectInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75, Decline::InfiniteSet),
+    select_last => ("SequencesExt", "SelectLastInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75, Decline::InfiniteSet),
     count => ("BagsExt", "FoldBag(+, 0, 1 :> UNION {Nat})", 75, Decline::InfiniteSet),
     key => ("BagsExt", "FoldBag(+, 0, (UNION {Nat}) :> FALSE)", 75, Decline::InfiniteSet),
+}
+
+crate::support::case_tests! {
+    community_selections, community_answered;
+    range => ("SequencesExt", "SelectInSubSeq(<<1>>, 2, 2, LAMBDA a: TRUE)", 255),
+    first => ("SequencesExt", "IF SelectInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 1 THEN 1 ELSE 0", 0),
+    last => ("SequencesExt", "IF SelectLastInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 3 THEN 1 ELSE 0", 0),
+    empty => ("SequencesExt", "IF SelectInSubSeq(<<>>,2,1,LAMBDA k: k=2) = 0 THEN 1 ELSE 0", 0),
 }
 
 crate::support::case_tests! {
@@ -1061,7 +1073,7 @@ crate::support::case_tests! {
     copies => ("CopiesIn(1, <<FALSE, {1, TRUE}>>)", 75, Decline::JavaMethod("Bags!CopiesIn")),
     sum => ("(1 :> FALSE @@ 2 :> {1, TRUE}) (+) EmptyBag", 75, Decline::Incomparable),
     difference => (r"{1, TRUE} \ominus EmptyBag", 75, Decline::Incomparable),
-    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75, Decline::Incomparable),
     cardinality => ("Cardinality(<<{1, TRUE}>>)", 75, Decline::Incomparable),
     permutations => ("Permutations(<<{1, TRUE}>>)", 75, Decline::Incomparable),
     first_count => ("BagCardinality(<<{1, TRUE}, 2147483647, 1>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
@@ -1183,7 +1195,7 @@ crate::support::case_tests! {
     end => ("SubSeq(<<1>>, 1, UNION {Nat})", 75, Decline::InfiniteSet),
     sequence_first => ("SubSeq(UNION {Nat}, TRUE, 1)", 75, Decline::InfiniteSet),
     unlisted => ("Len(UNION {Nat})", 75, Decline::InfiniteSet),
-    sort => ("SortSeq(UNION {Nat}, <)", 75, Decline::UnnamedJavaMethod),
+    sort => ("SortSeq(UNION {Nat}, <)", 75, Decline::InfiniteSet),
     select => ("SelectSeq(0 :> UNION {Nat}, LAMBDA a: TRUE)", 75, Decline::InfiniteSet),
     concat_left => (r"(0 :> UNION {Nat}) \o <<1>>", 75, Decline::InfiniteSet),
     concat_right => (r"<<1>> \o (0 :> UNION {Nat})", 75, Decline::InfiniteSet),
@@ -1212,12 +1224,12 @@ crate::support::case_tests! {
     // Neg reverses the sorted order, but TLC still visits keys -1, -2, -3
     overflow_before_cast => ("BagOfAll(Zero, BagOfAll(Neg, <<2147483647, 1, FALSE>>))", 1),
     cast_before_overflow => ("BagOfAll(Zero, BagOfAll(Neg, <<FALSE, 1, 2147483647>>))", 1),
-    tuple_cast => ("BagOfAll(Zero, <<FALSE, 1, 2147483647>>)", 75, Decline::JavaMethod("Bags!BagOfAll")),
-    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    tuple_cast => ("BagOfAll(Zero, <<FALSE, 1, 2147483647>>)", 75),
+    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
+    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
+    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
     runtime_wrap => (r"IF ((1 :> (-2147483647 - 1 + x)) \sqsubseteq (1 :> 1)) THEN x ELSE 1", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0),
     subset_wrap => (r"IF ((1 :> (-2147483647 - 1)) \sqsubseteq (1 :> 1)) THEN 0 ELSE 1", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
     subset_wrap_negative => (r"IF ((1 :> 2147483647) \sqsubseteq (1 :> -1)) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
     difference_wrap => (r"IF ((1 :> (-2147483647 - 1)) \ominus (1 :> 1)) = (1 :> 2147483647) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
@@ -1240,13 +1252,13 @@ crate::support::case_tests! {
     nested_separate => ("Cardinality(IF x = 0 THEN {{x}} ELSE {{TRUE}})", 0),
     union_empty => ("IF BagUnion({EmptyBag, (1 :> FALSE)}) = <<FALSE>> THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagUnion")),
     union_disjoint => ("IF BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>> THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagUnion")),
-    image_copy => ("IF BagOfAll(Id, (1 :> FALSE)) = <<FALSE>> THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagOfAll")),
-    image_sum => ("IF BagOfAll(Zero, <<1, 2>>) = (0 :> 3) THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagOfAll")),
-    image_signed => ("IF BagOfAll(Zero, <<-1, 0>>) = (0 :> -1) THEN 1 ELSE 0", 0, Decline::JavaMethod("Bags!BagOfAll")),
+    image_copy => ("IF BagOfAll(Id, (1 :> FALSE)) = <<FALSE>> THEN 1 ELSE 0", 0),
+    image_sum => ("IF BagOfAll(Zero, <<1, 2>>) = (0 :> 3) THEN 1 ELSE 0", 0),
+    image_signed => ("IF BagOfAll(Zero, <<-1, 0>>) = (0 :> -1) THEN 1 ELSE 0", 0),
     union_sort => ("BagUnion({(1 :> FALSE), (1 :> 1)})", 75, Decline::JavaMethod("Bags!BagUnion")),
     union_cast => ("BagUnion({(1 :> FALSE), (1 :> TRUE)})", 75, Decline::JavaMethod("Bags!BagUnion")),
-    image_cast => ("BagOfAll(Zero, <<FALSE, 1>>)", 75, Decline::JavaMethod("Bags!BagOfAll")),
-    literal_image => ("BagOfAll(LAMBDA k: 0, <<FALSE, 1>>)", 255, Decline::JavaMethod("Bags!BagOfAll")),
+    image_cast => ("BagOfAll(Zero, <<FALSE, 1>>)", 75),
+    literal_image => ("BagOfAll(LAMBDA k: 0, <<FALSE, 1>>)", 255),
     cardinality_tagged => ("Cardinality(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})", 75, Decline::SetOrder),
     cardinality_range => ("Cardinality(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75, Decline::RuntimeSort),
     cardinality_separate => ("Cardinality(IF x = 0 THEN {x} ELSE {TRUE})", 0),
@@ -1276,9 +1288,9 @@ crate::support::case_tests! {
     total_count => ("BagCardinality(1 :> UNION {Nat})", 75, Decline::JavaMethod("Bags!BagCardinality")),
     difference => (r"(UNION {Nat}) \ominus EmptyBag", 75, Decline::InfiniteSet),
     difference_right => (r"EmptyBag \ominus (UNION {Nat})", 75, Decline::InfiniteSet),
-    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    image => ("BagOfAll(Identity, UNION {Nat})", 75, Decline::JavaMethod("Bags!BagOfAll")),
+    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75, Decline::InfiniteSet),
+    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75, Decline::InfiniteSet),
+    image => ("BagOfAll(Identity, UNION {Nat})", 75, Decline::InfiniteSet),
     register => ("TLCSet(UNION {Nat}, TRUE)", 75, Decline::InfiniteSet),
     model_value => ("TLCModelValue(UNION {Nat})", 75, Decline::JavaMethod("TLCExt!TLCModelValue")),
     to_trace => ("ToTrace(UNION {Nat})", 75, Decline::JavaMethod("TLCExt!ToTrace")),
@@ -1317,9 +1329,9 @@ crate::support::case_tests! {
     bag_to_set => ("BagToSet(1)", 255),
     set_to_bag => ("SetToBag(Nat)", 255, Decline::InfiniteSet),
     bag_difference => (r"EmptyBag \ominus 1", 255, Decline::UncertainBagCount),
-    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    bag_of_all => ("BagOfAll(Identity, 1)", 255, Decline::JavaMethod("Bags!BagOfAll")),
+    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255),
+    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75),
+    bag_of_all => ("BagOfAll(Identity, 1)", 255),
     model_value => ("TLCModelValue(1)", 255, Decline::JavaMethod("TLCExt!TLCModelValue")),
     to_trace => ("ToTrace(1)", 255, Decline::JavaMethod("TLCExt!ToTrace")),
     register_key => ("TLCSet(TRUE, 0)", 255, Decline::Generation("a register key that is neither an integer nor a string")),

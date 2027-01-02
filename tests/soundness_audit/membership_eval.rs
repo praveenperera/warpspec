@@ -52,7 +52,9 @@ fn membership_errors_as_tlc_does() {
         initial_error(inv, &spec(inv), CFG, Decline::Incomparable);
     }
     let inv = "<<Seq({1})>> \\notin {<<Seq({TRUE})>>}";
-    initial_error(inv, &spec(inv), CFG, Decline::InfiniteSet);
+    let trace = [json!({"x":"0"})];
+    let answer = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    assert_answered(inv, &spec(inv), CFG, &answer);
     for inv in [
         // a typed model value against a set of numbers or strings
         "a_A \\notin Nat",
