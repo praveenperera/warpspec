@@ -154,7 +154,8 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 | `context_matrix` | one failure, fixed: 7 cells that were expected to stop now give the reference's answer, so I took them off the list |
 | `layout_register_forms`, `perf_*`, `pipeline_analysis` | pass. `pipeline_analysis` had run out of memory; see `c0caff327` |
 | `warpspec-gen` at `4cd729ee0`: lib, `maps`, `pipeline_parity`, `pipeline_analysis`, `pipeline_values`, `pipeline_specialize` | pass, one failure fixed in `71e4343ee` |
-| `warpspec-gen`, all 42 test binaries, at `08abe0b63` | **running** |
+| `warpspec-gen` at `08abe0b63`, 42 test binaries | 21 pass: lib (85), `maps`, every `pipeline_*` but `pipeline_e2e` (18 pass one commit earlier), `corpus_coverage`, `hostile_text`, `io_replay`, `jit_perf_parity`, `layout_register_forms`, `let_provenance`. `perf_builtins` did not end in 20 minutes. The rest is **running** |
+| Sweep over the 1,655 specs of the checkout at `08abe0b63` | nothing lost against the sweep at `4cd729ee0`; `SearchOrder`, `UnionGuardedBesideBitset` and `SparseBitsetUnion` answer again |
 | clippy for `warpspec-gen`, all targets, at `08abe0b63` | clean |
 | Root suites, each stopped after 10 minutes | pass: `function_domain_error_parity`, `seq_errors`, `compiled_stop`, `invariant_startup`, `applied_actions`, `action_plan_parity`, `instance`, `shape_union_soundness`, `claim_decode_and_view_replay`, `composite_lazy_eq_parity`, `baseline_wide_quant_lowering`, `pre_freeze_soundness`, `dispatch_soundness`, `codegen_budget`, `widen` |
 | Root suites that build with `rustc` and did not end in 10 minutes | `eval_errors`, `v050_boundary_parity`, `varying_maps`, `compiled_admission`, `trap_reasons`, `applied_values`, `alias`, `view_identity`, `symmetry_generated`, `bag_bounds_parity`, `dispatch_faults`. No test in them had failed by then |
