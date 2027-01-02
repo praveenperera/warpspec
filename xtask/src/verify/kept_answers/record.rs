@@ -445,16 +445,19 @@ impl Row {
         Ok(())
     }
 
-    /// The modes of `scope` in which the row has an answer, or a stop, to hold a build to. In the
-    /// others neither TLC nor the baseline finished
+    /// The modes of `scope` in which the row has an answer, or a stop, to hold a build to. It has
+    /// none where TLC did not finish, as on a search `-continue` never ends: what the baseline gave
+    /// there is not known to be right
     pub fn modes(&self, scope: Scope) -> impl Iterator<Item = Mode> {
-        scope.modes().iter().copied().filter(|&mode| {
-            let no_answer = match self.tlc.get(mode.search()) {
-                Tlc::NoAnswer { .. } | Tlc::NotCaptured(_) => true,
-                Tlc::Answered(_) | Tlc::Walks(_) => false,
-            };
-            !(no_answer && matches!(self.was.get(mode), Was::NotCaptured(_)))
-        })
+        scope
+            .modes()
+            .iter()
+            .copied()
+            .filter(|&mode| match self.tlc.get(mode.search()) {
+                Tlc::NotCaptured(_) => false,
+                Tlc::NoAnswer { .. } => !matches!(self.was.get(mode), Was::NotCaptured(_)),
+                Tlc::Answered(_) | Tlc::Walks(_) => true,
+            })
     }
 
     /// Where a run of the baseline release departs from what the row says it did

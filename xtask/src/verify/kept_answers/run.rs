@@ -92,6 +92,12 @@ pub(super) fn without_dir(output: &str, dir: &Path) -> String {
     output.replace(&format!("{}/", dir.display()), "")
 }
 
+/// Makes Linux end this process's runs, the largest first, before anything else on the machine
+pub(super) fn end_first_when_memory_runs_out() {
+    // elsewhere there is no such file, and a run is ended at its time limit
+    let _ = fs::write("/proc/self/oom_score_adj", "1000");
+}
+
 /// Makes `cmd` run in `dir`, without a GPU or the caller's WarpSpec settings
 pub(super) fn hermetic(cmd: &mut Command, dir: &Path) {
     for (key, _) in std::env::vars_os() {

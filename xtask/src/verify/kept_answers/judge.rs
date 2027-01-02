@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::allowed::{Entry, Ground};
 use super::answer::{Answer, Aspect, Fallback, Limit, Part, Run};
 use super::differences::{Differences, Known};
+use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
 use super::record::{CaseId, Mode, Record, Row, Scope, Tlc, Was};
 use crate::verify::expected::TlcBug;
@@ -30,6 +31,7 @@ pub(super) struct Evidence {
 pub(super) struct Reviewed<'a> {
     pub stops: &'a [Entry],
     pub differences: &'a Differences,
+    pub open: &'a OpenLosses,
 }
 
 /// One case's run in each mode of the check's scope
@@ -41,6 +43,8 @@ pub(super) struct Judgement {
     pub failures: Vec<Failure>,
     /// What is not TLC's answer and does not fail
     pub excused: Vec<Excused>,
+    /// How many lost answers `open-losses.toml` has, which fail no check but a release's
+    pub open: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +80,16 @@ pub(super) enum Failure {
         case: CaseId,
         part: Part,
     },
+    /// An answer `open-losses.toml` has is not lost
+    OpenLossGone(Cell),
+    /// An answer `open-losses.toml` has is lost in another way
+    OpenLossChanged {
+        cell: Cell,
+        was: Gives,
+        now: Gives,
+    },
+    /// A release with this many entries in `open-losses.toml`
+    OpenLosses(usize),
 }
 
 /// What is wrong with one mode's run
@@ -118,11 +132,29 @@ pub(super) enum Excuse {
     BaselineWrong,
     /// The baseline ran out of time or memory, so whether it had an answer is not known
     NotCaptured(Limit),
-    /// TLC ran out of time or memory too, as on a search `-continue` never ends
-    TlcCutOff(Limit),
     Allowed(Ground),
     /// No stop: TLC's verdict, with listed differences that the baseline had too
     Listed(Vec<Part>),
+}
+
+impl Failure {
+    /// Whether it is about the evidence and not about an answer
+    pub fn is_of_evidence(&self) -> bool {
+        match self {
+            Self::StaleCommit { .. }
+            | Self::OtherRecord
+            | Self::MissingCase(_)
+            | Self::MissingMode { .. }
+            | Self::UnknownCase(_) => true,
+            Self::Mode { .. }
+            | Self::Options { .. }
+            | Self::StaleDifference { .. }
+            | Self::Undocumented { .. }
+            | Self::OpenLossGone(_)
+            | Self::OpenLossChanged { .. }
+            | Self::OpenLosses(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for Failure {
@@ -145,6 +177,18 @@ impl fmt::Display for Failure {
             Self::Undocumented { case, part } => write!(
                 f,
                 "UNDOCUMENTED {case}: {part} is not TLC's, and docs/tlc-compatibility.md does not say so"
+            ),
+            Self::OpenLossGone(cell) => write!(
+                f,
+                "STALE {cell}: not lost any more; remove it from open-losses.toml"
+            ),
+            Self::OpenLossChanged { cell, was, now } => write!(
+                f,
+                "STALE {cell}: open-losses.toml says {was}, and the build gives {now}"
+            ),
+            Self::OpenLosses(count) => write!(
+                f,
+                "OPEN open-losses.toml: a release keeps every answer, and {count} are lost"
             ),
         }
     }
@@ -198,10 +242,7 @@ impl fmt::Display for Excused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match &self.why {
             Excuse::Listed(_) => "DIFFERS",
-            Excuse::BaselineWrong
-            | Excuse::NotCaptured(_)
-            | Excuse::TlcCutOff(_)
-            | Excuse::Allowed(_) => "EXCUSED",
+            Excuse::BaselineWrong | Excuse::NotCaptured(_) | Excuse::Allowed(_) => "EXCUSED",
         };
         write!(f, "{label} {} {}: ", self.case, self.mode)?;
         match &self.why {
@@ -210,7 +251,6 @@ impl fmt::Display for Excused {
             Excuse::NotCaptured(limit) => {
                 write!(f, "no answer, where the baseline ran out of {limit}")
             }
-            Excuse::TlcCutOff(limit) => write!(f, "no answer, where TLC ran out of {limit} too"),
             Excuse::Allowed(ground) => {
                 let (document, _) = ground.rule();
                 write!(f, "an allowed stop ({ground}; {document})")
@@ -247,7 +287,7 @@ pub(super) fn judge(
     if let Some(stale) = stale {
         return Judgement {
             failures: vec![stale],
-            excused: Vec::new(),
+            ..Judgement::default()
         };
     }
     let rows: BTreeMap<_, _> = shard.of(record).map(|row| (&row.case.id, row)).collect();
@@ -303,6 +343,21 @@ pub(super) fn judge(
             .filter(|id| !lists.contains_key(id))
             .map(|id| Failure::UnknownCase(id.clone())),
     );
+    match scope {
+        Scope::Engines | Scope::Full => {
+            let ran = |cell: &Cell| match cell {
+                Cell::Case(case, mode) => {
+                    (evidence.runs.get(case)).is_some_and(|runs| runs.contains_key(mode))
+                }
+                Cell::Options(list) => evidence.options.contains_key(list),
+            };
+            judgement.open = reviewed.open.settle(&mut judgement.failures, ran);
+        }
+        Scope::Release if reviewed.open.len() > 0 => {
+            (judgement.failures).push(Failure::OpenLosses(reviewed.open.len()));
+        }
+        Scope::Release => {}
+    }
     judgement
 }
 
@@ -464,10 +519,9 @@ impl<'a> Reference<'a> {
 fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Finding {
     let reference = Reference::of(row, mode);
     match run {
-        Run::CutOff(limit) => match (row.was.get(mode), row.tlc.get(mode.search())) {
-            (Was::NotCaptured(_), _) => Finding::Excused(Excuse::NotCaptured(*limit)),
-            (_, Tlc::NotCaptured(limit)) => Finding::Excused(Excuse::TlcCutOff(*limit)),
-            (Was::MatchedTlc(_) | Was::Answered { .. } | Was::Stopped { .. }, _) => {
+        Run::CutOff(limit) => match row.was.get(mode) {
+            Was::NotCaptured(_) => Finding::Excused(Excuse::NotCaptured(*limit)),
+            Was::MatchedTlc(_) | Was::Answered { .. } | Was::Stopped { .. } => {
                 Finding::Lost(Loss::CutOff(*limit))
             }
         },

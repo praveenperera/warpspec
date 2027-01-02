@@ -587,7 +587,8 @@ cargo xtask verify kept-answers check                # build this checkout and j
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
-cargo xtask verify kept-answers history --base REF   # no row changed without an entry
+cargo xtask verify kept-answers history --base REF   # no row changed, no open loss added without an entry
+cargo xtask verify kept-answers open-losses FILE...  # write the open losses from a full check's evidence
 ```
 
 Pull requests run every case with `--scope engines`, which has four modes: `interp`, `auto` with
@@ -601,8 +602,10 @@ all 24 modes, and a release `--scope release`, which also refuses undocumented d
 |---|---|
 | `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
+| `OPEN` | `--scope release` only: `open-losses.toml` has entries. The other scopes print how many they passed over |
 | `BROKEN` | The run ran out of time or memory, or wrote no readable report |
 | `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record. `STALE` also names an entry that no longer applies |
+| `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
 | `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
 | `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
 | `EXCUSED` | The build stops where v0.4.0's verdict was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
@@ -625,7 +628,8 @@ decide:
 - TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
   support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
 - After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.
-- Where TLC ran out of time or memory, as on a search `-continue` never ends, a build may too.
+- A search TLC did not finish, as where `-continue` never ends, is not run. The check prints how
+  many there are.
 - Where TLC names no invariant, no property or no totals, any that WarpSpec gives are accepted.
 - TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
   `docs/cli.md` says. That difference alone is not a failure.
@@ -646,6 +650,13 @@ while its ground does:
 | A documented TLC bug | Every engine | `docs/tlc-compatibility.md` lists the case |
 
 An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose.
+
+`results/kept-answers/open-losses.toml` lists the answers that are lost today. An entry has a case,
+its modes, what the build gives instead and a reason. An entry fails once its case answers again
+or gives something else, so the list only shrinks, and `history` refuses a new entry without an
+`[[open_loss]]` in `changes.toml`. A `WRONG` answer cannot be listed. With `--scope release` a
+list with any entry fails. `open-losses` writes the file from the evidence of every part of a
+`--scope full` check of one commit, and fails if anything else is wrong in it.
 
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
 with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails

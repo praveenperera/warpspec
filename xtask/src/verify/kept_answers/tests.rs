@@ -7,8 +7,9 @@ use super::answer::{
     self, Answer, Answering, Aspect, By, Fallback, Limit, Part, Run, of_report, of_tlc, of_tool_run,
 };
 use super::differences::Differences;
-use super::history::{self, Change, Rows};
+use super::history::{self, Change, OpenLoss, Rows};
 use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, judge};
+use super::open_losses::{self, OpenLosses};
 use super::options::{self, Ran};
 use super::record::{
     CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
@@ -182,6 +183,7 @@ fn judgement_with(record: &Record, evidence: &Evidence, entries: &[Entry]) -> Ju
         Reviewed {
             stops: entries,
             differences: &Differences::default(),
+            open: &OpenLosses::default(),
         },
     )
 }
@@ -345,6 +347,7 @@ fn only_a_wrong_baseline_verdict_excuses_a_stop() {
                 mode: Mode::Jit,
                 why: Excuse::BaselineWrong,
             }],
+            open: 0,
         }
     );
 }
@@ -988,6 +991,7 @@ fn differing(
     let reviewed = Reviewed {
         stops: &[],
         differences,
+        open: &OpenLosses::default(),
     };
     let digest = record.digest().unwrap();
     let scope = (scope, Shards::ALL);
@@ -1346,6 +1350,7 @@ fn the_engines_scope_judges_its_four_modes_and_names_the_rest() {
             Reviewed {
                 stops: &[],
                 differences: &Differences::default(),
+                open: &OpenLosses::default(),
             },
         )
         .failures
@@ -1408,7 +1413,7 @@ fn a_run_cut_short_is_not_captured_and_never_an_answer_or_a_stop() {
 }
 
 #[test]
-fn a_search_nobody_finished_is_not_run_and_one_only_the_baseline_did_not_is() {
+fn a_search_tlc_did_not_finish_is_not_run_and_one_only_the_baseline_did_not_is() {
     let mut record = record();
     *case(&mut record).was.get_mut(Mode::JitContinue) = Was::NotCaptured(Limit::Time);
     let cut = kept_but(&record, Mode::JitContinue, Run::CutOff(Limit::Time));
@@ -1424,11 +1429,12 @@ fn a_search_nobody_finished_is_not_run_and_one_only_the_baseline_did_not_is() {
     );
 
     case(&mut record).tlc.r#continue = Tlc::NotCaptured(Limit::Time);
+    *case(&mut record).was.get_mut(Mode::JitContinue) = was(answer());
     let row = &record.rows[&id("Case")];
     let left_out: Vec<_> = (Mode::ALL.iter().copied())
         .filter(|mode| !row.modes(Scope::Full).any(|run| run == *mode))
         .collect();
-    assert_eq!(left_out, [Mode::JitContinue]);
+    assert_eq!(left_out, [Mode::AutoContinue, Mode::JitContinue]);
     let mut evidence = kept(&record);
     evidence
         .runs
@@ -1436,15 +1442,6 @@ fn a_search_nobody_finished_is_not_run_and_one_only_the_baseline_did_not_is() {
         .unwrap()
         .remove(&Mode::JitContinue);
     assert_eq!(judged(&record, &evidence), []);
-
-    *case(&mut record).was.get_mut(Mode::JitContinue) = was(answer());
-    let cut = kept_but(&record, Mode::JitContinue, Run::CutOff(Limit::Time));
-    let verdict = judgement(&record, &cut);
-    assert_eq!(verdict.failures, []);
-    assert_eq!(
-        verdict.excused[0].to_string(),
-        "EXCUSED Case jit-continue: no answer, where TLC ran out of time too"
-    );
 }
 
 #[test]
@@ -1454,4 +1451,183 @@ fn a_recorded_message_does_not_name_the_random_directory_of_its_run() {
         without_dir(said, Path::new("/tmp/.tmpAb12")),
         "no operator F (at M.tla:6:9), in /tmp/other/M.tla"
     );
+}
+
+/// A list with the JIT's stop on the case
+fn jit_stop_listed() -> OpenLosses {
+    let (text, others) = open_losses::write(with_jit(stop())).unwrap();
+    assert_eq!(others, []);
+    OpenLosses::parse(&text).unwrap()
+}
+
+/// The judgement where the JIT gives `run` and `open` is the list of open losses
+fn with_open(run: Run, open: &OpenLosses, scope: Scope) -> Judgement {
+    let record = record();
+    judge(
+        &record,
+        &record.digest().unwrap(),
+        (scope, Shards::ALL),
+        &commit('a'),
+        &kept_but(&record, Mode::Jit, run),
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open,
+        },
+    )
+}
+
+#[test]
+fn an_open_loss_passes_only_while_the_build_gives_what_the_list_says() {
+    let open = jit_stop_listed();
+    let checked = |run| with_open(run, &open, Scope::Engines);
+    let listed = checked(stop());
+    assert_eq!((listed.failures, listed.open), (vec![], 1));
+
+    let other_stop = Run::Stopped {
+        kind: "encoding_overflow".to_owned(),
+        message: "a value left its room".to_owned(),
+    };
+    let failures = checked(other_stop).failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].to_string(),
+        "STALE Case jit: open-losses.toml says stop generation:unsupported, and the build gives \
+         stop encoding_overflow"
+    );
+
+    let failures = checked(gave(answer())).failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].to_string(),
+        "STALE Case jit: not lost any more; remove it from open-losses.toml"
+    );
+
+    let mut wrong = answer();
+    wrong["counts"]["distinct"] = 4.into();
+    assert_eq!(
+        checked(gave(wrong)).failures,
+        jit(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
+    );
+    assert_eq!(
+        checked(Run::CutOff(Limit::Time)).failures,
+        jit(Loss::CutOff(Limit::Time))
+    );
+}
+
+#[test]
+fn a_loss_the_list_does_not_have_fails() {
+    let record = record();
+    let mut evidence = kept_but(&record, Mode::Jit, stop());
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    runs.insert(Mode::JitCompact, stop());
+    let failures = judge(
+        &record,
+        &record.digest().unwrap(),
+        (Scope::Full, Shards::ALL),
+        &commit('a'),
+        &evidence,
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open: &jit_stop_listed(),
+        },
+    )
+    .failures;
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0]
+            .to_string()
+            .starts_with("LOST Case jit-compact: "),
+        "{}",
+        failures[0]
+    );
+}
+
+#[test]
+fn a_release_accepts_no_open_loss() {
+    let judged = with_open(stop(), &jit_stop_listed(), Scope::Release);
+    let lines: Vec<_> = judged.failures.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        lines,
+        [
+            "LOST Case jit: the baseline answered, now stopped (generation:unsupported): \
+             unsupported effect",
+            "OPEN open-losses.toml: a release keeps every answer, and 1 are lost",
+        ]
+    );
+    let kept = with_open(gave(answer()), &OpenLosses::default(), Scope::Release);
+    assert_eq!(kept.failures, []);
+}
+
+#[test]
+fn only_a_lost_answer_can_be_written_as_an_open_loss() {
+    for wrong in [
+        Loss::NotTlcs(vec![Aspect::Part(Part::Prints)]),
+        Loss::NotTheBaselines(vec![Aspect::Exit]),
+        Loss::TlcsWrongAnswer(TlcBug::ViewLiveness),
+        Loss::CutOff(Limit::Memory),
+        Loss::NoReport("no JSON report".to_owned()),
+    ] {
+        let (text, others) = open_losses::write(jit(wrong.clone())).unwrap();
+        assert_eq!(others, jit(wrong));
+        assert_eq!(OpenLosses::parse(&text).unwrap(), OpenLosses::default());
+    }
+    let entry = |gives: &str| {
+        format!(
+            "[[loss]]\ncase = \"Case\"\nmodes = [\"jit\"]\ngives = {gives:?}\nreason = \"why\"\n"
+        )
+    };
+    assert!(OpenLosses::parse(&entry("stop generation:unsupported")).is_ok());
+    assert!(OpenLosses::parse(&entry("wrong counts")).is_err());
+    let twice = entry("stop a") + &entry("stop b");
+    assert!(
+        OpenLosses::parse(&twice).is_err(),
+        "one answer, two entries"
+    );
+
+    let lost = vec![
+        Failure::Mode {
+            case: id("Case"),
+            mode: Mode::AutoCompact,
+            why: Loss::NoLongerCompiled(Fallback {
+                kind: Some("declined".to_owned()),
+                reason: "\n  an effect\nand more".to_owned(),
+            }),
+        },
+        Failure::Options {
+            list: id("tlc-metadir"),
+            why: Loss::NotWritten(vec!["a.dot".to_owned(), "b.json".to_owned()]),
+        },
+    ];
+    let (text, _) = open_losses::write(lost.clone()).unwrap();
+    assert!(text.contains("gives = \"interpreter declined\"\nreason = \"an effect\""));
+    let mut failures = lost;
+    let taken = OpenLosses::parse(&text)
+        .unwrap()
+        .settle(&mut failures, |_| true);
+    assert_eq!((taken, failures), (2, vec![]));
+}
+
+#[test]
+fn an_open_loss_is_added_only_with_an_entry() {
+    let none = OpenLosses::default();
+    let open = jit_stop_listed();
+    let allow = |mode, reason: &str| OpenLoss {
+        case: id("Case"),
+        modes: [mode].into(),
+        reason: reason.to_owned(),
+    };
+    let added = vec!["ADDED Case jit to open-losses.toml".to_owned()];
+    assert_eq!(history::added(&none, &open, &[]), added);
+    for refused in [allow(Mode::JitCompact, "why"), allow(Mode::Jit, " ")] {
+        assert_eq!(history::added(&none, &open, &[refused]), added);
+    }
+    let allowed = allow(Mode::Jit, "a wrong answer became a stop");
+    assert_eq!(
+        history::added(&none, &open, &[allowed]),
+        Vec::<String>::new()
+    );
+    assert_eq!(history::added(&open, &open, &[]), Vec::<String>::new());
+    assert_eq!(history::added(&open, &none, &[]), Vec::<String>::new());
 }

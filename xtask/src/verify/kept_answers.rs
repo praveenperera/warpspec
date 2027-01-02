@@ -12,6 +12,7 @@ mod answer;
 mod differences;
 mod history;
 mod judge;
+mod open_losses;
 mod options;
 mod record;
 mod run;
@@ -31,6 +32,7 @@ use serde::Serialize;
 use self::answer::Run;
 use self::differences::Differences;
 use self::judge::{Evidence, Failure, Judgement, Loss, Runs, Shards};
+use self::open_losses::{Cell, OpenLosses};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
 use self::record::{Baseline, Case, CaseId, DIR, Panel, PerMode, Record, Row, Scope};
@@ -48,7 +50,11 @@ pub enum Command {
     Judge(JudgeArgs),
     /// Run the previous release and fail where it does not do what the record says
     Baseline(RunArgs),
-    /// Fail on a case that was removed or changed since another commit without an entry
+    /// Write open-losses.toml from the evidence `check` saved for every part of a build, and fail
+    /// on each failure that file cannot list
+    OpenLosses(OpenLossesArgs),
+    /// Fail on a case that was removed or changed, or an open loss that was added, since another
+    /// commit without an entry
     History {
         #[arg(long)]
         base: String,
@@ -95,6 +101,13 @@ pub struct JudgeArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct OpenLossesArgs {
+    /// Evidence of `--scope full`, which together has every part
+    #[arg(required = true)]
+    evidence: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub struct CaptureArgs {
     /// Write the row of this case or option list again; repeatable. Without it, only missing rows are written
     #[arg(long)]
@@ -116,12 +129,12 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
         Command::Judge(args) => {
             let record = Record::load(root)?;
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
-            let evidence = serde_json::from_slice(&fs::read(&args.evidence)?)
-                .wrap_err_with(|| format!("parsing {}", args.evidence.display()))?;
+            let evidence = read_evidence(&args.evidence)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
             report(root, &record, (args.scope, shard), &commit, &evidence)
         }
         Command::Baseline(args) => baseline(root, &args),
+        Command::OpenLosses(args) => open_losses(root, &args),
         Command::History { base } => history::check(root, &base),
         Command::Capture(args) => capture(root, &args).map(|()| true),
     }
@@ -139,6 +152,7 @@ fn evidence(
     bin: &Path,
     commit: &CommitSha,
 ) -> Result<Evidence> {
+    run::end_first_when_memory_runs_out();
     Ok(Evidence {
         commit: commit.clone(),
         record_sha256: record.digest()?,
@@ -213,6 +227,60 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
     )
 }
 
+fn read_evidence(path: &Path) -> Result<Evidence> {
+    serde_json::from_slice(&fs::read(path)?).wrap_err_with(|| format!("parsing {}", path.display()))
+}
+
+/// Writes `open-losses.toml` for the build the evidence is of
+fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
+    let record = Record::load(root)?;
+    let mut parts = (args.evidence.iter()).map(|path| read_evidence(path));
+    let mut evidence = parts.next().expect("clap requires one")?;
+    for part in parts {
+        let part = part?;
+        ensure!(
+            part.commit == evidence.commit && part.record_sha256 == evidence.record_sha256,
+            "the evidence is of several builds or records"
+        );
+        let cases = evidence.runs.len() + part.runs.len();
+        evidence.runs.extend(part.runs);
+        evidence.options.extend(part.options);
+        ensure!(evidence.runs.len() == cases, "two parts have the same case");
+    }
+    let differences = Differences::load(root)?;
+    let commit = evidence.commit.clone();
+    let Judgement { failures, .. } = judge::judge(
+        &record,
+        &record.digest()?,
+        (Scope::Full, Shards::ALL),
+        &commit,
+        &evidence,
+        judge::Reviewed {
+            stops: allowed::ENTRIES,
+            differences: &differences,
+            open: &OpenLosses::default(),
+        },
+    );
+    let incomplete = failures.iter().find(|failure| failure.is_of_evidence());
+    ensure!(
+        incomplete.is_none(),
+        "the evidence does not cover the record: {}",
+        incomplete.map(ToString::to_string).unwrap_or_default()
+    );
+    let (text, others) = open_losses::write(failures)?;
+    let path = open_losses::path(root);
+    fs::write(&path, &text).wrap_err_with(|| format!("writing {}", path.display()))?;
+    for failure in &others {
+        println!("{failure}");
+    }
+    println!(
+        "{commit}: {} open losses written, and {} failures no list may have",
+        OpenLosses::parse(&text)?.len(),
+        others.len()
+    );
+    Ok(others.is_empty())
+}
+
 fn report(
     root: &Path,
     record: &Record,
@@ -222,7 +290,17 @@ fn report(
 ) -> Result<bool> {
     let differences = Differences::load(root)?;
     differences.check(|id| record.rows.contains_key(id) || record.options.contains_key(id))?;
-    let Judgement { failures, excused } = judge::judge(
+    let open = OpenLosses::load(root)?;
+    open.check(|cell| match cell {
+        Cell::Case(case, mode) => (record.rows.get(case))
+            .is_some_and(|row| row.modes(Scope::Full).any(|has| has == *mode)),
+        Cell::Options(list) => record.options.contains_key(list),
+    })?;
+    let Judgement {
+        failures,
+        excused,
+        open: listed,
+    } = judge::judge(
         record,
         &record.digest()?,
         (scope, shard),
@@ -231,6 +309,7 @@ fn report(
         judge::Reviewed {
             stops: allowed::ENTRIES,
             differences: &differences,
+            open: &open,
         },
     );
     for excused in &excused {
@@ -240,13 +319,17 @@ fn report(
         println!("{failure}");
     }
     println!(
-        "{commit}: {} cases in {} modes and {} option lists, {} failures, {} listed above that lose nothing",
+        "{commit}: {} cases in {} modes and {} option lists, {} failures, {listed} open losses, {} listed above that lose nothing",
         evidence.runs.len(),
         scope.modes().len(),
         evidence.options.len(),
         failures.len(),
         excused.len()
     );
+    let unknown: usize = (shard.of(record))
+        .map(|row| scope.modes().len() - row.modes(scope).count())
+        .sum();
+    println!("not run: {unknown} searches that TLC or the previous release did not finish");
     let left_out: Vec<_> = scope.leaves_out().map(|mode| mode.to_string()).collect();
     if !left_out.is_empty() {
         println!("not run: {}", left_out.join(", "));
@@ -300,6 +383,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
         judge::Reviewed {
             stops: &[],
             differences: &none,
+            open: &OpenLosses::default(),
         },
     );
     for failure in &judged.failures {
@@ -322,7 +406,10 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
             | Failure::MissingMode { .. }
             | Failure::UnknownCase(_)
             | Failure::StaleDifference { .. }
-            | Failure::Undocumented { .. } => false,
+            | Failure::Undocumented { .. }
+            | Failure::OpenLossGone(_)
+            | Failure::OpenLossChanged { .. }
+            | Failure::OpenLosses(_) => false,
         };
         if !excused {
             kept = false;
