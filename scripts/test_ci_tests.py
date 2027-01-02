@@ -64,7 +64,7 @@ class WorkflowCommands(unittest.TestCase):
 
     HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
                 "emit_pr_plan", "quick_pr", "kani_matrix", "miri_plan", "build_linux_bins", "run",
-                "slice_plan", "run_slice", "slice_units", "script_tests")
+                "run_all", "slice_plan", "run_slice", "slice_units", "script_tests")
 
     def commands(self):
         for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
@@ -90,7 +90,7 @@ class WorkflowCommands(unittest.TestCase):
                         self.fail(f"{workflow}: {command}: {err.getvalue()}")
                 self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
                 seen.add(argv[0])
-        self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
+        self.assertLessEqual({"validate", "pr-plan", "run", "run-all", "affected-audit", "audit-summary",
                               "kani-matrix", "miri-plan", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice", "slice-units",
                               "script-tests"}, seen)
 
