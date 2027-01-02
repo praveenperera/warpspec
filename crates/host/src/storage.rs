@@ -1,6 +1,7 @@
 //! How much a search may keep, and where: its key representation, capacities, workers and
 //! spill files
 
+use warpspec_abi::fp::FpWidth;
 use warpspec_abi::wire::graph::GraphDetail;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -56,6 +57,16 @@ pub enum Table {
     Wide,
     /// Keep narrow keys in fixed-size buckets
     Compact(BucketCount),
+}
+
+impl Table {
+    /// The width of every key a run on this table tells states apart by
+    pub fn width(self) -> FpWidth {
+        match self {
+            Table::Wide => FpWidth::Wide,
+            Table::Automatic | Table::Exact | Table::Compact(_) => FpWidth::Narrow,
+        }
+    }
 }
 
 /// Resource limits for a single ordered search, independent of its verdict request

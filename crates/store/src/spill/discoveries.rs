@@ -305,13 +305,13 @@ fn gallop_entries(entries: &[Entry], from: usize, target: Fp128) -> usize {
 /// First index at or after `from` with word-triple key >= `target`
 fn gallop_words(entries: &[[u64; WORDS]], from: usize, target: Fp128) -> usize {
     let (mut lo, mut hi, mut step) = (from, from, 1usize);
-    while hi < entries.len() && Fp128::from_words(entries[hi]) < target {
+    while hi < entries.len() && from_words(entries[hi]) < target {
         lo = hi + 1;
         hi = hi.saturating_add(step);
         step = step.saturating_mul(2);
     }
     let hi = hi.min(entries.len());
-    lo + entries[lo..hi].partition_point(|&e| Fp128::from_words(e) < target)
+    lo + entries[lo..hi].partition_point(|&e| from_words(e) < target)
 }
 
 /// First index at or after `from` with fence key > `target`
@@ -326,11 +326,9 @@ fn gallop_fence(fence: &[Fp128], from: usize, target: Fp128) -> usize {
     lo + fence[lo..hi].partition_point(|first| *first <= target)
 }
 
-impl Fp128 {
-    #[inline]
-    fn from_words(w: [u64; WORDS]) -> Self {
-        Self { lo: w[0], hi: w[1] }
-    }
+#[inline]
+fn from_words(w: [u64; WORDS]) -> Fp128 {
+    Fp128 { lo: w[0], hi: w[1] }
 }
 
 /// A run's entries in order

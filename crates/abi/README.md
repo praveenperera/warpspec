@@ -17,6 +17,7 @@ feature. Change a rule in its owner below, never in a consumer.
 | Who may make a check's external effects | `crates/abi/src/effect_gate.rs` | `EffectGate`, `can_reuse_speculative` |
 | What follows the end of a search | `crates/abi/src/finalization.rs` | `CheckEnd`, `finalizers_follow` |
 | Trace recovery | `crates/abi/src/trace_recovery.rs` | `plan_trace_recovery`, `decide_recovery` |
+| Width and keys of state fingerprints | `crates/abi/src/fp.rs` | `FpWidth::key`, `StateKey`, `FpKey` |
 | Contract fingerprint | `crates/abi/src/hash.rs` | `ABI_SCHEMA_HASH`, `derive_contract_hash` |
 
 `wire_tags!` in `crates/abi/src/lib.rs` writes the `as_wire` and `from_wire` pair

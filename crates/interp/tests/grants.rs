@@ -70,6 +70,7 @@ fn dumped<C: RunGrant + Send>(dir: &Dir, grant: C) -> Result<warpspec_interp::Re
             path: dir.dump(),
             shown: "states.dump".into(),
             format: DumpFormat::States,
+            width: warpspec_abi::fp::FpWidth::Narrow,
         }),
         ..Options::default()
     };

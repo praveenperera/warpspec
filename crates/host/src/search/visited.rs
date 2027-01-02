@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use color_eyre::eyre::{Report, Result, ensure, eyre};
 use warpspec_abi::CapacityKind;
+use warpspec_abi::fp::{FpWidth, StateKey};
 use warpspec_abi::wire::VisitedIndex;
 use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
 use warpspec_store::spill::{Config, DiscoveryRuns, Entry as Filed, FindScratch};
@@ -253,7 +254,7 @@ impl Visited {
     pub(crate) fn new<P: Spec>(policy: &Storage, numbering: Numbering) -> Result<Self> {
         let meta = P::meta();
         let spill = policy.index_spill();
-        if matches!(policy.table, Policy::Wide) {
+        if policy.table.width() == FpWidth::Wide {
             P::fp128_support()?;
         }
         let dense = if matches!(policy.table, Policy::Automatic) {
@@ -298,27 +299,31 @@ impl Visited {
             Some(cfg) => runs(cfg),
             None => Hashed::new(slots, numbering, hash).map(Store::Narrow),
         };
-        let narrow_key = if concrete { Keying::ConcreteNarrow } else { Keying::Narrow };
-        let wide_key = if concrete { Keying::ConcreteWide } else { Keying::Wide };
+        let hashed = match (policy.table.width(), concrete) {
+            (FpWidth::Narrow, false) => Keying::Narrow,
+            (FpWidth::Narrow, true) => Keying::ConcreteNarrow,
+            (FpWidth::Wide, false) => Keying::Wide,
+            (FpWidth::Wide, true) => Keying::ConcreteWide,
+        };
         let (keying, store) = match policy.table {
             Policy::Automatic if !concrete => match dense {
                 Some(key) => (Keying::Dense(key), Store::Bitmap { bits: AtomicBitmap::new(key), numbers: numbers()? }),
-                None => (narrow_key, narrow()?),
+                None => (hashed, narrow()?),
             },
-            Policy::Automatic | Policy::Exact => (narrow_key, narrow()?),
+            Policy::Automatic | Policy::Exact => (hashed, narrow()?),
             Policy::Wide => {
                 let store = match fits(24) {
                     Some(cfg) => runs(cfg)?,
                     None => Store::Wide(Hashed::new(slots, numbering, hash)?),
                 };
-                (wide_key, store)
+                (hashed, store)
             }
             Policy::Compact(n) => {
                 let store = match &spill {
                     Some(cfg) if crate::cset::Geo::new(n.get()).bytes() >= cfg.ram => runs(cfg)?,
                     _ => Store::Compact { set: CSet::from_buckets(n)?, numbers: numbers()? },
                 };
-                (narrow_key, store)
+                (hashed, store)
             }
         };
         let limit = policy.slots.map(|n| n.get());
@@ -375,9 +380,17 @@ impl Visited {
         self.row_start = start as u64;
     }
 
+    /// The width of the keys this set tells states apart by
+    pub(crate) fn width(&self) -> FpWidth {
+        match self.keying {
+            Keying::Wide | Keying::ConcreteWide => FpWidth::Wide,
+            Keying::Dense(_) | Keying::Narrow | Keying::ConcreteNarrow => FpWidth::Narrow,
+        }
+    }
+
     /// Whether keys are 128 bits wide
     pub(crate) fn wide(&self) -> bool {
-        matches!(self.keying, Keying::Wide | Keying::ConcreteWide)
+        self.width() == FpWidth::Wide
     }
 
     /// The key that tells `state` apart from the others
@@ -386,12 +399,12 @@ impl Visited {
         match self.keying {
             // the word itself beside its hash saves the bitmap inverting it
             Keying::Dense(_) => Fp128 { lo: DenseKey::fingerprint(state.as_ref()[0]), hi: state.as_ref()[0] },
-            Keying::Narrow => Fp128 { lo: P::fp(state).lo(), hi: 0 },
-            Keying::Wide => Wide::<P>::fp(state),
-            Keying::ConcreteNarrow => {
-                Fp128 { lo: crate::check_order::state_key::<u64>(&state.as_ref()[..P::words()]), hi: 0 }
+            Keying::Narrow => StateKey::Narrow(P::fp(state).lo()).padded(),
+            Keying::Wide => StateKey::Wide(Wide::<P>::fp(state)).padded(),
+            Keying::ConcreteNarrow | Keying::ConcreteWide => {
+                let words = &state.as_ref()[..P::words()];
+                self.width().key(crate::check_order::state_fp(words), || crate::check_order::state_fp_hi(words)).padded()
             }
-            Keying::ConcreteWide => crate::check_order::state_key::<Fp128>(&state.as_ref()[..P::words()]),
         }
     }
 

@@ -244,7 +244,7 @@ fn begin<P: Spec>(
         seen.checkpoint = crate::checkpoint::Session::claim::<P>(
             &storage.checkpoint,
             request,
-            storage.table == crate::StorageTable::Wide,
+            table.wide(),
         )?;
     }
     let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume(clock));

@@ -12,6 +12,7 @@ use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use warpspec_abi::fp::{FpWidth, StateKey};
 use warpspec_abi::wire::graph::{Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, Unread};
 
 use crate::action::split::Planned;
@@ -80,6 +81,8 @@ pub struct DumpOption {
     /// The file the dump is for, which errors name where `path` only stages it
     pub shown: PathBuf,
     pub format: DumpFormat,
+    /// The width of the keys the run tells states apart by, which names a graph's nodes
+    pub width: FpWidth,
 }
 
 /// Which of TLC's `-dumpTrace` formats a counterexample file has
@@ -331,7 +334,7 @@ pub(crate) enum LiveSteps {
     Revisit,
 }
 
-type Node = i64;
+type Node = StateKey;
 
 /// A step a graph draws: the action that takes it, by its index, and where it goes
 type DrawnStep = Option<(usize, Node)>;
@@ -895,6 +898,25 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
+/// A second hash of `bytes`, unrelated to [`fnv1a`]
+fn text_hi(bytes: &[u8]) -> u64 {
+    let seed = fmix_hi(bytes.len() as u64 ^ 0x6a09_e667_f3bc_c909);
+    bytes.chunks(8).fold(seed, |h, chunk| {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        fmix_hi(h ^ u64::from_le_bytes(word))
+    })
+}
+
+/// MurmurHash3's 64-bit finalizer
+fn fmix_hi(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
 /// Escapes `text` for a Graphviz DOT string, matching TLC's escaping.
 fn escape_dot(text: &str, out: &mut String) {
     // Java's `trim`, which keeps every space past U+0020
@@ -918,6 +940,10 @@ fn push_int(out: &mut String, n: impl itoa::Integer) {
     out.push_str(itoa::Buffer::new().format(n));
 }
 
+fn push_node(out: &mut String, node: Node) {
+    push_int(out, node.signed());
+}
+
 /// Java `HashMap` bucket index matching TLC's `DotStateWriter` color assignment.
 fn java_bucket(key: &str, len: usize) -> u32 {
     let mut buckets = 16usize;
@@ -938,6 +964,9 @@ struct DumpWriter {
     path: PathBuf,
     format: DumpFormat,
     fp64: ValueFp64,
+    /// TLC's fingerprints under another polynomial, for the high words of wide keys
+    fp64_hi: Option<ValueFp64>,
+    width: FpWidth,
     nodes: u64,
     edges: u64,
     /// Each action's color under `colorize`, numbered from 2 in the order the search meets
@@ -961,11 +990,21 @@ impl DumpWriter {
                 opt.shown.display()
             ))
         })?;
+        let polynomial = usize::from(prog.fp.unwrap_or(0));
+        let fp64 = ValueFp64::new(polynomial)?;
+        let fp64_hi = match opt.width {
+            FpWidth::Narrow => None,
+            FpWidth::Wide => Some(ValueFp64::new(
+                (polynomial + 1) % warpspec_modules::fp64::POLYS.len(),
+            )?),
+        };
         let mut w = Self {
             out: BufWriter::with_capacity(1 << 16, file),
             path: opt.shown.clone(),
             format: opt.format,
-            fp64: ValueFp64::new(usize::from(prog.fp.unwrap_or(0)))?,
+            fp64,
+            fp64_hi,
+            width: opt.width,
             nodes: 0,
             edges: 0,
             colors: HashMap::new(),
@@ -1001,24 +1040,41 @@ impl DumpWriter {
         ))
     }
 
-    /// The node a graph names `state` by, a 64-bit fingerprint of TLC's form
+    /// The node a graph names `state` by: a 64-bit fingerprint of TLC's form, beside a second,
+    /// independent one where the run's keys are wide
     fn id(&self, prog: &Program, state: &[Value], budget: Budget<'_>) -> R<Node> {
         let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut hi: u64 = 0xbb67_ae85_84ca_a73b;
         for (name, val) in prog.hir.vars.iter().zip(state) {
+            let text = || {
+                let mut s = String::new();
+                val.write_tla(&mut s);
+                s
+            };
             // a lazy value with no FP64 of its own still has its text
-            let fp = match self.fp64.fingerprint(val, budget) {
-                Ok(fp) => fp as u64,
+            let (fp, second) = match self.fp64.fingerprint(val, budget) {
+                Ok(fp) => {
+                    let second = self.fp64_hi.as_ref().map(|second| {
+                        second
+                            .fingerprint(val, budget)
+                            .map_or_else(|_| text_hi(text().as_bytes()), |fp| fp as u64)
+                    });
+                    (fp as u64, second)
+                }
                 Err(_) => {
-                    let mut s = String::new();
-                    val.write_tla(&mut s);
-                    fnv1a(s.as_bytes())
+                    let s = text();
+                    let second = self.fp64_hi.as_ref().map(|_| text_hi(s.as_bytes()));
+                    (fnv1a(s.as_bytes()), second)
                 }
             };
+            if let Some(second) = second {
+                hi = fmix_hi(fmix_hi(hi ^ text_hi(name.as_bytes())) ^ second);
+            }
             h ^= fnv1a(name.as_bytes()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             h = h.rotate_left(27) ^ fp.wrapping_mul(0x94d0_49bb_1331_11eb);
             h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
-        Ok(h as Node)
+        Ok(self.width.key(h, || hi))
     }
 
     /// The next state of a plain dump
@@ -1053,7 +1109,7 @@ impl DumpWriter {
         shown.clear();
         push_state(&mut shown, prog, budget, state)?;
         self.lined(|line| {
-            push_int(line, id);
+            push_node(line, id);
             line.push_str(" [label=\"");
             let mut variables = None;
             for (i, after) in after.into_iter().enumerate() {
@@ -1136,9 +1192,9 @@ impl DumpWriter {
         self.rank(from);
         self.edges += 1;
         self.lined(|line| {
-            push_int(line, from);
+            push_node(line, from);
             line.push_str(" -> ");
-            push_int(line, to);
+            push_node(line, to);
             line.push_str(drawn);
         })
     }
@@ -1151,7 +1207,7 @@ impl DumpWriter {
         }
         let mut group = String::from("{rank = same; ");
         for id in self.rank.drain(..) {
-            push_int(&mut group, id);
+            push_node(&mut group, id);
             group.push(';');
         }
         group.push_str("}\n");

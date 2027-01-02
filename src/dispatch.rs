@@ -122,6 +122,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     path: staged.path().to_path_buf(),
                     shown: staged.dump.path.clone(),
                     format: staged.dump.format,
+                    width: plan.storage.table.width(),
                 });
                 output.stage(staged);
             }

@@ -179,6 +179,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/abi/src/walk", &["tlc_seed", "sim_order"]),
     ("crates/abi/src/dfid", &["dfid"]),
+    ("crates/abi/src/fp", &["fingerprint"]),
     (
         "crates/abi/src/wire/claim",
         &["stop_cause", "stop_counts", "stop_totals"],
