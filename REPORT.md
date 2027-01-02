@@ -2,6 +2,8 @@ WORKING
 
 # ENABLED inside a parameterized instance
 
+The selected audit modules (49, 887 tests) are running on a four-core VM and will take a while longer.
+
 Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a0d`, parent `7e32ce3`). The full test run on that commit is in progress; results are added at the end.
 
 ## What changed
@@ -24,6 +26,7 @@ Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a
 - TLC binds witness variables by name and follows a substitution out of `ENABLED (A \cdot B)`. Both give wrong answers. They are recorded as TLC soundness bugs in `docs/tlc-compatibility.md`; WarpSpec keeps the sound answer, as v0.4.0 did, and a test rejects TLC's.
 - An `ENABLED` read in a state where an instance variable is already assigned (between composed actions, or under a prime) is refused with a typed reason, as in v0.4.0. It has a test, supported neighbors and documentation.
 - `crates/gen/tests/pipeline_actions.rs` asserted that a captured operator is declined. It now asserts that it compiles, and the decline is asserted for a scope past the capture limit.
+- `property_instances::a_parameterized_call_under_substitution_stays_temporal` expected `jit` and `rustc` to refuse. Both now give TLC's violation (exit 12, 7/7/7, same trace), and the test requires it.
 - The two TLC soundness bugs are also registered in `xtask/src/verify/expected.rs`, which a test holds equal to the documentation.
 - `xtask/src/sentinel.rs` needed a closure type to compile its tests on this toolchain.
 - `corpus/examples` was fetched at the commit the brief names, into the ignored folder.
