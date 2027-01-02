@@ -2665,7 +2665,6 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         ("", r#"1 = <<{1, "a"}>>"#),
         ("", r#"1 = [a |-> {1, "a"}]"#),
         ("", r#"1 = SUBSET {1, "a"}"#),
-        ("", r#"1 = ({1} \cup {"a"})"#),
         ("", r#"1 = (1 :> {1, "a"})"#),
         ("", r#"{1, "a"} \in 2"#),
         ("", r"(UNION {1}) \in 2"),
@@ -2713,6 +2712,9 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         "",
         r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#,
     );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
+    // the pass built both sets, so TLC counts every state whichever of them refuses to print
+    let spec = initial_formatting_case(dir.path(), "", r#"1 = ({1} \cup {"a"})"#);
     placed_failure(&spec, "2147:1", (2, 1, 1));
 }
 
