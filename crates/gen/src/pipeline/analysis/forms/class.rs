@@ -1,12 +1,11 @@
 //! How TLC holds the set an expression gives, and whether it lists one member twice
 
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, OpId};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::CanonValue;
 
 use super::super::effects::EffectFacts;
-use super::super::held::lazy_state;
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
 
@@ -80,6 +79,15 @@ impl SetClass {
                 | LazyForm::Infinite,
             )
             | SetClass::Unknown => false,
+        }
+    }
+
+    /// The class of the domain TLC lists as it builds a function over a set of this class
+    pub(in crate::pipeline::analysis) fn listed(self) -> SetClass {
+        match self {
+            SetClass::Enumerated | SetClass::Lazy(_) => SetClass::Enumerated,
+            SetClass::Interval => SetClass::Interval,
+            SetClass::Reduced | SetClass::Unknown => SetClass::Reduced,
         }
     }
 
@@ -371,7 +379,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             return SetClass::Unknown;
         };
         if let Some((body, inner)) = self.follow(f, frames) {
-            return self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
+            let written =
+                self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
+            return self.vars.kept.domain_class(f, written);
         }
         if let ExprKind::FuncCons(binds, _) = &f.kind {
             return match binds.as_slice() {
@@ -475,15 +485,6 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::RecordSet(fields) => fields.iter().all(|(_, x)| part(x)),
             ExprKind::Product(sets) => sets.iter().all(part),
             _ => self.class(e, frames, next).reduces() == Some(true),
-        }
-    }
-
-    /// The definition `e` names, where startup kept its value unbuilt or built in its own machine
-    pub(super) fn kept_call(&self, e: &Expr) -> Option<OpId> {
-        match &e.kind {
-            ExprKind::Label(x) => self.kept_call(x),
-            ExprKind::Call(op, args) if args.is_empty() => lazy_state(self.input, *op).map(|_| *op),
-            _ => None,
         }
     }
 

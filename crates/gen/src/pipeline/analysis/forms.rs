@@ -440,16 +440,20 @@ pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
     Forms::new(input, vars, frozen, Asked::Computed).class(e, frames, DEPTH)
 }
 
-/// Whether TLC constructs the constant function over `binds` without computing an entry, as it
-/// does where it keeps the set of one of them lazily
+/// Whether TLC constructs the constant `function` without computing an entry, as it does where
+/// it keeps the set of one of the bounds lazily
 pub(super) fn constructed_unbuilt(
     input: &CompilerInput<'_>,
     vars: FormScope<'_>,
-    binds: &[Bind],
+    function: &Expr,
 ) -> bool {
-    binds.iter().any(|b| {
-        set_form(input, vars, None, &b.set, &scope::Scope::global()).reduces() == Some(false)
-    })
+    match &function.kind {
+        ExprKind::Label(x) => constructed_unbuilt(input, vars, x),
+        ExprKind::FuncCons(binds, _) => binds.iter().any(|b| {
+            set_form(input, vars, None, &b.set, &scope::Scope::global()).reduces() == Some(false)
+        }),
+        _ => false,
+    }
 }
 
 /// Whether TLC computed the set `e` evaluates to and every set inside it at once, so that it
@@ -931,7 +935,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::Domain, args) if args.len() == 1 => self
                 .domain_source(&args[0], effects, frames, next)
                 .map(sourced)
-                .map(|source| match self.kept_call(&args[0]) {
+                .map(|source| match self.vars.kept.definition(&args[0]) {
                     Some(op) => SetForm::KeptDomain {
                         op,
                         expr: e,

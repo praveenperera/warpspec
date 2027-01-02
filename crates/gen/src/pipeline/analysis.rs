@@ -45,7 +45,7 @@ pub(crate) use self::forms::{
     WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
     lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };
-pub(crate) use self::held::{Held, KeptFunctions};
+pub(crate) use self::held::{Held, HeldFunctions, KeptFunctions};
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
@@ -447,7 +447,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
     pub(super) recursion: RecursionPlans,
-    pub(super) kept_functions: KeptFunctions,
+    pub(super) held_functions: HeldFunctions,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
@@ -512,14 +512,16 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             }
         }
         let recursion = RecursionPlans::of(input);
-        let (forms, frozen) = forms::variables(input, &recursion, &search);
-        let constants = FormScope::new(&forms, &recursion, FunctionTarget::Reduce);
-        let kept_functions = KeptFunctions::of(input, &steps, &graph, constants);
+        let kept = KeptFunctions::of(input);
+        let (forms, frozen) = forms::variables(input, &recursion, &kept, &search);
+        let constants = FormScope::new(&forms, &recursion, &kept, FunctionTarget::Reduce);
+        let points = kept.points(input, &steps, &graph, constants);
+        let held_functions = HeldFunctions::new(kept, points);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
             recursion,
-            kept_functions,
+            held_functions,
             forms,
             frozen,
             constrained_sequences,

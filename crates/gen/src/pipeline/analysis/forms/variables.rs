@@ -11,6 +11,7 @@ use warpspec_sema::hir::{
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::callgraph::kept;
+use super::super::held::KeptFunctions;
 use super::super::recursion::RecursionPlans;
 use super::super::{Capture, SearchPlan};
 use super::class::{bound, keyed};
@@ -119,6 +120,7 @@ pub(crate) fn scan_target<'a, F: ShapeFrames<'a>>(
 
 pub(super) struct Scan<'a, 'r> {
     recursion: &'r RecursionPlans,
+    kept: &'r KeptFunctions,
     input: &'a CompilerInput<'a>,
     assignment: Assignment,
     sites: Vec<(VarId, Given, &'a Expr, Scope<'a>)>,
@@ -151,12 +153,14 @@ struct FormalWrite<'a> {
 pub(in crate::pipeline::analysis) fn variables<'a>(
     input: &'a CompilerInput<'a>,
     recursion: &RecursionPlans,
+    kept: &KeptFunctions,
     search: &SearchPlan<'a>,
 ) -> (VarForms, FrozenVars<'a>) {
     let vars = input.program.vars.len();
     let mut scan = Scan {
         input,
         recursion,
+        kept,
         assignment: Assignment::Init,
         sites: Vec::new(),
         writes: Vec::new(),
@@ -258,7 +262,7 @@ impl<'a> Scan<'a, '_> {
             };
             let forms = Forms::new(
                 self.input,
-                FormScope::new(all, self.recursion, target),
+                FormScope::new(all, self.recursion, self.kept, target),
                 None,
                 asked,
             );

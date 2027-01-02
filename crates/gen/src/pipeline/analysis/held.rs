@@ -3,12 +3,13 @@
 //! TLC keeps `[x \in S |-> e]` unbuilt over a set it does not list, until an operation reads
 //! the whole function. From then on every holder of it reads its graph. Three operations tell
 //! the forms apart: a lookup at a key longer than the function's bounds, an `EXCEPT` at a key
-//! whose test against the domain fails, and such a test of `DOMAIN` itself. Every other
-//! operation gives the same answer, so none asks here.
+//! whose test against the domain fails, and `DOMAIN`, which gives the set as written or the
+//! listed keys of the graph. Every other operation gives the same answer, so none asks here.
 //!
 //! The syntax settles the form in two cases. Where no expression of the check hands the whole
-//! function to an operation that reads it, TLC never builds it. Where TLC evaluates such an
-//! operation on every path to this one, it has. Anything else is [`Held::Either`], never a
+//! function to an operation that reads it, TLC never builds it: [`KeptFunctions`] tells that of
+//! a definition. Where TLC evaluates such an operation on every path to this one, it has:
+//! [`HeldFunctions`] tells that of an operation. Anything else is [`Held::Either`], never a
 //! guess
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -19,7 +20,7 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{AdmissionError, Decline, LazyState};
 
 use super::callgraph::{CallGraph, kept};
-use super::forms::{FormScope, constructed_unbuilt};
+use super::forms::{FormScope, SetClass, constructed_unbuilt};
 
 /// The form in which an operation finds a function
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,65 +38,152 @@ pub(crate) enum Held {
 struct Function {
     owner: OpId,
     bounds: usize,
-    state: LazyState,
+    made: Made,
+}
+
+/// When TLC constructs the function of a definition
+#[derive(Clone, Copy)]
+enum Made {
+    /// Startup computed it, and left it in this form
+    Startup(LazyState),
+    /// Startup leaves it to the first use, as nothing before the search reads it
+    FirstUse,
 }
 
 type Owners = BTreeSet<OpId>;
 
-/// The functions startup kept unbuilt, with the operations that build them
+/// The functions the check's definitions hold that startup did not list, with those some
+/// operation may build. The syntax alone tells, whatever form a bound has
 pub(crate) struct KeptFunctions {
     functions: HashMap<OpId, Function>,
-    /// Those some operation of the check may build
     read_whole: HashSet<OpId>,
+}
+
+/// What TLC holds of each kept function at each operation of the search
+pub(crate) struct HeldFunctions {
+    kept: KeptFunctions,
+    points: Points,
+}
+
+/// What the forms of the bounds and the order of evaluation tell of the kept functions
+#[derive(Default)]
+pub(super) struct Points {
+    /// Those left to their first use that TLC then constructs without computing an entry
+    unbuilt: HashSet<OpId>,
     /// Those TLC has built wherever it evaluates the application, `EXCEPT` or `DOMAIN`
     built_before: HashMap<ExprId, Owners>,
 }
 
-impl KeptFunctions {
-    pub(super) fn of(
-        input: &CompilerInput<'_>,
-        steps: &[&Expr],
-        graph: &CallGraph<'_>,
-        constants: FormScope<'_>,
-    ) -> Self {
-        let functions = functions(input, constants);
-        let mut held = Self {
-            functions,
-            read_whole: HashSet::new(),
-            built_before: HashMap::new(),
-        };
-        if held.functions.is_empty() {
-            return held;
-        }
-        held.find_readers(input);
-        held.order(input, steps, graph);
-        held
+impl HeldFunctions {
+    pub(super) fn new(kept: KeptFunctions, points: Points) -> Self {
+        Self { kept, points }
+    }
+
+    pub(crate) fn kept(&self) -> &KeptFunctions {
+        &self.kept
     }
 
     /// What TLC holds of the function of the definition `op` at the operation `at`
     pub(crate) fn at(&self, op: OpId, at: Option<ExprId>) -> Held {
-        let Some(f) = self.functions.get(&op) else {
+        let Some(f) = self.kept.functions.get(&op) else {
             return Held::Either;
         };
         let built = || {
-            at.and_then(|at| self.built_before.get(&at))
+            at.and_then(|at| self.points.built_before.get(&at))
                 .is_some_and(|owners| owners.contains(&f.owner))
         };
-        match f.state {
-            LazyState::Built => Held::Built,
-            LazyState::Unbuilt if !self.read_whole.contains(&f.owner) => Held::Unbuilt,
-            LazyState::Unbuilt | LazyState::Unsettled if built() => Held::Built,
-            LazyState::Unbuilt | LazyState::Unsettled => Held::Either,
+        match self.kept.throughout(f) {
+            Throughout::Built => Held::Built,
+            Throughout::Unbuilt => Held::Unbuilt,
+            Throughout::Unread if self.points.unbuilt.contains(&f.owner) => Held::Unbuilt,
+            Throughout::Unread | Throughout::Read if built() => Held::Built,
+            Throughout::Unread | Throughout::Read => Held::Either,
+        }
+    }
+}
+
+/// What the syntax tells of a kept function for the whole search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Throughout {
+    Built,
+    Unbuilt,
+    /// No operation builds it, so it stays as its first use constructs it
+    Unread,
+    /// Some operation may build it
+    Read,
+}
+
+impl KeptFunctions {
+    pub(super) fn of(input: &CompilerInput<'_>) -> Self {
+        let mut kept = Self {
+            functions: functions(input),
+            read_whole: HashSet::new(),
+        };
+        if !kept.functions.is_empty() {
+            kept.find_readers(input);
+        }
+        kept
+    }
+
+    pub(super) fn points(
+        &self,
+        input: &CompilerInput<'_>,
+        steps: &[&Expr],
+        graph: &CallGraph<'_>,
+        constants: FormScope<'_>,
+    ) -> Points {
+        if self.functions.is_empty() {
+            return Points::default();
+        }
+        let unbuilt = (self.functions.values())
+            .filter(|f| matches!(f.made, Made::FirstUse))
+            .map(|f| f.owner)
+            .filter(|op| constructed_unbuilt(input, constants, &input.program.ops[*op].body))
+            .collect();
+        Points {
+            unbuilt,
+            built_before: self.order(input, steps, graph),
+        }
+    }
+
+    fn throughout(&self, f: &Function) -> Throughout {
+        match f.made {
+            Made::Startup(LazyState::Built) => Throughout::Built,
+            _ if self.read_whole.contains(&f.owner) => Throughout::Read,
+            Made::Startup(LazyState::Unbuilt) => Throughout::Unbuilt,
+            Made::Startup(LazyState::Unsettled) => Throughout::Read,
+            Made::FirstUse => Throughout::Unread,
+        }
+    }
+
+    /// The definition `e` names, where startup did not list its function
+    pub(super) fn definition(&self, e: &Expr) -> Option<OpId> {
+        match &e.kind {
+            ExprKind::Label(x) => self.definition(x),
+            ExprKind::Call(op, args) if args.is_empty() => {
+                self.functions.contains_key(op).then_some(*op)
+            }
+            _ => None,
+        }
+    }
+
+    /// The class of `DOMAIN f`, whose function constructs its domain in the class `written`
+    pub(super) fn domain_class(&self, f: &Expr, written: SetClass) -> SetClass {
+        let Some(f) = self.named(f) else {
+            return written;
+        };
+        match (self.throughout(&f), written.reduces()) {
+            (Throughout::Built, _) => written.listed(),
+            (Throughout::Read, Some(false) | None) => SetClass::Unknown,
+            (Throughout::Read, Some(true)) | (Throughout::Unbuilt | Throughout::Unread, _) => {
+                written
+            }
         }
     }
 
     /// The function `e` names
     fn named(&self, e: &Expr) -> Option<Function> {
-        match &e.kind {
-            ExprKind::Label(x) => self.named(x),
-            ExprKind::Call(op, args) if args.is_empty() => self.functions.get(op).copied(),
-            _ => None,
-        }
+        self.functions.get(&self.definition(e)?).copied()
     }
 
     fn find_readers(&mut self, input: &CompilerInput<'_>) {
@@ -271,7 +359,12 @@ impl KeptFunctions {
     }
 
     /// Finds what TLC has built before each operation, from the roots down
-    fn order(&mut self, input: &CompilerInput<'_>, steps: &[&Expr], graph: &CallGraph<'_>) {
+    fn order(
+        &self,
+        input: &CompilerInput<'_>,
+        steps: &[&Expr],
+        graph: &CallGraph<'_>,
+    ) -> HashMap<ExprId, Owners> {
         let initial = self.built_by_init(input);
         let after_init: HashSet<ExprId> = (steps.iter().map(|e| e.id()))
             .chain(input.checks.invariants.iter().map(|c| c.expr.id()))
@@ -299,8 +392,7 @@ impl KeptFunctions {
                 ..
             } = walk;
             if next == called {
-                self.built_before = before;
-                return;
+                return before;
             }
             called = next;
         }
@@ -401,7 +493,7 @@ enum Reader {
 
 /// What startup tells of the value it kept for the definition `op`, where that is a function or
 /// filter TLC does not list
-pub(super) fn lazy_state(input: &CompilerInput<'_>, op: OpId) -> Option<LazyState> {
+fn lazy_state(input: &CompilerInput<'_>, op: OpId) -> Option<LazyState> {
     match input.startup.memos.get(op.index()) {
         Some(Some(Err(AdmissionError::Decline(Decline::Lazy(state))))) => Some(*state),
         _ => None,
@@ -409,7 +501,7 @@ pub(super) fn lazy_state(input: &CompilerInput<'_>, op: OpId) -> Option<LazyStat
 }
 
 /// Every function TLC keeps as the value of a definition it computes at startup
-fn functions(input: &CompilerInput<'_>, constants: FormScope<'_>) -> HashMap<OpId, Function> {
+fn functions(input: &CompilerInput<'_>) -> HashMap<OpId, Function> {
     let storage = &input.plan.startup.storage;
     let mut functions = HashMap::new();
     // a definition finds the value of an earlier one, and evaluates a later one itself
@@ -418,41 +510,35 @@ fn functions(input: &CompilerInput<'_>, constants: FormScope<'_>) -> HashMap<OpI
         if def.recursive || def.rec_fn || !def.startup.keeps_value() {
             continue;
         }
-        let Some(made) = constructed(input, constants, &def.body, op, &functions) else {
+        let Some((owner, bounds)) = constructed(&def.body, op, &functions) else {
             continue;
         };
-        let state = match input.startup.memos.get(op.index()) {
-            Some(Some(_)) => lazy_state(input, op),
-            // startup leaves to the first use a function that nothing before the search reads
-            _ => (!storage.is_eager(op) && !def.startup_reads_state).then_some(made.state),
+        let made = match input.startup.memos.get(op.index()) {
+            Some(Some(_)) => lazy_state(input, op).map(Made::Startup),
+            _ => (!storage.is_eager(op) && !def.startup_reads_state).then_some(Made::FirstUse),
         };
-        if let Some(state) = state {
-            functions.insert(op, Function { state, ..made });
+        if let Some(made) = made {
+            functions.insert(
+                op,
+                Function {
+                    owner,
+                    bounds,
+                    made,
+                },
+            );
         }
     }
     functions
 }
 
-/// The function that `body`, which defines `op`, gives, in the form TLC constructs it
-fn constructed(
-    input: &CompilerInput<'_>,
-    constants: FormScope<'_>,
-    body: &Expr,
-    op: OpId,
-    earlier: &HashMap<OpId, Function>,
-) -> Option<Function> {
+/// The owner of the function that `body`, which defines `op`, gives, and the number of its bounds
+fn constructed(body: &Expr, op: OpId, earlier: &HashMap<OpId, Function>) -> Option<(OpId, usize)> {
     match &body.kind {
-        ExprKind::Label(x) => constructed(input, constants, x, op, earlier),
-        ExprKind::FuncCons(binds, _) => Some(Function {
-            owner: op,
-            bounds: binds.len(),
-            // TLC drops a function it computes where an entry fails, and then constructs it anew
-            state: match constructed_unbuilt(input, constants, binds) {
-                true => LazyState::Unbuilt,
-                false => LazyState::Unsettled,
-            },
-        }),
-        ExprKind::Call(other, args) if args.is_empty() => earlier.get(other).copied(),
+        ExprKind::Label(x) => constructed(x, op, earlier),
+        ExprKind::FuncCons(binds, _) => Some((op, binds.len())),
+        ExprKind::Call(other, args) if args.is_empty() => {
+            earlier.get(other).map(|f| (f.owner, f.bounds))
+        }
         _ => None,
     }
 }

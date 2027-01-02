@@ -507,8 +507,13 @@ impl<'a> Spec<'a> {
 
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
-            .fingerprinted(self.reads_fingerprinted(st.mode));
+        let scope = analysis::FormScope::new(
+            &self.facts.forms,
+            &self.facts.recursion,
+            self.facts.held_functions.kept(),
+            self.target,
+        )
+        .fingerprinted(self.reads_fingerprinted(st.mode));
         match st.mode {
             Mode::WitnessPrime => scope.primed(st),
             Mode::Witness => scope.witness(st),
