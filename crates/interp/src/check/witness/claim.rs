@@ -276,7 +276,7 @@ impl GraphEvidence {
         let Self::Logged { totals, stopped } = *self else {
             return Ok(());
         };
-        let Some(mut graph) = crate::diag::Graph::new(m, follows)? else {
+        let Some(mut graph) = crate::diag::Graph::new(m, follows, None)? else {
             return Ok(());
         };
         let initial = match totals {

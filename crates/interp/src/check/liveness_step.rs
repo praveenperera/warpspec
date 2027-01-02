@@ -249,12 +249,29 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// stopped it, with the search to run Next again where the step revisits a state
     pub(super) fn liveness_step(&mut self, from: u32, finished: bool) -> R<Expansion> {
         let Some(mut g) = self.live.take() else {
+            self.orbit_step(false)?;
             return Ok(Expansion::Complete);
         };
         let level = self.nodes[from as usize].level;
         let result = g.expanded_schedule(self.m, from, level, finished, &mut Revisit::new(self));
         self.live = Some(g);
         result
+    }
+
+    /// Counts what TLC's liveness step generates again on the state just expanded under a
+    /// SYMMETRY, whose temporal verdict another search gives, or enters the initial states
+    /// where `root`. Its graph is of orbits, each read here by the state that stands for it
+    pub(super) fn orbit_step(&mut self, root: bool) -> R<()> {
+        if let (Some(graph), Some(Unrecorded::Symmetry(plan))) = (&mut self.graph, &self.unrecorded)
+        {
+            let level = match self.nodes.as_slice().last() {
+                Some(newest) => newest.level,
+                None => return Ok(()),
+            };
+            let states = self.nodes.as_slice().iter().map(|node| &*node.state);
+            graph.walked(self.m, plan, states, level, root)?;
+        }
+        Ok(())
     }
 
     /// The error the claimed search met in TLC's liveness step on `from`, whose expansion the

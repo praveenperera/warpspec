@@ -17,6 +17,7 @@ mod ahead;
 mod formula;
 mod graph;
 mod labels;
+mod numbered;
 mod order;
 mod product;
 
@@ -41,6 +42,7 @@ use warpspec_tableau::Tf;
 
 pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Recorder, settled};
+pub(crate) use numbered::{NumberedWalk, Regenerated, RowEnd};
 
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met

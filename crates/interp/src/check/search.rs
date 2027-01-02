@@ -240,13 +240,13 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     };
     let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
-    let follows = match (&live, &unreduced) {
-        (Some(recorder), _) => recorder.plan.steps(),
-        (None, Some(plan)) => plan.steps(),
-        (None, None) => LiveSteps::None,
+    let (follows, numbered) = match (&live, &unreduced) {
+        (Some(recorder), _) => (recorder.plan.steps(), None),
+        (None, Some(plan)) => (plan.steps(), Some(plan)),
+        (None, None) => (LiveSteps::None, None),
     };
     let graph = match evidence.feeds_graph().map_err(stop)? {
-        true => crate::diag::Graph::new(m, follows).map_err(stop)?,
+        true => crate::diag::Graph::new(m, follows, numbered).map_err(stop)?,
         false => None,
     };
     // what TLC computes once at startup is done; what follows it computes for each state

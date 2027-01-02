@@ -465,6 +465,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if let Some(g) = &mut self.graph {
             let states = level.iter().map(|&id| &*self.nodes[id as usize].state);
             g.init(self.m, self.stats.generated, states)?;
+            self.orbit_step(true)?;
         }
         self.within_limits()?;
 

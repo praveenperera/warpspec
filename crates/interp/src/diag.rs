@@ -24,6 +24,7 @@ use crate::eval::Machine;
 use crate::execution::{NodeLabel, RunningCounts};
 use crate::finalize::{Transcript, node_label};
 use crate::host::OutputPermit;
+use crate::live::{NumberedWalk, Plan, RowEnd};
 use crate::load::Program;
 use crate::memory::BudgetedDeque;
 use crate::regenerated::{ActionRows, Regenerated};
@@ -186,16 +187,23 @@ struct CoverageTracker {
     actions: Vec<(String, u64, u64)>,
     /// What each state's own expansion generated, where TLC may expand it again
     by_state: Option<ActionRows>,
+    /// TLC's walk over the states by number, where the run makes none of its own
+    walk: Option<NumberedWalk>,
     index: HashMap<String, usize>,
     pruned: u64,
 }
 
 impl CoverageTracker {
     /// Every action Next splits into, those never taken included
-    fn new<'n>(names: impl Iterator<Item = &'n str>, follows: LiveSteps) -> Self {
+    fn new<'n>(
+        names: impl Iterator<Item = &'n str>,
+        follows: LiveSteps,
+        walk: Option<NumberedWalk>,
+    ) -> Self {
         let mut tracker = Self {
             init: None,
             by_state: (follows == LiveSteps::Revisit).then(ActionRows::default),
+            walk,
             actions: Vec::new(),
             index: HashMap::new(),
             pruned: 0,
@@ -279,9 +287,9 @@ enum Target {
 #[derive(Clone, Copy)]
 pub(crate) enum Went<'s> {
     /// A state met for the first time
-    New(&'s [Value]),
+    New(u32, &'s [Value]),
     /// A state met before, by the one that stands for it
-    Seen(&'s [Value]),
+    Seen(u32, &'s [Value]),
     /// The CONSTRAINT or ACTION_CONSTRAINT rejected it
     Pruned,
 }
@@ -336,16 +344,24 @@ impl Graph {
     /// What the run asked for, none when it asked for neither. A dump's file is created with
     /// the permit the run's authority grants for it, so a run that may not create host files
     /// stops instead, even where the dump would hold no state
-    pub(crate) fn new(m: &Machine<'_>, follows: LiveSteps) -> R<Option<Self>> {
+    ///
+    /// TLC's liveness step follows each state as `follows` says, and `numbered` are the checks
+    /// of a run that makes that step for its coverage alone
+    pub(crate) fn new<'p>(
+        m: &Machine<'p>,
+        follows: LiveSteps,
+        numbered: Option<&Plan<'p>>,
+    ) -> R<Option<Self>> {
         let prog = m.prog;
         if !prog.coverage && prog.dump.is_none() {
             return Ok(None);
         }
         let actions = m.actions.get().map_or(&[][..], |a| a);
         Ok(Some(Self {
-            cov: prog
-                .coverage
-                .then(|| CoverageTracker::new(actions.iter().map(|a| &*a.act.name), follows)),
+            cov: prog.coverage.then(|| {
+                let names = actions.iter().map(|a| &*a.act.name);
+                CoverageTracker::new(names, follows, numbered.and_then(NumberedWalk::of))
+            }),
             dump: prog
                 .dump
                 .as_ref()
@@ -464,6 +480,34 @@ impl Graph {
         }
     }
 
+    /// Brings TLC's walk over the states by number up to the `found` ones the search has, the
+    /// newest at `level` and initial where `root`. It has taken the search's own steps, and
+    /// where not `root` the search is done with a whole state
+    pub(crate) fn walked<'p, 's>(
+        &mut self,
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        states: impl ExactSizeIterator<Item = &'s [Value]>,
+        level: u64,
+        root: bool,
+    ) -> R<()> {
+        let Some(CoverageTracker {
+            walk: Some(walk),
+            by_state: Some(counts),
+            ..
+        }) = &mut self.cov
+        else {
+            return Ok(());
+        };
+        for state in states.skip(walk.found()) {
+            walk.state(m, plan, state, level, root)?;
+        }
+        match root {
+            true => Ok(()),
+            false => walk.expanded(m, plan, counts, RowEnd::default()),
+        }
+    }
+
     /// TLC expands the state the search expanded as its `state`th again, whose successors are
     /// those of its first expansion
     pub(crate) fn again(&self, m: &Machine<'_>, state: u32) {
@@ -485,11 +529,14 @@ impl Graph {
         }
         self.counts.generated += 1;
         if let Some(c) = &mut self.cov {
-            let to = match to {
-                Went::New(_) => Target::New,
-                Went::Seen(_) => Target::Seen,
-                Went::Pruned => Target::Pruned,
+            let (to, number) = match to {
+                Went::New(id, _) => (Target::New, Some(id)),
+                Went::Seen(id, _) => (Target::Seen, Some(id)),
+                Went::Pruned => (Target::Pruned, None),
             };
+            if let Some(walk) = &mut c.walk {
+                walk.step(number);
+            }
             c.step(&act.name, to);
             if let Some(rows) = &mut c.by_state {
                 rows.step(m, act.split() as u32)?;
@@ -499,8 +546,8 @@ impl Graph {
             return Ok(());
         };
         let (state, new) = match to {
-            Went::New(s) => (s, true),
-            Went::Seen(s) => (s, false),
+            Went::New(_, s) => (s, true),
+            Went::Seen(_, s) => (s, false),
             // TLC writes nothing of it, not even the rank of `from`
             Went::Pruned => return Ok(()),
         };

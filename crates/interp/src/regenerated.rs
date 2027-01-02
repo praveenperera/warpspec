@@ -134,7 +134,7 @@ impl ActionRows {
 
     /// `action` gave that state one more successor
     pub(crate) fn step(&mut self, m: &Machine<'_>, action: u32) -> R<()> {
-        let start = self.starts.as_slice().last().copied().unwrap_or(0);
+        let start = (self.starts.as_slice().last().copied()).unwrap_or(0);
         if let Some((last, n)) = self.counts.as_mut_slice()[start..].last_mut()
             && *last == action
             && *n < u32::MAX

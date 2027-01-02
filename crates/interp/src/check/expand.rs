@@ -650,14 +650,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         Admitted::New(id) => {
                             next_level.push_within_capacity(id);
                             if let Some(g) = &mut self.graph {
-                                let new = crate::diag::Went::New(&self.nodes[id as usize].state);
+                                let new =
+                                    crate::diag::Went::New(id, &self.nodes[id as usize].state);
                                 g.step(self.m, s, act, new)?;
                             }
                             Went::Kept(id)
                         }
                         Admitted::Seen(j) => {
                             if let Some(g) = &mut self.graph {
-                                let seen = crate::diag::Went::Seen(&self.nodes[j as usize].state);
+                                let seen =
+                                    crate::diag::Went::Seen(j, &self.nodes[j as usize].state);
                                 g.step(self.m, s, act, seen)?;
                             }
                             Went::Seen(j)
