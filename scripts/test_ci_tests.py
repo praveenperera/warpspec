@@ -619,7 +619,6 @@ class Impact(unittest.TestCase):
         for path, reader in [
             ("crates/metal/msl/prelude.metal", ("warpspec-lir", "trap_parity")),
             ("specs/regress/LiveIdle.tla", ("warpspec-gen", "steps_regress")),
-            ("docs/schema/check-v1.json", ("warpspec", "schema")),
             ("model/gen/live_idle.rs", ("warpspec-cranelift", "live")),
             ("results/tlc-suite/baseline.tsv", ("xtask", None)),
             ("crates/lir/tests/support/trap_cases.rs", ("warpspec-cranelift", "trap_parity")),
@@ -701,6 +700,33 @@ class RustcComparison(unittest.TestCase):
                       release=self.workflows["release.yml"].replace(call, ""))
         self.rejected("no scheduled workflow",
                       nightly_soundness=self.workflows["nightly-soundness.yml"].replace(call, ""))
+
+
+class ReleaseChecks(unittest.TestCase):
+    """A push to master builds and checks the archives, and only a version tag publishes them"""
+
+    def setUp(self):
+        source = (ci.ROOT / ".github/workflows/release.yml").read_text()
+        self.triggers, jobs = source.split("\njobs:\n")
+        parts = re.split(r"^  ([\w-]+):$", jobs, flags=re.M)
+        self.jobs = dict(zip(parts[1::2], parts[2::2]))
+
+    def test_master_pushes_check_the_archives_and_the_packaged_install(self):
+        self.assertRegex(self.triggers, r"\n  push:\n    branches:\n      - master\n    tags:")
+        self.assertIn("github.ref == 'refs/heads/master'", self.jobs["crates-smoke"])
+        for job in ("build-linux", "upload-assets"):
+            condition = self.jobs[job].split("    runs-on:")[0]
+            self.assertNotIn("refs/tags", condition)
+            self.assertIn("github.event_name != 'workflow_dispatch'", condition)
+
+    def test_a_branch_push_reaches_no_job_that_publishes(self):
+        tagged = "startsWith(github.ref, 'refs/tags/v')"
+        for job in ("create-release", "attach-linux", "soundness-audit"):
+            self.assertIn(f"    if: {tagged}" if job != "attach-linux" else tagged, self.jobs[job])
+        self.assertIn("needs.attach-linux.result == 'success'", self.jobs["release-record"])
+        self.assertIn(f"dry-run: ${{{{ !{tagged} }}}}", self.jobs["upload-assets"])
+        for job in ("publish-release", "npm-publish", "crates-publish"):
+            self.assertIn("needs.release-record.result == 'success'", self.jobs[job])
 
 
 class KaniPlan(unittest.TestCase):

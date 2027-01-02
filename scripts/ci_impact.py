@@ -25,10 +25,11 @@ XTASK = "xtask"
 ACTION = "action"
 ACTION_INPUTS = ("Cargo.toml", "action.yml", "skills/warpspec/examples/")
 
-# these decide what every job runs or how it builds
-PLAN_INPUTS = {
-    ".cargo/config.toml", ".github/workflows/ci.yml", "scripts/ci_impact.py", "scripts/ci_tests.py",
-}
+# these decide what every job runs, how it builds, or what most suites accept
+PLAN_INPUTS = (
+    ".cargo/config.toml", ".github/workflows/ci.yml", "docs/schema/", "rust-toolchain.toml",
+    "scripts/ci_impact.py", "scripts/ci_tests.py", "tests/support/",
+)
 
 # a path no test reads, by prefix or whole name, and why no pull request job needs to run for it
 UNTESTED = {
@@ -339,8 +340,8 @@ class Workspace:
             for target in self.read_by(Mention(path, False)).whole)
 
     def claim(self, path: str) -> Claim | Everything | Untested:
-        if path in PLAN_INPUTS:
-            return Everything(f"{path} decides what runs")
+        if path.startswith(PLAN_INPUTS):
+            return Everything(f"{path} can change any job")
         # the workspace manifest and lockfile choose the versions and profiles of every package
         if path in {"Cargo.toml", "Cargo.lock"}:
             return Claim(frozenset({Target(CLI, None), Target(ACTION, None)}),

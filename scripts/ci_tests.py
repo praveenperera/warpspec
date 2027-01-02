@@ -624,12 +624,12 @@ def combined_claim(workspace: Workspace, changed: set[str]) -> Claim | None:
 
 
 def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: bool = False) -> dict[str, object]:
-    """Plan focused PR jobs vs coalesced full-batch jobs on merge_group/master/manual runs."""
+    """The jobs `changed` can fail, or every job for a full batch or a path that reaches them all"""
     validate_groups()
     workspace = workspace_at(ROOT)
     claim = None if full_batch or include_soundness else combined_claim(workspace, changed)
     if claim is None:
-        return plan_jobs(linux_matrix(include_soundness=include_soundness),
+        return plan_jobs("full", linux_matrix(include_soundness=include_soundness),
                          macos=MACOS_FULL_MATRIX, windows=windows_parts(), host=True, action=True)
     return focused_plan(workspace, claim)
 
@@ -662,17 +662,18 @@ def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
         macos.append({"part": "core-fast", "save": True})
     windows = ported - {METAL} or core & whole
     return plan_jobs(
-        linux_parts, macos=macos,
+        "focused", linux_parts, macos=macos,
         windows=[job for job in windows_parts(pull_request=True)
                  if windows and job["part"] == "core-fast"],
         host=HOST in linked or any(target.package == HOST for target in whole),
         action=any(target.package == ACTION for target in whole))
 
 
-def plan_jobs(linux: list[dict[str, object]], *, macos: list[dict[str, object]],
+def plan_jobs(scope: str, linux: list[dict[str, object]], *, macos: list[dict[str, object]],
               windows: list[dict[str, object]], host: bool, action: bool) -> dict[str, object]:
     direct, prebuilt = _split_linux_matrix(linux)
     return {
+        "scope": scope,
         "matrix": {"include": linux},
         "direct_matrix": {"include": direct},
         "prebuilt_matrix": {"include": prebuilt},
@@ -697,7 +698,8 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
             full_batch = True
     plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
     for key, value in plan_data.items():
-        print(f"{key}={json.dumps(value, separators=(',', ':'))}")
+        text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+        print(f"{key}={text}")
 
 
 def ratchet_checks(claim: Claim | None) -> Iterator[Check]:

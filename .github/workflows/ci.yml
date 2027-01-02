@@ -1,4 +1,9 @@
-# Checks for pull requests to master, merge groups, pushes to master, and manual runs
+# Checks for pull requests to master, pushes to master, and manual runs
+#
+# A pull request runs the jobs its changes can fail. Give it the `full-ci` label before its
+# final commit, so the whole batch passes before the merge; a label alone starts nothing, so
+# on a commit already pushed, close and reopen the pull request. A push to master runs the
+# whole batch again. ci-required says in its summary which of the two ran.
 #
 #   preflight checks script, workflow and audit exclusion rules before starting builds
 #   lint     internal-ID lint, the architecture rules (cargo xtask check-arch), formatting,
@@ -14,15 +19,15 @@
 #            each test in exactly one shard
 #   failed-last runs the Linux tests that failed in the pull request's last failing run, beside
 #            the builds and without waiting for them, so a failure that remains shows first
-#   audit-plan chooses affected soundness_audit modules and worker count for PRs and merge groups
-#   soundness runs fixed regressions and, for PRs and merge groups, affected modules
+#   audit-plan chooses affected soundness_audit modules and worker count for PRs
+#   soundness runs fixed regressions and, for PRs, affected modules
 #   ci-required requires all jobs to succeed
 #   host     the host's unit, chaos-sizing and worker liveness tests on Linux
 #   macos    four hosted jobs run the core suites and TLC. Only the Metal job uses
 #            the selected Apple silicon runner and probes its GPU
 #   windows  generator, cache-file, unit and core CLI tests alongside TLC tests.
-#            Pull requests check Windows CLI and file handling. Merge groups, master pushes
-#            and manual runs split all of tlc.rs across six parallel jobs
+#            Pull requests check Windows CLI and file handling. Full batches split all of
+#            tlc.rs across six parallel jobs
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -38,7 +43,6 @@ permissions:
   contents: read
 
 on:
-  merge_group:
   pull_request:
     branches: [master]
   push:
@@ -208,7 +212,7 @@ jobs:
 
       - name: Unit tests of every changed crate and sub-second contract ratchets
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "$BASE_SHA" ]; then
             python3 scripts/ci_tests.py quick-pr --base "$BASE_SHA"
@@ -343,6 +347,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      scope: ${{ steps.plan.outputs.scope }}
       matrix: ${{ steps.plan.outputs.matrix }}
       direct_matrix: ${{ steps.plan.outputs.direct_matrix }}
       prebuilt_matrix: ${{ steps.plan.outputs.prebuilt_matrix }}
@@ -512,7 +517,7 @@ jobs:
   audit-plan:
     needs: preflight
     env:
-      AFFECTED: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')) }}
+      AFFECTED: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -535,7 +540,7 @@ jobs:
           save-if: false
       - if: env.AFFECTED == 'true'
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           test -n "$BASE"
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
@@ -554,7 +559,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 90
     env:
-      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      BASE: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -793,7 +798,7 @@ jobs:
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           # Linux crates-gen runs the full pure-Rust generator suite on every PR; Windows runs
-          # generator unit tests on PRs and the full suite on merge groups, master and manual runs.
+          # generator unit tests on PRs and the full suite in full batches.
           if [ "$PART" = "core-slow" ]; then
             if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
               cargo test --locked --profile ci-test -p warpspec-gen --lib --no-fail-fast
@@ -890,10 +895,12 @@ jobs:
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
-          ALLOW_FOCUSED_SKIP: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci') }}
+          ALLOW_FOCUSED_SKIP: ${{ needs.test-plan.outputs.scope == 'focused' }}
         run: |
           if [ "$ALLOW_FOCUSED_SKIP" = "true" ]; then
+            echo 'Focused plan: only the jobs this change can fail. Before merging, run the full batch: add the full-ci label, then push the final commit or reopen the pull request.' >> "$GITHUB_STEP_SUMMARY"
             jq -e 'length == 15 and (["preflight","choose-runner","quick-gate","failed-last","lint","test-plan","audit-plan","soundness"] | all(.[]; $r[.].result == "success")) and all(.[]; .result == "success" or .result == "skipped")' --argjson r "$RESULTS" <<< "$RESULTS"
           else
+            echo 'Full batch: every job has to pass.' >> "$GITHUB_STEP_SUMMARY"
             jq -e 'length == 15 and all(.[]; .result == "success")' <<< "$RESULTS"
           fi

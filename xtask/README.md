@@ -499,9 +499,11 @@ self-hosted Apple silicon runner, set the repository variable
 `MACOS_SELF_HOSTED_CI` to `true` and select the owner-only runner option above.
 The runner must have the labels `self-hosted`, `macOS` and `ARM64`.
 
-To enforce CI before merging, add `ci-required` as a required status check in
-the GitHub ruleset for `master`. Enable the merge queue in the ruleset to run
-the same checks on merge groups. The workflow alone does not change these settings.
+GitHub does not enforce CI before a merge: `master` has no ruleset and no merge
+queue. Before merging, give the pull request the `full-ci` label, then push its
+final commit, or close and reopen the pull request if that commit is already pushed.
+Merge once `ci-required` passes and its summary says the full batch ran. The push to
+`master` runs the full batch again, with the release archive and package install checks.
 
 ## Publishing to crates.io
 
