@@ -1112,7 +1112,7 @@ fn instance_enabled(rng: &mut Rng) -> TextSpec {
     features.insert(place);
     let holds = format!("{name}!{use_of}");
     let mut fair = String::new();
-    let (next, inv, property) = match rng.below(6) {
+    let (next, inv, property) = match rng.below(8) {
         0 => {
             features.insert("apart_guard");
             (
@@ -1157,6 +1157,26 @@ fn instance_enabled(rng: &mut Rng) -> TextSpec {
                 Some(format!("<>(x = {limit})")),
             )
         }
+        5 => {
+            // the action is enabled, and a step that reads the one argument twice never takes it
+            features.insert("apart_step");
+            fair = " /\\ WF_x(Next)".to_owned();
+            (
+                "x' = 1 - x".to_owned(),
+                "TRUE".to_owned(),
+                Some(format!("{name}!{}", rng.pick(&["Taken", "TakenAction"]))),
+            )
+        }
+        6 => {
+            // TLC counts the action a LET defines toward the level of a conjunct it keeps whole
+            features.insert("apart_conjunct");
+            fair = format!(" /\\ ~{name}!{}", rng.pick(&["Kept", "Never"]));
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                "TRUE".to_owned(),
+                None,
+            )
+        }
         _ => {
             features.insert("apart_invariant");
             (format!("x < {limit} /\\ x' = x + 1"), holds, None)
@@ -1187,6 +1207,11 @@ Again == ENABLED (c' = 1 /\ ENABLED (c' = 2 /\ d' = 3) /\ d' = 2)
 Weak == WF_c(Step)
 Strong == SF_<<c, d>>(Step)
 Passed == LET F(A(_)) == WF_c(A(1) /\ d' = 2) IN F(Set)
+Two(v, w) == ENABLED (v' = 1 /\ w' = 2)
+Taken == SF_c(Two(c, d) /\ c' \in 0..1)
+TakenAction == LET E(a) == ENABLED a IN SF_c(E(Step) /\ c' \in 0..1)
+Kept == LET S == Step IN ~ENABLED S
+Never == ~ENABLED Step
 ====
 ---- MODULE Middle ----
 VARIABLE w
@@ -6816,6 +6841,8 @@ mod tests {
                 "apart_let",
                 "apart_fairness",
                 "apart_specification",
+                "apart_step",
+                "apart_conjunct",
                 "apart_invariant",
                 "unchanged_boundary",
                 "unchanged_instance_tuple",
