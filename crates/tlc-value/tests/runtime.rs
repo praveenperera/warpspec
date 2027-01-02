@@ -1,7 +1,7 @@
 //! Operator results that depend on the TLC class, order or forcing boundary
 use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
-    Budget, Dom, FilterFailure, Interner, Items, Lazy, Normalization, Origin,
+    Budget, Dom, FilterFailure, Interner, Items, KeyWalk, Lazy, Normalization, Origin,
     RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, fun_sorted,
     member, module_argument, stdlib, tlc_ext,
 };
@@ -2336,7 +2336,7 @@ fn all_sub_seqs_reports_the_offending_record() {
 fn a_function_on_a_normalized_set_still_sorts_its_keys() {
     let on = |keys: Vec<Value>| {
         let entries = keys.into_iter().map(|k| (k, Int(0))).collect();
-        Value::on_normalized_domain(entries, Dom::Listed, B)
+        Value::built_function(entries, KeyWalk::Sorted, Dom::Listed, B)
     };
     let i = Interner::default();
     let record = || Value::insertion_record(vec![(i.atom("a"), Int(0))], B).unwrap();
