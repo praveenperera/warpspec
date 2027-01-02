@@ -58,8 +58,7 @@ use crate::pipeline::analysis::{
     inspect_set, member_func_kind, unwrap_set, value_class,
 };
 use crate::pipeline::core_ir::{
-    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort,
-    stmts_need_runtime,
+    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 

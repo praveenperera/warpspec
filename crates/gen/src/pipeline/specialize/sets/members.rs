@@ -4,7 +4,7 @@
 use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, Node};
 
 use super::super::env::{Bound, Env};
 use super::super::value::{Demand, may_be_model, mixed};

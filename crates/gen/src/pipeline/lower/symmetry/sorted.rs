@@ -11,7 +11,7 @@ use warpspec_lir::build::state::{Leaf, read, write};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V};
 use warpspec_value::canon::CanonValue;
 
-use super::super::state::Field;
+use super::super::state::{Field, Length, Slots};
 use super::super::stop::LR;
 use super::super::walk::{Lowering, u64v};
 use crate::pipeline::symmetry::Group;
@@ -166,11 +166,12 @@ impl Gather<'_> {
     }
 
     /// Adds what is held at each of `keys`
-    fn add_slots(&mut self, keys: &[CanonValue], slots: &[Field]) -> LR<bool> {
+    fn add_slots(&mut self, keys: &[CanonValue], slots: &Slots) -> LR<bool> {
         let Some(owned) = self.group.owned(self.f, keys, self.l.tree)? else {
             return Ok(false);
         };
         if let [first, others @ ..] = owned.as_slice() {
+            let slots = slots.as_slice();
             let slots = |keys: &[usize]| keys.iter().map(|&i| &slots[i]).collect::<Vec<_>>();
             let first = slots(first);
             let alike = |other: &Vec<usize>| {
@@ -185,7 +186,7 @@ impl Gather<'_> {
         for (column, owned) in self.leaves.iter_mut().zip(owned) {
             for i in owned {
                 held[i] = true;
-                slots[i].each_leaf(&mut |leaf| {
+                slots.as_slice()[i].each_leaf(&mut |leaf| {
                     column.push(leaf);
                     Ok(())
                 })?;
@@ -204,13 +205,13 @@ impl Gather<'_> {
             Field::Bool(_) | Field::Int { .. } => true,
             Field::Enum { values, .. } => !self.moved(values.all()),
             Field::BitSet { universe, .. } => !self.moved(universe),
-            Field::Tuple(parts) | Field::Seq { elems: parts, .. } => all(parts),
-            Field::Sparse { elems, .. } => all(elems),
+            Field::Tuple(parts) => all(parts),
+            Field::Seq { elems, .. } | Field::Sparse { elems, .. } => all(elems.as_slice()),
             Field::Record(parts) => parts.iter().all(|(_, x)| self.fixed(x)),
-            Field::Fun { keys, range } => !self.moved(keys) && all(range),
+            Field::Fun { keys, range } => !self.moved(keys) && all(range.as_slice()),
             Field::Map {
                 universe, range, ..
-            } => !self.moved(universe) && all(range),
+            } => !self.moved(universe) && all(range.as_slice()),
         }
     }
 }
@@ -220,6 +221,7 @@ pub(super) fn same_encoding(a: &Field, b: &Field) -> bool {
     let all = |xs: &[Field], ys: &[Field]| {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_encoding(x, y))
     };
+    let slots = |xs: &Slots, ys: &Slots| all(xs.as_slice(), ys.as_slice());
     let leaf = |x: &Option<Leaf>, y: &Option<Leaf>| x.map(Leaf::width) == y.map(Leaf::width);
     match (a, b) {
         (Field::Bool(x), Field::Bool(y)) => x.width() == y.width(),
@@ -255,7 +257,9 @@ pub(super) fn same_encoding(a: &Field, b: &Field) -> bool {
             };
             a.len() == b.len() && a.iter().zip(b).all(alike)
         }
-        (Field::Fun { keys: a, range: x }, Field::Fun { keys: b, range: y }) => a == b && all(x, y),
+        (Field::Fun { keys: a, range: x }, Field::Fun { keys: b, range: y }) => {
+            a == b && slots(x, y)
+        }
         (
             Field::Map {
                 present: m,
@@ -267,10 +271,19 @@ pub(super) fn same_encoding(a: &Field, b: &Field) -> bool {
                 universe: b,
                 range: y,
             },
-        ) => leaf(m, n) && a == b && all(x, y),
-        (Field::Seq { len: m, elems: x }, Field::Seq { len: n, elems: y })
-        | (Field::Sparse { count: m, elems: x }, Field::Sparse { count: n, elems: y }) => {
-            leaf(m, n) && all(x, y)
+        ) => leaf(m, n) && a == b && slots(x, y),
+        (Field::Seq { len: m, elems: x }, Field::Seq { len: n, elems: y }) => {
+            let alike = match (m, n) {
+                (Length::Stored(m), Length::Stored(n)) => m.width() == n.width(),
+                (Length::Fixed(m), Length::Fixed(n)) => m == n,
+                (Length::Stored(_), Length::Fixed(_)) | (Length::Fixed(_), Length::Stored(_)) => {
+                    false
+                }
+            };
+            alike && slots(x, y)
+        }
+        (Field::Sparse { count: m, elems: x }, Field::Sparse { count: n, elems: y }) => {
+            leaf(m, n) && slots(x, y)
         }
         _ => false,
     }

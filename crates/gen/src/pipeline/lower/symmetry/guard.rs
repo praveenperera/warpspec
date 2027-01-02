@@ -143,6 +143,7 @@ impl<'a> Guard<'a> {
         }
         match rep {
             Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => Ok(()),
+            Rep::Graph(..) => bug("a listed function in a state"),
             Rep::Handle => bug("a handle in a state taken by factors"),
             Rep::Mask(id) => {
                 let table = self.positions(Positions::Mask(*id))?;
@@ -202,6 +203,7 @@ impl<'a> Guard<'a> {
         };
         match rep {
             Rep::Bool | Rep::Int => Ok(()),
+            Rep::Graph(..) => bug("a listed function in a state"),
             Rep::Handle => bug("a handle in a state taken by factors"),
             Rep::Atom(_) => {
                 let at = x.clone().cast(warpspec_lir::ir::Int::U64)?;

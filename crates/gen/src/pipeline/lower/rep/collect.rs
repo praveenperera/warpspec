@@ -466,10 +466,7 @@ impl Universes {
         constants.append(&mut fun_keys);
         u.list_sets(&stored, constants, &set_members, registers, bounds, tree)?;
         u.index_keys().map_err(|e| {
-            unsupported(
-                DeclineRule::LoweringCapacityLimit,
-                format!("the keys of a function: {e}"),
-            )
+            DeclineRule::LoweringCapacityLimit.with_detail(format!("the keys of a function: {e}"))
         })?;
         Ok(u)
     }

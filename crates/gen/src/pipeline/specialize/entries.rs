@@ -640,7 +640,7 @@ impl<'a> Spec<'a> {
 
     /// Charges the listing TLC makes of a product or a record set as a bound starts to walk it:
     /// TLC's error where the members it has pass `-maxSetSize`
-    pub(super) fn charge_walk(&mut self, parts: &[Factor<CoreVal>], id: Option<ExprId>) -> R<()> {
+    pub(super) fn charge_parts(&mut self, parts: &[Factor<CoreVal>], id: Option<ExprId>) -> R<()> {
         let sizes: Vec<_> = (parts.iter())
             .map(|part| self.most(part.set()).map(u64::from))
             .collect();
@@ -1018,7 +1018,7 @@ impl<'a> Spec<'a> {
             let (_, earlier) = update.before();
             let mut at = match earlier {
                 [] => self.value(base, env, st)?,
-                _ => self.except(base, earlier, env, st, update.value)?,
+                _ => self.except(base, earlier, env, st, (Demand::Value, update.value))?,
             };
             for el in update.path {
                 let key = match el {

@@ -40,7 +40,7 @@ use crate::pipeline::types::{DeclineReason, LayoutDecision};
 pub use coding::Entry;
 pub(super) use coding::expand_words;
 pub use plan::scalar_rep;
-use table::Slots;
+pub(super) use table::Slots;
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
