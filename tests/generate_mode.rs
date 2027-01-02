@@ -1890,13 +1890,16 @@ fn seeded_walks_replay_the_same_failure_across_cpu_backends() {
         let expected = &reference["trace"];
         assert_eq!(expected.as_array().unwrap().len(), len);
         assert_eq!(expected[len - 1]["vars"]["big"], 4);
-        for (backend, threads) in [
-            ("auto", "1"),
-            ("auto", "4"),
-            ("jit", "4"),
-            ("rustc", "1"),
-            ("interp", "4"),
-        ] {
+        for (backend, threads) in crate::harness::active_rows(
+            [
+                ("auto", "1"),
+                ("auto", "4"),
+                ("jit", "4"),
+                ("rustc", "1"),
+                ("interp", "4"),
+            ],
+            |row| row.0,
+        ) {
             let full = run(backend, mode, threads, failing_trace, false);
             if backend == "auto" && mode == "--simulate" {
                 assert_eq!(full["cache"]["hit"], threads == "4", "{full}");

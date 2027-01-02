@@ -1,0 +1,776 @@
+# The option lists whose answers must be kept. `tlc` runs `warpspec tlc` and TLC with the same
+# options. `check` runs `warpspec check`, and its `tlc` names the options that ask TLC the same;
+# without it, the release's answer is the reference. Both run without a GPU.
+# `cargo xtask verify kept-answers capture` writes the row of each new list under options/
+
+[[run]]
+id = "tlc-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = [] }
+
+[[run]]
+id = "tlc-cleanup"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-cleanup"] }
+
+[[run]]
+id = "tlc-terse"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-terse"] }
+
+[[run]]
+id = "tlc-gzip"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-gzip"] }
+
+[[run]]
+id = "tlc-fpbits-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-fpbits", "1"] }
+
+[[run]]
+id = "tlc-fpmem-0-3"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-fpmem", "0.3"] }
+
+[[run]]
+id = "tlc-teSpecOutDir-te"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-teSpecOutDir", "te"] }
+
+[[run]]
+id = "tlc-metadir-md"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-metadir", "md"] }
+
+[[run]]
+id = "tlc-lncheck-final"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-lncheck", "final"] }
+
+[[run]]
+id = "tlc-lncheck-seqfinal"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-lncheck", "seqfinal"] }
+
+[[run]]
+id = "tlc-lncheck-default"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-lncheck", "default"] }
+
+[[run]]
+id = "tlc-workers-auto"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-workers", "auto"] }
+
+[[run]]
+id = "tlc-workers-2"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-workers", "2"] }
+
+[[run]]
+id = "tlc-deadlock"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-deadlock"] }
+
+[[run]]
+id = "tlc-fp-3"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-fp", "3"] }
+
+[[run]]
+id = "tlc-seed-5"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-seed", "5"] }
+
+[[run]]
+id = "tlc-maxSetSize-1000"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-maxSetSize", "1000"] }
+
+[[run]]
+id = "tlc-userFile-user-out"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-userFile", "user.out"] }
+
+[[run]]
+id = "tlc-nowarning"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-nowarning"] }
+
+[[run]]
+id = "tlc-noGenerateSpecTE"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-noGenerateSpecTE"] }
+
+[[run]]
+id = "tlc-noGenerateSpecTEBin"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-noGenerateSpecTEBin"] }
+
+[[run]]
+id = "tlc-noTE"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-noTE"] }
+
+[[run]]
+id = "tlc-noTEBin"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-noTEBin"] }
+
+[[run]]
+id = "tlc-continue"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-continue"] }
+
+[[run]]
+id = "tlc-dfid-9"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-dfid", "9"] }
+
+[[run]]
+id = "tlc-simulate-num-3"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-simulate", "num=3"] }
+
+[[run]]
+id = "tlc-generate-num-3"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-generate", "num=3"] }
+
+[[run]]
+id = "tlc-simulate-num-3-file-walk"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-simulate", "num=3,file=walk"] }
+
+[[run]]
+id = "tlc-simulate-num-3-stats-off"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-simulate", "num=3,stats=off"] }
+
+[[run]]
+id = "tlc-simulate-num-3-depth-4-aril-2-seed-7"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-simulate", "num=3", "-depth", "4", "-aril", "2", "-seed", "7"] }
+
+[[run]]
+id = "tlc-coverage-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-coverage", "1"] }
+
+[[run]]
+id = "tlc-dump-all-dump"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-dump", "all.dump"] }
+
+[[run]]
+id = "tlc-dump-dot-actionlabels-colorize-graph-dot"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-dump", "dot,actionlabels,colorize", "graph.dot"] }
+
+[[run]]
+id = "tlc-postCondition-StepsPost-Holds"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-postCondition", "StepsPost!Holds"] }
+
+[[run]]
+id = "tlc-postCondition-StepsPost-Fails"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-postCondition", "StepsPost!Fails"] }
+
+[[run]]
+id = "tlc-checkpoint-0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-checkpoint", "0"] }
+
+[[run]]
+id = "tlc-checkpoint-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-checkpoint", "1"] }
+
+[[run]]
+id = "tlc-metadir-md-checkpoint-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-metadir", "md", "-checkpoint", "1"] }
+
+[[run]]
+id = "tlc-difftrace"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { tlc = ["-difftrace"] }
+
+[[run]]
+id = "tlc-fails-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = [] }
+
+[[run]]
+id = "tlc-fails-dumpTrace-json-trace-json"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-dumpTrace", "json", "trace.json"] }
+
+[[run]]
+id = "tlc-fails-dumpTrace-tla-trace-tla"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-dumpTrace", "tla", "trace.tla"] }
+
+[[run]]
+id = "tlc-fails-difftrace"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-difftrace"] }
+
+[[run]]
+id = "tlc-fails-view"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-view"] }
+
+[[run]]
+id = "tlc-fails-continue"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-continue"] }
+
+[[run]]
+id = "tlc-fails-continue-postCondition-StepsPost-Holds"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-continue", "-postCondition", "StepsPost!Holds"] }
+
+[[run]]
+id = "tlc-fails-continue-postCondition-StepsPost-Fails"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-continue", "-postCondition", "StepsPost!Fails"] }
+
+[[run]]
+id = "tlc-fails-postCondition-StepsPost-Fails"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { tlc = ["-postCondition", "StepsPost!Fails"] }
+
+[[run]]
+id = "tlc-deadlock-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsDeadlock"
+ask = { tlc = [] }
+
+[[run]]
+id = "tlc-deadlock-deadlock"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsDeadlock"
+ask = { tlc = ["-deadlock"] }
+
+[[run]]
+id = "tlc-live-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLive"
+ask = { tlc = [] }
+
+[[run]]
+id = "tlc-live-lncheck-off"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLive"
+ask = { tlc = ["-lncheck", "off"] }
+
+[[run]]
+id = "tlc-live-lncheck-final"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLive"
+ask = { tlc = ["-lncheck", "final"] }
+
+[[run]]
+id = "tlc-liveandsafe-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLiveAndSafe"
+ask = { tlc = [] }
+
+[[run]]
+id = "tlc-liveandsafe-lncheck-off"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLiveAndSafe"
+ask = { tlc = ["-lncheck", "off"] }
+
+[[run]]
+id = "tlc-liveandsafe-lncheck-final"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLiveAndSafe"
+ask = { tlc = ["-lncheck", "final"] }
+
+[[run]]
+id = "tlc-live-plain-live-spill-ram"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLive"
+ask = { tlc = [] }
+env = { WARPSPEC_LIVE_SPILL_RAM = "0" }
+
+[[run]]
+id = "tlc-view-view"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsView"
+ask = { tlc = ["-view"] }
+
+[[run]]
+id = "tlc-alias-dump-dot-graph-dot"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsAlias"
+ask = { tlc = ["-dump", "dot", "graph.dot"] }
+
+[[run]]
+id = "tlc-badview-view"
+spec = "tests/specs/tlc/BadView.tla"
+cfg = "BadView"
+ask = { tlc = ["-view"] }
+
+[[run]]
+id = "tlc-continuepost-continue-postCondition-ContinueOps-Fail"
+spec = "tests/specs/tlc/ContinuePost.tla"
+cfg = "ContinuePost"
+ask = { tlc = ["-continue", "-postCondition", "ContinueOps!Fail"] }
+
+[[run]]
+id = "tlc-counterliveness-plain-live-spill-ram"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterLiveness"
+ask = { tlc = [] }
+env = { WARPSPEC_LIVE_SPILL_RAM = "0" }
+
+[[run]]
+id = "check-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+
+[[run]]
+id = "check-cpu"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--cpu"], tlc = [] } }
+
+[[run]]
+id = "check-install-nvrtc"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--install-nvrtc"], tlc = [] } }
+
+[[run]]
+id = "check-gpu-device-0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--gpu-device", "0"], tlc = [] } }
+
+[[run]]
+id = "check-gpu-device-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--gpu-device", "1"], tlc = [] } }
+
+[[run]]
+id = "check-threads-2"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--threads", "2"], tlc = [] } }
+
+[[run]]
+id = "check-threads-auto"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--threads", "auto"], tlc = [] } }
+
+[[run]]
+id = "check-slots-2-16"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--slots", "2^16"], tlc = [] } }
+
+[[run]]
+id = "check-no-dense-bitmap"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--no-dense-bitmap"], tlc = [] } }
+
+[[run]]
+id = "check-frontier-2-10"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--frontier", "2^10"], tlc = [] } }
+
+[[run]]
+id = "check-compact-1024"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--compact", "1024"], tlc = [] } }
+
+[[run]]
+id = "check-fp128"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--fp128"], tlc = [] } }
+
+[[run]]
+id = "check-spill-sp-compact-1024"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--spill", "sp", "--compact", "1024"], tlc = [] } }
+
+[[run]]
+id = "check-spill-sp-spill-ram-1M-compact-1024"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--spill", "sp", "--spill-ram", "1M", "--compact", "1024"], tlc = [] } }
+
+[[run]]
+id = "check-auto-ram-1G"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--auto-ram", "1G"], tlc = [] } }
+
+[[run]]
+id = "check-checkpoint-saved"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--checkpoint", "saved"], tlc = [] } }
+
+[[run]]
+id = "check-checkpoint-saved-checkpoint-interval-0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--checkpoint", "saved", "--checkpoint-interval", "0"], tlc = [] } }
+
+[[run]]
+id = "check-lib"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--lib", "."], tlc = [] } }
+
+[[run]]
+id = "check-int-bits-8"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--int-bits", "8"], tlc = [] } }
+
+[[run]]
+id = "check-int-bits-32"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--int-bits", "32"], tlc = [] } }
+
+[[run]]
+id = "check-tlc-ints"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--tlc-ints"], tlc = [] } }
+
+[[run]]
+id = "check-seq-words-2"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--seq-words", "2"], tlc = [] } }
+
+[[run]]
+id = "check-seq-cap-room"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--seq-cap-room"], tlc = [] } }
+
+[[run]]
+id = "check-set-cap-4"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--set-cap", "4"], tlc = [] } }
+
+[[run]]
+id = "check-skip-liveness"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--skip-liveness"], tlc = [] } }
+
+[[run]]
+id = "check-max-code-mb-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--max-code-mb", "1"], tlc = [] } }
+
+[[run]]
+id = "check-max-code-mb-0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--max-code-mb", "0"], tlc = [] } }
+
+[[run]]
+id = "check-max-temps-100000"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--max-temps", "100000"], tlc = [] } }
+
+[[run]]
+id = "check-max-temps-0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--max-temps", "0"], tlc = [] } }
+
+[[run]]
+id = "check-unsafe-symmetry-liveness"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--unsafe-symmetry-liveness"], tlc = [] } }
+
+[[run]]
+id = "check-no-auto-widen"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--no-auto-widen"], tlc = [] } }
+
+[[run]]
+id = "check-coverage"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--coverage"], tlc = [] } }
+
+[[run]]
+id = "check-q"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["-q"], tlc = [] } }
+
+[[run]]
+id = "check-cache-dir-other"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--cache-dir", "other"], tlc = [] } }
+
+[[run]]
+id = "check-cache-max-64M"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--cache-max", "64M"], tlc = [] } }
+
+[[run]]
+id = "check-cache-max-unlimited"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--cache-max", "unlimited"], tlc = [] } }
+
+[[run]]
+id = "check-cache-max-0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--cache-max", "0"], tlc = [] } }
+
+[[run]]
+id = "check-no-cache"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--no-cache"], tlc = [] } }
+
+[[run]]
+id = "check-dump-dot-graph-dot"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--dump-dot", "graph.dot"], tlc = ["-dump", "dot", "graph.dot"] } }
+
+[[run]]
+id = "check-dump-states-states-txt"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--dump-states", "states.txt"], tlc = ["-dump", "states.txt"] } }
+
+[[run]]
+id = "check-dfid-5"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--dfid", "5"], tlc = ["-dfid", "5"] } }
+
+[[run]]
+id = "check-dfid-9"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--dfid", "9"], tlc = ["-dfid", "9"] } }
+
+[[run]]
+id = "check-simulate-num-traces-3-seed-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--simulate", "--num-traces", "3", "--seed", "1"], tlc = ["-simulate", "num=3"] } }
+
+[[run]]
+id = "check-generate-num-traces-3-seed-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--generate", "--num-traces", "3", "--seed", "1"], tlc = ["-generate", "num=3"] } }
+
+[[run]]
+id = "check-simulate-num-traces-3-depth-4-seed-1-aril-2"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--simulate", "--num-traces", "3", "--depth", "4", "--seed", "1", "--aril", "2"], tlc = ["-simulate", "num=3", "-depth", "4"] } }
+
+[[run]]
+id = "check-simulate-seed-1-replay-1"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = ["--simulate", "--seed", "1", "--replay", "1"], tlc = ["-simulate", "num=3"] } }
+
+[[run]]
+id = "check-deadlock-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsDeadlock"
+ask = { check = { args = [], tlc = [] } }
+
+[[run]]
+id = "check-deadlock-no-deadlock"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsDeadlock"
+ask = { check = { args = ["--no-deadlock"], tlc = ["-deadlock"] } }
+
+[[run]]
+id = "check-fails-plain"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = [], tlc = [] } }
+
+[[run]]
+id = "check-fails-no-trace"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = ["--no-trace"] } }
+
+[[run]]
+id = "check-fails-trace-limit-2-10"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = ["--trace-limit", "2^10"], tlc = [] } }
+
+[[run]]
+id = "check-fails-diff-trace"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = ["--diff-trace"], tlc = [] } }
+
+[[run]]
+id = "check-fails-dump-trace-json-trace-json"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = ["--dump-trace-json", "trace.json"], tlc = [] } }
+
+[[run]]
+id = "check-fails-dump-trace-tla-trace-tla"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = ["--dump-trace-tla", "trace.tla"], tlc = [] } }
+
+[[run]]
+id = "check-fails-continue"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsFails"
+ask = { check = { args = ["--continue"], tlc = ["-continue"] } }
+
+[[run]]
+id = "check-live-skip-liveness"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsLive"
+ask = { check = { args = ["--skip-liveness"], tlc = ["-lncheck", "off"] } }
+
+[[run]]
+id = "check-alias-dump-dot-graph-dot"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "StepsAlias"
+ask = { check = { args = ["--dump-dot", "graph.dot"], tlc = ["-dump", "dot", "graph.dot"] } }
+
+[[run]]
+id = "check-plain-cpu-backend"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_CPU_BACKEND = "jit" }
+
+[[run]]
+id = "check-plain-tier0"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_TIER0 = "0" }
+
+[[run]]
+id = "check-plain-tier0-max-ms"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_TIER0_MAX_MS = "1" }
+
+[[run]]
+id = "check-plain-cache-max"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_CACHE_MAX = "64M" }
+
+[[run]]
+id = "check-plain-isolate-runner"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_ISOLATE_RUNNER = "1" }
+
+[[run]]
+id = "check-plain-cuda-backend"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_CUDA_BACKEND = "ptx" }
+
+[[run]]
+id = "check-plain-install-nvrtc"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_INSTALL_NVRTC = "1" }
+
+[[run]]
+id = "check-plain-progress-secs"
+spec = "results/kept-answers/specs/options/Steps.tla"
+cfg = "Steps"
+ask = { check = { args = [], tlc = [] } }
+env = { WARPSPEC_PROGRESS_SECS = "1" }

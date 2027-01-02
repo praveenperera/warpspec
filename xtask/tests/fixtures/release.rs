@@ -121,7 +121,7 @@ pub fn evidence(sha: &str, shards: Vec<Value>, archive: &[u8]) -> Value {
             ..Default::default()
         });
     }
-    let cells = json!({"commit_sha":sha,"tests":inventory()["cross_product"]});
+    let cells = json!({"commit_sha":sha,"engines":["interp","jit","rustc"],"tests":inventory()["cross_product"]});
     json!({"tlc_version":"2.20","workflows":workflows,"soundness_audit":{"total_shards":18,"shards":shards},
         "summaries":{"candidate":sha,"matrix_run_id":13,"matrix_attempt":1,"tlc_suite":{"commit_sha":sha,"revision":baseline.tlaplus,"models":models},"fuzz_diff":campaigns,"fuzztla":matrix,"cross_product":cells,
         "corpus":{"examples":"286420be198d38e1b61c5d55b6d7a912b6386642","previous":PREVIOUS,

@@ -5,7 +5,7 @@
 use warpspec_sema::Interner;
 use warpspec_tlc_value::{
     Budget, Dom, DomainOrder, FcnKind, Items, KeyRefusal, Lazy, LazySet, LookupStrategy,
-    Normalization, Value, cmp, eq, member, order::settle, tlc_size,
+    Normalization, Value, cmp, eq, member, order::settle, set_enum_items, stdlib, tlc_size,
 };
 use warpspec_value::canon::{CanonValue, NameTable, OpError, OpFault, Tree, ops};
 use warpspec_value::entries::Allocation;
@@ -481,4 +481,48 @@ fn a_function_on_an_interval_past_one_is_not_admitted_as_its_graph() {
         Ok(None),
         "the function is left as it is"
     );
+}
+
+/// A union of many functions between model values looks each up by what it maps, and holds what
+/// comparing it with every member gives, in the same order
+#[test]
+fn a_union_of_many_permutations_keeps_what_comparing_each_does() {
+    let i = Interner::default();
+    let atoms: Vec<Value> = (0..7)
+        .map(|k| Value::Model(i.atom(&format!("m{k}"))))
+        .collect();
+    let permutations = |set: &[Value]| {
+        let mut orders = vec![Vec::new()];
+        for _ in set {
+            let next = |o: &Vec<usize>| {
+                let left = (0..set.len())
+                    .filter(|k| !o.contains(k))
+                    .collect::<Vec<_>>();
+                let longer = left.into_iter().map(|k| [o.as_slice(), &[k]].concat());
+                longer.collect::<Vec<_>>()
+            };
+            orders = orders.iter().flat_map(next).collect();
+        }
+        let function = |order: &Vec<usize>| {
+            let entries = set
+                .iter()
+                .cloned()
+                .zip(order.iter().map(|&k| set[k].clone()));
+            Value::fun(entries.collect(), Dom::Listed, B).unwrap()
+        };
+        orders.iter().map(function).collect::<Vec<_>>()
+    };
+    let left = permutations(&atoms[..6]);
+    let mut right = permutations(&atoms[1..]);
+    right.extend(left.iter().step_by(3).cloned());
+    let mut want = left.clone();
+    for x in &right {
+        if !left.iter().any(|y| eq(x, y, B).unwrap()) {
+            want.push(x.clone());
+        }
+    }
+    assert_eq!(want.len(), 2 * 720);
+    let set = |xs: Vec<Value>| Value::enumeration(xs, B).unwrap();
+    let union = stdlib::cup(set(left), set(right), B).unwrap();
+    assert_eq!(set_enum_items(&union).unwrap()[..], want);
 }

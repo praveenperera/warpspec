@@ -128,7 +128,7 @@ impl Field {
     }
 
     /// Calls `f` on every leaf of this part of the state, in layout order
-    fn each_leaf(&self, f: &mut dyn FnMut(Leaf) -> BuildResult<()>) -> BuildResult<()> {
+    pub(super) fn each_leaf(&self, f: &mut dyn FnMut(Leaf) -> BuildResult<()>) -> BuildResult<()> {
         match self {
             Field::Handle(l) | Field::Bool(l) => f(*l),
             Field::Int { leaf, .. } | Field::Enum { leaf, .. } => leaf.map_or(Ok(()), f),

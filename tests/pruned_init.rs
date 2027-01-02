@@ -96,14 +96,17 @@ fn compare(
         r
     };
     let reference = run("interp", &[]);
-    for (backend, hit) in [
-        (harness::AUTO_COLD, None),
-        ("jit", Some(false)),
-        ("jit", Some(true)),
-        ("auto", Some(true)),
-        ("rustc", None),
-        ("rustc", Some(true)),
-    ] {
+    for (backend, hit) in harness::active_rows(
+        [
+            (harness::AUTO_COLD, None),
+            ("jit", Some(false)),
+            ("jit", Some(true)),
+            ("auto", Some(true)),
+            ("rustc", None),
+            ("rustc", Some(true)),
+        ],
+        |row| row.0,
+    ) {
         let r = run(backend, &[]);
         for field in ["result", "trace", "violation", "error"] {
             assert_eq!(r[field], reference[field], "{backend} {field}: {r}");

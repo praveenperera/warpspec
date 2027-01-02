@@ -274,7 +274,7 @@ fn continue_reports_a_violation_its_replay_passes_over() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (tla, cfg) = spec(c);
         write_spec(dir.path(), c.name, &tla, &cfg);
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
             let at = format!("{} -continue on {backend}", c.name);
             assert_eq!(code, Some(14), "{at}: {text}");
@@ -384,7 +384,7 @@ fn continue_stops_at_a_pruned_successors_error_with_its_class() {
             let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
             assert_eq!(code, Some(want), "{name} --continue on {backend}: {v}");
         }
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
             assert_eq!(code, Some(want), "{name} -continue on {backend}: {text}");
         }
@@ -423,7 +423,7 @@ fn continue_keeps_the_violations_before_a_pruned_successors_error() {
             let s = stopped(&v);
             assert_eq!([&s["generated"], &s["distinct"]], [3, 2], "{at}");
         }
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
             let at = format!("{name} -continue on {backend}: {text}");
             assert_eq!(code, Some(want), "{at}");
@@ -760,7 +760,7 @@ fn dfid_checks_a_successor_before_a_later_constraint_raises() {
     let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
     for depth in [2, 3] {
         let extra = ["--dfid".to_string(), depth.to_string()];
-        for backend in DFID {
+        for backend in crate::harness::active_backends(&DFID) {
             let at = format!("{} --dfid {depth} on {backend}", c.name);
             let (code, v) = check(&p, &f, backend, &extra);
             // compiled DFID declines an action whose constraint raises before the vector finishes
@@ -874,7 +874,7 @@ fn dfid_splits_next_as_tlc_does() {
         let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
         for depth in [2, 3] {
             let extra = ["--dfid".to_string(), depth.to_string()];
-            for backend in DFID {
+            for backend in crate::harness::active_backends(&DFID) {
                 let at = format!("{name} --dfid {depth} on {backend}");
                 let (code, v) = check(&p, &f, backend, &extra);
                 if want == 255 {
@@ -918,7 +918,7 @@ fn dfid_meets_an_error_later_in_the_same_action_first() {
     let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
     for depth in [2, 3] {
         let extra = ["--dfid".to_string(), depth.to_string()];
-        for backend in DFID {
+        for backend in crate::harness::active_backends(&DFID) {
             let at = format!("{} --dfid {depth} on {backend}", c.name);
             let (code, v) = check(&p, &f, backend, &extra);
             // compiled DFID declines an action that raises mid-slot before the vector finishes
@@ -995,7 +995,7 @@ Inv == x # 1
     let (p_bfs, f_bfs) = write_spec(dir.path(), "NestedLetInstBfs", bfs_tla, cfg);
 
     let dfid_extra = ["--dfid".to_string(), "3".to_string()];
-    for backend in DFID {
+    for backend in crate::harness::active_backends(&DFID) {
         let at = format!("NestedLetInst --dfid 3 on {backend}");
         let (code, v) = check(&p_dfid, &f_dfid, backend, &dfid_extra);
         if matches!(backend, "jit" | "rustc") {
@@ -1011,7 +1011,7 @@ Inv == x # 1
         }
     }
 
-    for backend in DFID {
+    for backend in crate::harness::active_backends(&DFID) {
         let at = format!("NestedLetInstBfs on {backend}");
         let (code, v) = check(&p_bfs, &f_bfs, backend, &[]);
         assert_eq!(code, Some(12), "{at}: {v}");

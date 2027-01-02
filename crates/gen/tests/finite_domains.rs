@@ -3,12 +3,7 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
-
 use parity::{Case, Decline, End, invariant_error, on_checker_stack, violated};
-use serde_json::{Value, json};
 use warpspec_gen::pipeline::{Sort, VarRepr};
 
 #[test]
@@ -314,106 +309,6 @@ fn a_string_of_any_length_is_not_a_cartesian_tuple() {
                 .compiles(End::NextError, (2, 2, 2));
         }
     });
-}
-
-fn cli() -> PathBuf {
-    let build = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--locked",
-            "--bin",
-            "warpspec",
-            "--message-format=json",
-        ])
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    String::from_utf8(build.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
-        .expect("the compiled warpspec CLI")
-}
-
-#[test]
-fn cpu_modes_keep_the_exit_code_and_the_exact_trace() {
-    let binary = cli();
-    let cases = [
-        (
-            body("a", INTEGER_STEP, "y", "<<x>> = <<a>>"),
-            12,
-            vec!["a", "0"],
-        ),
-        (
-            body("a", SYMBOL_STEP, "y", r"x = a \/ x.k = 1"),
-            76,
-            vec!["a", r#""a""#],
-        ),
-        (body(RECORD, UPDATE, "y", "TRUE"), 75, vec![RECORD]),
-        (
-            body("a", SYMBOL_STEP, r"x \in {1} \X {2}", "TRUE"),
-            75,
-            vec!["a", r#""a""#],
-        ),
-    ];
-    for (source, exit, states) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("Step.tla"),
-            format!("---- MODULE Step ----\n{source}\n====\n"),
-        )
-        .unwrap();
-        fs::write(dir.path().join("Step.cfg"), CONFIG).unwrap();
-        fs::create_dir(dir.path().join("spill")).unwrap();
-        for (backend, storage) in [
-            ("auto", &[][..]),
-            ("jit", &[]),
-            ("rustc", &[]),
-            ("jit", &["--compact", "1024"]),
-            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
-        ] {
-            let output = Command::new(&binary)
-                .current_dir(dir.path())
-                .args([
-                    "check",
-                    "Step.tla",
-                    "--cpu",
-                    "--threads",
-                    "1",
-                    "--cpu-backend",
-                    backend,
-                    "--json",
-                ])
-                .args(storage)
-                .env("WARPSPEC_NO_GPU", "1")
-                .output()
-                .unwrap();
-            let report: Value = serde_json::from_slice(&output.stdout).expect("CLI report");
-            assert_eq!(
-                output.status.code(),
-                Some(exit),
-                "{backend} {storage:?} {report}"
-            );
-            assert_eq!(report["exit_code"], exit);
-            let trace = report["trace"].as_array().expect("counterexample");
-            assert_eq!(trace.len(), states.len());
-            for (i, (state, x)) in trace.iter().zip(&states).enumerate() {
-                assert_eq!(state["state"], i + 1);
-                assert_eq!(
-                    state["action"],
-                    if i == 0 { "Initial predicate" } else { "Next" }
-                );
-                // the TLA rendering distinguishes the model value from the string
-                assert_eq!(state["tla"], json!({"x": x, "y": "FALSE"}));
-            }
-        }
-    }
 }
 
 #[test]

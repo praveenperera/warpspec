@@ -9,7 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::oracle::{
-    Claim, InitialCandidate, Model, ModelTraits, Oracle, ReportedFailure, Search, Trace, Walk,
+    Claim, InitialCandidate, Model, ModelTraits, Oracle, ReportedFailure, Search, ToolRun, Trace,
+    Walk,
 };
 use crate::tlc_cache::{Jar, JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg};
 use crate::util::{Waited, capture};
@@ -349,37 +350,128 @@ pub(super) fn printed_run(
     }
 }
 
-/// The lines of `-tool` output the model printed: those outside TLC's message frames once SANY
-/// has finished, as SANY's own lines are unframed
+/// One of TLC's own messages in `-tool` output
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolMessage {
+    pub(crate) code: String,
+    /// 1 for an error
+    pub(crate) severity: u8,
+    pub(crate) text: String,
+    /// How many lines the model had printed before it
+    pub(crate) printed_before: usize,
+}
+
+/// `-tool` output: TLC's framed messages, and the lines the model printed between them
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolOutput {
+    pub(crate) messages: Vec<ToolMessage>,
+    pub(crate) printed: Vec<String>,
+}
+
 fn model_prints(stdout: &str) -> Result<Vec<String>> {
+    Ok(tool_output(stdout)?.printed)
+}
+
+/// Separates messages from prints. A print is a line outside TLC's message frames once SANY
+/// has finished, as SANY's own lines are unframed. A message TLC writes inside another, as it
+/// does for an error it did not expect, is part of the outer one's text
+pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
     const SANY_FINISHED: &str = "2219";
-    let code = |line: &str, edge: &str| -> Option<String> {
-        let message = line.strip_prefix(edge)?.strip_suffix(" @!@!@")?;
-        Some(message.split(':').next()?.to_owned())
+    const START: &str = "@!@!@STARTMSG ";
+    let edge = |line: &str, edge: &str| -> Option<String> {
+        Some(line.strip_prefix(edge)?.strip_suffix(" @!@!@")?.to_owned())
     };
-    let mut frame: Option<String> = None;
+    let mut open: Vec<(ToolMessage, Vec<String>)> = Vec::new();
     let mut parsed = false;
-    let mut prints = Vec::new();
+    let mut output = ToolOutput::default();
     for line in stdout.lines() {
-        if let Some(start) = code(line, "@!@!@STARTMSG ") {
-            ensure!(frame.is_none(), "TLC message {start} inside another");
-            frame = Some(start);
-        } else if let Some(end) = code(line, "@!@!@ENDMSG ") {
-            ensure!(
-                frame.as_ref() == Some(&end),
-                "TLC message {end} ends without its start"
-            );
+        // the inner message starts on the line that introduces it
+        let line = match (open.last_mut(), line.find(START)) {
+            (Some((_, text)), Some(at)) if at > 0 => {
+                text.push(line[..at].to_owned());
+                &line[at..]
+            }
+            _ => line,
+        };
+        if let Some(start) = edge(line, START) {
+            let (code, severity) = start
+                .split_once(':')
+                .ok_or_else(|| eyre!("TLC message {start} has no severity"))?;
+            let message = ToolMessage {
+                code: code.to_owned(),
+                severity: severity.parse()?,
+                text: String::new(),
+                printed_before: output.printed.len(),
+            };
+            open.push((message, Vec::new()));
+        } else if let Some(end) = edge(line, "@!@!@ENDMSG ") {
+            let Some((mut message, text)) = open.pop().filter(|(m, _)| m.code == end) else {
+                bail!("TLC message {end} ends without its start");
+            };
             parsed |= end == SANY_FINISHED;
-            frame = None;
+            if let Some((_, outer)) = open.last_mut() {
+                outer.extend(text);
+            } else {
+                message.text = text.join("\n");
+                output.messages.push(message);
+            }
         } else {
             ensure!(!line.contains("@!@!@"), "unreadable TLC message: {line}");
-            if parsed && frame.is_none() {
-                prints.push(line.to_owned());
+            match open.last_mut() {
+                Some((_, text)) => text.push(line.to_owned()),
+                None if parsed => output.printed.push(line.to_owned()),
+                None => {}
             }
         }
     }
-    ensure!(parsed && frame.is_none(), "incomplete TLC messages");
-    Ok(prints)
+    ensure!(parsed && open.is_empty(), "incomplete TLC messages");
+    Ok(output)
+}
+
+/// Runs TLC on `model` with `flags` and returns its exit code and `-tool` output
+pub(super) fn tool_run(oracle: &Oracle, model: &Model<'_>, flags: &[String]) -> Result<ToolRun> {
+    pinned_jars(oracle)?;
+    let scratch = tempfile::tempdir()?;
+    let mut invocation = invocation(oracle, model, scratch.path())?;
+    // a deep recursion must not overflow the stack in one run and answer in the next
+    for arg in ["-Dtlc2.tool.impl.Tool.cdot=true", "-Xss64m"] {
+        invocation.jvm.push(JvmArg::parse(arg)?);
+    }
+    invocation
+        .tlc
+        .extend(TlcArg::flags(flags.iter().map(String::as_str)));
+    let ran = crate::tlc::cached_oracle(&oracle.cache, &invocation, oracle.timeout, |_| true)?;
+    Ok(match ran {
+        Outcome::Exited(out) => ToolRun::Exited {
+            exit: out.exit_code,
+            stdout: out.stdout,
+        },
+        Outcome::Killed { .. } => ToolRun::Killed,
+        Outcome::TimedOut { .. } => ToolRun::TimedOut,
+    })
+}
+
+pub(super) fn run_in(oracle: &Oracle, dir: &Path, args: &[String]) -> Result<ToolRun> {
+    pinned_jars(oracle)?;
+    let classpath = std::env::join_paths([&oracle.jar, &oracle.community])?;
+    let mut cmd = Command::new(&oracle.java);
+    cmd.current_dir(dir)
+        .args(["-XX:+UseParallelGC", "-Xmx1g", "-Xss64m"])
+        .arg("-Dtlc2.tool.impl.Tool.cdot=true")
+        .arg("-cp")
+        .arg(classpath)
+        .arg("tlc2.TLC")
+        .args(args);
+    Ok(match capture(&mut cmd, Some(oracle.timeout))? {
+        Waited::TimedOut => ToolRun::TimedOut,
+        Waited::Done(out) => match out.status.code() {
+            Some(exit) => ToolRun::Exited {
+                exit,
+                stdout: out.stdout,
+            },
+            None => ToolRun::Killed,
+        },
+    })
 }
 
 pub(super) struct Driver<'a> {
@@ -508,6 +600,15 @@ mod tests {
         );
         assert_eq!(model_prints(&run).unwrap(), ["<< 1,", "   2 >>", "3"]);
         assert_eq!(model_prints(&parsed).unwrap(), Vec::<String>::new());
+        let nested = format!(
+            "{parsed}@!@!@STARTMSG 1000:1 @!@!@\nunexpected\n: {}@!@!@ENDMSG 1000 @!@!@\n4\n",
+            message(2132, "boom")
+        );
+        let output = tool_output(&nested).unwrap();
+        assert_eq!(output.printed, ["4"]);
+        let error = output.messages.last().unwrap();
+        assert_eq!((error.code.as_str(), error.severity), ("1000", 1));
+        assert_eq!(error.text, "unexpected\n: \nboom");
         for bad in [
             "1\n".to_owned(),
             format!("{parsed}@!@!@STARTMSG 2186:0 @!@!@\n"),

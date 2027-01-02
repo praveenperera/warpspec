@@ -1,0 +1,776 @@
+{
+  "case": {
+    "id": "PrintEveryPlace",
+    "spec": "specs/effects/PrintEveryPlace.tla",
+    "cfg": "PrintEveryPlace"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "PrintEveryPlace.cfg": "67a092856d1eea5dc6d73ba9b2608d3fab1891c16416c0f9fb24922a74b0c7fc",
+    "PrintEveryPlace.tla": "8585b942708e57053842d87d8534aedd96cad1ef052a706d040f351f7d2b1c19"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 8,
+          "distinct": 5,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "said": "TRUE",
+            "sum": "0",
+            "x": "0"
+          },
+          {
+            "said": "TRUE",
+            "sum": "1",
+            "x": "0"
+          },
+          {
+            "said": "TRUE",
+            "sum": "2",
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"constraint\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"invariant\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"invariant\", 1, 0>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"action\", 0, 0, 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 1>>",
+          "<<\"action\", 0, 0, 0, 1>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"invariant\", 0, 1>>",
+          "<<\"step\", 0, 0>>",
+          "<<\"next\", 1, 0>>",
+          "<<\"constraint\", 2, 0>>",
+          "<<\"invariant\", 2, 0>>",
+          "<<\"step\", 1, 2>>",
+          "<<\"constraint\", 1, 1>>",
+          "<<\"action\", 1, 0, 1, 1>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"invariant\", 1, 1>>",
+          "<<\"step\", 1, 1>>",
+          "<<\"next\", 0, 1>>",
+          "<<\"constraint\", 1, 1>>",
+          "<<\"action\", 0, 1, 1, 1>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 2>>",
+          "<<\"action\", 0, 1, 0, 2>>",
+          "<<\"view\", 0, 2>>",
+          "<<\"invariant\", 0, 2>>"
+        ],
+        "trace_prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"alias\", 0, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"alias\", 0, 1>>",
+          "<<\"next\", 0, 1>>",
+          "<<\"alias\", 0, 2>>",
+          "<<\"view\", 0, 2>>",
+          "<<\"init\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"next\", 0, 1>>",
+          "<<\"alias\", 0, 0>>",
+          "<<\"alias\", 0, 1>>",
+          "<<\"alias\", 0, 2>>"
+        ],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 12,
+          "distinct": 6,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "said": "TRUE",
+            "sum": "0",
+            "x": "0"
+          },
+          {
+            "said": "TRUE",
+            "sum": "1",
+            "x": "0"
+          },
+          {
+            "said": "TRUE",
+            "sum": "2",
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"constraint\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"invariant\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"invariant\", 1, 0>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"action\", 0, 0, 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 1>>",
+          "<<\"action\", 0, 0, 0, 1>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"invariant\", 0, 1>>",
+          "<<\"step\", 0, 0>>",
+          "<<\"next\", 1, 0>>",
+          "<<\"constraint\", 2, 0>>",
+          "<<\"invariant\", 2, 0>>",
+          "<<\"step\", 1, 2>>",
+          "<<\"constraint\", 1, 1>>",
+          "<<\"action\", 1, 0, 1, 1>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"invariant\", 1, 1>>",
+          "<<\"step\", 1, 1>>",
+          "<<\"next\", 0, 1>>",
+          "<<\"constraint\", 1, 1>>",
+          "<<\"action\", 0, 1, 1, 1>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 2>>",
+          "<<\"action\", 0, 1, 0, 2>>",
+          "<<\"view\", 0, 2>>",
+          "<<\"invariant\", 0, 2>>"
+        ],
+        "trace_prints": [
+          "<<\"view\", 0, 1>>",
+          "<<\"init\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"alias\", 0, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"alias\", 0, 1>>",
+          "<<\"next\", 0, 1>>",
+          "<<\"alias\", 0, 2>>",
+          "<<\"step\", 0, 0>>",
+          "<<\"next\", 1, 1>>",
+          "<<\"constraint\", 2, 1>>",
+          "<<\"invariant\", 2, 1>>",
+          "<<\"step\", 1, 2>>",
+          "<<\"constraint\", 1, 2>>",
+          "<<\"action\", 1, 1, 1, 2>>",
+          "<<\"view\", 1, 2>>",
+          "<<\"invariant\", 1, 2>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"init\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"alias\", 1, 0>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"next\", 1, 0>>",
+          "<<\"view\", 2, 0>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"alias\", 1, 1>>",
+          "<<\"next\", 1, 1>>",
+          "<<\"alias\", 1, 2>>",
+          "<<\"step\", 1, 1>>",
+          "<<\"next\", 0, 2>>",
+          "<<\"constraint\", 1, 2>>",
+          "<<\"action\", 0, 2, 1, 2>>",
+          "<<\"view\", 1, 2>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"next\", 1, 2>>",
+          "<<\"constraint\", 2, 2>>",
+          "<<\"invariant\", 2, 2>>",
+          "<<\"view\", 1, 2>>",
+          "<<\"init\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"next\", 1, 0>>",
+          "<<\"view\", 2, 0>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"alias\", 1, 0>>",
+          "<<\"alias\", 1, 1>>",
+          "<<\"view\", 1, 2>>",
+          "<<\"next\", 1, 1>>",
+          "<<\"view\", 2, 1>>",
+          "<<\"view\", 1, 2>>",
+          "<<\"alias\", 1, 2>>",
+          "<<\"next\", 1, 2>>",
+          "<<\"alias\", 2, 2>>",
+          "<<\"step\", 1, 2>>"
+        ],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "x": "0",
+            "y": "1"
+          },
+          {
+            "x": "0",
+            "y": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"init\", 1, 0>>",
+          "<<\"constraint\", 0, 0>>",
+          "<<\"view\", 0, 0>>",
+          "<<\"invariant\", 0, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"invariant\", 1, 0>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"action\", 0, 0, 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 1>>",
+          "<<\"action\", 0, 0, 0, 1>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"invariant\", 0, 1>>",
+          "<<\"step\", 0, 0>>",
+          "<<\"next\", 1, 0>>",
+          "<<\"constraint\", 2, 0>>",
+          "<<\"invariant\", 2, 0>>",
+          "<<\"step\", 1, 2>>",
+          "<<\"constraint\", 1, 1>>",
+          "<<\"action\", 1, 0, 1, 1>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"invariant\", 1, 1>>",
+          "<<\"step\", 1, 1>>",
+          "<<\"next\", 0, 0>>",
+          "<<\"constraint\", 1, 0>>",
+          "<<\"action\", 0, 0, 1, 0>>",
+          "<<\"view\", 1, 0>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 1>>",
+          "<<\"action\", 0, 0, 0, 1>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"step\", 0, 0>>",
+          "<<\"next\", 0, 1>>",
+          "<<\"constraint\", 1, 1>>",
+          "<<\"action\", 0, 1, 1, 1>>",
+          "<<\"view\", 1, 1>>",
+          "<<\"step\", 0, 1>>",
+          "<<\"constraint\", 0, 2>>",
+          "<<\"action\", 0, 1, 0, 2>>",
+          "<<\"view\", 0, 2>>",
+          "<<\"invariant\", 0, 2>>"
+        ],
+        "trace_prints": [
+          "<<\"view\", 0, 0>>",
+          "<<\"view\", 0, 1>>",
+          "<<\"view\", 0, 2>>"
+        ],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "said": "TRUE",
+              "sum": "0",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "1",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "2",
+              "x": "0"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"init\", 0, 0>>",
+            "<<\"constraint\", 0, 0>>",
+            "<<\"view\", 0, 0>>",
+            "<<\"invariant\", 0, 0>>",
+            "<<\"init\", 1, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"invariant\", 1, 0>>",
+            "<<\"next\", 0, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"action\", 0, 0, 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 1>>",
+            "<<\"action\", 0, 0, 0, 1>>",
+            "<<\"view\", 0, 1>>",
+            "<<\"invariant\", 0, 1>>",
+            "<<\"step\", 0, 0>>",
+            "<<\"next\", 1, 0>>",
+            "<<\"constraint\", 2, 0>>",
+            "<<\"invariant\", 2, 0>>",
+            "<<\"step\", 1, 2>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 1, 0, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"invariant\", 1, 1>>",
+            "<<\"step\", 1, 1>>",
+            "<<\"next\", 0, 1>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 0, 1, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 2>>",
+            "<<\"action\", 0, 1, 0, 2>>",
+            "<<\"view\", 0, 2>>",
+            "<<\"invariant\", 0, 2>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "said": "TRUE",
+              "sum": "0",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "1",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "2",
+              "x": "0"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"init\", 0, 0>>",
+            "<<\"constraint\", 0, 0>>",
+            "<<\"view\", 0, 0>>",
+            "<<\"invariant\", 0, 0>>",
+            "<<\"init\", 1, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"invariant\", 1, 0>>",
+            "<<\"next\", 0, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"action\", 0, 0, 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 1>>",
+            "<<\"action\", 0, 0, 0, 1>>",
+            "<<\"view\", 0, 1>>",
+            "<<\"invariant\", 0, 1>>",
+            "<<\"step\", 0, 0>>",
+            "<<\"next\", 1, 0>>",
+            "<<\"constraint\", 2, 0>>",
+            "<<\"invariant\", 2, 0>>",
+            "<<\"step\", 1, 2>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 1, 0, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"invariant\", 1, 1>>",
+            "<<\"step\", 1, 1>>",
+            "<<\"next\", 0, 1>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 0, 1, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 2>>",
+            "<<\"action\", 0, 1, 0, 2>>",
+            "<<\"view\", 0, 2>>",
+            "<<\"invariant\", 0, 2>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "said": "TRUE",
+              "sum": "0",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "1",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "2",
+              "x": "0"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"init\", 0, 0>>",
+            "<<\"constraint\", 0, 0>>",
+            "<<\"view\", 0, 0>>",
+            "<<\"invariant\", 0, 0>>",
+            "<<\"init\", 1, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"invariant\", 1, 0>>",
+            "<<\"next\", 0, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"action\", 0, 0, 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 1>>",
+            "<<\"action\", 0, 0, 0, 1>>",
+            "<<\"view\", 0, 1>>",
+            "<<\"invariant\", 0, 1>>",
+            "<<\"step\", 0, 0>>",
+            "<<\"next\", 1, 0>>",
+            "<<\"constraint\", 2, 0>>",
+            "<<\"invariant\", 2, 0>>",
+            "<<\"step\", 1, 2>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 1, 0, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"invariant\", 1, 1>>",
+            "<<\"step\", 1, 1>>",
+            "<<\"next\", 0, 1>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 0, 1, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 2>>",
+            "<<\"action\", 0, 1, 0, 2>>",
+            "<<\"view\", 0, 2>>",
+            "<<\"invariant\", 0, 2>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "said": "TRUE",
+              "sum": "0",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "1",
+              "x": "0"
+            },
+            {
+              "said": "TRUE",
+              "sum": "2",
+              "x": "0"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"init\", 0, 0>>",
+            "<<\"constraint\", 0, 0>>",
+            "<<\"view\", 0, 0>>",
+            "<<\"invariant\", 0, 0>>",
+            "<<\"init\", 1, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"invariant\", 1, 0>>",
+            "<<\"next\", 0, 0>>",
+            "<<\"constraint\", 1, 0>>",
+            "<<\"action\", 0, 0, 1, 0>>",
+            "<<\"view\", 1, 0>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 1>>",
+            "<<\"action\", 0, 0, 0, 1>>",
+            "<<\"view\", 0, 1>>",
+            "<<\"invariant\", 0, 1>>",
+            "<<\"step\", 0, 0>>",
+            "<<\"next\", 1, 0>>",
+            "<<\"constraint\", 2, 0>>",
+            "<<\"invariant\", 2, 0>>",
+            "<<\"step\", 1, 2>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 1, 0, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"invariant\", 1, 1>>",
+            "<<\"step\", 1, 1>>",
+            "<<\"next\", 0, 1>>",
+            "<<\"constraint\", 1, 1>>",
+            "<<\"action\", 0, 1, 1, 1>>",
+            "<<\"view\", 1, 1>>",
+            "<<\"step\", 0, 1>>",
+            "<<\"constraint\", 0, 2>>",
+            "<<\"action\", 0, 1, 0, 2>>",
+            "<<\"view\", 0, 2>>",
+            "<<\"invariant\", 0, 2>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, Print or PrintT is not supported: the CONSTRAINT then runs after the ACTION_CONSTRAINT, where TLC runs it first"
+      }
+    }
+  }
+}

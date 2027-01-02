@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod backends;
+pub use backends::*;
+
 /// The repository root
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -102,7 +105,7 @@ fn guard_unfiltered_audit() {
                  and runs only before a release. Pass a module or test filter \
                  (`cargo test --test soundness_audit <module>`), run one shard \
                  (`scripts/ci_tests.py run soundness_audit K/18`), or set \
-                 {FULL_SOUNDNESS_AUDIT}=1 for an intentional full run"
+                 {FULL_SOUNDNESS_AUDIT}=1 and {TEST_RUSTC}=1 for an intentional full run"
             )
         })
     });
@@ -119,62 +122,6 @@ fn guard_unfiltered_audit() {
 /// run cached never makes the check warm, and a suite looping over its backends checks tier
 /// 0's verdicts against TLC's too
 pub const AUTO_COLD: &str = "auto-cold";
-
-/// Opt-in environment variable enabling per-spec `--cpu-backend rustc` subprocess runs inside
-/// differential backend loops (enabled on nightly/release runs, off in default per-PR loops)
-pub const TEST_RUSTC: &str = "WARPSPEC_TEST_RUSTC";
-
-/// Whether per-spec `--cpu-backend rustc` checks are enabled in differential backend loops
-pub fn test_rustc_enabled() -> bool {
-    std::env::var(TEST_RUSTC).is_ok_and(|v| v == "1")
-}
-
-/// Filters `"rustc"` out of a slice of CPU backend names unless [`TEST_RUSTC`] is `"1"`
-pub fn active_backends<'a>(backends: &[&'a str]) -> Vec<&'a str> {
-    backends
-        .iter()
-        .copied()
-        .filter(|b| *b != "rustc" || test_rustc_enabled())
-        .collect()
-}
-
-/// Static CPU backend pair whose active slice omits `"rustc"` unless [`TEST_RUSTC`] is `"1"`
-#[derive(Clone, Copy)]
-pub struct BackendList {
-    pub all: &'static [&'static str],
-    pub fast: &'static [&'static str],
-}
-
-impl BackendList {
-    pub fn as_slice(self) -> &'static [&'static str] {
-        if test_rustc_enabled() {
-            self.all
-        } else {
-            self.fast
-        }
-    }
-
-    pub fn iter(self) -> std::slice::Iter<'static, &'static str> {
-        self.as_slice().iter()
-    }
-
-    pub fn len(self) -> usize {
-        self.as_slice().len()
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.as_slice().is_empty()
-    }
-}
-
-impl IntoIterator for BackendList {
-    type Item = &'static str;
-    type IntoIter = std::iter::Copied<std::slice::Iter<'static, &'static str>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter().copied()
-    }
-}
 
 /// The `--cpu-backend` value of a backend a test names, which is [`AUTO_COLD`]'s `auto`.
 /// Private, so no caller can pass [`AUTO_COLD`] on as `auto` and lose [`keep_cold`]

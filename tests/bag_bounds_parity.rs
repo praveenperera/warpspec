@@ -159,7 +159,7 @@ fn a_constant_bag_keeps_its_operators_limit() {
         "(SetToBag(1..6) (+) SetToBag(7..12)) # <<>>",
         r"CopiesIn(11, [i \in 1..10 |-> 1] (+) (11 :> 1)) = 1",
     ] {
-        for engine in ALL {
+        for engine in crate::harness::active_backends(ALL) {
             let at = format!("{sum} on {engine}");
             assert_passed(&at, &check("n' = n", sum, engine), (1, 2, 1));
         }
@@ -169,10 +169,10 @@ fn a_constant_bag_keeps_its_operators_limit() {
         ("BagOfAll(LAMBDA e : e, SetToBag(1..11)) # <<>>", false),
         (r"([i \in 1..10 |-> 1] @@ (11 :> 1)) # <<>>", true),
     ] {
-        for engine in ALL {
+        for engine in crate::harness::active_backends(ALL) {
             let at = format!("{limited} on {engine}");
             let answer = check("n' = n", limited, engine);
-            if planned || DYNAMIC.contains(engine) {
+            if planned || DYNAMIC.contains(&engine) {
                 assert_limited(&at, &answer, 75, 1);
             } else {
                 assert_declined(&at, &answer, "generation", "unsupported");
@@ -343,10 +343,10 @@ fn an_empty_bag_ignores_an_update_at_any_key() {
         ("BagUnion({})", true),
     ] {
         let inv = update(bag);
-        for engine in ALL {
+        for engine in crate::harness::active_backends(ALL) {
             let at = format!("{inv} on {engine}");
             let answer = check_with_two("0", "n' = n", &inv, engine);
-            if planned || DYNAMIC.contains(engine) {
+            if planned || DYNAMIC.contains(&engine) {
                 assert_passed(&at, &answer, (1, 2, 1));
             } else {
                 assert_declined(&at, &answer, "generation", "unsupported");
@@ -354,7 +354,7 @@ fn an_empty_bag_ignores_an_update_at_any_key() {
         }
     }
     let inv = update(r"[e \in 3..k |-> 1]");
-    for engine in ALL {
+    for engine in crate::harness::active_backends(ALL) {
         let answer = check_with_two("0", "n' = n", &inv, engine);
         let reason = "Attempted to apply function with integer domain to the non-integer argument";
         assert_fails_at_start(&format!("{inv} on {engine}"), &answer, reason);
@@ -380,10 +380,10 @@ fn a_failing_function_on_a_bag_domain_ends_the_check() {
     let sized = |set: &str| format!(r"n' = Cardinality(DOMAIN [z \in {set} |-> 1 \div 0])");
     for (set, planned) in [("SUBSET {n}", false), ("SUBSET {1}", true)] {
         let inv = over(&format!("DOMAIN SetToBag({set})"));
-        for engine in ALL {
+        for engine in crate::harness::active_backends(ALL) {
             let at = format!("{inv} on {engine}");
             let answer = check(next, &inv, engine);
-            if planned || DYNAMIC.contains(engine) {
+            if planned || DYNAMIC.contains(&engine) {
                 assert_fails_at_start(&at, &answer, zero);
             } else {
                 assert_declined(&at, &answer, "runner", "unsupported");
@@ -391,7 +391,7 @@ fn a_failing_function_on_a_bag_domain_ends_the_check() {
         }
     }
     let unread = over("SUBSET {n}");
-    for engine in ALL {
+    for engine in crate::harness::active_backends(ALL) {
         let at = format!("{unread} on {engine}");
         assert_passed(&at, &check(next, &unread, engine), (2, 2, 2));
     }
@@ -402,7 +402,7 @@ fn a_failing_function_on_a_bag_domain_ends_the_check() {
         r"BagToSet([y \in (1..2) \X {k} |-> 1])",
     ] {
         let step = sized(domain);
-        for engine in ALL {
+        for engine in crate::harness::active_backends(ALL) {
             let at = format!("{step} on {engine}");
             assert_fails_at_start(&at, &check_with_two("0", &step, "TRUE", engine), zero);
         }

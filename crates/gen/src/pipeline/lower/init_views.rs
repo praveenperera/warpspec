@@ -69,14 +69,13 @@ pub(in crate::pipeline) fn view_key<'m>(
 pub(in crate::pipeline) fn initial_views(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    input: &CompilerInput<'_>,
     init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), ControlledError> {
     let mut out = ModuleBuilder::with_budget(*budget);
     l.declare(&mut out)?;
-    if let Some(group) = l.symmetry {
-        symmetry::canon(&mut out, l, group, words)?;
+    if let (Some(group), Some(mode)) = (l.symmetry, l.symmetry_mode) {
+        symmetry::canon(&mut out, l, group, mode, words)?;
     }
     carry(|k| {
         out.func("view_fault", U32, false, |f| {
@@ -91,7 +90,7 @@ pub(in crate::pipeline) fn initial_views(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
-    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
+    let mut sink = intern_spec(l)?.map(|spec| arena::ArenaSink::new(&spec));
     for (i, s) in init.words.chunks_exact(words as usize).enumerate() {
         let code = it
             .call(
@@ -176,7 +175,6 @@ pub(in crate::pipeline) struct FailingInit {
 pub(in crate::pipeline) fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    input: &CompilerInput<'_>,
     program: &CoreProgram,
     init: &init::InitStates,
     words: u64,
@@ -200,7 +198,7 @@ pub(in crate::pipeline) fn initial_pruned(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the initial checks", e))?;
-    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
+    let mut sink = intern_spec(l)?.map(|spec| arena::ArenaSink::new(&spec));
     let mut failing = Vec::new();
     for (j, p) in init.pruned.iter().enumerate() {
         let Some(s) = &p.words else {

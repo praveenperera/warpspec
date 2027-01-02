@@ -238,6 +238,7 @@ toml = "1"
 
 [dev-dependencies]
 warpspec-gen = { workspace = true, features = ["fixtures"] }
+warpspec-sema = { workspace = true }
 # emits PTX from compiled models in tests/device_emission.rs, with no GPU present
 warpspec-ptx = { workspace = true }
 # seals Metal models on every host, so tests/metal_package.rs checks the runner's refusals

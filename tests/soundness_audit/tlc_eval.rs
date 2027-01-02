@@ -53,7 +53,10 @@ fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled
         Compiled::Answers => &["jit", "rustc"],
         Compiled::Declines(_) | Compiled::Hidden => &[],
     };
-    for backend in ["interp", AUTO_COLD].iter().chain(forced) {
+    for backend in ["interp", AUTO_COLD]
+        .into_iter()
+        .chain(crate::harness::active_backends(forced))
+    {
         let (code, text) = tlc(dir.path(), backend, &["-deadlock", "M"]);
         let at = format!("{what} on {backend}: {text}");
         match want {

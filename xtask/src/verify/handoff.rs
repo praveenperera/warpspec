@@ -22,6 +22,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::util;
+use crate::verify::release_record::SuiteEngines;
 use crate::verify::workflows;
 
 /// The standalone crate excluded from the workspace that holds the GPU host
@@ -419,6 +420,8 @@ pub struct PlanInputs<'a> {
     pub actionlint: Option<&'a Path>,
     /// Changed paths missing from the worktree, deleted or renamed away, which no tool can read
     pub absent: &'a [String],
+    /// Whether the environment asks the tests to cover the rustc runner
+    pub rustc: bool,
 }
 
 /// Builds the plan for `changes`
@@ -581,10 +584,14 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
         steps.push(test(format!("test {}", map.xtask), c));
     }
     for a in &opts.audits {
-        steps.push(test(
-            format!("audit {a}"),
-            cargo(&["test", "--locked", "--test", "soundness_audit"]).arg(a.0.clone()),
-        ));
+        let mut c = cargo(&["test", "--locked", "--test", "soundness_audit"]).arg(a.0.clone());
+        for arg in SuiteEngines::without_require(inputs.rustc) {
+            c = c.arg(*arg);
+        }
+        steps.push(test(format!("audit {a}"), c));
+    }
+    if !opts.audits.is_empty() {
+        notes.push(format!("the audits {}", SuiteEngines::NOT_REQUIRED));
     }
 
     if let Some(paths) = changes.by_owner.get(&Owner::RootTests)
@@ -970,6 +977,7 @@ pub fn run(root: &Path, opts: &HandoffOpts) -> Result<bool> {
             has_commits,
             actionlint: actionlint.as_deref(),
             absent: &absent,
+            rustc: SuiteEngines::asks_for_rustc(),
         },
     );
 
@@ -1103,6 +1111,7 @@ mod tests {
         has_commits: true,
         actionlint: None,
         absent: &[],
+        rustc: false,
     };
 
     fn commands(changes: &Changes, opts: &HandoffOpts) -> Vec<String> {
@@ -1319,9 +1328,29 @@ mod tests {
             "{shown:?}"
         );
         assert!(
-            shown.contains(&"cargo test --locked --test soundness_audit liveness".to_string()),
+            shown.contains(
+                &"cargo test --locked --test soundness_audit liveness -- --skip _on_rustc"
+                    .to_string()
+            ),
             "{shown:?}"
         );
+        let rustc = PlanInputs {
+            rustc: true,
+            ..INPUTS
+        };
+        let with_rustc = plan(&map(), &changes, &audits, &rustc).steps;
+        assert!(
+            with_rustc
+                .iter()
+                .any(|s| s.shown() == "cargo test --locked --test soundness_audit liveness"),
+            "{with_rustc:?}"
+        );
+        let names_rustc = |opts: &HandoffOpts| {
+            let notes = plan(&map(), &changes, opts, &INPUTS).notes;
+            notes.iter().any(|n| n.contains("WARPSPEC_TEST_RUSTC=1"))
+        };
+        assert!(names_rustc(&audits));
+        assert!(!names_rustc(&opts()), "no audit ran");
         assert!(
             shown
                 .iter()

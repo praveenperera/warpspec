@@ -343,7 +343,7 @@ fn full_width_sequence_values_keep_tlc_counts() {
         ("Log", (4, 4, 4), &[AUTO_COLD, "interp", "jit", "rustc"][..]),
         ("WideFallback", (1, 2, 1), &[AUTO_COLD, "interp"][..]),
     ] {
-        for backend in backends {
+        for backend in crate::harness::active_backends(backends) {
             let out = run(&[
                 "check",
                 &format!("{DIR}/{name}.tla"),

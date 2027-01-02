@@ -41,7 +41,7 @@ zip = { version = "2.4", default-features = false, features = ["deflate-flate2",
 strum_macros = "0.27"
 
 # Optimize xtask dependencies (syn, regex, sha2, rayon) in dev builds so check-arch,
-# check-internal-ids, check-test-ratchet and select-audit run in seconds locally and in CI.
+# check-internal-ids, kept-tests and select-audit run in seconds locally and in CI.
 [profile.dev.package."*"]
 opt-level = 2
 

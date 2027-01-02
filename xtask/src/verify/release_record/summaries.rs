@@ -53,6 +53,7 @@ pub(super) struct Summaries {
 #[serde(remote = "Self", deny_unknown_fields)]
 struct CrossProduct {
     commit_sha: CommitSha,
+    engines: SuiteEngines,
     tests: Vec<String>,
 }
 

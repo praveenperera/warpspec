@@ -1435,14 +1435,17 @@ Prune == x # 0
     ] {
         let cfg = format!("INIT {init}\nNEXT {next}\n{rest}\n");
         let (spec, conf) = write_spec(dir.path(), "Effects", tla, &cfg);
-        for (backend, extra) in [
-            (AUTO_COLD, &[][..]),
-            ("interp", &[]),
-            ("jit", &[]),
-            ("rustc", &[]),
-            ("jit", compact.as_slice()),
-            ("jit", spilled.as_slice()),
-        ] {
+        for (backend, extra) in crate::harness::active_rows(
+            [
+                (AUTO_COLD, &[][..]),
+                ("interp", &[]),
+                ("jit", &[]),
+                ("rustc", &[]),
+                ("jit", compact.as_slice()),
+                ("jit", spilled.as_slice()),
+            ],
+            |row| row.0,
+        ) {
             let out = warpspec(&[
                 "check",
                 arg(&spec),

@@ -609,25 +609,29 @@ fn asymmetric_invariants_see_each_orbits_first_state_with_jit() {
 }
 
 #[test]
-fn asymmetric_invariants_see_each_orbits_first_state_with_rustc() {
-    storage_modes_match_tlc("rustc");
+fn asymmetric_invariants_see_each_orbits_first_state_on_rustc() {
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        storage_modes_match_tlc(backend);
+    }
 }
 
 /// Pauses `mix` after each level under every storage mode and recovers it: on the same backend
-/// and storage, under another storage of the same key width, or on the other backend, taking the three in turn so
-/// each meets every mode. A recovered search knows the orbits it saved: it checks no copy of
+/// and storage, under another storage of the same key width, or on the other backend, taking the
+/// three in turn so each meets every mode. The JIT stands in for a rustc runner left out, so
+/// every pause still recovers. A recovered search knows the orbits it saved: it checks no copy of
 /// one, keeps every first state, and gives TLC's answer
 fn recovery_matches_tlc(mix: &Mix) {
     let dir = tempfile::tempdir().expect("tempdir");
     let spec = mix.write(dir.path());
     let saved = dir.path().join("saved");
+    let second = crate::harness::rustc_or_jit();
     for (i, mode) in Mode::ALL.into_iter().enumerate() {
         let other = mode.another();
         for depth in 1..=4 {
             let (from, to) = match (i + depth) % 3 {
                 0 => (Search("jit", "4", mode), Search("jit", "1", mode)),
-                1 => (Search("rustc", "1", mode), Search("rustc", "4", other)),
-                _ => (Search("jit", "1", mode), Search("rustc", "4", mode)),
+                1 => (Search(second, "1", mode), Search(second, "4", other)),
+                _ => (Search("jit", "1", mode), Search(second, "4", mode)),
             };
             let label = format!("{:?} {from:?} to {to:?} at {depth}", mix.invariants);
             let _ = std::fs::remove_dir_all(&saved);
@@ -733,8 +737,8 @@ INVARIANT TypeOK
     }
 }
 
-/// GPU check for `C2c` (skipped automatically when no GPU device is visible, e.g. under
-/// `CUDA_VISIBLE_DEVICES=""` on CPU-only CI).
+/// GPU check for `C2c`. A Metal build fails without a GPU. Elsewhere the check is skipped when
+/// no CUDA device is visible, as under `CUDA_VISIBLE_DEVICES=""` on CPU-only CI
 #[test]
 fn c2c_gpu_matches_tlc_when_device_available() {
     if std::env::var("CUDA_VISIBLE_DEVICES")
@@ -755,6 +759,9 @@ fn c2c_gpu_matches_tlc_when_device_available() {
             Some("gpu_unavailable" | "device")
         )
     {
+        if cfg!(all(target_os = "macos", feature = "metal")) {
+            panic!("GPU C2c: {v}");
+        }
         return;
     }
     assert_eq!(o.status.code(), Some(0), "GPU C2c: {v}");

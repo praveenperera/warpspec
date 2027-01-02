@@ -53,6 +53,10 @@ pub enum FuzzCommand {
     /// --dfid, and its Cranelift and C CPU backends with its rustc runner, and minimize every
     /// mismatch into a reproducer; exits 1 when any mismatch was found
     Diff(diff::DiffArgs),
+    /// Split a `fuzz diff` campaign into index ranges and print them as a GitHub Actions matrix
+    DiffPlan(diff::shards::PlanArgs),
+    /// Combine the ranges' specs.tsv files, and fail unless they hold exactly the campaign's cases
+    DiffCases(diff::shards::CasesArgs),
     /// Shrink a module and cfg on which a `fuzz diff` check fails, keeping that failure
     Minimize(diff::MinimizeArgs),
     /// Emit a deterministic sharded GitHub Actions matrix plan JSON for stock FuzzTLA
@@ -319,6 +323,13 @@ pub fn run(root_override: Option<&Path>, command: FuzzCommand) -> Result<std::pr
             if !diff::diff(&checkout()?, &a)? {
                 return Ok(std::process::ExitCode::FAILURE);
             }
+        }
+        FuzzCommand::DiffPlan(a) => {
+            println!("{}", serde_json::to_string(&diff::shards::plan(&a))?);
+        }
+        FuzzCommand::DiffCases(a) => {
+            let count = diff::shards::cases(&a)?;
+            util::say(&format!("fuzz diff: all {count} cases ran once"));
         }
         FuzzCommand::Minimize(a) => {
             diff::minimize_files(&checkout()?, &a)?;

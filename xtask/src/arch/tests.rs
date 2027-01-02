@@ -10,10 +10,19 @@ use super::deps::{DepKind, WorkspaceDeps};
 use super::report::{ArchReport, Found, Location, RuleKind};
 use super::rules::{
     BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
-    OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, SINGLE_OWNERS, SLOT_FUNCTIONS,
-    Scope, SingleOwner, TEST_HELPERS, TestHelper,
+    OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, RUSTC_TESTS, RustcTest,
+    SINGLE_OWNERS, SLOT_FUNCTIONS, Scope, SingleOwner, TEST_GATE, TEST_HELPERS, TestHelper,
 };
 use crate::util;
+
+/// The tests `path` may run `rustc` in, except for `missing`
+fn rustc_tests(path: &str, missing: &str) -> String {
+    RUSTC_TESTS
+        .iter()
+        .filter(|t| t.path == path && t.test != missing)
+        .map(|t| format!("fn {}() {{ run(\"rustc\"); }}\n", t.test))
+        .collect()
+}
 
 /// The crates the rules name, with only edges the layering allows
 fn clean_deps() -> WorkspaceDeps {
@@ -169,6 +178,15 @@ impl Fixture {
         }
         // the owners of each single-owner job, doing it, and other files asking only
         // whether there is anything to do
+        f.write(
+            "crates/sema/src/symmetry.rs",
+            r#"
+            pub struct SymmetryGroup<T>(Vec<T>);
+            pub struct GroupOrder(Vec<u32>);
+            pub enum FactorSupport { None, Coupled }
+            pub enum SymmetryError { TimedOut }
+            "#,
+        );
         f.write(
             "crates/tlc-value/src/lib.rs",
             "pub mod order;\npub mod list;\n",
@@ -407,16 +425,15 @@ impl Fixture {
             "src/dispatch/policy.rs",
             "pub enum Policy {}\npub fn claim_decline() {}\n",
         );
-        f.write(
-            "tests/check.rs",
-            r#"
+        let runs = r#"
             #[test]
             fn runs() {
                 let out = Command::new(env!("CARGO_BIN_EXE_warpspec")).output().unwrap();
                 assert!(out.status.success());
             }
-            "#,
-        );
+            "#;
+        let about_rustc = rustc_tests("tests/check.rs", "");
+        f.write("tests/check.rs", &format!("{runs}{about_rustc}"));
         f
     }
 
@@ -1079,30 +1096,30 @@ let Some(bin) = warpspec_bin() else {
 assert!(Command::new(bin).status().unwrap().success());
 }
 "#;
-    for path in ["tests/parity.rs", "crates/gen/tests/support/parity.rs"] {
+    for (path, outside) in [
+        ("tests/parity.rs", false),
+        ("crates/gen/tests/support/parity.rs", true),
+    ] {
         let f = Fixture::clean();
         f.write(path, test);
         let report = f.check(&clean_deps());
-        assert_eq!(
-            report.kinds(),
-            optional(&[
-                OptionalBinary::RuntimeVariable,
-                OptionalBinary::BuildDirectory,
-                OptionalBinary::OptionalHelper,
-                OptionalBinary::SkippedTest,
-            ]),
-            "{report}"
-        );
+        let mut kinds = optional(&[
+            OptionalBinary::RuntimeVariable,
+            OptionalBinary::BuildDirectory,
+            OptionalBinary::OptionalHelper,
+            OptionalBinary::SkippedTest,
+        ]);
+        kinds.extend(outside.then_some(RuleKind::CliRunOutsidePackage));
+        assert_eq!(report.kinds(), kinds, "{report}");
         let lines: Vec<_> = report
             .violations()
             .iter()
             .map(|v| (&v.at, v.lines.as_slice()))
             .collect();
         let at = Location::Path(PathBuf::from(path));
-        assert_eq!(
-            lines,
-            [(&at, &[3][..]), (&at, &[9]), (&at, &[2]), (&at, &[20])]
-        );
+        let mut want = vec![(&at, &[3][..]), (&at, &[9]), (&at, &[2]), (&at, &[20])];
+        want.extend(outside.then_some((&at, &[3][..])));
+        assert_eq!(lines, want);
     }
 }
 
@@ -1168,6 +1185,455 @@ fn each_optional_binary_lookup_fails() {
         let report = f.check(&clean_deps());
         assert_eq!(report.kinds(), optional(ways), "{text}\n{report}");
     }
+}
+
+#[test]
+fn a_command_line_run_outside_its_package_fails() {
+    for text in [
+        r#"const BIN: &str = env!("CARGO_BIN_EXE_warpspec");"#,
+        r#"fn build() { cargo().args(["build", "--locked", "--bin", "warpspec"]).status().unwrap(); }"#,
+        r#"fn build() { cargo().args(["run", "-p", "warpspec", "--"]).status().unwrap(); }"#,
+        r#"fn build() { cargo().arg("--package=warpspec").status().unwrap(); }"#,
+        r#"fn t() { std::process::Command::new("warpspec").arg("check").status().unwrap(); }"#,
+    ] {
+        for path in ["crates/gen/tests/cli.rs", "crates/gen/tests/support/cli.rs"] {
+            let f = Fixture::clean();
+            f.write(path, text);
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                only(RuleKind::CliRunOutsidePackage),
+                "{text}\n{report}"
+            );
+        }
+        let f = Fixture::clean();
+        f.write("tests/cli.rs", text);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{text}\n{report}");
+    }
+
+    let f = Fixture::clean();
+    f.write(
+        "crates/host/tests/other.rs",
+        r#"
+        // env!("CARGO_BIN_EXE_warpspec")
+        const HOST: &str = env!("CARGO_BIN_EXE_warpspec-host");
+        fn build() { cargo().args(["build", "-p", "warpspec-host", "--bin", "warpspec-host"]); }
+        fn tool() -> &'static str { "warpspec" }
+        "#,
+    );
+    let report = f.check(&clean_deps());
+    assert!(report.is_clean(), "{report}");
+}
+
+#[test]
+fn a_backend_loop_that_always_runs_rustc_fails() {
+    for (text, line) in [
+        (r#"fn t() { for b in ["jit", "rustc"] { run(b); } }"#, 1),
+        (
+            r#"fn t() { ["rustc", AUTO_COLD].into_iter().for_each(run); }"#,
+            1,
+        ),
+        (
+            r#"const BACKENDS: [&str; 2] = ["jit", "rustc"];
+            fn t() { for b in BACKENDS { run(b); } }"#,
+            2,
+        ),
+        (
+            r#"const ALL: &[&str] = &["interp", harness::AUTO_COLD, "rustc"];
+            fn t() {
+                let (code, v) = check(ALL);
+                for b in ALL.iter().copied() { run(b); }
+            }"#,
+            4,
+        ),
+        (
+            r#"fn t(guard: Guard) {
+                let backends: &[&str] = match guard {
+                    Guard::Eager => &["jit", "rustc"],
+                    Guard::Lazy => &["interp"],
+                };
+                for &b in backends { run(b); }
+            }"#,
+            6,
+        ),
+        (
+            r#"fn t(forced: bool) {
+                let more: &[&str] = if forced { &["jit", "rustc"] } else { &[] };
+                for b in ["interp"].iter().chain(more) { run(b); }
+            }"#,
+            3,
+        ),
+        (
+            r#"fn t() {
+                for (name, backends) in [("A", &["jit", "rustc"][..]), ("B", &["jit"])] {
+                    for b in backends { run(name, b); }
+                }
+            }"#,
+            3,
+        ),
+        (
+            r#"const CASES: &[Case] = &[Case { name: "A", backends: &["jit", "rustc"] }];
+            fn t() { for c in CASES { for b in c.backends { run(c.name, b); } } }"#,
+            2,
+        ),
+        (
+            r#"pub(crate) const EVERY: [&str; 2] = ["jit", "rustc"];"#,
+            1,
+        ),
+    ] {
+        for path in ["tests/loops.rs", "crates/gen/tests/loops.rs"] {
+            let f = Fixture::clean();
+            f.write(path, text);
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                only(RuleKind::UngatedRustcRun),
+                "{text}\n{report}"
+            );
+            let lines: Vec<_> = report
+                .violations()
+                .iter()
+                .map(|v| v.lines.clone())
+                .collect();
+            assert_eq!(lines, [[line]], "{text}\n{report}");
+        }
+    }
+}
+
+#[test]
+fn a_rustc_run_outside_a_list_of_backends_fails() {
+    for (shape, text, line) in [
+        (
+            "a tuple",
+            r#"fn t() {
+                for (backend, exit) in [("jit", 1), ("rustc", 1)] { run(backend, exit); }
+            }"#,
+            2,
+        ),
+        (
+            "a tuple of a constant",
+            r#"const RUNS: [(&str, &str); 2] = [("interp", "--compact"),
+                ("rustc", "--compact")];
+            fn t() { for (backend, mode) in RUNS { run(backend, mode); } }"#,
+            2,
+        ),
+        (
+            "a nested slice",
+            r#"fn t() {
+                for flags in [&["--cpu-backend", "jit"][..],
+                    &["--cpu-backend", "rustc", "--compact"]] { run(flags); }
+            }"#,
+            3,
+        ),
+        (
+            "a slice of one",
+            r#"fn t() { for flags in [&["jit"], &["rustc"]] { run(flags); } }"#,
+            1,
+        ),
+        (
+            "a macro's argument",
+            r#"macro_rules! backend_tests {
+                ($name:ident, $backend:literal) => {
+                    #[test]
+                    fn $name() { run($backend); }
+                };
+            }
+            backend_tests!(jit, "jit");
+            backend_tests!(rustc, "rustc");"#,
+            8,
+        ),
+        (
+            "a lone call",
+            r#"fn t() { run(&["check", "--cpu-backend", "rustc"]); }"#,
+            1,
+        ),
+        (
+            "a lone name",
+            r#"fn t() { let v = check(&spec, "rustc"); }"#,
+            1,
+        ),
+        (
+            "a flag in one word",
+            r#"fn t() { run(&["check", "--cpu-backend=rustc"]); }"#,
+            1,
+        ),
+        (
+            "a kept value",
+            r#"fn t(a: bool) { let b = if a { "jit" } else { "rustc" }; run(b); }"#,
+            1,
+        ),
+        (
+            "a struct's field",
+            r#"fn t() { run(Search { backend: "rustc", workers: 2 }); }"#,
+            1,
+        ),
+        (
+            "an enum's value",
+            r#"fn t() { for s in [Search("jit", 1), Search("rustc", 2)] { s.run(); } }"#,
+            1,
+        ),
+        (
+            "a list passed on",
+            r#"fn t() { all_agree(&spec, &["jit", "rustc"]); }"#,
+            1,
+        ),
+        (
+            "a condition of its own, which leaves the test empty",
+            r#"fn t() { if test_rustc_enabled() { run("rustc"); } }"#,
+            1,
+        ),
+    ] {
+        let f = Fixture::clean();
+        f.write("tests/runs.rs", text);
+        let report = f.check(&clean_deps());
+        assert_eq!(
+            report.kinds(),
+            only(RuleKind::UngatedRustcRun),
+            "{shape}\n{report}"
+        );
+        let lines: Vec<_> = report
+            .violations()
+            .iter()
+            .map(|v| v.lines.clone())
+            .collect();
+        assert_eq!(lines, [[line]], "{shape}\n{report}");
+    }
+}
+
+#[test]
+fn a_rustc_run_the_harness_keeps_back_passes() {
+    for text in [
+        r#"fn t() {
+            for (backend, exit) in active_rows([("jit", 1), ("rustc", 1)], |row| row.0) {
+                run(backend, exit);
+            }
+        }"#,
+        r#"macro_rules! backend_tests {
+            ($name:ident, $backend:literal) => {
+                #[test]
+                fn $name() { for b in active_backends(&[$backend]) { run(b); } }
+            };
+        }
+        backend_tests!(rustc, "rustc");"#,
+        r#"fn modes(all: &[&str]) -> Vec<Mode> { active_backends(all).map(mode).collect() }
+        fn t() { for m in modes(&["jit", "rustc"]) { run(m); } }"#,
+        r#"fn t(b: &str) { if b == "rustc" { run(&["--cpu-backend", "rustc"]); } }"#,
+        // names of the backend that start nothing
+        r#"fn t(b: &str, v: &Value) {
+            let compiled = matches!(b, "jit" | "rustc") || b == "rustc" || Some("rustc") == other;
+            assert_eq!(v["backend"], "rustc");
+            let build = &v["rustc"];
+            let name = match b { "rustc" => "rustc", other => other };
+            for tool in ["cargo", "rustc", "rustup"] { hide(tool); }
+            Command::new("rustc").arg("-vV").status();
+        }"#,
+    ] {
+        let f = Fixture::clean();
+        f.write("tests/runs.rs", text);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{text}\n{report}");
+    }
+}
+
+#[test]
+fn a_test_that_returns_where_rustc_is_left_out_fails() {
+    for text in [
+        "fn t() { if !test_rustc_enabled() { return; } check(); }",
+        "fn t() { if !crate::harness::test_rustc_enabled() { note(); return; } check(); }",
+        "fn t() { if test_rustc_enabled() { check() } else { skip() } if !test_rustc_enabled() { return } }",
+    ] {
+        let f = Fixture::clean();
+        f.write("tests/runs.rs", text);
+        let report = f.check(&clean_deps());
+        assert_eq!(
+            report.kinds(),
+            only(RuleKind::RustcTestReturns),
+            "{text}\n{report}"
+        );
+    }
+}
+
+#[test]
+fn a_rustc_exception_covers_its_test_alone_and_goes_with_it() {
+    let RustcTest { path, test, .. } = RUSTC_TESTS[0];
+    let others = rustc_tests(path, test);
+    for (text, want) in [
+        (format!("fn {test}() {{ run(\"rustc\"); }}"), None),
+        (
+            format!("fn {test}() {{ run(\"rustc\"); }}\nfn another() {{ run(\"rustc\"); }}"),
+            Some(RuleKind::UngatedRustcRun),
+        ),
+        (
+            format!("fn {test}() {{ run(\"jit\"); }}"),
+            Some(RuleKind::StaleRustcTest { test }),
+        ),
+        (
+            "fn renamed() {}".to_owned(),
+            Some(RuleKind::StaleRustcTest { test }),
+        ),
+    ] {
+        let f = Fixture::clean();
+        f.write(path, &format!("{others}{text}"));
+        let report = f.check(&clean_deps());
+        let want: BTreeSet<_> = want.into_iter().collect();
+        assert_eq!(report.kinds(), want, "{text}\n{report}");
+    }
+}
+
+#[test]
+fn a_unit_test_builds_a_runner_only_through_the_gate() {
+    let build = "rustc::prepare(&p, &r).unwrap().build(dir)";
+    let arms = format!("match engine {{ Engine::Jit => jit(), Engine::Rustc => {build} }}");
+    let gate = r#"active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| row.0)"#;
+    for (shape, text, clean) in [
+        (
+            "a gated row",
+            format!("fn t() {{ for (_, engine) in {gate} {{ {arms}; }} }}"),
+            true,
+        ),
+        (
+            "a product owner",
+            format!("use warpspec_abi::wire::claim::Stop as ClaimStop; fn prepare() {{ {build} }}"),
+            true,
+        ),
+        (
+            "a model only emitted",
+            "fn t() { rustc::prepare(&p, &r).unwrap().label(); rustc::prepare(&p, &r).is_err(); \
+             matches!(runner::rustc::prepare(&p, &r), Err(_)); }"
+                .to_owned(),
+            true,
+        ),
+        (
+            "a build handed to a helper",
+            "fn t() { run(rustc::prepare(&p, &r).unwrap()); }".to_owned(),
+            false,
+        ),
+        (
+            "a source kept",
+            "fn t() { let source = rustc::prepare(&p, &r).unwrap(); source.build(dir); }"
+                .to_owned(),
+            false,
+        ),
+        (
+            "an ungated row",
+            format!("fn t() {{ for engine in [Engine::Jit, Engine::Rustc] {{ {arms}; }} }}"),
+            false,
+        ),
+        ("a lone build", format!("fn t() {{ {build}; }}"), false),
+        (
+            "a build beside the gated arm",
+            format!("fn t() {{ for (_, engine) in {gate} {{ {arms}; }} {build}; }}"),
+            false,
+        ),
+        (
+            "a second engine past the gate",
+            format!(
+                "fn t() {{ for (_, engine) in {gate} {{ {arms}; }} let engine = Engine::Rustc; {arms}; }}"
+            ),
+            false,
+        ),
+        (
+            "an arm for an engine from elsewhere",
+            format!("fn t(engine: Engine) {{ {arms}; }}"),
+            false,
+        ),
+        (
+            "an import",
+            "use crate::runner::rustc::{prepare, Runner};".to_owned(),
+            false,
+        ),
+        (
+            "a renamed import",
+            "use crate::runner::rustc::prepare as build;".to_owned(),
+            false,
+        ),
+        (
+            "a function kept",
+            "const BUILD: Build = rustc::prepare;".to_owned(),
+            false,
+        ),
+    ] {
+        let f = Fixture::clean();
+        let (path, text) = if shape == "a product owner" {
+            ("src/dispatch.rs", text)
+        } else {
+            (
+                "src/dispatch/tests.rs",
+                format!("#[cfg(test)]\nmod tests {{ {text} }}"),
+            )
+        };
+        f.write(path, &text);
+        let report = f.check(&clean_deps());
+        let want: BTreeSet<_> = (!clean)
+            .then_some(RuleKind::UngatedRustcRun)
+            .into_iter()
+            .collect();
+        assert_eq!(report.kinds(), want, "{shape}: {text}\n{report}");
+    }
+
+    // a suite that includes the runner's source is held to the same
+    let f = Fixture::clean();
+    f.write(
+        "tests/builds.rs",
+        &format!("#[test]\nfn t() {{ {build}; }}"),
+    );
+    let report = f.check(&clean_deps());
+    assert_eq!(
+        report.kinds(),
+        BTreeSet::from([RuleKind::UngatedRustcRun]),
+        "{report}"
+    );
+}
+
+#[test]
+fn backend_lists_the_harness_filters_pass() {
+    for text in [
+        r#"fn t() { for b in harness::active_backends(&["jit", "rustc"]) { run(b); } }"#,
+        r#"pub const ALL: BackendList = BackendList { all: &["jit", "rustc"], fast: &["jit"] };
+        fn t() { for b in ALL { run(b); } }"#,
+        r#"const ALL: &[&str] = &["jit", "rustc"];
+        fn t() {
+            let active = active_backends(ALL);
+            for b in &active { assert!(ALL.contains(b)); }
+            for v in reports(ALL) { for state in v.trace { check(state); } }
+        }"#,
+        r#"const RUNS: [&str; 2] = ["jit", "rustc"];
+        fn t() {
+            for (b, want) in RUNS.into_iter().zip(WANT) {
+                if b == "rustc" && !test_rustc_enabled() { continue; }
+                run(b, want);
+            }
+        }"#,
+        r#"fn t(c: &Case) { for b in active_backends(c.backends) { run(b); } }
+        fn cases() -> Case { Case { backends: &["jit", "rustc"] } }"#,
+        // a table whose rows each hold a list
+        r#"const CASES: &[Case] = &[Case { name: "A", backends: &["jit", "rustc"] }];
+        fn t() {
+            for c in CASES { for b in active_backends(c.backends) { run(c.name, b); } }
+            let rows = [(&["jit", "rustc"][..], "A"), (&["jit"], "B")];
+            for (backends, name) in rows.iter() { reports(backends, name); }
+        }"#,
+        // a pattern, and lists of other things
+        r#"fn t(b: &str) {
+            let compiled = matches!(b, "jit" | "rustc");
+            for tool in ["cargo", "rustc", "rustup"] { hide(tool); }
+            for b in ["jit", "interp"] { run(b); }
+        }"#,
+    ] {
+        let f = Fixture::clean();
+        f.write("tests/loops.rs", text);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{text}\n{report}");
+    }
+
+    let f = Fixture::clean();
+    f.write(
+        TEST_GATE,
+        r#"fn t() { for b in ["jit", "rustc"] { assert!(known(b)); } }"#,
+    );
+    let report = f.check(&clean_deps());
+    assert!(report.is_clean(), "{report}");
 }
 
 #[test]
@@ -2072,6 +2538,11 @@ fn single_owner_cases_the_assessment_names_fail() {
             "cpu-slot-walk",
             "src/runner/jit.rs",
             "pub fn n(r: u32) -> u32 { r >> COUNT_SHIFT }",
+        ),
+        (
+            "symmetry-group",
+            "crates/interp/src/check.rs",
+            "pub enum FactorSupport { Apart, Related }",
         ),
     ];
     for &(job, file, code) in cases {

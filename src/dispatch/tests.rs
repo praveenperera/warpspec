@@ -7,6 +7,9 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_gen::pipeline::{DeclineReason, DeclineRule, lower::LowerError};
 
+#[path = "../../tests/support/backends.rs"]
+mod backends;
+
 #[test]
 fn invariant_overflow_keeps_the_second_arm_of_one_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -47,7 +50,11 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             assert_eq!(package.lir().unwrap().meta.tlc_action_ids, [0, 0]);
-            for engine in [Engine::Jit, Engine::Rustc] {
+            for (_, engine) in
+                backends::active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| {
+                    row.0
+                })
+            {
                 let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
                 let exit = match engine {
                     Engine::Jit => JitRun::new(&package, &request)
