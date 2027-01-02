@@ -61,9 +61,46 @@ TLC read `TLAPS` from `crates/modules/tlapm`. The changelog's claim that the JIT
 
 ## Checks
 
-Final runs are in progress. Passed so far: formatting, clippy for the workspace and `xtask`, `check-arch`, `check-internal-ids`, the command-line program's unit tests, `cache_eviction`, `cache_doctor`, `output_safety`, `schema`, `cli_surface`, `gen_outputs`, `single_binary`.
+Commits after `84151cbe` change only tests (`git diff --stat 84151cbe HEAD`), so product results from that commit hold for the last one, `4f22e5a1`.
 
-Two tests in `tests/check.rs` fail on the base commit's binary in the same way, and are outside this task: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties`. Both answered in v0.4.0 and now stop.
+| Check | At | Result |
+|---|---|---|
+| `cargo fmt --check` (workspace, `xtask`), clippy `-D warnings` (workspace, `xtask`), `check-arch`, `check-internal-ids` | `4f22e5a1` | pass |
+| `warpspec` unit tests 205, `cache_eviction` 43, `cache_doctor` 16, `output_safety` 10, `schema` 28, `cli_surface` 44, `code_cache` 18, `gen_outputs` 6, `single_binary` 2 | `4f22e5a1` | pass |
+| `tests/tlc.rs` | `8a707f9a` | 126 pass |
+| `tests/check.rs`, whole | `4f22e5a1` | CHECK_RESULT |
+| `tests/tier0.rs`, whole | `4f22e5a1` | TIER0_RESULT |
+| `soundness_audit`, modules `shadowing`, `hostile_text`, `gen_error_class`, `stop_cause`, `tool_answers`, `emitted_stop`, `warm_cache`, `generator_record`, `speculative` | `84151cbe` | 133 pass, 3 failed for want of `third_party/CommunityModules`; those 3 pass with the repository's own copy put there |
+| `warpspec-tlc-value` and `warpspec-interp` `--lib`, `community` | `84151cbe` | pass |
+| `warpspec-cuda`, all tests that need no GPU | `84151cbe` | pass |
+| `warpspec-abi`, `warpspec-cachefile`, `warpspec-cranelift` | `8a707f9a` | pass but one, below |
+| `warpspec-syntax` | `8a707f9a` | pass but three, below |
+| `xtask` | `84151cbe` | pass but four; those four pass with `JAVA_TOOL_OPTIONS` unset or a UTF-8 locale, which this machine lacks |
+
+Tests that still fail here:
+
+- `a_probe_cannot_reach_a_verdict` (`warpspec-cranelift`): one of its nine compile-fail cases differs in the compiler's wording. It fails the same way on the base commit with rustc 1.100.1. I did not rewrite the expected text.
+- `periodic_section`, `every_accepted_spec_lowers` and `huang_levels_recursion_and_sources` (`warpspec-syntax`): they read submodules of `tlaplus/Examples`, CommunityModules' tests and the full TLAPS library, which are not on this machine. I did not fetch repositories the task does not name. Every rejected spec in the second one is a missing file.
+- `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` (`tests/check.rs`): **v0.4.0 answered both (exit 75; exit 0 and 13), and the base commit already stops.** The binary of the base gives the same stops, so this work did not cause them. They are losses for whoever owns those areas.
+
+New tests shown failing without their fix: the output rule (the base build replaced the inputs), foreign files (the base build deleted and replaced them) and the second reading of ages.
+
+## Not run
+
+- The unfiltered `soundness_audit`, `cross_product`, the completion panel, the corpus comparison and the release-only checks.
+- Anything on macOS, Windows, Metal or an NVIDIA GPU. So the doctor's Metal and NVIDIA lines, the Windows cache directory and letter case on real case-insensitive disks are tested only as functions.
+- The root suites this change does not reach.
+- The default check of `EWD998PCal` with N = 3: stopped after 100 s here, no answer. v0.4.0 answers it with "ok".
+
+## `results/release-inventory.json`
+
+Not edited, and it needs nothing from this work: it lists `cross_product` and audit tests, and none of those were added, renamed or removed.
+
+## Open problems
+
+- The size limit does not cover cargo build directories by default, nor NVRTC ever, so only these can grow without a limit. Both are as documented, and build directories go with the rustc backend.
+- The two lost answers above.
+- `symlinked_release_in_stamped_target_dir_is_refused_before_cargo` of v0.4.0 has no replacement. It guards the rustc backend's build directory, and matters only if that backend stays.
 
 ## v0.4.0's tests
 
