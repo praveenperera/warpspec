@@ -5,7 +5,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
-use super::super::sets::TupleWidth;
+use super::super::sets::{Asked, TupleWidth};
 use super::super::{Halt, R, Spec, St, Trial, members, sorts, static_bool, unsupported};
 use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
@@ -38,6 +38,10 @@ impl<'a> Spec<'a> {
                 let loose = match binds {
                     [bind] => self.loose_members(&bind.set, env, st)?,
                     _ => None,
+                };
+                let loose = match loose {
+                    Some(set) => self.listed_loosely(set, Asked::Each, id)?,
+                    None => None,
                 };
                 if let Some(xs) = loose {
                     self.sorted_together(&xs, id)?;
@@ -283,7 +287,14 @@ impl<'a> Spec<'a> {
         if !whole && !d.tests_empty() {
             return Ok(None);
         }
-        let Some(xs) = self.loose_members(&b.set, env, st)? else {
+        let Some(base) = self.loose_members(&b.set, env, st)? else {
+            return Ok(None);
+        };
+        let asked = match whole && !self.may_raise_non_eval(p, st, 16) {
+            true => Asked::Each,
+            false => Asked::First,
+        };
+        let Some(xs) = self.listed_loosely(base, asked, id)? else {
             return Ok(None);
         };
         let keeps = |s: &mut Self, x: &CanonValue| -> R<CoreVal> {

@@ -9,7 +9,7 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
-use super::super::sets::{Arm, Choice, TupleWidth, member_frames, ranked_fields};
+use super::super::sets::{Arm, Asked, Choice, TupleWidth, member_frames, ranked_fields};
 use super::super::undo::Trial;
 use super::super::varying::varies;
 use super::super::{
@@ -633,12 +633,12 @@ impl<'a> Spec<'a> {
         if !demand.lists() {
             return Ok(None);
         }
-        let Some(dom) = self
-            .loose_members(d, d_env, st)?
-            .filter(|xs| !xs.is_empty())
-        else {
+        let Some(dom) = (self.loose_members(d, d_env, st)?).filter(|set| !set.is_empty()) else {
             return Ok(None);
         };
+        if self.listed_loosely(dom, Asked::Empty, id)?.is_none() {
+            return Ok(None);
+        }
         let rng = self.value_by(r, r_env, st, demand.of_operand())?;
         let CoreVal::Static(rng) = &rng else {
             return Ok(None);
@@ -647,7 +647,14 @@ impl<'a> Spec<'a> {
             Some([]) => self
                 .op(self.tree.set(Vec::new()), id)
                 .map(|set| Some(CoreVal::Static(set))),
-            Some(_) => self.sorted_together(&dom, id).map(|()| None),
+            Some(_) => {
+                if let Some(dom) = self.loose_members(d, d_env, st)?
+                    && let Some(dom) = self.listed_loosely(dom, Asked::Each, id)?
+                {
+                    self.sorted_together(&dom, id)?;
+                }
+                Ok(None)
+            }
             None => self
                 .enumerable(CoreVal::Static(rng.clone()), id)
                 .map(|_| None),
@@ -676,10 +683,6 @@ impl<'a> Spec<'a> {
                 Ok(_) | Err(Halt::Fails(_)) => return Ok(Trial::Proof(false)),
                 Err(h @ Halt::Halted(_)) => return Err(h),
             }
-            let listed = s.loose_members(d, env, st)?;
-            if listed.is_none_or(|xs| xs.is_empty()) {
-                return Ok(Trial::Proof(false));
-            }
             match s.value_by(r, env, st, Demand::Normalized) {
                 Ok(CoreVal::Static(rng)) => {
                     let lone = members(&rng).is_some_and(|xs| xs.len() == 1);
@@ -691,9 +694,15 @@ impl<'a> Spec<'a> {
                 Err(h @ Halt::Halted(_)) => Err(h),
             }
         })?;
-        match one {
-            true => self.int(1).map(Some),
-            false => Ok(None),
+        if !one {
+            return Ok(None);
+        }
+        let Some(dom) = (self.loose_members(d, env, st)?).filter(|set| !set.is_empty()) else {
+            return Ok(None);
+        };
+        match self.listed_loosely(dom, Asked::Empty, Some(set.id()))? {
+            Some(_) => self.int(1).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -959,8 +968,15 @@ impl<'a> Spec<'a> {
             })?;
             match told {
                 Some(none) => empty |= none,
-                None => match self.loose_members(e, env, st)?.filter(|xs| !xs.is_empty()) {
-                    Some(xs) => loose.push(xs),
+                None => match (self.loose_members(e, env, st)?).filter(|set| !set.is_empty()) {
+                    Some(set) if empty => loose.push(set),
+                    Some(set) if untold.is_empty() => {
+                        match self.listed_loosely(set, Asked::Empty, id)? {
+                            Some(_) => loose.extend(self.loose_members(e, env, st)?),
+                            None => untold.push((e, env)),
+                        }
+                    }
+                    Some(set) => loose.push(set),
                     None => untold.push((e, env)),
                 },
             }
@@ -972,7 +988,13 @@ impl<'a> Spec<'a> {
         }
         if !empty && demand.lists_whole() {
             match (&untold[..], loose.first()) {
-                ([], Some(xs)) => self.sorted_together(xs, id)?,
+                ([], Some(_)) => {
+                    for set in loose {
+                        if let Some(xs) = self.listed_loosely(set, Asked::Each, id)? {
+                            self.sorted_together(&xs, id)?;
+                        }
+                    }
+                }
                 (&[(e, env)], _) => {
                     self.value_by(e, env, st, demand.of_operand())?;
                 }

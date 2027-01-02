@@ -933,6 +933,51 @@ fn a_clash_inside_the_members_of_a_domain_fails_only_where_sorting_reaches_it() 
     );
 }
 
+/// TLC sorts an enumerated set as it opens it, before it tests a member, so a filter that keeps
+/// none still fails on a base it cannot sort, as does a set TLC keeps around such a base. Its
+/// size alone tells whether the base is empty
+#[test]
+fn a_base_is_sorted_before_a_filter_tests_its_members() {
+    check_formulas(
+        &[
+            ("EmptyBySize", r"({<<1>>, <<{}>>} \X {}) = {}"),
+            ("FactorsBySize", r"(({<<1>>, <<{}>>} \X {1}) \X {}) = {}"),
+            (
+                "CountedBySize",
+                r"Cardinality([{<<1>>, <<{}>>} -> {1}]) = 1",
+            ),
+        ],
+        &[
+            ("KeepsNone", r"{e \in {<<1>>, <<{}>>} : FALSE} = {}"),
+            (
+                "KeepsNoRecord",
+                r"{e \in {<<a>>, [a |-> {}], a} : FALSE} = {}",
+            ),
+            (
+                "KeptFactor",
+                r"({e \in {<<1>>, <<{}>>} : FALSE} \X {1}) = {}",
+            ),
+            (
+                "KeptUnion",
+                r"{e \in (SUBSET {1} \cup {<<1>>, <<{}>>}) : FALSE} = {}",
+            ),
+            (
+                "OpenedUnion",
+                r"((SUBSET {1} \cup {<<1>>, <<{}>>}) \X {}) = {}",
+            ),
+            (
+                "ProductBase",
+                r"{e \in ({<<1>>, <<{}>>} \X {1}) : FALSE} = {}",
+            ),
+            ("Subset", r"{<<1>>, <<{}>>} \subseteq {}"),
+            (
+                "Counted",
+                r"Cardinality([({<<1>>, <<{}>>} \cup SUBSET {1}) -> {1}]) = 1",
+            ),
+        ],
+    );
+}
+
 /// A product asks each factor for a first member before it lists any, and a `\cup` TLC keeps
 /// opens its right operand without a test of its members while the left one has some
 #[test]

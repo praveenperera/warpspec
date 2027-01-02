@@ -20,6 +20,59 @@ enum Tested {
     Open,
 }
 
+/// Members no one value holds together, with those TLC sorts together
+pub(in crate::pipeline::specialize) struct Loose {
+    members: Vec<CanonValue>,
+    sorts: Vec<(Sorts, Vec<CanonValue>)>,
+}
+
+/// When TLC sorts the members of an enumerated set that is the set itself or a part of it
+#[derive(Clone, Copy)]
+enum Sorts {
+    /// Once it lists the set. It tells whether the set is empty by its size
+    Listed,
+    /// Once it asks for a first member
+    Opened,
+    /// Once its walk reaches the part
+    Reached,
+}
+
+/// What TLC asks a set it keeps for
+#[derive(Clone, Copy)]
+pub(in crate::pipeline::specialize) enum Asked {
+    /// Whether it has a member
+    Empty,
+    /// Its members, as long as none ends the walk
+    First,
+    /// Each of its members, before anything that can fail in another way
+    Each,
+}
+
+impl Loose {
+    /// The set that enumerates `members`
+    fn enumerated(members: Vec<CanonValue>) -> Self {
+        Loose {
+            sorts: vec![(Sorts::Listed, members.clone())],
+            members,
+        }
+    }
+
+    pub(in crate::pipeline::specialize) fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// What TLC sorts where a larger set opens this one at `when`
+    fn sorted_by(&self, when: Sorts) -> Vec<(Sorts, Vec<CanonValue>)> {
+        let opened = |own: Sorts| match (own, when) {
+            (Sorts::Reached, _) | (_, Sorts::Reached) => Sorts::Reached,
+            (Sorts::Listed | Sorts::Opened, Sorts::Listed | Sorts::Opened) => when,
+        };
+        (self.sorts.iter())
+            .map(|(own, members)| (opened(*own), members.clone()))
+            .collect()
+    }
+}
+
 /// The one cause of every error among `sites`, or none where they have several or a stop
 /// that waits for an order is among them
 fn one_cause(sites: &[FaultSite]) -> Result<Option<FaultCause>, ()> {
@@ -169,14 +222,14 @@ impl<'a> Spec<'a> {
         Ok(n > 0)
     }
 
-    /// The members of `e`, a set literal or a union whose members the model tells but no one value
-    /// holds together, in no order TLC gives them
+    /// The members of `e`, a set literal, a union or a product whose members the model tells but
+    /// no one value holds together
     pub(in crate::pipeline::specialize) fn loose_members(
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
         st: &St,
-    ) -> R<Option<Vec<CanonValue>>> {
+    ) -> R<Option<Loose>> {
         if self.facts.effects.at(e.id()).any() {
             return Ok(None);
         }
@@ -196,7 +249,7 @@ impl<'a> Spec<'a> {
                         Err(h @ Halt::Halted(_)) => return Err(h),
                     }
                 }
-                Ok(Trial::Proof(Some(all)))
+                Ok(Trial::Proof(Some(Loose::enumerated(all))))
             });
         }
         if let ExprKind::Product(factors) = &e.kind {
@@ -216,10 +269,12 @@ impl<'a> Spec<'a> {
         } else {
             args
         };
-        let read = |s: &mut Self| -> R<Option<Vec<CanonValue>>> {
+        let eager = self.value_class(st, e, &env).class.reduces();
+        let read = |s: &mut Self| -> R<Option<Loose>> {
             let mut all: Vec<CanonValue> = Vec::new();
+            let mut sorts = Vec::new();
             let mut values = Vec::with_capacity(parts.len());
-            for part in parts {
+            for (i, part) in parts.iter().enumerate() {
                 let xs = match s.trial(|s| s.value_by(part, &env, st, Demand::Listed)) {
                     Ok(CoreVal::Static(v)) => match members(&v) {
                         Some(xs) => {
@@ -231,7 +286,19 @@ impl<'a> Spec<'a> {
                     },
                     Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_)) => return Ok(None),
                     Err(Halt::Decline(_)) => match s.loose_members(part, &env, st)? {
-                        Some(xs) => xs,
+                        Some(part) => {
+                            let sorted = match (*op, eager) {
+                                // a union made at once lists its right operand alone
+                                (BuiltinId::BigUnion, Some(true)) => None,
+                                (_, Some(true)) => {
+                                    (i > 0 && !all.is_empty()).then_some(Sorts::Opened)
+                                }
+                                (BuiltinId::BigUnion, _) if parts.len() > 1 => Some(Sorts::Reached),
+                                _ => Some(Sorts::Opened),
+                            };
+                            sorts.extend(sorted.into_iter().flat_map(|when| part.sorted_by(when)));
+                            part.members
+                        }
                         None => return Ok(None),
                     },
                     Err(h @ Halt::Halted(_)) => return Err(h),
@@ -243,9 +310,21 @@ impl<'a> Spec<'a> {
                 }
             }
             // TLC sorts the sets of a UNION, which may fail before it takes any member
-            let sorts = *op == BuiltinId::BigUnion
+            let sorts_sets = *op == BuiltinId::BigUnion
                 && (values.len() != parts.len() || s.set_order(&values, None)?.is_none());
-            Ok((!sorts).then_some(all))
+            if sorts_sets {
+                return Ok(None);
+            }
+            match eager {
+                Some(true) => sorts.push((Sorts::Listed, all.clone())),
+                Some(false) => {}
+                None if s.tree.set(all.clone()).is_ok() => {}
+                None => return Ok(None),
+            }
+            Ok(Some(Loose {
+                members: all,
+                sorts,
+            }))
         };
         self.probe(|s| match read(s) {
             Ok(all) => Ok(Trial::Proof(all)),
@@ -255,13 +334,9 @@ impl<'a> Spec<'a> {
     }
 
     /// The tuples of a product with a factor whose members no one value holds
-    fn loose_product(
-        &mut self,
-        factors: &'a [Expr],
-        env: &Env<'a>,
-        st: &St,
-    ) -> R<Option<Vec<CanonValue>>> {
+    fn loose_product(&mut self, factors: &'a [Expr], env: &Env<'a>, st: &St) -> R<Option<Loose>> {
         let mut told = Vec::with_capacity(factors.len());
+        let mut sorts = Vec::new();
         for x in factors {
             let listed = self.probe(|s| {
                 Ok(Trial::Proof(match s.listed(x, env, st) {
@@ -272,7 +347,10 @@ impl<'a> Spec<'a> {
             })?;
             let listed = match listed {
                 Some(xs) => Some(xs),
-                None => self.loose_members(x, env, st)?,
+                None => self.loose_members(x, env, st)?.map(|factor| {
+                    sorts.extend(factor.sorts);
+                    factor.members
+                }),
             };
             match listed {
                 Some(xs) => told.push(xs),
@@ -283,8 +361,39 @@ impl<'a> Spec<'a> {
         let Ok(rows) = ops::product_rows(factors, MAX_UNROLL, "a product of sets") else {
             return Ok(None);
         };
+        // an empty factor ends the walk before TLC opens those after it
+        if told.iter().any(Vec::is_empty) {
+            sorts
+                .iter_mut()
+                .for_each(|(when, _)| *when = Sorts::Reached);
+        }
         let rows = rows.into_iter().map(|row| self.tree.seq(row));
-        Ok(rows.collect::<Result<_, _>>().ok())
+        let members: Option<_> = rows.collect::<Result<_, _>>().ok();
+        Ok(members.map(|members| Loose { members, sorts }))
+    }
+
+    /// The members of `set` in no order TLC gives them, once `asked` has TLC sort those it sorts
+    /// together, none where it may end the walk before it sorts some it cannot
+    pub(in crate::pipeline::specialize) fn listed_loosely(
+        &mut self,
+        set: Loose,
+        asked: Asked,
+        id: Option<ExprId>,
+    ) -> R<Option<Vec<CanonValue>>> {
+        for (when, members) in &set.sorts {
+            match (when, asked) {
+                (Sorts::Opened, _)
+                | (Sorts::Listed, Asked::First | Asked::Each)
+                | (Sorts::Reached, Asked::Each) => self.sorted_together(members, id)?,
+                (Sorts::Listed, Asked::Empty) => {}
+                (Sorts::Reached, Asked::Empty | Asked::First) => {
+                    if self.tree.set(members.clone()).is_err() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(set.members))
     }
 
     /// What `test` does by itself, its code thrown away

@@ -258,52 +258,59 @@ pub fn compare_to<'s, S: Store + ?Sized>(
 ) -> Result<Ordering, CheckError> {
     match cmp(s, a, b) {
         Err(err @ CheckError::Decline(Decline::Incomparable { .. })) => {
-            told_order(s, a, b).ok_or(err)
+            told_order(s, a, b).unwrap_or(Err(err))
         }
         told => told,
     }
 }
 
-/// The order of `a` and `b` where TLC finds it before it compares two parts of different kinds,
-/// whichever is the receiver. A record compared with a tuple fails only as the receiver. Two
-/// powersets compare by their bases, so of two sets of one size only scalars tell
-fn told_order<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> Option<Ordering> {
+/// What TLC's `compareTo` gives for `a` and `b`, whichever is the receiver, where it ends before
+/// it compares two parts [`cmp`] cannot. Two powersets compare by their bases, so of two sets of
+/// one size only scalars tell
+fn told_order<'s, S: Store + ?Sized>(
+    s: &'s S,
+    a: S::Ref<'s>,
+    b: S::Ref<'s>,
+) -> Option<Result<Ordering, CheckError>> {
     let first = |x: &'s S::Child, y: &'s S::Child| {
         let (x, y) = (s.child(x), s.child(y));
         (!s.identical(x, y)).then_some((x, y))
     };
+    let by_size = |x: usize, y: usize| Some(x.cmp(&y)).filter(|o| o.is_ne()).map(Ok);
     match (s.node(a), s.node(b)) {
         (Node::Model(_), Node::Model(_)) => None,
-        (Node::Model(_), _) if s.sort(a) == SortId::UNTYPED_MODEL => Some(Ordering::Less),
-        (_, Node::Model(_)) if s.sort(b) == SortId::UNTYPED_MODEL => Some(Ordering::Greater),
-        (Node::Set(xs), Node::Set(ys)) => match xs.len().cmp(&ys.len()) {
-            Ordering::Equal => {
-                let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
-                scalars(s, x, y).then(|| compare_to(s, x, y).ok())?
+        (Node::Model(_), _) if s.sort(a) == SortId::UNTYPED_MODEL => Some(Ok(Ordering::Less)),
+        (_, Node::Model(_)) if s.sort(b) == SortId::UNTYPED_MODEL => Some(Ok(Ordering::Greater)),
+        (Node::Set(xs), Node::Set(ys)) => by_size(xs.len(), ys.len()).or_else(|| {
+            let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
+            scalars(s, x, y).then(|| compare_to(s, x, y))
+        }),
+        (Node::Seq(xs), Node::Seq(ys)) => by_size(xs.len(), ys.len()).or_else(|| {
+            let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
+            Some(compare_to(s, x, y))
+        }),
+        (Node::Rec(xs), Node::Rec(ys)) => by_size(xs.len(), ys.len()).or_else(|| {
+            let mut fields = xs.iter().zip(ys);
+            if !(fields.clone()).all(|((m, _), (n, _))| s.str_cmp(m, n).is_eq()) {
+                return None;
             }
-            by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
-        },
-        (Node::Seq(xs), Node::Seq(ys)) => match xs.len().cmp(&ys.len()) {
-            Ordering::Equal => {
-                let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
-                compare_to(s, x, y).ok()
-            }
-            by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
-        },
-        (Node::Rec(xs), Node::Rec(ys)) => match xs.len().cmp(&ys.len()) {
-            Ordering::Equal => {
-                let mut fields = xs.iter().zip(ys);
-                if !(fields.clone()).all(|((m, _), (n, _))| s.str_cmp(m, n).is_eq()) {
-                    return None;
-                }
-                let (x, y) = fields.find_map(|((_, x), (_, y))| first(x, y))?;
-                compare_to(s, x, y).ok()
-            }
-            by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
-        },
-        (Node::Seq(xs), Node::Fun(ys)) => Some(xs.len().cmp(&ys.len())).filter(|o| o.is_ne()),
-        (Node::Fun(xs), Node::Seq(ys)) => Some(xs.len().cmp(&ys.len())).filter(|o| o.is_ne()),
-        (Node::Fun(xs), Node::Fun(ys)) => Some(xs.len().cmp(&ys.len())).filter(|o| o.is_ne()),
+            let (x, y) = fields.find_map(|((_, x), (_, y))| first(x, y))?;
+            Some(compare_to(s, x, y))
+        }),
+        // a record fails on a tuple, and a tuple compares its length and then an index with a name
+        (Node::Seq(xs), Node::Rec(ys)) | (Node::Rec(ys), Node::Seq(xs))
+            if !xs.is_empty() && xs.len() == ys.len() =>
+        {
+            let [a, b] = [a, b].map(|x| node_string(s, s.node(x)));
+            Some(Err(CheckError::Tlc(OpFault::KindClash {
+                op: "compare",
+                a,
+                b,
+            })))
+        }
+        (Node::Seq(xs), Node::Fun(ys)) => by_size(xs.len(), ys.len()),
+        (Node::Fun(xs), Node::Seq(ys)) => by_size(xs.len(), ys.len()),
+        (Node::Fun(xs), Node::Fun(ys)) => by_size(xs.len(), ys.len()),
         _ => None,
     }
 }

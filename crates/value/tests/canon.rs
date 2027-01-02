@@ -986,6 +986,11 @@ fn the_order_of_two_values_ends_at_their_first_difference() {
     for (x, y) in [
         (pair(v.int(1), v.int(2)), pair(v.int(1), none())),
         (v.set(vec![v.int(1)]), v.set(vec![none()])),
+        (v.seq(vec![none()]), v.rec(vec![("a", v.int(1))])),
+        (
+            v.seq(vec![v.rec(vec![("a", v.int(1))])]),
+            v.seq(vec![v.seq(vec![none()])]),
+        ),
     ] {
         assert!(matches!(
             compare_to(&t, &x, &y),

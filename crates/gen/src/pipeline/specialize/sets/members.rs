@@ -17,6 +17,7 @@ use super::choice::{Arm, Choice};
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
+use super::walk::Asked;
 use crate::pipeline::analysis::{FuncKind, LazyForm, SetClass, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan, SetOp,
@@ -74,9 +75,12 @@ impl<'a> Spec<'a> {
         let left_val = match self.or_declined(|s| s.listed(left, env, st))? {
             Some(v) => v,
             None => {
-                if let Some(xs) = self.loose_members(left, env, st)? {
+                if let Some(set) = self.loose_members(left, env, st)? {
                     let kind = self.member_func_kind(st, left, env);
                     let target = self.set_val(right, right_env, st)?;
+                    let Some(xs) = self.listed_loosely(set, Asked::First, id)? else {
+                        return unsupported("a subset test that may end before TLC's error");
+                    };
                     return self.loose_subset_of(&xs, (&target, kind), st, id);
                 }
                 self.listed(left, env, st)?
