@@ -51,9 +51,18 @@ enum Made {
 pub(super) enum Demand {
     /// The value as it is
     Value,
+    /// Only evaluated for its errors and effects; any lazy set it constructs is never listed
+    /// or inspected (e.g. a discarded range of `[{} -> R]`, a factor after `{}` in `{} \X R`,
+    /// an element of `Len(<<...>>)`, or a syntactic set passed to `DOMAIN`)
+    Evaluated,
     /// A set TLC lists as soon as it has it, which fails where it kept the set lazily for an
     /// operand that is no set
     Listed,
+    /// A set compared against another set of possibly the same structural lazy class
+    /// (`FuncSet`, `RecordSet`, `Product`, `Subset`): TLC calls `isEmpty()` on all non-`SUBSET`
+    /// lazy sets (failing on non-set operands), while `SubsetValue.isEmpty()` does not inspect
+    /// its base
+    SameKind,
     /// A set whose canonical members must preserve the assignment stream
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
@@ -70,15 +79,39 @@ impl Demand {
     pub(super) fn lists(self) -> bool {
         match self {
             Self::Listed | Self::Assignment => true,
-            Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => false,
+            Self::Value
+            | Self::Evaluated
+            | Self::SameKind
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => false,
         }
+    }
+
+    /// Whether TLC immediately lists or tests emptiness of a non-`SUBSET` lazy set
+    pub(super) fn tests_empty(self) -> bool {
+        match self {
+            Self::Listed | Self::SameKind | Self::Assignment => true,
+            Self::Value
+            | Self::Evaluated
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => false,
+        }
+    }
+
+    /// Whether the result is discarded after checking evaluation errors and effects
+    pub(super) fn is_evaluated(self) -> bool {
+        matches!(self, Self::Evaluated)
     }
 
     /// What an operand TLC lists only to list the set made of it is asked for
     pub(super) fn of_operand(self) -> Self {
-        match self.lists() {
-            true => Self::Listed,
-            false => Self::Value,
+        match self {
+            Self::Listed | Self::Assignment => Self::Listed,
+            Self::SameKind => Self::SameKind,
+            Self::Evaluated => Self::Evaluated,
+            Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => Self::Value,
         }
     }
 
@@ -86,17 +119,19 @@ impl Demand {
     /// satisfies a later use with demand `needed`
     pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
         match (self, needed) {
+            // an Evaluated walk returns a dummy placeholder and must never satisfy another use
+            (Self::Evaluated, _) => false,
             // assignment streams inspect set syntax rather than reusing a cached value
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
             (
-                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
-                Self::Value | Self::Listed,
+                Self::Value | Self::Listed | Self::SameKind | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Evaluated | Self::Listed | Self::SameKind,
             ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
             (
-                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Listed | Self::SameKind | Self::Truth(_) | Self::Invariant,
                 Self::Truth(_) | Self::Invariant,
             ) => self == needed || sorts::of(val) == Sort::Bool,
         }
@@ -298,6 +333,12 @@ impl<'a> Spec<'a> {
             }
             (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d, id),
             (BuiltinId::Subset, [set]) => self.power_of(set, env, st, d, id).map(Evaluated::from),
+            (BuiltinId::Domain, [operand]) => {
+                self.function_domain(operand, env, st, d, id).map(Evaluated::from)
+            }
+            (BuiltinId::Len, [operand]) => {
+                self.len_of(operand, env, st, id).map(Evaluated::from)
+            }
             _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
             (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
@@ -357,11 +398,21 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
+            Demand::Value
+            | Demand::Evaluated
+            | Demand::Listed
+            | Demand::SameKind
+            | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }
+    }
+
+    /// A placeholder value returned by a lazy set constructor under [`Demand::Evaluated`],
+    /// whose caller discards the value after checking sub-expression errors and effects
+    pub(super) fn discarded_set(&mut self, id: Option<ExprId>) -> R<CoreVal> {
+        self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static)
     }
 
     /// The canonical string of a name the program states, ranked as startup interned it
@@ -381,5 +432,71 @@ impl<'a> Spec<'a> {
                 why: format!("the string {text:?} has no rank startup gave it"),
             })
         })
+    }
+}
+
+/// Whether `e` syntactically evaluates to a set value in TLC (never a function, sequence,
+/// Boolean, integer, string or model value). Excludes `\cup`, since `{} \cup x` returns `x`
+pub(in crate::pipeline::specialize) fn is_always_set(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Label(inner) => is_always_set(inner),
+        ExprKind::SetEnum(_)
+        | ExprKind::SetFilter(..)
+        | ExprKind::SetMap(..)
+        | ExprKind::FuncSet(..)
+        | ExprKind::RecordSet(_)
+        | ExprKind::Product(_) => true,
+        ExprKind::Builtin(b, _) => matches!(
+            b,
+            BuiltinId::Boolean
+                | BuiltinId::Subset
+                | BuiltinId::Range
+                | BuiltinId::BigUnion
+                | BuiltinId::Intersect
+                | BuiltinId::SetMinus
+                | BuiltinId::Nat
+                | BuiltinId::IntSet
+                | BuiltinId::Strings
+                | BuiltinId::Seq
+        ),
+        ExprKind::Lit(_)
+        | ExprKind::Const(_)
+        | ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Local(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(..)
+        | ExprKind::Equiv(..)
+        | ExprKind::Eq(..)
+        | ExprKind::Neq(..)
+        | ExprKind::In(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::Quant(..)
+        | ExprKind::Choose(..)
+        | ExprKind::FuncCons(..)
+        | ExprKind::Tuple(_)
+        | ExprKind::Record(_)
+        | ExprKind::Except(..)
+        | ExprKind::Field(..)
+        | ExprKind::If(..)
+        | ExprKind::Case(..)
+        | ExprKind::Let(..)
+        | ExprKind::Call(..)
+        | ExprKind::CallLocal(..)
+        | ExprKind::App(..)
+        | ExprKind::Prime(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Enabled(_)
+        | ExprKind::Lambda(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Compose(..)
+        | ExprKind::Temporal(..) => false,
     }
 }

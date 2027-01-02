@@ -218,7 +218,25 @@ impl<'a> Spec<'a> {
         d: Demand,
         e: &'a Expr,
     ) -> R<CoreVal> {
-        let computed = self.form(st, &b.set, env).reduces() == Some(true);
-        self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, d, e))
+        let id = Some(e.id());
+        let class = self.value_class(st, &b.set, env);
+        if d.is_evaluated() {
+            if class.class.reduces() == Some(false) {
+                self.value_by(&b.set, env, st, Demand::Evaluated)?;
+                return self.discarded_set(id);
+            }
+            if !class.always_reduces() && !self.facts.effects.at(b.set.id()).any() {
+                let v = self.value(&b.set, env, st)?;
+                if static_bool(&self.is_set(&v, id)?) == Some(false) {
+                    return self.discarded_set(id);
+                }
+            }
+        }
+        self.binds_tuples(st, std::slice::from_ref(b), env)?;
+        let set = self.domain_set(&b.set, env, st, d, id)?;
+        let computed = class.class.reduces() == Some(true)
+            || (d.tests_empty()
+                && matches!(&set, CoreVal::Static(c) if members(c).is_some_and(|xs| xs.len() <= 1)));
+        self.order_free(computed, id, |s| s.filter_with(b, set, p, env, st, e))
     }
 }

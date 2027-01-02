@@ -7,7 +7,6 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, OpError, ops};
 
 use super::super::env::Env;
-use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
@@ -396,20 +395,18 @@ impl<'a> Spec<'a> {
         Ok(kept)
     }
 
-    /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
-    /// time: every member's predicate evaluated in order
-    pub(in crate::pipeline::specialize) fn filter(
+    /// The value of a filter `{x \in S : P}` computed whole over its already-evaluated domain
+    /// `set`: every member's predicate evaluated in order
+    pub(in crate::pipeline::specialize) fn filter_with(
         &mut self,
         b: &'a Bind,
+        set: CoreVal,
         p: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        d: Demand,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        self.binds_tuples(st, std::slice::from_ref(b), env)?;
-        let set = self.domain_set(&b.set, env, st, d, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let charge = self.contexts_charge(st, one, sets, env, id)?;
         let class = self.form(st, &b.set, env);

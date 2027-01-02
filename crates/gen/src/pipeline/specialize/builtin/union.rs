@@ -1,5 +1,6 @@
 //! UNION, `\cup`, `\cap` and `\`, and `@@`
 
+use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
@@ -20,7 +21,13 @@ impl<'a> Spec<'a> {
     /// In UNION `{f[x] : x \in S}`, a local `f == [x \in S |-> body]` needs no
     /// membership test against S. The two references must name the very same
     /// binding in the defining frame, even when its lazy set form is unknown.
-    pub(super) fn union_operand(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn union_operand(
+        &mut self,
+        a: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<CoreVal> {
         if let ExprKind::SetMap(map, binds) = &a.kind
             && let [bind] = binds.as_slice()
             && !bind.tuple
@@ -53,7 +60,7 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
-        self.value(a, env, st)
+        self.value_by(a, env, st, d)
     }
 
     /// `UNION sets`, which lists every member of each set in `sets`
@@ -65,7 +72,33 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let v = self.union_operand(sets, env, st)?;
+        if d.is_evaluated() {
+            self.value_by(sets, env, st, Demand::Evaluated)?;
+            return self.discarded_set(id).map(Evaluated::from);
+        }
+        let inner = match &sets.kind {
+            ExprKind::Label(x) => x,
+            _ => sets,
+        };
+        let v = if d.tests_empty()
+            && let ExprKind::SetEnum(xs) = &inner.kind
+        {
+            let mut vs = Vec::with_capacity(xs.len());
+            for (i, x) in xs.iter().enumerate() {
+                let later_can_preempt = xs[i + 1..].iter().any(|y| {
+                    self.facts.effects.at(y.id()).any() || self.may_raise_non_eval(y, st, 16)
+                });
+                let elem_d = match later_can_preempt {
+                    true => Demand::Value,
+                    false => Demand::Listed,
+                };
+                vs.push(self.value_by(x, env, st, elem_d)?);
+            }
+            self.members_compared(st, xs, &vs, env, Some(inner.id()))?;
+            self.make_set(vs, Some(inner.id()))?
+        } else {
+            self.union_operand(sets, env, st, d.of_operand())?
+        };
         self.big_union(v, sets, env, st, d, id)
     }
 
@@ -106,10 +139,37 @@ impl<'a> Spec<'a> {
                 };
                 // TLC keeps a UNION lazily where a member is no set
                 let raising = match sizes {
-                    None if !d.lists() => self.raising.entry(),
+                    None if !d.tests_empty() => self.raising.entry(),
                     Some(_) | None => self.raising,
                 };
-                let charge = sizes.and_then(|sizes| walk.charge_each(&sizes));
+                let charge = match &sizes {
+                    Some(sizes) => walk.charge_each(sizes),
+                    None => match s.node() {
+                        Node::Set(parts) => {
+                            let valid: Vec<u64> = parts
+                                .iter()
+                                .filter_map(|p| match p.node() {
+                                    Node::Set(xs) => Some(xs.len() as u64),
+                                    Node::Bool(_)
+                                    | Node::Int(_)
+                                    | Node::Str(_)
+                                    | Node::Model(_)
+                                    | Node::Seq(_)
+                                    | Node::Rec(_)
+                                    | Node::Fun(_) => None,
+                                })
+                                .collect();
+                            walk.charge_each(&valid)
+                        }
+                        Node::Bool(_)
+                        | Node::Int(_)
+                        | Node::Str(_)
+                        | Node::Model(_)
+                        | Node::Seq(_)
+                        | Node::Rec(_)
+                        | Node::Fun(_) => Some(0),
+                    },
+                };
                 let listed = self.charge_union(walk, charge, id)?;
                 let r = ops::big_union::<_, OpError>(self.tree, &s);
                 let all = self.raising(raising, |s| s.op(r, id))?;
@@ -131,7 +191,7 @@ impl<'a> Spec<'a> {
                 let outer = self.listed_most(&v, id)?;
                 let shape = self.shape(&v);
                 let member = self.shapes.elem(shape);
-                let fails = d.lists()
+                let fails = d.tests_empty()
                     || (self.holds_sets(shape) == Some(true)
                         && self.holds_sets(member) == Some(true));
                 let all = match fails {
@@ -142,6 +202,25 @@ impl<'a> Spec<'a> {
                 let charge = outer.zip(each).and_then(|(n, m)| walk.charge(n, m));
                 let listed = self.charge_union(walk, charge, id)?;
                 (all, listed)
+            }
+            CoreVal::Dynamic(
+                _,
+                Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Symbol
+                | Sort::Model
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. },
+            ) if d.tests_empty() => {
+                return self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to enumerate UNION of a non-set".into(),
+                    id,
+                );
             }
             CoreVal::Dynamic(..) => {
                 return unsupported("UNION of a value other than a set of sets");

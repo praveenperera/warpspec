@@ -204,7 +204,11 @@ impl<'a> Spec<'a> {
         };
         if let Bound::Val(v) = b {
             return match d {
-                Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
+                Demand::Value
+                | Demand::Evaluated
+                | Demand::Listed
+                | Demand::SameKind
+                | Demand::Assignment => Ok(v),
                 Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
@@ -217,11 +221,17 @@ impl<'a> Spec<'a> {
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             _ if self.target == FunctionTarget::KeepLazy => None,
-            // the members an assignment walks depend on how the set is written, and
-            // untracked analysis frames have no specialization FrameId
-            (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
+            // the members an assignment walks depend on how the set is written, Evaluated
+            // returns a discarded placeholder, and untracked analysis frames have no FrameId
+            (Demand::Assignment | Demand::Injectivity(_) | Demand::Evaluated, _) | (_, None) => {
+                None
+            }
             (
-                Demand::Value | Demand::Listed | Demand::Truth(_) | Demand::Invariant,
+                Demand::Value
+                | Demand::Listed
+                | Demand::SameKind
+                | Demand::Truth(_)
+                | Demand::Invariant,
                 Some(frame),
             ) => Some(frame),
         };

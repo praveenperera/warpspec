@@ -554,6 +554,11 @@ impl<'a> Spec<'a> {
         st: &St,
         (demand, normalize): (Demand, bool),
     ) -> R<CoreVal> {
+        if demand.is_evaluated() {
+            self.value_by(d, env, st, Demand::Evaluated)?;
+            self.value_by(r, env, st, Demand::Evaluated)?;
+            return self.discarded_set(id);
+        }
         let dom = self.value_by(d, env, st, demand.of_operand())?;
         let dom_static_empty = matches!(
             &dom,
@@ -563,9 +568,10 @@ impl<'a> Spec<'a> {
             &dom,
             CoreVal::Static(dc) if matches!(dc.node(), Node::Set(xs) if !xs.is_empty())
         );
-        let rng_demand = match dom_static_nonempty {
-            true => demand.of_operand(),
-            false => Demand::Value,
+        let rng_demand = match (dom_static_empty, dom_static_nonempty) {
+            (true, _) => Demand::Evaluated,
+            (false, true) => demand.of_operand(),
+            (false, false) => Demand::Value,
         };
         let rng = self.value_by(r, env, st, rng_demand)?;
         let dom_is_set = self.is_set(&dom, id)?;
@@ -649,6 +655,12 @@ impl<'a> Spec<'a> {
         st: &St,
         demand: Demand,
     ) -> R<CoreVal> {
+        if demand.is_evaluated() {
+            for (_, x) in fs {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.discarded_set(id);
+        }
         let field_demand = match fs.len() == 1 {
             true => demand.of_operand(),
             false => Demand::Value,
@@ -704,18 +716,42 @@ impl<'a> Spec<'a> {
         st: &St,
         demand: Demand,
     ) -> R<CoreVal> {
+        if demand.is_evaluated() {
+            for x in xs {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.discarded_set(id);
+        }
         let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());
+        let mut seen_static_empty = false;
+        let mut all_earlier_nonempty = true;
         for (i, x) in xs.iter().enumerate() {
             let Ok(i) = i32::try_from(i + 1) else {
                 return unsupported("a product of more sets than 32-bit indices");
             };
             keys.push(self.tree.int(i));
-            let factor_demand = match i == 1 {
-                true => demand.of_operand(),
-                false => Demand::Value,
+            let factor_demand = if seen_static_empty {
+                Demand::Evaluated
+            } else if all_earlier_nonempty {
+                demand.of_operand()
+            } else {
+                Demand::Value
             };
-            raw.push(self.value_by(x, env, st, factor_demand)?);
+            let v = self.value_by(x, env, st, factor_demand)?;
+            if !seen_static_empty {
+                match &v {
+                    CoreVal::Static(c) if matches!(c.node(), Node::Set(ms) if ms.is_empty()) => {
+                        seen_static_empty = true;
+                        all_earlier_nonempty = false;
+                    }
+                    CoreVal::Static(c) if matches!(c.node(), Node::Set(ms) if !ms.is_empty()) => {}
+                    CoreVal::Static(_) | CoreVal::Dynamic(..) => {
+                        all_earlier_nonempty = false;
+                    }
+                }
+            }
+            raw.push(v);
         }
         let mut vals = Vec::with_capacity(raw.len());
         let mut earlier_empty = self.bool(false);

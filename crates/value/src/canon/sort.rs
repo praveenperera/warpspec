@@ -323,10 +323,10 @@ impl Sorts {
     }
 
     /// Whether TLC fails comparing a value of sort `a` with one of sort `b` whichever is the
-    /// receiver: they are of two kinds and one is a Boolean, integer or string. TLC's classes
-    /// for those compare only within their kind, and its sets and functions convert neither,
-    /// so `1 = "a"`, `"a" = 1`, `{} = 0` and `<<>> = 0` all fail. A model value keeps the
-    /// pair open, as a typed one's comparison depends on its letter
+    /// receiver: they are of two distinct non-model kinds (Boolean, integer, string, set, or
+    /// function). None of these five kinds compares equal to or converts into another in TLC,
+    /// so `1 = "a"`, `{} = 0`, `<<>> = 0`, and `{} = <<>>` all fail in both directions. A model
+    /// value keeps the pair open, as a typed one's comparison depends on its letter
     pub fn clash(&self, a: SortId, b: SortId) -> bool {
         /// The kind TLC's class of a value of this sort has, none for a model value
         fn kind(s: &Sort) -> Option<u8> {
@@ -341,7 +341,7 @@ impl Sorts {
         }
         let t = self.read();
         match (kind(&t.sorts[a.0 as usize]), kind(&t.sorts[b.0 as usize])) {
-            (Some(x), Some(y)) => x != y && x.min(y) <= 2,
+            (Some(x), Some(y)) => x != y,
             _ => false,
         }
     }

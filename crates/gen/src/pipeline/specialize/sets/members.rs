@@ -9,8 +9,8 @@ use super::super::env::{Bound, Env};
 use super::super::value::mixed;
 use super::super::varying::varies;
 use super::super::{
-    MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
-    unsupported,
+    Fails, Halt, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts,
+    static_bool, too_large, unsupported,
 };
 use super::SetVal;
 use super::choice::{Arm, Choice};
@@ -20,7 +20,7 @@ use super::structure::RecordNames;
 use crate::pipeline::analysis::{FuncKind, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan,
-    SetSource, Sort, Stmt,
+    SetSource, SiteCause, Sort, Stmt,
 };
 
 impl<'a> Spec<'a> {
@@ -40,15 +40,78 @@ impl<'a> Spec<'a> {
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, env, st)?;
+        let pure_right = !self.facts.effects.at(right.id()).any();
+        // A set with at most one member has only one enumeration order
+        let single_or_empty =
+            matches!(&left_val, CoreVal::Static(c) if members(c).is_some_and(|xs| xs.len() <= 1));
+        let order_known = known || (single_or_empty && pure_right);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let r = self.order_free(known, id, |s| {
+        let r = self.order_free(order_known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
             s.raising(s.raising.source_demoted(), |s| {
-                s.all_members(left_val, &target, elem_kind, st, id)
+                s.all_members(left_val.clone(), &target, elem_kind, st, id)
             })
         });
+        let r = match r {
+            Err(Halt::Decline(_))
+                if !order_known
+                    && pure_right
+                    && let CoreVal::Static(s) = &left_val
+                    && let Ok(xs) = self.set_members(s, id)
+                    && !xs.is_empty()
+                    && self.every_member_faults(xs, &target, elem_kind, st, id) =>
+            {
+                self.raising(self.raising.source_demoted(), |s| {
+                    s.fail(
+                        FaultCause::EvalError,
+                        "Attempted to evaluate S \\subseteq T, and every member test fails".into(),
+                        id,
+                    )
+                })
+            }
+            other => other,
+        };
         self.unlisted = outer;
         r
+    }
+
+    /// Whether testing every static member in `xs` against `target` under `source_demoted`
+    /// unconditionally raises `FaultCause::EvalError` without effects, so TLC fails on its
+    /// first member regardless of enumeration order
+    pub(in crate::pipeline::specialize) fn every_member_faults(
+        &mut self,
+        xs: &[CanonValue],
+        target: &SetVal<'a>,
+        elem_kind: FuncKind,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> bool {
+        let demoted = self.raising.source_demoted();
+        let Ok(all_fail) = self.probe(|s| {
+            for x in xs {
+                s.open();
+                let res = s.raising(demoted, |s| {
+                    s.member(CoreVal::Static(x.clone()), target, elem_kind, st, id)
+                });
+                let stmts = s.close();
+                let has_effect = stmts.iter().any(|st| matches!(st, Stmt::Effect { .. }));
+                let is_eval_fault = matches!(
+                    res,
+                    Err(Halt::Fails(Fails::Raise(site)))
+                        if matches!(
+                            s.b.sites().get(site.0 as usize).map(|f| &f.cause),
+                            Some(SiteCause::Fault(fk)) if fk.cause() == FaultCause::EvalError
+                        )
+                );
+                if has_effect || !is_eval_fault {
+                    return Ok(Trial::Folded(false));
+                }
+            }
+            Ok(Trial::Folded(true))
+        }) else {
+            return false;
+        };
+        all_fail
     }
 
     /// Whether `x`, a member of the set a `\cap` or `\` lists, is in the other operand `target`:
@@ -538,8 +601,25 @@ impl<'a> Spec<'a> {
                 (_, Sort::Set(_) | Sort::Dynamic) | (CoreVal::Static(_), _) => {
                     self.all_members(x, base, FuncKind::Unknown, st, id)
                 }
-                (CoreVal::Dynamic(..), _) => {
-                    unsupported("membership in a powerset of a value that may be no set")
+                (
+                    CoreVal::Dynamic(..),
+                    Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Symbol
+                    | Sort::Model
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. },
+                ) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a non-enumerable value is in a powerset".into(),
+                    id,
+                ),
+                (CoreVal::Dynamic(..), Sort::Bottom) => {
+                    unsupported("membership in a powerset of a value with no sort")
                 }
             },
             SetVal::FuncSet(d, r) => {

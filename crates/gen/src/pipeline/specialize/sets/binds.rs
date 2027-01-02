@@ -84,7 +84,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let class = self.value_class(st, set, env);
         let v = self.value_by(set, env, st, d.of_operand())?;
-        if !d.lists() || class.class.reduces() == Some(true) {
+        if !d.tests_empty() || class.class.reduces() == Some(true) {
             let is_set = match class.class.reduces() == Some(true) {
                 true => self.reduces(&v, class.basis, id)?,
                 false => self.is_set(&v, id)?,
@@ -96,7 +96,12 @@ impl<'a> Spec<'a> {
 
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,
     /// which it refuses to take apart. Only CHOOSE and a function's application convert it
-    pub(super) fn binds_tuples(&self, st: &St, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
+    pub(in crate::pipeline::specialize) fn binds_tuples(
+        &self,
+        st: &St,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+    ) -> R<()> {
         let mut bounds = binds.iter().filter(|b| b.tuple);
         let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(st), &b.set, env));
         match refused {

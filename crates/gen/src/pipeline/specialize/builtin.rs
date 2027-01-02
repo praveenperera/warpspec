@@ -26,7 +26,7 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
-use super::value::{Demand, all_static, comparable};
+use super::value::{Demand, all_static, comparable, is_always_set};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
 use crate::pipeline::admission::Decline;
@@ -88,7 +88,7 @@ impl<'a> Spec<'a> {
             return self.bag_query(call, env, st, id);
         }
         if let (B::Domain, [operand]) = (b, args) {
-            return self.function_domain(operand, env, st, id);
+            return self.function_domain(operand, env, st, Demand::Value, id);
         }
         if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
             return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
@@ -115,7 +115,7 @@ impl<'a> Spec<'a> {
         let mut vals = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let val = if b == B::BigUnion {
-                self.union_operand(a, env, st)?
+                self.union_operand(a, env, st, Demand::Value)?
             } else if b == B::Cardinality || b == B::IsFiniteSet || (b == B::Subseteq && i == 0) {
                 self.listed(a, env, st)?
             } else {
@@ -128,7 +128,8 @@ impl<'a> Spec<'a> {
 
     /// `SUBSET set`: TLC constructs a lazy `SubsetValue` without checking whether `set` is a
     /// set until an operation lists or tests it, so an unlisted non-set traps rather than
-    /// raising TLC's enumeration error
+    /// raising TLC's enumeration error. `SubsetValue.isEmpty()` returns `false` without
+    /// inspecting `set`, so `Demand::SameKind` also keeps it unlisted
     pub(super) fn power_of(
         &mut self,
         set: &'a Expr,
@@ -137,9 +138,17 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let v = self.value_by(set, env, st, d.of_operand())?;
+        if d.is_evaluated() {
+            self.value_by(set, env, st, Demand::Evaluated)?;
+            return self.discarded_set(id);
+        }
+        let sub_demand = match d.lists() {
+            true => Demand::Listed,
+            false => Demand::Value,
+        };
+        let v = self.value_by(set, env, st, sub_demand)?;
         let is_set = self.is_set(&v, id)?;
-        self.kept_at_once(is_set, d, id)?;
+        self.kept_at_once(is_set, sub_demand, id)?;
         match v {
             CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
             v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
@@ -152,6 +161,41 @@ impl<'a> Spec<'a> {
             v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
             CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
         }
+    }
+
+    /// `Len(s)`: when `s` is a literal tuple, TLC builds a `TupleValue` without listing any
+    /// lazy sets in its elements and returns its arity
+    pub(super) fn len_of(
+        &mut self,
+        operand: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let inner = match &operand.kind {
+            ExprKind::Label(x) => x,
+            _ => operand,
+        };
+        if let ExprKind::Tuple(xs) = &inner.kind {
+            for x in xs {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.int(xs.len());
+        }
+        if is_always_set(inner) {
+            self.value_by(inner, env, st, Demand::Evaluated)?;
+            return self.fail(
+                FaultCause::ModuleError,
+                "Attempted to apply Len to a non-sequence".into(),
+                id,
+            );
+        }
+        let v = self.value(operand, env, st)?;
+        if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
+        {
+            return unsupported("Len of a value whose sort is no sequence");
+        }
+        self.length(&v, id)
     }
 
     /// `Permutations(set)`, which has a plan only for the empty set
@@ -264,13 +308,64 @@ impl<'a> Spec<'a> {
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
-                CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
+                CoreVal::Dynamic(
+                    _,
+                    Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Symbol
+                    | Sort::Model
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. },
+                ) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to compute cardinality of a non-set".into(),
+                    id,
+                ),
+                CoreVal::Dynamic(_, Sort::Bottom) => {
+                    unsupported("Cardinality of a value with no sort")
+                }
             },
             B::IsFiniteSet => match arg(0) {
                 CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
+                CoreVal::Static(s) => self.fail(
+                    FaultCause::EvalError,
+                    format!("Attempted to check if {s} is a finite set"),
+                    id,
+                ),
                 CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
-                CoreVal::Static(_) | CoreVal::Dynamic(..) => {
-                    unsupported("IsFiniteSet of a value that is no listed set")
+                v @ CoreVal::Dynamic(_, Sort::Dynamic) => {
+                    let is_set = self.is_set(&v, id)?;
+                    self.check(
+                        is_set,
+                        FaultCause::EvalError,
+                        "Attempted to check if a non-set is a finite set".into(),
+                        id,
+                    )?;
+                    Ok(self.bool(true))
+                }
+                CoreVal::Dynamic(
+                    _,
+                    Sort::Bool
+                    | Sort::Int
+                    | Sort::Str
+                    | Sort::Symbol
+                    | Sort::Model
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. },
+                ) => self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a non-set is a finite set".into(),
+                    id,
+                ),
+                CoreVal::Dynamic(_, Sort::Bottom) => {
+                    unsupported("IsFiniteSet of a value with no sort")
                 }
             },
             B::Len => {
@@ -524,28 +619,60 @@ impl<'a> Spec<'a> {
         Ok(CoreVal::Dynamic(acc, Sort::Bool))
     }
 
-    /// DOMAIN reads an unbuilt constructor's bound without forcing any entry
-    fn function_domain(
+    /// DOMAIN reads an unbuilt constructor's bound without forcing any entry, and rejects
+    /// syntactic sets without listing their operands
+    pub(super) fn function_domain(
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if is_always_set(f) {
+            self.value_by(f, env, st, Demand::Evaluated)?;
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to apply the operator DOMAIN to a non-function".into(),
+                id,
+            );
+        }
         if let Some(c) = self.selected_constructor(f, env, st)?
             && c.binds.len() == 1
         {
+            let class = self.value_class(st, &c.binds[0].set, &c.env);
             // A receiver never needs to build an entry for DOMAIN. If the
             // name already holds a graph, its entries already succeeded.
             if self.target == FunctionTarget::KeepLazy
                 || c.recursive
                 || matches!(f.kind, ExprKind::App(..))
-                || c.binds
-                    .iter()
-                    .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
+                || class.class.reduces() == Some(false)
             {
-                let mut sets = self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
-                return Ok(sets.remove(0));
+                return self.value_by(&c.binds[0].set, &c.env, st, d);
+            }
+            if !class.always_reduces() && !self.facts.effects.at(c.binds[0].set.id()).any() {
+                let dom = self.value_by(&c.binds[0].set, &c.env, st, d)?;
+                let is_set = self.is_set(&dom, id)?;
+                if static_bool(&is_set) == Some(false) {
+                    // A non-set domain is never Reducible, so TLC builds a lazy FcnLambdaValue
+                    // without evaluating the body and DOMAIN returns the domain value itself.
+                    // If the caller is immediately listing it, fail here rather than widening an
+                    // enclosing conditional join to Sort::Dynamic.
+                    return match d.tests_empty() {
+                        true => self.enumerable(dom, id),
+                        false => Ok(dom),
+                    };
+                }
+                if class.class.reduces() == Some(true) && static_bool(&is_set).is_none() {
+                    return self.cond(
+                        is_set,
+                        |s| {
+                            let value = s.value(f, env, st)?;
+                            s.domain(value, id)
+                        },
+                        |_| Ok(dom),
+                    );
+                }
             }
             if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {
                 let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
@@ -556,8 +683,8 @@ impl<'a> Spec<'a> {
             let cond = self.truth(test, env, st, "an IF condition")?;
             return self.cond(
                 cond,
-                |s| s.function_domain(yes, env, st, id),
-                |s| s.function_domain(no, env, st, id),
+                |s| s.function_domain(yes, env, st, d, id),
+                |s| s.function_domain(no, env, st, d, id),
             );
         }
         let value = self.value(f, env, st)?;

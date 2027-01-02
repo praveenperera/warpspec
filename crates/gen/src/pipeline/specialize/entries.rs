@@ -910,7 +910,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let enumerate_lazy = |s: &mut Self, target_right: SetVal<'a>| -> R<Evaluated> {
-            if !d.lists() {
+            if d.is_evaluated() {
+                return s.discarded_set(id).map(Evaluated::from);
+            }
+            if !d.tests_empty() {
                 return s.not_at_once(d, id);
             }
             let left_enum = s.is_enumerable(&target_left, id)?;
@@ -971,7 +974,10 @@ impl<'a> Spec<'a> {
                     )
                 },
                 |s| {
-                    if !d.lists() {
+                    if d.is_evaluated() {
+                        return s.discarded_set(id).map(Evaluated::from);
+                    }
+                    if !d.tests_empty() {
                         return s.not_at_once(d, id);
                     }
                     let left_enum = s.is_enumerable(&target_left, id)?;
@@ -992,7 +998,11 @@ impl<'a> Spec<'a> {
                 },
             );
         }
-        if !d.lists() {
+        if d.is_evaluated() {
+            self.value_by(right, right_env, st, Demand::Evaluated)?;
+            return self.discarded_set(id).map(Evaluated::from);
+        }
+        if !d.tests_empty() {
             return self.not_at_once(d, id);
         }
         let left_enum = self.is_enumerable(&target_left, id)?;
@@ -1042,9 +1052,20 @@ impl<'a> Spec<'a> {
         ];
         let [ca, cb] = forms.map(|f| f.class.reduces());
         let reduces = [ca, cb].map(|c| c == Some(true));
+        if d.is_evaluated()
+            && match op {
+                SetOp::Union => ca == Some(false) || cb == Some(false),
+                SetOp::Intersect => ca == Some(false) && cb == Some(false),
+                SetOp::Difference => ca == Some(false),
+            }
+        {
+            self.value_by(left, left_env, st, Demand::Evaluated)?;
+            self.value_by(right, right_env, st, Demand::Evaluated)?;
+            return self.discarded_set(id).map(Evaluated::from);
+        }
         if op == SetOp::Intersect
-            && (reduces[1] || d.lists())
-            && self.may_stay_lazy(left, left_env, st)?
+            && (reduces[1] || d.tests_empty())
+            && (ca == Some(false) || self.may_stay_lazy(left, left_env, st)?)
         {
             let target = self.set_val(left, left_env, st)?;
             let first = self.reducible(&target, id)?;
@@ -1088,7 +1109,10 @@ impl<'a> Spec<'a> {
                             )
                         },
                         |s| {
-                            if !d.lists() {
+                            if d.is_evaluated() {
+                                return s.discarded_set(id).map(Evaluated::from);
+                            }
+                            if !d.tests_empty() {
                                 return s.not_at_once(d, id);
                             }
                             let b = s.operand_by(right, right_env, st, Demand::Listed)?;
@@ -1107,7 +1131,10 @@ impl<'a> Spec<'a> {
         // TLC lists a union's operands and a difference's left one to list the set, and takes
         // the members of an intersection from either
         let inner = match op {
-            SetOp::Union | SetOp::Difference => d.of_operand(),
+            SetOp::Union | SetOp::Difference => match d.is_evaluated() {
+                true => Demand::Value,
+                false => d.of_operand(),
+            },
             SetOp::Intersect => Demand::Value,
         };
         if op != SetOp::Union
@@ -1115,12 +1142,27 @@ impl<'a> Spec<'a> {
             && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
         {
             let a = self.operand_by(left, left_env, st, inner)?;
+            if d.is_evaluated() && static_bool(&self.reduces(&a.value, forms[0].basis, id)?) == Some(false) {
+                self.value_by(right, right_env, st, Demand::Evaluated)?;
+                return self.discarded_set(id).map(Evaluated::from);
+            }
             self.computed_at_once(op, [Some((&a.value, forms[0].basis)), None], d, id)?;
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id);
+        }
+        if op == SetOp::Difference
+            && !reduces[0]
+            && d.tests_empty()
+            && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
+        {
+            let a = self.operand_by(left, left_env, st, Demand::Listed)?;
             return self.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id);
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
             let target = self.set_val(left, left_env, st)?;
             let b = self.operand(right, right_env, st)?;
+            if d.is_evaluated() && static_bool(&self.reduces(&b.value, forms[1].basis, id)?) == Some(false) {
+                return self.discarded_set(id).map(Evaluated::from);
+            }
             if ca.is_none() {
                 // Either operand may supply the surviving copies.
                 self.require_distinct(left, left_env, st, id)?;
@@ -1137,6 +1179,18 @@ impl<'a> Spec<'a> {
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
         let reduces = [ca, cb].map(|c| c == Some(true));
+        if d.is_evaluated() {
+            let a_not_set = static_bool(&self.is_set(&a.value, id)?) == Some(false);
+            let b_not_set = static_bool(&self.is_set(&b.value, id)?) == Some(false);
+            let lazy = match op {
+                SetOp::Union => a_not_set || b_not_set,
+                SetOp::Intersect => a_not_set && b_not_set,
+                SetOp::Difference => a_not_set,
+            };
+            if lazy {
+                return self.discarded_set(id).map(Evaluated::from);
+            }
+        }
         let known = self.computed_val(st, left, left_env, &a.value)
             && self.computed_val(st, right, right_env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
@@ -1344,7 +1398,7 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<()> {
-        match d.lists() {
+        match d.tests_empty() {
             true => self.check(
                 at_once,
                 FaultCause::EvalError,
@@ -1493,8 +1547,15 @@ impl<'a> Spec<'a> {
     ) -> R<Evaluated> {
         let known = self.computed_val(st, expr, env, &base.value);
         let kind = self.member_func_kind(st, expr, env);
+        let pure_op = id.is_none_or(|eid| !self.facts.effects.at(eid).any());
+        // A set with at most one member has only one enumeration order
+        let single_or_empty = matches!(
+            &base.value,
+            CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.len() <= 1)
+        );
+        let order_known = known || (single_or_empty && pure_op);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let result = self.order_free(known, id, |s| {
+        let result = self.order_free(order_known, id, |s| {
             s.filter_by_set_val(
                 base.value.clone(),
                 &target,
@@ -1504,6 +1565,26 @@ impl<'a> Spec<'a> {
                 id,
             )
         });
+        let result = match result {
+            Err(Halt::Decline(_))
+                if !order_known
+                    && pure_op
+                    && let CoreVal::Static(s) = &base.value
+                    && let Ok(xs) = self.set_members(s, id)
+                    && !xs.is_empty()
+                    && self.every_member_faults(xs, &target, kind, st, id) =>
+            {
+                self.raising(self.raising.source_demoted(), |s| {
+                    s.fail(
+                        FaultCause::EvalError,
+                        "Attempted to evaluate a set operation where every member test fails"
+                            .into(),
+                        id,
+                    )
+                })
+            }
+            other => other,
+        };
         self.unlisted = outer;
         Ok(self.survivors(base, result?, id)?.reducible(true))
     }
