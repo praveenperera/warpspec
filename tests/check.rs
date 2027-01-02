@@ -4455,6 +4455,57 @@ fn an_endless_recursion_is_named() {
     }
 }
 
+/// A recursion that never ends stops the check with its operator in every part of a model that
+/// can call it. TLC overflows its Java stack there, with an exit that depends on the part
+#[test]
+fn an_endless_recursion_is_named_wherever_it_is_called() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Endless.tla").display().to_string();
+    let (zero, flip) = ("x = 0", "x' = 1 - x");
+    let called = "P == Down(x) = 0";
+    for (part, init, next, definition) in [
+        ("", "x = Down(0)", flip, ""),
+        ("", zero, "x' = Down(x)", ""),
+        ("", zero, flip, "ASSUME Down(0) = 0"),
+        ("INVARIANT P", zero, flip, called),
+        ("CONSTRAINT P", zero, flip, called),
+        ("ACTION_CONSTRAINT P", zero, flip, called),
+        ("VIEW P", zero, flip, "P == Down(x)"),
+        ("PROPERTY P", zero, flip, "P == [](Down(x) = 0)"),
+        ("PROPERTY P", zero, flip, "P == <>(Down(x) = 0)"),
+        ("PROPERTY P", zero, flip, "P == [][Down(x) = 0]_x"),
+        ("POSTCONDITION P", zero, flip, "P == Down(0) = 0"),
+    ] {
+        let case = format!("{part} {init} {next} {definition}");
+        let text = format!(
+            "---- MODULE Endless ----\nEXTENDS Integers\nVARIABLE x\nRECURSIVE Down(_)\nDown(n) == IF n < 0 THEN 0 ELSE Down(n + 1)\n{definition}\nInit == {init}\nNext == {next}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("spec");
+        std::fs::write(
+            dir.path().join("Endless.cfg"),
+            format!("INIT Init\nNEXT Next\n{part}\n"),
+        )
+        .expect("cfg");
+        for backend in ["interp", "jit", "auto"] {
+            let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{case} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{case} {backend}: {v}");
+            // a compiled step stops with the limit it passed, which holds no operator
+            if backend == "jit" && next != flip {
+                let limit = &v["error"]["cause"]["at"];
+                assert_eq!(limit, "recursion_depth", "{case} {backend}: {v}");
+                continue;
+            }
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains("in Down (Endless.tla:5:1)"),
+                "{case} {backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
 /// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
 #[test]
