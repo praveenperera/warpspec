@@ -507,7 +507,7 @@ fn totals(r: &Report) -> Option<Counts> {
         _ => InitTotals::SoFar,
     };
     let generated = match at {
-        InitTotals::SoFar => r.stats.generated,
+        InitTotals::SoFar | InitTotals::Unrepeated => r.stats.generated,
         InitTotals::Replayed(n) => n,
         InitTotals::Unknown => return None,
     };

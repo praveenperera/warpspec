@@ -1452,7 +1452,7 @@ fn init_replay<'a>(verdict: &Verdict, diagnostic: Option<&'a InitDiagnostic>) ->
         Some(
             InitDiagnostic::Predicate { prints, .. }
             | InitDiagnostic::Evaluation { prints, .. }
-            | InitDiagnostic::Unrepeated { prints },
+            | InitDiagnostic::Unrepeated { prints, .. },
         ) if raised => prints,
         Some(
             InitDiagnostic::Predicate { .. }

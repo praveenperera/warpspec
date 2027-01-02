@@ -395,10 +395,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 return self.settle_skipped(&mut pass, site, fault, context);
             }
             InitReplay::Check {
-                context, converted, ..
+                context,
+                converted,
+                site,
+                fault,
+                ..
             } => {
                 if let Err(f) = res {
                     return Err(f.fault);
+                }
+                if pass.placed.is_none() && pass.reported.is_none() && !batch {
+                    let queue = level.len() as u64;
+                    return self.settle_unrepeated_check(&pass, (site, fault), context, queue);
                 }
                 if converted && pass.placed.is_none() {
                     return Err(changed_by_printing());
@@ -416,7 +424,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     && pass.stop.is_none()
                     && pass.placed.is_none()
                 {
-                    return self.settle_unrepeated(&pass, fault);
+                    if batch {
+                        return Err(Fault::unsupported(
+                            "an error evaluating Init under --dfid that TLC's second pass does \
+                             not meet again, after which it exits 0",
+                        ));
+                    }
+                    return self.settle_unrepeated(&pass, fault, level.len() as u64);
                 }
                 return self.settle_evaluation(&pass, res, fault, caught);
             }
@@ -682,8 +696,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }));
         self.stats.generated(pass.generated);
         self.stats.queue(0);
-        let totals = InitTotals::SoFar;
-        let verdict = match site {
+        Ok((self.failed_check(site, fault, InitTotals::SoFar), None))
+    }
+
+    /// The verdict of the check at `site`, which raised `fault` on an initial state
+    fn failed_check(&self, site: InitialSite, fault: CheckError, totals: InitTotals) -> Verdict {
+        match site {
             InitialSite::Admission(check) => Verdict::InitError {
                 message: fault,
                 at: InitStep::State(check, totals),
@@ -698,8 +716,30 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message: fault,
                 totals,
             },
-        };
-        Ok((verdict, None))
+        }
+    }
+
+    /// The verdict of the check at `site`, which raised `fault` in the first pass and nothing in
+    /// the second. Only the form in which each pass finds a function can tell them apart: the
+    /// first may have built one the second finds built, and the second builds only its copies
+    fn settle_unrepeated_check(
+        &mut self,
+        pass: &SecondPass,
+        (site, fault): (InitialSite, CheckError),
+        context: Box<InitialContext>,
+        queue: u64,
+    ) -> R<(Verdict, Option<Trace>)> {
+        if matches!(fault, CheckError::Raised(TlcError::Undefined(_))) {
+            return Err(Fault::unsupported(
+                "an undefined value checking an initial state, which a replay did not meet again",
+            ));
+        }
+        let prints = self.m.output.prints.split_off(pass.prints_before);
+        (self.m.output.init_diagnostic)
+            .replace(Some(InitDiagnostic::Unrepeated { context, prints }));
+        self.stats.generated(pass.generated);
+        self.stats.queue(queue);
+        Ok((self.failed_check(site, fault, InitTotals::Unrepeated), None))
     }
 
     /// Records how the second pass placed a failed initial check, whose counts it repeats
@@ -735,17 +775,22 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         &mut self,
         pass: &SecondPass,
         fault: TlcError,
+        queue: u64,
     ) -> R<(Verdict, Option<Trace>)> {
         let prints = self.m.output.prints.split_off(pass.prints_before);
         let mut diagnostic = self.m.output.init_diagnostic.borrow_mut();
         match diagnostic.as_mut() {
             Some(InitDiagnostic::Predicate { prints: lines, .. }) => *lines = prints,
             Some(InitDiagnostic::Evaluation { .. } | InitDiagnostic::Unrepeated { .. }) | None => {
-                *diagnostic = Some(InitDiagnostic::Unrepeated { prints });
+                *diagnostic = Some(InitDiagnostic::Unrepeated {
+                    context: Box::new(InitialContext::Predicate),
+                    prints,
+                });
             }
         }
         drop(diagnostic);
         self.stats.generated(pass.generated);
+        self.stats.queue(queue);
         Ok((
             Verdict::InitError {
                 message: CheckError::Raised(fault),
@@ -801,7 +846,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Some(
                 InitDiagnostic::Predicate { prints: lines, .. }
                 | InitDiagnostic::Evaluation { prints: lines, .. }
-                | InitDiagnostic::Unrepeated { prints: lines },
+                | InitDiagnostic::Unrepeated { prints: lines, .. },
             ) => *lines = prints,
             None => {
                 return Err(Fault::unsupported(

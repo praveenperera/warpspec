@@ -221,7 +221,9 @@ impl Stream {
                 format!("Evaluating invariant {name} failed on an initial state:\n")
             }
         };
-        if let Some(InitDiagnostic::Evaluation { context, .. }) = diagnostic
+        if let Some(
+            InitDiagnostic::Evaluation { context, .. } | InitDiagnostic::Unrepeated { context, .. },
+        ) = diagnostic
             && let InitialContext::AtState(state) = context.as_ref()
         {
             let suffix = format!("\nWhile working on the initial state:\n{}\n", state.text);

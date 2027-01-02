@@ -63,6 +63,16 @@ impl FunctionObject {
         }
     }
 
+    /// Another function with the same entries, which no holder of this one shares. The uses of a
+    /// recursive definition before the replay have already built the one startup keeps, or none
+    /// of them does
+    fn copied(self) -> Self {
+        match self {
+            Self::Definition(id) => Self::Definition(id),
+            Self::Made { entries, .. } => Self::made(entries),
+        }
+    }
+
     /// The recursive definition whose kept function this is
     pub(super) fn definition(&self) -> Option<OpId> {
         match self {
@@ -272,7 +282,43 @@ impl<'p> Machine<'p> {
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         // a memo may keep what this gives
-        self.for_any_reading(|| self.frame(e, || self.lazy_node(e, env, cx, mode)))
+        let target = self.for_any_reading(|| self.frame(e, || self.lazy_node(e, env, cx, mode)))?;
+        if self.maker() != Maker::CallStack {
+            return Ok(target);
+        }
+        Ok(match self.as_held(target) {
+            Callable::Val(v, source) => Callable::Val(self.copied_by_replay(v)?, source),
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state,
+                object,
+            } => Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state,
+                object: object.copied(),
+            },
+        })
+    }
+
+    /// The value `v` of an expression as TLC's call-stack tool gives it. That tool copies an
+    /// unbuilt function after each evaluation (`CallStackTool.eval`), so an operation that
+    /// builds the copy leaves the function a `LET`, an argument or a state holds unbuilt
+    pub(super) fn copied_by_replay(&self, v: Value) -> R<Value> {
+        match &v {
+            Value::LazyFun(id)
+                if self.maker() == Maker::CallStack
+                    && self.lazy.funs.borrow()[id.0 as usize].built().is_none() =>
+            {
+                value::LazyEval::fun_print_copy(self, *id)
+            }
+            _ => Ok(v),
+        }
     }
 
     fn lazy_node(

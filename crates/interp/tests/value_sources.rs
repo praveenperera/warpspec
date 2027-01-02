@@ -93,7 +93,7 @@ impl Expected {
             other => return Err(format!("{other:?}")),
         };
         let generated = match *totals {
-            InitTotals::SoFar => report.stats.generated,
+            InitTotals::SoFar | InitTotals::Unrepeated => report.stats.generated,
             InitTotals::Replayed(generated) => generated,
             InitTotals::Unknown => return Err("an answer without its count".into()),
         };
@@ -281,7 +281,8 @@ impl Settled {
             Verdict::Passed => Ok(Self::Passes(generated, distinct)),
             Verdict::InitError { at, .. } => match at {
                 InitStep::Unprintable => Ok(Self::Unprintable),
-                InitStep::Predicate | InitStep::State(_, InitTotals::SoFar) => {
+                InitStep::Predicate
+                | InitStep::State(_, InitTotals::SoFar | InitTotals::Unrepeated) => {
                     Ok(Self::Stops(generated, distinct))
                 }
                 InitStep::State(_, InitTotals::Replayed(replayed)) => {

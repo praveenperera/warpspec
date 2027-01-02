@@ -65,7 +65,10 @@ impl Answer {
     /// The finite trace shown by check, using TLC's state attachment on an Init error
     pub(super) fn check_trace(&self) -> Option<CheckTrace<'_>> {
         let Self::Finished(r) = self else { return None };
-        if let Some(InitDiagnostic::Evaluation { context, .. }) = &r.report.init_diagnostic {
+        if let Some(
+            InitDiagnostic::Evaluation { context, .. } | InitDiagnostic::Unrepeated { context, .. },
+        ) = &r.report.init_diagnostic
+        {
             return match context.as_ref() {
                 InitialContext::Predicate => None,
                 InitialContext::AtState(state) => Some(CheckTrace::Initial(state)),
@@ -335,7 +338,7 @@ fn closing_stats(
     match closing_totals(verdict, failure)? {
         InitTotals::Unknown => return None,
         InitTotals::Replayed(n) => stats.generated = n,
-        InitTotals::SoFar => {}
+        InitTotals::SoFar | InitTotals::Unrepeated => {}
     }
     Some(stats)
 }
@@ -612,7 +615,7 @@ fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> 
             use warpspec_abi::check_order::later_invariant_error_exit;
             use warpspec_interp::InvariantErrorAt;
             let code = match at {
-                InvariantErrorAt::Initial(_) => Some(75),
+                InvariantErrorAt::Initial(totals) => Some(totals.exit()),
                 InvariantErrorAt::Successor(replay) => {
                     later_invariant_error_exit(mode, None, *replay)
                 }
@@ -635,9 +638,17 @@ fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> 
             AnswerKind::Error,
             error.to_string(),
         ),
-        Verdict::InitError { message, .. } | Verdict::InitPropertyError { message, .. } => {
-            O::answered(75, AnswerKind::Error, message.to_string())
+        Verdict::InitError {
+            at: warpspec_interp::InitStep::Predicate,
+            message,
+        } => O::answered(75, AnswerKind::Error, message.to_string()),
+        Verdict::InitError {
+            at: warpspec_interp::InitStep::State(_, totals),
+            message,
         }
+        | Verdict::InitPropertyError {
+            totals, message, ..
+        } => O::answered(totals.exit(), AnswerKind::Error, message.to_string()),
         Verdict::TemporalError { failure, .. } => {
             O::answered(255, AnswerKind::Error, failure.to_string())
         }

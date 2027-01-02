@@ -42,16 +42,17 @@ pub(super) fn outcome(items: &[ContinueFailure], policy: ContinueExitPolicy) -> 
             format!("Invariant {name} is violated."),
         ),
         K::Deadlock => O::answered(11, AnswerKind::Deadlock, "Deadlock reached."),
-        K::InitError { message, .. } => {
-            O::error(Some(75), format!("Evaluating Init failed: {message}"))
-        }
+        K::InitError { message, totals } => O::error(
+            Some(totals.exit()),
+            format!("Evaluating Init failed: {message}"),
+        ),
         K::InitUnrepeated { message } => {
             O::error(Some(255), format!("Evaluating Init failed: {message}"))
         }
         K::InitIncomplete { message } => O::error(Some(255), message.clone()),
         K::InvariantError { name, at, message } => O::error(
             match *at {
-                ContinueRaise::Initial(_) => Some(75),
+                ContinueRaise::Initial(totals) => Some(totals.exit()),
                 ContinueRaise::Kept { own, replay } => {
                     later_invariant_error_exit(CheckMode::Continue, Some(own), replay)
                 }

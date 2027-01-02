@@ -198,7 +198,7 @@ impl<'p> Machine<'p> {
             })
             .map_err(|f| self.leaves_call(e, env, f));
         self.prog.check_order().map_err(Fault::unsupported)?;
-        result
+        self.copied_by_replay(result?)
     }
 
     /// The value of `e`, which may be a [`Value::Misread`]

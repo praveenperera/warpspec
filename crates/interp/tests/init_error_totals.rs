@@ -49,7 +49,7 @@ fn answered(name: &str, set: &str, inv: &str, named: bool) -> (u64, u64) {
         panic!("{at}: {:?}", r.verdict)
     };
     let generated = match totals {
-        InitTotals::SoFar => r.stats.generated,
+        InitTotals::SoFar | InitTotals::Unrepeated => r.stats.generated,
         InitTotals::Replayed(n) => n,
         InitTotals::Unknown => panic!("{at}: totals the interpreter does not know"),
     };

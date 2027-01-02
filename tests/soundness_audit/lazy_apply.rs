@@ -2426,6 +2426,100 @@ fn a_long_key_of_a_kept_recursive_function_asks_whether_any_use_reads_it_whole()
     }
 }
 
+/// TLC evaluates a failed check again with a tool that copies each unbuilt function an expression
+/// gives (`CallStackTool.eval`), so `f = f` builds a copy and `f` itself takes the long key. The
+/// error does not come back, and TLC exits 255 with the counts of that second pass. A function the
+/// first pass left built, as startup's or a listed one, fails again. TLC 2026.11.28 gives each answer
+#[test]
+fn a_replay_builds_only_its_copies_of_an_unbuilt_function() {
+    const POWER: &str = r"[i \in SUBSET {1}, j \in {1} |-> 0]";
+    const LONG: &str = "F[<<{}, 1, 2>>] = 0";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fails = format!(r"(LET F == {POWER} IN F = F /\ {LONG})");
+    let compared = format!("Test(F) == F = F /\\ {LONG}");
+    let at = |x: u32| [json!({"x": x.to_string()})];
+    let (first, second, third) = (at(0), at(1), at(2));
+    for (name, defs, init, inv, want) in [
+        (
+            "ReplayLet",
+            "",
+            "x = 0",
+            fails.clone(),
+            Answer::invariant_error(255, "Inv", (1, 1, 1), &first),
+        ),
+        (
+            "ReplayArgument",
+            compared.as_str(),
+            "x = 0",
+            format!("Test({POWER})"),
+            Answer::invariant_error(255, "Inv", (1, 1, 1), &first),
+        ),
+        (
+            "ReplayMember",
+            "",
+            "x = 0",
+            format!(r"\E F \in {{{POWER}}} : F = F /\ {LONG}"),
+            Answer::invariant_error(255, "Inv", (1, 1, 1), &first),
+        ),
+        (
+            "ReplayAlias",
+            "",
+            "x = 0",
+            format!(r"LET F == {POWER} IN LET G == F IN G = G /\ {LONG}"),
+            Answer::invariant_error(255, "Inv", (1, 1, 1), &first),
+        ),
+        (
+            "ReplayLast",
+            "",
+            r"x \in 0..2",
+            format!(r"x < 2 \/ {fails}"),
+            Answer::invariant_error(255, "Inv", (3, 3, 1), &third),
+        ),
+        (
+            "ReplayRepeated",
+            "",
+            r"x = 0 \/ x = 0 \/ x = 1",
+            format!(r"x = 0 \/ {fails}"),
+            Answer::invariant_error(255, "Inv", (2, 3, 1), &second),
+        ),
+        (
+            "ReplayListed",
+            "",
+            "x = 0",
+            r"LET F == [i \in {1}, j \in {1} |-> 0] IN F = F /\ F[<<1, 1, 2>>] = 0".into(),
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &first),
+        ),
+        (
+            "ReplayKept",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]",
+            "x = 0",
+            format!(r"F = F /\ {LONG}"),
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &first),
+        ),
+    ] {
+        let tla = shared_model(name, defs, init, "x' = x", &inv);
+        check_long_key(dir.path(), name, &tla, Ok(want));
+    }
+    let next = format!(r"x' = (LET F == {POWER} IN IF F = F THEN {LONG} ELSE TRUE)");
+    let tla = shared_model("ReplayStep", "", "x = 0", &next, "TRUE");
+    let want = Answer::error(255, "next_evaluation", (2, 1, 1), &first);
+    check_long_key(dir.path(), "ReplayStep", &tla, Ok(want));
+
+    let init = format!(r"x \in 0..2 /\ (x = 0 \/ {fails})");
+    let tla = shared_model("ReplayInit", "", &init, "x' = x", "TRUE");
+    let want = Answer::error(255, "init_evaluation", (3, 3, 1), &[]);
+    check_long_key(dir.path(), "ReplayInit", &tla, Ok(want));
+
+    // the second pass of `-dfid` meets no error either, and TLC exits 0
+    let (spec, cfg) = write_spec(dir.path(), "ReplayInit", &tla, SHARED_CFG);
+    let flags = ["--dfid", "5"].map(String::from);
+    let (code, v) = crate::support::check(&spec, &cfg, "interp", &flags);
+    let why = Decline::Runner(
+        "an error evaluating Init under --dfid that TLC's second pass does not meet again",
+    );
+    assert_declined("--dfid", code, &v, why);
+}
+
 /// Each use of a definition that reads the state is a function of its own. TLC holds the one in
 /// `Next` unbuilt, whatever the invariant did with the one it read in the same state. An interpreter
 /// once applied the graph it kept for the invariant and failed where TLC 2026.11.28 passes
@@ -2876,7 +2970,7 @@ fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
         let cfg = format!(
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n{extra}"
         );
-        let why = match name {
+        match name {
             "PreFingerprintInit" | "PreFingerprintNext" => {
                 let tla = module(name, &defs, init, next);
                 let pass = Answer::passed((2, 2, 2));
@@ -2907,18 +3001,14 @@ fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
                 );
                 continue;
             }
-            "ExceptBeforeConstraintFingerprint" => Refusals {
-                compiled: DIFFERS,
-                ..Refusals::same(Decline::Runner(
-                    "printing a stored function changes the initial check on replay",
-                ))
-            },
+            "ExceptBeforeConstraintFingerprint" => {
+                // the trace builds `f`, so the second pass meets no error
+                let trace = [json!({"v":"0","f":"({} :> 0 @@ {1} :> 0)"})];
+                let want = Answer::error(255, "init_evaluation", (1, 1, 1), &trace);
+                let tla = module(name, &defs, init, next);
+                check_conversion(dir.path(), name, &tla, &cfg, DIFFERS, want);
+            }
             _ => unreachable!(),
-        };
-        let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
-        for backend in crate::gen_error_class::EVERY_BACKEND {
-            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
-            why.assert(&format!("{name} {backend}"), code, &v);
         }
     }
 }

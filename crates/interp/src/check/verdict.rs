@@ -384,7 +384,10 @@ pub enum InitDiagnostic {
         prints: Vec<Vec<String>>,
     },
     /// Output of a second pass that raised nothing, which places no error
-    Unrepeated { prints: Vec<Vec<String>> },
+    Unrepeated {
+        context: Box<InitialContext>,
+        prints: Vec<Vec<String>>,
+    },
 }
 
 /// Whether TLC's report of an error checking an initial state names that state, as
@@ -432,12 +435,24 @@ pub enum InitTotals {
     /// Replay counted more generated states after the error. The distinct and queued
     /// counts still stop at the error
     Replayed(u64),
+    /// The second pass raised nothing and checked every initial state. The report's counts are
+    /// that pass's own, and TLC keeps the exit of the exception it caught first
+    Unrepeated,
     /// Not ones the interpreter knows: it cannot tell whether TLC raises the error as a
     /// `FingerprintException`, and the initial states past it change the count
     Unknown,
 }
 
 impl InitTotals {
+    /// TLC's exit for the error: that of an error its second pass placed, or of any exception
+    /// where that pass raised none
+    pub fn exit(self) -> u8 {
+        match self {
+            Self::SoFar | Self::Replayed(_) | Self::Unknown => 75,
+            Self::Unrepeated => 255,
+        }
+    }
+
     /// Why a report gives none of the counts of an error with [`InitTotals::Unknown`]
     pub const UNKNOWN: &str = "State counts are unknown. After this error TLC counts the later \
         initial states only if evaluating Init again built the value that failed, and warpspec \
