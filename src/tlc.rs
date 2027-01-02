@@ -956,6 +956,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// `-noGenerateSpecTE` and its three other names, of which TLC reads the short two in any
+    /// case, take no value and only turn off the module TLC loads to write a trace
+    #[test]
+    fn every_name_of_no_spec_te_is_read() {
+        assert!(request(&["S"]).options.generate_spec_te);
+        for flag in [
+            "-noGenerateSpecTE",
+            "-noGenerateSpecTEBin",
+            "-noTE",
+            "-noTEBin",
+            "-note",
+            "-NOTEBIN",
+        ] {
+            let r = request(&[flag, "S"]);
+            assert!(!r.options.generate_spec_te, "{flag}");
+            assert_eq!(r.spec, request(&["S"]).spec, "{flag}");
+        }
+        let long = ["-nogeneratespecte", "S"].map(OsString::from);
+        let refused = parse(&long, &ModulePath::default(), &JvmProperties::default());
+        assert!(matches!(refused, Err(ArgError::Unknown(f)) if f == "-nogeneratespecte"));
+    }
+
     #[test]
     fn resolves_worker_seed_and_depth_before_dispatch() {
         let r = request(&[
@@ -998,6 +1020,304 @@ pub(crate) mod tests {
         assert_eq!(r.options.after_assigned, AfterAssigned::Walk);
         assert!(!r.options.generate_spec_te);
         assert_eq!(r.options.integers, warpspec_interp::IntegerPolicy::Tlc32);
+    }
+
+    fn refused(args: &[&str]) -> ArgError {
+        let os = args.iter().map(OsString::from).collect::<Vec<_>>();
+        match parse(&os, &ModulePath::default(), &JvmProperties::default()) {
+            Ok(_) => panic!("{args:?} is accepted"),
+            Err(why) => why,
+        }
+    }
+
+    /// The options a command line gives that are ignored, in its order
+    fn ignored(args: &[&str]) -> Vec<String> {
+        let os = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let parsed = parse(&os, &ModulePath::default(), &JvmProperties::default());
+        let warnings = parsed.unwrap_or_else(|e| panic!("{args:?}: {e}")).warnings;
+        warnings.into_iter().map(|(flag, _)| flag).collect()
+    }
+
+    fn walk_of(args: &[&str]) -> Walk {
+        match request(args).mode {
+            Mode::Walk(walk) => walk,
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+
+    /// TLC adds the extension a dump's file lacks, reads a format only from an argument that
+    /// starts with `dot` and that another one follows, and its options in any case
+    #[test]
+    fn dumps_take_tlcs_formats_and_extensions() {
+        let dot = |labels, colorize| DumpFormat::Dot { labels, colorize };
+        for (args, name, format) in [
+            (
+                &["-dump", "states", "S"][..],
+                "states.dump",
+                DumpFormat::States,
+            ),
+            (&["-dump", "s.dump", "S"], "s.dump", DumpFormat::States),
+            (
+                &["S", "-dump", "dotfile"],
+                "dotfile.dump",
+                DumpFormat::States,
+            ),
+            (&["-dump", "dot", "g.dot", "S"], "g.dot", dot(false, false)),
+            (
+                &["-dump", "dot,colorize", "g", "S"],
+                "g.dot",
+                dot(false, true),
+            ),
+            (
+                &["-dump", "dot,Colorize,ActionLabels", "g", "S"],
+                "g.dot",
+                dot(true, true),
+            ),
+        ] {
+            let r = request(args);
+            let dump = r.dumps.state.expect("a dump");
+            assert_eq!(dump.path, absolute(name.into()), "{args:?}");
+            assert_eq!(dump.format, format, "{args:?}");
+        }
+    }
+
+    /// The trace files and what a walk alone reads, where the search asked for does not use them
+    #[test]
+    fn options_a_search_does_not_use_are_named() {
+        let dump = [
+            "-dumptrace",
+            "JSON",
+            "t.json",
+            "-dumpTrace",
+            "tla",
+            "t.tla",
+            "S",
+        ];
+        let traces = |search: &[&str]| {
+            let args = [search, &dump].concat();
+            let r = request(&args);
+            let paths = r.dumps.traces().map(|t| t.path.clone()).collect::<Vec<_>>();
+            (paths, ignored(&args))
+        };
+        let both = vec!["t.json".to_string(), "t.tla".into()];
+        assert_eq!(traces(&[]), (both.clone(), vec![]));
+        assert_eq!(traces(&["-continue"]), (both, vec![]));
+        assert_eq!(traces(&["-dfid", "3"]), (vec![], vec!["-dumpTrace".into()]));
+
+        let deep = ["-depth", "5", "-seed", "-1", "-dfid", "6", "S"];
+        assert_eq!(ignored(&deep), ["-depth"]);
+        assert_eq!(request(&deep).mode, Mode::Dfid(NonZeroU32::new(6).unwrap()));
+        assert_eq!(request(&deep).options.seed, Some(u64::MAX));
+        let none = request(&["-checkpoint", "0", "S"]).features;
+        assert_eq!((none.checkpoint, none.checkpoint_interval), (None, None));
+        let asked = [
+            "-config",
+            "M.cfg",
+            "-deadlock",
+            "-cleanup",
+            "-fpmem",
+            "0.5",
+            "S",
+        ];
+        assert_eq!(ignored(&asked), ["-cleanup", "-fpmem"]);
+        assert!(request(&asked).options.no_deadlock);
+    }
+
+    /// What a walk takes from `num`, `-workers`, `-depth`, `-seed` and `-aril`: each worker walks
+    /// `num` behaviors and at least one, and TLC reads `-aril` only beside `-seed`, a negative
+    /// one as 0
+    #[test]
+    fn walks_take_tlcs_counts() {
+        let flag = ["-simulate", "-generate"];
+        for (generate, flag) in [false, true].into_iter().zip(flag) {
+            let counts = |workers: &str, num: &str| {
+                let walk = walk_of(&["-workers", workers, flag, num, "S"]);
+                assert_eq!(walk.generate, generate);
+                (walk.traces, walk.configured_traces)
+            };
+            assert_eq!(counts("3", "num=2"), (6, Some(6)), "{flag}");
+            assert_eq!(counts("2", "num=0"), (2, Some(0)), "{flag}");
+            assert_eq!(counts("2", "num=-3"), (2, Some(-6)), "{flag}");
+            // the argument after a bare option is the spec
+            let bare = walk_of(&[flag, "S"]);
+            assert_eq!((bare.traces, bare.depth), (u64::MAX, Depth::Steps(100)));
+
+            let full = [
+                "-workers",
+                "2",
+                flag,
+                "num=4,file=out,stats=off",
+                "-depth",
+                "-1",
+                "-seed",
+                "11",
+                "-aril",
+                "5",
+                "S",
+            ];
+            assert!(ignored(&full).is_empty(), "{flag}");
+            let walk = walk_of(&full);
+            assert_eq!((walk.traces, walk.aril), (8, 5), "{flag}");
+            assert_eq!(walk.depth, Depth::Unlimited, "{flag}");
+            assert_eq!(walk.file, Some(absolute("out".into())), "{flag}");
+            for (given, aril) in [
+                (&["-aril", "7"][..], 0),
+                (&["-seed", "9", "-aril", "-5"], 0),
+            ] {
+                let walk = walk_of(&[&[flag, "num=1"], given, &["S"]].concat());
+                assert_eq!(walk.aril, aril, "{flag} {given:?}");
+            }
+
+            let stats = "warpspec does not write simulation action-flow statistics";
+            for value in ["stats=basic", "stats=full"] {
+                let why = ArgError::Unsupported {
+                    flag: format!("{flag} {value}"),
+                    why: stats,
+                };
+                assert_eq!(refused(&[flag, &format!("num=1,{value}"), "S"]), why);
+            }
+            let unknown = refused(&[flag, "unknown=t,num=3", "S"]);
+            assert!(
+                matches!(&unknown, ArgError::Unsupported { flag: f, .. } if *f == format!("{flag} unknown=t")),
+                "{unknown:?}"
+            );
+            let unnamed = refused(&[flag, "file=only", "S"]);
+            assert!(
+                matches!(&unnamed, ArgError::Tlc(m) if m.contains("specify a 'num' argument")),
+                "{unnamed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_by_name_what_it_cannot_run() {
+        let conflict = |flag, with| ArgError::Conflict { flag, with };
+        let unsupported = |flag: &str, why| ArgError::Unsupported {
+            flag: flag.into(),
+            why,
+        };
+        for (args, why) in [
+            (&["-bogus", "S"][..], ArgError::Unknown("-bogus".into())),
+            (
+                &["-dumpTrace", "tlcplain", "t", "S"],
+                unsupported(
+                    "-dumpTrace tlcplain",
+                    "not available with this search engine",
+                ),
+            ),
+            (
+                &["-dump", "dot,constrained", "g", "S"],
+                unsupported(
+                    "-dump dot,constrained",
+                    "warpspec does not write the states the CONSTRAINT prunes",
+                ),
+            ),
+            (
+                &["-coverage", "1", "-simulate", "S"],
+                conflict("-coverage", "-simulate"),
+            ),
+            (
+                &["-coverage", "1", "-generate", "S"],
+                conflict("-coverage", "-generate"),
+            ),
+            (
+                &["-dump", "d", "-continue", "S"],
+                conflict("-dump", "-continue"),
+            ),
+            (
+                &["-simulate", "-continue", "S"],
+                conflict("-simulate", "-continue"),
+            ),
+            (
+                &["-generate", "-continue", "S"],
+                conflict("-generate", "-continue"),
+            ),
+            (
+                &["-generate", "num=1", "-simulate", "num=1", "S"],
+                conflict("-generate", "-simulate"),
+            ),
+            (&["-workers"], ArgError::MissingValue("-workers".into())),
+            (&[], ArgError::NoSpec),
+            (&["A", "B"], ArgError::TwoSpecs("A".into(), "B".into())),
+            (&["-help"], ArgError::Help),
+        ] {
+            assert_eq!(refused(args), why, "{args:?}");
+        }
+    }
+
+    /// The edges of what TLC accepts for each number, those of ignored options included, which
+    /// TLC parses too. `-coverage` takes every Java int, where TLC 2026.11.28 stops on an
+    /// interval whose milliseconds overflow one
+    #[test]
+    fn bounds_numbers_as_tlc() {
+        for (flag, value) in [
+            ("-fpbits", "0"),
+            ("-fpbits", "30"),
+            ("-aril", "-1"),
+            ("-aril", "2147483648"),
+            ("-fpmem", "0"),
+            ("-fpmem", "1.5"),
+        ] {
+            assert_eq!(ignored(&[flag, value, "S"]), [flag], "{value}");
+        }
+        for value in [1, 2147483647] {
+            let r = request(&["-maxSetSize", &value.to_string(), "S"]);
+            assert_eq!(r.options.max_set_size, value);
+        }
+        assert_eq!(request(&["S"]).options.fp, None);
+        for value in [0, 130] {
+            let r = request(&["-fp", &value.to_string(), "S"]);
+            assert_eq!(r.options.fp, Some(value));
+        }
+        for value in ["0", "2147483647"] {
+            assert!(
+                request(&["-coverage", value, "S"]).dumps.coverage,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            request(&["-workers", "+2147483647", "S"]).options.workers,
+            2147483647
+        );
+        for (flag, value) in [
+            ("-fpbits", "-1"),
+            ("-fpbits", "31"),
+            ("-coverage", "-1"),
+            ("-coverage", "2147483648"),
+            ("-fp", "131"),
+            ("-fp", "-1"),
+            ("-aril", "9223372036854775808"),
+            ("-fpmem", "NaN"),
+            ("-fpmem", "inf"),
+            ("-fpmem", "-0.5"),
+            ("--max-code-mb", "-1"),
+        ] {
+            let bad = refused(&[flag, value, "S"]);
+            assert!(
+                matches!(&bad, ArgError::BadValue { flag: f, value: v, .. } if f == flag && v == value),
+                "{bad:?}"
+            );
+        }
+        for (flag, value, said) in [
+            ("-workers", "-1", "at least one worker required."),
+            (
+                "-workers",
+                "zero",
+                "worker number or 'auto' required. But encountered zero",
+            ),
+            (
+                "-maxSetSize",
+                "0",
+                "Value in interval [0, 2147483647] for maxSetSize required. But encountered 0",
+            ),
+            (
+                "-maxSetSize",
+                "2147483648",
+                "An integer for maxSetSize required. But encountered 2147483648",
+            ),
+        ] {
+            assert_eq!(refused(&[flag, value, "S"]), ArgError::Tlc(said.into()));
+        }
     }
 
     #[test]
