@@ -10,3 +10,37 @@ WORKING
 - WarpSpec v0.4.0 x86_64 Linux binary: downloaded, checksum matches, runs (`warpspec 0.4.0`).
 - Free disk: 60 GB.
 - `cargo check --locked -p warpspec --tests` from an empty target: 42.9 s.
+
+## Gap table (base `7e32ce302`, nothing removed yet)
+
+### 1. Ways a user reaches rustc today
+| Way | Where | Plan |
+|---|---|---|
+| `check --cpu-backend rustc`, `tlc --cpu-backend rustc`, `conform --cpu-backend rustc` | `src/request.rs`, `src/tlc.rs`, `src/conform.rs` | usage error naming `jit`, `interp`, `auto` |
+| `WARPSPEC_CPU_BACKEND=rustc` and `=rust` in the same three commands | `src/request.rs` | same error |
+| `--build-only` with either (builds a runner, needs the cache) | `src/dispatch/build.rs` | same error; `--build-only` stays for the JIT image |
+| `gen --target rust` | `src/gen.rs` | stays (emits source, compiles nothing) |
+| `doctor` lines and JSON `runtime`, `cargo`, `rustc` | `src/commands/doctor.rs` | removed with the runtime tree |
+| Cache: `v1/models/<key>` runners, `v1/targets/<hash>` build directories (outside the default limit) | `src/cache/` | never written; old ones counted and evicted |
+| Checkpoints made by a runner | host driver | the same format as the JIT's |
+| Report `cpu_backend: "rustc"`, `runner`, `runner_log`; progress name `rustc runner`; no-cargo stop | `src/report*`, `src/progress.rs` | `rustc` value, progress name and no-cargo stop go |
+| Hints that recommend it | `crates/lir/src/cpu.rs`, `crates/lir/src/gpu.rs` | reworded |
+
+Only rustc supports: no model or option found so far.
+
+### 2. States wider than 512 words (issue 202, first blocker)
+Measured on a loaded shared VM, so times are rough.
+
+| Model | TLC | v0.4.0 jit | v0.4.0 auto | v0.4.0 rustc | base jit | base auto | base rustc |
+|---|---|---|---|---|---|---|---|
+| Width, `--int-bits 32` (515 words, 516 on base) | 3/3/3 | stops, hint recommends `--cpu-backend rustc` | 3/3/3 by the interpreter, 0.01 s | 3/3/3, 64.5 s with the build | stops: layout limit | 3/3/3 by the interpreter, 0.01 s | stops: layout limit |
+| WideBits (551 words) | 3001/3001/3001 | stops, same hint | right, interpreter, search 0.215 s | right, 223.8 s with the build, search 0.045 s | stops: layout limit | right, interpreter, search 0.194 s | stops: layout limit |
+
+The base already lost this for rustc: the limit is now in `crates/gen/src/pipeline/schema.rs`, before any backend. Against v0.4.0 the explicit compiled route is gone and `auto` answers on the interpreter, about 4 to 5 times slower in search time on WideBits and much faster overall, as no build runs.
+
+### 3. `specs/regress` in seven modes
+Running: 913 configs by plain, compact, spill, checkpoint and recovery, dfid, continue, simulate. About 560 of 6,390 rows done, no case so far where only rustc gives TLC's answer.
+
+## Findings checked
+- The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
+- The unpacked runtime tree is only used by the rustc runners, so it and its lost repair leave the product together.
