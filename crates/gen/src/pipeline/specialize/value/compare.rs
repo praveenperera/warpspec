@@ -646,11 +646,10 @@ impl<'a> Spec<'a> {
 
 /// Whether `e` is a literal to its last part, whose evaluation raises nothing
 fn written_out(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Lit(_) => true,
-        ExprKind::SetEnum(xs) | ExprKind::Tuple(xs) => xs.iter().all(written_out),
-        _ => false,
+    if let ExprKind::SetEnum(xs) | ExprKind::Tuple(xs) = &e.kind {
+        return xs.iter().all(written_out);
     }
+    matches!(e.kind, ExprKind::Lit(_))
 }
 
 /// Values TLC may compare only by their Java class
