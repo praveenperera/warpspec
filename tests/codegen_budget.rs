@@ -208,3 +208,63 @@ fn snapshot_fold_stays_within_budget() {
         }
     }
 }
+
+#[test]
+fn runtime_funcset_explosion_stops_within_staging_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("FuncSetCap.tla");
+    let cfg = dir.path().join("FuncSetCap.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE FuncSetCap ----\nEXTENDS Naturals\nNodes == 1..5\nVARIABLES a, b\n\
+         Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes\n\
+         Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :\n\
+                   \\/ (a' = a /\\ b' = {f[v] : v \\in a})\n\
+                   \\/ (a' = b /\\ b' = a)\n\
+         TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").unwrap();
+
+    for backend in ["interp", harness::AUTO_COLD, "jit"] {
+        let args = [
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+        ];
+        let (status, usage) = measure(warpspec(&args), Duration::from_secs(30));
+        assert!(
+            usage.wall < Duration::from_secs(15),
+            "{backend}: {:?}",
+            usage.wall
+        );
+        assert!(
+            usage.max_rss_kib < 512 * 1024,
+            "{backend}: {} KiB",
+            usage.max_rss_kib
+        );
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(status, out.status, "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+            assert!(
+                v["stats"].is_null() && v["trace"].is_null(),
+                "{backend}: {v}"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(11), "{backend}: {v}");
+            assert_eq!(v["result"], "deadlock", "{backend}: {v}");
+        }
+    }
+}

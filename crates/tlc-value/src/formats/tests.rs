@@ -254,6 +254,51 @@ fn java_format_takes_positional_and_sequential_strings() {
 }
 
 #[test]
+fn java_format_handles_alias_specifiers_and_refuses_bad_ones() {
+    let ps = vec!["a".to_string(), "1".to_string()];
+    let ab = vec!["ab".to_string(), "1".to_string()];
+    let x1 = vec!["x".to_string(), "1".to_string()];
+    assert_eq!(java_format("%s := %s\n", &ps).unwrap(), "a := 1\n");
+    assert_eq!(java_format("%-4s|%3s%%", &ps).unwrap(), "a   |  1%");
+    assert_eq!(java_format("%S=%1$s", &ab).unwrap(), "AB=ab");
+    assert_eq!(java_format("%.1s%2$10s", &ab).unwrap(), "a         1");
+    assert_eq!(java_format("%-3.1S|", &ab).unwrap(), "A  |");
+    assert_eq!(
+        java_format("%1$s=%2$s (%<s)%n", &x1).unwrap(),
+        format!("x=1 (1){}", super::java_text::LINE_END)
+    );
+    assert_eq!(java_format("%s %<S", &ab).unwrap(), "ab AB");
+
+    for bad in [
+        "%d",
+        "%s %s %s",
+        "50%",
+        "%0s",
+        "%05s",
+        "%-s",
+        "%+s",
+        "%#s",
+        "%0$s",
+        "%3$s",
+        "%<s",
+        "%5n",
+        "%18446744073709551615s",
+        "%.99999999999s",
+        "%99999999999$s",
+    ] {
+        assert!(
+            matches!(java_format(bad, &ps), Err(Fault::Eval(_))),
+            "{bad}: {:?}",
+            java_format(bad, &ps)
+        );
+    }
+    assert!(matches!(
+        java_format("%1048577s", &ps),
+        Err(Fault::Unsupported(_))
+    ));
+}
+
+#[test]
 fn csv_lines_and_fields_split_as_java_does() {
     assert_eq!(java_lines("a\r\nb\rc\n\nd\n"), vec!["a", "b", "c", "", "d"]);
     assert!(java_lines("").is_empty());

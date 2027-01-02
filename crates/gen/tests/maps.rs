@@ -514,3 +514,42 @@ Sym == Permutations(P)",
     )
     .compiles(End::Pass, (3, 7, 3));
 }
+
+#[test]
+fn union_with_infinite_set_infers_variable_from_init() {
+    Case::new(
+        "UnionInt",
+        r#"EXTENDS Integers
+VARIABLE b
+Init == b = [i \in 1..2 |-> "none"]
+Next == b' = [b EXCEPT ![1] = "none"]
+TypeOK == b \in [1..2 -> {"none"} \cup Int]"#,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .compiles(End::Pass, (1, 2, 1));
+}
+
+#[test]
+fn ewd998_pcal_bag_keys_settle() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/examples/specifications/ewd998");
+    if !dir.is_dir() {
+        eprintln!("skipped: corpus/examples is not checked out");
+        return;
+    }
+    let compiled = Case::repo(
+        "corpus/examples/specifications/ewd998",
+        "EWD998PCal",
+        "EWD998PCal",
+    )
+    .compile_only()
+    .expect("EWD998PCal must settle and compile");
+    let schema = &compiled.package.plan().schema;
+    assert!(
+        !schema.vars.is_empty(),
+        "expected compiled EWD998PCal state schema"
+    );
+    assert!(schema.state_words > 0, "expected nonzero state words");
+    assert!(schema.uses_intern, "expected interned bag arena");
+    assert!(compiled.lir().intern.is_some(), "expected LIR intern table");
+}
