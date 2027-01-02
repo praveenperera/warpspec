@@ -27,8 +27,8 @@ table of recorded answers runs `cargo xtask verify kept-tests`, which compares t
 commit with `--base` and fails on a deleted, disabled or weakened test. A change under
 `tests/` runs `cargo xtask verify release-inventory`, which fails when
 `results/release-inventory.json` does not name the release audits' tests. Changes under
-`scripts/` run the Python suite. Changed workflows run actionlint. Rust changes select Clippy
-for the owning Cargo target.
+`scripts/` run the Python suite. Changed workflows run actionlint and
+`cargo xtask verify workflows`. Rust changes select Clippy for the owning Cargo target.
 
 `scripts/ci_slice.py` selects the tests from the changed lines. An edited test selects itself.
 An edited helper, constant or type of a suite selects every test that reaches its name, and an

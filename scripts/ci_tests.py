@@ -1638,8 +1638,16 @@ def smallest_suite(path: str) -> Target | None:
                key=lambda t: (seconds.get(t.suite or "", float("inf")), target_owner(t)), default=None)
 
 
+def xtask_command(*args: str) -> tuple[str, ...]:
+    if prof := profile_args():
+        return ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--", *args)
+    return ("cargo", "xtask", *args)
+
+
 def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
-    """The tests `paths` reach by name, then the whole targets that were edited"""
+    """The rules for changed workflows, the tests `paths` reach by name, then the edited targets"""
+    if any(p.startswith(".github/workflows/") for p in paths):
+        yield Check("workflows", ".github/workflows/", xtask_command("verify", "workflows"))
     if any(p.startswith("scripts/") for p in paths):
         yield Check("scripts", "scripts/", ("python3", "scripts/ci_tests.py", "script-tests"))
     prof = tuple(profile_args())
@@ -1781,7 +1789,8 @@ def slice_plan(base: str | None) -> None:
     """What the slice job has to install and build, all of it without a base"""
     paths = changed_since(base) if base else set()
     runs = base is None or changes_rust(paths) or any(
-        check.name in TEST_CHECKS for check in slice_checks(paths, sliced(base, paths)))
+        check.name in TEST_CHECKS or check.command[0] == "cargo"
+        for check in slice_checks(paths, sliced(base, paths)))
     workspace = workspace_at(ROOT)
     product = base is None or reaches_product(workspace, paths)
     grader = base is None or product and reaches_grader(workspace, paths)
@@ -1809,22 +1818,16 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
     if workflows:
         yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
     yield from slice_checks(paths, found)
-    prof = tuple(profile_args())
     claim = combined_claim(workspace_at(ROOT), paths)
     if claim or changes_rust(paths):
         yield from ratchet_checks(claim)
-    xtask_cmd = (
-        ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--")
-        if prof
-        else ("cargo", "xtask")
-    )
-    yield Check("check-arch", "xtask/", (*xtask_cmd, "check-arch"))
-    yield Check("check-internal-ids", "xtask/", (*xtask_cmd, "check-internal-ids",
-                                                 "--include-untracked"))
+    yield Check("check-arch", "xtask/", xtask_command("check-arch"))
+    yield Check("check-internal-ids", "xtask/", xtask_command("check-internal-ids",
+                                                               "--include-untracked"))
     if base and any(p.endswith((".rs", "Cargo.toml")) or p.startswith(KEPT_TESTS_DATA) for p in paths):
-        yield Check("kept-tests", "xtask/", (*xtask_cmd, "verify", "kept-tests", "check", "--base", base))
+        yield Check("kept-tests", "xtask/", xtask_command("verify", "kept-tests", "check", "--base", base))
     if any(p.startswith(INVENTORY_DATA) for p in paths):
-        yield Check("release-inventory", "xtask/", (*xtask_cmd, "verify", "release-inventory"))
+        yield Check("release-inventory", "xtask/", xtask_command("verify", "release-inventory"))
     if not quick:
         for target in sorted({t for p in paths if (t := edited_target(p))}, key=target_owner):
             yield Check("clippy", target_owner(target),

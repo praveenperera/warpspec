@@ -194,6 +194,9 @@ jobs:
       - name: Check the release inventory against the sources
         run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify release-inventory
 
+      - name: Check that workflows install Rust before they use it and pin their actions
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify workflows
+
       # the soundness job needs the same program and would spend three minutes building it
       - name: Keep xtask for the soundness job
         run: |

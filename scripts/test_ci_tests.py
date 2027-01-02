@@ -211,12 +211,43 @@ class FastLocal(unittest.TestCase):
             (".github/workflows/pr-fast-feedback.yml", everything),
             ("tests/alias.rs", {"rust"}), ("tests/specs/AliasTrace.tla", {"rust"}),
             ("README.md", set()), ("scripts/ci_timings.py", set()),
-            ("scripts/ci_tests.py", set()), (".github/workflows/ci.yml", set()),
+            ("scripts/ci_tests.py", set()), (".github/workflows/ci.yml", {"rust"}),
         ]:
             with self.subTest(path):
                 self.assertEqual(self.slice_plan(*([path] if path else [])), needed)
         # a file the grader's tests read, beside a change that builds the product
         self.assertEqual(self.slice_plan("src/main.rs", "specs/completion/cases.toml"), everything)
+
+    def test_a_slice_that_builds_the_product_installs_rust(self):
+        """Its build steps ask for both, so the install covers them"""
+        for grader in (False, True):
+            with patch.object(ci, "slice_checks", return_value=iter(())), \
+                    patch.object(ci, "reaches_product", return_value=True), \
+                    patch.object(ci, "reaches_grader", return_value=grader):
+                self.assertEqual(self.slice_plan("README.md"), {"rust", "product", *["grader"] * grader})
+
+    def test_a_changed_workflow_is_held_to_the_workflow_rules(self):
+        rules = ("cargo", "xtask", "verify", "workflows")
+        ran = []
+
+        def run(command, **_):
+            ran.append(tuple(command))
+            if ran[-1] == rules:
+                raise subprocess.CalledProcessError(1, command)
+
+        for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
+            name = path.relative_to(ci.ROOT).as_posix()
+            with self.subTest(name), patch.dict(os.environ, WARPSPEC_CARGO_PROFILE="", GITHUB_ACTIONS="false"), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertIn(rules, [check.command for check in ci.impact({name}, quick=True)])
+                self.assertIn("rust", self.slice_plan(name))
+                with patch.object(ci, "changed_since", return_value={name}), \
+                        patch.object(ci, "sliced", return_value=ci.Slice()), \
+                        patch.object(ci.subprocess, "run", run), self.assertRaises(SystemExit):
+                    ci.main(["slice", "--base", "master"])
+                self.assertEqual(ran, [rules])
+                ran.clear()
+        self.assertNotIn(rules, [check.command for check in ci.impact({"README.md"}, quick=True)])
 
     def test_a_change_to_any_crate_xtask_builds_from_tests_the_grader(self):
         """The crates come from cargo, which checks the planner's own reading of the manifests"""
