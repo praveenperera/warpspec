@@ -20,6 +20,8 @@ pub(crate) enum SetClass {
     Reduced,
     /// A set TLC keeps lazily
     Lazy(LazyForm),
+    /// A value that is no set, which TLC never builds into one
+    NoSet,
     /// The syntax does not tell
     Unknown,
 }
@@ -78,9 +80,14 @@ impl SetClass {
     pub fn reduces(self) -> Option<bool> {
         match self {
             SetClass::Enumerated | SetClass::Interval | SetClass::Reduced => Some(true),
-            SetClass::Lazy(_) => Some(false),
+            SetClass::Lazy(_) | SetClass::NoSet => Some(false),
             SetClass::Unknown => None,
         }
+    }
+
+    /// Whether TLC has the whole value once it evaluated the expression
+    pub fn computed(self) -> bool {
+        self == SetClass::NoSet || self.reduces() == Some(true)
     }
 
     /// Whether TLC lists the set in canonical order, each member once
@@ -98,6 +105,7 @@ impl SetClass {
                 | LazyForm::Product
                 | LazyForm::Infinite,
             )
+            | SetClass::NoSet
             | SetClass::Unknown => false,
         }
     }
@@ -147,6 +155,20 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::FuncSet(..) | ExprKind::RecordSet(_) | ExprKind::Product(_) => {
                 lazy(LazyForm::Product)
             }
+            ExprKind::Lit(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Record(_)
+            | ExprKind::FuncCons(..)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::Quant(..) => SetClass::NoSet,
             ExprKind::SetFilter(b, _) => match of(&b.set).reduces() {
                 Some(true) => SetClass::Enumerated,
                 Some(false) => lazy(LazyForm::Filter),
@@ -226,6 +248,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 [x] => match of(x) {
                     SetClass::Lazy(LazyForm::Infinite) => lazy(LazyForm::Infinite),
                     SetClass::Unknown => SetClass::Unknown,
+                    SetClass::NoSet => SetClass::NoSet,
                     SetClass::Enumerated
                     | SetClass::Interval
                     | SetClass::Reduced
@@ -293,7 +316,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             | B::SelectInSubSeq
             | B::SelectLastInSeq
             | B::SelectLastInSubSeq
-            | B::DotDiGraph => held(),
+            | B::DotDiGraph => SetClass::NoSet,
         }
     }
 

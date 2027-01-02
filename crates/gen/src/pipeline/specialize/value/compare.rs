@@ -144,9 +144,7 @@ impl<'a> Spec<'a> {
     ) -> Constructor {
         Constructor::of(
             recursive,
-            binds
-                .iter()
-                .map(|b| self.form(st, &b.set, env).reduces() == Some(true)),
+            binds.iter().map(|b| self.form(st, &b.set, env).computed()),
         )
     }
 

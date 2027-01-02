@@ -221,7 +221,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         d: Demand,
     ) -> R<CoreVal> {
-        let computed = self.form(st, &b.set, env).reduces() == Some(true);
+        let computed = self.form(st, &b.set, env).computed();
         if !computed && d != Demand::Listed {
             self.read_later(p, 1, env)?;
         }

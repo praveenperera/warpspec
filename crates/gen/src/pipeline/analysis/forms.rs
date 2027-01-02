@@ -107,7 +107,7 @@ impl<'a, F> SetForm<'a, F> {
                 parts.iter().any(Self::tests_subsets)
             }
             Self::Filter { base, .. } => base.tests_subsets(),
-            Self::Value { class, .. } => class.reduces() != Some(true),
+            Self::Value { class, .. } => !class.computed(),
         }
     }
 
@@ -440,7 +440,7 @@ pub(crate) fn computed<'a, F: ShapeFrames<'a>>(
     frames: &F,
 ) -> bool {
     let forms = || Forms::new(input, vars, frozen, Asked::Computed);
-    forms().class(e, frames, DEPTH).reduces() == Some(true) && forms().settled(e, frames, DEPTH)
+    forms().class(e, frames, DEPTH).computed() && forms().settled(e, frames, DEPTH)
 }
 
 /// Whether TLC holds every member of the set `e` evaluates to as a tuple, if it is a sequence
