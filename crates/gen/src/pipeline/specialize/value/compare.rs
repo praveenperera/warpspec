@@ -101,12 +101,18 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> bool {
-        match &e.kind {
-            ExprKind::Label(x) => self.holds_module_set(x, env, st),
-            ExprKind::Tuple(xs) => xs.iter().any(|x| self.holds_module_set(x, env, st)),
-            ExprKind::Record(fs) => fs.iter().any(|(_, x)| self.holds_module_set(x, env, st)),
-            ExprKind::SetEnum(xs) if let [x] = &xs[..] => self.holds_module_set(x, env, st),
-            _ => self.module_set(e, env, st).is_some(),
+        if let ExprKind::Label(x) = &e.kind {
+            self.holds_module_set(x, env, st)
+        } else if let ExprKind::Tuple(xs) = &e.kind {
+            xs.iter().any(|x| self.holds_module_set(x, env, st))
+        } else if let ExprKind::Record(fs) = &e.kind {
+            fs.iter().any(|(_, x)| self.holds_module_set(x, env, st))
+        } else if let ExprKind::SetEnum(xs) = &e.kind
+            && let [x] = &xs[..]
+        {
+            self.holds_module_set(x, env, st)
+        } else {
+            self.module_set(e, env, st).is_some()
         }
     }
 
@@ -118,25 +124,26 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<Comparison> {
-        match &e.kind {
-            ExprKind::Label(x) => return self.comparison(x, env, st),
-            ExprKind::Tuple(xs) => {
-                let parts = xs.iter().map(|x| self.comparison(x, env, st));
-                return parts.collect::<R<_>>().map(Comparison::Tuple);
+        if let ExprKind::Label(x) = &e.kind {
+            return self.comparison(x, env, st);
+        }
+        if let ExprKind::Tuple(xs) = &e.kind {
+            let parts = xs.iter().map(|x| self.comparison(x, env, st));
+            return parts.collect::<R<_>>().map(Comparison::Tuple);
+        }
+        if let ExprKind::Record(fs) = &e.kind {
+            let mut fields = Vec::with_capacity(fs.len());
+            for (name, x) in fs {
+                let name = self.ranked_name(self.input.program.names.text(*name))?;
+                fields.push((name, self.comparison(x, env, st)?));
             }
-            ExprKind::Record(fs) => {
-                let mut fields = Vec::with_capacity(fs.len());
-                for (name, x) in fs {
-                    let name = self.ranked_name(self.input.program.names.text(*name))?;
-                    fields.push((name, self.comparison(x, env, st)?));
-                }
-                return ranked_fields(fields).map(Comparison::Record);
-            }
-            ExprKind::SetEnum(xs) if let [x] = &xs[..] => {
-                let member = self.comparison(x, env, st)?;
-                return Ok(Comparison::Singleton(Box::new(member)));
-            }
-            _ => {}
+            return ranked_fields(fields).map(Comparison::Record);
+        }
+        if let ExprKind::SetEnum(xs) = &e.kind
+            && let [x] = &xs[..]
+        {
+            let member = self.comparison(x, env, st)?;
+            return Ok(Comparison::Singleton(Box::new(member)));
         }
         if let Some(set) = self.module_set(e, env, st) {
             let ExprKind::Builtin(BuiltinId::Seq, bases) = &e.kind else {
@@ -900,21 +907,24 @@ enum Receiver {
 
 /// Whether `e` has a form that can stand for a set of a standard module
 fn may_be_module_set(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Label(x) => may_be_module_set(x),
-        ExprKind::Builtin(b, _) => matches!(
-            b,
-            BuiltinId::Nat
-                | BuiltinId::IntSet
-                | BuiltinId::Strings
-                | BuiltinId::Seq
-                | BuiltinId::Any
-        ),
-        kind => matches!(
-            kind,
-            ExprKind::Local(_) | ExprKind::Call(..) | ExprKind::Let(..) | ExprKind::Var(_)
-        ),
+    if let ExprKind::Label(x) = &e.kind {
+        return may_be_module_set(x);
     }
+    matches!(
+        &e.kind,
+        ExprKind::Local(_)
+            | ExprKind::Call(..)
+            | ExprKind::Let(..)
+            | ExprKind::Var(_)
+            | ExprKind::Builtin(
+                BuiltinId::Nat
+                    | BuiltinId::IntSet
+                    | BuiltinId::Strings
+                    | BuiltinId::Seq
+                    | BuiltinId::Any,
+                _
+            )
+    )
 }
 
 /// Whether a sort holds model values anywhere

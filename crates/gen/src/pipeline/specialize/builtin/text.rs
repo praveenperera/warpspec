@@ -14,7 +14,7 @@ impl<'a> Spec<'a> {
     /// The text of `v`. TLC orders strings by when it first saw each, so every text `v` can have
     /// has to be one startup saw. TLC writes a compound value by how it holds it, which the
     /// value does not tell
-    pub(super) fn to_string(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn scalar_text(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if let CoreVal::Static(c) = v {
             return match self.known_text(c)? {
                 Some(text) => Ok(CoreVal::Static(text)),

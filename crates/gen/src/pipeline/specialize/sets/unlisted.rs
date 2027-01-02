@@ -23,11 +23,14 @@ impl<'a> Spec<'a> {
             self.form(st, x, env) == SetClass::Lazy(LazyForm::Infinite)
                 || self.has_infinite_part(x, env, st)
         };
-        match &e.kind {
-            ExprKind::FuncSet(d, r) => infinite(d) || infinite(r),
-            ExprKind::RecordSet(fs) => fs.iter().any(|(_, x)| infinite(x)),
-            ExprKind::Product(xs) => xs.iter().any(infinite),
-            _ => false,
+        if let ExprKind::FuncSet(d, r) = &e.kind {
+            infinite(d) || infinite(r)
+        } else if let ExprKind::RecordSet(fs) = &e.kind {
+            fs.iter().any(|(_, x)| infinite(x))
+        } else if let ExprKind::Product(xs) = &e.kind {
+            xs.iter().any(infinite)
+        } else {
+            false
         }
     }
 

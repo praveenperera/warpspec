@@ -330,12 +330,31 @@ impl<'a> Spec<'a> {
                     Ok(self.of_kind(v, Sort::Int, (fails.cause(), fails.label()), id))
                 }
                 Sort::Dynamic => unsupported("an integer operand whose shape varies"),
-                _ => self.java_fails(fails, id),
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Str
+                | Sort::Model
+                | Sort::Symbol
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. } => self.java_fails(fails, id),
             },
             Wants::Record => match sort {
                 Sort::Record(_) | Sort::Variants(_) => Ok(v),
                 Sort::Dynamic => unsupported("a record operand whose shape varies"),
-                _ => self.java_fails(fails, id),
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Symbol
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Function { .. } => self.java_fails(fails, id),
             },
             // the check of a field that follows raises the same error for what is no record
             Wants::Fields => Ok(v),
@@ -663,9 +682,11 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<()> {
-        let elem = match sorts::of(seq) {
-            Sort::Dynamic => Sort::Dynamic,
-            sort => sorts::apply(&sort),
+        let sort = sorts::of(seq);
+        let elem = if sort == Sort::Dynamic {
+            sort
+        } else {
+            sorts::apply(&sort)
         };
         self.compared(&elem, &sorts::of(item), id, |s| {
             s.may_be_unlisted(st, source, env, seq) || s.may_be_unlisted(st, given, env, item)
@@ -830,7 +851,7 @@ impl<'a> Spec<'a> {
     /// largest integer where `m` is negative, and is then no longer positive. It can only pass
     /// the smallest where `m` is not, and is then positive. Neither bound below overflows
     fn wrapped_exceeds(&mut self, n: CoreVal, m: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let [least, most] = [i32::MIN, i32::MAX].map(|i| CoreVal::Static(self.tree.int(i.into())));
+        let [least, most] = [i32::MIN, i32::MAX].map(|i| CoreVal::Static(self.tree.int(i)));
         let more = self.compare(CoreBinOp::Gt, n.clone(), m.clone(), id)?;
         let negative = self.compare(CoreBinOp::Lt, m.clone(), self.int(0)?, id)?;
         self.cond(

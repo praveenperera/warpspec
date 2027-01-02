@@ -308,7 +308,7 @@ impl<'a> Spec<'a> {
                 op: None,
                 why: "RandomElement draws from the run's random stream".into(),
             })),
-            B::ToString => self.to_string(&arg(0), id),
+            B::ToString => self.scalar_text(&arg(0), id),
             B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => Err(unplanned(b, id)),
             B::JavaTime
             | B::TlcEval

@@ -982,10 +982,12 @@ impl<'a> Spec<'a> {
 fn record_sets<'s, 'a>(parts: &'s [SetVal<'a>]) -> Option<Vec<&'s SetVals<'a>>> {
     let mut products = Vec::with_capacity(parts.len());
     for part in parts {
-        match part {
-            SetVal::RecordSet(product) => products.push(product),
-            SetVal::Union(inner) => products.extend(record_sets(inner)?),
-            _ => return None,
+        if let SetVal::RecordSet(product) = part {
+            products.push(product);
+        } else if let SetVal::Union(inner) = part {
+            products.extend(record_sets(inner)?);
+        } else {
+            return None;
         }
     }
     Some(products)

@@ -49,7 +49,7 @@ impl<'a> Spec<'a> {
             true => Order::Consed,
             false => Order::Listed,
         };
-        self.forall_members((binds, domains), (order, tested), body, env, k, st, id)
+        self.forall_members((binds, domains), (order, tested), (body, env), k, st, id)
     }
 
     /// The members after the first, whose assignments `st` holds
@@ -64,7 +64,7 @@ impl<'a> Spec<'a> {
     ) -> A {
         let tested = self.each_tested((binds, &domains), body, env, &st, id)?;
         let walk = (Order::Tail, tested);
-        self.forall_members((binds, domains), walk, body, env, k, st, id)
+        self.forall_members((binds, domains), walk, (body, env), k, st, id)
     }
 
     /// Whether the members of every domain come in TLC's order
@@ -201,8 +201,7 @@ impl<'a> Spec<'a> {
         &mut self,
         (binds, domains): (&'a [Bind], Vec<Domain>),
         (order, tested): (Order, Tested),
-        body: &'a Expr,
-        env: &Env<'a>,
+        (body, env): (&'a Expr, &Env<'a>),
         k: Rc<Cont<'a>>,
         st: St<'a>,
         id: Option<ExprId>,
