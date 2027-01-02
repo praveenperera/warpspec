@@ -7,14 +7,14 @@ Mode: 1 auto
 
 - `a239914` Charge what a loose walk of a set lists: a compiled model could pass where TLC raises its `-maxSetSize` error. Also settles the three `warpspec-gen` tests that failed.
 - `e336211` Ask each branch and part whether it is finite: the six random models that stopped first on forced `jit` (s40/r170, s45/r223, s46/r124, s46/r191, s45/r285, s47/r078).
-- `b8d8318` Ask each set a choice gives if it is finite: a **wrong answer** on `auto` and `jit`, `IsFiniteSet(Seq(V))`, passed where TLC fails; and stops on `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`.
+- `b8d8318` Ask each set a choice gives if it is finite: forced-`jit` stops on `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`. (An earlier version of this report said it closes a wrong answer on `IsFiniteSet(Seq(V))`. That was wrong: only an unpushed state had it; every pushed commit stopped there and `auto` answered as TLC.)
 
 **Checks that ran**
 
 | Check | Commit | Result |
 | --- | --- | --- |
 | Random models, seeds 40, 45, 46, 47 (1,200), against TLC | `b8d8318` | `auto` 1,199 same, 1 stop; `jit` 1,198 same, 2 stops; `interp` 1,199 same, 1 stop; **0 wrong**; no model stops that the base or v0.4.0 answers |
-| 110 formulas on `IsFiniteSet`, `\subseteq`, choices, all three engines | `b8d8318` | 0 wrong; 1 forced-`jit` stop that only the base answers, `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` |
+| 117 formulas on `IsFiniteSet`, `\subseteq`, choices, all three engines | `b8d8318` | 0 wrong; 1 forced-`jit` stop that only the base answers, `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` |
 | `warpspec-gen` suite | `b8d8318` | 5 of 42 binaries done, all pass, the rest running; on the earlier `a239914`, 20 binaries done, all pass |
 | The eight lost models | `e336211` | same as TLC on `auto`, `jit`, `interp` |
 
