@@ -128,6 +128,7 @@ fn comparisons_of_unlike_keys() {
         Some(TrapReason::SetCharge),
     );
     Case::regress("MapTupleSource", "MapTupleSourceSet").stops(End::Pass, Some((2, 4, 1)), None);
+    Case::regress("MapSortInterval", "MapSortIntervalInt").compiles(End::Pass, (3, 5, 2));
     Case::regress("MapSortInterval", "MapSortIntervalModel").stops(
         End::NextError,
         Some((2, 3, 1)),
