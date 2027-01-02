@@ -269,6 +269,7 @@ impl<'p> Machine<'p> {
                         .lazy_fun_apply(id, &k, cx.control)
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
+                self.tests_key_width(&fv, &k)?;
                 return fv
                     .select_placing_miss(&k, self.budget(), |miss, reason| {
                         // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
@@ -324,6 +325,7 @@ impl<'p> Machine<'p> {
             } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &key)?;
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
@@ -611,8 +613,7 @@ impl<'p> Machine<'p> {
             sets,
             body,
             env: fenv,
-            // an action walks the entry on the step being built, not on the function's state
-            state: _,
+            state,
             walk,
         } = target
         else {
@@ -632,7 +633,9 @@ impl<'p> Machine<'p> {
             return Ok(ActionApplication::Value(v));
         };
         walk.begin()?;
+        // an action walks the entry on the step being built, not on the function's state
         let arg = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &arg)?;
         let of = Constructor {
             binds,
             sets: &sets,
