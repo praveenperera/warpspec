@@ -636,6 +636,30 @@ before the first run of its model on its release. `cpu_jit` loads the code `jit`
 there, on purpose, so the corpus also checks loading it. A run over the time or memory limit
 gives no answer. The comparison names all such runs, and never compares them as verdicts.
 
+The comparison can also run in parts that `--run corpus-join` turns into the same
+`corpus.json`:
+
+| `--run` | Writes | Does |
+| --- | --- | --- |
+| `corpus-binary-SIDE` | `corpus-binary-SIDE` and its `.json` build record | Builds the `baseline` (previous release) or `candidate` from its commit's `git archive`. The record holds the commit, cargo command, toolchain, platform and SHA-256. No part runs a binary without a matching record |
+| `corpus-SIDE-K-of-N` | `corpus-SIDE-K-of-N.jsonl` | Runs shard K on that binary, one run at a time. The first line holds everything that could change a run, and each later line one raw report, written when its run ends. The same command resumes an interrupted part |
+| `corpus-baseline-again-K-of-N` | `corpus-baseline-again-K-of-N.jsonl` | Tries the timeouts of a finished baseline part once more |
+| `corpus-import-RUN_ID` | the candidate's parts and binary | Takes them from a successful `Corpus shards` workflow run on the candidate commit |
+| `corpus-join` | `corpus.json` | Reads the reports and compares them as `--run corpus` does |
+
+The shards follow from the model inventory, N and the run times in `results/corpus-costs.tsv`,
+which only balance them. New times for one release leave the other's parts valid. Joining refuses
+a part of another commit, binary, Examples revision, inventory, plan, toolchain or platform, or
+with other arguments, environment, threads, cache or limits. It names every missing, repeated,
+foreign or cut-off run, and every part without its saved checksum.
+
+A part may come from another machine, since counts, verdicts and traces do not depend on speed.
+Timeouts do. The previous release's timeout could hide a lost answer, so where the candidate
+gave no answer either, it is tried again on the machine that joins, unless a second try from that
+machine is there. The candidate's timeout is tried once more where the previous release answered,
+and then counts as a lost answer. `joined` in `corpus.json` lists each part with its checksum and
+machine, and the runs the join tried again.
+
 Where the candidate stops and the previous release reached a limit, the comparison fails unless
 `results/corpus-accepted-stops.toml` lists the model, configurations, exact stop, previous
 commit and reason.

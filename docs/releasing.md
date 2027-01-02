@@ -72,10 +72,51 @@ The collector uses the same local tag lookup as the command above. If your check
 cargo xtask release-evidence "$inputs" --run corpus
 ```
 
+One run at a time, this takes hours, mostly on models that reach the 120 s limit. The same
+comparison can run in parts. Run the previous release's half before the freeze. It stays valid
+until the release, the Examples revision, the models, a run's settings or the toolchain change:
+
+```bash
+cargo xtask release-evidence "$inputs" --run corpus-binary-baseline
+for k in $(seq 12); do
+  cargo xtask release-evidence "$inputs" --run "corpus-baseline-$k-of-12"
+done
+```
+
+A part writes each run when it ends. Repeat an interrupted command to continue it. Each run may
+hold 9 GiB, so start another part beside it only if the machine has that much free as well.
+
+The half can be used now. On the machine that will assemble the record, try its timeouts once
+more, so that a slow moment cannot hide an answer the candidate lost:
+
+```bash
+for k in $(seq 12); do
+  cargo xtask release-evidence "$inputs" --run "corpus-baseline-again-$k-of-12"
+done
+```
+
+After the freeze, run the candidate's half on GitHub, take its parts and join them:
+
+```bash
+gh workflow run corpus-shards.yml --ref "$ref" -f toolchain="$(rustc --version | cut -d' ' -f2)"
+cargo xtask release-evidence "$inputs" --run "corpus-import-$run_id"
+cargo xtask release-evidence "$inputs" --run corpus-join
+```
+
+`$ref` must be a branch at the release commit. To run the shards locally instead, use
+`corpus-binary-candidate` and `corpus-candidate-K-of-N`. Joining saves the same `corpus.json`.
+It makes the second tries that are still missing and could matter, and tries a candidate timeout
+once more if the previous release answered.
+
+The join fails where the candidate stops and the previous release only reached the time or
+memory limit, since more room might have given an answer. Check that model by hand on the previous
+release with more time and memory. If nothing is lost, or the loss is acceptable, list the stop
+with its reason in `results/corpus-accepted-stops.toml`.
+
 Keep `corpus.json` unchanged. The collector saves its checksum in the shared Git directory.
 To reuse the capture during assembly, use the same Git
 repository and host with the same candidate and previous release commits, Examples
-revision, models, thread count, timeout, `rustc -vV` output, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`.
+revision, models, run settings, `rustc -vV` output, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`.
 Otherwise the collector refuses it. Capture it again, or leave out `--reuse-corpus` to
 run the comparison during assembly.
 

@@ -20,6 +20,12 @@ mod corpus;
 #[derive(Debug, clap::Args)]
 #[command(
     after_help = "Before tagging: cargo xtask release-evidence INPUTS --run corpus\n\
+    The same comparison in parts, where SIDE is baseline or candidate:\n\
+    \x20 --run corpus-binary-SIDE     build a release and its build record\n\
+    \x20 --run corpus-SIDE-K-of-N     run one shard of the models on it, or resume it\n\
+    \x20 --run corpus-baseline-again-K-of-N   try that shard's timeouts once more\n\
+    \x20 --run corpus-import-RUN_ID   take the candidate's parts from a GitHub run\n\
+    \x20 --run corpus-join            compare the parts and save corpus.json\n\
     To assemble: cargo xtask release-evidence INPUTS --reuse-corpus INPUTS/corpus.json\n\
     Keep the capture unchanged. Its checksum is saved in the shared Git directory.\n\
     Without --reuse-corpus, assembly always runs the comparison."
@@ -382,6 +388,10 @@ fn fuzz_args(cmd: &mut Command, template: Template, seed: Option<u64>) {
 }
 
 fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()> {
+    if let Some(step) = corpus::Step::parse(name)? {
+        ensure!(seed.is_none(), "--seed requires a fuzz template");
+        return step.run(root, &revision(root)?, dir);
+    }
     let suite = Capture::parse(name, seed)?;
     let head = revision(root)?;
     let path = dir.join(format!("{name}.json"));

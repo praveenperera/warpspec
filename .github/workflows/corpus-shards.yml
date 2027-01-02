@@ -1,0 +1,128 @@
+# The candidate's half of the release record's corpus comparison, on free runners. It runs only
+# on request, on the frozen release commit.
+#
+#   1. build: one release binary and its build record, which every shard runs
+#   2. shard: one shard of the Examples models under all four configurations. A shard keeps the
+#      raw reports; nothing here judges an answer
+#
+# `cargo xtask release-evidence INPUTS --run corpus-import-RUN_ID` takes the parts from a
+# successful run, and `--run corpus-join` compares them with the previous release.
+
+name: Corpus shards
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: Number of parallel shards
+        default: "8"
+        required: true
+      toolchain:
+        description: The Rust version on the machine that joins the parts
+        default: stable
+        required: true
+
+concurrency:
+  group: corpus-shards-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          # the previous release is the last tag
+          fetch-depth: 0
+
+      - name: List the shards
+        id: plan
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          [[ "$SHARDS" =~ ^[1-9][0-9]?$ ]] || { echo "invalid shard count: $SHARDS"; exit 1; }
+          echo "matrix=$(jq -cn --argjson n "$SHARDS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ inputs.toolchain }}
+
+      - name: Build the candidate and its build record
+        run: |
+          cargo build --locked --manifest-path xtask/Cargo.toml
+          mkdir "$RUNNER_TEMP/corpus"
+          xtask/target/debug/xtask --root . release-evidence "$RUNNER_TEMP/corpus" --run corpus-binary-candidate
+          cp xtask/target/debug/xtask "$RUNNER_TEMP/xtask"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corpus-binary-candidate
+          path: ${{ runner.temp }}/corpus/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xtask
+          path: ${{ runner.temp }}/xtask
+          if-no-files-found: error
+
+  shard:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ inputs.toolchain }}
+
+      - name: Fetch the Examples
+        run: cargo fetch-corpus
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: corpus-binary-candidate
+          path: ${{ runner.temp }}/corpus
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xtask
+          path: ${{ runner.temp }}
+
+      - name: Run the shard
+        env:
+          STEP: corpus-candidate-${{ matrix.index }}-of-${{ inputs.shards }}
+        run: |
+          chmod +x "$RUNNER_TEMP/xtask"
+          "$RUNNER_TEMP/xtask" --root . release-evidence "$RUNNER_TEMP/corpus" --run "$STEP"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # the finished runs of a failed shard help to find out why
+        if: ${{ !cancelled() }}
+        with:
+          name: corpus-candidate-${{ matrix.index }}
+          path: ${{ runner.temp }}/corpus/corpus-candidate-*.jsonl
+          if-no-files-found: error
+          overwrite: true

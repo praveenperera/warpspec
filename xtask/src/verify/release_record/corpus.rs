@@ -4,6 +4,11 @@
 use super::*;
 use std::io::Write;
 
+#[path = "corpus_parts.rs"]
+mod parts;
+
+pub(super) use parts::Step;
+
 pub(super) const THREADS: NonZeroU32 = NonZeroU32::MIN;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 /// The memory of a run and everything it starts. v0.4.0 uses more than 8 GiB on some models, and
@@ -20,6 +25,8 @@ json_objects!(
     Checks,
     ConfigChecks,
     Comparison,
+    Joined,
+    PartSource,
     Settings
 );
 
@@ -27,8 +34,28 @@ json_objects!(
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Evidence {
     inputs: Inputs,
+    /// The machine that compared the runs, which also made them unless `joined` says otherwise
     execution: Execution,
     checks: Checks,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joined: Option<Joined>,
+}
+
+/// Where the runs of a comparison in parts came from
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Joined {
+    parts: Vec<PartSource>,
+    /// The timeouts tried again alone while joining
+    retried: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct PartSource {
+    name: String,
+    sha256: Sha256Digest,
+    hardware_sha256: Sha256Digest,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -519,6 +546,7 @@ impl Evidence {
             inputs,
             execution,
             checks,
+            joined: None,
         })
     }
 
