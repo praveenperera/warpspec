@@ -77,6 +77,17 @@ pub(super) struct Search<'m, 'p, E> {
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
+    /// The counts at the state being checked, until its row settles into `stats`
+    pub(super) row: Option<RowCounts>,
+}
+
+/// What TLC counted when it checks a state a search may go on from, before the whole row that
+/// gave it is counted in [`Stats`](crate::check::Stats)
+#[derive(Clone, Copy)]
+pub(super) struct RowCounts {
+    /// States generated since the last settled row, this one included
+    pub(super) generated: u64,
+    pub(super) queue: u64,
 }
 
 /// How far the original machine may search
@@ -272,6 +283,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         finalizing,
         evidence,
         dfid,
+        row: None,
     };
     let workers = if s.parallel() { prog.workers } else { 1 };
     if !E::LIVE {

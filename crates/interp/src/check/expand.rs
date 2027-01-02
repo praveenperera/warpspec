@@ -1,12 +1,13 @@
 //! Expansion of the search's levels, one parent at a time in one worker's order
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{CheckMode, InvariantScan};
 use warpspec_abi::wire::claim;
 
-use crate::action::{Sink, Succ, enumerate_named, generation_result};
+use crate::action::{Sink, Succ, enumerate_counting, generation_result};
 use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, SearchClosures, St};
@@ -25,7 +26,7 @@ use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::render::Head;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
-use crate::check::search::Search;
+use crate::check::search::{RowCounts, Search};
 use crate::check::store::{Admitted, kept_state};
 use crate::check::verdict::{CheckError, CheckRaised, NextCause, Replay, Verdict};
 use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
@@ -167,6 +168,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             *self.m.search.trace_prefix.borrow_mut() = Some(prefix);
         }
         let mut count = 0u64;
+        let composed = Cell::new(0);
+        let waiting = level_len - at - 1;
         let (m, prog) = (self.m, self.prog);
         // TLCGet("level") expanding a state is its level, the depth it was found at
         let _level = m.at_level(depth);
@@ -187,6 +190,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             ^ count.wrapping_mul(0xbf58_476d_1ce4_e5b9),
                     );
                     r
+                });
+                // TLC queues a successor only once its checks pass
+                this.row = Some(RowCounts {
+                    generated: count + composed.get(),
+                    queue: (waiting + next_level.len()) as u64,
                 });
                 let succ_res = this.successor(
                     i,
@@ -211,10 +219,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             };
             let mut sink = Sink::new(&mut emit);
             m.enter_stage(crate::eval::Stage::Ordered);
-            let result = enumerate_named(m, &s, buf, &mut sink);
+            let result = enumerate_counting(m, &s, buf, &mut sink, &composed);
             m.enter_stage(crate::eval::Stage::Search);
             result
         };
+        self.row = None;
         let res = generation_result(res)?;
         match &res {
             Ok(extra) => count += *extra,
@@ -240,7 +249,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .and_then(Failure::kept)
             .is_some_and(|id| next_level.contains(&id));
         let queued = next_level.len() - usize::from(failed);
-        self.stats.queue((level_len - at - 1 + queued) as u64);
+        self.stats.queue((waiting + queued) as u64);
         plan.settle(self, ReplayDepth::Bfs { parent: depth })?;
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {

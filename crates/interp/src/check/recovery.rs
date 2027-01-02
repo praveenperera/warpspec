@@ -232,6 +232,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn stop_counts(&self) -> SearchCounts {
         let mut counts = crate::finalize::search_counts(self.m, &self.stats);
         counts.duration = self.start.elapsed().as_secs();
+        if let Some(row) = self.row {
+            counts.generated += row.generated;
+            counts.queue = row.queue;
+        }
         counts
     }
 
