@@ -579,9 +579,10 @@ impl<P: Spec> Expansion<'_, P> {
         vector.action = action;
         match b.outcome {
             BuildOutcome::Kept | BuildOutcome::Pruned { .. } => {}
-            // a check raised, which TLC reaches unless Next raises on a later successor
-            BuildOutcome::Failed { fault, .. }
-                if FaultKind::from_code(fault).is_some_and(|kind| ConstraintKind::of(kind.stage()).is_some()) => {}
+            // a check raised or found a variable unassigned, which TLC reaches unless Next raises
+            // on a later successor
+            BuildOutcome::Failed { fault, site } if classify_site(site) == SiteRef::Incomplete
+                || FaultKind::from_code(fault).is_some_and(|kind| ConstraintKind::of(kind.stage()).is_some()) => {}
             BuildOutcome::Failed { .. } => {
                 // Next raised before TLC checked any of the action's successors
                 for _ in 0..std::mem::take(vector).size {
