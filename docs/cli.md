@@ -220,7 +220,7 @@ The times are in seconds, and each part has one field:
 | `stats.seconds` | The search alone, from its first initial state to its answer, with its check of the temporal properties. `distinct_per_s` and `generated_per_s` divide by it, as `simulation.states_per_s` divides by `simulation.seconds`. It is the same on a cold and a warm cache |
 | `timings.search_s` | The same number, or 0 when the check stopped without an answer |
 | `timings.generate_s` | Compiling the spec to a model, 0 when the cache had the model or the interpreter answered |
-| `timings.build_s` | Compiling the model to machine code or GPU kernels, 0 when the cache had the code or the interpreter answered |
+| `timings.build_s` | Compiling the model to machine code or GPU kernels, with any code the search called for only once it ran. 0 when the cache had all of it or the interpreter answered |
 | `timings.run_s` | The engine that answered, from its start to the report: the search, the trace and the checks after it |
 | `timings.total_s` | The whole check |
 
