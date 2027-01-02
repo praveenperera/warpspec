@@ -10271,39 +10271,20 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor's sequence one element past Cap's cap is stored whole, so the check
-/// passes as TLC does, with 1 distinct state of 2 generated. Where its wide elements leave no
-/// room for the 13th, the compiled check without widening stops as an encoding overflow and
-/// names it, and the interpreter answers unless the check asked for a compact set
+/// passes as TLC does, with 1 distinct state of 2 generated. Wide elements leave the default
+/// room too small for the 13th. Its bound is proven, so the check gives it the room it needs,
+/// with and without widening
 #[test]
-fn a_pruned_successor_past_its_cap_passes_or_names_what_overflowed() {
+fn a_pruned_successor_past_its_cap_passes() {
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        for (spec, widen, compiles) in [
-            ("PrunedTruncated", false, true),
-            ("PrunedTruncated", true, true),
-            ("PrunedTruncatedWide", false, false),
-            ("PrunedTruncatedWide", true, true),
-        ] {
-            // the interpreter has no compact set to answer with
-            let fits = compiles || mode != ["--compact", "1024"];
-            let what = format!("{spec} {mode:?} widen {widen}");
-            let path = format!("tests/specs/{spec}.tla");
-            let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
-            args.extend(mode);
-            if !widen {
-                args.push("--no-auto-widen");
-            }
-            let out = run(&args);
-            let v = json(&out);
-            if fits {
-                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{what}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-                assert_eq!(v["result"], "stopped", "{what}: {v}");
-                assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["at"], "s", "{what}: {v}");
-                assert!(v["stats"].is_null(), "{what}: {v}");
+        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
+            for widen in [&["--no-auto-widen"][..], &[]] {
+                let path = format!("tests/specs/{spec}.tla");
+                let args = [&["check", path.as_str(), "--cpu", "--json"], mode, widen].concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{args:?}: {v}");
             }
         }
     }
