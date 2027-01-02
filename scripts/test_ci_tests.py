@@ -910,8 +910,9 @@ class PlatformSuites(unittest.TestCase):
         ci.validate_platforms(self.workspace, self.workflow, self.recorded)
         for job in ("macos", "windows"):
             self.assertLessEqual({"warpspec-gen/symmetry", "warpspec/conform", "warpspec/tlc",
-                                  "warpspec/cache_eviction"}, set(self.recorded[job]))
-            self.assertNotIn("warpspec/symmetry", self.recorded[job])
+                                  "warpspec/cache_eviction", "warpspec/symmetry", "warpspec/pipeline_cli"},
+                                 set(self.recorded[job]))
+            self.assertNotIn("warpspec/widen", self.recorded[job])
             self.assertFalse([s for s in self.recorded[job] if s.startswith("warpspec-metal/")])
 
     def test_a_suite_moved_without_a_job_is_refused(self):

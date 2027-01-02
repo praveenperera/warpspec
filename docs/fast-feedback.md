@@ -79,6 +79,12 @@ These checks run in no workflow. They are known holes, not intentional skips:
 
 <!-- end of skips -->
 
+The `rustc` comparison runs on Linux only. The generator tests that run whole checks used to
+compare with `rustc` on macOS and Windows too, and now run there with `auto`, `interp` and
+`jit`. This skip is intentional, because those tests built several runners each and made theirs
+the slowest jobs. `cache_eviction`, `code_cache` and `progress` still build and run `rustc`
+runners on both systems.
+
 GitHub runs a scheduled workflow only on `master`, so the nightly run never sees a branch. To
 get the `rustc` comparison and the full audit before a merge, dispatch them on the branch:
 
