@@ -684,10 +684,15 @@ def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: b
     if claim is None:
         return plan_jobs("full", linux_matrix(include_soundness=include_soundness),
                          macos=MACOS_FULL_MATRIX, windows=windows_parts(), host=True, action=True)
-    return focused_plan(workspace, claim)
+    return focused_plan(workspace, claim, soundness=needs_soundness(workspace, changed, claim))
 
 
-def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
+def needs_soundness(workspace: Workspace, changed: set[str], claim: Claim) -> bool:
+    """Whether select-audit can pick a module, or a test the release inventory lists can change"""
+    return bool(claim.whole or claim.linked) or any(map(workspace.audited, changed))
+
+
+def focused_plan(workspace: Workspace, claim: Claim, *, soundness: bool = True) -> dict[str, object]:
     """The jobs that hold a changed test, and those that build against a changed package"""
     whole, linked = claim.whole, claim.linked
     touched = {target.package for target in whole if target.suite is None}
@@ -719,7 +724,7 @@ def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
         windows=[job for job in windows_parts() if windows and job["part"] == "core-fast"],
         host=HOST in linked or any(target.package == HOST for target in whole),
         action=any(target.package == ACTION for target in whole),
-        soundness=bool(whole or linked))
+        soundness=soundness)
 
 
 def plan_jobs(scope: str, linux: list[dict[str, object]], *, macos: list[dict[str, object]],
@@ -1475,7 +1480,8 @@ def slice_checks(paths: set[str], edits: Mapping[str, Edit] | None) -> Iterator[
         owner = target_owner(target)
         match part:
             case Tests(names=names, reason=reason):
-                yield Check("slice", f"{owner} ({reason})", (
+                print(f"slice: {len(names)} tests of {owner}, reached from {reason}", file=sys.stderr)
+                yield Check("slice", owner, (
                     "cargo", "test", *prof, *target_args(target), "--", "--exact", *names))
             case Suite(reason=reason) if target not in edited:
                 left.append((target.package, reason, target.suite or "unit tests"))
@@ -1489,7 +1495,8 @@ def slice_checks(paths: set[str], edits: Mapping[str, Edit] | None) -> Iterator[
                 if shared or not modules:
                     yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
             case Suite(reason=reason):
-                yield Check("test", f"{owner} (whole: {reason})",
+                print(f"slice: all tests of {owner}, because of {reason}", file=sys.stderr)
+                yield Check("test", owner,
                             ("cargo", "test", *prof, *target_args(target)))
     for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
         names = [name for _, _, name in held]
@@ -1527,6 +1534,7 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
 def run_checks(checks: list[Check]) -> bool:
     passed = True
     for check in checks:
+        ran = ""
         started = time.monotonic()
         print("+ " + shlex.join(check.command), file=sys.stderr, flush=True)
         try:
@@ -1537,6 +1545,7 @@ def run_checks(checks: list[Check]) -> bool:
                 if status:
                     raise subprocess.CalledProcessError(status, check.command)
                 count = sum(passed for passed, _, _, _ in summaries)
+                ran = f", {count} tests"
                 if not count:
                     fail(f"no tests passed for {check.owner}")
                 if "--exact" in check.command:
@@ -1553,7 +1562,7 @@ def run_checks(checks: list[Check]) -> bool:
             print(error, file=sys.stderr)
             check.failure(1)
         else:
-            print(f"  ok {check.name} ({check.owner}) in {time.monotonic() - started:.2f}s",
+            print(f"  ok {check.name} ({check.owner}{ran}) in {time.monotonic() - started:.2f}s",
                   file=sys.stderr, flush=True)
             continue
         passed = False

@@ -674,6 +674,24 @@ class Impact(unittest.TestCase):
         self.assertLessEqual(len(untested), 16, sorted(untested))
         self.assertLess(len(full), 30, full)
 
+    def test_soundness_runs_whenever_select_audit_can_pick_a_module(self):
+        source = (ci.ROOT / ci_impact.AUDIT_RULES).read_text()
+        table = source[source.index("const RULES: "):]
+        table = table[:table.index("\n];")]
+        modules = {path.stem for path in (ci.ROOT / "tests/soundness_audit").glob("*.rs")}
+        # every string of the table that is not the name of a module is a path
+        paths = {text for text in re.findall(r'"([^"]+)"', table) if text not in modules}
+        self.assertEqual(paths, set(self.workspace.audit_rules))
+        self.assertGreater(len(paths), 150)
+        skipped = [path for path in sorted(ci.git_paths("ls-files", "-z"))
+                   if isinstance(self.workspace.claim(path), ci_impact.Untested)
+                   and not ci.needs_soundness(self.workspace, {path},
+                                              ci.Claim(frozenset(), frozenset()))]
+        self.assertFalse([p for p in skipped if p.startswith(tuple(paths)) and not p.endswith(".md")])
+        # the job also compares the names of these suites with the release inventory
+        self.assertFalse([p for p in skipped if p.endswith(".rs") or "release-inventory" in p])
+        self.assertIn("README.md", skipped)
+
     def test_runtime_crates_select_the_jobs_that_build_them(self):
         for crate in ("store", "tableau", "gpu", "cuda"):
             _, plan = self.planned(f"crates/{crate}/src/lib.rs")

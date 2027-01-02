@@ -6,7 +6,7 @@ from pathlib import Path
 import ci_slice
 from ci_impact import Everything, Target, Workspace
 from ci_slice import Slice, Suite, Tests, join, read_edit, slice_of
-from rust_items import Kind, SourceError, items
+from rust_items import Kind, SourceError, holds, items
 
 SUITE = """\
 #[path = "support/harness.rs"]
@@ -71,6 +71,33 @@ fn in_a_format_string() {
     assert!(files::exists(format!("{OTHER}")).unwrap());
 }
 
+#[cfg(target_os = "macos")]
+mod apple {
+    #[test]
+    fn on_a_mac() {
+        assert_eq!(super::both(), 2);
+    }
+}
+
+#[test]
+fn everywhere() {
+    assert_eq!(both(), 2);
+}
+
+fn both() -> u32 {
+    2
+}
+
+fn sometimes() -> u32 {
+    3
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in this build")]
+fn in_some_builds() {
+    assert_eq!(sometimes(), 3);
+}
+
 #[test]
 #[ignore = "slow"]
 fn ignored_one() {
@@ -122,14 +149,17 @@ class Repository(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(text)
         self.git("init", "-q", "-b", "master")
+        self.commit()
+
+    def commit(self):
         self.git("add", ".")
         self.git("-c", "user.name=Praveen Perera", "-c", "user.email=praveen@avencera.com",
-                 "commit", "--no-gpg-sign", "-qm", "Add a suite")
+                 "commit", "--no-gpg-sign", "-qm", "Add files")
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.root, check=True)
 
-    def sliced(self, *edits):
+    def sliced(self, *edits, system="linux"):
         """The slice after replacing some text in some files"""
         paths = []
         for path, old, new in edits:
@@ -139,10 +169,10 @@ class Repository(unittest.TestCase):
             file.parent.mkdir(exist_ok=True)
             file.write_text(text.replace(old, new, 1))
             paths.append(path)
-        return slice_of(Workspace(self.root), {p: read_edit(self.root, "HEAD", p) for p in paths})
+        return slice_of(Workspace(self.root), {p: read_edit(self.root, "HEAD", p) for p in paths}, system)
 
-    def exact(self, *edits):
-        found = self.sliced(*edits)
+    def exact(self, *edits, system="linux"):
+        found = self.sliced(*edits, system=system)
         self.assertIsInstance(found, Slice)
         selected = {}
         for part in found.parts:
@@ -199,6 +229,44 @@ class Selection(Repository):
         found = self.sliced(("tests/specs/Base.tla", "====", "====="))
         self.assertIn(Target("warpspec", "suite"), {p.target for p in found.parts})
 
+    def test_a_test_of_another_system_is_left_out(self):
+        edit = ("tests/suite.rs", "    2\n", "    4\n")
+        self.assertEqual(self.exact(edit, system="linux"), {"suite": ("everywhere",)})
+        (self.root / "tests/suite.rs").write_text(SUITE)
+        self.assertEqual(self.exact(edit, system="macos"),
+                         {"suite": ("apple::on_a_mac", "everywhere")})
+
+    def test_a_suite_of_another_system_has_no_slice_here(self):
+        (self.root / "tests/mac.rs").write_text(
+            '#![cfg(target_os = "macos")]\n#[test]\nfn on_a_mac() {}\n')
+        self.commit()
+        edit = ("tests/mac.rs", "on_a_mac() {}", "on_a_mac() { }")
+        [part] = self.sliced(edit).parts
+        self.assertEqual(part, Suite(Target("warpspec", "mac"),
+                                     "no test that runs here reaches tests/mac.rs: on_a_mac"))
+        edit = ("tests/mac.rs", "on_a_mac() { }", "on_a_mac() {  }")
+        self.assertEqual(self.exact(edit, system="macos"), {"mac": ("on_a_mac",)})
+
+    def test_a_suite_that_compiles_product_source_runs_whole_on_its_change(self):
+        (self.root / "src/part.rs").write_text("pub fn part() {}\n")
+        (self.root / "tests/inside.rs").write_text(
+            '#[path = "../src/part.rs"]\nmod part;\n#[test]\nfn uses() {\n    part::part();\n}\n'
+            "#[test]\nfn runs_the_command() {}\n")
+        found = self.sliced(("src/part.rs", "{}", "{ }"))
+        self.assertIn(Suite(Target("warpspec", "inside"), "src/part.rs is product source"), found.parts)
+
+    def test_a_file_of_several_suites_gives_a_slice_of_each(self):
+        (self.root / "tests/common/util.rs").write_text("pub fn shared() {}\n#[test]\nfn own() {}\n")
+        for name in ("one", "two"):
+            (self.root / f"tests/{name}.rs").write_text(
+                f'#[path = "common/util.rs"]\nmod util;\n#[test]\nfn {name}() {{\n'
+                "    util::shared();\n}\n")
+        self.commit()
+        self.assertEqual(self.exact(("tests/common/util.rs", "shared() {}", "shared() { }")),
+                         {"one": ("one",), "two": ("two",)})
+        self.assertEqual(self.exact(("tests/common/util.rs", "own() {}", "own() { }")),
+                         {"one": ("one", "util::own"), "two": ("two", "util::own")})
+
     def test_documentation_selects_nothing(self):
         self.assertEqual(self.sliced(("README.md", "words", "more words")), Slice((), frozenset()))
 
@@ -217,7 +285,8 @@ class Fallback(Repository):
              "test direct was removed"),
             ("fn direct()", "fn renamed()", "test direct was removed"),
             ("n + 1", "n + 2", "reaches the change"),
-            ("static UNUSED: u32 = 1", "static UNUSED: u32 = 2", "no test that runs reaches"),
+            ("    3\n", "    5\n", "whether in_some_builds runs depends on the build"),
+            ("static UNUSED: u32 = 1", "static UNUSED: u32 = 2", "no test that runs here reaches"),
             ("fn helper() ->", "fn helper( ->", "does not parse"),
             ("inside a string alone", "in a string", "changed only comments"),
             ('mod harness;', 'mod harness;\nmod missing;', "no source for mod missing"),
@@ -236,7 +305,8 @@ class Fallback(Repository):
 
     def test_shared_source_and_a_spec_no_test_names_run_their_suites(self):
         found = self.sliced(("tests/common/util.rs", "{}", "{ }"))
-        self.assertEqual({p.reason for p in found.parts}, {"tests/common/util.rs is shared source"})
+        self.assertEqual({p.reason for p in found.parts}, {"tests/common/util.rs is no module of tests/" + p.target.suite + ".rs"
+                                                            for p in found.parts})
         self.assertEqual(len(found.parts), 5)
         found = self.sliced(("tests/specs/Lonely.tla", "====", "====="))
         self.assertIn("lists", {p.target.suite for p in found.parts})
@@ -263,11 +333,24 @@ class Items(unittest.TestCase):
     def test_every_line_of_code_belongs_to_an_item(self):
         found = items("suite.rs", SUITE)
         self.assertEqual([i.name for i in found if i.kind is Kind.TEST],
-                         ["direct", "through_another", "in_a_format_string", "ignored_one",
-                          "under_another_name", "nested"])
+                         ["direct", "through_another", "in_a_format_string", "on_a_mac", "everywhere",
+                          "in_some_builds", "ignored_one", "under_another_name", "nested"])
         for number, line in enumerate(SUITE.splitlines(), 1):
             if line.strip():
                 self.assertTrue(any(i.first <= number <= i.last for i in found), (number, line))
+
+    def test_conditions_are_known_unknown_or_an_error(self):
+        for condition, linux, windows in [
+            ("unix", True, False), ("not(unix)", False, True), ('target_os = "linux"', True, False),
+            ('any(windows, feature = "x")', None, True), ('all(unix, feature = "x")', None, False),
+            ('not(all(target_os = "macos", feature = "metal"))', True, True),
+            ("warpspec_repo_models", None, None), ("version(1)", None, None),
+        ]:
+            self.assertEqual((holds(condition, "linux"), holds(condition, "windows")),
+                             (linux, windows), condition)
+        for broken in ("", "all(unix", '= "x"'):
+            with self.assertRaises(SourceError):
+                holds(broken, "linux")
 
     def test_source_that_does_not_split_is_refused(self):
         for text in ("fn a() {", "fn a() { ] }", "fn a(] {}", "let x = 1;", '/* open', 'const A: &str = r#"open";',

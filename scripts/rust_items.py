@@ -65,14 +65,65 @@ class Item:
     head: int
     text: str
     attributes: str
+    # the module its file is, and the conditions under which it and what holds it are compiled
+    root: tuple[str, ...] = ()
+    conditions: tuple[str, ...] = ()
 
     @property
     def test_name(self) -> str:
         return "::".join((*self.module, self.name))
 
-    @property
-    def ignored(self) -> bool:
-        return re.search(r"#\[\s*ignore\b", self.attributes) is not None
+    def runs_on(self, system: str) -> bool | None:
+        """Whether a plain test run on `system` runs this test, or None when that is unknown"""
+        if re.search(r"#\[\s*ignore\b", self.attributes):
+            return False
+        found = [holds(condition, system) for condition in self.conditions]
+        if False in found:
+            return False
+        return None if None in found or IGNORED_WHEN.search(self.attributes) else True
+
+
+CONDITION = re.compile(r"#!?\[\s*cfg\s*\(")
+IGNORED_WHEN = re.compile(r"#\[\s*cfg_attr\s*\((?=[^\]]*\bignore\b)")
+PREDICATE = re.compile(r'\s*(\w+)\s*(?:(\()|=\s*"([^"]*)")?')
+
+
+def conditions(attributes: str) -> tuple[str, ...]:
+    code = masked(attributes)
+    return tuple(attributes[found.end():closed(code, found.end() - 1) - 1]
+                 for found in CONDITION.finditer(code))
+
+
+def holds(condition: str, system: str) -> bool | None:
+    """Whether a `cfg` condition is true in a test build on `system`, or None when unknown"""
+    def read(at: int) -> tuple[bool | None, int]:
+        found = PREDICATE.match(condition, at)
+        if not found:
+            raise SourceError(f"not a condition: {condition}")
+        name, opens, value = found.groups()
+        at = found.end()
+        if not opens:
+            known = {"test": True, "kani": False, "unix": system != "windows",
+                     "windows": system == "windows"}
+            return (value == system if name == "target_os" else known.get(name)), at
+        inner = []
+        while condition[at:].lstrip()[:1] != ")":
+            result, at = read(at)
+            inner.append(result)
+            at += len(condition[at:]) - len(condition[at:].lstrip(" \n\t,"))
+            if at >= len(condition):
+                raise SourceError(f"not a condition: {condition}")
+        at = condition.index(")", at) + 1
+        match name:
+            case "not":
+                return (None if inner[0] is None else not inner[0]), at
+            case "all":
+                return (False if False in inner else None if None in inner else True), at
+            case "any":
+                return (True if True in inner else None if None in inner else False), at
+        return None, at
+
+    return read(0)[0]
 
 
 def uncommented(text: str) -> str:
@@ -133,20 +184,24 @@ def item_end(code: str, at: int, *, statement: bool) -> tuple[int, int | None]:
     raise SourceError("an item does not end")
 
 
-def items(path: str, text: str, module: tuple[str, ...] = ()) -> list[Item]:
-    """Every item of a source, those of its inline modules included"""
+def items(path: str, text: str, module: tuple[str, ...] = (),
+          outer: tuple[str, ...] = ()) -> list[Item]:
+    """Every item of a source, those of its inline modules included, compiled under `outer`"""
     code = masked(text)
     starts = [0, *(m.end() for m in re.finditer("\n", text))]
 
     def line(offset: int) -> int:
         return bisect_right(starts, offset)
 
-    def walk(at: int, end: int, module: tuple[str, ...]) -> Iterator[Item]:
+    root = module
+
+    def walk(at: int, end: int, module: tuple[str, ...], outer: tuple[str, ...]) -> Iterator[Item]:
         while at < end:
             begin = at
             while attribute := ATTRIBUTE.match(code, at, end):
                 at = closed(code, attribute.end() - 1)
                 if "#!" in attribute[0]:
+                    outer += conditions(text[begin:at])
                     begin = at
             if not code[at:end].strip():
                 if code[begin:at].strip():
@@ -174,21 +229,23 @@ def items(path: str, text: str, module: tuple[str, ...] = ()) -> list[Item]:
             first = line(begin)
             if begin and not text[begin:text.find("\n", begin) + 1].strip():
                 first += 1
+            inner = outer + conditions(attributes)
             yield Item(kind, name, module, path, first, line(stop - 1), line(head),
-                       text[begin:stop], attributes)
+                       text[begin:stop], attributes, root, inner)
             if kind is Kind.MODULE and brace is not None:
-                yield from walk(brace + 1, stop - 1, (*module, name))
+                yield from walk(brace + 1, stop - 1, (*module, name), inner)
             at = stop
 
-    return list(walk(0, len(code), module))
+    return list(walk(0, len(code), module, outer))
 
 
 def crate_items(root: Path, entry: str) -> list[Item]:
     """Every item of the crate whose root source is `entry`, through its module files"""
     found: list[Item] = []
 
-    def load(path: str, module: tuple[str, ...], folder: PurePosixPath) -> None:
-        source = items(path, (root / path).read_text(), module)
+    def load(path: str, module: tuple[str, ...], folder: PurePosixPath,
+             outer: tuple[str, ...]) -> None:
+        source = items(path, (root / path).read_text(), module, outer)
         found.extend(source)
         for item in source:
             if item.kind is not Kind.MODULE or not item.text.rstrip().endswith(";"):
@@ -206,7 +263,7 @@ def crate_items(root: Path, entry: str) -> list[Item]:
             where = PurePosixPath(file)
             owns = bool(given) or where.name == "mod.rs"
             load(file, (*item.module, item.name),
-                 where.parent if owns else where.with_suffix(""))
+                 where.parent if owns else where.with_suffix(""), item.conditions)
 
-    load(entry, (), PurePosixPath(entry).parent)
+    load(entry, (), PurePosixPath(entry).parent, ())
     return found

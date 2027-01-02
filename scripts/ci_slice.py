@@ -11,6 +11,7 @@ place selects the whole suite, or everything, and says why:
 
 import re
 import subprocess
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -216,7 +217,8 @@ def changed_items(path: str, module: tuple[str, ...], edit: Edit, text: str) -> 
 
 
 class Slicer:
-    def __init__(self, workspace: Workspace, edits: Mapping[str, Edit]) -> None:
+    def __init__(self, workspace: Workspace, edits: Mapping[str, Edit], system: str) -> None:
+        self.system = system
         self.workspace = workspace
         self.edits = edits
         self.crates: dict[str, TestCrate] = {}
@@ -241,9 +243,12 @@ class Slicer:
         return self.crates[entry]
 
     def named(self, target: Target, found: set[Item], reason: str) -> Tests:
-        names = tuple(sorted(i.test_name for i in found if not i.ignored))
+        runs = {i: i.runs_on(self.system) for i in found}
+        if unknown := min((i.test_name for i, known in runs.items() if known is None), default=None):
+            raise Unplaced(f"whether {unknown} runs depends on the build")
+        names = tuple(sorted(i.test_name for i, known in runs.items() if known))
         if not names:
-            raise Unplaced(f"no test that runs reaches {reason}")
+            raise Unplaced(f"no test that runs here reaches {reason}")
         return Tests(target, names, reason)
 
     def edited(self, target: Target, entry: str, path: str) -> Tests:
@@ -252,12 +257,13 @@ class Slicer:
         if not now.is_file():
             raise Unplaced(f"{path} was removed")
         crate = self.crate(entry)
-        modules = {i.module for i in crate.items if i.path == path}
-        if not modules:
-            raise Unplaced(f"{entry} does not hold {path}")
-        # the outermost module is the file's own; a file without top-level items has none
-        module = min(modules, key=len)
-        changed = changed_items(path, module, self.edits[path], now.read_text())
+        # a suite can compile one file as several modules
+        roots = {i.root for i in crate.items if i.path == path}
+        if not roots:
+            raise Unplaced(f"{path} is no module of {entry}")
+        text = now.read_text()
+        changed = [item for root in sorted(roots)
+                   for item in changed_items(path, root, self.edits[path], text)]
         if not changed:
             raise Unplaced(f"{path} changed only comments or blank lines")
         placed = {(key(i), i.path) for i in changed}
@@ -289,12 +295,14 @@ class Slicer:
         if package is None or target.suite is None:
             return Suite(target, path)
         entry = f"{package.root}tests/{target.suite}.rs"
-        folder = f"{package.root}tests/{target.suite}/"
         try:
-            if path == entry or path.startswith(folder) and path.endswith(".rs"):
+            if path.endswith(".rs"):
+                # a suite that compiles product source also runs the product
+                if "tests" not in Path(path).parts:
+                    raise Unplaced(f"{path} is product source")
                 return self.edited(target, entry, path)
-            if path.endswith(".rs") or path.endswith("Cargo.toml"):
-                raise Unplaced(f"{path} is shared source")
+            if path.endswith("Cargo.toml"):
+                raise Unplaced(f"{path} can change any test")
             return self.reading(target, entry, path)
         except Unplaced as error:
             return Suite(target, str(error))
@@ -317,5 +325,12 @@ class Slicer:
         return Slice(join(parts), frozenset(linked))
 
 
-def slice_of(workspace: Workspace, edits: Mapping[str, Edit]) -> Slice | Everything:
-    return Slicer(workspace, edits).slice()
+def this_system() -> str:
+    """The name `target_os` gives the system this runs on"""
+    return {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform)
+
+
+def slice_of(workspace: Workspace, edits: Mapping[str, Edit],
+             system: str | None = None) -> Slice | Everything:
+    """What `edits` reach among the tests that run on `system`, which is this one by default"""
+    return Slicer(workspace, edits, system or this_system()).slice()
