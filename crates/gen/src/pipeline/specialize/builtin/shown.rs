@@ -426,9 +426,11 @@ impl<'a> Spec<'a> {
     ) -> Option<(Described<'a>, Env<'a>)> {
         let depth = depth.checked_sub(1)?;
         let (e, env) = self.unwrap_set_tracked(st, e, env)?;
+        if self.holds_interval(e) {
+            return Some((Described::Interval(e), env));
+        }
         let mut holds = |x: &'a Expr| self.described(x, &env, st, depth).is_some();
         let described = match &e.kind {
-            _ if self.holds_interval(e) => Described::Interval(e),
             ExprKind::Builtin(BuiltinId::Nat, _) => Described::Name("Nat"),
             ExprKind::Builtin(BuiltinId::IntSet, _) => Described::Name("Int"),
             ExprKind::Builtin(BuiltinId::Strings, _) => Described::Name("STRING"),
