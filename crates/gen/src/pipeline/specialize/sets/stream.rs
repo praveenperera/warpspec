@@ -91,7 +91,7 @@ impl LazyDecline {
             Self::MayRepeat | Self::MayRepeatNarrowed => DeclineReason::IdentitySensitive {
                 op: None,
                 expr: Some(id),
-                why: why.into(),
+                why,
             },
         })
     }

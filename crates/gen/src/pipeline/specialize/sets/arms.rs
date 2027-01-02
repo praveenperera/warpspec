@@ -58,11 +58,13 @@ enum Arms<'a> {
 
 impl<'a> Arms<'a> {
     fn of(e: &'a Expr) -> Option<Self> {
-        match &e.kind {
-            ExprKind::If(c, yes, no) => Some(Self::If(c, yes, no)),
-            ExprKind::Case(arms, other) => Some(Self::Case(arms, other.as_deref())),
-            _ => None,
+        if let ExprKind::If(c, yes, no) = &e.kind {
+            return Some(Self::If(c, yes, no));
         }
+        let ExprKind::Case(arms, other) = &e.kind else {
+            return None;
+        };
+        Some(Self::Case(arms, other.as_deref()))
     }
 }
 
@@ -385,14 +387,14 @@ impl<'a> Spec<'a> {
             return self.picks_within(body, &inner, st, visits)
                 || !told(e, env) && told(body, &inner);
         }
-        match &e.kind {
-            ExprKind::If(..) | ExprKind::Case(..) => self.form(st, e, env).reduces().is_none(),
-            // one TLC computes at once tests no member itself
-            _ => combination(e).is_some_and(|(op, xs)| {
-                (op == SetOp::Union || self.form(st, e, env).reduces() != Some(true))
-                    && xs.iter().any(|x| self.picks_within(x, env, st, visits))
-            }),
+        if Arms::of(e).is_some() {
+            return self.form(st, e, env).reduces().is_none();
         }
+        // one TLC computes at once tests no member itself
+        combination(e).is_some_and(|(op, xs)| {
+            (op == SetOp::Union || self.form(st, e, env).reduces() != Some(true))
+                && xs.iter().any(|x| self.picks_within(x, env, st, visits))
+        })
     }
 
     /// [`Self::named`] for a body about to be evaluated, in frames that tell its loop
@@ -400,30 +402,32 @@ impl<'a> Spec<'a> {
         let Some(mut name) = self.named(e, env, st) else {
             return Ok(None);
         };
-        match &e.kind {
-            ExprKind::Let(g, _) => name.env = self.let_env(g, env),
-            ExprKind::Call(op, args) if !args.is_empty() => {
-                name.env = self.call_frame(&Callable::Global(*op), args, env)?.1;
+        if let ExprKind::Let(g, _) = &e.kind {
+            name.env = self.let_env(g, env);
+        } else if let ExprKind::Call(op, args) = &e.kind
+            && !args.is_empty()
+        {
+            name.env = self.call_frame(&Callable::Global(*op), args, env)?.1;
+        } else if let ExprKind::CallLocal(slot, args) = &e.kind
+            && !args.is_empty()
+        {
+            if let Some((Bound::Let(def), at)) = lookup(env, *slot) {
+                name.env = self.call_frame(&Callable::Let(def, at), args, env)?.1;
             }
-            ExprKind::CallLocal(slot, args) if !args.is_empty() => {
-                if let Some((Bound::Let(def), at)) = lookup(env, *slot) {
-                    name.env = self.call_frame(&Callable::Let(def, at), args, env)?.1;
+        } else {
+            if let ExprKind::Local(slot) = &e.kind
+                && let Some((bound, Some(frame))) = lookup(env, *slot)
+            {
+                if let Bound::Lazy(arg) = &bound
+                    && matches!(st.mode, Mode::Init | Mode::Next)
+                {
+                    arg.read(self, st)?;
+                }
+                if self.effects_bound(&bound, &Some(frame.clone())).any() {
+                    self.enter_evaluation((&frame, slot.idx), st);
                 }
             }
-            ExprKind::Local(slot) => {
-                if let Some((bound, Some(frame))) = lookup(env, *slot) {
-                    if let Bound::Lazy(arg) = &bound
-                        && matches!(st.mode, Mode::Init | Mode::Next)
-                    {
-                        arg.read(self, st)?;
-                    }
-                    if self.effects_bound(&bound, &Some(frame.clone())).any() {
-                        self.enter_evaluation((&frame, slot.idx), st);
-                    }
-                }
-                track_env(&mut self.frames, &name.env);
-            }
-            _ => track_env(&mut self.frames, &name.env),
+            track_env(&mut self.frames, &name.env);
         }
         Ok(Some(name))
     }
@@ -435,43 +439,46 @@ impl<'a> Spec<'a> {
             let kept = false;
             Named { body, env, kept }
         };
-        match &e.kind {
-            ExprKind::Label(x) => Some(name(x, env.clone())),
-            ExprKind::Let(g, body) => Some(name(body, env.let_group(g))),
-            ExprKind::Local(slot) => {
-                let (body, at) = env.alias(*slot)?;
-                let (bound, frame) = lookup(env, *slot)?;
-                let first = !self.effects_bound(&bound, &frame).any()
-                    || frame.is_some_and(|f| self.evaluates_here((&f, slot.idx), st));
-                first.then(|| name(body, at))
-            }
-            ExprKind::Call(op, args) => {
-                let def = &self.input.program.ops[*op];
-                let evaluated = matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
-                let plain = def.params.len() == args.len()
-                    && def.params.iter().all(|&arity| arity == 0)
-                    && !def.recursive
-                    && !def.rec_fn
-                    && def.rec_dom_owner.is_none();
-                (plain && !evaluated).then(|| match args.is_empty() {
-                    true => Named {
-                        body: &def.body,
-                        env: None,
-                        kept: true,
-                    },
-                    false => name(&def.body, Env::global().arguments(args, env)),
-                })
-            }
-            ExprKind::CallLocal(slot, args) if !args.is_empty() => {
-                let (Bound::Let(def), at) = lookup(env, *slot)? else {
-                    return None;
-                };
-                let plain = def.params.len() == args.len()
-                    && def.params.iter().all(|&arity| arity == 0)
-                    && !def.recursive;
-                plain.then(|| name(&def.body, at.arguments(args, env)))
-            }
-            _ => None,
+        if let ExprKind::Label(x) = &e.kind {
+            return Some(name(x, env.clone()));
         }
+        if let ExprKind::Let(g, body) = &e.kind {
+            return Some(name(body, env.let_group(g)));
+        }
+        if let ExprKind::Local(slot) = &e.kind {
+            let (body, at) = env.alias(*slot)?;
+            let (bound, frame) = lookup(env, *slot)?;
+            let first = !self.effects_bound(&bound, &frame).any()
+                || frame.is_some_and(|f| self.evaluates_here((&f, slot.idx), st));
+            return first.then(|| name(body, at));
+        }
+        if let ExprKind::Call(op, args) = &e.kind {
+            let def = &self.input.program.ops[*op];
+            let evaluated = matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
+            let plain = def.params.len() == args.len()
+                && def.params.iter().all(|&arity| arity == 0)
+                && !def.recursive
+                && !def.rec_fn
+                && def.rec_dom_owner.is_none();
+            return (plain && !evaluated).then(|| match args.is_empty() {
+                true => Named {
+                    body: &def.body,
+                    env: None,
+                    kept: true,
+                },
+                false => name(&def.body, Env::global().arguments(args, env)),
+            });
+        }
+        let ExprKind::CallLocal(slot, args) = &e.kind else {
+            return None;
+        };
+        let (Bound::Let(def), at) = lookup(env, *slot)? else {
+            return None;
+        };
+        let plain = !args.is_empty()
+            && def.params.len() == args.len()
+            && def.params.iter().all(|&arity| arity == 0)
+            && !def.recursive;
+        plain.then(|| name(&def.body, at.arguments(args, env)))
     }
 }

@@ -284,7 +284,14 @@ impl<'m> Ctx<'m> {
                 Some(InitialJudgment::Fault { index, fault }.to_code())
             }
             Role::InitialConstraint(None) => return bug("a fault outside every constraint"),
-            _ => None,
+            Role::Slot(_)
+            | Role::Fault
+            | Role::LiveAtom(_)
+            | Role::InitialView
+            | Role::Check(_)
+            | Role::Atom(_)
+            | Role::Fingerprint
+            | Role::Region(_) => None,
         })
     }
 

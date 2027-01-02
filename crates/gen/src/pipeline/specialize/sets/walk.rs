@@ -54,16 +54,19 @@ const LISTED_BASE: usize = MAX_UNROLL.ilog2() as usize;
 
 impl SetVal<'_> {
     fn is_large_powerset(&self) -> bool {
-        let base = match self {
-            SetVal::Sourced(set) => return set.is_large_powerset(),
-            SetVal::Subset(base) => base,
-            _ => return false,
+        if let SetVal::Sourced(set) = self {
+            return set.is_large_powerset();
+        }
+        let SetVal::Subset(base) = self else {
+            return false;
         };
-        let size = match &**base {
-            SetVal::Value(CoreVal::Static(set)) => members(set).map(|xs| xs.len()),
-            SetVal::Interval(lo, hi) => (static_int(lo).zip(static_int(hi)))
-                .and_then(|(lo, hi)| usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()),
-            _ => None,
+        let size = if let SetVal::Interval(lo, hi) = &**base {
+            (static_int(lo).zip(static_int(hi)))
+                .and_then(|(lo, hi)| usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok())
+        } else if let SetVal::Value(CoreVal::Static(set)) = &**base {
+            members(set).map(|xs| xs.len())
+        } else {
+            None
         };
         size.is_some_and(|size| size > LISTED_BASE)
     }

@@ -184,7 +184,7 @@ fn opening(a: &Action) -> Opening {
             {
                 Opening::Unknown
             }
-            open => open,
+            open @ (Opening::State | Opening::Error | Opening::Unknown) => open,
         },
     }
 }

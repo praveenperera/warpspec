@@ -60,37 +60,33 @@ impl<'a> Spec<'a> {
             return self.unfold(|s| s.chosen(body, &None, st, then));
         }
         let class = self.form(st, e, env);
-        match &e.kind {
-            ExprKind::If(c, yes, no) => {
-                let c = self.truth(c, env, st, "an IF condition")?;
-                self.split(
-                    c,
-                    |s| s.chosen(yes, env, st, then),
-                    |s| s.chosen(no, env, st, then),
-                )
-            }
-            ExprKind::Case(arms, other) => {
-                self.chosen_case(arms, other.as_deref(), e, env, st, then)
-            }
-            ExprKind::Builtin(BuiltinId::Union, args)
-                if let [a, b] = args.as_slice()
-                    && class.reduces().is_none() =>
-            {
-                self.chosen(a, env, st, &|s, a| {
-                    s.chosen(b, env, st, &|s, b| {
-                        let set = s.chosen_union(a.clone(), b, e.id())?;
-                        then(s, set)
-                    })
-                })
-            }
-            _ => {
-                let set = Chosen {
-                    stream: self.stream(e, env, st)?,
-                    reduces: class.reduces(),
-                };
-                then(self, set)
-            }
+        if let ExprKind::If(c, yes, no) = &e.kind {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            return self.split(
+                c,
+                |s| s.chosen(yes, env, st, then),
+                |s| s.chosen(no, env, st, then),
+            );
         }
+        if let ExprKind::Case(arms, other) = &e.kind {
+            return self.chosen_case(arms, other.as_deref(), e, env, st, then);
+        }
+        if let ExprKind::Builtin(BuiltinId::Union, args) = &e.kind
+            && let [a, b] = args.as_slice()
+            && class.reduces().is_none()
+        {
+            return self.chosen(a, env, st, &|s, a| {
+                s.chosen(b, env, st, &|s, b| {
+                    let set = s.chosen_union(a.clone(), b, e.id())?;
+                    then(s, set)
+                })
+            });
+        }
+        let set = Chosen {
+            stream: self.stream(e, env, st)?,
+            reduces: class.reduces(),
+        };
+        then(self, set)
     }
 
     fn chosen_case(

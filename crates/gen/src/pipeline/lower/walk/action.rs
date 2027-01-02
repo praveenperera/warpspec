@@ -464,9 +464,9 @@ impl<'m> Ctx<'m> {
     /// function answers, and a successor is emitted
     fn judged(&self, b: &mut BlockBuilder<'_, '_>, outcome: BuildOutcome) -> LR<()> {
         if let Role::InitialConstraint(_) = &self.role {
-            let judgment = match outcome {
-                BuildOutcome::Built => InitialJudgment::Keep,
-                _ => InitialJudgment::Prune,
+            let judgment = match outcome == BuildOutcome::Built {
+                true => InitialJudgment::Keep,
+                false => InitialJudgment::Prune,
             };
             return Ok(b.ret(u64v(judgment.to_code()))?);
         }

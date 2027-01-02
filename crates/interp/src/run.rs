@@ -349,7 +349,7 @@ impl<'run> VerifiedSearchExit<'run> {
 /// How a simulation's behaviors are settled
 enum Walks {
     /// By a compiled search's evidence
-    Claimed(crate::simulate::Evidence),
+    Claimed(Box<crate::simulate::Evidence>),
     /// By walking them, all or those another search left
     Run(Option<crate::Resume>),
 }
@@ -661,7 +661,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .map_err(|_| self.rejected())?;
             row.iter().map(value).collect()
         })?;
-        self.finish_walk(Walks::Claimed(evidence), files)
+        self.finish_walk(Walks::Claimed(Box::new(evidence)), files)
     }
 
     /// Walk on the machine that evaluated the assumptions, then apply its finalizers once
