@@ -2092,7 +2092,7 @@ impl<'p> Machine<'p> {
         match from.source {
             built @ ValueSource::Built(_) if is_scalar(v) || holds_graph(v) => Some(built),
             ValueSource::Built(_) => None,
-            _ if from.anew => None,
+            _ if from.anew && !value::always_one_object(v) => None,
             _ => self.adopted(v),
         }
     }

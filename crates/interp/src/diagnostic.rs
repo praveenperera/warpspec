@@ -435,6 +435,11 @@ pub(crate) fn is_scalar(v: &Value) -> bool {
     )
 }
 
+/// Whether TLC is known to hold the equal values `a` and `b` as one object
+fn one_object(a: &Value, b: &Value) -> bool {
+    crate::value::shares(a, b) || crate::value::always_one_object(b)
+}
+
 /// The sources of `permuted`, the state SYMMETRY puts in place of the `built` one a pass holds:
 /// `permute` makes a new value, with no source, of each it changes. One that is equal may still
 /// be new, as a set of permuted members is
@@ -1156,7 +1161,7 @@ impl Machine<'_> {
         if let ValueSource::Built(site) = self.built_at(e) {
             let mut adopted = self.calls.adopted.borrow_mut();
             let objects = adopted.entry(v.clone()).or_default();
-            objects.retain(|(held, _)| !crate::value::shares(held, v));
+            objects.retain(|(held, _)| !one_object(held, v));
             objects.push((v.clone(), site));
         }
     }
@@ -1169,7 +1174,7 @@ impl Machine<'_> {
             return None;
         }
         let objects = adopted.get(v)?;
-        let same = (objects.iter()).find(|(held, _)| crate::value::shares(held, v));
+        let same = (objects.iter()).find(|(held, _)| one_object(held, v));
         Some(same.map_or(ValueSource::Unknown, |(_, site)| ValueSource::Built(*site)))
     }
 

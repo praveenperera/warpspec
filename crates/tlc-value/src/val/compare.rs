@@ -40,6 +40,14 @@ pub fn shares(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The numbers TLC makes once each (`IntValue.cache`), so that every use of one is one object
+const ONE_OBJECT: std::ops::RangeInclusive<i64> = 0..=9;
+
+/// Whether every value equal to `v` is the object `v` is
+pub fn always_one_object(v: &Value) -> bool {
+    matches!(v, Value::Int(n) if ONE_OBJECT.contains(n))
+}
+
 /// Whether a variable holding `now` still holds `kept` as `TLCState.isSubset` finds it. Its
 /// `Objects.equals` calls no `equals` on one same object, so it builds no function there
 pub fn still_holds(now: &Value, kept: &Value, budget: Budget<'_>) -> bool {

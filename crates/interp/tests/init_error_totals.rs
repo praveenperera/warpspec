@@ -613,12 +613,8 @@ fn a_value_a_union_returns_holds_a_source() {
         [(1, 3), (1, 3)],
     );
     let on_d = r"{[i \in D |-> k] : k \in 1..3}";
-    moves(
-        "a shared domain",
-        on_d,
-        r#"DOMAIN x = {5, 6} /\ "a" \in D"#,
-        [(1, 3), (1, 3)],
-    );
+    // the domain a function shares with `D` is not followed. TLC gives 1 distinct state of 3
+    undecided("a shared domain", on_d, r#"DOMAIN x = {5, 6} /\ "a" \in D"#);
     stays("a domain", on_d, r#""a" \in DOMAIN x"#, (1, 3));
 }
 
@@ -946,10 +942,22 @@ fn a_part_a_union_returned_keeps_its_source() {
     for inv in [
         r#"({} \cup 1) = 1 /\ UNION {{1}, {"a"}} = {}"#,
         r#"({} \cup 1) = 1 /\ [i \in {1} |-> 1] = [i \in {1} |-> "a"]"#,
-        r"LET f == [i \in {1} |-> 1] IN ({} \cup f) = f /\ UNION {{f}, {5}} = {}",
+        // TLC makes each number from 0 to 9 once, so any use of one meets the source
+        r#"({} \cup 9) = 9 /\ UNION {{9}, {"a"}} = {}"#,
+        r#"({} \cup 1) = 1 /\ UNION {{x + x - x}, {"a"}} = {}"#,
+        r#"({} \cup 1) = 1 /\ UNION {{Len(<<7>>)}, {"a"}} = {}"#,
+        r#"({} \cup 1) = 1 /\ 1 = "a""#,
     ] {
-        undecided(inv, "1..2", inv);
+        stays(inv, "1..2", inv, (1, 2));
     }
+    // TLC gives 1 distinct state of 2
+    let member = r"LET f == [i \in {1} |-> 1] IN ({} \cup f) = f /\ UNION {{f}, {5}} = {}";
+    undecided("a function in a set", "1..2", member);
+    let other = r#"({} \cup 1) = 1 /\ UNION {{2}, {"a"}} = {}"#;
+    stays("another number", "1..2", other, (1, 1));
+    // TLC makes a larger number anew each time, and gives 1 distinct state of 1
+    let large = r#"({} \cup 10) = 10 /\ UNION {{10}, {"a"}} = {}"#;
+    undecided("a larger number", "1..2", large);
 }
 
 /// Following an update of an unbuilt function runs its entry no second time, which would repeat

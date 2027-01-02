@@ -7,7 +7,7 @@ pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, KeyWalk, Lazy, LazyEval, LazyFilterId,
     LazyFunId, LazySet, Listed, Origin, RecordForm, SetCount, TICKS_PER_CLOCK, TICKS_PER_MEMORY,
-    Value, Walk, any_lazy_filter, check_diagnostic, check_interval_size, cmp,
+    Value, Walk, always_one_object, any_lazy_filter, check_diagnostic, check_interval_size, cmp,
     contains_failed_filter, definitely_non_enumerable, eq, failed_filter_error, filter_failure,
     fingerprinted, fun_sorted, holds_unsized, holds_unsorted, is_empty_reducible, is_reducible,
     is_unlisted, is_user_value, lazy_count, lazy_len, listing_size, member, model_type, same,

@@ -67,7 +67,7 @@ pub use classify::{
     union_walk_refused, unsorted_enum,
 };
 pub use closure::{FilterFailure, LazyEval, LazyFilterId, LazyFunId};
-pub use compare::{cmp, eq, model_type, same, shares, still_holds};
+pub use compare::{always_one_object, cmp, eq, model_type, same, shares, still_holds};
 pub use convert::{
     IntervalNarrow, fun_sorted, materialize, narrow_interval_pair, subset_at, to_set_enum,
 };

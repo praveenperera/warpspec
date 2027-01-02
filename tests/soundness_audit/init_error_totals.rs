@@ -232,12 +232,19 @@ fn a_value_an_unbuilt_function_gives_keeps_its_source() {
     stays("an unbuilt function", "1..2", unbuilt, (1, 2));
 }
 
-/// `\cup` with an empty set gives a number a source, and which uses of a small number are one
-/// object is up to TLC's cache. The error is certain, so every engine that answers reports it
-/// with no totals. TLC gives 1 distinct state of 2
+/// `\cup` with an empty set gives a number a source, which every use of that object meets. TLC
+/// makes each number from 0 to 9 once
+#[test]
+fn a_shared_number_keeps_the_source_a_union_gave_it() {
+    let shared = r#"({} \cup 9) = 9 /\ UNION {{9}, {"a"}} = {}"#;
+    stays("a number TLC keeps", "1..2", shared, (1, 2));
+}
+
+/// Which uses of a larger number are one object is not followed. The error is certain, so every
+/// engine that answers reports it with no totals. TLC gives 1 distinct state of 1
 #[test]
 fn a_shared_number_that_may_hold_a_source_leaves_the_totals_unknown() {
-    let shared = r#"({} \cup 1) = 1 /\ UNION {{1}, {"a"}} = {}"#;
+    let shared = r#"({} \cup 10) = 10 /\ UNION {{10}, {"a"}} = {}"#;
     for named in [false, true] {
         for (run, code, v) in check_every_run(&module("1..2", shared, named), CFG, &[], &[]) {
             let at = format!("named {named} on {run:?}");

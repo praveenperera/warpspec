@@ -58,14 +58,14 @@ pub use runtime::{Normalization, RuntimeClass, SetSource, module_argument};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, IntervalNarrow, Items, Kind, Lazy, LazyEval,
     LazyFilterId, LazyFunId, LazySet, Listed, Origin, RecordForm, SetCount, TICKS_PER_CLOCK,
-    TICKS_PER_MEMORY, Value, Walk, any_lazy_filter, check_diagnostic, check_interval_size, cmp,
-    contains_failed_filter, definitely_non_enumerable, eq, failed_filter_error, filter_failure,
-    finite, finite_val, fun_sorted, holds_unsized, holds_unsorted, is_empty_reducible,
-    is_reducible, is_set_enum, is_unlisted, is_user_value, lazy_count, lazy_len, listing_size,
-    materialize, may_print_described, member, model_type, narrow_interval_pair, same, search_set,
-    set_count, set_enum_items, set_len, shares, sort_dedup_with, still_holds, strictly_sorted,
-    subset_at, subseteq, tlc_enumerable, tlc_is_empty, tlc_prints, tlc_size, to_set_enum,
-    try_sort_by, union_finite, union_walk_refused, unprintable, unsorted_enum, unsorted_error,
-    walkable,
+    TICKS_PER_MEMORY, Value, Walk, always_one_object, any_lazy_filter, check_diagnostic,
+    check_interval_size, cmp, contains_failed_filter, definitely_non_enumerable, eq,
+    failed_filter_error, filter_failure, finite, finite_val, fun_sorted, holds_unsized,
+    holds_unsorted, is_empty_reducible, is_reducible, is_set_enum, is_unlisted, is_user_value,
+    lazy_count, lazy_len, listing_size, materialize, may_print_described, member, model_type,
+    narrow_interval_pair, same, search_set, set_count, set_enum_items, set_len, shares,
+    sort_dedup_with, still_holds, strictly_sorted, subset_at, subseteq, tlc_enumerable,
+    tlc_is_empty, tlc_prints, tlc_size, to_set_enum, try_sort_by, union_finite, union_walk_refused,
+    unprintable, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_sema::{Atom, Interner};
