@@ -473,6 +473,15 @@ class Preflight(unittest.TestCase):
         self.assertFalse(docs["run_macos"])
         self.assertFalse(docs["run_windows"])
         self.assertFalse(docs["run_action"])
+        # nothing would use the product, so nothing builds it
+        for path in ("README.md", "scripts/ci_timings.py", "justfile"):
+            plan = ci.pr_plan({path})
+            self.assertFalse(plan["run_build_linux"] or plan["run_soundness"], path)
+        for path in ("tests/alias.rs", "crates/tableau/src/lib.rs", "src/main.rs",
+                     "results/release-inventory.json", "xtask/src/cli.rs"):
+            plan = ci.pr_plan({"README.md", path})
+            self.assertTrue(plan["run_build_linux"] and plan["run_soundness"], path)
+        self.assertTrue(full["run_build_linux"] and full["run_soundness"])
 
         xtask_only = ci.pr_plan({"xtask/src/verify/kept_tests.rs"})
         self.assertEqual([j["part"] for j in xtask_only["matrix"]["include"]], ["xtask"])
