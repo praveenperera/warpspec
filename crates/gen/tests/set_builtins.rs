@@ -16,8 +16,10 @@ enum Compiled {
     UnknownSize,
     /// No bound known to Init proves the listing fits TLC's limit
     UnknownInitSize,
+    /// Init does not know the form, and Next has no bound that proves the listing fits
+    UnknownInitForm,
 }
-use Compiled::{Counts, UnknownForm, UnknownInitSize, UnknownSize};
+use Compiled::{Counts, UnknownForm, UnknownInitForm, UnknownInitSize, UnknownSize};
 
 /// A set of the parameter `m`, with (distinct, generated) over `m` of 2 and 3 for the union of
 /// the set with itself, that union where `m` is 2 and the set alone where it is 3, and the
@@ -126,7 +128,7 @@ const MADE: [Made; 18] = [
         name: "HeadListed",
         set: "Head(<<TLCEval(SUBSET {1, m})>>)",
         member: "{}",
-        found: listed(8, UnknownForm),
+        found: listed(8, UnknownInitForm),
     },
     Made {
         name: "ColonGt",
@@ -200,7 +202,9 @@ fn init_draws_each_member_as_often_as_tlc() {
             let counts = (distinct, generated, 1);
             let answer = match compiled {
                 Counts => Answer::Compiles(End::Pass, counts),
-                UnknownForm => Answer::Declines(End::Pass, counts, Decline::Identity),
+                UnknownForm | UnknownInitForm => {
+                    Answer::Declines(End::Pass, counts, Decline::Identity)
+                }
                 UnknownSize | UnknownInitSize => Answer::Declines(End::Pass, counts, Decline::Set),
             };
             (case, answer)
@@ -218,7 +222,9 @@ fn next_draws_each_member_as_often_as_tlc() {
             let answer = match compiled {
                 Counts | UnknownInitSize => Answer::Compiles(End::Pass, counts),
                 UnknownForm => Answer::Stops(End::Pass, counts, Some(TrapReason::SetOrder)),
-                UnknownSize => Answer::Stops(End::Pass, counts, Some(TrapReason::SetCharge)),
+                UnknownSize | UnknownInitForm => {
+                    Answer::Stops(End::Pass, counts, Some(TrapReason::SetCharge))
+                }
             };
             (case(made, context, &init, &next), answer)
         }),

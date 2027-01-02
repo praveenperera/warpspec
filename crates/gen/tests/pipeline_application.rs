@@ -121,11 +121,15 @@ Next == [i \in {1} |-> x' = i][1]",
 
 #[test]
 fn function_keys_are_eager_but_operator_and_lambda_arguments_are_deferred() {
-    declines_effect(
+    let snap = frozen(
         r#"Ignore(a) == TRUE
 Init == Ignore(Print("no", 1)) /\ x = 0
 Next == UNCHANGED x"#,
+        AfterAssigned::Test,
     );
+    let input = snap.compiler_input(REQUEST).unwrap();
+    let core = compiled(&input).unwrap();
+    generates(&input, &core.program().init, 0);
     let snap = frozen(
         r#"Ignore(a) == TRUE
 Use(P(_), b) == P(b)

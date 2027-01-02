@@ -401,7 +401,7 @@ Next == x < 3 /\ (Inc \cdot Inc)"
         ),
         "CHECK_DEADLOCK FALSE PROPERTY Prop",
     )
-    .declines(End::Pass, (3, 5, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 5, 3));
 }
 
 #[test]
@@ -1266,7 +1266,7 @@ fn a_filter_over_subsets() {
     }
 }
 
-/// Operations that need a value from TLC's own run, which no compiled search keeps
+/// Operations that need a value from TLC's own run
 #[test]
 fn java_operators_that_read_the_run() {
     let main = |extends: &str, next: &str, inv: &str| {
@@ -1283,13 +1283,6 @@ fn java_operators_that_read_the_run() {
             "Trace # <<>>",
         ),
         (
-            "ReadsLevel",
-            Answer::Declines(End::Pass, (2, 3, 2), Decline::Effect),
-            "TLC",
-            "x' = 1 - x",
-            r#"TLCGet("level") < 9"#,
-        ),
-        (
             "WritesRegister",
             Answer::Compiles(End::Pass, (2, 3, 2)),
             "TLC",
@@ -1299,6 +1292,11 @@ fn java_operators_that_read_the_run() {
     ] {
         case(name, &main(extends, next, inv), "INVARIANT Inv").gives(answer);
     }
+    // the host that runs a search serves the level
+    let level = main("TLC", "x' = 1 - x", r#"TLCGet("level") < 9"#);
+    let model = case("ReadsLevel", &level, "INVARIANT Inv").compile_only();
+    let model = model.expect("a compiled model");
+    assert!(model.lir().meta.runtime && !model.lir().meta.one_worker);
 }
 
 #[test]
@@ -1316,18 +1314,12 @@ fn regression_specs() {
             "TraceWideSeq",
             Answer::Compiles(violated("Bad"), (35, 36, 4)),
         ),
-        (
-            "RuntimeRegisterIf",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
-        ),
+        ("RuntimeRegisterIf", Answer::Compiles(End::Pass, (4, 4, 4))),
         (
             "RuntimePrintPrunedFamily",
             Answer::Compiles(violated("Inv"), (2, 5, 2)),
         ),
-        (
-            "InternLoopEffects",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
-        ),
+        ("InternLoopEffects", Answer::Compiles(End::Pass, (4, 4, 4))),
         ("InternLazyProduct", Answer::Compiles(End::Pass, (2, 2, 2))),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),

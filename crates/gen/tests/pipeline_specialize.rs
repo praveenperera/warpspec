@@ -1886,13 +1886,25 @@ fn effects_vars(tree: &Tree) -> Vec<(Sort, VarRepr)> {
 
 #[test]
 fn prints_and_registers_in_init_and_next_do_as_tlc() {
-    // the analysis follows no TLCGet, so only the registers' writes stay
-    let spec = EFFECTS
-        .replace("TLCGet(1) + 1", "x")
-        .replace("Print(TLCGet(1), TRUE)", "Print(\"reset\", TRUE)");
+    let (next, init) = ("/\\ x' = x + 1", "/\\ s = {}");
+    let members = "/\\ IF \\A i \\in s : PrintT(i) THEN TRUE ELSE TRUE\n       /\\ x' = x + 1";
+    for (name, spec) in [
+        ("plain", EFFECTS.to_owned()),
+        // a print of each member of a set known only at run time
+        ("loop", EFFECTS.replace(next, members)),
+        (
+            "init_read",
+            EFFECTS.replace(init, "/\\ s = {} /\\ TLCGet(1) = 0"),
+        ),
+    ] {
+        prints_as_the_reference(name, &spec);
+    }
+}
+
+fn prints_as_the_reference(name: &str, spec: &str) {
     let ran = run(
-        "effects",
-        &spec,
+        &format!("effects_{name}"),
+        spec,
         "INIT Init\nNEXT Next\n",
         effects_vars,
         ModelPurpose::VerdictReady,
@@ -1918,39 +1930,42 @@ fn prints_and_registers_in_init_and_next_do_as_tlc() {
     assert!(
         prints
             .iter()
-            .any(|p| p.first().is_some_and(|l| l == "\"reset\"")),
-        "a Reset step printed its label: {prints:?}"
+            .any(|p| matches!(&p[..], [n, t] if n == "5" && t == "TRUE")),
+        "a Reset step printed the register: {prints:?}"
     );
+}
+
+/// TLC raises on a register nothing set
+#[test]
+fn a_read_of_an_unset_register_stops_the_search() {
+    let ran = run(
+        "effects_unset",
+        &EFFECTS.replace("TLCGet(1) + 1", "TLCGet(2) + 1"),
+        "INIT Init\nNEXT Next\n",
+        effects_vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert!(matches!(
+        reference(&ran).report.verdict,
+        Verdict::NextError { .. }
+    ));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+    assert_eq!(prints, [["0"], ["1"]]);
 }
 
 #[test]
 fn effects_the_runtime_cannot_do_as_tlc_decline() {
-    // each case also reads a register, which the analysis declines before any other effect
     let cases = [
         // no checker runtime call draws at random
         (
             "random",
             EFFECTS.replace("x' = x + 1", "x' = RandomElement({x + 1})"),
         ),
-        // Init leaves register 2 unset, which TLC raises on
-        ("unset", EFFECTS.replace("TLCGet(1) + 1", "TLCGet(2) + 1")),
         // a register Next sets to no integer
         (
             "set",
             EFFECTS.replace("TLCSet(1, TLCGet(1) + 1)", "TLCSet(1, s)"),
-        ),
-        // each member of a set known only at run time would print under a number of its own
-        (
-            "loop",
-            EFFECTS.replace(
-                "/\\ x' = x + 1",
-                "/\\ IF \\A i \\in s : PrintT(i) THEN TRUE ELSE TRUE\n       /\\ x' = x + 1",
-            ),
-        ),
-        // an Init that reads a register its replay would read from startup's registers
-        (
-            "init_read",
-            EFFECTS.replace("/\\ s = {}", "/\\ s = {} /\\ TLCGet(1) = 0"),
         ),
     ];
     for (name, spec) in cases {
@@ -2196,7 +2211,7 @@ Next == /\ Twice(Show) = TRUE
 "#;
 
 #[test]
-fn a_global_operator_with_effects_passed_through_a_formal_declines() {
+fn a_global_operator_passed_through_a_formal_prints_once() {
     // as a value, TLC evaluates the LET definition once, printing once, then fails on the
     // division and prints once more as it runs the step again for its report; a specializer
     // that took the passed operator for pure would print twice each time
@@ -2218,7 +2233,9 @@ fn a_global_operator_with_effects_passed_through_a_formal_declines() {
             .in_phase(warpspec_interp::PrintPhase::Search),
         vec![vec!["0".to_owned()]]
     );
-    assert_eq!(ran.core.as_ref().err(), Some(&Declined::Effect));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+    assert_eq!(prints, [["0"]]);
 }
 
 const ARITHMETIC: &str = r#"---- MODULE Arithmetic ----
@@ -2274,7 +2291,7 @@ Next == /\ Assert(x < 2, <<"x is", x>>)
 "#;
 
 #[test]
-fn an_assert_whose_message_is_known_only_at_run_time_declines() {
+fn an_assert_whose_message_is_known_only_at_run_time_stops_the_search() {
     let ran = run(
         "dynamic_assert",
         DYNAMIC_ASSERT,
@@ -2286,8 +2303,7 @@ fn an_assert_whose_message_is_known_only_at_run_time_declines() {
         reference(&ran).report.verdict,
         Verdict::NextError { .. }
     ));
-    // no check label can hold a message the state decides
-    assert_eq!(ran.core.err(), Some(Declined::Feature));
+    assert_eq!(both(&ran).stop.as_deref(), Some("fault"));
 }
 
 #[test]
@@ -2841,7 +2857,7 @@ fn effects_and_model_values_run_as_tlc() {
     let found = both(&ran);
     assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
     // TLC reads the register only where the taken arm uses the LET's definition (2/1, the
-    // same states as above); an effectful definition is declined, not evaluated eagerly
+    // same states as above)
     let ran = run(
         "pin_LocalRead",
         "---- MODULE LocalRead ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == TLCSet(0, 0) /\\ x = 0\nNext == LET Read == TLCGet(0) IN x' = IF x = 0 THEN Read ELSE 1\n====\n",
@@ -2850,7 +2866,20 @@ fn effects_and_model_values_run_as_tlc() {
         ModelPurpose::VerdictReady,
     );
     assert_eq!(passed(&ran), (1, 2));
-    assert_eq!(ran.core, Err(Declined::Effect));
+    let found = both(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
+    // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
+    let ran = run(
+        "pin_PrintSet",
+        "---- MODULE PrintSet ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        int01,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (1, 2));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
+    assert_eq!(prints, [["1..2"], ["{1, 2}"]]);
     // an Init that reads back the register its own CONSTRAINT wrote: TLC passes, 3/1
     let ran = run(
         "pin_InitC",
@@ -2860,19 +2889,13 @@ fn effects_and_model_values_run_as_tlc() {
         ModelPurpose::VerdictReady,
     );
     assert_eq!(passed(&ran), (1, 3));
-    assert_eq!(ran.core, Err(Declined::Effect));
+    let found = both(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 3, None));
 }
 
 #[test]
 fn forms_tlc_answers_by_representation_decline() {
     let cases = [
-        // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
-        (
-            "PrintSet",
-            "VARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x",
-            "INIT Init\nNEXT Next\n",
-            Declined::Identity,
-        ),
         // TLC fails (exit 75) applying a function with an integer domain to a model value,
         // an EXCEPT at a key of another kind than the domain
         (
@@ -3079,6 +3102,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         keep(x.clone()),
     );
     let mut later = across.next[0].clone();
+    (later.tlc_action_id, later.split) = (1, 1);
     if let Action::Do(stmts, _) = &mut later.body {
         stmts[0] = Stmt::Let {
             dst: TempId(1),
@@ -3603,7 +3627,7 @@ Next == UNCHANGED s /\ x' = (1 \in {y \in s : 1 \div y = 1})
     );
     assert_eq!(both(&var_filter).stop.as_deref(), Some("fault"));
 
-    // 2. Print checks printability of its second argument too (1..2 prints differently in TLC)
+    // 2. Print shows its second argument as TLC holds it, an interval and no listed set
     let print_range = run(
         "print_range_second",
         r#"---- MODULE PrintRangeSecond ----
@@ -3625,11 +3649,9 @@ Next == UNCHANGED x
         },
         ModelPurpose::VerdictReady,
     );
-    assert!(
-        matches!(print_range.core, Err(Declined::Identity)),
-        "Print with set second arg must decline as identity-sensitive: {:?}",
-        print_range.core
-    );
+    let (found, prints) = both_printing(&print_range);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
+    assert_eq!(prints, [["\"lbl\"", "1..2"]]);
 
     // startup evaluated this argument once, so neither compiled search should print
     let captured = run(
@@ -4158,5 +4180,10 @@ Keep == x = 1
     let text = check("string_during_init", &intermediate, cfg);
     assert!(matches!(text.compiled, Some(Err(Declined::Effect))));
     let pruned = check("pruned_register", spec, &format!("{cfg} CONSTRAINT Keep"));
-    assert!(matches!(pruned.compiled, Some(Err(Declined::Effect))));
+    assert!(matches!(
+        reference(&pruned).report.verdict,
+        Verdict::InvariantError { .. }
+    ));
+    let m = verdict(&pruned);
+    assert!(m.meta.runtime && m.meta.one_worker);
 }

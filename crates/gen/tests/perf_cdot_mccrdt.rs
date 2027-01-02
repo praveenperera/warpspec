@@ -46,7 +46,8 @@ fn check_mode(
     counts: (u64, u64, u64),
     trace: &[i64],
     opts: &[&str],
-) {
+) -> Vec<Value> {
+    let mut reports = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -115,11 +116,14 @@ fn check_mode(
                     14 => assert_eq!(v["error"]["kind"], "assert", "{at}"),
                     255 => assert_eq!(v["error"]["kind"], "composed_evaluation", "{at}"),
                     75 => assert_eq!(v["error"]["kind"], "next_evaluation", "{at}"),
+                    13 => assert_eq!(v["violation"]["property"], "Joined", "{at}"),
                     _ => panic!("{at}"),
                 }
             }
+            reports.push(v);
         }
     }
+    reports
 }
 
 #[test]
@@ -208,63 +212,48 @@ Inv == x = 0 \/ (x = 1 /\ y = 2 /\ z = 2)",
 }
 
 #[test]
-fn declines_effects_and_non_generating_contexts() {
-    for (next, cfg) in [
-        (r"(PrintT(x) /\ A) \cdot B", ""),
-        (r"A \cdot (PrintT(x) /\ B)", ""),
-        (r"ENABLED (A \cdot B) /\ UNCHANGED x", ""),
-        (r"A \cdot B", "ACTION_CONSTRAINT Step"),
-        (r"A \cdot B", "PROPERTY Safe"),
-        (r"A", "PROPERTY Joined"),
+fn effects_checks_and_predicates_around_a_composition() {
+    for (next, cfg, exit, counts, trace, prints) in [
+        (
+            r"(PrintT(x) /\ A) \cdot B",
+            "",
+            0,
+            (3, 1, 1),
+            &[][..],
+            &["0"][..],
+        ),
+        (r"A \cdot (PrintT(x) /\ B)", "", 0, (3, 1, 1), &[], &["1"]),
+        (
+            r"ENABLED (A \cdot B) /\ UNCHANGED x",
+            "",
+            0,
+            (2, 1, 1),
+            &[],
+            &[],
+        ),
+        (
+            r"A \cdot B",
+            "ACTION_CONSTRAINT Step",
+            0,
+            (3, 1, 1),
+            &[],
+            &[],
+        ),
+        (r"A \cdot B", "PROPERTY Safe", 0, (3, 1, 1), &[], &[]),
+        (r"A", "PROPERTY Joined", 13, (2, 2, 2), &[0, 1], &[]),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("Refuse.tla"),
-            format!(
-                r"---- MODULE Refuse ----
-EXTENDS Integers, TLC
-VARIABLE x
+        let body = format!(
+            r"VARIABLE x
 Init == x = 0
 A == x' = 1
 B == x' = 0
 Step == x' = x
 Safe == [][Step]_x
 Joined == [][A \cdot B]_x
-Next == {next}
-====
-"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            root.join("Refuse.cfg"),
-            format!("INIT Init\nNEXT Next\n{cfg}\n"),
-        )
-        .unwrap();
-        for backend in ["jit", "rustc"] {
-            let out = Command::new(cli())
-                .current_dir(root)
-                .args([
-                    "check",
-                    "Refuse.tla",
-                    "--cpu",
-                    "--cpu-backend",
-                    backend,
-                    "--threads",
-                    "1",
-                    "--json",
-                ])
-                .output()
-                .unwrap();
-            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(out.status.code(), Some(1), "{next}: {report}");
-            assert_eq!(report["error"]["kind"], "generation", "{next}: {report}");
-            assert!(
-                report["stats"].is_null() && report["trace"].is_null(),
-                "{report}"
-            );
-            assert_eq!(report["prints"], serde_json::json!([]), "{report}");
+Next == {next}"
+        );
+        for v in check_mode(&body, cfg, exit, counts, trace, &[]) {
+            assert_eq!(v["prints"], serde_json::json!(prints), "{next}: {v}");
         }
     }
 }

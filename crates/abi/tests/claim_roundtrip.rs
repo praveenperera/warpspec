@@ -194,14 +194,14 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
         };
         let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
         assert_eq!(round(search.clone(), exit(e.clone())), dfid(5, 2));
-        // a walk stops at a constraint's error, short of the vector DFID counts
+        // TLC counts the action's whole vector before the constraint that raises
         let mut cut = e.clone();
         cut.failure = ExpansionFault::Constraint {
             occurrence: occ(2),
             constraint: ConstraintKind::State,
             fault: fault(),
         };
-        reject(search.clone(), exit(cut));
+        assert_eq!(round(search.clone(), exit(cut)), dfid(5, 2));
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),

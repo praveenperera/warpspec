@@ -230,7 +230,7 @@ fn an_effect_in_a_binding_is_never_run_again() {
         r"LET f == [k \in {1} |-> <<[i \in {IF TLCSet(1, TLCGet(1) + 1) THEN 0 ELSE 0, 1} |-> 1 \div (1 - i)]>>][1][1]
        IN f[0] = 1 /\ f[0] = 1 /\ TLCGet(1) = 1",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Effect);
+    .declines(End::Pass, (1, 2, 1), Decline::Feature);
     holding(
         "SiblingTuplePrintLet",
         "Integers, TLC",
@@ -265,7 +265,7 @@ fn an_effect_in_a_binding_is_never_run_again() {
         "",
         r"LET f == [[i \in {0, 1} |-> 0] EXCEPT ![1] = [j \in {0} |-> TLCGet(99)]] IN f[0] = 0 /\ f[0] = 0",
     )
-    .declines(End::Pass, (1, 2, 1), Decline::Effect);
+    .declines(End::Pass, (1, 2, 1), Decline::Feature);
     Case::new(
         "IfWrappedSiblingFn",
         r"EXTENDS Integers, TLC
@@ -275,7 +275,7 @@ Next == UNCHANGED v
 Inv == LET f == <<[i \in {0} |-> 1], IF v = 1 THEN [j \in {0} |-> TLCGet(99)] ELSE [j \in {0} |-> 0]>>[1] IN f[0] = 1",
         CHECKED,
     )
-    .declines(End::Pass, (2, 4, 1), Decline::Effect);
+    .stops(End::Pass, Some((2, 4, 1)), Some(TrapReason::Unsupported));
 }
 
 /// A register read that reaches the binding through a captured argument, an operator argument
@@ -344,22 +344,23 @@ Keep == IF v = FromCBOR(<<1>>) THEN PrintT(v) ELSE v = 0",
     .declines(End::Pass, (2, 2, 2), Decline::Feature);
 }
 
-/// 1200 pure calls beside one print, which TLC makes once though the binding is read twice
+/// 200 pure calls beside one print, which TLC makes once though the binding is read twice
 #[test]
 fn a_print_bound_beside_many_calls_is_made_once() {
-    Case::new(
+    let m = Case::new(
         "ManyPureCalls",
         r#"EXTENDS Naturals, TLC
 VARIABLE x
 Id(k) == k + x
 Init == x = 0
-Next == x' = LET s == {Id(k) : k \in 1..1200}
+Next == x' = LET s == {Id(k) : k \in 1..200}
                  r == PrintT("once")
              IN  IF (1 \in s) /\ r /\ r THEN 1 ELSE 0
 TypeOK == x \in 0..1"#,
         TYPED,
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Effect);
+    .compiles(End::Pass, (2, 3, 2));
+    assert_eq!(m.prints(), [[r#""once""#], [r#""once""#]]);
 }
 
 /// Inner bindings shadow parameters and capture the binding in scope where they are written

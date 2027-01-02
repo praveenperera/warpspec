@@ -196,23 +196,20 @@ Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
 }
 
 #[test]
-fn startup_print_is_not_repeated_on_decline() {
-    for (backend, exit) in [("auto", 13), ("jit", 1), ("rustc", 1), ("gpu", 1)] {
-        // no compiled search fixes the order of a read of TLC's statistics
-        let extra = "ASSUME PrintT(\"once\")\nLevel == TLCGet(\"level\") < 9";
-        let r = run(extra, "INVARIANT Level\nPROPERTY Live", backend, exit);
+fn startup_print_is_made_once_beside_a_read_of_the_level() {
+    let extra = "ASSUME PrintT(\"once\")\nLevel == TLCGet(\"level\") < 9";
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let r = run(extra, "INVARIANT Level\nPROPERTY Live", backend, 13);
+        assert_answered_by(&r, backend);
         assert_eq!(r["prints"], json!(["\"once\""]));
-        if backend == "auto" {
-            assert_eq!(r["cpu_backend"], "interp");
-            assert_eq!(r["stats"]["generated"], 4);
-            assert_eq!(r["stats"]["distinct"], 3);
-            assert_eq!(r["backend"], "cpu");
-            assert!(r.get("decline").is_none());
-        } else {
-            assert_eq!(r["error"]["reason"], "unsupported");
-            assert_eq!(r.get("stats"), Some(&Value::Null));
-        }
+        assert_eq!(r["stats"]["generated"], 4);
+        assert_eq!(r["stats"]["distinct"], 3);
+        assert_eq!(r["violation"]["property"], "Live");
     }
+    let refused = run(extra, "INVARIANT Level\nPROPERTY Live", "gpu", 1);
+    assert_eq!(refused["error"]["reason"], "unsupported");
+    assert_eq!(refused["stats"], Value::Null);
+    assert_eq!(refused["prints"], json!(["\"once\""]));
 }
 
 #[test]
