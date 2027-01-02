@@ -51,7 +51,7 @@ pub use survey::{GpuRefusal, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant, FaultSite,
-    FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause, Sort,
+    FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Room, SiteCause, Sort,
     StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
 };
 

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::GenerationLimit,
+    types::{GenerationLimit, Guesses},
 };
 use warpspec_lir::{
     cpu::lower_cpu_module,
@@ -43,6 +43,7 @@ pub(super) struct JitMeta {
     pub(super) module_digest: String,
     pub(super) meta: ModelMeta,
     pub(super) layout: Layout,
+    pub(super) guesses: Guesses,
     pub(super) intern: Option<Intern>,
     pub(super) init_stop: Option<InitStop>,
     pub(super) unkeyed_init: Vec<UnkeyedInit>,
@@ -66,6 +67,7 @@ impl JitMeta {
             module_digest: warpspec_lir::wire::module_digest(m.module()).ok()?,
             meta: lowered.meta,
             layout: package.layout().clone(),
+            guesses: package.plan().guesses(),
             intern: m.intern.clone(),
             init_stop: m.meta.init_stop.clone(),
             unkeyed_init: m.meta.unkeyed_init.clone(),

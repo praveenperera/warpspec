@@ -28,9 +28,6 @@ const INT_SET_LIMIT: i128 = WORD_MEMBERS as i128;
 /// Bits in a state word, which no packed leaf crosses
 pub(super) const WORD_BITS: u64 = 64;
 
-/// Capacity of a sparse set with no proven cardinality bound when `--set-cap` is not given
-const DEFAULT_SET_CAP: u32 = 16;
-
 /// Width of a handle into the interned arena
 pub(super) const HANDLE_BITS: u32 = 32;
 
@@ -169,7 +166,7 @@ pub(crate) fn repr_of(
                 return Ok((VarRepr::BitSet { universe, bits }, bits));
             }
             let cap = match *max_len {
-                OPEN_LEN => opts.set_cap.unwrap_or(DEFAULT_SET_CAP),
+                OPEN_LEN => opts.set_room(),
                 n => n,
             };
             let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
@@ -187,7 +184,7 @@ pub(crate) fn repr_of(
             let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
             let max_len = match *max_len {
                 OPEN_LEN => open_seq_len(ew, opts),
-                n if opts.seq_cap_room => n
+                n if opts.cap_room() => n
                     .checked_add(1)
                     .filter(|&v| v != OPEN_LEN)
                     .ok_or_else(|| limit(var))?,
@@ -273,7 +270,7 @@ fn open_seq_len(elem: Width, opts: &CompileOptions) -> u32 {
         0 => 64,
         b => 64 / b.min(64),
     };
-    let words = opts.seq_words.unwrap_or(if per_word < 8 { 2 } else { 1 });
+    let words = opts.seq_room().unwrap_or(if per_word < 8 { 2 } else { 1 });
     per_word.saturating_mul(words).max(1)
 }
 
@@ -297,7 +294,7 @@ pub(super) fn admit(
             },
             VarRepr::Int { bits, .. },
         ) if integers == IntegerPolicy::Math => {
-            let available = opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS);
+            let available = opts.int_room();
             (bits.bits() > available).then_some(EncodingLimit::Integer {
                 source: LimitSource::of(opts.int_bits),
                 bits: bits.bits(),
@@ -308,7 +305,7 @@ pub(super) fn admit(
             if *max_len != OPEN_LEN =>
         {
             let available =
-                open_seq_len(*word_bits, opts).saturating_add(u32::from(opts.seq_cap_room));
+                open_seq_len(*word_bits, opts).saturating_add(u32::from(opts.cap_room()));
             (*max_len > available).then_some(EncodingLimit::Sequence {
                 source: LimitSource::of(opts.seq_words),
                 len: *max_len,
@@ -317,7 +314,7 @@ pub(super) fn admit(
         }
         (Bounds::SetCap { max_len, .. }, VarRepr::SparseSet { .. }) if *max_len != OPEN_LEN => {
             let len = *max_len;
-            let available = opts.set_cap.unwrap_or(DEFAULT_SET_CAP);
+            let available = opts.set_room();
             (len > available).then_some(EncodingLimit::Set {
                 source: LimitSource::of(opts.set_cap),
                 len,
@@ -347,7 +344,7 @@ fn int_repr(
 ) -> Result<(VarRepr, Width), DeclineReason> {
     let (tlc_lo, tlc_hi) = (i64::from(i32::MIN), i64::from(i32::MAX));
     let room = |bits: u32| (1i64 << bits.min(TLC_INT_BITS)) - 1;
-    let span = room(opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS));
+    let span = room(opts.int_room());
     let lo = match (open_low, integers == IntegerPolicy::Tlc32) {
         (false, _) => min,
         (true, true) => tlc_lo,

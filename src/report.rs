@@ -15,6 +15,7 @@ mod simulate;
 mod stop;
 mod totals;
 pub(crate) mod transcript;
+mod widened;
 use crate::dispatch::{CheckEffects, Path};
 
 use crate::progress::{self, Deepening, Human, Reporter};
@@ -38,6 +39,7 @@ use warpspec_abi::{
 };
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+pub(crate) use widened::{Cause, Room, Step, Widened};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -133,7 +135,7 @@ struct Started {
 }
 
 /// What `tier0` says beside its outcome
-enum Cause<'a> {
+enum Told<'a> {
     /// The interpreter answered in place of the compiled pipeline, with a typed class
     TookOver(&'a Fallback),
     /// Why its probe or its own run gave no answer
@@ -162,6 +164,8 @@ pub(crate) struct Output {
     /// The model the check compiled last
     model: Option<model::Model>,
     compile_stop: Option<CompileStop>,
+    /// The wider layouts the check went on to
+    pub(crate) widened: Widened,
     no_deadlock: bool,
     stage: Stage,
     path: Option<Started>,
@@ -248,7 +252,7 @@ impl Output {
     /// Starts the run that answers the check; a new path drops any cache entry an earlier
     /// path recorded, since that path's code answers nothing
     pub(crate) fn start(&mut self, path: Path) {
-        path.search_starts();
+        path.search_starts(self.widened.reason());
         self.ran(path, Instant::now());
     }
 
@@ -259,7 +263,7 @@ impl Output {
 
     /// The check adopted tier 0's probe, which took `path` from `started`
     pub(crate) fn adopt_at(&mut self, path: Path, started: Instant) {
-        path.search_starts();
+        path.search_starts(None);
         self.answered_by(path, started, Answerer::Tier0Probe);
     }
 
@@ -300,7 +304,7 @@ impl Output {
                 None,
             ) => (
                 "fallback",
-                Some(Cause::TookOver(fallback)),
+                Some(Told::TookOver(fallback)),
                 at.elapsed().as_secs_f64(),
             ),
             (
@@ -310,7 +314,7 @@ impl Output {
                     ..
                 }),
                 Some(Halt::Unsupported(stop)),
-            ) => ("refused", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
+            ) => ("refused", Some(Told::Unanswered(stop)), at.elapsed().as_secs_f64()),
             (
                 Some(Started {
                     path: Path::Interpreter,
@@ -327,7 +331,7 @@ impl Output {
                     by: Answerer::Tier0Probe,
                 }),
                 Some(Halt::Other(stop)),
-            ) => ("declined", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
+            ) => ("declined", Some(Told::Unanswered(stop)), at.elapsed().as_secs_f64()),
             // the interpreter's own run stopped the check, so the stop's reason is its own
             (
                 Some(Started {
@@ -354,14 +358,14 @@ impl Output {
                 | None,
                 _,
             ) => match self.outrun.as_ref()? {
-                (Outrun::Promoted(why), s) => ("promoted", Some(Cause::Unanswered(why)), *s),
-                (Outrun::Declined(why), s) => ("declined", Some(Cause::Unanswered(why)), *s),
+                (Outrun::Promoted(why), s) => ("promoted", Some(Told::Unanswered(why)), *s),
+                (Outrun::Declined(why), s) => ("declined", Some(Told::Unanswered(why)), *s),
             },
         };
         let mut tier0 = json!({"outcome":outcome,"seconds":seconds});
         match cause {
-            Some(Cause::TookOver(fallback)) => fallback.describe(&mut tier0),
-            Some(Cause::Unanswered(why)) => tier0["reason"] = json!(why),
+            Some(Told::TookOver(fallback)) => fallback.describe(&mut tier0),
+            Some(Told::Unanswered(why)) => tier0["reason"] = json!(why),
             None => {}
         }
         if let Some(deadline) = self.compile_deadline {
@@ -458,10 +462,14 @@ impl Output {
 
     /// Ends the live reports, so nothing they show comes after the answer begins
     fn end_progress(&mut self) {
-        let note = (!self.json && !self.quiet && self.tlc.is_none())
-            .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
-            .flatten()
-            .map(|d| d.note());
+        let mut notes = vec![];
+        if !self.json && !self.quiet && self.tlc.is_none() {
+            notes.extend(
+                (self.decline.as_ref().filter(|d| d.is_fallback())).map(|d| d.note().to_string()),
+            );
+            notes.extend(self.widened.notes());
+        }
+        let note = (!notes.is_empty()).then(|| notes.join("\n"));
         match (self.progress.take(), note) {
             (Some(reporter), Some(note)) => reporter.note(note),
             (None, Some(note)) => eprintln!("{note}"),
@@ -513,6 +521,7 @@ impl Output {
             progress: None,
             model: None,
             compile_stop: None,
+            widened: Widened::default(),
             no_deadlock: r.options.no_deadlock,
             stage: Stage::Options,
             path: None,

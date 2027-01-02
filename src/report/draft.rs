@@ -6,7 +6,8 @@ use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-    Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
+    Answerer, Cause, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind,
+    totals,
 };
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
@@ -171,7 +172,10 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         }
         StopCause::RunnerEncoding(reason) => {
             out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = trap_cause(*reason);
+            out["error"]["cause"] = match output.widened.stopped_on() {
+                Some(cause @ Cause::Variable(_)) => cause.describe(),
+                Some(Cause::Unnamed(_)) | None => trap_cause(*reason),
+            };
         }
         StopCause::Checks(checks) => {
             let prints = checks.prints.entries().iter();
@@ -251,7 +255,7 @@ fn envelope<'a>(
         "backend":null,"cpu_backend":null,"threads":null,"device":null,
         "stats":null,"stopped_bfs":null,"compiled_bfs":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
         "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":output.decline,"model":null,
-        "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":null,
+        "cache":null,"checkpoint":null,"runner_log":[],"runner":null,"auto_widen":output.widened.describe(),
         "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
         "total_s":output.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
     });

@@ -306,7 +306,7 @@
       }
     },
     "auto_widen": {
-      "description": "Retained for schema v1 compatibility. Always null in v0.5.0 because the compiled layout is chosen once before search.",
+      "description": "How the check widened its compiled layout for values that outgrew it, null when none did. A stopped or interpreted check lists the steps taken before it.",
       "oneOf": [
         { "type": "null" },
         {
@@ -315,7 +315,7 @@
           "properties": {
             "steps": {
               "type": "array",
-              "description": "In older reports, each rerun with a wider layout, in order",
+              "description": "Each search given up for one with a wider layout, in order",
               "items": {
                 "type": "object",
                 "required": ["cause", "action", "from", "to"],
@@ -594,7 +594,7 @@
       }
     },
     "widen_cause": {
-      "description": "The reason a compiled check reached a limit, also used by historical auto_widen reports.",
+      "description": "The reason a compiled check reached a limit, also used by auto_widen.",
       "type": "object",
       "required": ["kind"],
       "properties": {

@@ -17,6 +17,7 @@
 //! state from it, so one packed state of no variables would count a state TLC never has
 
 mod decision;
+mod guess;
 mod placement;
 mod repr;
 mod sort;
@@ -29,6 +30,8 @@ use warpspec_sema::startup::CompilerInput;
 
 use self::decision::Unplaced;
 pub use self::decision::{LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, StateSchema};
+pub(super) use self::guess::site_of;
+pub use self::guess::{Guess, Guesses};
 pub use self::placement::{Placement, Position};
 pub use self::repr::OPEN_LEN;
 pub(crate) use self::sort::INT_SET;
@@ -136,8 +139,15 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
             }
         });
         let mut opts = *program.options();
-        opts.seq_cap_room &= program.constrained_sequences().contains(&var);
-        vars.push(choose(var, name, hint, &program, &opts)?);
+        let constrained = program.constrained_sequences().contains(&var);
+        if !constrained {
+            opts.seq_cap_room = false;
+            opts.wider.seq_cap = false;
+        }
+        vars.push(Unplaced {
+            capped: constrained && !opts.cap_room(),
+            ..choose(var, name, hint, &program, &opts)?
+        });
     }
     let schema = StateSchema::pack(&vars)?;
     if schema.state_words > MAX_WORDS as u64 {
@@ -305,5 +315,6 @@ fn choose(
         proof,
         repr,
         whole_sequences,
+        capped: false,
     })
 }

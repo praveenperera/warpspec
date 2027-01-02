@@ -98,6 +98,21 @@ pub enum Sort {
     Dynamic,
 }
 
+impl Bounds {
+    /// Whether a part is a sequence whose length some fact bounds
+    pub(super) fn holds_known_length(&self) -> bool {
+        match self {
+            Self::SeqLen { max_len, elem } => {
+                *max_len != super::OPEN_LEN || elem.holds_known_length()
+            }
+            Self::Map { range: elem, .. } | Self::SetCap { elem, .. } => elem.holds_known_length(),
+            Self::Tuple(parts) => parts.iter().any(Self::holds_known_length),
+            Self::Record(fields) => fields.values().any(Self::holds_known_length),
+            Self::None | Self::IntRange { .. } | Self::FiniteDomain(_) | Self::Dynamic => false,
+        }
+    }
+}
+
 /// Finite bounds or cardinalities inferred separately from [`Sort`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bounds {

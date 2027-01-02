@@ -27,12 +27,13 @@ use crate::{
     },
     tlc::tool::UserOutput,
 };
-use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
+use std::{borrow::Cow, num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{
     ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    types::Guesses,
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
@@ -47,6 +48,7 @@ mod effects;
 mod gpu_report;
 mod simulate;
 mod warm;
+mod widen;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;
@@ -372,12 +374,12 @@ pub(crate) enum Path {
 impl Path {
     /// Announces the search about to run on this path, whose counts progress reports show. A
     /// device reports its counts only once its search is done, and initial states alone are no
-    /// search
-    pub(crate) fn search_starts(&self) {
+    /// search. `again` says why a compiled search takes the place of an earlier one
+    pub(crate) fn search_starts(&self, again: Option<String>) {
         let (engine, reason) = match self {
             Self::Device(..) | Self::InitialStates(_) => return,
-            Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
-            Self::Compiled(Engine::Rustc) => ("rustc runner", None),
+            Self::Compiled(Engine::Jit) => ("Cranelift JIT", again),
+            Self::Compiled(Engine::Rustc) => ("rustc runner", again),
             Self::Interpreter => ("interpreter", None),
             Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
         };
@@ -475,6 +477,14 @@ impl ExecModel {
         match self {
             Self::Compiled(p) => p.lir().is_none_or(|m| m.intern.is_some()),
             Self::Cached(c) => c.intern.is_some(),
+        }
+    }
+
+    /// The sizes its layout guessed
+    fn guesses(&self) -> Cow<'_, Guesses> {
+        match self {
+            Self::Compiled(p) => Cow::Owned(p.plan().guesses()),
+            Self::Cached(c) => Cow::Borrowed(&c.guesses),
         }
     }
 

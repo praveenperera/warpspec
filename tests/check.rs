@@ -1888,13 +1888,20 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     // TLC 2026.11.28, one worker: 131072 generated, 131072 distinct, depth 18
     let tlc = (131_072, 131_072, 18);
     for backend in ["jit", "rustc"] {
-        // TLC accepts this spec; with no Cardinality bound the set holds 16 members, so the
-        // 17th must stop the run rather than vanish from the state
-        for extra in [&[][..], &["--no-auto-widen"]] {
-            let (out, v) = check("SparseOverflow", backend, extra);
-            let at = format!("{backend} {extra:?}");
-            assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
-        }
+        // TLC accepts this spec; with no Cardinality bound the set starts at 16 members, so with
+        // no widening the 17th must stop the run rather than vanish from the state
+        let (out, v) = check("SparseOverflow", backend, &["--no-auto-widen"]);
+        assert_stopped(backend, &out, &v, ("encoding_overflow", "a value left the"));
+
+        // and the check that widens finishes with TLC's exact counts
+        let (out, v) = check("SparseOverflow", backend, &[]);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        let steps = v["auto_widen"]["steps"].as_array();
+        assert!(steps.is_some_and(|s| !s.is_empty()), "{backend}: {v}");
+
         // a limit under the bound's room stops before the search and names the field
         let extra = ["--no-auto-widen", "--set-cap", "16"];
         let (out, v) = check("SparseOverflowBounded", backend, &extra);
@@ -1907,8 +1914,8 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
         assert_eq!(v["cpu_backend"], backend, "{v}");
         assert_eq!(counts(&v), tlc, "{backend}: {v}");
     }
-    // the default check goes on to the interpreter, which has no such layout
-    let (out, v) = check("SparseOverflow", "auto", &[]);
+    // with no widening the default check goes on to the interpreter, which has no such layout
+    let (out, v) = check("SparseOverflow", "auto", &["--no-auto-widen"]);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), tlc, "{v}");

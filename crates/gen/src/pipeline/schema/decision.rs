@@ -70,6 +70,8 @@ pub struct LayoutDecision {
     pub proof: BoundProof,
     pub repr: VarRepr,
     pub reason: Reason,
+    /// Whether a CONSTRAINT reads its length and it has no room past the cap
+    pub capped: bool,
     placement: Placement,
 }
 
@@ -83,6 +85,7 @@ pub(super) struct Unplaced {
     pub repr: VarRepr,
     /// Whether the layout gave up a function's packed sequences for whole handles
     pub whole_sequences: bool,
+    pub capped: bool,
 }
 
 impl Unplaced {
@@ -103,6 +106,7 @@ impl Unplaced {
             proof: self.proof,
             repr: self.repr.clone(),
             reason,
+            capped: self.capped,
             placement,
         })
     }
@@ -151,6 +155,7 @@ impl LayoutDecision {
             proof: BoundProof::Stated,
             repr,
             whole_sequences: false,
+            capped: false,
         }
         .place(start)
     }

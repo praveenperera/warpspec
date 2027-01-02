@@ -1,12 +1,21 @@
-//! Layout selection is complete before search. No overflow starts another run
+//! A proven size is laid out before the search. A value past a guessed one starts the search again
+//! with more room, and the report shows the last search alone
 
 #[path = "support/harness.rs"]
 mod harness;
 
 use harness::{AUTO_COLD, counts, json, run};
-use serde_json::Value;
+use serde_json::{Value, json as value};
+use std::path::{Path, PathBuf};
 
+/// The check of a spec whose first layout holds every value
 fn check(name: &str, backend: &str, extra: &[&str], exit: i32) -> Value {
+    let v = may_widen(name, backend, extra, exit);
+    assert!(v["auto_widen"].is_null(), "{v}");
+    v
+}
+
+fn may_widen(name: &str, backend: &str, extra: &[&str], exit: i32) -> Value {
     let dir = if name == "TraceWideSeq" {
         "specs/regress"
     } else {
@@ -19,7 +28,6 @@ fn check(name: &str, backend: &str, extra: &[&str], exit: i32) -> Value {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(exit), "{args:?}: {v}");
     assert_eq!(v["exit_code"], exit);
-    assert!(v["auto_widen"].is_null(), "{v}");
     if matches!(backend, "jit" | "rustc") && exit != 1 {
         assert_eq!(v["cpu_backend"], backend);
     }
@@ -287,4 +295,440 @@ Safe == Len(s) = 6
             assert!(v["stats"].is_null() && v["trace"].is_null());
         }
     }
+}
+
+/// Its name, its module and cfg, and TLC's distinct states, generated states and depth
+struct Grows {
+    name: &'static str,
+    body: &'static str,
+    cfg: &'static str,
+    counts: (u64, u64, u64),
+}
+
+const PLAIN: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+/// Specs with a value past the room its variable gets by default, each with TLC's answer
+const GROWS: [Grows; 7] = [
+    Grows {
+        name: "Ind",
+        body: r"VARIABLES s, n
+Init == s = <<>> /\ n = 0
+Next == n < 60 /\ n' = n + 1 /\ s' = s \o <<1, 2>>
+Inv == Len(s) >= 0",
+        cfg: PLAIN,
+        counts: (61, 61, 61),
+    },
+    Grows {
+        name: "IndInt",
+        body: INT,
+        cfg: PLAIN,
+        counts: (29, 29, 29),
+    },
+    Grows {
+        name: "Ninety",
+        body: r"VARIABLES q, n
+Init == q = <<>> /\ n = 0
+Next == n < 90 /\ n' = n + 1 /\ q' = q \o <<n % 2, 0, 1>>
+Inv == TRUE",
+        cfg: PLAIN,
+        counts: (91, 91, 91),
+    },
+    Grows {
+        name: "Members",
+        body: r"VARIABLES s, n
+Init == s = {} /\ n = 0
+Next == n < 40 /\ n' = n + 1 /\ s' = s \cup {n * 3}
+Inv == TRUE",
+        cfg: PLAIN,
+        counts: (41, 41, 41),
+    },
+    Grows {
+        name: "Inside",
+        body: r"VARIABLES s, n
+Init == s = [a |-> <<<<>>, {}>>] /\ n = 0
+Next == n < 40 /\ n' = n + 1 /\ s' = [s EXCEPT !.a[1] = Append(@, n % 3)]
+Inv == TRUE",
+        cfg: PLAIN,
+        counts: (41, 41, 41),
+    },
+    Grows {
+        name: "Live",
+        body: r"VARIABLES s, n
+Init == s = <<>> /\ n = 0
+Next == n < 30 /\ n' = n + 1 /\ s' = s \o <<1, 2, 3>>
+Spec == Init /\ [][Next]_<<s, n>> /\ WF_<<s, n>>(Next)
+Done == <>(Len(s) = 90)",
+        cfg: "SPECIFICATION Spec\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n",
+        counts: (31, 31, 31),
+    },
+    Grows {
+        name: "View",
+        body: r"VARIABLES s, n
+Init == s = <<>> /\ n = 0
+Next == n < 30 /\ n' = n + 1 /\ s' = s \o <<1, 2, 3>>
+V == <<Len(s), s>>",
+        cfg: "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        counts: (31, 31, 31),
+    },
+];
+
+const INT: &str = r"VARIABLES s, n
+Init == s = 1 /\ n = 0
+Next == n < 28 /\ n' = n + 1 /\ s' = s * 2
+Inv == s > 0";
+
+fn write(dir: &Path, name: &str, body: &str, cfg: &str) -> PathBuf {
+    let spec = dir.join(name).with_extension("tla");
+    let text =
+        format!("---- MODULE {name} ----\nEXTENDS Naturals, Sequences, TLC, CSV\n{body}\n====\n");
+    std::fs::write(&spec, text).unwrap();
+    std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    spec
+}
+
+/// The report of `spec` checked with `flags`, which the published schema must accept
+fn report(spec: &Path, flags: &[&str], exit: i32) -> Value {
+    let schema: Value = serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap();
+    let mut args = vec!["check", spec.to_str().unwrap(), "--cpu", "--json"];
+    args.extend_from_slice(flags);
+    let out = run(&args);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(exit), "{args:?}: {v}");
+    (jsonschema::draft202012::new(&schema).unwrap())
+        .validate(&v)
+        .unwrap_or_else(|e| panic!("{args:?}: {e}: {v}"));
+    v
+}
+
+/// The integer bits, sequence words, set members and cap room of every step, first to last
+fn rooms(v: &Value) -> Vec<[Value; 4]> {
+    let room = |r: &Value| {
+        ["int_bits", "seq_words", "set_cap", "seq_cap_room"].map(|field| r[field].clone())
+    };
+    let steps = v["auto_widen"]["steps"].as_array().unwrap();
+    let mut rooms: Vec<_> = steps.iter().map(|s| room(&s["from"])).collect();
+    for (step, next) in steps.iter().zip(rooms.iter().skip(1)) {
+        assert_eq!(room(&step["to"]), *next, "{v}");
+    }
+    rooms.push(room(&v["auto_widen"]["room"]));
+    rooms
+}
+
+/// A value past its guess starts a wider search in every mode that takes the spec
+fn widens_in_every_mode(name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let g = GROWS.iter().find(|g| g.name == name).unwrap();
+    let spec = write(dir.path(), g.name, g.body, g.cfg);
+    let spill = dir.path().join("spill");
+    let spill = ["--spill", spill.to_str().unwrap()];
+    for mode in [
+        &["--cpu-backend", "jit"][..],
+        &["--cpu-backend", "jit", "--fp128"],
+        &["--cpu-backend", "jit", "--continue"],
+        &["--cpu-backend", "jit", "--compact", "16"],
+        &[
+            "--cpu-backend",
+            "jit",
+            "--compact",
+            "16",
+            spill[0],
+            spill[1],
+        ],
+        &["--compact", "16"],
+        &["--compact", "16", spill[0], spill[1]],
+    ] {
+        // a compact table takes no liveness and no VIEW, and a continued search no liveness
+        let refused: &[&str] = match name {
+            "Live" => &["--compact", "--continue"],
+            "View" => &["--compact"],
+            _ => &[],
+        };
+        if mode.iter().any(|flag| refused.contains(flag)) {
+            continue;
+        }
+        let v = report(&spec, mode, 0);
+        assert_eq!(counts(&v), g.counts, "{mode:?}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{mode:?}: {v}");
+        assert!(rooms(&v).len() > 1, "{mode:?}: {v}");
+        assert!(v["auto_widen"]["refused"].is_null(), "{v}");
+        assert_eq!(v["compile"]["outcome"], "compiled", "{v}");
+    }
+}
+
+#[test]
+fn a_concatenation_widens_in_every_mode() {
+    widens_in_every_mode("Ind");
+}
+
+#[test]
+fn an_integer_widens_in_every_mode() {
+    widens_in_every_mode("IndInt");
+}
+
+#[test]
+fn a_sequence_of_ninety_steps_widens_in_every_mode() {
+    widens_in_every_mode("Ninety");
+}
+
+#[test]
+fn a_sparse_set_widens_in_every_mode() {
+    widens_in_every_mode("Members");
+}
+
+#[test]
+fn a_sequence_in_a_tuple_in_a_record_widens_in_every_mode() {
+    widens_in_every_mode("Inside");
+}
+
+#[test]
+fn a_temporal_property_widens_in_every_mode() {
+    widens_in_every_mode("Live");
+}
+
+#[test]
+fn a_view_widens_in_every_mode() {
+    widens_in_every_mode("View");
+}
+
+/// A depth-first search visits each of the first n states once per bound
+#[test]
+fn a_depth_first_search_widens() {
+    let dir = tempfile::tempdir().unwrap();
+    for g in GROWS.iter().filter(|g| g.cfg == PLAIN) {
+        let spec = write(dir.path(), g.name, g.body, g.cfg);
+        let v = report(&spec, &["--cpu-backend", "jit", "--dfid", "200"], 0);
+        let n = g.counts.0;
+        assert_eq!(counts(&v), (n, n * (n + 1) / 2, n), "{}: {v}", g.name);
+        assert!(rooms(&v).len() > 1, "{}: {v}", g.name);
+    }
+}
+
+#[test]
+fn each_step_names_its_cause_and_widens_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write(dir.path(), "IndInt", INT, PLAIN);
+    let v = report(&spec, &["--cpu-backend", "jit"], 0);
+    let widths = [5, 10, 20, 32].map(|bits| [bits.into(), Value::Null, 16.into(), false.into()]);
+    assert_eq!(rooms(&v), widths);
+    for step in v["auto_widen"]["steps"].as_array().unwrap() {
+        assert_eq!(step["cause"]["kind"], "int", "{v}");
+        assert_eq!(step["cause"]["at"], "s", "{v}");
+    }
+
+    let body = r"VARIABLES s, n
+Init == s = <<>> /\ n = 0
+Next == n < 200 /\ n' = n + 1 /\ s' = Append(s, n % 2)
+Inv == TRUE";
+    let spec = write(dir.path(), "Long", body, PLAIN);
+    let v = report(&spec, &["--cpu-backend", "jit", "--seq-words", "1"], 0);
+    assert_eq!(counts(&v), (201, 201, 201));
+    for room in rooms(&v) {
+        assert_eq!((&room[0], &room[2]), (&value!(5), &value!(16)), "{v}");
+    }
+}
+
+/// The violation is past the first layout, so only the wider search may count or show a state
+#[test]
+fn only_the_last_search_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"VARIABLES s, n
+ASSUME PrintT("begin") /\ CSVWrite("%1$s", <<1>>, "events.csv")
+Init == s = <<>> /\ n = 0
+Next == n < 60 /\ n' = n + 1 /\ s' = s \o <<1, 2>>
+Inv == n < 55
+Post == PrintT(TLCGet("distinct")) /\ CSVWrite("%1$s", <<2>>, "events.csv")"#;
+    write(
+        dir.path(),
+        "Once",
+        body,
+        &format!("{PLAIN}POSTCONDITION Post\n"),
+    );
+    let events = dir.path().join("events.csv");
+    // the log is beside the spec, where the check runs
+    let check = |flags: &[&str]| {
+        let _ = std::fs::remove_file(&events);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir.path())
+            .args(["check", "Once.tla", "--cpu", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(std::fs::read_to_string(&events).unwrap(), "1\n2\n");
+        v
+    };
+    let interp = check(&["--cpu-backend", "interp"]);
+    for flags in [
+        &["--cpu-backend", "jit"][..],
+        &["--cpu-backend", "jit", "--compact", "16"],
+        &["--compact", "16"],
+    ] {
+        let v = check(flags);
+        assert!(rooms(&v).len() > 1, "{v}");
+        assert_eq!(counts(&v), counts(&interp));
+        for field in ["prints", "violation", "postcondition", "trace"] {
+            assert_eq!(v[field], interp[field], "{field}: {v}");
+        }
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(56));
+    }
+}
+
+/// What keeps the first layout says so, and stops with the typed cause
+#[test]
+fn a_check_that_may_not_widen_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write(dir.path(), "IndInt", INT, PLAIN);
+    let saved = dir.path().join("saved");
+    for flags in [
+        &["--no-auto-widen", "--cpu-backend", "jit"][..],
+        &["--no-auto-widen", "--cpu-backend", "jit", "--continue"],
+        &["--no-auto-widen", "--cpu-backend", "jit", "--dfid", "40"],
+        &["--no-auto-widen", "--compact", "16"],
+        &["--checkpoint", saved.to_str().unwrap()],
+    ] {
+        let v = report(&spec, flags, 1);
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+        assert_eq!(v["error"]["cause"]["kind"], "int", "{v}");
+        assert_eq!(v["error"]["cause"]["at"], "s", "{v}");
+        assert_eq!(v["auto_widen"]["steps"], value!([]), "{v}");
+        assert!(v["auto_widen"]["refused"].is_string(), "{v}");
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+    }
+    // the interpreter needs no layout
+    let v = report(&spec, &["--no-auto-widen"], 0);
+    assert_eq!(counts(&v), (29, 29, 29));
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+}
+
+#[test]
+fn the_widest_layout_ends_in_the_typed_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    // a 31-bit element leaves room for two in a word
+    let body = r"VARIABLES s, n
+Init == s = <<>> /\ n = 0
+Next == n < 40 /\ n' = n + 1 /\ s' = Append(s, (n % 2) * 2147483647)
+Inv == TRUE";
+    let spec = write(dir.path(), "Endless", body, PLAIN);
+    let v = report(&spec, &["--cpu-backend", "jit"], 1);
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert!(v["auto_widen"]["refused"].is_string(), "{v}");
+    let words: Vec<_> = rooms(&v).into_iter().map(|r| r[1].clone()).collect();
+    assert_eq!(words, [Value::Null, 4.into(), 8.into(), 16.into()]);
+    let v = report(&spec, &[], 0);
+    assert_eq!(counts(&v), (41, 41, 41));
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+}
+
+#[test]
+fn an_error_tlc_raises_starts_no_wider_search() {
+    for (name, totals) in [("CutDiv", (1, 1, 1)), ("CutDivIndex", (1, 1, 1))] {
+        let v = check(name, "jit", &[], 255);
+        assert_eq!(counts(&v), totals);
+        assert_eq!(v["error"]["kind"], "next_evaluation");
+        assert_eq!(lengths(&v, "s"), [12]);
+    }
+}
+
+/// The wider model is cached under its own key, and the next check finds it again
+#[test]
+fn a_cached_model_widens_as_a_new_one_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write(dir.path(), "IndInt", INT, PLAIN);
+    let cache = dir.path().join("cache");
+    let flags = [
+        "--cpu-backend",
+        "jit",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+    ];
+    let cold = report(&spec, &flags, 0);
+    let warm = report(&spec, &flags, 0);
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    for v in [&cold, &warm] {
+        assert_eq!(counts(v), (29, 29, 29));
+        assert_eq!(rooms(v).len(), 4, "{v}");
+        assert_eq!(v["auto_widen"], cold["auto_widen"]);
+    }
+}
+
+/// TLC's answers for the specs v0.4.0's JIT widened, on the JIT again
+#[test]
+fn specs_the_jit_once_widened_keep_tlcs_answers() {
+    for (name, totals) in [
+        ("UnionRecordsBesideBitset", (28, 81, 5)),
+        ("UnionLiteralBesideBitset", (8, 8, 3)),
+        ("WidenBudget", (12341, 24341, 341)),
+        ("IntShrinksSeq", (2, 3, 2)),
+        ("WidenTooWide", (14, 14, 14)),
+        ("TraceOption", (41, 41, 41)),
+    ] {
+        for flags in [
+            &[][..],
+            &["--no-trace"],
+            &["--int-bits", "1", "--seq-words", "1"],
+        ] {
+            let v = may_widen(name, "jit", flags, 0);
+            assert_eq!(counts(&v), totals, "{name} {flags:?}: {v}");
+            assert!(v["trace"].is_null() && v["error"].is_null());
+        }
+    }
+    for (name, property, totals, var, lens) in [
+        ("CutFirst", "Safe", (1, 2, 1), "s", &[12, 13][..]),
+        ("FamilyCut", "Safe", (1, 2, 1), "s", &[12]),
+        ("CapRoomDropsBound", "Safe", (2, 3, 1), "s", &[25, 26]),
+        ("TraceWideSeq", "Bad", (35, 36, 4), "s", &[20, 20, 18, 16]),
+    ] {
+        let v = may_widen(name, "jit", &[], 12);
+        assert_eq!(counts(&v), totals, "{name}: {v}");
+        assert_eq!(v["violation"]["property"], property, "{name}: {v}");
+        assert_eq!(lengths(&v, var), lens, "{name}: {v}");
+    }
+    for name in ["CutIndex", "CutDynamicIndex"] {
+        let v = may_widen(name, "jit", &[], 12);
+        assert_eq!(counts(&v), (2, 2, 2));
+        assert_eq!(trace_of(&v, "x"), [0, 1]);
+    }
+    for (name, n, len) in [("SeqAppendTail", 13, 12), ("SeqConcatTail", 2, 18)] {
+        let v = may_widen(name, "jit", &[], 12);
+        assert_eq!(counts(&v), (n, n, n));
+        assert_eq!(lengths(&v, "s"), vec![len; n as usize]);
+    }
+    let v = may_widen("UnionRecordsBadField", "jit", &[], 75);
+    assert_eq!(counts(&v), (1, 1, 1));
+    assert_eq!(v["error"]["kind"], "next_evaluation");
+}
+
+/// A depth-first search meets a violation before an overflow or after it
+#[test]
+fn a_depth_first_violation_stands_whatever_overflows_beside_it() {
+    for (name, trace) in [
+        ("WidenDfidAfter", &[0, 1][..]),
+        ("WidenSameLevel", &[0, 1]),
+        ("WidenFirstInCfg", &[0, 100]),
+        ("WidenPast", &[0, 1, 2]),
+    ] {
+        let interp = may_widen(name, "interp", &["--dfid", "10"], 12);
+        let v = may_widen(name, "jit", &["--dfid", "10", "--int-bits", "1"], 12);
+        assert_eq!(counts(&v), counts(&interp), "{name}: {v}");
+        assert_eq!(v["violation"], interp["violation"]);
+        assert_eq!(trace_of(&v, "x"), trace, "{name}: {v}");
+    }
+}
+
+/// Every violation TLC's -continue finds, with the values past the first layout
+#[test]
+fn a_continued_search_finds_violations_on_both_sides_of_an_overflow() {
+    let flags = ["--continue", "--int-bits", "1"];
+    let interp = may_widen("WidenFirstInCfg", "interp", &flags, 12);
+    let v = may_widen("WidenFirstInCfg", "jit", &flags, 12);
+    let names = |v: &Value| -> Vec<Value> {
+        let found = v["violations"].as_array().unwrap();
+        found.iter().map(|f| f["name"].clone()).collect()
+    };
+    assert_eq!(names(&v), ["A", "B"], "{v}");
+    assert_eq!(names(&v), names(&interp));
+    assert_eq!(counts(&v), counts(&interp));
 }

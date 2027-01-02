@@ -5,12 +5,14 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
 use warpspec_lir::ir::{Int, Pass, Ty};
+use warpspec_sema::hir::VarId;
 
 use super::super::stop::{LR, bug, carry};
 use super::super::words_ty;
 use super::action::{Delivery, Measurement, Role};
 use super::{Ctx, Ending, Lowering, one, u64v};
 use crate::pipeline::core_ir::{Block, CoreVal, FaultSiteId};
+use crate::pipeline::schema::site_of;
 
 /// Where a slot walk's result holds the code of the fault that ended it, above its outcome
 pub const FAULT_SHIFT: u64 = 32;
@@ -115,6 +117,17 @@ impl<'m> Ctx<'m> {
         site: Option<FaultSiteId>,
     ) -> LR<()> {
         carry(|k| b.guard(ok, |b| k.hold(self.fail(b, site))))
+    }
+
+    /// Fails the walk where `ok` says the storage of `var` cannot hold the value it is given
+    pub(super) fn guard_store(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        ok: StagedVal,
+        var: VarId,
+    ) -> LR<()> {
+        let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
+        carry(|k| b.guard(ok, |b| k.hold(self.fail_at(b, kind, site_of(var)))))
     }
 
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold

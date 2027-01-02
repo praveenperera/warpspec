@@ -123,7 +123,7 @@ pub(super) fn try_run(
     };
     output.report_human_progress();
     let path = Path::Compiled(Engine::Jit);
-    path.search_starts();
+    path.search_starts(None);
     let started = Instant::now();
     let drivers = progress::drivers();
     let exit = runner.search_with(&storage);
