@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 
 use warpspec_value::canon::{
     CanonValue, CheckError, CheckedFields, CheckedGraph, CheckedSet, Decline, NameTable, OpError,
-    OpFault, Tree, ops,
+    OpFault, Tree, compare_to, ops,
 };
 
 /// A tree whose names rank as TLC first meets them in this order
@@ -980,24 +980,24 @@ fn the_order_of_two_values_ends_at_their_first_difference() {
         ),
         (v.model("m"), none()),
     ] {
-        assert_eq!(t.cmp(&x, &y), Ok(Ordering::Less), "{x} {y}");
-        assert_eq!(t.cmp(&y, &x), Ok(Ordering::Greater), "{y} {x}");
+        assert_eq!(compare_to(&t, &x, &y), Ok(Ordering::Less), "{x} {y}");
+        assert_eq!(compare_to(&t, &y, &x), Ok(Ordering::Greater), "{y} {x}");
     }
     for (x, y) in [
         (pair(v.int(1), v.int(2)), pair(v.int(1), none())),
         (v.set(vec![v.int(1)]), v.set(vec![none()])),
     ] {
         assert!(matches!(
-            t.cmp(&x, &y),
+            compare_to(&t, &x, &y),
             Err(CheckError::Tlc(OpFault::KindClash { .. }))
         ));
     }
     // a powerset may compare by its base, which the members it has do not show
     let (x, y) = (v.set(vec![none(), v.set(vec![v.int(1)])]), none());
-    let z = v.set(vec![none(), v.set(vec![v.model("m")])]);
-    assert_eq!(t.cmp(&y, &x), Ok(Ordering::Less));
+    let z = v.set(vec![none(), v.set(vec![v.seq(Vec::new()), v.model("n")])]);
+    assert_eq!(compare_to(&t, &y, &x), Ok(Ordering::Less));
     assert!(matches!(
-        t.cmp(&x, &z),
+        compare_to(&t, &x, &z),
         Err(CheckError::Decline(Decline::Incomparable { .. }))
     ));
 }

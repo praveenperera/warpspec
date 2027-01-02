@@ -239,18 +239,28 @@ fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Re
 
 /// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`; TLC's
 /// error where their kinds clash and declined where the pair is otherwise not proven
-/// comparable. It ends at the first difference, whatever kinds come after that
+/// comparable
 pub fn cmp<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<Ordering, CheckError> {
-    match ComparablePair::new(s, "compare", a, b) {
-        Ok(pair) => Ok(pair.cmp()),
+    Ok(ComparablePair::new(s, "compare", a, b)?.cmp())
+}
+
+/// What TLC's `compareTo` gives for `a` and `b` alone. It ends at their first difference, so it
+/// tells them apart where [`cmp`] declines for parts that come after that, whose order with a
+/// third value may be TLC's error
+pub fn compare_to<'s, S: Store + ?Sized>(
+    s: &'s S,
+    a: S::Ref<'s>,
+    b: S::Ref<'s>,
+) -> Result<Ordering, CheckError> {
+    match cmp(s, a, b) {
         Err(err @ CheckError::Decline(Decline::Incomparable { .. })) => {
             told_order(s, a, b).ok_or(err)
         }
-        Err(err) => Err(err),
+        told => told,
     }
 }
 
@@ -269,14 +279,14 @@ fn told_order<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> 
         (Node::Set(xs), Node::Set(ys)) => match xs.len().cmp(&ys.len()) {
             Ordering::Equal => {
                 let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
-                scalars(s, x, y).then(|| cmp(s, x, y).ok())?
+                scalars(s, x, y).then(|| compare_to(s, x, y).ok())?
             }
             by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
         },
         (Node::Seq(xs), Node::Seq(ys)) => match xs.len().cmp(&ys.len()) {
             Ordering::Equal => {
                 let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
-                cmp(s, x, y).ok()
+                compare_to(s, x, y).ok()
             }
             by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
         },
@@ -287,7 +297,7 @@ fn told_order<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> 
                     return None;
                 }
                 let (x, y) = fields.find_map(|((_, x), (_, y))| first(x, y))?;
-                cmp(s, x, y).ok()
+                compare_to(s, x, y).ok()
             }
             by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
         },

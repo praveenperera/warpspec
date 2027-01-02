@@ -45,7 +45,7 @@ pub use checked::{
 pub use fault::{AdmissionError, Decline, OpError, OpErrorClass, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
 pub use name::{MadeStrings, Name, NameTable, TableId};
-pub use order::{ComparablePair, Fcn, Key, cmp, eq};
+pub use order::{ComparablePair, Fcn, Key, cmp, compare_to, eq};
 pub use ranked::{Lockstep, Pair, RankError, RankedFields, WalkEnd};
 pub use sort::{FcnClass, FcnSort, Sort, SortId, Sorts};
 pub use tree::{CanonValue, Reader, Tree};

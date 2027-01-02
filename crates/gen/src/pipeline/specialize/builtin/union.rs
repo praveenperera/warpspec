@@ -195,7 +195,7 @@ impl<'a> Spec<'a> {
         let mut before = vec![vec![]; members.len()];
         for (i, x) in members.iter().enumerate() {
             for (j, y) in members.iter().enumerate().skip(i + 1) {
-                match canon::cmp(self.tree, x, y) {
+                match canon::compare_to(self.tree, x, y) {
                     Ok(Ordering::Less) => before[j].push(i),
                     Ok(Ordering::Greater) => before[i].push(j),
                     Ok(Ordering::Equal) | Err(CheckError::Decline(_)) => return Sorting::Depends,
