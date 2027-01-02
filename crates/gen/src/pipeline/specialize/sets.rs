@@ -46,7 +46,7 @@ use crate::pipeline::analysis::{
     unwrap_set,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -219,7 +219,12 @@ impl<'a> Spec<'a> {
                 Ok(v)
             }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                // the loop that lists the members reads them without a position of its own, and
+                // TLC asks for them before it evaluates the next bound
+                self.on_arena(ArenaOp::SetSize, [v.clone()], id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
             }

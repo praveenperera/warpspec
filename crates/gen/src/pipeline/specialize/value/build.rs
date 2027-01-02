@@ -11,7 +11,9 @@ use super::super::entries::{
 use super::super::env::{Bound, Env};
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
-use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
+use super::super::{
+    Fails, Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported,
+};
 use super::Demand;
 use super::access::SEQ_ROOM;
 use super::compare::{comparable, mixed};
@@ -588,18 +590,26 @@ impl<'a> Spec<'a> {
                 .map(CoreVal::Static);
         }
         const FUNC_SET_CASES: usize = 32;
+        // both are sets by now, and comparing one with a value of another kind fails
+        let sets = |vs: Option<Vec<CanonValue>>| {
+            vs.map(|vs| {
+                vs.into_iter()
+                    .filter(|v| members(v).is_some())
+                    .collect::<Vec<_>>()
+            })
+        };
         let ds = match &dom {
             CoreVal::Static(c) => Some(vec![c.clone()]),
             CoreVal::Dynamic(..) => {
                 let shape = self.shape(&dom);
-                self.shapes.list(shape, FUNC_SET_CASES)
+                sets(self.shapes.list(shape, FUNC_SET_CASES))
             }
         };
         let rs = match &rng {
             CoreVal::Static(c) => Some(vec![c.clone()]),
             CoreVal::Dynamic(..) => {
                 let shape = self.shape(&rng);
-                self.shapes.list(shape, FUNC_SET_CASES)
+                sets(self.shapes.list(shape, FUNC_SET_CASES))
             }
         };
         let Some((ds, rs)) = ds.zip(rs).filter(|(ds, rs)| {
