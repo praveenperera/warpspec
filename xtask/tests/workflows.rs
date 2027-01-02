@@ -88,7 +88,12 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
         .iter()
         .partition(|job| job["part"] == "soundness_audit");
     assert_eq!(audit.len(), 18);
-    for part in ["rustc-check", "rustc-cli", "rustc-tlc"] {
+    for part in [
+        "rustc-check",
+        "rustc-cli",
+        "rustc-tlc",
+        "rustc-cross_product",
+    ] {
         assert!(rustc.iter().any(|job| job["part"] == part), "{part}");
     }
     let sha = "a".repeat(40);

@@ -437,7 +437,7 @@ class Preflight(unittest.TestCase):
 
         check_edit = ci.pr_plan({"tests/check.rs", "tests/widen.rs"})
         parts = [j["part"] for j in check_edit["matrix"]["include"]]
-        self.assertEqual(parts, ["widen", *["check"] * ci.SHARDED["check"]])
+        self.assertEqual(parts, ["cli", *["check"] * ci.SHARDED["check"]])
         # neither platform's core job runs these suites
         self.assertFalse(check_edit["run_macos"] or check_edit["run_windows"])
 
@@ -511,7 +511,7 @@ def executed(job, broken=lambda target: False):
 
     def listed(suite):
         ran.add(("warpspec", suite))
-        return binary(suite, [f"case_{i}" for i in range(100)])
+        return binary(suite, [*(f"case_{i}" for i in range(100)), "case_on_rustc"])
 
     def libtest(tests, names, extra):
         if broken(("warpspec", tests.suite)):
@@ -732,7 +732,7 @@ class RustcComparison(unittest.TestCase):
 
     def test_a_missing_job_is_refused(self):
         jobs = ci.linux_matrix(soundness_only=True)
-        self.assertEqual(len(jobs), 27)
+        self.assertEqual(len(jobs), 28)
         for missing in jobs:
             with self.subTest(missing["name"]), \
                     patch.object(ci, "linux_matrix", return_value=[j for j in jobs if j != missing]):
@@ -892,7 +892,7 @@ class PlantedFailures(unittest.TestCase):
 class HiddenFailures(unittest.TestCase):
     def test_a_failing_command_hides_none_after_it_and_still_fails_the_job(self):
         failure = subprocess.CalledProcessError(101, "cargo")
-        for part, shard in [("cache_eviction", None), ("widen", None), ("xtask", None)]:
+        for part, shard in [("cache_eviction", None), ("xtask", None)]:
             with self.subTest(part):
                 with patch.object(ci, "cargo") as passing, patch.object(ci, "cli_suites"), \
                         patch.object(ci, "test_targets", return_value=["cli"]):
@@ -992,13 +992,13 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(key, "windows_matrix")
         return json.loads(value)
 
-    def test_linux_cli_splits_tlc_widen_and_eight_check_shards(self):
+    def test_the_linux_jobs_of_a_full_batch(self):
         with redirect_stdout(io.StringIO()) as output:
             ci.main(["matrix"])
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "crates-gen", *["cli"] * 4, "cache_eviction", "widen", "xtask",
-                          *["check"] * 8, *["tlc"] * 3])
+                         ["crates", "crates-gen", *["cli"] * 4, "cache_eviction", "xtask",
+                          *["check"] * 8, *["tlc"] * 3, "cross_product"])
         cli = [job for job in jobs if job["part"] == "cli"]
         self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
         self.assertEqual([job["name"] for job in jobs if job["cache"] == "cli" and job["save"]],
@@ -1015,18 +1015,15 @@ class WindowsShards(unittest.TestCase):
                 ci.main(["run", "cli", "1/4"])
             cargo.assert_called_once_with("test", "--locked", "--no-fail-fast", "-p", "warpspec",
                                           "--bins", "--test", "alias")
-            for job, suites in [("widen", ["widen", "cross_product"]),
-                                ("cache_eviction", ["cache_eviction", "upgrade"])]:
-                cargo.reset_mock()
-                ci.main(["run", job])
-                calls = cargo.call_args_list
-                self.assertEqual([c.args[5] for c in calls], suites)
-                self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
-                if job == "cache_eviction":
-                    self.assertIn("--test-threads=1", calls[0].args)
+            cargo.reset_mock()
+            ci.main(["run", "cache_eviction"])
+            calls = cargo.call_args_list
+            self.assertEqual([c.args[5] for c in calls], ["cache_eviction", "upgrade"])
+            self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
+            self.assertIn("--test-threads=1", calls[0].args)
 
     def test_cli_shards_run_every_other_suite_once(self):
-        elsewhere = {"check", "tlc", "soundness_audit", "cache_eviction", "upgrade", "widen",
+        elsewhere = {"check", "tlc", "soundness_audit", "cache_eviction", "upgrade",
                      "cross_product", "cuda_matrix", "metal_matrix"}
         suites = sorted(p.stem for p in (ci.ROOT / "tests").glob("*.rs"))
         recorded = set(ci.load_timings("cli"))
@@ -1199,6 +1196,25 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], [tests] * 2)
         self.assertEqual(sorted(n for call in run.call_args_list for n in call.args[1]), names)
 
+    def test_the_rustc_cells_and_the_rest_of_cross_product_are_two_jobs(self):
+        source = (ci.ROOT / "tests/cross_product.rs").read_text()
+        cells = re.findall(r'^    (\w+): &\w+, (?:"(\w+)"|AUTO_COLD);$', source, re.M)
+        self.assertEqual(len(cells), 12)
+        self.assertEqual({name for name, _ in cells if name.endswith(ci.RUSTC_CELL)},
+                         {name for name, backend in cells if backend == "rustc"})
+        names = [*(name for name, _ in cells), "a_new_test"]
+        tests = binary("cross_product", names)
+        ran = {}
+        with patch.object(ci, "listed", return_value=tests), patch.dict(os.environ), \
+                patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
+            for part in ("cross_product", "rustc-cross_product"):
+                ci.main(["run", part, "1/1"])
+                ran[part] = run.call_args.args[1]
+        self.assertCountEqual(ran["rustc-cross_product"],
+                              ["interned_on_rustc", "nullable_on_rustc", "packed_on_rustc",
+                               "sparse_on_rustc"])
+        self.assertEqual(sorted(ran["cross_product"] + ran["rustc-cross_product"]), sorted(names))
+
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/6"], ["7/6"], ["1/5"], ["1/6", "--", "filter"],
                      ["1/6", "--", "--skip", "a"], ["1/6", "--", "--ignored"]]:
@@ -1316,7 +1332,7 @@ class TimingWeightedShards(unittest.TestCase):
             self.assertIn(suite, err.getvalue())
 
     def test_validate_groups_rejects_duplicate_cli_jobs_suites(self):
-        with patch.object(ci, "CLI_JOBS", {"a": ("widen",), "b": ("widen",)}), \
+        with patch.object(ci, "CLI_JOBS", {"a": ("upgrade",), "b": ("upgrade",)}), \
                 redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_err:
             ci.validate_groups()
         self.assertEqual(exit_err.exception.code, 2)

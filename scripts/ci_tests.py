@@ -8,11 +8,11 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
   crates-gen         the same for warpspec-gen, which takes as long as the others together
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
-  widen, cache_eviction  paired CLI suites, each with its own cache
+  cache_eviction     cache_eviction and upgrade, each with its own cache
   macos-tlc K/2      half of tlc.rs on hosted macOS
   xtask              xtask's tests but the ones that need TLC
   windows-tlc K/6    one sixth of tlc.rs on Windows
-  rustc-check K/N, rustc-tlc K/N, rustc-cli K/N
+  rustc-check K/N, rustc-tlc K/N, rustc-cross_product K/N, rustc-cli K/N
                      the suites that compare with the rustc backend, with that comparison on;
                      soundness-audit.yml runs them nightly and before a release
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
@@ -78,7 +78,7 @@ TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in
 # (8 timing-weighted check shards cap every shard at the single longest test, ~19.5 min)
-SHARDED = {"check": 8, "tlc": 3}
+SHARDED = {"check": 8, "tlc": 3, "cross_product": 1}
 
 # Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
@@ -97,7 +97,7 @@ CRATE_JOBS = {"crates-gen": ("warpspec-gen",)}
 # turns on the runs of the rustc backend beside the others, which cost more than all the rest.
 # The jobs in RUSTC_SHARDS and the soundness audit are the only ones that set it
 TEST_RUSTC = "WARPSPEC_TEST_RUSTC"
-RUSTC_SHARDS = {"rustc-check": 4, "rustc-cli": 4, "rustc-tlc": 1}
+RUSTC_SHARDS = {"rustc-check": 4, "rustc-cli": 4, "rustc-tlc": 1, "rustc-cross_product": 1}
 
 # Windows splits tlc independently of the Linux cli jobs
 WINDOWS_TLC_SHARDS = 6
@@ -107,12 +107,17 @@ SHARDED_PARTS = {
     "macos-tlc": ("tlc", 2),
     "rustc-check": ("check", RUSTC_SHARDS["rustc-check"]),
     "rustc-tlc": ("tlc", RUSTC_SHARDS["rustc-tlc"]),
+    "rustc-cross_product": ("cross_product", RUSTC_SHARDS["rustc-cross_product"]),
 }
+
+# cross_product names a test for each backend, so its rustc cells are a job of their own. They
+# took 10 of the suite's 13 minutes
+RUSTC_CELL = "_on_rustc"
 
 # Linux suites prebuilt once in CI and shared across shards via WARPSPEC_PREBUILT_MANIFEST
 # Prebuilt Linux suites compiled once by build-linux and shared across shards & inventory checks
 PREBUILT_LINUX_SUITES = ("check", "tlc", "soundness_audit", "cross_product")
-PREBUILT_CONSUMER_PARTS = frozenset({"check", "tlc", "soundness_audit", "xtask"})
+PREBUILT_CONSUMER_PARTS = frozenset({"check", "tlc", "soundness_audit", "cross_product", "xtask"})
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -133,7 +138,7 @@ NO_IGNORED = ("soundness_audit", "tlc")
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade"), "widen": ("widen", "cross_product")}
+CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade")}
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
@@ -997,9 +1002,11 @@ def check_shard_args(extra: list[str]) -> None:
 
 
 def shard_names(part: str, names: list[str]) -> list[str]:
-    """Apply the hosted macOS exclusions before balancing, retaining the full libtest count."""
+    """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
         return [name for name in names if "metal" not in name and "real_rustc" not in name]
+    if part in {"cross_product", "rustc-cross_product"}:
+        return [name for name in names if name.endswith(RUSTC_CELL) == (part in RUSTC_SHARDS)]
     return names
 
 
