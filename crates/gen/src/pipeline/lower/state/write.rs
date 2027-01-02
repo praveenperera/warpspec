@@ -1,7 +1,7 @@
 //! Writing a variable to the state words, and whether its value fits
 
 use warpspec_lir::build::state::{Leaf, write};
-use warpspec_lir::build::{BlockBuilder, StagedPlace, StagedVal, TypedVal};
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal, TypedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -11,9 +11,53 @@ use super::super::mask::Bits;
 use super::super::rep::{MAX_UNIVERSE, Rep, Universes, bit_mask, graph, index};
 use super::super::stop::{LR, carry};
 use super::super::walk::u64v;
-use super::Field;
 use super::coding::{Coding, encode_mask, key_position, konst, named, places, unmatched};
 use super::runs::packed_seq_runs;
+use super::{Field, WRITTEN_OUT};
+
+/// Whether the first `n` members that `at` gives fit `elems`. A layout repeats one element form,
+/// so every position takes the same values and one loop can check any number of them
+fn first_fit<'b, 'm>(
+    b: &mut BlockBuilder<'b, 'm>,
+    elems: &[Field],
+    n: StagedVal,
+    (rep, u): (&Rep, &Universes),
+    at: &dyn Fn(&mut BlockBuilder<'_, 'm>, StagedVal) -> BuildResult<StagedVal>,
+) -> LR<StagedVal> {
+    let room = u64v(elems.len() as u64);
+    let mut all = n.clone().le(room)?;
+    match elems.first() {
+        Some(elem) if elems.len() > WRITTEN_OUT => {
+            let fits = b.let_val("fits", all)?;
+            carry(|held| {
+                b.if_then(fits.get(), |b| {
+                    b.for_range_val("j", u64v(0), n, |b, j| {
+                        let x = at(b, j)?;
+                        let fit = held.hold(elem.fits(b, &x, rep, u))?;
+                        b.assign_local(&fits, fits.get().and(fit)?)
+                    })
+                })
+            })?;
+            Ok(fits.get())
+        }
+        _ => {
+            for (j, f) in elems.iter().enumerate() {
+                let j = u64v(j as u64);
+                let x = at(b, j.clone())?;
+                let past = j.ge(n.clone())?;
+                all = all.and(past.or(f.fits(b, &x, rep, u)?)?)?;
+                all = b.share("fits", all)?;
+            }
+            Ok(all)
+        }
+    }
+}
+
+/// The positions of `elems` that take bits. One of a single value takes none, so there is
+/// nothing to write however many there are
+fn written(elems: &[Field]) -> impl Iterator<Item = (usize, &Field)> {
+    elems.iter().enumerate().filter(|(_, f)| f.leaves() > 0)
+}
 
 impl Field {
     /// Whether the register value `v` (a pure expression) has this part's packed form
@@ -122,39 +166,22 @@ impl Field {
             }
             (Field::Sparse { elems, .. }, Rep::Members(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
-                let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
-                for (j, f) in elems.iter().enumerate() {
-                    let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
-                    let past = StagedVal::u64(j as u64).ge(n.clone())?;
-                    all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
-                    all = b.share("fits", all)?;
-                }
-                all
+                let at = |_: &mut BlockBuilder<'_, '_>, j| v.clone().field(1)?.index(j);
+                first_fit(b, elems, n, (e, u), &at)?
             }
             (Field::Seq { elems, .. }, Rep::Seq(e, spec)) => {
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     let n = b.share("len", pack.len(v)?)?;
-                    let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
-                    if packed_seq_runs(elems, e, pack, u).is_none() {
-                        for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
-                            let at = pack.get_const(b, v, j)?;
-                            let past = StagedVal::u64(j as u64).ge(n.clone())?;
-                            all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
-                            all = b.share("fits", all)?;
-                        }
+                    if packed_seq_runs(elems, e, pack, u).is_some() {
+                        return Ok(n.le(StagedVal::u64(elems.len() as u64))?);
                     }
-                    all
+                    let at = |b: &mut BlockBuilder<'_, '_>, j| pack.get(b, v, j);
+                    first_fit(b, elems, n, (e, u), &at)?
                 } else {
                     let n = b.share("len", v.clone().field(0)?)?;
-                    let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
-                    for (j, f) in elems.iter().enumerate() {
-                        let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
-                        let past = StagedVal::u64(j as u64).ge(n.clone())?;
-                        all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
-                        all = b.share("fits", all)?;
-                    }
-                    all
+                    let at = |_: &mut BlockBuilder<'_, '_>, j| v.clone().field(1)?.index(j);
+                    first_fit(b, elems, n, (e, u), &at)?
                 }
             }
             _ => return unmatched(),
@@ -171,6 +198,9 @@ impl Field {
         rep: &Rep,
         u: &Universes,
     ) -> LR<()> {
+        if self.leaves() == 0 {
+            return Ok(());
+        }
         let v = b.share("stored", v)?;
         match (self, rep) {
             (Field::Handle(l), Rep::Handle) => Ok(write(b, place.clone(), *l, v.cast(Int::U64)?)?),
@@ -277,7 +307,7 @@ impl Field {
                 if let Some(l) = len {
                     write(b, place.clone(), *l, n.clone())?;
                 }
-                for (j, f) in elems.iter().enumerate() {
+                for (j, f) in written(elems) {
                     let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                     carry(|k| {
                         b.if_else(
@@ -309,7 +339,7 @@ impl Field {
                         }
                         return Ok(());
                     }
-                    for (j, f) in elems.iter().enumerate() {
+                    for (j, f) in written(elems) {
                         if j >= pack.cap as usize {
                             f.clear(b, place)?;
                             continue;
@@ -331,7 +361,7 @@ impl Field {
                     if let Some(l) = len {
                         write(b, place.clone(), *l, n.clone())?;
                     }
-                    for (j, f) in elems.iter().enumerate() {
+                    for (j, f) in written(elems) {
                         let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                         carry(|k| {
                             b.if_else(

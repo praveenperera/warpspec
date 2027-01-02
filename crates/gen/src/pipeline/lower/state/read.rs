@@ -9,11 +9,11 @@ use super::super::mask;
 use super::super::rep::{Rep, Universes};
 use super::super::stop::LR;
 use super::super::walk::u64v;
-use super::Field;
 use super::coding::{
     Coding, Entry, Live, bit_words, expand_words, key_position, konst, named, places, unmatched,
 };
 use super::runs::packed_seq_runs;
+use super::{Field, WRITTEN_OUT};
 
 impl Field {
     /// The entry at the constant `key` of a function, record, tuple or sequence, with its
@@ -255,6 +255,19 @@ impl Field {
                         }
                     }
                     b.share("seq", pack.assemble_words(n, words)?)?
+                } else if let Some(elem) = elems.first()
+                    && elems.len() > WRITTEN_OUT
+                    && elem.leaves() == 0
+                {
+                    // every element is the one value its slot takes no bits for
+                    let seq = b.let_val("seq", rep.zero(u)?)?;
+                    b.assign(seq.place().field(0)?, n.clone())?;
+                    let x = elem.read(b, state, e, u)?;
+                    let x = b.share("elem", x)?;
+                    b.for_range_val("j", u64v(0), n, |b, j| {
+                        b.assign(seq.place().field(1)?.index(j)?, x)
+                    })?;
+                    seq.get()
                 } else {
                     let mut parts = Vec::with_capacity(spec.cap as usize);
                     for j in 0..spec.cap as usize {

@@ -23,6 +23,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
 - More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
 - Compiled models copy the variables an action leaves alone once per successor instead of one by one, and the JIT moves large values as bytes. Models with many variables or large sets generate less code and compile faster.
+- A sequence or set with room for many alike elements is checked and compared by loops, not by code for each slot.
 - The compiler knows how TLC holds a set chosen from a `SUBSET`, the elements `SelectSeq` keeps and the integers `Bitwise` operators give, so it no longer stops at membership tests and unions of them.
 - The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.

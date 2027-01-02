@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use coding::EnumValues;
 use plan::Fields;
 use runs::packed_seq_runs;
-use warpspec_lir::build::state::{Leaf, write};
+use warpspec_lir::build::state::Leaf;
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
@@ -37,6 +37,9 @@ use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
 pub use coding::{Entry, expand_mask};
 pub use plan::scalar_rep;
+
+/// The most alike positions whose code is written out one by one instead of in a loop
+const WRITTEN_OUT: usize = 8;
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
@@ -215,9 +218,13 @@ impl Field {
         }
     }
 
-    /// Writes zero bits into every leaf of this part of the state at `place`
+    /// Writes zero into the bits of this part of the state at `place`, one word at a time
     fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
-        self.each_leaf(&mut |l| write(b, place.clone(), l, StagedVal::u64(0)))
+        for (word, bits) in self.masks()? {
+            let word = place.clone().index(StagedVal::u64(word))?;
+            b.assign(word.clone(), word.get().bit_and(StagedVal::u64(!bits))?)?;
+        }
+        Ok(())
     }
 }
 
