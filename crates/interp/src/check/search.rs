@@ -379,17 +379,18 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     }
     E::finish(&s, &verdict).map_err(stop)?;
-    let unreduced = match s.unrecorded.take() {
-        Some(Unrecorded::Symmetry { plan, .. }) => Some(*plan),
-        Some(Unrecorded::Claimed(_)) => None,
+    let (unreduced, undecided) = match s.unrecorded.take() {
+        Some(Unrecorded::Symmetry { plan, why }) => (Some(*plan), Some(why)),
+        Some(Unrecorded::Claimed(_)) => (None, None),
         None => {
             let plan = (s.live.take().filter(Recorder::orbits)).map(|g| g.plan);
-            match prog.cycle_search {
+            let plan = match prog.cycle_search {
                 CycleSearch::Run => plan,
                 // the search passed the safety parts of the temporal PROPERTIES on one state of
                 // each orbit alone
                 CycleSearch::Skip => plan.filter(live::Plan::has_safety_part),
-            }
+            };
+            (plan, None)
         }
     };
     let stats = std::mem::take(&mut s.stats);
@@ -406,6 +407,17 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
                 (verdict, trace) = (violated, shown);
                 name_action(m, prog, &verdict, trace.as_ref());
                 ending = ending.map(|_| Ending::Prefix(path));
+            }
+            Unreduced::Raised(raised, path) => {
+                if let Some(why) = raised_beside(undecided, ending.is_some()) {
+                    return Err(Stop::Unsupported(format!(
+                        "under the SYMMETRY, the search over every state for the temporal \
+                         PROPERTIES met an error on a state the search by orbits did not stand \
+                         for, {why}"
+                    )));
+                }
+                name_action(m, prog, &raised, path.as_ref());
+                (verdict, trace) = (raised, path);
             }
         }
     }
@@ -446,6 +458,15 @@ fn name_action<'p>(m: &Machine<'p>, prog: &Program, verdict: &Verdict, trace: Op
             .diagnostic_actions
             .insert(action.name.clone(), Some(action.loc.location()));
     }
+}
+
+/// Why an error the search over every state raised leaves the check with no answer: TLC's search
+/// by orbits may have met it first, or what runs after the search reads its counts
+fn raised_beside(undecided: Option<String>, finalizes: bool) -> Option<String> {
+    if let Some(why) = undecided {
+        return Some(format!("and TLC's search by orbits is undecided: {why}"));
+    }
+    finalizes.then(|| "which a POSTCONDITION or an ALIAS would finalize".to_owned())
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

@@ -126,6 +126,7 @@ pub(super) fn invariant_overflow<'c>(
             | BfsExit::SafetyTemporalStop(_)
             | BfsExit::Lasso(_)
             | BfsExit::LassoStop(_)
+            | BfsExit::OrbitsRaised(_)
             | BfsExit::Paused(_),
         )
         | SearchExit::Dfid(DfidExit::Finished { .. })

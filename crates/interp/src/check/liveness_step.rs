@@ -48,12 +48,16 @@ pub(super) enum Unrecorded<'p> {
     Claimed(Box<Plan<'p>>),
 }
 
-/// A violation the search over every state found
+/// What the search over every state of a spec with a SYMMETRY found wrong with its temporal
+/// PROPERTIES
 pub(super) enum Unreduced {
     /// A cycle that violates the PROPERTY, and the states of its lasso
     Lasso(String, Lasso, LassoStates),
     /// A finite path that violates the safety part of one, with its verdict
     Prefix(Verdict, Option<Trace>, PrefixStates),
+    /// A temporal predicate raised on a state or step no orbit's state stood for, with the trace
+    /// to the state expanded
+    Raised(Verdict, Option<Trace>),
 }
 
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
@@ -127,6 +131,10 @@ pub(super) fn unreduced_liveness<'p>(
             })?;
             return Ok(Some(Unreduced::Prefix(violated, trace, path)));
         }
+        // the error is on a behavior of the spec, which a pass over the orbits only missed
+        v @ (Verdict::LivenessError { .. } | Verdict::InitTemporalError { .. }) => {
+            return Ok(Some(Unreduced::Raised(v, trace)));
+        }
         Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
         Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
         v @ (Verdict::NoNextAction
@@ -134,11 +142,9 @@ pub(super) fn unreduced_liveness<'p>(
         | Verdict::InvariantError { .. }
         | Verdict::Deadlock
         | Verdict::PropertyViolated { .. }
-        | Verdict::LivenessError { .. }
         | Verdict::Assumption { .. }
         | Verdict::LivenessViolated { .. }
         | Verdict::InitPropertyError { .. }
-        | Verdict::InitTemporalError { .. }
         | Verdict::ActionPropertyError { .. }
         | Verdict::TemporalError { .. }
         | Verdict::SpecError { .. }

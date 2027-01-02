@@ -1226,6 +1226,9 @@ pub enum BfsExit {
     Lasso(LassoExit),
     /// Infinite behavior (with lineage stop path)
     LassoStop(LassoStop),
+    /// A temporal atom raised on a state the SYMMETRY merges into another. TLC's search by orbits
+    /// may meet the error, or a failure before it, so the interpreter's own search gives the answer
+    OrbitsRaised(OrbitsRaised),
     /// Committed frontier
     Paused(Checkpoint),
 }
@@ -1688,6 +1691,17 @@ pub struct TemporalNextStop {
     /// The predicate and the step it raised on
     #[serde(deserialize_with = "object")]
     pub raised: RaisedStep,
+}
+
+/// A temporal predicate that raised on a reachable state the search by orbits did not keep
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrbitsRaised {
+    /// Temporal predicate that raised
+    #[serde(deserialize_with = "object")]
+    pub atom: Check,
+    /// Evaluation error
+    pub fault: Fault,
 }
 
 /// A finite bad behavior at a liveness check
