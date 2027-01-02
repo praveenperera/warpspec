@@ -606,7 +606,7 @@ mod tests {
                     assert_eq!(stats.states, 2);
                     assert_eq!(stats.edges, 2);
                 }
-                Outcome::Lasso { .. } => panic!("unexpected lasso"),
+                Outcome::Lasso { .. } | Outcome::Prefix { .. } => panic!("unexpected violation"),
                 Outcome::Full(stop) => panic!("unexpected capacity stop: {stop:?}"),
             }
         }
