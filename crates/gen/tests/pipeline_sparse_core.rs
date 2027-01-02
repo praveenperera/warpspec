@@ -10,7 +10,8 @@ use warpspec_gen::pipeline::core_ir::{
     verify_program,
 };
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, DeclineReason, EffectGrant, VarRepr, lower::LowerError,
+    CompileRequest, CompileTarget, DeclineReason, DeclineRule, EffectGrant, VarRepr,
+    lower::LowerError,
 };
 use warpspec_interp::{InvariantErrorAt, Limits, Options, Report, Stop, Verdict};
 use warpspec_lir::{
@@ -211,9 +212,7 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
     CoreProgram {
         vars: 1,
         init: Action::Disabled,
-        initial: Err(DeclineReason::UnsupportedFeature {
-            why: "no Init".into(),
-        }),
+        initial: Err(DeclineRule::MissingInit.into_reason()),
         next: vec![],
         invariants: vec![],
         live: None,

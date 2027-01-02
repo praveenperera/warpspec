@@ -1193,7 +1193,7 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some("cargo is unavailable to build the compiled runner".into()),
             },
-            Ok(Completion::Paused(_)) => Self {
+            Ok(Completion::Paused { .. }) => Self {
                 outcome: CompiledCompareOutcome::Paused,
                 answer: None,
                 detail: Some("compiled search paused at a checkpoint".into()),
