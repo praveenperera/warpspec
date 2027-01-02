@@ -14852,8 +14852,8 @@ mod runtime_builtins {
     }
 
     /// A model only whose Init calls TLCSet still writes the registers: the generator keeps it
-    /// off the GPU, the searches that would check it out of TLC's order, or resume it without
-    /// its registers, refuse it, and it runs on one worker, which the report says
+    /// off the GPU, the searches that would check it out of TLC's order refuse it, and it runs on
+    /// one worker, which the report says, also when it goes on from a checkpoint
     #[test]
     fn an_init_only_tlcset_still_marks_a_register_writer() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -14868,15 +14868,23 @@ mod runtime_builtins {
                 &["--dfid", "10"][..],
                 "TLC cannot access worker registers before the DFID worker starts",
             ),
-            (&["--recover", ck][..], "unsupported effect: "),
         ] {
             let (out, v) = check("RuntimeInitSet", &[&["--cpu"][..], extra].concat());
             assert_stopped(&format!("{extra:?}"), &out, &v, ("generation", want));
             assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
         }
 
-        for extra in [&[][..], &["--compact", "4096"]] {
-            let args = [&["--cpu", "--threads", "4"][..], extra].concat();
+        let (out, v) = check("RuntimeInitSet", &["--cpu", "--recover", ck]);
+        let absent = format!("--recover {ck}: no checkpoint here");
+        assert_stopped("--recover", &out, &v, ("fault", &absent));
+        let save = ["--cpu", "--checkpoint", ck, "--checkpoint-interval", "0"];
+        for extra in [
+            &["--cpu"][..],
+            &["--cpu", "--compact", "4096"],
+            &save,
+            &["--cpu", "--recover", ck],
+        ] {
+            let args = [extra, &["--threads", "4"]].concat();
             let (out, v) = check("RuntimeInitSet", &args);
             assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
             assert_eq!(counts(&v), (3, 3, 3), "{extra:?}: {v}");

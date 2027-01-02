@@ -233,6 +233,9 @@ mod init_order;
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
 
+#[path = "soundness_audit/saved_search.rs"]
+mod saved_search;
+
 #[path = "soundness_audit/storage_options.rs"]
 mod storage_options;
 

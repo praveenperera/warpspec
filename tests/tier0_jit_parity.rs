@@ -580,6 +580,7 @@ fn tier0_only_compiles_nothing_on_any_route() {
         &["--coverage"],
         &["--slots", "1024"],
         &["--max-temps", "5000"],
+        &["--checkpoint", saved.as_str()],
     ] {
         let (code, v) = warm("tier0-only", extra);
         assert_eq!(code, Some(0), "{extra:?}: {v}");
@@ -589,8 +590,7 @@ fn tier0_only_compiles_nothing_on_any_route() {
     }
     // only a compiled search has these, so nothing is left to run
     for extra in [
-        &["--checkpoint", saved.as_str()][..],
-        &["--spill", spill.as_str()],
+        &["--spill", spill.as_str()][..],
         &["--compact", "1024"],
         &["--frontier", "1024"],
         &["--build-only"],

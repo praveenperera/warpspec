@@ -124,7 +124,7 @@ A check with `--cpu-backend auto` (the default) also starts the interpreter as a
 
 Only a plain breadth-first check starts a probe. `--continue`, `--dfid`, `--simulate`, `--generate`, checkpoints, `--coverage`, `--dump-dot`, `--dump-states`, trace dumps, `--compact`, `--spill`, `--auto-ram`, `--frontier`, user-requested compile limits (`--max-temps N`, `--max-code-mb N`), `--cpu-backend jit` or `rustc`, and `--gpu` do not. `WARPSPEC_TIER0=off` turns the probe off.
 
-`WARPSPEC_TIER0_POLICY` selects the tier-0 coordination policy explicitly (`first-wins`, `tier0-only`, `compiled-only`, or `compare-both`) and rejects invalid values as usage errors. `first-wins` is the default race. `tier0-only` runs the interpreter directly without compiling, in every search mode, and stops where an option such as `--checkpoint` or `--spill` needs a compiled search or storage only it has. `compiled-only` runs the compiled pipeline without starting a probe. `compare-both` runs both the effect-free tier-0 probe and the compiled engine to completion without cancelling either early, records both outcomes in `tier0.compare`, and stops the check with a mismatch fault if they disagree on verdict, full-space counts, postconditions, or whether one engine answered while the other did not.
+`WARPSPEC_TIER0_POLICY` selects the tier-0 coordination policy explicitly (`first-wins`, `tier0-only`, `compiled-only`, or `compare-both`) and rejects invalid values as usage errors. `first-wins` is the default race. `tier0-only` runs the interpreter directly without compiling, in every search mode, and stops where an option such as `--spill` needs storage only a compiled search has. `compiled-only` runs the compiled pipeline without starting a probe. `compare-both` runs both the effect-free tier-0 probe and the compiled engine to completion without cancelling either early, records both outcomes in `tier0.compare`, and stops the check with a mismatch fault if they disagree on verdict, full-space counts, postconditions, or whether one engine answered while the other did not.
 
 `compare-both` compares two answers or stops. The options above that start no probe are usage errors under it, apart from `--cpu-backend jit` or `rustc` and `--gpu`, whose engine it compares with the interpreter. So are `--build-only` and `--gpu-report`. A check that only one engine can answer stops as unsupported: one that startup settles, one with no state variables, one whose TLC messages need the interpreter, and a temporal check under `WARPSPEC_LIVE_SPILL_RAM`. Where the compiler leaves the initial states to the interpreter, the comparison fails with `compiled_unanswered`. `tier0-only` also rejects `--gpu-report`.
 
@@ -169,7 +169,17 @@ The bytes are resident memory added after the interpreter takes over, shared by 
 
 A spec without variables has no search, so no storage option changes its answer. `--checkpoint` then saves nothing and a note says so.
 
-A temporal check with `--compact` needs a compiled search, because its graph needs the states that a compact table drops. `--compact` does not support `VIEW`. Checkpoints need a compiled search too.
+A temporal check with `--compact` needs a compiled search, because its graph needs the states that a compact table drops. `--compact` does not support `VIEW`.
+
+#### Checkpoints and the interpreter
+
+`--checkpoint` and `--recover` work in the interpreter too, including for a spec that prints or uses registers. A run that goes on from a checkpoint prints only what the earlier run had not, except what startup prints, and reaches the counts, verdict and trace of one that never stopped. Each engine goes on only from its own checkpoints: a forced backend refuses the other's.
+
+- When the compiler cannot go on from a checkpoint it saved, because of the spec (it declines it, or stops at a comparison or a value it does not handle), the interpreter starts again from `Init`. A note on stderr says so at that moment. What the earlier run printed is printed again. The checkpoint stays until the new search first saves over it, or for good where the compiler declined the spec before it searched.
+- When a run stops for room, at a full table, a full frontier or too little memory, its last checkpoint stays as it is. Use `--recover` with a larger limit to go on from it.
+- A checkpoint from the interpreter needs the same spec, modules, cfg, options that change the answer, and `warpspec` build. The number of workers may differ unless the spec reads it.
+- A check that draws at random, reads the clock or uses `TLCCache` cannot be saved, nor can a search that writes files, starts processes or reads the environment. It still gives its answer, and a note says that it saved nothing more.
+- A temporal check is never saved, because no checkpoint holds its state graph. It stops with exit 1. Add `--skip-liveness` to check safety.
 
 #### Spill files
 
@@ -351,7 +361,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--simulate`, `--generate` | Sample behaviors instead of exploring all states. Use `--num-traces N` (alias `--traces`, default 10000), `--depth N` (default 100, `-1` for no bound), `--seed N` and `--aril N` (default 0). With a seed, `--replay N` selects one behavior by its zero-based number. See [simulation and replay](#simulation-and-replay). |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states (at least 2), as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
-| `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects on a timer and on Ctrl-C or SIGTERM (exit 3). Use `--checkpoint-interval N` for a minimum of N seconds between saves (default 300, zero saves every level). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
+| `--checkpoint DIR`, `--recover DIR` | Save a CPU safety search on a timer and on Ctrl-C or SIGTERM (exit 3). Use `--checkpoint-interval N` for a minimum of N seconds between saves (default 300, zero saves every level). Resume with either CPU compiler, or in the interpreter if it saved the search ([details](#checkpoints-and-the-interpreter)). Keep the complete directory. |
 | `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level, or per expanded state when `--spill` is given too. Without `--compact`, a check of any PROPERTY ignores `--slots` |
 | `--fp128` | Keep both fingerprint words, including when the index spills. Incompatible with `--compact`, `--no-dense-bitmap`, `--simulate` and `--generate` |
 | `--no-dense-bitmap` | Use a narrow fingerprint table even when a bitmap can represent every packed state. Incompatible with `--compact` |
@@ -476,7 +486,7 @@ The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` an
 - TLC would print an initial state that failed to evaluate
 - it is combined with `-continue`, `-dfid`, `-simulate`, `-generate` or `-dump`, or with both `-difftrace` and an `ALIAS`
 
-For a compiled breadth-first safety search without runtime effects, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` with a positive interval to change the directory from `states`. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
+For a breadth-first safety search, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` with a positive interval to change the directory from `states`. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
 
 `-depth N` and `-aril N` apply only to `-simulate` and `-generate`. Both `-lncheck final` and `-lncheck seqfinal` check liveness at the end. WarpSpec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
 

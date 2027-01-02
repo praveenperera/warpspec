@@ -252,9 +252,6 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
     let answer = Answer::violated("Inv", (17, 17, 2), &trace).printing(&lines);
     for backend in EVERY_BACKEND {
         for with_ck in [false, true] {
-            if with_ck && backend == "interp" {
-                continue;
-            }
             let ck = dir.path().join(format!("ck-{backend}"));
             let _ = std::fs::remove_dir_all(&ck);
             let mut args = vec![
@@ -274,7 +271,7 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("{backend} checkpoint={with_ck}");
-            if forces_compiled(backend) || with_ck {
+            if forces_compiled(backend) {
                 assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
                 assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
             } else {
