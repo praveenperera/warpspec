@@ -7786,22 +7786,51 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ])
     };
     // TLC counts under interpreter, JIT, and automatic selection
-    for (spec, want) in [
-        ("SymSeqRec", (62, 131, 10)),
-        ("SymNested", (1648, 4074, 18)),
-        ("SymVariant", (16, 30, 6)),
-        ("SymAcross", (24, 93, 2)),
-        ("SymZeroWidth", (2, 3, 2)),
-        ("SymShapes", (131, 17031, 3)),
-        ("SymShapeSet", (131, 17031, 3)),
-        ("SymSingleton", (3, 5, 2)),
-        ("SymEmptySeq", (1, 4, 1)),
+    for (dir, spec, cfg, want) in [
+        ("specs/regress", "SymSeqRec", "SymSeqRec", (62, 131, 10)),
+        ("specs/regress", "SymNested", "SymNested", (1648, 4074, 18)),
+        ("specs/regress", "SymVariant", "SymVariant", (16, 30, 6)),
+        ("specs/regress", "SymAcross", "SymAcross", (24, 93, 2)),
+        ("specs/regress", "SymZeroWidth", "SymZeroWidth", (2, 3, 2)),
+        ("specs/regress", "SymShapes", "SymShapes", (131, 17031, 3)),
+        (
+            "specs/regress",
+            "SymShapeSet",
+            "SymShapeSet",
+            (131, 17031, 3),
+        ),
+        ("specs/regress", "SymSingleton", "SymSingleton", (3, 5, 2)),
+        ("specs/regress", "SymEmptySeq", "SymEmptySeq", (1, 4, 1)),
+        // sets that meet in no variable, then sets that do. Taking SymFactorCoupled's sets one
+        // after another would count 49 states
+        ("specs/regress", "SymFactor", "SymFactor", (280, 1961, 13)),
+        ("specs/regress", "SymFactor", "SymFactor3", (210, 1471, 13)),
+        (
+            "specs/regress",
+            "SymFactorCoupled",
+            "SymFactorCoupled",
+            (43, 159, 13),
+        ),
+        ("specs/regress", "SymMapBag", "SymMapBag", (9, 38, 6)),
+        (
+            "specs/sym/SimplifiedFastPaxos",
+            "Paxos",
+            "Paxos",
+            (1207, 13290, 22),
+        ),
+        ("specs/sym/Paxos", "MCVoting", "MCVoting", (77, 451, 11)),
+        (
+            "specs/sym/GermanProtocol",
+            "MCGermanData",
+            "MCGermanData",
+            (852, 2493, 19),
+        ),
     ] {
         for backend in ["interp", "jit", "auto"] {
             let o = run(&[
                 "check",
-                &format!("specs/regress/{spec}.tla"),
-                &format!("specs/regress/{spec}.cfg"),
+                &format!("{dir}/{spec}.tla"),
+                &format!("{dir}/{cfg}.cfg"),
                 "--cpu",
                 "--cpu-backend",
                 backend,
@@ -7815,15 +7844,15 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
                 assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
                 continue;
             }
-            assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
+            assert_eq!(o.status.code(), Some(0), "{cfg} {backend}: {v}");
             match backend {
-                "interp" | "jit" => assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}"),
+                "interp" | "jit" => assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}"),
                 _ => assert!(
                     matches!(v["cpu_backend"].as_str(), Some("interp" | "jit")),
-                    "{spec} {backend}: {v}"
+                    "{cfg} {backend}: {v}"
                 ),
             }
-            assert_eq!(counts(&v), want, "{spec} {backend}");
+            assert_eq!(counts(&v), want, "{cfg} {backend}");
         }
     }
 
