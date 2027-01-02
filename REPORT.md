@@ -1,4 +1,4 @@
-READY: 6b33e9a361bc9052a9854e5c7e36e3f4be28a29e
+READY: d5f75e05c5c941859678b3fa42f235671190f621
 Mode:       1 "permissionMode":"auto"
 
 This tip can be merged now. It closes four of the six rules, this branch's share of a fifth (R10), and one wrong answer that default checks gave.
@@ -64,13 +64,16 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 | `soundness_audit` filter `assigned` (17) | 16 pass; the 17th expected a stop that is an answer now |
 | The symmetry tests of `tests/check` | 5 pass |
 | `warpspec-gen` suites `finite_domains` (13), `perf_builtins` (3) | pass at an earlier commit. An earlier report called the first `pipeline_parity` by mistake |
-| `warpspec-gen` suite `pipeline_parity` | `sequences_pack_and_widen` expected a stop that is an answer now; expectation fixed with the `SortSeqRuntime` commit. The rest of the suite still runs |
+| `warpspec-gen` suite `pipeline_parity` | 52 pass; `sequences_pack_and_widen` expected a stop that is an answer now, its expectation is fixed and it passes |
+| `warpspec-gen` suite `pipeline_specialize` | 45 pass |
 | `soundness_audit` `isfiniteset_order` and `java_callbacks_in_a_witness` | pass |
 | `tests/file_reads` (4), `warpspec-sema --lib` (79), `warpspec-interp --lib`, `warpspec-gen --lib` (85) at this tip | pass |
-| `soundness_audit` `bag_order` (23) | running; its formulas agree with TLC one by one |
+| `soundness_audit` `bag_order` (23) | pass |
+| clippy, all targets of `warpspec-sema`, `warpspec-interp`, `warpspec-tlc-value`, `warpspec-gen`, `-D warnings` | pass at this tip |
+| A sweep of all 1759 configurations in `specs/`, `tests/specs/` and `crates/ptx/fixtures/` on forced `jit`, debug build, 15 s each | 435 stop or time out. v0.4.0 and the base now run on those |
 | `cargo fmt --check` | pass |
-| Running now | `tests/tlc`, `tests/schema` and `warpspec-gen --lib` at this tip, `soundness_audit` `isfiniteset_order` and `membership_eval`, four integration suites of `warpspec-gen`, `xtask` fuzz templates |
-| Not run yet | clippy, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, compile time and memory against the base |
+| Running now | `tests/schema`, the sweep above, `xtask` fuzz templates. `tests/tlc` passed its 25-minute limit at this branch's later commits with no failure in the 37 tests it reached; it runs again in parts |
+| Not run yet | clippy for the other crates and `xtask`, `check-arch`, `check-internal-ids`, the other `soundness_audit` modules the changes reach, compile time and memory against the base |
 
 ## For the merge
 
@@ -87,7 +90,7 @@ Compared: exit, generated, distinct, depth where TLC prints it, and trace, on `j
 
 - **Lost answers, next in work.** 23 formulas of `soundness_audit/evaluation_order.rs` that v0.4.0's forced `jit` answered and the base stops on, with accepted stops in the tests: `Cardinality(UNION {Nat})` and its neighbours (75), `BagUnion`, `RandomSubset`, `RandomSetOfSubsets`, `TLCModelValue`, `ToTrace` with wrong arguments (255 or 75) and `TLCSet(TRUE, 0)`. No other branch I could run answers them. Of 226 checked, none is a wrong answer.
 - The 32-bit `IsFiniteSet` cases: the first two are answered by `cloud/union-lazy-operands`. The patch at the end of this report, on top of that branch, answers the other two with and without `--tlc-ints`. `soundness_audit isfiniteset` passes with it.
-- `ToString` of a value whose text startup does not know (`ToString(x + 1000)`) still stops `jit`; v0.4.0 answered for scalars.
+- `ToString` of a value whose text startup does not know (`ToString(x + 1000)`) still stops `jit`; v0.4.0 answered for scalars. Written, under test.
 - Found beside these rules, v0.4.0 answered, `jit` stops: `m' \in {q \in U : P(q)}` with `U` a union of record sets (`cloud/known-sets` answers it when `U` is written in place), and `m' \in U` where `U` is a constant definition of such a union ("a constant definition whose set may repeat members", the shared-constants work). Both are common patterns.
 - Open items of R09: `Effects`, and a file path passed as an argument; `HalfBad` (TLC's ClassCastException for a non-integer field of a dyadic record); `LcpKinds` (`jit` stops on set order).
 - A variable no path assigns (`Next == (IF y > 1 THEN TRUE ELSE x' = 1) /\ y' = y`) still stops forced `jit`; TLC and v0.4.0 exit 75. Also named in the reports of `default-losses-b` and `graph-recording-c`. Not in this brief's rules.
