@@ -45,3 +45,12 @@ Counts are generated / distinct states. Time is wall time and memory the peak, w
 | `symmetry_factors_only_when_exact` | `symmetry_nested_values_and_liveness_match_tlc` in `tests/check.rs` now has SymFactor, SymFactor3, SymFactorCoupled, SymMapBag, SymNested, SymShapes, FastPaxos, MCVoting and MCGermanData with their counts on `interp`, `jit` and `auto`. MCKVSSafetyMedium is a case of `specs/bench/cases.toml` |
 | `a_closed_set_gives_its_generators`, `a_set_missing_a_product_is_refused` (gen, removed by the draft) | The group is now closed in `sema`: `a_group_is_its_closure_however_it_factors` and `a_member_is_a_bijection_of_its_domain` |
 
+## Checks (so far)
+| Check | Result |
+|---|---|
+| `soundness_audit symmetry_factors` | 16 passed |
+| `soundness_audit symmetry_s` (storage, sets, simulation) | 16 passed |
+| `soundness_audit view_symmetry` | 17 passed |
+| `tests/check.rs symmetr` | 5 passed |
+| Root, crate, clippy and architecture checks | running |
+| `xtask fuzz diff --template symmetry` | running |
