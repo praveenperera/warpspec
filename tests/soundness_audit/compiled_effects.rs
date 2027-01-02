@@ -23,6 +23,16 @@ struct Recorded {
     counts: (u64, u64, u64),
     trace: Vec<String>,
     prints: Vec<String>,
+    /// Its answer with -continue, where it has one worth a second run
+    continued: Option<Continued>,
+}
+
+/// What TLC answered with -continue, which also prints as it recovers each trace it goes on from
+#[derive(Deserialize)]
+struct Continued {
+    counts: (u64, u64, u64),
+    violated: bool,
+    prints: Vec<String>,
 }
 
 impl Recorded {
@@ -288,6 +298,48 @@ fn an_interrupted_search_prints_nothing() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success());
     assert!(!text.contains("step"), "{text}");
+}
+
+/// TLC goes on from a false invariant once it has printed the trace, and what it evaluates again
+/// to recover that trace prints between the search's own lines. It exits 0 where the check, which
+/// says so in its report, exits 12
+#[test]
+fn a_continued_search_prints_between_its_traces_as_tlc_does() {
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for (name, tlc) in recorded() {
+            let Some(continued) = tlc.continued else {
+                continue;
+            };
+            let args = ["--cpu-backend", backend, "--continue"];
+            let (code, v) = report(&mut tier0(&arguments(&files(&name), &args)));
+            let at = format!("{name} {args:?}: {v}");
+            assert_eq!(code, Some(if continued.violated { 12 } else { 0 }), "{at}");
+            assert_eq!(v["prints"], value!(continued.prints), "{at}");
+            let (distinct, generated, depth) = continued.counts;
+            let counts = ["distinct", "generated", "depth"].map(|k| v["stats"][k].as_u64());
+            assert_eq!(counts, [distinct, generated, depth].map(Some), "{at}");
+        }
+    }
+}
+
+/// Recovering a trace runs Next's writes again, so a continued search goes on from registers the
+/// compiled search never had. TLC 2026.12.27 -continue gives 13 generated and 8 distinct
+#[test]
+fn a_continued_trace_that_changes_a_register_needs_the_interpreter() {
+    let files = ["tla", "cfg"].map(|e| format!("specs/regress/RuntimeRegisterTrace.{e}"));
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let args = ["--cpu-backend", backend, "--continue"];
+        let (code, v) = report(&mut tier0(&arguments(&files, &args)));
+        if forced(backend) {
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+            assert!(v["violations"].is_null(), "{backend}: {v}");
+        } else {
+            assert_eq!(code, Some(12), "{backend}: {v}");
+            let counts = ["distinct", "generated"].map(|k| v["stats"][k].as_u64());
+            assert_eq!(counts, [Some(8), Some(13)], "{backend}: {v}");
+        }
+    }
 }
 
 /// Under -dfid TLC builds one action's successors, then checks each, before the next action has
