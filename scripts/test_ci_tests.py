@@ -679,6 +679,22 @@ class RustcComparison(unittest.TestCase):
                      for t in ci.part_targets(self.workspace, job["part"], job["shard"])})
                 self.assertEqual(os.environ.get(ci.TEST_RUSTC), "1")
 
+    def test_the_audit_runs_binaries_of_the_planned_commit_or_fails(self):
+        audit = self.workflows["soundness-audit.yml"]
+        blocks = re.split(r"^  ([\w-]+):$", audit.split("\njobs:\n")[1], flags=re.M)
+        jobs = dict(zip(blocks[1::2], blocks[2::2]))
+        self.assertIn('\n  WARPSPEC_CARGO_PROFILE: ci-test\n', audit)
+        # the plan refuses a commit whose ci_tests.py lacks this text
+        marker = re.search(r"grep -q '([^']+)' scripts/ci_tests\.py", jobs["plan"])[1]
+        self.assertIn(marker, (ci.ROOT / "scripts/ci_tests.py").read_text())
+        for job in ("build", "shards"):
+            self.assertIn("ref: ${{ needs.plan.outputs.sha }}", jobs[job])
+        self.assertIn("needs: [plan, build]", jobs["shards"])
+        self.assertIn("WARPSPEC_PREBUILT_MANIFEST=", jobs["shards"])
+        for job in jobs.keys() - {"inventory"}:
+            self.assertIn(f'test "${{{{ needs.{job}.result }}}}" = success', jobs["inventory"])
+        self.assertIn("needs: [plan, build, shards]", jobs["inventory"])
+
     def test_a_retry_of_chosen_audit_shards_leaves_the_comparison_out(self):
         self.assertEqual([j["name"] for j in ci.linux_matrix(soundness_only=True, ids="2,5")],
                          ["soundness_audit 2/18", "soundness_audit 5/18"])

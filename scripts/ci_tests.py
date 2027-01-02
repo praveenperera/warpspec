@@ -466,15 +466,12 @@ def linux_matrix(include_soundness=False, soundness_only=False, ids=""):
                               "cache": "cli", "save": False})
     if include_soundness or soundness_only:
         selected = audit_selection(ids)
-        saved_cli = not soundness_only
         for suite, n in RELEASE_ONLY_SHARDED.items():
             for k in range(1, n + 1):
                 if suite == "soundness_audit" and k not in selected:
                     continue
-                save = not saved_cli
-                saved_cli = True
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
-                              "cache": "cli", "save": save})
+                              "cache": "cli", "save": False})
     if soundness_only and not ids.strip():
         for part, n in RUSTC_SHARDS.items():
             for k in range(1, n + 1):
