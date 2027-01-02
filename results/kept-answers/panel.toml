@@ -6916,6 +6916,7 @@ cfg = "ActionConstraintIntOverflow"
 id = "ActionConstraintIntSafe"
 spec = "tests/specs/tlc/ConstraintIntSafe.tla"
 cfg = "ActionConstraintIntSafe"
+for_tlc = { spec = "results/kept-answers/specs/constraint-int/ConstraintIntForTlc.tla", cfg = "ActionConstraintIntForTlc" }
 
 [[case]]
 id = "ActionFirst"

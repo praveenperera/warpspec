@@ -7,7 +7,7 @@ use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::allowed::{Entry, Ground};
-use super::answer::{Answer, Aspect, Fallback, Limit, Part, Run};
+use super::answer::{Answer, Aspect, Failure as AnswerFailure, Fallback, Limit, Part, Run};
 use super::differences::{Differences, Known};
 use super::gpu::{GpuBackend, GpuGave, GpuSaid, Said, Was as GpuWas};
 use super::matrix::matrix;
@@ -763,6 +763,12 @@ fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, reviewed: Reviewe
         {
             Finding::Excused(Excuse::Allowed(entry.ground))
         }
+        Finding::Lost(Loss::NotTlcs(_))
+            if matches!(entry.ground, Ground::RebuildError { .. })
+                && gives_the_plain_failure(row, mode, run) =>
+        {
+            Finding::Excused(Excuse::Allowed(entry.ground))
+        }
         Finding::Kept | Finding::Excused(Excuse::Listed(_)) => Finding::Lost(Loss::StaleEntry),
         Finding::Lost(Loss::Stopped { .. }) | Finding::Excused(_) => {
             if holds(entry.ground, row, runs, mode, reviewed.differences) {
@@ -773,6 +779,21 @@ fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, reviewed: Reviewe
         }
         lost @ Finding::Lost(_) => lost,
     }
+}
+
+/// Whether the build has the failure of TLC's plain search and the counts of the search asked for,
+/// with a trace TLC replayed, where TLC ended that search with an error
+fn gives_the_plain_failure(row: &Row, mode: Mode, run: &Run) -> bool {
+    let (Tlc::Answered(plain), Tlc::Answered(asked), Run::Answered { answer, .. }) =
+        (&row.tlc.breadth, row.tlc.get(mode.search()), run)
+    else {
+        return false;
+    };
+    matches!(asked.failure, Some(AnswerFailure::Error { .. }))
+        && plain.failure.is_some()
+        && (answer.exit, &answer.failure) == (plain.exit, &plain.failure)
+        && answer.counts == asked.counts
+        && answer.replay == Replay::Legal
 }
 
 fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode, differences: &Differences) -> bool {
@@ -796,6 +817,7 @@ fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode, differences: &Diffe
             Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => false,
         },
         Ground::TlcBug { bug, .. } => row.case.tlc_bug(mode.search()) == Some(bug),
+        Ground::RebuildError { .. } => false,
         Ground::IntegerPolicy { .. } => {
             tlc.ended_at_32_bits() && matches!(row.was.get(mode), Was::Answered { .. })
         }
@@ -877,12 +899,17 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
             }
         }
         Run::Answered { answer: got, by } => {
-            if let Replay::Illegal(why) = &got.replay {
+            let is_shown = (differences.listed(&row.case.id, Part::Trace, mode))
+                .and_then(|entry| entry.shows.as_ref())
+                .is_some_and(|shows| *shows == got.trace);
+            if let Replay::Illegal(why) = &got.replay
+                && !is_shown
+            {
                 return Finding::Lost(Loss::IllegalTrace(why.clone()));
             }
             let tlc = row.tlc.get(mode.search());
             let was = row.was.get(mode);
-            let (differs, loss): (_, fn(Vec<Aspect>) -> Loss) = match reference {
+            let (mut differs, loss): (_, fn(Vec<Aspect>) -> Loss) = match reference {
                 Reference::Tlc(Tlc::Answered(known))
                     if shows_another_lasso(known, got) && !was.shows_behavior_of(known) =>
                 {
@@ -906,6 +933,11 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                 }
                 Reference::OnlyTlcsWrong(_) | Reference::None => (None, Loss::NotTlcs),
             };
+            if let Some(differs) = &mut differs
+                && is_shown
+            {
+                differs.retain(|aspect| *aspect != Aspect::IllegalTrace);
+            }
             let before = match was {
                 Was::Answered { answer, .. } => Some(&**answer),
                 Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => None,

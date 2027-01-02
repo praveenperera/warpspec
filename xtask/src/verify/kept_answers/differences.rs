@@ -23,7 +23,7 @@ pub(super) struct Differences(BTreeMap<(CaseId, Part), Difference>);
 #[derive(Debug)]
 pub(super) struct Difference {
     pub modes: BTreeSet<Mode>,
-    /// The only trace it stands for, where TLC cannot replay the model's
+    /// The only trace it stands for, where TLC cannot replay the model's or refuses it
     pub shows: Option<Vec<State>>,
     pub known: Known,
 }

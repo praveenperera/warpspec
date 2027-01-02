@@ -61,7 +61,8 @@ modes = [
   "auto_warm",
   "interp",
 ]
-reason = "TLC's cycle closes only under the VIEW, and its step back is none of the model's"
+reason = "TLC's cycle closes only under the VIEW, and its step back is none of the model's. Both traces start from an initial state that the CONSTRAINT leaves out"
+shows = [{ x = "0", y = "0" }, { x = "1", y = "1" }, { x = "0", y = "3" }, { x = "1", y = "4" }]
 documented = "Counterexamples TLC shows in part"
 
 [[difference]]

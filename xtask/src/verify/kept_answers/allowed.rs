@@ -149,6 +149,12 @@ pub(super) const ENTRIES: &[Entry] = &[
         },
     },
     Entry {
+        case: "BadView",
+        ground: Ground::RebuildError {
+            ways: &[Way::Continue],
+        },
+    },
+    Entry {
         case: "F22",
         ground: Ground::IntegerPolicy {
             stops: EVERY_WAY,
@@ -182,6 +188,9 @@ pub(super) enum Ground {
         stops: &'static [Way],
         passes: &'static [Way],
     },
+    /// TLC met its error only while it found the states of a trace again, which the search never
+    /// evaluates. The build gives the failure of TLC's plain search, with a trace TLC replayed
+    RebuildError { ways: &'static [Way] },
 }
 
 /// An edit of the module's text that changes TLC's exit code and not what the model means
@@ -200,9 +209,9 @@ impl Entry {
             Ground::JavaStringOrder { jit, .. } => {
                 mode.engine() == Engine::Jit && jit.contains(&mode.way())
             }
-            Ground::InitErrorTotals { ways } | Ground::TlcBug { ways, .. } => {
-                ways.contains(&mode.way())
-            }
+            Ground::InitErrorTotals { ways }
+            | Ground::TlcBug { ways, .. }
+            | Ground::RebuildError { ways } => ways.contains(&mode.way()),
             Ground::IntegerPolicy { stops, .. } => stops.contains(&mode.way()),
         };
         covered && case.to_string() == self.case
@@ -218,7 +227,8 @@ impl Entry {
             }
             Ground::InitErrorTotals { .. }
             | Ground::TlcBug { .. }
-            | Ground::IntegerPolicy { .. } => false,
+            | Ground::IntegerPolicy { .. }
+            | Ground::RebuildError { .. } => false,
         }
     }
 
@@ -228,7 +238,8 @@ impl Entry {
             Ground::IntegerPolicy { passes, .. } => passes.contains(&mode.way()),
             Ground::JavaStringOrder { .. }
             | Ground::InitErrorTotals { .. }
-            | Ground::TlcBug { .. } => false,
+            | Ground::TlcBug { .. }
+            | Ground::RebuildError { .. } => false,
         }
     }
 }
@@ -246,6 +257,10 @@ impl Ground {
                 "docs/tlc-compatibility.md",
                 "Stop without an answer because",
             ),
+            Self::RebuildError { .. } => (
+                "docs/tlc-compatibility.md",
+                "Under `-continue` TLC reports that error",
+            ),
             Self::IntegerPolicy { .. } => (
                 "docs/tlc-compatibility.md",
                 "A result outside this range stops the check without an answer",
@@ -261,6 +276,7 @@ impl fmt::Display for Ground {
             Self::InitErrorTotals { .. } => f.write_str("totals after an initial state's error"),
             Self::TlcBug { bug, .. } => write!(f, "TLC's {bug} bug"),
             Self::IntegerPolicy { .. } => f.write_str("the integer policy"),
+            Self::RebuildError { .. } => f.write_str("TLC's error while it rebuilds a trace"),
         }
     }
 }

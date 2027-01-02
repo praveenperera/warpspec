@@ -1017,6 +1017,89 @@ fn an_integer_policy_entry_allows_a_stop_and_a_bounded_pass_and_nothing_else() {
 }
 
 #[test]
+fn a_rebuild_error_is_passed_over_only_for_tlcs_plain_failure_with_a_trace_tlc_replays() {
+    let entry = Entry {
+        case: "Case",
+        ground: Ground::RebuildError {
+            ways: &[Way::Continue],
+        },
+    };
+    let mode = Mode::JitContinue;
+    let mut record = record();
+    let mut error = answer();
+    error["exit"] = 255.into();
+    error["failure"] = serde_json::json!({"error": {"invariant": null}});
+    error["trace"] = serde_json::json!([{"x": "0"}]);
+    error["back_to"] = serde_json::Value::Null;
+    case(&mut record).tlc.r#continue = Tlc::Answered(parsed(error));
+    let found = |record: &Record, given: serde_json::Value| -> Vec<Failure> {
+        judgement_with(record, &kept_but(record, mode, gave(given)), &[entry])
+            .failures
+            .into_iter()
+            .filter(|f| matches!(f, Failure::Mode { mode: of, .. } if *of == mode))
+            .collect()
+    };
+    let with = |part: &str, value: serde_json::Value| {
+        let mut given = answer();
+        given["replay"] = "legal".into();
+        given[part] = value;
+        given
+    };
+    assert_eq!(
+        found(&record, with("prints", answer()["prints"].clone())),
+        []
+    );
+    for (part, value) in [
+        ("replay", serde_json::json!("not_asked")),
+        ("replay", serde_json::json!({"illegal": "no step"})),
+        ("exit", 0.into()),
+        ("failure", serde_json::json!({"invariant": "Other"})),
+        (
+            "counts",
+            serde_json::json!({"generated": 9, "distinct": 9, "depth": 9}),
+        ),
+    ] {
+        assert!(
+            !found(&record, with(part, value.clone())).is_empty(),
+            "{part} {value}"
+        );
+    }
+    case(&mut record).tlc.r#continue = Tlc::Answered(parsed(with("exit", 11.into())));
+    assert!(!found(&record, with("replay", "legal".into())).is_empty());
+}
+
+#[test]
+fn a_trace_tlc_refuses_passes_only_as_the_states_its_entry_shows() {
+    let document = "## Why";
+    let listed = |states: &str| {
+        let text = format!(
+            "[[difference]]\ncase = \"Case\"\npart = \"trace\"\nmodes = [\"jit\"]\n\
+             reason = \"r\"\nshows = {states}\ndocumented = \"Why\"\n"
+        );
+        Differences::parse(&text, document).unwrap()
+    };
+    let record = record();
+    let mut given = answer();
+    given["trace"] = serde_json::json!([{"x": "7"}]);
+    given["replay"] = serde_json::json!({"illegal": "no step"});
+    let evidence = kept_but(&record, Mode::Jit, gave(given));
+    let refused = jit(Loss::IllegalTrace("no step".to_owned()));
+    assert_eq!(judged(&record, &evidence), refused);
+    let with = |differences: &Differences| {
+        let digests = record.digests().unwrap();
+        let reviewed = Reviewed {
+            stops: &[],
+            differences,
+            open: &OpenLosses::default(),
+        };
+        let scope = (Scope::Full, Shards::ALL);
+        judge(&record, &digests, scope, &commit('a'), &evidence, reviewed).failures
+    };
+    assert_eq!(with(&listed("[{ x = \"7\" }]")), []);
+    assert_eq!(with(&listed("[{ x = \"8\" }]")), refused);
+}
+
+#[test]
 fn every_entry_names_a_case_its_flip_and_a_documented_rule() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let panel = Panel::load(root).unwrap();

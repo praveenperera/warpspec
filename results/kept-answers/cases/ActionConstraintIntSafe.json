@@ -2,42 +2,86 @@
   "case": {
     "id": "ActionConstraintIntSafe",
     "spec": "tests/specs/tlc/ConstraintIntSafe.tla",
-    "cfg": "ActionConstraintIntSafe"
+    "cfg": "ActionConstraintIntSafe",
+    "for_tlc": {
+      "spec": "results/kept-answers/specs/constraint-int/ConstraintIntForTlc.tla",
+      "cfg": "ActionConstraintIntForTlc"
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
+    "ActionConstraintIntForTlc.cfg": "15cb4a3e0ee10e5234e897359f7f2770fa60fe060755b5cf7a60742ffd424d1d",
     "ActionConstraintIntSafe.cfg": "15cb4a3e0ee10e5234e897359f7f2770fa60fe060755b5cf7a60742ffd424d1d",
+    "ConstraintIntForTlc.tla": "4b61ead985bb87bda4ec964c595d692882b7e080d2fa6619104e05c37aaa83d9",
     "ConstraintIntSafe.tla": "3a4102bdf94c5039b7b407eb26f961dfc718ee12c111f153248d022b65db449b"
   },
   "tlc": {
     "breadth": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "continue": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "deepening": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "simulate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     },
     "generate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Overflow when computing 2147483647+1"
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
       }
     }
   },
@@ -68,7 +112,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "interp",
@@ -107,7 +154,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -140,7 +190,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -173,7 +226,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -206,7 +262,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -245,7 +304,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",

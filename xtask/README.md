@@ -717,6 +717,7 @@ while its ground does:
 | The order of Java's strings | Forced `jit` only | `interp` and plain `auto`, cold and warm, give TLC's answer. The entry names an edit that changes TLC's exit code. `auto` may then fall back to the interpreter |
 | Totals after an initial state's error | Every engine | v0.4.0's totals differ from TLC's |
 | A documented TLC bug | Every engine | `docs/tlc-compatibility.md` lists the case |
+| TLC's error while it rebuilds a trace | Every engine | TLC ended with an error, and the build gives the failure of TLC's plain search, with TLC's counts and a trace that TLC replayed |
 | The integer policy | Every engine | TLC ended at its 32-bit limit, and v0.4.0 gave an error there. The entry also names the ways that end at their own bound within 64 bits, which may find no violation. Any other answer still fails |
 
 An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose. An

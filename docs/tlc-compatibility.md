@@ -61,11 +61,11 @@ TLC always reports that `P` is violated (exit 12, 6 states generated, 3 distinct
 
 ## Counterexamples TLC shows in part
 
-TLC keeps a fingerprint for each state and finds the states again by evaluating `Init` and `Next`. In three cases the trace it prints is not the whole counterexample, or is none. WarpSpec has TLC's verdict, exit code and counts there, and shows a complete behavior of the model.
+TLC keeps a fingerprint for each state and finds the states again by evaluating `Init` and `Next`. In three cases the trace it prints is not the whole counterexample, or is none. WarpSpec has TLC's verdict, exit code and counts there, except under `-continue` as the first case says, and shows a complete behavior of the model.
 
-- **An error while TLC finds the states again.** With `VIEW 1 \div x`, `Init == x = 1` and `Next == x' = 0`, the invariant `x # 0` fails in the second state, which the `CONSTRAINT` `x # 0` leaves out. TLC computes its `VIEW` only to rebuild the trace, divides by zero and prints the first state alone. WarpSpec shows both states.
+- **An error while TLC finds the states again.** With `VIEW 1 \div x`, `Init == x = 1` and `Next == x' = 0`, the invariant `x # 0` fails in the second state, which the `CONSTRAINT` `x # 0` leaves out. TLC computes its `VIEW` only to rebuild the trace, divides by zero and prints the first state alone. WarpSpec shows both states. Under `-continue` TLC reports that error as a second failure and exits 255. WarpSpec exits 12, as both tools do without `-continue`, since the search itself evaluates no such `VIEW`.
 - **A step that depends on a register.** `Next` takes a step only where `TLCGet(0) = 2`, and an invariant set that register during the search. When TLC rebuilds the trace, the register has another value, so TLC does not find the last state and prints the trace without it. WarpSpec shows that state too.
-- **A cycle that closes only under the `VIEW`.** With `VIEW x`, TLC ends a cycle at a state with the same `x` as an earlier one, whatever the other variables are. The step back may be none of the model's. For `Init == x = 0 /\ n = 0` and `Next == x' = 1 - x /\ n' = (n + 1) % 4`, TLC prints the cycle (0, 0), (1, 1), though `Next` leads from (1, 1) to (0, 2). WarpSpec shows a cycle of four states, in which each step is one of `Next`.
+- **A cycle that closes only under the `VIEW`.** With `VIEW x`, TLC ends a cycle at a state with the same `x` as an earlier one, whatever the other variables are. The step back may be none of the model's. For `Init == x = 0 /\ n = 0` and `Next == x' = 1 - x /\ n' = (n + 1) % 4`, TLC prints the cycle (0, 0), (1, 1), though `Next` leads from (1, 1) to (0, 2). WarpSpec shows a cycle of four states, in which each step is one of `Next`. Where `Init` gives two states with one `VIEW` and the `CONSTRAINT` leaves out the first, both tools may still start the trace from that one.
 
 ## Several operators of one name
 
