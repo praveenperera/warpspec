@@ -17,7 +17,7 @@ use crate::finalize::{
 };
 use crate::list::List;
 use crate::live::{self, AtomFault, Expansion, Nodes, Plan, Recorder, WalkReplay};
-use crate::memory::BudgetedVec;
+use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::startup::ResolvedChecks;
 use crate::value::Value;
 
@@ -30,7 +30,7 @@ use crate::check::recovery::view::ViewReplay;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
-use crate::check::store::{Pool, Seen};
+use crate::check::store::{Pool, Seen, node_id};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
 use crate::check::witness::SearchTotals;
@@ -244,7 +244,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             return Ok(Expansion::Complete);
         };
         let level = self.nodes[from as usize].level;
-        let result = g.expanded_schedule(self.m, from, level, finished, &mut Revisit::new(self));
+        let unkept = match g.orbits() && !finished {
+            true => Unkept::Numbered(BudgetedTable::new()),
+            false => Unkept::Refused,
+        };
+        let mut revisit = Revisit::new(self, unkept);
+        let result = g.expanded_schedule(self.m, from, level, finished, &mut revisit);
         if finished
             && g.orbits()
             && let Ok(Expansion::SafetyHit { property, trace }) = &result
@@ -419,17 +424,54 @@ pub(super) enum SecondError {
 /// What TLC's liveness revisit of an expanded state runs again through the search: Next,
 /// action by action, then the CONSTRAINT, ACTION_CONSTRAINT and VIEW on each successor,
 /// adding nothing to the search's counts. An error there, which TLC raises from its liveness
-/// checker, is refused, as is a successor the search never kept, which the search's own
-/// expansion of the state would have kept
+/// checker, is refused
 struct Revisit<'s, 'm, 'p, E> {
     search: &'s Search<'m, 'p, E>,
     buf: Vec<Option<Value>>,
+    unkept: Unkept,
+}
+
+/// What a revisit makes of a successor the search never kept
+enum Unkept {
+    /// The search's own expansion of the state would have kept it
+    Refused,
+    /// A failure stopped the expansion that would have kept its orbit, so TLC's graph holds the
+    /// orbit alone. The keys of these orbits, numbered after the kept states
+    Numbered(BudgetedTable<(Value, u32)>),
 }
 
 impl<'s, 'm, 'p, E: Evidence> Revisit<'s, 'm, 'p, E> {
-    fn new(search: &'s Search<'m, 'p, E>) -> Self {
+    fn new(search: &'s Search<'m, 'p, E>, unkept: Unkept) -> Self {
         let buf = vec![None; search.prog.hir.vars.len()];
-        Revisit { search, buf }
+        Revisit {
+            search,
+            buf,
+            unkept,
+        }
+    }
+
+    /// The number of `t`, at depth `level`, whose orbit the search never kept
+    fn unkept(&mut self, t: &List<Value>, level: u64) -> R<u32> {
+        let Unkept::Numbered(orbits) = &mut self.unkept else {
+            return Err(Fault::unsupported(
+                "a successor TLC's liveness revisit generates that the search's expansion of \
+                 the same state never kept",
+            ));
+        };
+        let (key, _) = self.search.key_and_state(t, level)?;
+        let hash = key.hash64();
+        if let Some(&(_, id)) = orbits.find(hash, |(k, _)| *k == key) {
+            return Ok(id);
+        }
+        let id = node_id(self.search.nodes.len() + orbits.len())?;
+        orbits.reserve(
+            1,
+            |(k, _)| k.hash64(),
+            Some(&self.search.m.limits.memory),
+            || "orbits TLC's liveness step reaches".into(),
+        )?;
+        orbits.insert_unique(hash, (key, id), |(k, _)| k.hash64());
+        Ok(id)
     }
 }
 
@@ -495,10 +537,7 @@ impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
         }
         match search.kept_id(t, level)? {
             Some(id) => Ok(Some(id)),
-            None => Err(Fault::unsupported(
-                "a successor TLC's liveness revisit generates that the search's expansion of \
-                 the same state never kept",
-            )),
+            None => self.unkept(t, level).map(Some),
         }
     }
 }

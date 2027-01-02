@@ -926,3 +926,52 @@ Inv == ~(Cardinality(seen) = 3 /\ msg.type = "two" /\ msg.from = owner) /\ Cardi
         }
     }
 }
+
+/// TLC's liveness step on the state a search stopped at expands a merged state again, whose
+/// successors can lie in orbits the stopped expansion never reached, and whose atoms can differ
+/// from those of the state kept for its orbit (2026.11.28, `-workers 1 -fp 0`)
+#[test]
+fn a_stop_beside_orbits_only_tlc_s_step_reaches_is_the_answer() {
+    let raised = "[](n = 0 => [](IF n = 2 THEN 1 \\div (n - n) = 1 ELSE TRUE))";
+    let fair = " /\\ WF_vars(Next /\\ t' = b)";
+    for (name, fairness, inv, prop, want) in [
+        ("UnkeptInv", "", "n # 1", raised, (12, (2, 3, 2), 2)),
+        (
+            "UnkeptFair",
+            fair,
+            "n # 1",
+            "[](t = a => <>(s[b] = 1))",
+            (12, (2, 3, 2), 2),
+        ),
+        (
+            "UnkeptAtom",
+            "",
+            "n # 2",
+            "[](t = a => <>(t = b))",
+            (12, (4, 6, 3), 3),
+        ),
+    ] {
+        let text = format!(
+            r#"---- MODULE {name} ----
+EXTENDS Integers, TLC
+CONSTANTS a, b, P
+VARIABLES s, t, n
+vars == <<s, t, n>>
+Init == s = [p \in P |-> 0] /\ t \in P /\ n = 0
+Go(p) == s[p] = 0 /\ t = p /\ s' = [s EXCEPT ![p] = 1] /\ UNCHANGED t
+Pass(p) == t' = p /\ UNCHANGED s
+Next == n < 5 /\ n' = n + 1 /\ \E p \in P : Go(p) \/ Pass(p)
+Spec == Init /\ [][Next]_vars{fairness}
+Perms == Permutations(P)
+Inv == {inv}
+Prop == {prop}
+====
+"#
+        );
+        let cfg = "SPECIFICATION Spec\nSYMMETRY Perms\nINVARIANT Inv\nPROPERTY Prop\nCONSTANTS\na = a\nb = b\nP = {a, b}\n";
+        for v in stopped_under_symmetry(name, &text, cfg, want) {
+            assert_eq!(v["violation"]["property"], "Inv", "{name}: {v}");
+            assert!(v["also_violated"].is_null(), "{name}: {v}");
+        }
+    }
+}
