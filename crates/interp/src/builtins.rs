@@ -128,6 +128,7 @@ impl<'p> Machine<'p> {
                     self.receiver(&args[0], &a, env, cx),
                     self.receiver(&args[1], &b, env, cx),
                 ];
+                let b = self.tested_here(&args[1], b, env, cx)?;
                 self.subseteq(&a, &b, sources).map(Value::Bool)
             }
             BuiltinId::Subset => subset_of(ev(0)?),

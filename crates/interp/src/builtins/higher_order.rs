@@ -7,7 +7,7 @@ use warpspec_tlc_value::tlc_enumerable;
 use super::arg_error;
 use super::operators::JavaSignature;
 use crate::error::{Fault, R, WalkFault};
-use crate::eval::{Closure, Ctx, Env, Machine, Members, apply};
+use crate::eval::{Closure, Ctx, Env, Machine, Members, Unions, apply};
 use crate::value::{self, Budget, Lazy, Value};
 
 impl<'p> Machine<'p> {
@@ -271,7 +271,7 @@ impl<'p> Machine<'p> {
             )));
         }
         refuse_unlisted(set, name)?;
-        Members::walk_in(set, budget, false, Some(self)).map_err(WalkFault::into_fault)
+        Members::walk_in(set, budget, Unions::Kept, Some(self)).map_err(WalkFault::into_fault)
     }
 }
 
