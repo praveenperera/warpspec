@@ -9,9 +9,9 @@ Mode: 1 "permissionMode":"auto"
 
 **Replaces `72747061`:** there `package-check`, which CI runs, `package-smoke` and `publish` refused the unpublished `warpspec-reference`. `a2413b17` leaves it out of a release by name; any other crate marked unpublished still stops one.
 
-**Checks at this commit:** `cargo fmt`, `check-arch`, `check-internal-ids`, `package-check`, `package-smoke` (36 distinct, 85 generated, depth 9 on the JIT, as TLC), clippy `-D warnings` for the workspace and `xtask`, and all 528 unit tests of `xtask`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 54 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules. One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
+**Checks at this commit:** `cargo fmt`, `check-arch`, `check-internal-ids`, `package-check`, `package-smoke` (36 distinct, 85 generated, depth 9 on the JIT, as TLC), clippy `-D warnings` for the workspace and `xtask`, and all 528 unit tests of `xtask`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 59 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules. One test fails, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and it fails in the same way on the unchanged base: see "Fail here".
 
-**Still missing:** the other 8 selected audit modules, 40 of 40 further modules that start the program themselves, and the corpus tests. These runs are going on. No known defect of this branch is open.
+**Still missing:** see "Left open" below. No known defect of this branch is open.
 
 **For whoever merges:**
 - A test from another branch that starts `warpspec` itself with `rustc` fails loudly after the merge with "`--cpu-backend rustc` was removed in 0.5.0". It is never a silently weaker check. Route it: `.cpu_backend_env(backend)` for `.env("WARPSPEC_CPU_BACKEND", backend)`, `.cpu_backend_arg(backend)` or `.args_on(args)` for `--cpu-backend` (trait `SelectCpu` in `tests/support/harness.rs`), or `harness::program(backend)` in place of `env!("CARGO_BIN_EXE_warpspec")`. `harness::warpspec` already routes.
@@ -84,6 +84,11 @@ Mode: 1 "permissionMode":"auto"
 | `soundness_audit.symmetry_storage` | a2413b173 | 7 passed, 0 failed, 0 ignored | 510s |
 | `soundness_audit.symmetry_liveness` | a2413b173 | 7 passed, 0 failed, 0 ignored | 577s |
 | `soundness_audit.tier0_race` | a2413b173 | 3 passed, 0 failed, 0 ignored | 0s |
+| `soundness_audit.tableau_constants` | a2413b173 | 5 passed, 0 failed, 0 ignored | 923s |
+| `soundness_audit.tlc_seed` | a2413b173 | 3 passed, 0 failed, 0 ignored | 42s |
+| `soundness_audit.tier0_values` | a2413b173 | 15 passed, 0 failed, 0 ignored | 1068s |
+| `soundness_audit.temporal_shape` | a2413b173 | 22 passed, 0 failed, 0 ignored | 1172s |
+| `soundness_audit.tlcget_keys` | a2413b173 | 4 passed, 0 failed, 0 ignored | 558s |
 <!--/run-->
 
 ## Commits (base `7e32ce302792ae7a87953215552dada455f66dd8`)
