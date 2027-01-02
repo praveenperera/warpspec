@@ -104,7 +104,7 @@ Tests that a filter leaves out show as `filtered out`. Those need no GPU, and CI
 
 No workflow runs a test that needs the CUDA driver, NVRTC or `ptxas`. Those tests are ignored, and each fails where what it needs is missing. Run them on Linux with an NVIDIA GPU of the Volta generation or later and the CUDA toolkit, from a clean checkout of the candidate.
 
-The first block needs the toolkit but no GPU. It also builds the tests of the second block.
+The first block needs the toolkit and 10 GB of free memory but no GPU. It also builds the tests of the second block.
 
 ```bash
 set -eo pipefail

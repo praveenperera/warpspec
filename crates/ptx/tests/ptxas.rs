@@ -137,8 +137,8 @@ fn assemble_probe(
     Ok(())
 }
 
-/// Most assemblers one test runs at a time, each of which may hold a gigabyte
-const ASSEMBLERS: usize = 4;
+/// Most assemblers one test runs at a time, each of which holds 2.5 GB for the search of TraceValues
+const ASSEMBLERS: usize = 3;
 
 /// The errors `assemble` gives for the `models` on every arch in [`ARCHS`], in their order
 fn failures<T: Sync>(
