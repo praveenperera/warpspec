@@ -1,43 +1,69 @@
 WORKING
 Mode: 1 "permissionMode":"auto"
 
-**State of this session.** It continues at `a7e7521cc365cc9c701142d07110c6a2f575c694`. No `GREEN` commit yet.
-
-- The clone, the toolchain (rustc 1.100.1), TLC built from tlaplus `faafd1753ce5`, the CommunityModules jar, the v0.4.0 binary and the corpus at `286420be1` work. This push shows that pushing works. 60 GB of disk are free. `cargo check --locked -p warpspec --tests` took 80 s.
-- Later message (from the coordinator): `cloud/union-lazy-operands` merges before this branch. Once its report has a `GREEN: <sha>` line, I merge that commit here, express its comparisons through `Compared`, and rerun the 92 rows and its tests. My own green commit will stand here as `GREEN: <sha>`. Its report has no such line yet.
-- Order now: the 92 rows on the head, then the remaining steps below.
-
-Everything below is the earlier session's report, not yet checked again.
-
 # One rule for comparing any two values
 
-This is for a session that has the brief and nothing else from me. The code is on `cloud/jit-comparisons` at the commit above. It is pushed, builds, and the working tree was clean: no uncommitted work exists. The design is in `DESIGN.md` beside this file. The work is **not** finished; the remaining steps are in order below.
+Plain commits on `cloud/jit-comparisons`, no merges and no rewritten history. The design is in `DESIGN.md`.
+
+## Messages from the root
+
+- **Merging.** I merge nothing. The earlier plan, to merge `cloud/union-lazy-operands` here, is dropped.
+- **L96 (`Cardinality(UNION {{<<n>>}, {[a |-> n]}, {{n}}}) = 3`, the KindMixedSet case): answered.** Exit 75, 1 generated, 1 distinct, depth 1, as TLC and v0.4.0, on `jit`, `--compact`, `--spill`, `interp` and the default. `a7e7521cc`, which you merged, already answers it on `jit`. If the merged tree stops there, the stop comes from the merge. 17 neighbours are right in the same five modes: other orders, two of the three members, `\cup` and a written set in place of `UNION`, one level deeper in a tuple, a record, a set and a function, tests by `\in`, `\E` and `#`, and an error two states later. They are `a_union_of_unlike_members_fails_where_tlc_sorts_it` in `tests/soundness_audit/unlike_values.rs`.
+
+## What these commits close
+
+| Commit | What it does |
+|---|---|
+| `aa21cc52` | **wrong answer before**: a VIEW such as `{FALSE, 1}` passed on `jit`. TLC sorts the whole successor, also what a VIEW leaves out, and then the whole VIEW. A variable left unchanged is not sorted again |
+| `d6a39ecf` | TLC asks whether a product, a set of records or of functions is empty before it sorts a factor. `{} = ({FALSE, x} \X {})` and 44 neighbours stopped |
+| `4ba63489` | `{[z EXCEPT !.q = 1] : z \in x}` for a set `x` in the state, a common form, stopped (`x_ExH`, `xi_*`, `xj_*`). Also a key of another kind than the function's |
+| `5305ddd5` | the interpreter accepts a compiled stop at a successor TLC cannot sort. Runs ended with "admission mismatch" |
+| `c5b89a34` | the interpreter finds an empty range before it sorts the domain |
+| `cf6b25fc` | `SymOtherType` was expected to stop. It answers as TLC and v0.4.0 do, 13/3 depth 2 |
+| `9cf90a33` | the refusal of a handle order under VIEW has its typed reason again (`SymmetryViewOmitted` failed before) |
+| `a70b9d78` | clippy: wildcard arms and two more lints left by earlier commits of this branch |
+| `f848f101`, `c32ec047`, `c0133463` | tests: the v0.4.0 assertions of `fingerprint.rs` are back, and the new module `unlike_values` |
 
 ## Where it stands
 
-Of the 92 rows (the 91 of the brief, with the configurations of `MapClash` counted apart), rows that match TLC in exit, generated, distinct, depth, trace and printed lines:
+Rows that match TLC in exit, generated, distinct, depth, trace and printed lines, of the 92 (the 91 of the brief, the configurations of `MapClash` counted apart), measured on the code of `f848f101` (only tests changed since):
 
-| Engine | Start | Now |
-|---|---|---|
-| forced `jit`, also with `--compact` and `--spill` | 0 | 88 |
-| default with `--compact`, `--spill` or `--checkpoint` | not measured | 88 |
-| `interp`, default, `--slots` | not measured | 92 |
+| Engine | Right |
+|---|---|
+| forced `jit`, alone and with `--compact` and `--spill` | 88 |
+| `interp`, default, `--slots` | 92 |
 
-These numbers are from the build of `77115257d`. The four commits after it have **not** had the 92 rows run again on them. A rerun was going when I stopped; it had done the neighbours only.
-
-Rows that stop on `jit`:
-
-| Row | TLC | v0.4.0 forced `jit` | Why |
+| Row that stops on `jit` | TLC | v0.4.0 `jit` | Why |
 |---|---|---|---|
 | `inline/OutputA`, `inline/OutputB` | 75 1/1 | 0 2/1 (wrong) | compiled prints, which another branch owns |
 | `inline/SubOrder` | 0 2/1 | 75 (wrong) | the order of the keys decides, see "TLC's answer changes" |
 | `inline/FilterOrder` | 0 2/1 | stopped | same |
 
-`inline/SubMembers`, red in CI, is answered on `jit`: 0, 2/1.
+About 700 neighbours of my own on `jit` and `interp`: no wrong answer.
 
-`EWD998Chan`: v0.4.0's forced `jit` gets past compiling. A model of the same shape (below, "Specs") gives 2206 generated, 540 distinct, depth 13 in TLC, in v0.4.0 and now. With N = 3 TLC and forced `jit` give 155390/23596, also with `--compact 4096`; v0.4.0 had not finished after 110 s, the debug build here takes about 12 s. The full corpus configuration was not run to its end.
+## Losses still open
 
-## Commits, oldest first
+v0.4.0's forced `jit` gives TLC's whole answer and the branch stops. The default answers all of them.
+
+1. A VIEW with a set of two kinds built at run time: `<<{FALSE, x}, x>>`, `{FALSE, x}`, `{{FALSE, 1}}` beside a state value, `{FALSE} \cup {x}` (`Wb0`, `Wc0`, `Wf0`, `Wj0`).
+2. `EXCEPT` with a key of another kind, or an unknown one, on members of several shapes: `ea_MkkA`, `ea_MkkS`, `ea_MkkT`, `eb_IwIvk1`, `eb_IwIvkA`, `eb_TeRck1`, `eb_LeRck1`, `ec_Lzk1`, `ec_LzkA`, `ed2_Lzk1`, `ed2_LzkA`.
+3. Two products of one size whose members do not compare: `<<{x,2} \X {"a","b"}>> # <<{x,2,3,4} \X {5}>>` (`c_LazyKey`, `c_LazyProdN`, `c_LazyProdS`).
+4. `~IsInjective(20 :> x @@ 10 :> TRUE @@ 30 :> 1)` (`g_InjOrdD`), where the order of the keys decides.
+
+`interp`, and so the default, stops on `m_SrcC`, `m_SrcD`, `m_SrcK` and `m_SrcO` (a set TLC holds sorted or not by its history; v0.4.0's counts differ from TLC's there).
+
+## Checks
+
+On the code of `f848f101`: `cargo fmt --all -- --check`, clippy `-D warnings` for the workspace, `check-arch` and `check-internal-ids` pass. gen `--lib` (45), `pipeline_specialize` (84) and `symmetry` (10) pass; the last had all its tests pass just before the commit. Running: `unlike_values`, `fingerprint`, the other gen targets.
+
+Clippy for `xtask` fails at `xtask/src/sentinel.rs:518`, which this branch does not touch: rustc 1.100.1 wants a type for the closure argument `pass`. I left it.
+
+## Next, in order
+
+The losses above, then root `check`, the filtered `soundness_audit` modules, compile time and memory against `7e32ce302`, and the documentation and changelog.
+
+
+## Commits of the earlier session, oldest first
 
 The branch started at `7e32ce302`.
 
@@ -56,16 +82,6 @@ The branch started at `7e32ce302`.
 | `31034e81a`, `77115257d` | tests of the value, intern, tlc-value and cranelift crates; `IMPORT_HASH` is now `0x83ae_dbfe_5a1f_ee65` |
 | `b6fca9a35` | a second `EXCEPT` update at a field of a record held whole; `SelectSeq`/`SubSeq` without a known bound build their result in the arena (`Room` in `specialize/value/access.rs`) |
 | `bff592d49`, `a7e7521cc` | `crates/gen/tests` expect the answers that came back |
-
-## Losses still open
-
-v0.4.0's forced `jit` gives TLC's whole answer to these neighbours and the branch stops. All of them stop at the start of the branch too (measured at `b8077ce37`, an ancestor of `7e32ce302`).
-
-1. `c_LazyKey`, `c_LazyProdN`, `c_LazyProdS` (appendix): `<<{x,2} \X {"a","b"}>> # <<{x,2,3,4} \X {5}>>` is 0 in TLC. The two sets have the same size and members that do not compare. I suspected class 2, as listing one side first may change TLC's answer. No TLC run shows that yet, so treat them as losses to fix.
-2. `g_InjOrdD`: `~IsInjective(20 :> x @@ 10 :> TRUE @@ 30 :> 1)` is 75 in TLC and v0.4.0. With the last two swapped TLC gives 0. See "TLC's answer changes".
-3. **Outside the comparison rule**: updating a record taken from a set in the state. `x = {[t |-> "a", q |-> 0]}` with `x' = {[z EXCEPT !.q = 1] : z \in x}` stops ("a set map without a returning body"), and so does `\E z \in x : x' = {[z EXCEPT !.q = 1]}`. Rows `x_ExH`, `xi_*`, `xj_A` to `xj_E`. It is a common way to write specs. Cause: `except_at` in `crates/gen/src/pipeline/specialize/value/update.rs` declines with "EXCEPT on a possibly unconverted lazy function", since `func_kind_at` gives no kind for a variable bound over a set in the state (`fallback_func_kind` in `analysis/forms/kinds.rs`); the trap then hides the message. I had not found why the settled forms do not say `Record` there, nor checked in TLC's source whether a member of a stored set can still be an unbuilt function.
-
-Same exit in v0.4.0, but other counts than TLC, so not answered correctly there: `b_StFun`, `b_StGuard`, `b_StNest`, `b_StNext`, `b_StRec`, `b_StSet2R`, `b_StSym` (TLC 75 2/1, v0.4.0 75 1/1). Exit 75 without counts in v0.4.0's report: `fs_FsB`, `t_DfD`, `u_MeG` (TLC 75 1/1). Whether these three count as losses is not decided.
 
 ## TLC's answer changes with a meaningless edit
 
@@ -106,44 +122,9 @@ Each pair was run in TLC. Each stops on `jit`; `interp` and the default answer. 
 | `members_are_found_among_values_that_do_not_all_compare` | back in `crates/intern/tests/semantics.rs`, with TLC's answers |
 | `sets_whose_neighbours_do_not_compare_survive_a_checkpoint` | back in `crates/intern/tests/checkpoint_symmetry.rs`; its difference `{a_1,z,1} \ {z}` is refused, see decisions |
 | `comparisons_whose_order_tlc_keeps_apart_stop_the_run` | now `comparisons_of_unlike_keys` in `crates/gen/tests/maps.rs`, with the missing `MapSortShapesMixed` case; `MapTypedKeysOther` and `MapTupleSourceSet` now answer |
-| `constant_view_deep_normalize_and_fingerprint_match_tlc` | **not looked at.** `tests/soundness_audit/fingerprint.rs`: forced `jit` must answer a constant VIEW of a mixed set again, passes and exit 75 |
+| `constant_view_deep_normalize_and_fingerprint_match_tlc` | back in `tests/soundness_audit/fingerprint.rs`: forced `jit` and `rustc` answer every constant VIEW again, passes and exit 75 |
 
 Other tests renamed or replaced: `a_collection_of_members_that_do_not_all_compare_is_declined` (intern) by the first test above and the new `typed_model_values_are_found_beside_an_untyped_one`; `collections_whose_members_do_not_all_compare_are_declined` is `sets_tlc_cannot_sort_are_admitted_as_written` (tlc-value); `receiver_dependent_pairs_answer_where_no_class_changes_the_answer` (tlc-value) and `a_set_of_two_values_is_sorted_exactly_when_they_compare` (value) are new names; `interval_replacements_and_typed_model_mismatches_still_decline` is `..._fail_in_init` (gen). Deleted: the `lower/rep` unit test `canonical_declines_incomparable_values_without_a_total_order`, whose refusal is gone. I have not named a test that protects it now: do so, or add one.
-
-## Checks
-
-| Check | Result |
-|---|---|
-| `cargo test -p warpspec-value -p warpspec-intern -p warpspec-tlc-value` | passed before `95580b0a4`, which changes tlc-value; not run since |
-| `cargo test -p warpspec-cranelift` | passed but for two: the import hash pin (corrected, not rerun) and `compile_fail` `a_probe_cannot_reach_a_verdict`, where rustc 1.100.1 words its message differently (file untouched) |
-| `cargo test -p warpspec-lir` | passed but for 9 in `diff_fuzz`: clang's ASan runtime is not on this machine |
-| gen `checkpoint_coordination`, `context_matrix`, `corpus_coverage`, `let_provenance` | passed after their expectations were corrected |
-| gen `maps` | 18 of 20 passed in the full run; the other two, corrected since, pass on their own |
-| gen `perf_cdot_mccrdt` | 3 failed (`errors_follow_operand_order`, `no_intermediate_skips_the_right_action`, `partial_successor_and_primed_reads`) with the memory stop above; rerun alone |
-| gen `pipeline_analysis` | **`a_compiled_answer_is_tlcs_or_none` failed**, message lost as I stopped the run; `no_wrong_hint_gives_a_wrong_answer` and the rest of the file unfinished |
-| gen, before `b6fca9a35`: `analysis_models`, `finite_domains`, `hostile_text`, `io_replay`, `jit_perf_parity`, `layout_register_forms`, the other `perf_*`, `pipeline_actions` | passed |
-| gen, never run: `pipeline_application`, `_e2e`, `_entries`, `_init`, `_layout`, `_liveness`, `_maps`, `_parity`, `_placement`, `_sparse_core`, `_specialize`, `_values`, `set_builtins`, `set_vectors`, `stack_budget`, `step_parity_planted_faults`, `symmetry` | not run |
-| interp: lib, `application_order`, `baseline_*`, `eval_parity`, `finalize*`, `grants`, `instance_cfg_bindings`, `lazy_filter_effects` | passed before `95580b0a4` |
-| interp `community` | 1 failure for lack of `corpus/examples`; not rerun with it |
-| interp: `manifest`, `mem_evidence`, `parallel_search`, `parity`, `perf*`, `review`, `scoped_corpus`, `selectors`, `sim_conform_level`, `snapshot`, `startup*`, `temporal_schedule`, `view_symmetry_order` | not run |
-| `warpspec-ptx`, root suites (`check` above all), every `soundness_audit` module, clippy (workspace and `xtask`), `check-arch`, `check-internal-ids` | not run |
-| `cargo fmt --all` | applied before each commit; `-- --check` not run as such |
-| compile time and peak memory on corpus models | not measured |
-| neighbours on `jit`, `interp`, `compact`, `spill`, at the latest code | 185 all right, 64 stop on `jit`, `interp` right on all 64; 80 of the appendix not rerun on the latest code |
-
-## Remaining steps, in order
-
-1. Rerun the 92 rows in all nine modes of the harness, then the appendix rows marked "not rerun".
-2. Run gen `pipeline_analysis` alone, explain `a_compiled_answer_is_tlcs_or_none`, then `perf_cdot_mccrdt` and the gen targets never run. Where one expects a stop that now answers, put v0.4.0's expectation back after checking TLC.
-3. `constant_view_deep_normalize_and_fingerprint_match_tlc`.
-4. Root `check` suite: `independent_evaluations_do_not_share_normalization` and `prints_require_all_values_to_format_before_emitting_a_line` (it uses `Decline::MixedSet`). For `SubOrder` and `FilterOrder` allow a stop or TLC's answer, not only a stop.
-5. `soundness_audit` with filters: at least `value_order`, `maps`, `sorted_domains`, `interval_set_rep`, `view_symmetry_cmp`, `widths`, `fingerprint`, `lazy_set_ops`, `op_error_class`. `value_order` has helpers that expect declines, so expect changes there.
-6. The open losses 1 and 2 above, then 3.
-7. New regression tests in `soundness_audit` on every CPU backend. Planned: one module with a table of appendix rows (init, next, invariant, TLC's answer) through `check_every_run` and `assert_answer`. It has to cover typed model values in registers, `UNION`, `SUBSET`, function key sorts (`u_MeE`, `fs_FsA`, `t_DfN`), a second `EXCEPT` field (`x_ExA`), `SelectSeq` in the arena (`u2_EuC`) and the EWD998Chan shape. None of this is written. Show each failing without its fix: a build of `b8077ce37` stopped on `x_ExA`, `x_ExB`, `x_ExC`, `x_ExD`, `x_ExJ`.
-8. Compare compile time and peak memory with the start of the branch on corpus models.
-9. Consider whether the interpreter's `crates/tlc-value/src/val/compare.rs` and `is_injective` in `stdlib.rs` can use the rule of `order.rs`; the brief asks for one rule in compiled and interpreted code, and today they are two.
-10. Documentation: module docs at the top of `canon/order.rs`, `canon.rs`, `ops.rs`, `crates/value/src/lib.rs`; `docs/architecture.md` (sections on comparing and sorting values); `docs/tlc-compatibility.md` for what stays refused; `CHANGELOG.md`; `DESIGN.md` does not mention `injective` and names `Sorting::Sorted` `Succeeds`.
-11. The last checks of the brief, and what `results/release-inventory.json` needs (not looked at; not edited).
 
 ## Messages after the brief
 
