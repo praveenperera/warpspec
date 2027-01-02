@@ -1064,6 +1064,11 @@ impl CoreBuilder {
         &self.sites
     }
 
+    /// The recorded fault site `id`
+    pub fn fault_site(&self, id: FaultSiteId) -> &FaultSite {
+        &self.sites[usize::try_from(id.0).expect("site index fits usize")]
+    }
+
     /// Where the builder stands, to take back what a trial walk writes from here
     pub fn mark(&self) -> Mark {
         Mark {

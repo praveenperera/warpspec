@@ -132,6 +132,10 @@ impl<'a> Spec<'a> {
                         (Collect::Filter, _) => return Ok(Trial::Proof(Rows::Runtime)),
                         (Collect::Map, _) => kept.push(v),
                     },
+                    // the code shared between the rows may not know what one row alone does
+                    Err(Stop::Fails(site)) if s.b.fault_site(site).traps() => {
+                        return Ok(Trial::Proof(Rows::Runtime));
+                    }
                     Err(Stop::Fails(_)) => {
                         let failing = Some(row);
                         return Ok(Trial::Folded(Rows::Known { kept, failing }));

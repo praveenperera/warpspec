@@ -56,7 +56,7 @@ impl<'a> Spec<'a> {
             return unsupported("a conditional error inside TLCEval");
         }
         if let Err(Halt::Fails(Fails::Raise(id))) = &result {
-            let site = &self.b.sites()[usize::try_from(id.0).expect("site index fits usize")];
+            let site = self.b.fault_site(*id);
             if wraps(site) {
                 return self.fail(FaultCause::EvalError, site.label.clone(), site.expr);
             }

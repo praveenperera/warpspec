@@ -481,4 +481,18 @@ case_tests! {
         flags: &[],
         want: Want::Passed(2500, 5000, 1),
     },
+    next_filter_known_only_row_by_row => Case {
+        init: "x = 0 /\\ y = 3",
+        next: "y = 3 /\\ y' = 4 /\\ x' \\in {i \\in 1..5000 : 2 ^ (i % 5) > 3}",
+        inv: "TRUE",
+        flags: &[],
+        want: Want::Passed(3001, 3001, 2),
+    },
+    next_map_known_only_row_by_row => Case {
+        init: "x = 0 /\\ y = 3",
+        next: "y = 3 /\\ y' = 4 /\\ x' \\in {IF i ^ 2 > 50 THEN i ELSE 0 : i \\in 1..5000}",
+        inv: "TRUE",
+        flags: &[],
+        want: Want::Passed(4995, 4995, 2),
+    },
 }

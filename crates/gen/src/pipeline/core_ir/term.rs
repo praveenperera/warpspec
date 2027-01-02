@@ -48,6 +48,11 @@ pub enum SiteCause {
 }
 
 impl FaultSite {
+    /// Whether a run stops here for want of TLC's answer, not because TLC raises an error
+    pub(crate) fn traps(&self) -> bool {
+        matches!(self.cause, SiteCause::Trap { .. })
+    }
+
     /// The fault a run reports for a stop here: a trap carries its typed [`TrapReason`], which
     /// no report takes for an error of the model
     pub fn fault(&self) -> FaultKind {
