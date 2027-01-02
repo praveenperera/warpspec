@@ -760,6 +760,70 @@ impl<'a> Tr<'a, '_> {
         }
     }
 
+    /// Evaluates `e` into the new local at `m`, which `e` cannot name. Each part is stored before
+    /// the next is evaluated: the register allocator's time grows with the square of the
+    /// scalars live at once, and a literal can have thousands
+    fn init(&mut self, m: Mem, t: &Ty, e: &'a Expr) -> R<()> {
+        match (&e.kind, t) {
+            (ExprKind::Array(parts), Ty::Array(elem, n)) if parts.len() as u64 == *n => {
+                let (stride, _) = size_align(elem)?;
+                for (k, part) in (0..).zip(parts) {
+                    self.init(m.at(u64::from(stride) * k)?, elem, part)?;
+                }
+                Ok(())
+            }
+            (ExprKind::Tuple(parts), Ty::Tuple(ts)) if parts.len() == ts.len() => {
+                for (j, (t, part)) in ts.iter().zip(parts).enumerate() {
+                    self.init(m.at(u64::from(field_offset(ts, j)?))?, t, part)?;
+                }
+                Ok(())
+            }
+            (
+                ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::Index(..) | ExprKind::Field(..),
+                Ty::Array(..) | Ty::Tuple(_),
+            ) => match self.expr_src(e)? {
+                Some(Src::Loc(Loc::Mem(from))) => self.copy(m, from, t),
+                Some(src) => {
+                    let v = self.read_src(src, &e.ty)?;
+                    self.store(m, t, v)
+                }
+                None => {
+                    let v = self.eval(e)?;
+                    self.store(m, t, v)
+                }
+            },
+            _ => {
+                let v = self.eval(e)?;
+                self.store(m, t, v)
+            }
+        }
+    }
+
+    /// Copies a `t` between two places that do not overlap, one scalar at a time
+    fn copy(&mut self, to: Mem, from: Mem, t: &Ty) -> R<()> {
+        match t {
+            Ty::Array(elem, n) => {
+                let (stride, _) = size_align(elem)?;
+                for k in 0..*n {
+                    let at = u64::from(stride) * k;
+                    self.copy(to.at(at)?, from.at(at)?, elem)?;
+                }
+                Ok(())
+            }
+            Ty::Tuple(ts) => {
+                for (j, t) in ts.iter().enumerate() {
+                    let at = u64::from(field_offset(ts, j)?);
+                    self.copy(to.at(at)?, from.at(at)?, t)?;
+                }
+                Ok(())
+            }
+            Ty::Bool | Ty::Int(_) | Ty::Unit => {
+                let v = self.load(from, t)?;
+                self.store(to, t, v)
+            }
+        }
+    }
+
     /// A constant's read-only data, `off` bytes in
     fn const_mem(&mut self, name: &str, off: u64) -> R<Mem> {
         let gv = match self.gvs.get(name) {
@@ -841,10 +905,14 @@ impl<'a> Tr<'a, '_> {
     fn stmt(&mut self, s: &'a Stmt) -> R<()> {
         match s {
             Stmt::Let { local, init } => {
-                let v = self.eval(init)?;
                 let t = self.local_ty(*local)?;
-                let loc = self.new_local(*local, t)?;
-                self.write(&loc, t, v)?;
+                match self.new_local(*local, t)? {
+                    Loc::Mem(m) => self.init(m, t, init)?,
+                    loc @ Loc::Vars(_) => {
+                        let v = self.eval(init)?;
+                        self.write(&loc, t, v)?;
+                    }
+                }
             }
             Stmt::LetRef {
                 local,
