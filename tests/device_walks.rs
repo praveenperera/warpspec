@@ -14,6 +14,8 @@ mod device;
 mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -982,7 +984,7 @@ fn on_gpu(case: &Case<'_>) -> Result<DeviceExit, DeviceStop> {
         case.request.clone(),
         Default::default(),
         &Default::default(),
-        None::<&warpspec_cuda::CacheDir>,
+        toolchain::installed(None::<&warpspec_cuda::CacheDir>),
     )
 }
 

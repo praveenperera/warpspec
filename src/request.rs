@@ -2,7 +2,7 @@
 pub(crate) mod dumps;
 mod limits;
 use crate::dispatch::tier0::RacePolicy;
-use crate::{pcal, upgrade};
+use crate::{nvrtc, pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 pub(crate) use limits::tlc_options;
 use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
@@ -66,6 +66,7 @@ pub(crate) struct Cuda {
     pub compiler: Option<CudaBackend>,
     /// The device `--gpu-device` names, numbered as the driver numbers them
     pub device: Option<u16>,
+    pub install: nvrtc::Policy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,6 +200,12 @@ fn cuda_backend(env: &impl Fn(&str) -> Option<OsString>) -> Result<Option<CudaBa
     }
 }
 
+/// Whether `WARPSPEC_INSTALL_NVRTC` allows the download `--install-nvrtc` does
+fn installs_nvrtc(env: &impl Fn(&str) -> Option<OsString>) -> Result<bool, String> {
+    Ok(read_utf8_trimmed(env, "WARPSPEC_INSTALL_NVRTC")?
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")))
+}
+
 pub(crate) fn env_cache_limit(
     env: &impl Fn(&str) -> Option<OsString>,
     key: &str,
@@ -271,6 +278,9 @@ pub(crate) struct Check {
     /// CUDA device index [default: 0]
     #[arg(long, value_name = "N", value_parser = parse_gpu_device, conflicts_with = "cpu")]
     gpu_device: Option<u16>,
+    /// Download NVIDIA's NVRTC into the cache without asking when an NVIDIA check needs it
+    #[arg(long, conflicts_with = "cpu")]
+    install_nvrtc: bool,
     /// CPU worker threads, or `auto` for one per core [default: auto]
     #[arg(long, value_name = "N|auto", value_parser = parse_threads)]
     threads: Option<NonZeroU32>,
@@ -742,23 +752,24 @@ impl Check {
             json,
             dfid: self.dfid.is_some(),
         };
-        let cuda = |compiler| Cuda {
-            compiler,
-            device: self.gpu_device,
+        let cuda = || -> Result<Cuda, UsageError> {
+            Ok(Cuda {
+                compiler: cuda_backend(&env).map_err(err)?,
+                device: self.gpu_device,
+                install: nvrtc::Policy::of(
+                    self.install_nvrtc || installs_nvrtc(&env).map_err(err)?,
+                    !self.json && !self.quiet,
+                ),
+            })
         };
         let backend = if self.gpu {
-            Backend::Gpu {
-                cuda: cuda(cuda_backend(&env).map_err(err)?),
-            }
+            Backend::Gpu { cuda: cuda()? }
         } else {
             let cpu = cpu_backend(self.cpu_backend, &env).map_err(err)?;
             if self.cpu {
                 Backend::Cpu(cpu)
             } else {
-                Backend::Automatic {
-                    cpu,
-                    cuda: cuda(cuda_backend(&env).map_err(err)?),
-                }
+                Backend::Automatic { cpu, cuda: cuda()? }
             }
         };
         let mode = if let Some(depth) = self.dfid {
@@ -862,10 +873,6 @@ impl Check {
 
 #[derive(Args, Default)]
 pub(crate) struct Features {
-    /// Download NVIDIA NVRTC into the cache without prompting if needed
-    // hidden because preflight refuses it
-    #[arg(long, hide = true, conflicts_with = "cpu")]
-    pub install_nvrtc: bool,
     /// Key the visited set on 128-bit fingerprints instead of 64-bit ones
     #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap", "random_walk"])]
     pub fp128: bool,
@@ -914,6 +921,7 @@ pub(crate) struct Features {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::Consent;
 
     fn try_request(args: &[&str], vars: &[(&str, OsString)]) -> Result<Request, UsageError> {
         let cli = Cli::try_parse_from(
@@ -1104,6 +1112,44 @@ mod tests {
         );
     }
 
+    /// `--install-nvrtc` is for checks that may run on a GPU, and only a command line that talks
+    /// to a person ever asks for the download
+    #[test]
+    fn install_nvrtc_is_for_gpu_checks() {
+        let err = Cli::try_parse_from(["warpspec", "check", "S.tla", "--install-nvrtc", "--cpu"])
+            .err()
+            .expect("a usage error");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let install = |args: &[&str], env: Option<&str>| {
+            let vars = env.map(|v| ("WARPSPEC_INSTALL_NVRTC", OsString::from(v)));
+            match try_request(args, vars.as_slice()).unwrap().backend {
+                Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda.install,
+                Backend::Cpu(_) => panic!("{args:?} picked the CPU"),
+            }
+        };
+        for (args, env, consent, announce) in [
+            (&["--install-nvrtc"][..], None, Consent::Granted, true),
+            (&["--gpu", "--install-nvrtc"], None, Consent::Granted, true),
+            (
+                &["--install-nvrtc", "--json"],
+                None,
+                Consent::Granted,
+                false,
+            ),
+            (&[], None, Consent::Ask, true),
+            (&["--gpu"], None, Consent::Ask, true),
+            (&["--json"], None, Consent::Refused, false),
+            (&["--quiet"], None, Consent::Refused, false),
+            (&["--json"], Some("1"), Consent::Granted, false),
+            (&[], Some(" Yes "), Consent::Granted, true),
+            (&["--json"], Some("0"), Consent::Refused, false),
+            (&[], Some("0"), Consent::Ask, true),
+        ] {
+            let policy = nvrtc::Policy { consent, announce };
+            assert_eq!(install(args, env), policy, "{args:?} {env:?}");
+        }
+    }
+
     /// `--gpu-device` takes a CUDA device number and goes with `--gpu` but not with `--cpu`
     #[test]
     fn gpu_device_parses_a_device_number() {
@@ -1147,7 +1193,10 @@ mod tests {
             blank.backend,
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: Cuda::default()
+                cuda: Cuda {
+                    install: nvrtc::Policy::of(false, true),
+                    ..Cuda::default()
+                },
             }
         );
         assert_eq!(blank.effects.cache, Cache::default());
@@ -1170,7 +1219,8 @@ mod tests {
                 cpu: Cpu::Rustc,
                 cuda: Cuda {
                     compiler: Some(CudaBackend::Ptx),
-                    device: None,
+                    install: nvrtc::Policy::of(false, true),
+                    ..Cuda::default()
                 },
             }
         );

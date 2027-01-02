@@ -3,6 +3,8 @@
 
 #[path = "cuda_matrix/initial.rs"]
 pub mod fixture;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 use fixture::{
     compile, device,
     device::{CudaCompiler, DeviceRequest, cuda},
@@ -81,7 +83,8 @@ fn build_only(backend: CudaCompiler) {
     let mut opts = options(&model);
     // starting a search would fail before allocating any buffers
     opts.frontier = 0;
-    let build = || cuda::build(&request, &model, &opts, Some(&cache)).unwrap();
+    let build =
+        || cuda::build(&request, &model, &opts, &toolchain::installed(Some(&cache))).unwrap();
     let cold = build();
     let dev = device();
     assert_eq!(cold.arch(), dev.arch());

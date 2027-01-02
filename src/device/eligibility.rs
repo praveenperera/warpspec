@@ -1,14 +1,15 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
+    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DispatchPlan, Engine, Fallback, MayInterpret, Path,
     deadline_from_gpu, execute, interpret, tier0,
 };
 use crate::{
+    cache::Installs,
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, SearchOptions, WalkDecline,
-        cpu_blocker, run_package,
+        cpu_blocker, cuda::Toolchain, run_package,
     },
-    report,
+    nvrtc, report,
     request::{Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
@@ -440,22 +441,46 @@ fn on_device(
 ) -> Result<ExitClaim, Refusal> {
     probe_device(cuda).map_err(Refusal::Declined)?;
     starts(output);
-    let target = target(cuda);
-    let index = cuda.device.unwrap_or(0).into();
     let started = Instant::now();
-    let session = match target {
-        Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
-        Backend::Metal => None,
+    let live = request.liveness;
+    let run = |target| {
+        let session = match target {
+            Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
+            Backend::Metal => None,
+        };
+        let toolchain = Toolchain {
+            nvrtc: &|device| nvrtc::find(&nvrtc_installs(cache)?, device, cuda.install),
+            cache: session,
+        };
+        run_package(
+            (target, cuda.device.unwrap_or(0).into()),
+            package,
+            request.clone(),
+            constraints.clone(),
+            options,
+            toolchain,
+        )
     };
-    let mut exit = run_package(
-        (target, index),
-        package,
-        request,
-        constraints,
-        options,
-        session,
-    )
-    .map_err(|stop| match stop {
+    let backend = target(cuda);
+    let (backend, ran, instead_of_ptx) = match run(backend) {
+        Err(DeviceStop::Load(why)) => match NvrtcRemedy::of(cuda, backend, live) {
+            NvrtcRemedy::Compiles => {
+                let backend = Backend::Cuda(CudaCompiler::Nvrtc);
+                let ran = run(backend).map_err(|stop| refused_by_both(&why, stop));
+                (backend, ran, Some(why))
+            }
+            NvrtcRemedy::TurnedOff => {
+                let hint = "unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc) so the check can \
+                            compile with NVRTC";
+                let why = Blocker::new(Kind::KernelCompile, why, hint)
+                    .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND");
+                return Err(Refusal::Declined(why));
+            }
+            NvrtcRemedy::None => (backend, Err(DeviceStop::Load(why)), None),
+        },
+        ran => (backend, ran, None),
+    };
+    let mut exit = ran.map_err(|stop| match stop {
         DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
         stop => classify_device_stop(stop),
     })?;
@@ -467,8 +492,83 @@ fn on_device(
             "GPU search returned a claim without a device name".into(),
         ));
     };
-    output.ran(Path::Device(target, name, exit.search.take()), started);
+    let search = exit.search.take();
+    output.ran(
+        Path::Device(DeviceRun {
+            backend,
+            name,
+            search,
+            instead_of_ptx,
+        }),
+        started,
+    );
     Ok(exit.into_claim())
+}
+
+/// The cache's NVRTC installs, which `--no-cache` does not turn off
+fn nvrtc_installs(cache: Option<&crate::cache::Store>) -> Result<Installs, Box<Blocker>> {
+    match cache {
+        Some(store) => Ok(store.nvrtc_installs()),
+        None => crate::cache::root(None)
+            .map(Installs::under)
+            .map_err(|e| Box::new(cpu_blocker(Kind::Device, e))),
+    }
+}
+
+/// What NVRTC could do about kernels `backend` did not load
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvrtcRemedy {
+    /// It compiles the model instead
+    Compiles,
+    /// It would if `WARPSPEC_CUDA_BACKEND` did not name direct PTX
+    TurnedOff,
+    /// Nothing: it or Metal failed already, or the model needs the liveness pass, which has
+    /// direct PTX's kernels alone
+    None,
+}
+
+impl NvrtcRemedy {
+    fn of(cuda: Cuda, backend: Backend, live: bool) -> Self {
+        match (backend, cuda.compiler) {
+            (Backend::Metal | Backend::Cuda(CudaCompiler::Nvrtc), _) => Self::None,
+            (Backend::Cuda(CudaCompiler::DirectPtx), _) if live => Self::None,
+            (Backend::Cuda(CudaCompiler::DirectPtx), None) => Self::Compiles,
+            (Backend::Cuda(CudaCompiler::DirectPtx), Some(_)) => Self::TurnedOff,
+        }
+    }
+}
+
+/// `stop`, which ended the NVRTC run a model took for want of direct PTX kernels, with why it
+/// had none
+fn refused_by_both(ptx: &str, stop: DeviceStop) -> DeviceStop {
+    let both = |why: &dyn std::fmt::Display| {
+        format!(
+            "the direct PTX backend cannot run this model ({ptx}), and neither can NVRTC: {why}"
+        )
+    };
+    match stop {
+        DeviceStop::Load(why) => DeviceStop::Load(both(&why)),
+        DeviceStop::Nvrtc(mut blocker) => {
+            blocker.reason = both(&blocker.reason);
+            DeviceStop::Nvrtc(blocker)
+        }
+        DeviceStop::Lowering(mut blocker) => {
+            blocker.reason = both(&blocker.reason);
+            DeviceStop::Lowering(blocker)
+        }
+        // these end a run NVRTC's kernels started, or one no compiler could have started
+        stop @ (DeviceStop::Options(_)
+        | DeviceStop::Device(_)
+        | DeviceStop::Memory(_)
+        | DeviceStop::Driver(_)
+        | DeviceStop::Metadata(_)
+        | DeviceStop::Request(_)
+        | DeviceStop::InitView
+        | DeviceStop::Evidence(_)
+        | DeviceStop::Walk(_)
+        | DeviceStop::Liveness(_)
+        | DeviceStop::Claim(_)) => stop,
+    }
 }
 
 /// The temporal PROPERTY that keeps random walks off the GPU, if any: the liveness pass checks the
@@ -940,6 +1040,54 @@ mod tests {
             pick(0, 0).unwrap_err().subject.unwrap().name,
             "CUDA_VISIBLE_DEVICES"
         );
+    }
+
+    /// Only a search the default backend's direct PTX cannot build turns to NVRTC by itself
+    #[test]
+    fn only_the_default_cuda_backend_turns_to_nvrtc() {
+        let ptx = Backend::Cuda(CudaCompiler::DirectPtx);
+        let nvrtc = Backend::Cuda(CudaCompiler::Nvrtc);
+        for (named, backend, live, remedy) in [
+            (None, ptx, false, NvrtcRemedy::Compiles),
+            (None, ptx, true, NvrtcRemedy::None),
+            (Some(CudaBackend::Ptx), ptx, false, NvrtcRemedy::TurnedOff),
+            (Some(CudaBackend::Ptx), ptx, true, NvrtcRemedy::None),
+            (Some(CudaBackend::Nvrtc), nvrtc, false, NvrtcRemedy::None),
+            (None, Backend::Metal, false, NvrtcRemedy::None),
+        ] {
+            let cuda = Cuda {
+                compiler: named,
+                ..Cuda::default()
+            };
+            assert_eq!(NvrtcRemedy::of(cuda, backend, live), remedy, "{named:?}");
+        }
+    }
+
+    /// A model neither compiler takes is refused with both reasons, and with how to get the
+    /// NVRTC it lacks
+    #[test]
+    fn a_model_neither_cuda_compiler_takes_names_both_reasons() {
+        let missing = Blocker::new(Kind::Device, "no NVRTC", "pass --install-nvrtc")
+            .about(SubjectKind::Flag, "--install-nvrtc");
+        let stop = refused_by_both("too wide", DeviceStop::Nvrtc(Box::new(missing)));
+        let Refusal::Declined(why) = classify_device_stop(stop) else {
+            panic!("a missing NVRTC declines the check")
+        };
+        assert_eq!(why.kind, Kind::Device);
+        assert_eq!(
+            why.reason,
+            "the direct PTX backend cannot run this model (too wide), and neither can NVRTC: \
+             no NVRTC"
+        );
+        assert_eq!(why.hint, "pass --install-nvrtc");
+        assert_eq!(why.subject.unwrap().name, "--install-nvrtc");
+
+        let refused = refused_by_both("too wide", DeviceStop::Load("no 128 bits".into()));
+        let Refusal::Declined(why) = classify_device_stop(refused) else {
+            panic!("a refused model declines the check")
+        };
+        assert_eq!(why.kind, Kind::KernelCompile);
+        assert!(why.reason.contains("too wide") && why.reason.ends_with("no 128 bits"));
     }
 
     /// A driver that sees no GPU is told apart from one that fails

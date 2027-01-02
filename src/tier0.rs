@@ -1392,7 +1392,7 @@ mod tests {
             cpu: Cpu::Auto,
             cuda: Cuda {
                 compiler: Some(CudaBackend::Ptx),
-                device: None,
+                ..Cuda::default()
             },
         };
         assert_eq!(plan(automatic, &[]), racing);

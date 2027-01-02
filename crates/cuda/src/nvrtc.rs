@@ -39,6 +39,8 @@ pub enum NvrtcError {
         /// The directories looked in that held none of NVRTC's file names
         searched: Vec<PathBuf>,
     },
+    /// The library `WARPSPEC_NVRTC` names is not a usable NVRTC
+    Override { path: PathBuf, why: String },
     /// The library lacks an entry point
     Symbol(String),
     /// An NVRTC call failed outside compilation
@@ -67,6 +69,11 @@ impl fmt::Display for NvrtcError {
                 }
                 Ok(())
             }
+            Self::Override { path, why } => write!(
+                f,
+                "WARPSPEC_NVRTC={} does not load as NVRTC, CUDA's runtime compiler: {why}",
+                path.display()
+            ),
             Self::Symbol(s) => write!(f, "the NVRTC library has no {s}"),
             Self::Call { call, status } => write!(f, "{call}: {status}"),
             Self::Compile { log } => write!(f, "NVRTC could not compile the model:\n{log}"),
@@ -130,7 +137,7 @@ pub struct Loaded {
 /// The first of `candidates` that loads with its builtins and compiles for compute
 /// capability `capability` (such as 120 for sm_120), else the first that loads at all, with
 /// `fits` false. A candidate at a path that does not exist is noted once per directory, and
-/// skipped without loading, except an override, whose failure is the error
+/// skipped without loading, except an override, whose failure is [`NvrtcError::Override`]
 pub fn load_first(
     candidates: impl IntoIterator<Item = Candidate>,
     capability: Option<u32>,
@@ -150,6 +157,9 @@ pub fn load_first(
         }
         let nvrtc = match Nvrtc::open(&path, source) {
             Ok(n) => n,
+            Err(why) if source == Source::Override => {
+                return Err(NvrtcError::Override { path, why });
+            }
             Err(why) => {
                 tried.push(format!("{} ({}): {why}", path.display(), source.name()));
                 continue;
@@ -175,6 +185,15 @@ pub fn load_first(
         Some(nvrtc) => Ok(Loaded { nvrtc, fits: false }),
         None => Err(NvrtcError::Missing { tried, searched }),
     }
+}
+
+/// The compute capability of `device` as NVRTC's targets name it, such as 120 for sm_120
+pub fn target_of(device: &crate::driver::Device) -> Result<u32, NvrtcError> {
+    let (major, minor) = device.compute_capability();
+    u32::try_from(major * 10 + minor).map_err(|_| NvrtcError::Call {
+        call: "cuDeviceGetAttribute",
+        status: "invalid compute capability".into(),
+    })
 }
 
 /// A loaded NVRTC
@@ -404,11 +423,7 @@ impl Nvrtc {
     /// Load an installed NVRTC and its builtins for the selected device, respecting
     /// an explicit library override even when it cannot serve that architecture
     pub fn for_device(device: &crate::driver::Device) -> Result<Self, NvrtcError> {
-        let (major, minor) = device.compute_capability();
-        let cap = u32::try_from(major * 10 + minor).map_err(|_| NvrtcError::Call {
-            call: "cuDeviceGetAttribute",
-            status: "invalid compute capability".into(),
-        })?;
+        let cap = target_of(device)?;
         let loaded = Self::load_for(&[], Some(cap))?;
         if !loaded.fits {
             let (major, minor) = loaded.nvrtc.version;

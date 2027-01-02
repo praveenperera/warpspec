@@ -1,6 +1,6 @@
 //! Where each cache entry lives, what marks it as warpspec's, and what may be stored as one
 
-use super::{key::Key, lease::SharedLayout};
+use super::{key::Key, lease::SharedLayout, nvrtc::STAGING};
 use color_eyre::eyre::{Result, ensure};
 use std::{
     io::{self, Read},
@@ -119,7 +119,7 @@ pub(super) enum EntryTree {
     Runner,
     /// A directory runners are built in, by the hash of the embedded runtime
     Target,
-    /// An NVRTC install, by its version and platform
+    /// An NVRTC install, by its version and platform, or the one being unpacked
     Nvrtc,
 }
 
@@ -164,7 +164,7 @@ impl EntryTree {
         match self {
             Self::Runner | Self::Target => is_hash() && marker.marks(dir),
             Self::Nvrtc => {
-                is_nvrtc_name(name)
+                (is_nvrtc_name(name) || name == STAGING)
                     && marker
                         .read(dir)
                         .is_some_and(|text| text.starts_with(&marker.text))

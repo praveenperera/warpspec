@@ -310,7 +310,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         Mode::Walk(_) => None,
     };
     let Features {
-        install_nvrtc,
         fp128,
         no_dense_bitmap,
         frontier,
@@ -323,9 +322,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         build_only: _,
         gpu_report: _,
     } = &r.features;
-    if *install_nvrtc {
-        return Err(Refusal::Feature("--install-nvrtc"));
-    }
     let plain = if *fp128 {
         Keys::Wide
     } else if *no_dense_bitmap {

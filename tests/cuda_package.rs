@@ -11,6 +11,8 @@
 pub mod device;
 #[path = "support/pipeline.rs"]
 mod pipeline;
+#[path = "support/toolchain.rs"]
+mod toolchain;
 
 use device::{
     Backend, ConstraintNames, CudaCompiler, DeviceRequest, DeviceStop, Mismatch, Runner, cuda,
@@ -180,7 +182,12 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         // other kernels, and the same module under another name, are another model
         for handed in [&mixed, &other] {
             assert_eq!(
-                refused(cuda::run(&admitted, handed, &options(handed), Some(&cache))),
+                refused(cuda::run(
+                    &admitted,
+                    handed,
+                    &options(handed),
+                    toolchain::installed(Some(&cache))
+                )),
                 Mismatch::Model,
                 "{compiler:?}"
             );
@@ -188,7 +195,12 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         let mut opts = options(&model);
         opts.deadlock = !opts.deadlock;
         assert_eq!(
-            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
+            refused(cuda::run(
+                &admitted,
+                &sealed.model,
+                &opts,
+                toolchain::installed(Some(&cache))
+            )),
             Mismatch::Deadlock {
                 request: model.meta().check_deadlock,
                 model: !model.meta().check_deadlock,
@@ -201,7 +213,12 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
         .unwrap();
     assert_eq!(metal.backend(), Backend::Metal);
     assert_eq!(
-        refused(cuda::run(&metal, &model, &options(&model), Some(&cache))),
+        refused(cuda::run(
+            &metal,
+            &model,
+            &options(&model),
+            toolchain::installed(Some(&cache))
+        )),
         Mismatch::Backend {
             request: Backend::Metal,
             runner: Runner::Cuda,
@@ -303,7 +320,7 @@ fn both_cuda_compilers_settle_tlc_verdicts_and_traces() {
                         &admitted,
                         &sealed.model,
                         &options(&sealed.model),
-                        Some(&cache),
+                        toolchain::installed(Some(&cache)),
                     )
                     .unwrap_or_else(|e| panic!("{compiler:?} {}: {e}", case.extra));
                     let failed = matches!(

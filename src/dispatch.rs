@@ -369,10 +369,21 @@ fn before_decode(
     })
 }
 
+/// The run of a GPU that answered a check
+#[derive(Clone)]
+pub(crate) struct DeviceRun {
+    pub(crate) backend: crate::device::Backend,
+    /// The device's name
+    pub(crate) name: String,
+    /// The search's own report of its buffers
+    pub(crate) search: serde_json::Value,
+    /// Why NVRTC compiled the model in place of direct PTX, when it did
+    pub(crate) instead_of_ptx: Option<String>,
+}
+
 #[derive(Clone)]
 pub(crate) enum Path {
-    /// The device's name, and its search's own report of its buffers
-    Device(crate::device::Backend, String, serde_json::Value),
+    Device(DeviceRun),
     Compiled(Engine),
     Interpreter,
     Fallback(report::Fallback),

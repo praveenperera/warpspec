@@ -47,12 +47,14 @@ pub(crate) mod lease;
 mod lookup;
 mod meta;
 mod model;
+mod nvrtc;
 mod policy;
 mod runner;
 mod startup;
 
 pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
 pub(crate) use model::{CachedModel, WarmJit};
+pub(crate) use nvrtc::Installs;
 pub(crate) use policy::{DEFAULT_LIMIT, Limits};
 pub(crate) use runner::RunnerDir;
 pub(crate) use startup::{LoadedWarmStartup, WarmStartupMeta, load_warm_startup};
@@ -168,6 +170,11 @@ impl Store {
             options: options.clone(),
             limits,
         }))
+    }
+
+    /// The NVRTC installs beside this cache's entries
+    pub(crate) fn nvrtc_installs(&self) -> Installs {
+        Installs::under(self.root.clone())
     }
 
     /// Whether JIT `.wscode` images may be read from or written to this cache

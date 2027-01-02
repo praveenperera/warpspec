@@ -289,15 +289,24 @@ fn envelope<'a>(
                 out["timings"]["build_s"] = json!(model.build.as_secs_f64());
             }
             let cpu = match path {
-                Path::Device(backend, name, search) => {
-                    if halt.is_none() && !search.is_null() {
-                        out["runner"]["extra"] = search.clone();
+                Path::Device(run) => {
+                    if halt.is_none() && !run.search.is_null() {
+                        out["runner"]["extra"] = run.search.clone();
                     }
-                    out["backend"] = json!(match backend {
+                    if let Some(why) = &run.instead_of_ptx {
+                        note(
+                            &mut out,
+                            format!(
+                                "compiled with NVRTC: the direct PTX backend cannot run this \
+                                 model ({why})"
+                            ),
+                        );
+                    }
+                    out["backend"] = json!(match run.backend {
                         crate::device::Backend::Metal => "metal",
                         crate::device::Backend::Cuda(_) => "gpu",
                     });
-                    out["device"] = json!(name);
+                    out["device"] = json!(run.name);
                     return out;
                 }
                 Path::Compiled(Engine::Jit) => "jit",

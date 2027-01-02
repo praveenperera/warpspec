@@ -617,7 +617,7 @@ pub fn run_package(
     claim: Request,
     constraints: ConstraintNames,
     options: &SearchOptions,
-    cache: Option<impl cuda::KernelCache>,
+    toolchain: cuda::Toolchain<'_, impl cuda::KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let artifacts = Artifacts::lower(target, package)?;
     let run = artifacts.admit(target, package, claim, constraints, options)?;
@@ -641,9 +641,9 @@ pub fn run_package(
                 let opts = options
                     .cuda(device, request.claim().deadlock)
                     .map_err(|why| DeviceStop::Options(Box::new(why)))?;
-                cuda::run(request, model, &opts, cache)
+                cuda::run(request, model, &opts, toolchain)
             }
-            Run::Walks(request) => cuda::walk(request, model, device, cache),
+            Run::Walks(request) => cuda::walk(request, model, device, toolchain),
         },
     }
 }

@@ -103,8 +103,10 @@ pub enum DeviceStop {
     Options(Box<warpspec_lir::Blocker>),
     /// No driver or device to run on
     Device(String),
-    /// The driver would not load the kernels
+    /// The compiler refused the kernels, or the driver would not load them
     Load(String),
+    /// NVRTC was to compile the kernels and none could be had
+    Nvrtc(Box<warpspec_lir::Blocker>),
     /// The buffers the options ask for do not fit the device
     Memory(String),
     /// The driver failed mid-run
@@ -202,6 +204,7 @@ impl DeviceStop {
         let reason = match self {
             Self::Device(_)
             | Self::Load(_)
+            | Self::Nvrtc(_)
             | Self::Memory(_)
             | Self::Driver(_)
             | Self::Evidence(Evidence::TraceLimit(_)) => ClaimStop::Internal { message: text },
@@ -230,7 +233,7 @@ impl DeviceStop {
     pub fn decline_blocker(&self) -> Option<warpspec_lir::Blocker> {
         use warpspec_lir::gpu::Kind;
         match self {
-            Self::Lowering(b) | Self::Options(b) => Some((**b).clone()),
+            Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => Some((**b).clone()),
             Self::Device(m) => Some(cpu_blocker(Kind::Device, m)),
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
@@ -308,7 +311,7 @@ impl fmt::Display for DeviceStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Device(m) | Self::Load(m) | Self::Memory(m) | Self::Driver(m) => f.write_str(m),
-            Self::Lowering(b) | Self::Options(b) => write!(f, "{b}"),
+            Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => write!(f, "{b}"),
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
             Self::InitView => {
