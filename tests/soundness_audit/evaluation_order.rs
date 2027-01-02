@@ -436,6 +436,43 @@ fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
     }
 }
 
+/// Startup cannot compute a definition that calls `TLCSet`, so each use walks its disjunction and
+/// goes on once for each register write, from Init, from Next and as an operator's argument.
+/// TLC 2026.11.28 gives both states and the violation by the second
+#[test]
+fn a_definition_that_writes_a_register_forks_the_step() {
+    let first = json!({"x":"0"});
+    let second = json!({"x":"4"});
+    let stepped = [first, second.clone()];
+    for (name, body, passed, violated) in [
+        (
+            "Init",
+            "Init == Write /\\ x = TLCGet(1)\nNext == UNCHANGED x",
+            (2, 4, 1),
+            Answer::violated_initially("Inv", std::slice::from_ref(&second)),
+        ),
+        (
+            "Next",
+            "Init == x = 0\nNext == x = 0 /\\ Write /\\ x' = TLCGet(1)",
+            (3, 3, 2),
+            Answer::violated("Inv", (3, 3, 2), &stepped),
+        ),
+        (
+            "Argument",
+            "Init == x = 0\nA(w) == w /\\ x' = TLCGet(1)\nNext == x = 0 /\\ A(Write)",
+            (3, 3, 2),
+            Answer::violated("Inv", (3, 3, 2), &stepped),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nWrite == TLCSet(1, 3) \\/ TLCSet(1, 4)\n{body}\nInv == x # 4\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        assert_every_mode(name, &tla, cfg, Answer::passed(passed));
+        assert_every_mode(name, &tla, &format!("{cfg}INVARIANT Inv\n"), violated);
+    }
+}
+
 #[test]
 fn dfid_exits_at_the_error_on_the_selected_path() {
     let dir = tempfile::tempdir().unwrap();
