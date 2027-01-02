@@ -15,6 +15,7 @@ mod judge;
 mod open_losses;
 mod options;
 mod record;
+mod reuse;
 mod run;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ use self::open_losses::{Cell, OpenLosses};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
 use self::record::{Baseline, Case, CaseId, DIR, Panel, PerMode, Record, Row, Scope};
+use self::reuse::{MustRun, Passed, Seconds};
 use self::run::{TIMEOUT, Warpspec};
 use crate::util;
 use crate::verify::release_record::CommitSha;
@@ -46,10 +48,16 @@ use crate::verify::trace_validate::{oracle::Oracle, tools_dir};
 pub enum Command {
     /// Run a build on every case and option list, and fail on each lost or wrong answer
     Check(CheckArgs),
-    /// Judge the evidence `check` saved
+    /// Build the checkout for the `--build` of `check` in other jobs
+    Build {
+        /// Where to put the binary and what proves which commit it is of
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Judge the evidence `check` saved, of one part or of every part of a build
     Judge(JudgeArgs),
     /// Run the previous release and fail where it does not do what the record says
-    Baseline(RunArgs),
+    Baseline(BaselineArgs),
     /// Write open-losses.toml from the evidence `check` saved for every part of a build, and fail
     /// on each failure that file cannot list
     OpenLosses(OpenLossesArgs),
@@ -83,14 +91,32 @@ pub struct CheckArgs {
     /// Build and check this commit instead of the checkout's
     #[arg(long)]
     commit: Option<CommitSha>,
+    /// Check the binary `build --out` put here. Refused unless it is one of the checkout's commit
+    #[arg(long, conflicts_with = "commit")]
+    build: Option<PathBuf>,
     /// Save what the build answered
     #[arg(long)]
     evidence: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
+pub struct BaselineArgs {
+    #[command(flatten)]
+    run: RunArgs,
+    /// Skip the run where this file has a pass from the last week, and the record, the models, the
+    /// release and the verifier are still the same. A pass is saved there
+    #[arg(long)]
+    passed: Option<PathBuf>,
+    /// Run even so
+    #[arg(long, requires = "passed")]
+    always: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct JudgeArgs {
-    evidence: PathBuf,
+    /// Files of `check --evidence`
+    #[arg(required = true)]
+    evidence: Vec<PathBuf>,
     #[arg(long, value_enum, default_value_t)]
     scope: Scope,
     #[arg(long, value_name = "K/N")]
@@ -126,10 +152,19 @@ impl RunArgs {
 pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
     match command {
         Command::Check(args) => check(root, &args),
+        Command::Build { out } => {
+            let commit = revision(root)?;
+            reuse::save(&build(root)?, commit.clone(), &out)?;
+            ensure!(
+                revision(root)? == commit,
+                "the checkout changed during the build"
+            );
+            Ok(true)
+        }
         Command::Judge(args) => {
             let shipped = shipped(root)?;
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
-            let evidence = read_evidence(&args.evidence)?;
+            let evidence = joined(&args.evidence)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
             report(&shipped, (args.scope, shard), &commit, &evidence)
         }
@@ -201,13 +236,14 @@ fn runs(
 
 fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
     let shipped = shipped(root)?;
+    args.run.shard().ensure_cases(&shipped.record)?;
     let head = revision(root)?;
     let commit = args.commit.clone().unwrap_or_else(|| head.clone());
     let work = tempfile::tempdir()?;
-    let bin = if commit == head {
-        build(root)?
-    } else {
-        isolated(root, &commit, &work.path().join("candidate"))?
+    let bin = match &args.build {
+        Some(dir) => reuse::saved(dir, &head)?,
+        None if commit == head => build(root)?,
+        None => isolated(root, &commit, &work.path().join("candidate"))?,
     };
     let evidence = evidence(root, &shipped.record, &args.run, &bin, &commit)?;
     ensure!(
@@ -230,10 +266,9 @@ fn read_evidence(path: &Path) -> Result<Evidence> {
     serde_json::from_slice(&fs::read(path)?).wrap_err_with(|| format!("parsing {}", path.display()))
 }
 
-/// Writes `open-losses.toml` for the build the evidence is of
-fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
-    let record = Record::load(root)?;
-    let mut parts = (args.evidence.iter()).map(|path| read_evidence(path));
+/// The evidence of several parts of one build, as one
+fn joined(paths: &[PathBuf]) -> Result<Evidence> {
+    let mut parts = paths.iter().map(|path| read_evidence(path));
     let mut evidence = parts.next().expect("clap requires one")?;
     for part in parts {
         let part = part?;
@@ -246,6 +281,13 @@ fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
         evidence.options.extend(part.options);
         ensure!(evidence.runs.len() == cases, "two parts have the same case");
     }
+    Ok(evidence)
+}
+
+/// Writes `open-losses.toml` for the build the evidence is of
+fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
+    let record = Record::load(root)?;
+    let evidence = joined(&args.evidence)?;
     let differences = Differences::load(root)?;
     let commit = evidence.commit.clone();
     let Judgement { failures, .. } = judge::judge(
@@ -358,8 +400,45 @@ fn report(
 
 /// Holds the record to what the release itself does, and the judge to accepting the release
 /// wherever it matched TLC
-fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
+fn baseline(root: &Path, args: &BaselineArgs) -> Result<bool> {
     let record = Record::load(root)?;
+    args.run.shard().ensure_cases(&record)?;
+    let Some(path) = &args.passed else {
+        return baseline_runs(root, &record, &args.run);
+    };
+    let wanted = Passed {
+        commit: revision(root)?,
+        scope: args.run.scope,
+        shard: args.run.shard(),
+        at: Seconds::now()?,
+        inputs: reuse::Inputs::of(root, &record)?,
+    };
+    let earlier = if args.always {
+        Err(MustRun::Asked)
+    } else {
+        Passed::read(path).and_then(|passed| passed.stands_for(&wanted).map(|()| passed))
+    };
+    match earlier {
+        Ok(passed) => {
+            println!(
+                "v{} not run again: it passed at {} within the last week, and the record, the \
+                 models it names, the release's archive and the verifier's sources are the same",
+                record.panel.baseline.version, passed.commit
+            );
+            return Ok(true);
+        }
+        Err(why) => println!("v{} runs: {why}", record.panel.baseline.version),
+    }
+    let kept = baseline_runs(root, &record, &args.run)?;
+    if kept {
+        wanted.save(path)?;
+    } else if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(kept)
+}
+
+fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
     let work = tempfile::tempdir()?;
     let bin = release(&record.panel.baseline, work.path())?;
     let commit: CommitSha = crate::verify::release_record::collect::git(
@@ -371,12 +450,12 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
     )?
     .parse()
     .map_err(Report::msg)?;
-    let evidence = evidence(root, &record, args, &bin, &commit)?;
+    let evidence = evidence(root, record, args, &bin, &commit)?;
     let shard = args.shard();
     let none = Differences::default();
     let mut kept = true;
     let mut matched = 0;
-    for row in shard.of(&record) {
+    for row in shard.of(record) {
         for (&mode, run) in &evidence.runs[&row.case.id] {
             if let Some(drift) = row.baseline_drift(mode, run) {
                 kept = false;
@@ -385,7 +464,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
             matched += usize::from(matches!(row.was.get(mode), record::Was::MatchedTlc(_)));
         }
     }
-    for (id, row) in shard.of_options(&record) {
+    for (id, row) in shard.of_options(record) {
         if let Some(drift) = row.baseline_drift(&evidence.options[id]) {
             kept = false;
             println!("DRIFT {id}: {drift}");
@@ -394,7 +473,7 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
         matched += usize::from(passes && matches!(row.was.run, Run::Answered { .. }));
     }
     let judged = judge::judge(
-        &record,
+        record,
         &evidence.record_sha256,
         (args.scope, shard),
         &commit,

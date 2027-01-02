@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::allowed::{Entry, Ground};
@@ -599,7 +600,8 @@ pub(super) fn same_verdict(tlc: &Tlc, got: &Answer, mode: Mode) -> bool {
 }
 
 /// The share of the record one job checks
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub(super) struct Shards {
     index: usize,
     total: usize,
@@ -607,6 +609,15 @@ pub(super) struct Shards {
 
 impl Shards {
     pub const ALL: Self = Self { index: 1, total: 1 };
+
+    /// Fails where the share is empty, as a check of nothing passes
+    pub fn ensure_cases(self, record: &Record) -> Result<()> {
+        ensure!(
+            self.of(record).next().is_some(),
+            "part {self} of the record has no case"
+        );
+        Ok(())
+    }
 
     pub fn of(self, record: &Record) -> impl Iterator<Item = &Row> {
         self.share(record.rows.values())
@@ -621,6 +632,26 @@ impl Shards {
 
     fn share<T>(self, items: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
         items.skip(self.index - 1).step_by(self.total)
+    }
+}
+
+impl fmt::Display for Shards {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.index, self.total)
+    }
+}
+
+impl From<Shards> for String {
+    fn from(shards: Shards) -> Self {
+        shards.to_string()
+    }
+}
+
+impl TryFrom<String> for Shards {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
     }
 }
 

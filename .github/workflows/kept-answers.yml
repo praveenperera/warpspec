@@ -24,17 +24,10 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  check:
-    name: part ${{ matrix.part }}
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ["1/4", "2/4", "3/4", "4/4"]
+  # every part checks the same build, which carries the commit it is of and its digest
+  build:
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 90
-    env:
-      PART: ${{ matrix.part }}
-      SCOPE: ${{ inputs.scope }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -48,13 +41,105 @@ jobs:
             . -> target/release-evidence
             xtask -> target
           shared-key: kept-answers
-          save-if: ${{ startsWith(matrix.part, '1/') && github.ref == 'refs/heads/master' }}
-      - name: Fetch the corpus
-        run: cargo fetch-corpus
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build xtask
         run: cargo build --locked --manifest-path xtask/Cargo.toml
+      - name: Build warpspec
+        run: |
+          xtask/target/debug/xtask verify kept-answers build --out kept/build
+          cp xtask/target/debug/xtask kept/build/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kept-build
+          path: kept/build
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    name: part ${{ matrix.part }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 90
+    env:
+      PART: ${{ matrix.part }}
+      SCOPE: ${{ inputs.scope }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # `baseline` reads the previous release's tag
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kept-build
+          path: kept/build
+      - name: Fetch the corpus
+        run: |
+          chmod +x kept/build/xtask
+          cargo fetch-corpus
+      # xtask compares what the pass is of. A key only finds the newest one
+      - name: Find the previous release's last pass
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: kept/passed.json
+          key: kept-passed-${{ inputs.scope }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kept-passed-${{ inputs.scope }}-${{ matrix.part }}-
+            kept-passed-full-${{ matrix.part }}-
       - name: The previous release does what the record says
-        run: xtask/target/debug/xtask verify kept-answers baseline --scope "$SCOPE" --shard "$PART"
+        id: baseline
+        env:
+          ALWAYS: ${{ (inputs.scope == 'release' || startsWith(github.ref, 'refs/tags/v')) && 'yes' || '' }}
+        run: |
+          before=$(sha256sum kept/passed.json || true)
+          kept/build/xtask verify kept-answers baseline --scope "$SCOPE" --shard "$PART/4" --passed kept/passed.json ${ALWAYS:+--always}
+          [ "$before" = "$(sha256sum kept/passed.json)" ] || echo "ran=true" >> "$GITHUB_OUTPUT"
+      - if: steps.baseline.outputs.ran == 'true'
+        uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: kept/passed.json
+          key: kept-passed-${{ inputs.scope }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: This build gives every answer the previous release gave
         if: success() || failure()
-        run: xtask/target/debug/xtask verify kept-answers check --scope "$SCOPE" --shard "$PART"
+        run: |
+          mkdir -p kept/evidence
+          kept/build/xtask verify kept-answers check --scope "$SCOPE" --shard "$PART/4" \
+            --build kept/build --evidence "kept/evidence/$PART.json"
+      - if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kept-evidence-${{ matrix.part }}
+          path: kept/evidence
+          if-no-files-found: error
+
+  # a part that is missing, or that left out a case, fails here
+  judge:
+    needs: [build, check]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 15
+    env:
+      SCOPE: ${{ inputs.scope }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kept-build
+          path: kept/build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kept-evidence-*
+          path: kept/evidence
+          merge-multiple: true
+      - name: Fetch the corpus
+        run: |
+          chmod +x kept/build/xtask
+          cargo fetch-corpus
+      - name: Every case ran and keeps its answer
+        run: kept/build/xtask verify kept-answers judge --scope "$SCOPE" kept/evidence/*.json

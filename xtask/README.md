@@ -586,6 +586,8 @@ must still work.
 cargo xtask verify kept-answers check                # build this checkout and judge it
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
+cargo xtask verify kept-answers build --out DIR      # build this checkout for check --build DIR
+cargo xtask verify kept-answers judge FILE...        # judge what check --evidence FILE saved
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
 cargo xtask verify kept-answers history --base REF   # no row changed, no open loss added without an entry
 cargo xtask verify kept-answers open-losses FILE...  # write the open losses from a full check's evidence
@@ -597,6 +599,16 @@ and the engine that answers. The scope leaves out a warm cache, the hash table, 
 `--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate` and
 `--generate`, and the check prints that list. The nightly run uses `--scope full`, with
 all 24 modes, and a release `--scope release`, which also refuses undocumented differences.
+
+In CI one job builds `warpspec` once for the four parts of the check. `build` records the commit
+and the binary's SHA-256, and `check --build` refuses a binary that does not match them or is of
+another commit. Each part saves its evidence, and `judge` reads all of it at the end, so a part
+that did not run fails. A part with no case fails too.
+
+`baseline --passed FILE` saves a pass and does not run again within a week while these are the same:
+the rows, the specs and cfgs they name, v0.4.0's archive, and the sources of `xtask` and of the
+crates it is built from. It prints that it did not run, or what made it run. Where there is no
+earlier pass to compare, it runs. `--always` makes it run, as for a release.
 
 | Result | Meaning |
 |---|---|

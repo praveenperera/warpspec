@@ -276,7 +276,19 @@ impl Mode {
 }
 
 /// The modes one check runs every case in
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, strum_macros::Display)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    strum_macros::Display,
+)]
+#[serde(rename_all = "kebab-case")]
 #[strum(serialize_all = "kebab-case")]
 pub enum Scope {
     /// Each engine's plain search, for pull requests

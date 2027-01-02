@@ -15,6 +15,7 @@ use super::record::{
     CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
     sha256,
 };
+use super::reuse::{self, MustRun, Passed, Seconds};
 use super::run::without_dir;
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
@@ -1289,6 +1290,155 @@ fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invarian
     assert_eq!(
         tlc.differences(&with(12), Mode::Jit),
         Some(vec![Aspect::Exit, Aspect::Failure])
+    );
+}
+
+#[test]
+fn only_the_binary_built_from_the_commit_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
+    std::fs::write(&bin, "a build").unwrap();
+    reuse::save(&bin, commit('a'), &out).unwrap();
+    let saved = |of| reuse::saved(&out, &commit(of)).map_err(|e| e.to_string());
+    assert_eq!(saved('a'), Ok(out.join("warpspec")));
+    assert_eq!(
+        saved('b'),
+        Err(format!(
+            "the build in {} is of {}, not {}",
+            out.display(),
+            commit('a'),
+            commit('b')
+        ))
+    );
+    std::fs::write(out.join("warpspec"), "another build").unwrap();
+    assert_eq!(
+        saved('a'),
+        Err(format!(
+            "{} is not the binary that was built",
+            out.join("warpspec").display()
+        ))
+    );
+}
+
+/// A repository with what `baseline` reads of the verifier, where `file` has been changed
+fn verifier(file: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = "[[package]]\nname = \"xtask\"\n[[package]]\nname = \"warpspec-lir\"\n\
+                [[package]]\nname = \"serde\"\nsource = \"registry\"\n";
+    for (name, text) in [
+        ("xtask/Cargo.lock", lock),
+        ("xtask/src/main.rs", "a"),
+        ("crates/lir/lib.rs", "a"),
+        ("crates/gen/lib.rs", "a"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let changed = if file == Some(name) { "b" } else { "" };
+        std::fs::write(path, format!("{text}{changed}")).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b.c",
+            "commit",
+            "-qm",
+            "a",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status();
+        assert!(status.unwrap().success());
+    }
+    dir
+}
+
+#[test]
+fn the_release_runs_again_once_anything_it_is_held_to_changes() {
+    let passed = |record: &Record, file: Option<&str>| Passed {
+        commit: commit('a'),
+        scope: Scope::Full,
+        shard: "1/4".parse().unwrap(),
+        at: Seconds(1_000),
+        inputs: reuse::Inputs::of(verifier(file).path(), record).unwrap(),
+    };
+    let before = passed(&record(), None);
+    let same = passed(&record(), Some("crates/gen/lib.rs"));
+    assert_eq!(before.stands_for(&same), Ok(()), "only the product changed");
+    let engines = Passed {
+        scope: Scope::Engines,
+        ..same.clone()
+    };
+    assert_eq!(before.stands_for(&engines), Ok(()));
+
+    let changed = |what: &str| Err(MustRun::Changed(vec![what.to_owned()]));
+    let mut row = record();
+    *case(&mut row).was.get_mut(Mode::Jit) = Was::NotCaptured(Limit::Time);
+    let mut spec = record();
+    (case(&mut spec).inputs).insert("Case.tla".to_owned(), sha256(b"another spec"));
+    for record in [row, spec] {
+        assert_eq!(
+            before.stands_for(&passed(&record, None)),
+            changed("the record or a model it names")
+        );
+    }
+    let mut release = record();
+    release.panel.baseline.archive_sha256 = sha256(b"another release");
+    assert_eq!(
+        before.stands_for(&passed(&release, None)),
+        changed("the previous release's archive")
+    );
+    for (file, dir) in [
+        ("xtask/src/main.rs", "xtask"),
+        ("crates/lir/lib.rs", "crates/lir"),
+    ] {
+        assert_eq!(
+            before.stands_for(&passed(&record(), Some(file))),
+            changed(dir)
+        );
+    }
+
+    for (at, want) in [
+        (1_000 + 7 * 86_400 - 1, Ok(())),
+        (1_000 + 7 * 86_400, Err(MustRun::Old)),
+        (999, Err(MustRun::Old)),
+    ] {
+        let now = Passed {
+            at: Seconds(at),
+            ..before.clone()
+        };
+        assert_eq!(before.stands_for(&now), want, "at {at}");
+    }
+    let other = Passed {
+        shard: "2/4".parse().unwrap(),
+        ..before.clone()
+    };
+    for (pass, wanted) in [(&before, &other), (&engines, &before)] {
+        assert_eq!(
+            pass.stands_for(wanted),
+            Err(MustRun::OtherPart {
+                scope: pass.scope,
+                shard: pass.shard
+            })
+        );
+    }
+    let missing = Passed::read(Path::new("/no/such/pass"));
+    assert!(matches!(missing, Err(MustRun::NoPass(_))));
+}
+
+#[test]
+fn a_part_without_cases_is_no_check() {
+    let part = |text: &str| text.parse::<Shards>().unwrap();
+    let record = record();
+    part("1/4").ensure_cases(&record).unwrap();
+    assert_eq!(
+        part("2/4").ensure_cases(&record).unwrap_err().to_string(),
+        "part 2/4 of the record has no case"
     );
 }
 
