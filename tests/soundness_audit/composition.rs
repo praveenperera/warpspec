@@ -804,7 +804,14 @@ fn a_composition_loops_over_sets_of_the_state() {
                 let at = format!("{next} {mode}: {v}");
                 let exit = if case.totals.is_some() { 0 } else { 255 };
                 assert_eq!(code, Some(exit), "{at}");
-                assert_eq!(stopped(&v), case.totals.unwrap_or((1, 1, 0, 1)), "{at}");
+                match case.totals {
+                    Some(totals) => {
+                        let count = |k: &str| v["stats"][k].as_u64().expect("the search's totals");
+                        let counted = ["generated", "distinct", "queue", "depth"].map(count);
+                        assert_eq!(counted, <[u64; 4]>::from(totals), "{at}");
+                    }
+                    None => assert_eq!(stopped(&v), (1, 1, 0, 1), "{at}"),
+                }
                 assert_eq!(v["prints"], json!(case.prints), "{at}");
             }
         }
