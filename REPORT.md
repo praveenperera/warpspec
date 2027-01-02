@@ -34,6 +34,8 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | Move large values as bytes in the JIT | a value of more than 64 leaves stays in memory and moves in a loop | `crates/cranelift/tests/bulk.rs` |
 | Know how TLC holds a chosen subset | a member of `SUBSET T` is an enumeration whatever its elements hold (read in TLC's `SubsetValue` enumerators) | `crates/gen/tests/held_forms.rs` |
 | Know what SelectSeq and bit operations give | `SelectSeq` keeps its argument's elements; `Bitwise` gives integers | `crates/gen/tests/held_forms.rs` |
+| Check the slots of a long value in one loop | slots of one kind are checked and written by one loop; a slot of no bits costs nothing | `crates/gen/tests/long_values.rs` |
+| Compare unchanged words of a state in a loop | words no variable shares are compared whole, in a loop | `crates/gen/tests/long_values.rs` |
 
 # What multiplies the work
 
@@ -43,9 +45,13 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 
 # State of each model (forced JIT)
 
-- SDP_Attack_New_Solution_Spec: with the work above, `--seq-words 8` gives TLC's 2,881 / 6,826 in 7.3 s and about 490 MB. Without the option it stops with `encoding_overflow`: the guessed room for a sequence is too small. `cloud/jit-representation` has a retry that widens exactly those guesses, so this model needs that branch too.
-- SDP_Attack_Spec: with `--seq-words 4` TLC's exit 12, 526 / 1,103. Measured with a raised node limit (measurement only): it is still just past the real limit, and 17 s is slower than v0.4.0's 8.8 s. Open.
+- SDP_Attack_New_Solution_Spec: with `--seq-words 8`, TLC's exit 0, 2,881 / 6,826. 4.0 s and 254 MB: 0.17 of v0.4.0's time, 0.20 of its memory.
+- SDP_Attack_Spec: with `--seq-words 4`, TLC's exit 12, DataAccessSafeLaw, 526 / 1,103. 3.3 s and 247 MB: 0.38 of the time, 0.29 of the memory.
+- Without that option both stop with `encoding_overflow`: the guessed room for a sequence is too small. The retry that widens it is "Search again with a wider layout on overflow" on `cloud/jit-representation`. Both models need the two branches together; I did not copy the retry.
+- AnomaliesCosmosDB: in work. Branches of conditionals in a row are joined where copying them outgrows the budget, and a definition that reads no variable is evaluated once.
 - The other models: not fixed yet.
+
+These times are of a build without LTO. The final table uses the release profile.
 
 # Not mine, seen on the way
 
