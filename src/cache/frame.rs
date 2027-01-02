@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn a_frame_gives_its_payload_only_whole_and_under_its_own_keys() {
         let (entry, code, other) = (key("a"), key("b"), key("c"));
-        for frame in [Frame::Meta, Frame::Warm(&code)] {
+        for frame in [Frame::Meta, Frame::Warm(&code), Frame::Settled] {
             let bytes = frame.encode(&entry, b"payload").unwrap();
             assert_eq!(frame.payload(&entry, &bytes), Some(&b"payload"[..]));
             assert_eq!(frame.payload(&other, &bytes), None);
@@ -167,6 +167,12 @@ mod tests {
         assert_eq!(named(&warm[..WARM_HEADER_LEN - 1]), None);
         let meta = Frame::Meta.encode(&entry, &[b'b'; 128]).unwrap();
         assert_eq!(named(&meta), None);
+        let settled = Frame::Settled.encode(&entry, &[b'b'; 128]).unwrap();
+        assert_eq!(named(&settled), None);
+        assert!(is_settled_header(&settled));
+        assert!(!is_settled_header(&warm));
+        assert!(!is_settled_header(&meta));
+        assert!(!is_settled_header(&settled[..HEADER_LEN - 1]));
     }
 
     /// Files already in a cache stay readable only while these bytes stay where they are
@@ -179,5 +185,11 @@ mod tests {
         assert_eq!(bytes[32..40], 7u64.to_le_bytes());
         assert_eq!(&bytes[72..136], code.bytes());
         assert_eq!(&bytes[136..], b"payload");
+
+        let settled = Frame::Settled.encode(&entry, b"payload").unwrap();
+        assert_eq!(&settled[..8], b"WSSETT\0\n");
+        assert_eq!(settled[8..12], 1u32.to_le_bytes());
+        assert_eq!(settled[32..40], 7u64.to_le_bytes());
+        assert_eq!(&settled[72..], b"payload");
     }
 }

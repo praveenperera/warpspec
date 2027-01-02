@@ -441,4 +441,215 @@ mod tests {
             "specs that observe TLCGet(\"config\").worker at startup must keep distinct cache keys"
         );
     }
+
+    #[test]
+    fn settled_startup_key_varies_with_every_input_dimension() {
+        use crate::request::{Backend, Cpu};
+        use std::num::NonZeroU32;
+        use warpspec_interp::IntegerPolicy;
+
+        let spec_path = Path::new("/tmp/M.tla");
+        let cfg_path = Path::new("/tmp/M.cfg");
+        let spec_bytes = b"---- MODULE M ----\nASSUME TRUE\n====\n";
+        let cfg_bytes = b"";
+        let base_opts = Options::default();
+        let base_backend = Backend::Automatic {
+            cpu: Cpu::Auto,
+            cuda: None,
+        };
+
+        let base = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            cfg_path,
+            cfg_bytes,
+            &base_opts,
+            base_backend,
+            "0.5.0",
+            "build-a",
+        );
+
+        let diff_spec = settled_startup_key_for_build(
+            spec_path,
+            b"---- MODULE M ----\nASSUME 1 = 1\n====\n",
+            cfg_path,
+            cfg_bytes,
+            &base_opts,
+            base_backend,
+            "0.5.0",
+            "build-a",
+        );
+        assert_ne!(
+            base.bytes(),
+            diff_spec.bytes(),
+            "spec bytes must change key"
+        );
+
+        let diff_cfg = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            cfg_path,
+            b"CONSTANT N = 1\n",
+            &base_opts,
+            base_backend,
+            "0.5.0",
+            "build-a",
+        );
+        assert_ne!(base.bytes(), diff_cfg.bytes(), "cfg bytes must change key");
+
+        let diff_cfg_path = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            Path::new("/tmp/Other.cfg"),
+            cfg_bytes,
+            &base_opts,
+            base_backend,
+            "0.5.0",
+            "build-a",
+        );
+        assert_ne!(
+            base.bytes(),
+            diff_cfg_path.bytes(),
+            "cfg path must change key"
+        );
+
+        let diff_version = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            cfg_path,
+            cfg_bytes,
+            &base_opts,
+            base_backend,
+            "0.5.1",
+            "build-a",
+        );
+        assert_ne!(
+            base.bytes(),
+            diff_version.bytes(),
+            "package version must change key"
+        );
+
+        let diff_build = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            cfg_path,
+            cfg_bytes,
+            &base_opts,
+            base_backend,
+            "0.5.0",
+            "build-b",
+        );
+        assert_ne!(
+            base.bytes(),
+            diff_build.bytes(),
+            "CODE_BUILD must change key"
+        );
+
+        let backends = [
+            Backend::Automatic {
+                cpu: Cpu::Auto,
+                cuda: None,
+            },
+            Backend::Cpu(Cpu::Auto),
+            Backend::Cpu(Cpu::Jit),
+            Backend::Cpu(Cpu::Rustc),
+            Backend::Cpu(Cpu::Interp),
+        ];
+        for (i, a) in backends.iter().enumerate() {
+            for b in &backends[i + 1..] {
+                let ka = settled_startup_key_for_build(
+                    spec_path, spec_bytes, cfg_path, cfg_bytes, &base_opts, *a, "0.5.0", "build-a",
+                );
+                let kb = settled_startup_key_for_build(
+                    spec_path, spec_bytes, cfg_path, cfg_bytes, &base_opts, *b, "0.5.0", "build-a",
+                );
+                assert_ne!(
+                    ka.bytes(),
+                    kb.bytes(),
+                    "backends {a:?} and {b:?} must differ"
+                );
+            }
+        }
+
+        let mut tlc_ints = base_opts.clone();
+        tlc_ints.integers = IntegerPolicy::Tlc32;
+        assert_ne!(
+            base.bytes(),
+            settled_startup_key_for_build(
+                spec_path,
+                spec_bytes,
+                cfg_path,
+                cfg_bytes,
+                &tlc_ints,
+                base_backend,
+                "0.5.0",
+                "build-a",
+            )
+            .bytes(),
+            "--tlc-ints must change key"
+        );
+
+        let mut max_set = base_opts.clone();
+        max_set.max_set_size = 10;
+        assert_ne!(
+            base.bytes(),
+            settled_startup_key_for_build(
+                spec_path,
+                spec_bytes,
+                cfg_path,
+                cfg_bytes,
+                &max_set,
+                base_backend,
+                "0.5.0",
+                "build-a",
+            )
+            .bytes(),
+            "--max-set-size must change key"
+        );
+
+        let mut dfid = base_opts.clone();
+        dfid.dfid = Some(NonZeroU32::new(5).unwrap());
+        assert_ne!(
+            base.bytes(),
+            settled_startup_key_for_build(
+                spec_path,
+                spec_bytes,
+                cfg_path,
+                cfg_bytes,
+                &dfid,
+                base_backend,
+                "0.5.0",
+                "build-a",
+            )
+            .bytes(),
+            "--dfid must change key"
+        );
+
+        let mut prop_a = base_opts.clone();
+        prop_a.jvm.set("ws.flag", "ok");
+        let mut prop_b = base_opts.clone();
+        prop_b.jvm.set("ws.flag", "bad");
+        let ka = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            cfg_path,
+            cfg_bytes,
+            &prop_a,
+            base_backend,
+            "0.5.0",
+            "build-a",
+        );
+        let kb = settled_startup_key_for_build(
+            spec_path,
+            spec_bytes,
+            cfg_path,
+            cfg_bytes,
+            &prop_b,
+            base_backend,
+            "0.5.0",
+            "build-a",
+        );
+        assert_ne!(base.bytes(), ka.bytes(), "-D property must change key");
+        assert_ne!(ka.bytes(), kb.bytes(), "different -D values must differ");
+    }
 }
