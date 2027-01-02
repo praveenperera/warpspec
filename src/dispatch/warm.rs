@@ -22,11 +22,12 @@ use warpspec_abi::wire::claim::{
     BfsExit, Encoding, ExecutionId, Request as ClaimRequest, Search, SearchExit, Stop as ClaimStop,
     WalkEnd, WalkRequest,
 };
+use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
-    CheckMessages, Draws, FinalReport, Finalized, InitCount, PackedModel, PendingWrites,
-    Postconditions, PrintLog, Report, SimStats, Simulation, Stats, Transcript, UnderSymmetry,
-    Verdict, WalkKind, WitnessOutcome,
+    CheckMessages, Draws, FinalReport, Finalized, InitCount, Options, PackedModel, PendingWrites,
+    Postconditions, PrintLog, Report, SimOptions, SimStats, Simulation, Stats, Transcript,
+    UnderSymmetry, Verdict, WalkKind, WalkPlan, WitnessOutcome,
 };
 
 use crate::{
@@ -34,10 +35,10 @@ use crate::{
     dispatch::{CheckEffects, Engine, Path, Plan},
     install::Pinned,
     progress, report,
-    request::{Backend, Cpu, Mode, Request},
+    request::{Backend, Cpu, Effects, Features, Mode, Request, dumps::Dumps},
     runner::{
         jit::{CachedInputs, JitRun},
-        storage::{Storage, Table as Keys},
+        storage::Storage,
     },
 };
 
@@ -53,30 +54,22 @@ pub(super) enum WarmRun {
 pub(super) fn try_run(
     r: &Request,
     plan: &Plan,
-    walk_plan: Option<&warpspec_interp::WalkPlan>,
+    walk_plan: Option<&WalkPlan>,
     pinned: &Pinned,
     mut output: report::Output,
     effects: &Arc<CheckEffects>,
 ) -> WarmRun {
-    if !eligible(r, plan, &output) {
-        return WarmRun::Fallthrough(Box::new(output));
-    }
-    if let Some(wp) = walk_plan
-        && (wp.options.file.is_some() || wp.options.refuse_draws)
-    {
-        return WarmRun::Fallthrough(Box::new(output));
-    }
-    let Some(loaded) = crate::cache::load_warm_startup(
-        &r.spec,
-        &r.cfg,
-        &r.options,
-        r.compile,
-        &r.effects.cache,
-        pinned,
-        walk_plan.is_some(),
-    ) else {
+    let Some(eligible) = Eligible::of(r, plan, walk_plan, &output) else {
         return WarmRun::Fallthrough(Box::new(output));
     };
+    let Some(loaded) = eligible.load(pinned) else {
+        return WarmRun::Fallthrough(Box::new(output));
+    };
+    let Eligible {
+        request: _,
+        plan,
+        walk: walk_plan,
+    } = eligible;
     let LoadedWarmStartup { warm, jit } = loaded;
     if jit.model.meta.runtime.is_some() || jit.model.meta.dropped_checks {
         return WarmRun::Fallthrough(Box::new(output));
@@ -111,11 +104,7 @@ pub(super) fn try_run(
     let storage = if walk_plan.is_some() {
         Storage::default()
     } else {
-        let mut s = plan.storage.clone();
-        if !matches!(s.table, Keys::Compact(_)) && !warm.bounded_by_slots {
-            s.slots = None;
-        }
-        s
+        plan.search_storage(warm.bounded_by_slots)
     };
     let fallthrough = |mut output: report::Output| {
         output.cancel_progress();
@@ -163,8 +152,10 @@ pub(super) fn try_run(
         }
         return fallthrough(output);
     }
-    let final_report = match (walk_plan, claim.outcome()) {
-        (None, SearchExit::Bfs(BfsExit::Finished { totals, roots }))
+    let final_report = match (walk_plan, claim.outcome(), seen_states) {
+        // only a finalizer reads the states a search found, and [`keep`] leaves no entry for a
+        // spec with one, so `build_request` asks for none and the host answers `Verify`
+        (None, SearchExit::Bfs(BfsExit::Finished { totals, roots }), SeenStates::Verify {})
             if totals.initial == warm.init_generated =>
         {
             let stats = Stats {
@@ -183,9 +174,8 @@ pub(super) fn try_run(
             };
             build_report(&warm, stats, None)
         }
-        (Some(wp), SearchExit::Simulate(sim_exit))
+        (Some(wp), SearchExit::Simulate(sim_exit), SeenStates::NotTracked {})
             if matches!(sim_exit.end, WalkEnd::Completed)
-                && matches!(seen_states, SeenStates::NotTracked {})
                 && sim_exit.stats.initial == warm.init_generated
                 && jit.model.matches_slots(&claim) =>
         {
@@ -249,22 +239,204 @@ pub(super) fn try_run(
     ))
 }
 
-/// Whether `r` asks for nothing a warm run cannot give. The command's dumps, coverage and checks
-/// are in its options by now, and a graph dump or coverage is the plan's `graph`
-fn eligible(r: &Request, plan: &Plan, output: &report::Output) -> bool {
-    matches!(r.backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
-        && matches!(r.mode, Mode::Bfs | Mode::Walk(_))
-        && output.tlc.is_none()
-        && plan.graph.is_none()
-        && r.options.command_checks.is_empty()
-        && !plan.storage.checkpoint.active()
-        && r.compile.max_code_bytes.is_none()
+/// A check a warm run may answer, made by [`Eligible::of`] alone
+struct Eligible<'a> {
+    request: &'a Request,
+    plan: &'a Plan,
+    /// The walks of a random-walk check, none for a breadth-first one
+    walk: Option<&'a WalkPlan>,
+}
+
+impl<'a> Eligible<'a> {
+    /// Admits `r` where it asks for nothing a warm run cannot give. Every field of the request,
+    /// its options and its plan is named, so a new one must be placed here before a warm run
+    /// can ignore it
+    fn of(
+        r: &'a Request,
+        plan: &'a Plan,
+        walk: Option<&'a WalkPlan>,
+        output: &report::Output,
+    ) -> Option<Self> {
+        let Request {
+            mode,
+            backend,
+            effects,
+            options,
+            compile,
+            features,
+            dumps,
+            // an entry's key holds both files' names and text
+            spec: _,
+            cfg: _,
+            // `warpspec tlc` alone leaves the engine open, and its output is refused below
+            cpu_choice: _,
+            // the plan's storage
+            storage: _,
+        } = r;
+        let Effects {
+            // the lookup refuses a check that bypasses the cache
+            cache: _,
+            // how a report is shown, and a pass has no trace
+            output: _,
+            no_trace: _,
+        } = effects;
+        let Features {
+            build_only,
+            gpu_report,
+            // a pass has no trace
+            trace_limit: _,
+            // no check runs with these
+            install_nvrtc: _,
+            gpu_device: _,
+            // the plan's storage
+            fp128: _,
+            no_dense_bitmap: _,
+            frontier: _,
+            auto_ram: _,
+            checkpoint: _,
+            checkpoint_interval: _,
+            recover: _,
+        } = features;
+        let CompileOptions {
+            max_code_bytes,
+            // the lookup holds the image to it
+            max_temps: _,
+            // in an entry's key
+            int_bits: _,
+            seq_words: _,
+            set_cap: _,
+            seq_cap_room: _,
+            no_auto_widen: _,
+        } = compile;
+        let Options {
+            coverage,
+            dump,
+            command_checks,
+            continue_search,
+            dfid,
+            // the plan's storage and the walks hold the count, and [`keep`] leaves no entry for
+            // a spec whose startup read either
+            workers: _,
+            worker_choice: _,
+            // in an entry's key
+            integers: _,
+            lib_first: _,
+            libs: _,
+            skip_liveness: _,
+            no_deadlock: _,
+            slots: _,
+            after_assigned: _,
+            max_set_size: _,
+            counterexample: _,
+            finalizers: _,
+            fp: _,
+            seed: _,
+            view_trace: _,
+            continue_policy: _,
+            simulate_mode: _,
+            jvm: _,
+            generate_spec_te: _,
+            tool_messages: _,
+        } = options;
+        let Plan {
+            storage,
+            depth,
+            graph,
+            // the backend below is the CPU
+            cpu_only: _,
+            admits_cpu: _,
+            // `graph` holds every dump
+            draws_graph: _,
+            // a warm run answers before the interpreter could
+            probes: _,
+            streams_from_interpreter: _,
+        } = plan;
+        let Storage {
+            checkpoint,
+            graph: keeps_graph,
+            // the search runs on these. `try_run` refuses a compact table for a VIEW and a
+            // graph budget for a temporal check once it has the entry
+            table: _,
+            slots: _,
+            frontier: _,
+            workers: _,
+            memory: _,
+            live_ram: _,
+        } = storage;
+        let walk = match (mode, walk) {
+            (Mode::Bfs, None) => None,
+            (Mode::Walk(_), Some(walk)) => Some(walk),
+            (Mode::Continue | Mode::Dfid(_), _) | (Mode::Bfs, Some(_)) | (Mode::Walk(_), None) => {
+                return None;
+            }
+        };
+        let walks = walk.is_none_or(|walk| {
+            let WalkPlan {
+                options,
+                // the report and the claim request hold these
+                kind: _,
+                aril: _,
+                // only `warpspec tlc` reports it
+                configured_traces: _,
+            } = walk;
+            let SimOptions {
+                file,
+                refuse_draws,
+                // the report and the claim request hold these
+                traces: _,
+                depth: _,
+                seed: _,
+                startup_seed: _,
+                replay: _,
+                workers: _,
+                // names the files of `file`
+                per_worker: _,
+            } = options;
+            file.is_none() && !refuse_draws
+        });
+        let admitted = walks
+            && matches!(backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
+            && output.tlc.is_none()
+            // what the command writes beside its answer is in the options by now
+            && *dumps == Dumps::default()
+            && !build_only
+            && !gpu_report
+            && max_code_bytes.is_none()
+            && !coverage
+            && dump.is_none()
+            && command_checks.is_empty()
+            && !continue_search
+            && dfid.is_none()
+            && depth.is_none()
+            && graph.is_none()
+            && !keeps_graph
+            && !checkpoint.active();
+        admitted.then_some(Self {
+            request: r,
+            plan,
+            walk,
+        })
+    }
+
+    /// The verified entry for this check, if the cache holds one
+    fn load(&self, pinned: &Pinned) -> Option<LoadedWarmStartup> {
+        let r = self.request;
+        crate::cache::load_warm_startup(
+            &r.spec,
+            &r.cfg,
+            &r.options,
+            r.compile,
+            &r.effects.cache,
+            pinned,
+            self.walk.is_some(),
+        )
+    }
 }
 
 fn build_request(
     warm: &WarmStartupMeta,
     model: &crate::cache::CachedModel,
-    walk_plan: Option<&warpspec_interp::WalkPlan>,
+    walk_plan: Option<&WalkPlan>,
 ) -> Option<ClaimRequest> {
     let search = match walk_plan {
         None => Search::Bfs,

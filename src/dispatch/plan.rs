@@ -83,14 +83,14 @@ pub(super) struct Plan {
     /// The option that reads the whole state graph
     pub(super) graph: Option<&'static str>,
     /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
-    draws_graph: bool,
+    pub(super) draws_graph: bool,
     /// Whether an effect-free run of the interpreter beside this check can answer in its place
     pub(super) probes: bool,
     /// Whether a CPU engine may answer
-    admits_cpu: bool,
+    pub(super) admits_cpu: bool,
     /// Whether TLC's message stream takes its runtime events from the interpreter at once,
     /// where a compiled engine was not asked for
-    streams_from_interpreter: bool,
+    pub(super) streams_from_interpreter: bool,
 }
 
 /// A [`Plan`] joined with the spec that loaded, which settles who may search for the check
@@ -158,6 +158,16 @@ impl Plan {
     /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
     pub(super) fn refuses_view(&self, has_view: bool) -> bool {
         has_view && matches!(self.storage.table, Keys::Compact(_))
+    }
+
+    /// The storage a breadth-first search of this check runs on. A fixed table bounds only the
+    /// search TLC would bound, as `bounded_by_slots` says of the spec's checks
+    pub(super) fn search_storage(&self, bounded_by_slots: bool) -> Storage {
+        let compact = matches!(self.storage.table, Keys::Compact(_));
+        Storage {
+            slots: self.storage.slots.filter(|_| compact || bounded_by_slots),
+            ..self.storage.clone()
+        }
     }
 
     /// This plan for the spec `ready` loaded, or why no engine can check it under these options

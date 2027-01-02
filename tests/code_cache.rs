@@ -1584,3 +1584,139 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
         "warm fallthrough must re-persist lazy trace walks into .wscode"
     );
 }
+
+/// Drops what differs between two runs of one command: times, rates and the cache's own state
+fn untimed(v: &mut Value) {
+    match v {
+        Value::Object(fields) => {
+            fields.retain(|k, _| {
+                !matches!(k.as_str(), "timings" | "cache" | "runner_log")
+                    && !k.starts_with("seconds")
+                    && !k.ends_with("_s")
+            });
+            fields.values_mut().for_each(untimed);
+        }
+        Value::Array(items) => items.iter_mut().for_each(untimed),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// A plain pass fills the cache first, so an option the warm path ignored would answer with that
+/// pass
+#[test]
+fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Warm.tla"),
+        "---- MODULE Warm ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = (x + 1) % 6\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+         Small == x < 6\nBack == []<>(x = 0)\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Warm.cfg"),
+        "SPECIFICATION Spec\nINVARIANT Small\nPROPERTY Back\n",
+    )
+    .unwrap();
+    // every file an option writes goes here, and each run starts without it
+    let out = root.join("out");
+    let run = |args: &[&str]| {
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir(&out).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("WARPSPEC_LIVE_SPILL_RAM")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CACHE_DIR", root.join("cache"))
+            .args(["check", "Warm.tla", "Warm.cfg", "--cpu"])
+            .args(["--cpu-backend", "jit", "--threads", "1", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let mut report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {output:?}"));
+        let hit = report["cache"]["hit"] == true;
+        untimed(&mut report);
+        let mut written: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| (e.file_name(), fs::read(e.path()).unwrap()))
+            .collect();
+        written.sort();
+        ((output.status.code(), report, written), hit)
+    };
+    let ((exit, plain, _), _) = run(&[]);
+    assert_eq!(exit, Some(0), "{plain}");
+    assert_eq!(plain["stats"]["distinct"], 6, "{plain}");
+    assert_eq!(fs::read_dir(root.join("cache/v1/warm")).unwrap().count(), 1);
+
+    let walks = [
+        "--skip-liveness",
+        "--traces",
+        "4",
+        "--depth",
+        "8",
+        "--seed",
+        "7",
+    ];
+    let mut commands: Vec<Vec<&str>> = [
+        &[][..],
+        &["--no-deadlock"],
+        &["--skip-liveness"],
+        &["--tlc-ints"],
+        &["--max-set-size", "100"],
+        &["--no-trace"],
+        &["--trace-limit", "1024"],
+        &["--int-bits", "8"],
+        &["--slots", "4096"],
+        &["--slots", "3"],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--slots", "1"],
+        &["--spill", "out", "--spill-ram", "0"],
+        &["--compact", "1024", "--spill", "out", "--spill-ram", "0"],
+        &["--auto-ram", "64M"],
+        &["--fp128"],
+        &["--no-dense-bitmap"],
+        &["--frontier", "64"],
+        &["--checkpoint", "out/saved"],
+        &["--checkpoint", "out/saved", "--skip-liveness"],
+        &["--coverage"],
+        &["--dump-dot", "out/graph.dot"],
+        &["--dump-states", "out/states"],
+        &["--dump-trace-json", "out/trace.json"],
+        &["--continue", "--skip-liveness"],
+        &["--dfid", "10", "--skip-liveness"],
+    ]
+    .map(<[_]>::to_vec)
+    .to_vec();
+    for mode in [
+        &["--simulate"][..],
+        &["--generate"],
+        &["--simulate", "--replay", "2"],
+    ] {
+        commands.push([mode, &walks].concat());
+    }
+    let (mut passed, mut other) = (0, 0);
+    for args in &commands {
+        let (cold, hit) = run(&[&args[..], &["--no-cache"]].concat());
+        assert!(!hit, "{args:?}");
+        for _ in 0..2 {
+            let (warm, _) = run(args);
+            assert_eq!(warm, cold, "{args:?}");
+        }
+        match cold.0 {
+            Some(0) => passed += 1,
+            _ => other += 1,
+        }
+    }
+    // the options that change the answer must be among the commands
+    assert!(
+        passed > 15 && other >= 2,
+        "{passed} passed, {other} did not"
+    );
+}
