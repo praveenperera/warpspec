@@ -1,4 +1,10 @@
-HANDOVER: 47dba732cf4670983fe511d25eed446566d510ec
+WORKING
+Mode:       1 "permissionMode":"auto"
+
+## Second session: setup
+Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faafd1753` with Java 21, CommunityModules jar and the v0.4.0 binary in place,
+60 GB free disk, 16 GB RAM, 4 CPUs. `cargo check --locked -p warpspec --tests` from nothing: under 100 s. `cargo build -p warpspec` after it: 81 s.
+The sections below are the handover of the first session, corrected as its claims are checked.
 
 # How much room a compiled value gets: handover
 
