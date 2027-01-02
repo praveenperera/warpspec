@@ -1,0 +1,89 @@
+//! The words by which a test names a command or a file, and the sources they may still be in
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use color_eyre::eyre::Result;
+use serde::Deserialize;
+
+use super::inventory::Tree;
+
+/// Two words or more, or a path. One common word says too little to show that a thing is gone
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct Phrase(String);
+
+impl TryFrom<String> for Phrase {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let words = normal(&text);
+        if words.contains([' ', '/']) {
+            Ok(Self(words))
+        } else {
+            Err(format!("{text:?} is neither two words nor a path"))
+        }
+    }
+}
+
+impl fmt::Display for Phrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl Phrase {
+    /// Whether each word still names something in `code`, as `gpu-suite` does the variant
+    /// `GpuSuite` its command is written as
+    pub fn names_only(&self, code: &BTreeSet<String>) -> bool {
+        let plain = |name: &str| name.replace(['-', '_'], "").to_lowercase();
+        let code: BTreeSet<_> = code.iter().map(|name| plain(name)).collect();
+        self.0.split(' ').all(|word| code.contains(&plain(word)))
+    }
+
+    /// Whether `strings`, such as the arguments of a command, have it as whole words in a row
+    pub fn is_in<'a>(&self, strings: impl Iterator<Item = &'a str>) -> bool {
+        let said: Vec<_> = strings.map(normal).collect();
+        format!(" {} ", said.join(" ")).contains(&format!(" {} ", self.0))
+    }
+}
+
+/// The text of each source, and its path
+#[derive(Debug, Default)]
+pub(super) struct Sources(BTreeMap<String, String>);
+
+impl Sources {
+    /// Everything but prose under the directories of code
+    pub fn at(root: &Path, commit: &str) -> Result<Self> {
+        const CODE: [&str; 5] = ["xtask", "src", "crates", "scripts", ":(exclude)*.md"];
+        let tree = Tree::of_paths(root, commit, &CODE)?;
+        Ok(Self::of(tree.texts()?))
+    }
+
+    pub fn of(texts: impl IntoIterator<Item = (String, String)>) -> Self {
+        let read = |(path, text): (String, String)| {
+            let words = format!("{} {}", normal(&path), normal(&text));
+            (path, words)
+        };
+        Self(texts.into_iter().map(read).collect())
+    }
+
+    /// A source that has `phrase`, even inside longer words
+    pub fn find(&self, phrase: &Phrase) -> Option<&str> {
+        let has = |(_, words): &(&String, &String)| words.contains(&phrase.0);
+        self.0.iter().find(has).map(|(path, _)| path.as_str())
+    }
+}
+
+/// The words of `text` with one space between them, however lines, quotes and commas part them
+fn normal(text: &str) -> String {
+    let text = ["\\n", "\\r", "\\t"]
+        .iter()
+        .fold(text.to_owned(), |text, escape| text.replace(escape, " "));
+    let words = text
+        .split(|c: char| !c.is_alphanumeric() && !"-_./".contains(c))
+        .map(|word| word.trim_matches(['.', '/']))
+        .filter(|word| word.contains(char::is_alphanumeric));
+    words.collect::<Vec<_>>().join(" ")
+}

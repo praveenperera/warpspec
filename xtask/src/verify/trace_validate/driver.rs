@@ -374,9 +374,11 @@ fn model_prints(stdout: &str) -> Result<Vec<String>> {
 
 /// Separates messages from prints. A print is a line outside TLC's message frames once SANY
 /// has finished, as SANY's own lines are unframed. A message TLC writes inside another, as it
-/// does for an error it did not expect, is part of the outer one's text
+/// does for an error it did not expect, is part of the outer one's text, as is one that a state
+/// quotes in a string
 pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
     const SANY_FINISHED: &str = "2219";
+    const TLC_FINISHED: &str = "2186";
     const START: &str = "@!@!@STARTMSG ";
     let edge = |line: &str, edge: &str| -> Option<String> {
         Some(line.strip_prefix(edge)?.strip_suffix(" @!@!@")?.to_owned())
@@ -387,7 +389,7 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
     for line in stdout.lines() {
         // the inner message starts on the line that introduces it
         let line = match (open.last_mut(), line.find(START)) {
-            (Some((_, text)), Some(at)) if at > 0 => {
+            (Some((_, text)), Some(at)) if at > 0 && edge(&line[at..], START).is_some() => {
                 text.push(line[..at].to_owned());
                 &line[at..]
             }
@@ -416,7 +418,11 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
                 output.messages.push(message);
             }
         } else {
-            ensure!(!line.contains("@!@!@"), "unreadable TLC message: {line}");
+            let marked = match open.last() {
+                Some(_) => line.starts_with("@!@!@"),
+                None => line.contains("@!@!@"),
+            };
+            ensure!(!marked, "unreadable TLC message: {line}");
             match open.last_mut() {
                 Some((_, text)) => text.push(line.to_owned()),
                 None if parsed => output.printed.push(line.to_owned()),
@@ -424,7 +430,9 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
             }
         }
     }
-    ensure!(parsed && open.is_empty(), "incomplete TLC messages");
+    // TLC ends before SANY runs where it cannot read the cfg
+    let finished = parsed || output.messages.iter().any(|m| m.code == TLC_FINISHED);
+    ensure!(finished && open.is_empty(), "incomplete TLC messages");
     Ok(output)
 }
 
@@ -609,6 +617,15 @@ mod tests {
         let error = output.messages.last().unwrap();
         assert_eq!((error.code.as_str(), error.severity), ("1000", 1));
         assert_eq!(error.text, "unexpected\n: \nboom");
+        let quoted = r#"/\ e = "@!@!@STARTMSG 2132:0 @!@!@\nboom\n@!@!@ENDMSG 2132 @!@!@""#;
+        let output = tool_output(&format!("{parsed}{}5\n", message(2217, quoted))).unwrap();
+        assert_eq!(output.messages.last().unwrap().text, quoted);
+        assert_eq!(output.printed, ["5"]);
+        let bad_cfg = message(5006, "expected a keyword") + &message(2186, "Finished in 1s");
+        let codes: Vec<_> = (tool_output(&bad_cfg).unwrap().messages.into_iter())
+            .map(|m| m.code)
+            .collect();
+        assert_eq!(codes, ["5006", "2186"]);
         for bad in [
             "1\n".to_owned(),
             format!("{parsed}@!@!@STARTMSG 2186:0 @!@!@\n"),

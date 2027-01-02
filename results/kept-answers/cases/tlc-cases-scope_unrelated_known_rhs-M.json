@@ -1,0 +1,242 @@
+{
+  "case": {
+    "id": "tlc-cases-scope_unrelated_known_rhs-M",
+    "spec": "tests/specs/tlc/cases/scope_unrelated_known_rhs/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Helper.tla": "dbba96a5c4155fd501baa70418c576040c28a108fefb97c8d343cda47139b65e",
+    "M.cfg": "6134bbe33712c503be27fa3aeeb2b3d2b0918b6fbddc399688539f97ffefa320",
+    "M.tla": "dac9338efd02ec7fca2e1c4da4419f4801bd991ff0eb4b15024c0ba6b9468a33"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg entry for Unused, scoped to a module or at a point"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Secret, which the root module's scope does not define, for Unused, and TLC refuses that (\"substitutes for Unused with the undefined identifier Secret\")"
+      }
+    }
+  }
+}

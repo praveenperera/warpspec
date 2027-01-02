@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "StandardOverrideSynonym",
+    "spec": "tests/specs/tlc/StandardOverride.tla",
+    "cfg": "StandardOverrideSynonym"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "StandardOverride.tla": "a42d18c55afa1f2e181a7ebdb270d204408f4a880b0588fe7a13cdeb9bb2119a",
+    "StandardOverrideSynonym.cfg": "91d7b514517476c8055d9e3bdcd75b7ac1b1e43abcd32b7b6d148150ee4f35d9"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg replaces the standard operator <="
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names <=, which SANY spells \\leq, and TLC refuses that (\"the identifier <= does not appear in the specification\")"
+      }
+    }
+  }
+}

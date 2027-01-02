@@ -593,7 +593,8 @@ A row also says what v0.4.0 did in each mode. A mode is an engine and a way to s
 A row names all 24 modes, and a mode v0.4.0 refused says so. A run that
 ran out of time or memory is `not_captured`, which is neither an answer nor a stop. Each answer names the engine that
 gave it and, after a fallback, the reason. On a default check the interpreter's probe may finish
-first and hide that the compiled model stops, so `auto` also runs with `WARPSPEC_TIER0=off`.
+first and hide that the compiled model stops. Only the modes where no probe runs are held to the
+engine, so `auto` also runs with `WARPSPEC_TIER0=off`.
 
 `options.toml` lists command lines, each with a row under `options/`. `warpspec tlc` and TLC run
 with the same options, and `warpspec check` with options that ask TLC the same, where it has them.
@@ -604,38 +605,72 @@ must still work.
 cargo xtask verify kept-answers check                # build this checkout and judge it
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
+cargo xtask verify kept-answers build --out DIR      # build this checkout for check --build DIR
+cargo xtask verify kept-answers judge FILE...        # judge what check --evidence FILE saved
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
-cargo xtask verify kept-answers history --base REF   # no row changed without an entry
+cargo xtask verify kept-answers history --base REF   # no row changed, no open loss added without an entry
+cargo xtask verify kept-answers open-losses FILE...  # write the open losses from a full check's evidence
 ```
 
 For a pull request there is `--scope engines`, which no workflow runs yet. It has four modes: `interp`, `auto` with
 and without the interpreter's probe, and `jit`. They cover the answers, the prints, the registers
 and the engine that answers. The scope leaves out a warm cache, the hash table, `--fp128`,
 `--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate` and
-`--generate`, and the check prints that list. The nightly run and releases run all 24 modes.
+`--generate`, and the check prints that list. The nightly run uses `--scope full`, with
+all 24 modes, and a release `--scope release`, which also refuses undocumented differences.
+
+In CI one job builds `warpspec` once for the four parts of the check. `build` records the commit
+and the binary's SHA-256, and `check --build` refuses a binary that does not match them or is of
+another commit. Each part saves its evidence, and `judge` reads all of it at the end, so a part
+that did not run fails. A part with no case fails too.
+
+`baseline --passed FILE` saves a pass and does not run again within a week while these are the same:
+the rows, the specs and cfgs they name, v0.4.0's archive, and the sources of `xtask` and of the
+crates it is built from. It prints that it did not run, or what made it run. Where there is no
+earlier pass to compare, it runs. `--always` makes it run, as for a release.
 
 | Result | Meaning |
 |---|---|
 | `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
+| `OPEN` | `--scope release` only: `open-losses.toml` has entries. The other scopes print how many they passed over |
 | `BROKEN` | The run ran out of time or memory, or wrote no readable report |
-| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record |
+| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record. `STALE` also names an entry that no longer applies |
+| `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
+| `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
+| `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
 | `EXCUSED` | The build stops where v0.4.0's verdict was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
 
 TLC decides what is right, so an answer that differs from TLC's fails even where v0.4.0 gave the
-same one, and an answer must have the counts and names v0.4.0 left out. Where TLC's answer is a
-bug listed in `docs/tlc-compatibility.md`, giving it fails. Four rules cover what TLC does not
+same one. `results/kept-answers/differences.toml` lists the known differences, one entry for each
+case and part (`counts`, `depth`, `trace`, `prints`, `repeated-prints`, `registers` or
+`other-properties`), with the modes and a reason. An entry holds only while the part is what
+v0.4.0 gave, and fails once it is TLC's. None can name a wrong verdict. A release also needs
+`documented`, a heading of `docs/tlc-compatibility.md`. Where TLC's answer is a
+bug listed in `docs/tlc-compatibility.md`, giving it fails. These rules cover what TLC does not
 decide:
 
 - The lines TLC prints again while it rebuilds a counterexample are compared as
   `repeated-prints`, apart from the search's own. A resumed search may print only the end of the
   sequence.
-- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with three
-  seeds, and where the seed changes its answer, a walk is held to the verdicts it gave.
+- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with up
+  to sixteen seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
+  that draws values at random is treated the same in every search, as is `-dfid` where it finds
+  a failure, since TLC draws the order it deepens in. A row where v0.4.0 gave TLC's answer
+  under seed 0 keeps that one.
+- TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
+  support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
+- After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.
+- A search TLC did not finish, as where `-continue` never ends, is not run. The check prints how
+  many there are.
+- Where TLC names no invariant, no property or no totals, any that WarpSpec gives are accepted.
 - TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
   `docs/cli.md` says. That difference alone is not a failure.
-- WarpSpec's integers have 64 bits by default, so a model on which TLC's 32-bit integers
-  overflow is checked with `tlc_ints = true`.
+- WarpSpec's integers have 64 bits by default, so TLC decides a model on which its 32-bit
+  integers overflow only with `tlc_ints = true`. Without it, the previous release's answer counts.
+- `tests/specs/tier0/OneBig.tla` is no case. Each run builds a value of 2.5 million entries, so its
+  24 modes take over 20 minutes. `tests/tier0.rs` checks its answer on the interpreter and `auto`,
+  but not under forced `jit`, which v0.4.0 refused on models like it.
 
 A stop that replaces an answer needs an entry in `xtask/src/verify/kept_answers/allowed.rs`. An
 entry names a case, the engines and the ways to search, never the stop's message, and holds only
@@ -648,6 +683,13 @@ while its ground does:
 | A documented TLC bug | Every engine | `docs/tlc-compatibility.md` lists the case |
 
 An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose.
+
+`results/kept-answers/open-losses.toml` lists the answers that are lost today. An entry has a case,
+its modes, what the build gives instead and a reason. An entry fails once its case answers again
+or gives something else, so the list only shrinks, and `history` refuses a new entry without an
+`[[open_loss]]` in `changes.toml`. A `WRONG` answer cannot be listed. With `--scope release` a
+list with any entry fails. `open-losses` writes the file from the evidence of every part of a
+`--scope full` check of one commit, and fails if anything else is wrong in it.
 
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
 with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails
@@ -677,7 +719,10 @@ The same rules hold for the helpers and tables tests share. To replace a test, a
 `results/kept-tests/replaced.toml` that names the tests that check the behavior now. Each of them
 must exist and run in CI. If the code a deleted test named is gone too, name that code in
 `code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
-the code is there. An entry for a weakened test holds the digest of its new expectations,
+the code is there. For a test of a removed command or file, write `words_gone = ["verify old-suite"]`
+with words its strings have in a row. The entry fails while a file under `xtask`, `src`, `crates`
+or `scripts` other than Markdown has them, tests included, or while each word still names code. One word
+that is no path is refused. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads
