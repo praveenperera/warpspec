@@ -1064,3 +1064,407 @@ protected_by = [
     "warpspec/check::continue_search::an_error_stops_the_continued_search_at_tlc_totals",
 ]
 reason = "The model still ends in the same evaluation error; its row now also gives the exit code and where it was raised"
+
+[[replaced]]
+test = "warpspec-abi/lib::check_order::tests::a_liveness_error_on_the_stopped_state_leaves_the_recorded_exit"
+change = { weakened = "015d36cec148dbc497853d17acd9b4f15135cf3932a1b9fda100492f77684daf" }
+protected_by = [
+    "warpspec-abi/lib::check_order::tests::a_liveness_error_on_the_stopped_state_leaves_the_recorded_exit",
+    "warpspec/soundness_audit::liveness_after_stop::an_error_in_the_liveness_step_after_a_stop_skips_tlc_s_replay",
+]
+reason = "The exits after a liveness error are still checked here and on real specs; only an unused reader of one report field went"
+
+[[replaced]]
+test = "warpspec-abi/lib::check_order::tests::only_a_mode_with_a_constraint_step_orders_it_against_the_invariants"
+change = "deleted"
+protected_by = [
+    "warpspec-abi/lib::check_order::tests::only_the_exhaustive_searches_check_the_constraint_before_the_invariants",
+    "warpspec-abi/lib::check_order::tests::simulation_checks_an_initial_states_invariants_before_its_constraint",
+    "warpspec-abi/lib::check_order::tests::simulation_checks_a_successor_before_its_constraints",
+    "warpspec-abi/lib::check_order::tests::search_modes_check_a_successor_after_both_constraints_and_the_seen_set",
+]
+reason = "Other tests check where each mode runs its constraint and its invariants, for initial states and for successors"
+
+[[replaced]]
+test = "warpspec-abi/lib::check_order::tests::search_modes_check_a_successor_after_both_constraints_and_the_seen_set"
+change = { weakened = "17e2255b8c60d32ab6c6dc3820f9fc3c2292e39a5f370902bb35a7ac1c4eeb16" }
+protected_by = [
+    "warpspec-abi/lib::check_order::tests::search_modes_check_a_successor_after_both_constraints_and_the_seen_set",
+]
+reason = "The same test still fixes the whole order of steps for a successor; a second way of asking for it went"
+
+[[replaced]]
+test = "warpspec-abi/lib::check_order::tests::simulation_checks_a_successor_before_its_constraints"
+change = { weakened = "30326169111dcaef75644a89eb557b299174498bf0fc592e9a9b77880fdfe11e" }
+protected_by = [
+    "warpspec-abi/lib::check_order::tests::simulation_checks_a_successor_before_its_constraints",
+]
+reason = "The same test still fixes the whole order of steps for a successor in a simulation"
+
+[[replaced]]
+test = "warpspec-abi/lib::check_order::tests::the_replay_overrides_the_exit_as_tlc_does_in_each_mode"
+change = { weakened = "5e9d1743145ec9d6a309f4ae0933f94f2bf389f8d3f592e47a613a9138928b73" }
+protected_by = [
+    "warpspec-abi/lib::check_order::tests::the_replay_overrides_the_exit_as_tlc_does_in_each_mode",
+]
+reason = "Every exit code for each mode is still asserted; only a helper that told whether the rule reads the class went"
+
+[[replaced]]
+test = "warpspec-abi/lib::tests::packed_build_round_trip_and_overflow_semantics"
+change = { weakened = "01dd02d494ca6d61ae157d8d564ff617897341a739bbe2bb1cbfdc69019020d8" }
+protected_by = ["warpspec-abi/lib::tests::packed_build_round_trip_and_overflow_semantics"]
+reason = "The same facts about a packed build are asserted through its decoded form"
+
+[[replaced]]
+test = "warpspec-abi/lib::tests::site_sentinels_and_stop_wire_tags_round_trip"
+change = { weakened = "f5e8f33225bc71094300984c71b054eefa67fcb4daa4e3c91da0901ad0e03c55" }
+protected_by = ["warpspec-abi/lib::tests::site_sentinels_and_stop_wire_tags_round_trip"]
+reason = "The same stop kinds round-trip through their wire tags, with more kinds than before"
+
+[[replaced]]
+test = "warpspec-cachefile/lib::tests::write_copy_lock_and_create_dir_refuse_symlinks_without_touching_targets"
+change = "deleted"
+protected_by = [
+    "warpspec-cachefile/lib::tests::write_stage_lock_and_create_dir_refuse_symlinks_without_touching_targets",
+]
+reason = "The renamed test checks that writes, staged copies, locks and new directories refuse symlinks and leave targets alone"
+
+[[replaced]]
+test = "warpspec-cranelift/malformed::second_hash_of_another_state_width_is_refused"
+change = { weakened = "2b4641fcd61166fe34acb5d62d31474192179cca51fb6938ec8e5d489ed8d98b" }
+protected_by = ["warpspec-cranelift/malformed::second_hash_of_another_state_width_is_refused"]
+reason = "The same refusal of a second hash over two words and the same value 12 for one word; the model is built directly"
+
+[[replaced]]
+test = "warpspec-cranelift/malformed::undeclared_entry_point_parameter_is_refused"
+change = { weakened = "e6a11b813d02538dfeef7f69c4cbc04f1461ed002e2b0df125e1281a5668c0ac" }
+protected_by = ["warpspec-cranelift/malformed::undeclared_entry_point_parameter_is_refused"]
+reason = "The same undeclared parameter is refused and named; the verifier may now refuse it before the compiler does"
+
+[[replaced]]
+test = "warpspec-cranelift/models::pruned_state_checks_match_rustc"
+change = "deleted"
+protected_by = [
+    "warpspec-cranelift/differential::pruned_invariant",
+    "warpspec-cranelift/differential::pruned_invariant_on_a_sequence",
+    "warpspec-cranelift/differential::pruned_invariant_with_no_state_kept",
+    "warpspec-cranelift/models::pruned_state_checks_stop_the_search",
+    "warpspec-cranelift/models::packed_probe_cannot_drop_checks_in_a_verdict",
+    "warpspec-host/lib::liveness::tests::truncated_append_on_a_pruned_step_stops_the_run",
+    "warpspec-host/lib::liveness::tests::guard_over_a_cut_short_append_stops_the_run",
+]
+reason = "Other tests compare the checks on pruned states with rustc's build of the same models and require them to fire"
+
+[[replaced]]
+test = "warpspec-cranelift/traced::cursor_slots_match_rustc"
+change = "deleted"
+protected_by = ["warpspec-cranelift/differential::trace_missionaries_agrees_with_rustc"]
+reason = "The comparison with rustc of a model that lists successors by cursor moved to another test file"
+
+[[replaced]]
+test = "warpspec-cranelift/traced::overflow_slot_matches_rustc"
+change = "deleted"
+protected_by = [
+    "warpspec-cranelift/differential::packed_trace_faults",
+    "warpspec-cranelift/traced::a_raising_slot_is_named_and_leaves_no_site",
+    "warpspec-cranelift/traced::unknown_fault_round_trips",
+]
+reason = "Other tests compare the overflowing slot, its code and its site with rustc's build"
+
+[[replaced]]
+test = "warpspec-cranelift/traced::plain_slots_match_rustc"
+change = "deleted"
+protected_by = [
+    "warpspec-cranelift/differential::ewd998_n3_agrees_with_rustc",
+    "warpspec-cranelift/differential::trace_hanoi_agrees_with_rustc",
+]
+reason = "The comparison of the two models with rustc moved to another test file, over 1,000 reachable and changed states"
+
+[[replaced]]
+test = "warpspec-cranelift/traced::pruning_fault_matches_rustc"
+change = "deleted"
+protected_by = [
+    "warpspec-cranelift/differential::packed_trace_faults",
+    "warpspec-cranelift/traced::a_pruning_fault_names_its_check",
+]
+reason = "Other tests compare an error in a check on a pruned state with rustc's build and require the name of the check"
+
+[[replaced]]
+test = "warpspec-intern/lib::order::tests::try_sort_sorts_stably_and_stops_on_error"
+change = "deleted"
+code_gone = ["try_sort"]
+reason = "A private merge sort is gone: sets are now sorted only after every pair is known to compare, so no comparison can fail midway"
+
+[[replaced]]
+test = "warpspec-interp/community::a_speculative_check_refuses_the_first_process"
+change = "deleted"
+protected_by = ["warpspec-interp/community::a_recorded_check_refuses_the_first_process"]
+reason = "The renamed test requires the same refusal of a process in a check that may not touch the host"
+
+[[replaced]]
+test = "warpspec-interp/community::json_of_a_record_tlc_holds_as_written_is_refused"
+change = "deleted"
+protected_by = ["warpspec-interp/community::json_of_a_record_follows_its_written_order"]
+reason = "The refusal became TLC's answer: the JSON lists the fields in the order they were written, with TLC's counts"
+
+[[replaced]]
+test = "warpspec-interp/community::tostring_of_a_record_of_several_fields_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/community::tostring_of_records_in_names_order_prints_as_tlc_prints_it",
+    "warpspec-interp/community::a_record_written_out_of_names_order_prints_as_tlc_prints_it",
+]
+reason = "The refusal became TLC's answer: records print in TLC's order of fields, with TLC's counts"
+
+[[replaced]]
+test = "warpspec-interp/lib::cbor::tests::refuses_sets_mixing_function_forms"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::sorts_shorter_functions_before_records"]
+reason = "The same two inputs, refused before, are now decoded: the shorter function sorts before the record, as TLC compares sizes first"
+
+[[replaced]]
+test = "warpspec-interp/lib::check::tests::sorted_orders_nested_keys"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/lib::check::recovery::render::tests::trace_metadata_sort_preserves_record_field_order",
+]
+reason = "The keys of a trace step and its variables are still sorted; a record inside a value now keeps TLC's field order"
+
+[[replaced]]
+test = "warpspec-interp/lib::formats::tests::java_format_takes_positional_and_sequential_strings"
+change = "deleted"
+protected_by = [
+    "warpspec-tlc-value/lib::formats::tests::java_format_takes_positional_and_sequential_strings",
+]
+reason = "The same test moved to another crate with an identical body"
+
+[[replaced]]
+test = "warpspec-interp/lib::formats::tests::json_round_trips_as_the_json_module_does"
+change = "deleted"
+protected_by = ["warpspec-tlc-value/lib::formats::tests::json_round_trips_as_the_json_module_does"]
+reason = "The same test moved to another crate; only the name of the memory budget changed"
+
+[[replaced]]
+test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
+change = { weakened = "e633e1ea4d9ee948b9c3e62630d4175e8bd89655cef598298ed2a384fb80c46f" }
+protected_by = [
+    "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge",
+]
+reason = "The same lasso and its credited edge are asserted, with one more case that must be refused"
+
+[[replaced]]
+test = "warpspec-interp/parity::parallel_liveness_flush_preserves_cross_parent_step_vs_state_error_order"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/parity::ordered_liveness_preserves_cross_parent_step_vs_state_error_order",
+]
+reason = "The renamed test has all four specs on one and four workers; one now reads the new successor's own domain, as TLC does"
+
+[[replaced]]
+test = "warpspec-interp/parity::view_with_symmetry_matches_tlc_semantics_serial_and_parallel"
+change = { weakened = "9ae7772eb33e4c290814dbd7ab204901aebdc6d1f308d0a7050c185b5a77edee" }
+protected_by = [
+    "warpspec-interp/parity::view_with_symmetry_matches_tlc_semantics_serial_and_parallel",
+]
+reason = "Liveness under SYMMETRY with VIEW is refused without an option, as before; its answer on the reduced graph now needs a test setting"
+
+[[replaced]]
+test = "warpspec-interp/review::let_instance_hygiene_action_labels_and_rec_fn_startup_domain"
+change = { weakened = "ad4e0da45aa3074f1c173d493357ec61b5bf8ff6024371bce3e76b36f0fe5f11" }
+protected_by = [
+    "warpspec-interp/review::let_instance_hygiene_action_labels_and_rec_fn_startup_domain",
+]
+reason = "The same specs, counts and prints are asserted; the refusal is checked more strictly"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::empty_arrays_agree_with_rustc"
+change = "deleted"
+protected_by = ["warpspec-lir/diff_fuzz::sequencing::ordered_operands_and_aggregate_comparisons"]
+reason = "Another test compares the same programs on empty arrays with rustc on every backend"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::interp_orders_and_compares_what_cxx_refuses"
+change = "deleted"
+protected_by = ["warpspec-lir/diff_fuzz::sequencing::ordered_operands_and_aggregate_comparisons"]
+reason = "Another test runs the same programs, which both GPU languages now also answer as rustc does"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_aggregate_comparisons_refused"
+change = "deleted"
+protected_by = ["warpspec-lir/diff_fuzz::sequencing::ordered_operands_and_aggregate_comparisons"]
+reason = "The comparison that was refused in the GPU languages is now answered as rustc does"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_cuda_narrow_negation_wraps"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/diff_fuzz::curated_matrix_agrees_across_backends",
+    "warpspec-lir/diff_fuzz::random_programs_agree_across_backends",
+]
+reason = "The matrix of integer operations negates every narrow width at its limits on all backends and compares with rustc"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_interpreter_refuses_writes_through_shared_refs"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/diff_fuzz::interpreter_rejects_writes_through_shared_references",
+    "warpspec-lir/diff_fuzz::interpreter_searches_to_tlc_counts",
+]
+reason = "The renamed test requires the same refusal of a write, a call and a mutable borrow through a shared reference"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_open_operand_order_refused"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/diff_fuzz::sequencing::ordered_operands_and_aggregate_comparisons",
+    "warpspec-lir/build_direct::helper_operands_run_once_in_order_and_only_where_evaluated",
+]
+reason = "The nine programs refused before are now answered in rustc's order on every backend"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_side_effects_run_once"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/build_direct::helper_operands_run_once_in_order_and_only_where_evaluated",
+    "warpspec-lir/diff_fuzz::sequencing::ordered_operands_and_aggregate_comparisons",
+    "warpspec-lir/build_direct::builder_refuses_bad_literals_layouts_and_control_flow",
+    "warpspec-lir/diff_fuzz::curated_matrix_agrees_across_backends",
+]
+reason = "Other tests require each operand with an effect to run once and in order, and refuse a call in a destination's index"
+
+[[replaced]]
+test = "warpspec-lir/lower::every_model_lowers_to_both_dialects"
+change = "deleted"
+protected_by = ["warpspec-lir/lower::every_gpu_probe_lowers_to_both_dialects"]
+reason = "The renamed test lowers every model to both GPU languages and checks the same parts"
+
+[[replaced]]
+test = "warpspec-lir/lower::every_model_round_trips_through_the_wire_format"
+change = { weakened = "005197cc2b6d76461946dfa714dd845e640c655dde6ffc649fbc1c73af03a4d7" }
+protected_by = ["warpspec-lir/lower::every_model_round_trips_through_the_wire_format"]
+reason = "The same models read back unchanged from the file, and files of another version or model are refused"
+
+[[replaced]]
+test = "warpspec-lir/lower::msl_lowers_wide_integers_to_its_two_word_structs"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/diff_fuzz::curated_matrix_agrees_across_backends",
+    "warpspec-lir/diff_fuzz::random_programs_agree_across_backends",
+]
+reason = "The matrix of integer operations runs 128-bit shifts, casts and products in both GPU languages and compares with rustc"
+
+[[replaced]]
+test = "warpspec-lir/lower::pruned_state_checks_lower_for_the_gpu"
+change = { weakened = "61cbcaf18654b9e270f568434fd4c10597f739942a2baf39662c1893942c364c" }
+protected_by = ["warpspec-lir/lower::pruned_state_checks_lower_for_the_gpu"]
+reason = "The same refusal kinds, reasons and hints are asserted for models with checks on pruned states"
+
+[[replaced]]
+test = "warpspec-lir/rust_emit::emitted_rust_host_arena_visitor_and_features"
+change = { weakened = "c8ebbd839e2160931d4869feaedda1fb275ec34d75b494905d4010df648b96d5" }
+protected_by = ["warpspec-lir/rust_emit::emitted_rust_host_arena_visitor_and_features"]
+reason = "The same calls are refused without a visitor module, and the same features, build and output 42 are asserted"
+
+[[replaced]]
+test = "warpspec-lir/rust_emit::every_checked_in_model_emits_warning_free_rust_and_round_trips"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/rust_emit::every_checked_in_model_emits_warning_free_rust",
+    "warpspec-lir/lower::every_model_round_trips_through_the_wire_format",
+]
+reason = "The renamed test builds every model without warnings and checks its features; another reads each model back from its file"
+
+[[replaced]]
+test = "warpspec-sema/lib::scopes::tests::resolves_local_and_bare_instance_declarations_by_module_and_decl_id"
+change = "deleted"
+protected_by = ["warpspec-sema/lib::scopes::tests::resolves_local_and_bare_instance_declarations"]
+reason = "The renamed test checks the same copied, written and hidden definitions; a module query no product code called went"
+
+[[replaced]]
+test = "warpspec-sema/lib::shadow::tests::modified_standard_module_is_refused"
+change = { weakened = "6805924f9ff5ff08f1c2b1d56705eb11c5bd6aa65fd648bd74ce9abe2107de37" }
+protected_by = [
+    "warpspec-sema/lib::shadow::tests::modified_standard_module_is_refused",
+    "warpspec-sema/lib::shadow::resolution::tests::a_standard_copy_is_native_only_while_its_tokens_stay_in_place",
+]
+reason = "The changed copy is still refused; the second assertion called a function that no product code used"
+
+[[replaced]]
+test = "warpspec-sema/lib::shadow::tests::unmodified_standard_module_with_comment_diff_is_builtin"
+change = { weakened = "30c1a2af3e6d9804ad134509768b987c1a432c425c0c44aaa308cc104283b766" }
+protected_by = [
+    "warpspec-sema/lib::shadow::tests::unmodified_standard_module_with_comment_diff_is_builtin",
+    "warpspec-sema/lib::shadow::resolution::tests::a_standard_copy_is_native_only_while_its_tokens_stay_in_place",
+]
+reason = "A copy that differs by a comment still counts as built in; the second assertion called a function no product code used"
+
+[[replaced]]
+test = "warpspec-tableau/lib::frontend::tests::recursive_temporal_cycle_reports_stack_overflow_while_terminating_recursion_succeeds"
+change = "not_run"
+protected_by = [
+    "warpspec-tableau/lib::frontend::tests::recursive_temporal_cycle_reports_stack_overflow_while_terminating_recursion_succeeds",
+]
+reason = "The test is unchanged and runs by default, because the crate's default features include the one it needs"
+
+[[replaced]]
+test = "warpspec-tableau/lib::gba::tests::safety_sink_and_tracker_match_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec-tableau/lib::gba::tests::a_safety_tableau_has_an_empty_accepting_sink",
+    "warpspec-tableau/lib::tlc_graph::tests::an_accepting_particle_on_a_revisit_reports_the_shortest_path_to_its_pair",
+    "warpspec-tableau/lib::tlc_graph::tests::a_revisit_through_earlier_states_reports_their_path_again",
+]
+reason = "Three tests check the same three formulas and the same two traces"
+
+[[replaced]]
+test = "warpspec-trace/lib::value::tests::json_keys_stay_apart_and_sorted"
+change = "deleted"
+protected_by = [
+    "warpspec-trace/lib::value::tests::json_keys_keep_their_order_and_identity",
+    "warpspec-host/lib::trace::tests::json_keys_stay_apart",
+]
+reason = "Keys of one name still stay apart; objects now list keys in the order of the value, which is TLC's, and no longer sorted"
+
+[[replaced]]
+test = "warpspec-value/lib::val::tests::seq_is_never_empty"
+change = "deleted"
+protected_by = ["warpspec-tlc-value/lib::val::tests::seq_is_never_empty"]
+reason = "The same test moved to another crate with the same four assertions"
+
+[[replaced]]
+test = "warpspec-cranelift/malformed::refused"
+change = { weakened = "398fdc9ed79baa65b6b727997077f93a9022ea43a1cf2caa5e13220b8d27295b" }
+protected_by = [
+    "warpspec-cranelift/malformed::bare_return_from_a_valued_function_is_refused",
+    "warpspec-cranelift/malformed::let_ref_of_another_type_is_refused",
+    "warpspec-cranelift/malformed::reference_argument_of_another_type_is_refused",
+    "warpspec-cranelift/malformed::value_for_a_mut_parameter_is_refused",
+]
+reason = "This helper still fails when a malformed module compiles; the tests that call it assert which item is at fault and why"
+
+[[replaced]]
+test = "warpspec-cranelift/malformed::traced_refused"
+change = { weakened = "526e893162a091ccd398ba1a35b77b814223054daed12bb7abea9bd614ccbb30" }
+protected_by = ["warpspec-cranelift/malformed::enabled_of_another_state_width_is_refused"]
+reason = "This helper still fails when a malformed module compiles; the test that calls it asserts which item is at fault and why"
+
+[[replaced]]
+test = "warpspec-pcal/lib::translate::tests::check_fixture"
+change = { weakened = "269f5e57f040515adcb1e06dccd418e5bd315dbab00bd0a98dd799c5f0566715" }
+protected_by = [
+    "warpspec-pcal/lib::translate::tests::matches_pcal_trans_on_fixtures",
+    "warpspec-pcal/macro_returns::ast_printer_formats_none_procedure_as_null",
+]
+reason = "This helper is now stricter: a missing procedure must print as null, as pcal.trans prints it"
+
+[[replaced]]
+test = "warpspec-syntax/lib::sema::level::tests::op_def"
+change = { weakened = "8721375b7cc47edd8e32bb57043d61651030c73f2308e5c27bcbe9ab9fd0978c" }
+protected_by = [
+    "warpspec-syntax/lib::sema::level::tests::parameter_used_at_action_level",
+    "warpspec-syntax/lib::sema::level::tests::recursive_operator_with_a_primed_argument_is_an_error",
+    "warpspec-syntax/lib::sema::level::tests::shared_definition_is_checked_once",
+    "warpspec-syntax/lib::sema::level::tests::unused_parameter_stays_unchecked",
+    "warpspec-syntax/lib::sema::level::tests::primed_and_enabled_parameters_are_non_leibniz",
+]
+reason = "This helper builds a definition for other tests and lost only a field that no code read"
