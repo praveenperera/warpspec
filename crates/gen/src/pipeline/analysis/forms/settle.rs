@@ -1,6 +1,7 @@
 //! Whether an expression gives the same value, held the same way, at every use
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
@@ -9,6 +10,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::ConstantForm;
 
 use super::super::callgraph::kept;
+use super::calls::{Answer, Question};
 use super::class::{SetClass, bound};
 use super::scope::Slots;
 use super::variables::Given;
@@ -30,6 +32,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         let forms = Forms {
             asked,
             steps: Cell::new(self.steps.get()),
+            calls: self.calls.clone(),
             ..*self
         };
         let res = query(&forms);
@@ -67,7 +70,13 @@ impl<'a, 'v> Forms<'a, 'v> {
             return true;
         }
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.through_alias(e, body, frames, |s| s.settled(body, &inner, next));
+            let question = Question::Settled(self.asked);
+            let ask = || {
+                let settled = |s: &Self| s.settled(body, &inner, next);
+                Answer::Holds(self.through_alias(e, body, frames, settled))
+            };
+            let answer = self.remembered(question, (e, body), frames, next, ask);
+            return matches!(answer, Answer::Holds(true));
         }
         let of = |x: &'a Expr| self.settled(x, frames, next);
         let all = |xs: &'a [Expr]| xs.iter().all(&of);
@@ -145,6 +154,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         vars: self.vars.primed(witness),
                         frozen: None,
                         steps: Cell::new(self.steps.get()),
+                        calls: Rc::default(),
                         ..*self
                     };
                     let result = shifted.settled(x, frames, next);

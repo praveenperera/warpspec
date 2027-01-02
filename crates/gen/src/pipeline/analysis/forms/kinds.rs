@@ -7,6 +7,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::recursion::constant;
+use super::calls::{Answer, Question};
 use super::class::{SetClass, bound};
 use super::scope::Slots;
 use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
@@ -168,7 +169,14 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
+            let ask = || {
+                let kind = |s: &Self| s.func_kind(body, &inner, next);
+                Answer::Kind(self.through_alias(e, body, frames, kind))
+            };
+            return match self.remembered(Question::FuncKind, (e, body), frames, next, ask) {
+                Answer::Kind(kind) => kind,
+                Answer::Class(_) | Answer::Holds(_) => FuncKind::Unknown,
+            };
         }
         match &e.kind {
             ExprKind::Lit(_)
@@ -428,9 +436,15 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(set, frames) {
-            return self.through_alias(set, body, frames, |s| {
-                s.member_func_kind(body, &inner, next)
-            });
+            let ask = || {
+                let kind = |s: &Self| s.member_func_kind(body, &inner, next);
+                Answer::Kind(self.through_alias(set, body, frames, kind))
+            };
+            let question = Question::MemberFuncKind;
+            return match self.remembered(question, (set, body), frames, next, ask) {
+                Answer::Kind(kind) => kind,
+                Answer::Class(_) | Answer::Holds(_) => FuncKind::Unknown,
+            };
         }
         match &set.kind {
             ExprKind::SetEnum(xs) => xs

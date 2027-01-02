@@ -31,6 +31,8 @@ mod members;
 mod stream;
 mod structure;
 
+use std::rc::Rc;
+
 use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
@@ -62,6 +64,10 @@ pub(super) use structure::ranked_fields;
 /// The frames a membership shape's sets are specialized in: a LET definition of no arguments
 /// and an argument passed unevaluated are aliases the shape follows; a value is not
 impl<'a> ShapeFrames<'a> for Env<'a> {
+    fn address(&self) -> usize {
+        self.as_ref().map_or(0, |f| Rc::as_ptr(f).addr())
+    }
+
     fn global() -> Self {
         None
     }

@@ -8,7 +8,7 @@ use super::super::entries::Evaluated;
 use super::super::env::Env;
 use super::super::{Failing, Fails, Halt, R, Spec, St, sorts, static_bool, unsupported};
 use super::Demand;
-use crate::pipeline::analysis::ShapeId;
+use crate::pipeline::analysis::{ShapeId, same_call};
 use crate::pipeline::core_ir::{Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, End, Sort, Stmt};
 
 /// How an arm of a conditional ended: the statements it wrote and the value it yields, or the
@@ -50,6 +50,11 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         let c = self.truth(c, env, st, "an IF condition")?;
+        // one value, whatever `c` is: a definition that names another in both arms, as those it
+        // names do in theirs, would take code for every path
+        if same_call(a, b, env) {
+            return self.evaluated(a, env, st, d);
+        }
         self.conditional_value(
             c,
             |s| s.evaluated(a, env, st, d),

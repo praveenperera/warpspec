@@ -8,6 +8,7 @@
 //! link different properties of variables and parameters, so the scan settles all the
 //! properties together before specialization reads any of them
 
+mod calls;
 mod class;
 mod frozen;
 mod kinds;
@@ -16,7 +17,9 @@ mod settle;
 mod variables;
 
 use std::cell::Cell;
+use std::rc::Rc;
 
+use calls::Calls;
 use frozen::ConstProps;
 use scope::{Holders, Slots};
 use warpspec_sema::alias::Local;
@@ -29,6 +32,7 @@ use warpspec_sema::startup::CompilerInput;
 use super::callgraph::kept;
 use super::effects::EffectFacts;
 
+pub(crate) use calls::same_call;
 pub(crate) use class::{SetClass, UnionOrder};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
@@ -36,7 +40,7 @@ pub(super) use variables::variables;
 pub(crate) use variables::{Assignment, Given, scan_target};
 
 /// How many names and calls a form is followed through
-const DEPTH: u32 = 32;
+const DEPTH: u32 = 256;
 
 /// How many nodes one question about a form may visit, since arguments used more than once
 /// are followed at each use
@@ -221,7 +225,9 @@ struct Inside<'a> {
 }
 
 /// The frames a set expression's names are read in, as one pass lays them out
-pub(crate) trait ShapeFrames<'a>: Clone {
+pub(crate) trait ShapeFrames<'a>: Clone + 'a {
+    /// Where the innermost frame is held, which tells it from every other held frame
+    fn address(&self) -> usize;
     /// The frames of a global operator's body, which reads no local name
     fn global() -> Self;
     /// These frames with LET group `g`'s frame pushed
@@ -587,6 +593,7 @@ struct Forms<'a, 'v> {
     frozen: Option<&'v FrozenVars<'a>>,
     asked: Asked,
     steps: Cell<u32>,
+    calls: Rc<Calls<'a>>,
 }
 
 impl<'a, 'v> Forms<'a, 'v> {
@@ -606,6 +613,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             asked,
             steps: Cell::new(STEPS),
+            calls: Rc::default(),
         }
     }
 
@@ -692,6 +700,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 ..self.vars
             },
             steps: Cell::new(self.steps.get()),
+            calls: self.calls.clone(),
             ..*self
         };
         let result = query(&inner);

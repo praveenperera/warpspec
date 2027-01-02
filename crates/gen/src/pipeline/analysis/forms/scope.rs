@@ -254,6 +254,10 @@ impl<'a> Scope<'a> {
 }
 
 impl<'a> ShapeFrames<'a> for Scope<'a> {
+    fn address(&self) -> usize {
+        self.0.as_ref().map_or(0, |f| Rc::as_ptr(f).addr())
+    }
+
     fn global() -> Self {
         Scope(None)
     }

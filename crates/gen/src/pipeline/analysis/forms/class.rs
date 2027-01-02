@@ -6,6 +6,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::CanonValue;
 
 use super::super::effects::EffectFacts;
+use super::calls::{Answer, Question};
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
 
@@ -117,8 +118,12 @@ impl<'a, 'v> Forms<'a, 'v> {
         let Some(next) = self.next(depth) else {
             return SetClass::Unknown;
         };
-        if let Some((e, frames)) = self.follow(e, frames) {
-            return self.class(e, &frames, next);
+        if let Some((body, inner)) = self.follow(e, frames) {
+            let ask = || Answer::Class(self.class(body, &inner, next));
+            return match self.remembered(Question::Class, (e, body), frames, next, ask) {
+                Answer::Class(class) => class,
+                Answer::Kind(_) | Answer::Holds(_) => SetClass::Unknown,
+            };
         }
         let of = |x: &'a Expr| self.class(x, frames, next);
         let lazy = SetClass::Lazy;
@@ -370,7 +375,14 @@ impl<'a, 'v> Forms<'a, 'v> {
             return SetClass::Unknown;
         };
         if let Some((body, inner)) = self.follow(f, frames) {
-            return self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
+            let ask = || {
+                let class = |s: &Self| s.domain_class(body, &inner, next);
+                Answer::Class(self.through_alias(f, body, frames, class))
+            };
+            return match self.remembered(Question::DomainClass, (f, body), frames, next, ask) {
+                Answer::Class(class) => class,
+                Answer::Kind(_) | Answer::Holds(_) => SetClass::Unknown,
+            };
         }
         if let ExprKind::FuncCons(binds, _) = &f.kind {
             return match binds.as_slice() {

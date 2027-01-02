@@ -42,7 +42,7 @@ pub(crate) use self::forms::{
     Assignment, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm,
     MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms,
     WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
-    lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
+    lists_tuples, member_func_kind, over_interval, same_call, scan_target, set_form, unwrap_set,
 };
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};

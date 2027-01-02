@@ -1108,6 +1108,33 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
     verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
+/// Each definition names the one before it in both arms of an `IF` only a run decides, so a
+/// path visits `2^n` calls. The form of the set, its enumeration and the code for it each take
+/// one visit a definition
+#[test]
+fn a_successor_from_repeated_calls_takes_one_visit_each() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for n in [14usize, 60, 120] {
+        let name = format!("RepeatedSuccessorCalls{n}");
+        let mut defs = vec!["F0(k) == {<<k, k>>, <<k, k + 1>>}".to_string()];
+        for i in 1..=n {
+            let before = i - 1;
+            defs.push(format!(
+                "F{i}(k) == IF y = 0 THEN F{before}(k) ELSE F{before}(k)"
+            ));
+        }
+        defs.push("Init == y = 0 /\\ x = <<0, 0>>".to_string());
+        defs.push(format!("Next == y = 0 /\\ y' = 1 /\\ x' \\in F{n}(1)"));
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            &name,
+            &spec(&name, "x, y", &defs.join("\n")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        verify(&tla, &cfg, None, Answer::passed((3, 3, 2)));
+    }
+}
+
 /// `UNION` follows `UnionValue.union`: a `SetEnumValue` of `SetEnumValue`s (or empty `{}`)
 /// reduces to a `SetEnumValue`, a strictly TLC-ordered `UnionValue` stays non-Reducible so
 /// `\cup` with a built set still keeps repeats, and overlapping or interleaving `UnionValue`s
