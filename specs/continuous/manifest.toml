@@ -52,7 +52,7 @@ reason = "the JIT refuses 9,006,001 initial candidates, and the interpreter need
 
 [gaps."specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg"]
 auto = "refusal"
-reason = "liveness under a VIEW that hides a growing value is refused, see docs/tlc-compatibility.md"
+reason = "answered by v0.4.0, regression: liveness under a VIEW that hides a growing value is refused, though here every later trip repeats the loop"
 
 [gaps."specifications/Huang/Huang.cfg"]
 auto = "timeout"
