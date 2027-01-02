@@ -38,7 +38,15 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             .collect();
         let spec = dir.path().join(format!("{}.tla", case.module()?));
         let cfg = dir.path().join(format!("{}.cfg", case.cfg));
-        let ran = oracle.tool_run(&spec, &cfg, &flags)?;
+        let ran = match oracle.tool_run(&spec, &cfg, &flags)? {
+            ToolRun::Exited { exit, stdout } => ToolRun::Exited {
+                exit,
+                stdout: (oracle.directory().into_iter())
+                    .chain([dir.path()])
+                    .fold(stdout, |text, dir| without_dir(&text, dir)),
+            },
+            cut_off @ (ToolRun::TimedOut | ToolRun::Killed) => cut_off,
+        };
         if let ToolRun::Exited { exit, stdout } = &ran
             && !case.flags.tlc_ints
             && let Some(message) = stdout.lines().find(|l| l.contains(TLC_INT_OVERFLOW))
@@ -75,6 +83,11 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
     })
+}
+
+/// `output` with the files in `dir`, whose name is random, named from it
+pub(super) fn without_dir(output: &str, dir: &Path) -> String {
+    output.replace(&format!("{}/", dir.display()), "")
 }
 
 /// Makes `cmd` run in `dir`, without a GPU or the caller's WarpSpec settings
@@ -123,7 +136,7 @@ impl Warpspec {
             Waited::Done(out) => out,
         };
         let read = match out.status.code() {
-            Some(exit) => answer::of_report(exit, &out.stdout, mode.search()),
+            Some(exit) => answer::of_report(exit, &without_dir(&out.stdout, dir), mode.search()),
             None if out.status.signal() == Some(OOM_KILL) => Ok(Run::CutOff(Limit::Memory)),
             None => Err(color_eyre::eyre::eyre!("ended by a signal: {}", out.status)),
         };

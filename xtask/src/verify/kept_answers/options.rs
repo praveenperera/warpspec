@@ -12,7 +12,7 @@ use super::answer::{self, Aspect, By, Limit, Run};
 use super::differences::Differences;
 use super::judge::{Loss, same_verdict};
 use super::record::{Case, CaseId, Flags, Inputs, Mode, Search, Tlc, inputs_naming};
-use super::run::{TIMEOUT, hermetic};
+use super::run::{TIMEOUT, hermetic, without_dir};
 use crate::util::{self, Waited};
 use crate::verify::release_record::Sha256Digest;
 use crate::verify::trace_validate::oracle::Oracle;
@@ -166,11 +166,14 @@ impl List {
         }
         let run = match util::capture(&mut cmd, Some(TIMEOUT))? {
             Waited::TimedOut => Run::CutOff(Limit::Time),
-            Waited::Done(out) => self
-                .read(out.status.code(), &out.stdout, &out.stderr)
-                .unwrap_or_else(|e| Run::NoReport {
-                    detail: format!("{e:#}"),
-                }),
+            Waited::Done(out) => {
+                let [stdout, stderr] =
+                    [&out.stdout, &out.stderr].map(|text| without_dir(text, dir.path()));
+                self.read(out.status.code(), &stdout, &stderr)
+                    .unwrap_or_else(|e| Run::NoReport {
+                        detail: format!("{e:#}"),
+                    })
+            }
         };
         let wrote = (self.args().iter())
             .filter(|name| !inputs.holds(name) && Path::new(name).is_relative())

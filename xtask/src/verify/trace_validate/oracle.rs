@@ -25,6 +25,11 @@ pub struct Oracle {
 }
 
 impl Oracle {
+    /// Where TLC is installed, which a model can print
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        self.jar.parent()
+    }
+
     pub fn in_tools(tools: &Path, timeout: Duration) -> Result<Self, String> {
         Self::with_cache(
             tools,

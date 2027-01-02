@@ -14,6 +14,7 @@ use super::record::{
     CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
     sha256,
 };
+use super::run::without_dir;
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 use crate::verify::trace_validate::oracle::ToolRun;
@@ -1388,4 +1389,13 @@ fn a_search_nobody_finished_is_not_run_and_one_only_the_baseline_did_not_is() {
         .unwrap()
         .remove(&Mode::JitContinue);
     assert_eq!(judged(&record, &evidence), []);
+}
+
+#[test]
+fn a_recorded_message_does_not_name_the_random_directory_of_its_run() {
+    let said = "no operator F (at /tmp/.tmpAb12/M.tla:6:9), in /tmp/other/M.tla";
+    assert_eq!(
+        without_dir(said, Path::new("/tmp/.tmpAb12")),
+        "no operator F (at M.tla:6:9), in /tmp/other/M.tla"
+    );
 }
