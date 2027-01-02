@@ -605,7 +605,7 @@ impl<'a> Spec<'a> {
                 if matches!(&x, CoreVal::Dynamic(_, Sort::Dynamic)) {
                     return self.unless_model(&x, id, |s| {
                         let have = s.domain(x.clone(), id)?;
-                        let same = s.eq(have, dom.clone(), id)?;
+                        let same = s.eq(dom.clone(), have, id)?;
                         s.short(true, same, |s| s.ranged(&x, keys, dom.clone(), r, st, id))
                     });
                 }
@@ -613,7 +613,9 @@ impl<'a> Spec<'a> {
                     return Ok(self.bool(false));
                 }
                 let have = self.domain(x.clone(), id)?;
-                let dom_ok = self.eq(have, dom.clone(), id)?;
+                // TLC asks the set's domain about the function's. It asks an interval the other
+                // way round, which gives the same answer
+                let dom_ok = self.eq(dom.clone(), have, id)?;
                 self.short(true, dom_ok, |s| s.ranged(&x, keys, dom, r, st, id))
             }
             SetVal::Union(parts) => {
