@@ -94,12 +94,7 @@ impl<'p> Machine<'p> {
             // in Init, TLC's main thread sets every worker's register; here one search
             // stands for them all, as one worker that took every step
             k if let Some(r) = Register::of(&k) => {
-                let rehearsed = self.effects() == Effects::Rehearsed;
-                if rehearsed && matches!(r, Register::Named(_)) {
-                    return Err(Fault::unsupported(
-                        "TLCSet of a named register in compiled witness verification",
-                    ));
-                }
+                self.rehearses(&r, "TLCSet")?;
                 // SpecProcessor computes definitions before a checker or simulator
                 // exists. TLCSet skips a named write then, but a numeric write needs
                 // the missing simulator and leaves the definition to run at each use
@@ -113,7 +108,7 @@ impl<'p> Machine<'p> {
                 }
                 self.require_register_worker()?;
                 let v = v.normalized(self.budget())?;
-                if !rehearsed {
+                if self.effects() != Effects::Rehearsed {
                     self.observe(EffectEvent::RegisterWrite)?;
                 }
                 if let Register::Named(name) = &r {

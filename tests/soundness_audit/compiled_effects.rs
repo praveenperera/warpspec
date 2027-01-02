@@ -871,3 +871,40 @@ Inv == PrintT(<<"inv", x, TLCGet(1)>>) /\ {holds}
         }
     }
 }
+
+/// TLC keeps the value of an argument read before a composition for the state its first action
+/// leads to, where that state has the same values, though `TLCGet("level")` reads one more in it.
+/// TLC 2026.12.01 with `-Dtlc2.tool.impl.Tool.cdot=true` gives each verdict here
+#[test]
+fn a_level_kept_through_a_composition_is_not_read_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let one = r#"TLCGet("level") = 1"#;
+    for (name, before, level, exit, generated) in [
+        ("KeptLevel", "l = TRUE /\\ ", one, 12, 3),
+        ("LaterLevel", "", one, 0, 2),
+        ("NextLevel", "", r#"TLCGet("level") = 2"#, 12, 3),
+    ] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+                 P(l) == {before}((x' = x) \\cdot (l /\\ x' = 1))\nInit == x = 0\n\
+                 Next == x = 0 /\\ P({level})\nInv == x < 1\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["jit", AUTO_COLD, "interp"] {
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            if name == "KeptLevel" && backend == "jit" {
+                assert_eq!((code, &v["result"]), (Some(1), &value!("stopped")), "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null(), "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["stats"]["states_generated"], generated, "{at}");
+        }
+    }
+}

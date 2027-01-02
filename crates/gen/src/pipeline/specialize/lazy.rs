@@ -255,6 +255,7 @@ impl<'a> Spec<'a> {
                     .map(|a| a.as_ref().map(|a| a.value.clone()))
                     .collect(),
                 composed: self.intermediate.is_some(),
+                source: self.level_source(),
                 loops: self.frames.loops,
                 sharing,
                 numbers: result.is_ok().then_some(numbers),
@@ -264,8 +265,9 @@ impl<'a> Spec<'a> {
         result
     }
 
-    /// Whether evaluating a name again gives the value TLC may have kept: it only reads, and no
-    /// register changed since. Init's level depends on what evaluates it
+    /// Whether evaluating a name again gives the value TLC may have kept: it only reads, from a
+    /// state of the same level, and no register changed since. Init's level depends on what
+    /// evaluates it
     fn reads_alike(
         &self,
         earlier: &[Evaluation],
@@ -274,8 +276,15 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
     ) -> bool {
         let unchanged = (!in_loop || !self.facts.effects.reached().writes_registers)
-            && (earlier.iter()).all(|e| e.register_writes == self.register_writes);
+            && (earlier.iter()).all(|e| {
+                e.register_writes == self.register_writes && e.source == self.level_source()
+            });
         unchanged && effects.only_reads() && st.mode != Mode::Init
+    }
+
+    /// The state an action starts from, in steps past the one Next expands
+    fn level_source(&self) -> Option<u32> {
+        self.action_levels.map(|levels| levels.source)
     }
 }
 
@@ -313,6 +322,8 @@ struct Evaluation {
     primed: Vec<Option<CoreVal>>,
     /// Whether it read the state a composition's first action leads to
     composed: bool,
+    /// The level it read, as [`Spec::level_source`] gives it
+    source: Option<u32>,
     /// How many run-time loops were around it
     loops: u32,
     /// Those whose iterations shared its effects

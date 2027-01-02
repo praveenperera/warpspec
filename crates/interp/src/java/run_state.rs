@@ -41,6 +41,7 @@ impl<'p> Machine<'p> {
                 let Some(r) = Register::of(k) else {
                     return Ok(default.clone());
                 };
+                self.rehearses(&r, call.op().name())?;
                 self.require_register_worker()?;
                 self.log_shared(|| Shared::Read(Some(r.clone())));
                 let registers = self.registers.values.borrow();
