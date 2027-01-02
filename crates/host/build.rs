@@ -1,7 +1,7 @@
 //! This crate builds alone, as crates.io has it, and inside the warpspec repository, which
-//! holds a sibling this script reads only when it is there ([package.metadata.warpspec] in Cargo.toml lists it): the generated models
-//! (`../../model/gen`), which a build without the `sweep` feature lists, under
-//! `cfg(warpspec_repo_models)`; with neither it lists no models
+//! holds a sibling this script reads only when it is there ([package.metadata.warpspec] in
+//! Cargo.toml lists it): the generated models (`../../model/gen`), which a build without the
+//! `sweep` feature lists, under `cfg(warpspec_repo_models)`; with neither it lists no models
 
 use std::path::PathBuf;
 
