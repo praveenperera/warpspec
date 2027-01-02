@@ -11,12 +11,12 @@ use super::walk::path_through_with;
 /// The goal a target asks the shared search for, `test` its code's predicate; a target only
 /// rendered, never searched for, admits no state
 fn goal_of<'a>(target: Target, checks: PrunedChecks, test: &'a dyn Fn(u32) -> bool) -> Goal<'a> {
-    match (target, target.inv_filter()) {
+    match (target, target.inv_filter(checks)) {
         (Target::Deadlock, _) => Goal::Deadlock,
         (Target::Overflow, _) => Goal::Overflow,
         (_, Some((_, kept, pruned))) => Goal::Invariant {
             kept: kept.then_some(test),
-            pruned: (pruned && checks == PrunedChecks::Checked).then_some(test),
+            pruned: pruned.then_some(test),
         },
         (_, None) => Goal::Invariant { kept: None, pruned: None },
     }
@@ -66,7 +66,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     crate::progress::pause();
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    let codes: Vec<u32> = targets.iter().map(|t| t.inv_filter().map_or(0, |(c, _, _)| c)).collect();
+    let codes: Vec<u32> = targets.iter().map(|t| t.inv_filter(checks).map_or(0, |(c, _, _)| c)).collect();
     let tests: Vec<Box<dyn Fn(u32) -> bool>> = codes.iter().map(|&c| Box::new(move |code| code == c) as Box<dyn Fn(u32) -> bool>).collect();
     let goals: Vec<Goal<'_>> = targets.iter().zip(&tests).map(|(&t, test)| goal_of(t, checks, &**test)).collect();
     let mut x = HostExpand::<P>::new(threads, true, false, StopPolicy::for_targets(targets, checks, limit));

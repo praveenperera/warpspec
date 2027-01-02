@@ -90,12 +90,13 @@ pub enum Target {
 }
 
 impl Target {
-    /// For an invariant target: `(code, allow_kept, allow_pruned)`
-    fn inv_filter(self) -> Option<(u32, bool, bool)> {
+    /// For an invariant target in a run with `checks`: `(code, allow_kept, allow_pruned)`
+    fn inv_filter(self, checks: PrunedChecks) -> Option<(u32, bool, bool)> {
+        let checked = checks == PrunedChecks::Checked;
         match self {
-            Self::Invariant(c) => Some((c, true, true)),
+            Self::Invariant(c) => Some((c, true, checked)),
             Self::KeptInvariant(c) => Some((c, true, false)),
-            Self::PrunedInvariant(c) => Some((c, false, true)),
+            Self::PrunedInvariant(c) => Some((c, false, checked)),
             Self::Deadlock | Self::Overflow | Self::Property(..) | Self::Atom(_) => None,
         }
     }

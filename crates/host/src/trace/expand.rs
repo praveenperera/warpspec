@@ -36,17 +36,17 @@ pub(super) enum StopPolicy {
 impl StopPolicy {
     pub(super) fn for_targets(targets: &[Target], checks: PrunedChecks, limit: u64) -> Self {
         if let [target] = targets
-            && let Some((code, kept, pruned)) = target.inv_filter()
+            && let Some((code, kept, pruned)) = target.inv_filter(checks)
         {
             return Self::SingleInv {
                 code: Some(code),
                 kept,
                 kept_stops: true,
-                pruned: pruned && checks == PrunedChecks::Checked,
+                pruned,
                 limit: Some(usize::try_from(limit).unwrap_or(usize::MAX)),
             };
         }
-        Self::General { check_kept: targets.iter().any(|t| t.inv_filter().is_some_and(|(_, k, _)| k)) }
+        Self::General { check_kept: targets.iter().any(|t| t.inv_filter(checks).is_some_and(|(_, k, _)| k)) }
     }
 
     fn for_chunk(self, chunk: usize) -> Self {
