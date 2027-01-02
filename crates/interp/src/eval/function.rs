@@ -15,7 +15,8 @@ use crate::eval::env::{Binding, Env, destructure_slots, push};
 use crate::eval::lazy::MemberSources;
 use crate::eval::made::Made;
 use crate::eval::members::Members;
-use crate::value::{self, Dom, FunctionView, Items, Lazy, LazySet, Value};
+use crate::eval::recursion::EntryHelper;
+use crate::value::{self, Dom, FunctionView, Items, KeyWalk, Lazy, LazySet, Value};
 
 /// Materialize only the outer function for Java's toFcnRcd and toRcd conversions
 pub(crate) fn concrete_function<'v>(v: &'v Value, budget: value::Budget<'_>) -> R<Cow<'v, Value>> {
@@ -161,6 +162,32 @@ impl<'p> Machine<'p> {
             matches!(build, FunctionBuild::Construct(_)) && !sets.iter().all(value::is_reducible);
         let mut keys: Vec<Value> = Vec::new();
         let _domain = self.early_domain(body, sets);
+        let unbuilt = || {
+            self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+                binds,
+                sets: sets.to_vec(),
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+                keeps: self.captures_keep(body, env, binds),
+            }))
+        };
+        // Tool.eval leaves recursive functions lazy. A failed speculative entry or sort
+        // becomes observable only when the caller actually forces the function
+        let failed = |f: Fault, helper: Option<EntryHelper<'p>>| {
+            if speculative && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) {
+                self.caught_failure();
+                return Ok(());
+            }
+            if matches!(build, FunctionBuild::Force) || TlcError::of(&f).is_none() {
+                return Err(f);
+            }
+            if helper.is_some_and(|helper| helper.recursive) || self.lazy.keep.get() {
+                return Ok(());
+            }
+            Err(self.leaves_constructor(f))
+        };
         let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |entry_env, keys| {
             let k = if single {
                 keys[0].clone()
@@ -177,42 +204,17 @@ impl<'p> Machine<'p> {
                 self.bound_entry(body, entry_env, &k, sets)
                     .and_then(|(entry, inner)| self.held(entry, &inner, cx))
             };
-            // Tool.eval leaves recursive functions lazy. A failed speculative entry
-            // becomes observable only when the caller actually forces the function
             let v = match v {
-                Err(f) if speculative && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) => {
-                    self.caught_failure();
+                Ok(v) => v,
+                Err(f) => {
+                    failed(f, self.function_helper(body, entry_env, 0))?;
                     return Ok(false);
                 }
-                Err(f)
-                    if matches!(build, FunctionBuild::Construct(_))
-                        && TlcError::of(&f).is_some() =>
-                {
-                    let recursive = self
-                        .function_helper(body, entry_env, 0)
-                        .is_some_and(|helper| helper.recursive);
-                    if recursive || self.lazy.keep.get() {
-                        return Ok(false);
-                    }
-                    return Err(self.leaves_constructor(f));
-                }
-                other => other?,
             };
             let entry = (k, v);
             self.budget().push(&mut kv, entry)?;
             Ok(true)
         });
-        let unbuilt = || {
-            self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                binds,
-                sets: sets.to_vec(),
-                body,
-                env: env.clone(),
-                ctx: SnapCtx::from_ctx(cx),
-                excepts: Vec::new(),
-                keeps: self.captures_keep(body, env, binds),
-            }))
-        };
         if !walked? {
             return unbuilt();
         }
@@ -241,25 +243,20 @@ impl<'p> Machine<'p> {
                     self.key_sources(&binds[0].set, env, cx),
                     MemberSources::All(ValueSource::Unsourced | ValueSource::Decoded)
                 );
-        let built = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
-            Value::on_normalized_domain(kv, dom, self.budget())
+        let walk = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
+            KeyWalk::Sorted
         } else {
-            Value::fun(kv, dom, self.budget())
+            KeyWalk::Domain
         };
-        match built {
-            // TLC sorts the keys as it builds the function, which it does here only for one it
-            // does not hold unbuilt
-            Err(f) if constructs && TlcError::of(&f).is_some() => {
-                if speculative || recursive || self.lazy.keep.get() {
-                    return unbuilt();
+        match Value::built_function(kv, walk, dom, self.budget()) {
+            Ok(built) => Ok(built),
+            Err(f) => {
+                if !plain_keys {
+                    self.leaves_value(&f);
                 }
-                Err(self.leaves_constructor(f))
+                failed(f, self.function_helper(body, env, binds.len()))?;
+                unbuilt()
             }
-            Err(f) if !plain_keys => {
-                self.leaves_value(&f);
-                Err(f)
-            }
-            built => built,
         }
     }
 

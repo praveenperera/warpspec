@@ -3,8 +3,9 @@ use crate::{
     cache,
     commands::generate::{Gen, Target},
     dispatch::{COMPILED_EFFECTS, Engine},
+    report::Hint,
 };
-use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
+use color_eyre::eyre::{Report, Result, WrapErr, ensure, eyre};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,11 +13,24 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use warpspec_gen::pipeline::types::LowerError;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompileRequest, CompileTarget};
 use warpspec_interp::{
     Options, OutputPath, Outputs, PackedModel, RunConfig, StartupOutcome, Stop, settled, startup,
 };
 use warpspec_lir::{Dialect, wire};
+
+/// Why no model was generated, with what would let it compile
+fn not_compiled(error: LowerError) -> Report {
+    let hint = match &error {
+        LowerError::Declined(reason) => Hint::of_decline(reason),
+        LowerError::Internal(_) => None,
+    };
+    match hint {
+        Some(hint) => eyre!("{error}\nhint: {hint}"),
+        None => eyre!("{error}"),
+    }
+}
 
 pub(crate) fn run(args: Gen) -> Result<()> {
     // held until the generation ends, so an upgrade never replaces this warpspec while it
@@ -84,7 +98,7 @@ pub(crate) fn run(args: Gen) -> Result<()> {
         let input = snap
             .compiler_input(CompileRequest::verdict(target))
             .map_err(|e| eyre!("{e}"))?;
-        let package = plan.compile(&input).map_err(|e| eyre!("{e:?}"))?;
+        let package = plan.compile(&input).map_err(not_compiled)?;
         let m = package
             .lir()
             .ok_or_else(|| eyre!("expected a verdict module"))?;

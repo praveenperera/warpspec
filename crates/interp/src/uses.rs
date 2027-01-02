@@ -363,6 +363,12 @@ pub(crate) struct ExecutionPlan {
     initial: Uses,
     /// Next, the constraints, fingerprints, invariants and action properties
     pub successors: Uses,
+    /// What `successors` evaluates of the spec's own: a `_POSSIBLE` predicate without the
+    /// operator that counts it
+    own: Uses,
+    /// What counting the `_POSSIBLE` predicates does, which reads one register nothing else of
+    /// the check writes
+    counting: Uses,
     /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness
     pub temporal: Uses,
     /// What trace recovery evaluates again: Init and Next, the constraints that keep their
@@ -445,8 +451,13 @@ impl ExecutionPlan {
                 .iter()
                 .fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))),
         );
-        let successors = all(&mut m.successor_reads())
-            .with(successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env))));
+        let checks = successor_checks().fold(Uses::NONE, |u, p| u.with(a.scoped(p.expr, &p.env)));
+        let successors = all(&mut m.successor_reads()).with(checks);
+        let predicates = m.tracked_predicates().map(|(_, predicate)| predicate);
+        let own = all(&mut m.deciding_reads().chain(predicates)).with(checks);
+        let counting = m
+            .tracked_predicates()
+            .fold(Uses::NONE, |u, (track, _)| u.with(a.op(track)));
         let temporal = props
             .temporal
             .iter()
@@ -474,6 +485,8 @@ impl ExecutionPlan {
         Self {
             initial,
             successors,
+            own,
+            counting,
             temporal,
             recovery,
             finalizers,
@@ -524,12 +537,19 @@ impl ExecutionPlan {
     /// TLC expands the state a liveness error was raised on again after it printed the trace
     /// and ran the finalizers, only to rebuild a call stack. What that expansion prints is not
     /// part of the answer, but it can fail where the search's did not, and change TLC's exit,
-    /// where Next or a successor check reads what an evaluation since can change
+    /// where Next or a successor check reads what an evaluation since can change. Counting a
+    /// `_POSSIBLE` predicate again adds to the count it kept, which no evaluation fails on
+    /// unless the spec writes registers itself
     pub(crate) fn diagnostic_expansion(&self) -> Result<(), PlanRefusal> {
         // the diagnostic retry expands the same state at the same level, unlike
         // counterexample recovery. Other reads can change after expansion, trace
         // recovery, the tableau and the finalizers
-        match self.may_differ(self.successors.without(Uses::LEVEL), self.all_phases()) {
+        let own = self.own.without(Uses::LEVEL);
+        let spec = (self.initial)
+            .with(self.own)
+            .with(self.temporal)
+            .with(self.finalizers);
+        match self.may_differ(own, self.all_phases()) || self.may_differ(self.counting, spec) {
             true => Err(PlanRefusal::DiagnosticExpansion),
             false => Ok(()),
         }
@@ -574,14 +594,14 @@ mod tests {
     #[test]
     fn only_a_retry_of_the_same_expansion_preserves_the_level() {
         let plan = ExecutionPlan {
-            successors: Uses::LEVEL,
+            own: Uses::LEVEL,
             recovery: Uses::LEVEL,
             ..ExecutionPlan::default()
         };
         assert_eq!(plan.diagnostic_expansion(), Ok(()));
         assert_eq!(plan.unwalked_recovery(), Err(PlanRefusal::Recovery));
         let mixed = ExecutionPlan {
-            successors: Uses::LEVEL.with(Uses::CONTEXT),
+            own: Uses::LEVEL.with(Uses::CONTEXT),
             ..plan
         };
         assert_eq!(
@@ -622,7 +642,7 @@ mod tests {
     #[test]
     fn a_register_read_differs_only_where_some_phase_writes_one() {
         let reads = ExecutionPlan {
-            successors: Uses::READS_REGISTERS,
+            own: Uses::READS_REGISTERS,
             ..ExecutionPlan::default()
         };
         assert_eq!(reads.diagnostic_expansion(), Ok(()));
@@ -636,12 +656,29 @@ mod tests {
         );
         // a successor that writes the register it reads sees its own write on the second
         // expansion
+        let both = Uses::READS_REGISTERS.with(Uses::WRITES_REGISTERS);
         let searched = ExecutionPlan {
-            successors: Uses::READS_REGISTERS.with(Uses::WRITES_REGISTERS),
+            own: both,
             ..ExecutionPlan::default()
         };
         assert_eq!(
             searched.diagnostic_expansion(),
+            Err(PlanRefusal::DiagnosticExpansion)
+        );
+        // counting a `_POSSIBLE` predicate reads only what counting wrote
+        let counted = ExecutionPlan {
+            counting: both,
+            successors: both,
+            recovery: both,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(counted.diagnostic_expansion(), Ok(()));
+        let shared = ExecutionPlan {
+            own: Uses::WRITES_REGISTERS,
+            ..counted
+        };
+        assert_eq!(
+            shared.diagnostic_expansion(),
             Err(PlanRefusal::DiagnosticExpansion)
         );
         let naming = ExecutionPlan {

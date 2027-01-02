@@ -12,7 +12,8 @@ use crate::{
         SearchOptions, Sighting, Unsettled, WalkDecline, build_package, cpu_blocker, metal::Kept,
         run_package, toolchain::Toolchain,
     },
-    nvrtc, report,
+    nvrtc,
+    report::{self, Hint},
     request::{Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
@@ -1067,7 +1068,17 @@ pub(super) fn unsupported(why: impl ToString) -> Blocker {
     cpu_blocker(Kind::UnsupportedConstruct, why)
 }
 
+/// Why the compiler declined the model, with what lets it compile
 pub(super) fn compile_error(error: DeclineReason) -> Blocker {
+    let hint = Hint::of_decline(&error);
+    let mut blocker = decline_blocker(error);
+    if let Some(hint) = hint {
+        blocker.hint = hint.to_string();
+    }
+    blocker
+}
+
+fn decline_blocker(error: DeclineReason) -> Blocker {
     let kind = match &error {
         DeclineReason::UncompiledTemporal { name } => {
             return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name);
@@ -1084,7 +1095,8 @@ pub(super) fn compile_error(error: DeclineReason) -> Blocker {
         | DeclineReason::Budget { .. }
         | DeclineReason::Expansion(_)
         | DeclineReason::ResourceLimit { .. }
-        | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
+        | DeclineReason::LayoutLimit { .. }
+        | DeclineReason::StateWidth { .. } => Kind::Capacity,
         // no initial state exists to start a device search
         DeclineReason::InitialEvaluation => Kind::Mode,
         DeclineReason::UnsupportedEffect { .. } => Kind::CpuOnlyBuiltin,

@@ -4,6 +4,7 @@
 mod call;
 mod closures;
 mod context;
+mod depth;
 mod effects;
 mod elements;
 mod env;
@@ -150,6 +151,7 @@ impl<'p> Machine<'p> {
                 stack_base: stack_here(),
                 stack_budget: stack_budget(stack),
                 memory: Rc::new(Gate::new(memory)),
+                unwinding: RefCell::default(),
             },
             output: Output::default(),
             registers: Registers::default(),
@@ -229,9 +231,7 @@ impl<'p> Machine<'p> {
         let d = self.limits.depth.get() + 1;
         if d > MAX_DEPTH || self.limits.stack_base.abs_diff(stack_here()) > self.limits.stack_budget
         {
-            return Err(Fault::unsupported(
-                "evaluation recursed deeper than the interpreter allows",
-            ));
+            return Err(self.limits.unwinding.borrow_mut().start());
         }
         self.limits.depth.set(d);
         Ok(DepthGuard(&self.limits.depth))

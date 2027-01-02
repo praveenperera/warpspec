@@ -17,8 +17,8 @@ use crate::host::{CommandRunner, GrantedWrite, HostReads, HostServices};
 pub enum StartupWrite {
     /// Ask for a live write before touching the file
     Pending,
-    /// Reuse the earlier run's successful operation
-    Committed,
+    /// Check that the file opens, which decides the operator's value, and leave it as it is
+    Withheld,
 }
 
 /// The caller that owns the run and decides whether a startup operation can proceed
@@ -42,7 +42,7 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
         line: Vec<String>,
     ) -> Result<(), String>;
 
-    /// Accounts for a successful file write the earlier owner already performed
+    /// Whether the run makes a startup write or only checks that it could
     fn startup_write(&self, path: &Path) -> StartupWrite;
 
     /// Accounts for an event before it happens, refusing any unavailable effect

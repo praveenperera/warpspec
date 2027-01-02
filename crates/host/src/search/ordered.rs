@@ -898,6 +898,7 @@ impl<P: Spec> Search<'_, P> {
             Boundary::Continue => Ok(None),
             Boundary::Pause => Ok(Some(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
                 sequence: ck.sequence()?,
+                roots: self.prefix.inserted,
                 frontier: cursor.level,
             })))),
             Boundary::Unanswered(why) => Ok(Some(why.into_stop(Progress::Unavailable))),

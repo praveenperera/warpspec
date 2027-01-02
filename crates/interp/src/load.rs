@@ -232,6 +232,8 @@ struct Loader<'a> {
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// The name of the file each of those modules is written in
+    files: HashMap<String, String>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -309,6 +311,7 @@ impl<'a> Loader<'a> {
             replaced_defs: HashMap::new(),
             cfg_overrides,
             parsed: HashMap::new(),
+            files: HashMap::new(),
         };
         let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
             bindings.cfg_use(n)
@@ -1299,7 +1302,7 @@ Uses == Unread = {<<1>>}
         assert!(
             matches!(
                 conform_err,
-                crate::ConformStop::Stop(Stop::Unsupported(ref m)) if m.contains("_POSSIBLE")
+                crate::ConformStop::Stop(Stop::UncountedPossible(crate::Uncounted::Conform))
             ),
             "{conform_err:?}"
         );
@@ -1322,7 +1325,7 @@ Uses == Unread = {<<1>>}
         )
         .expect_err("simulate must refuse _POSSIBLE");
         assert!(
-            matches!(sim_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(sim_err, Stop::UncountedPossible(crate::Uncounted::Simulate)),
             "{sim_err:?}"
         );
 
@@ -1333,7 +1336,10 @@ Uses == Unread = {<<1>>}
         let cont_err = crate::check(&spec, &cfg, &cont_opts, crate::Limits::default())
             .expect_err("--continue must refuse _POSSIBLE");
         assert!(
-            matches!(cont_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(
+                cont_err,
+                Stop::UncountedPossible(crate::Uncounted::Continue)
+            ),
             "{cont_err:?}"
         );
 

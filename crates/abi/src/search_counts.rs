@@ -247,6 +247,17 @@ impl BfsFrontier {
             && (!deadlock || self.generated - self.initial >= self.distinct - self.width.get())
     }
 
+    /// Whether `roots` distinct initial states can lead to this frontier
+    pub fn fits_roots(self, roots: u64) -> bool {
+        let expanded = self.distinct.saturating_sub(self.width.get());
+        (1..=self.initial).contains(&roots)
+            && match self.level.get() {
+                1 => self.distinct == roots,
+                2 => expanded == roots,
+                _ => expanded > roots,
+            }
+    }
+
     /// At least one parent per prior level has already left the queue
     pub fn reachable(self) -> bool {
         let prior = self.level.get() - 1;

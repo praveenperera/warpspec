@@ -255,7 +255,7 @@ Inv == x # 1"#;
     let report = check(backend, body, "INVARIANT Inv", 75);
     assert_eq!(counts(&report), (1, 2, 1));
     assert_eq!(closing(&report)["queue"], 1);
-    assert_eq!(report["error"]["kind"], "init_evaluation");
+    assert_eq!(report["error"]["kind"], "view_evaluation");
     assert!(report["trace"].is_null());
     let report = check(backend, body, "CONSTRAINT Keep\nINVARIANT Inv", 12);
     assert_eq!(report["violation"]["property"], "Inv");
@@ -280,7 +280,7 @@ Keep == x # 0"#,
     if interpreted {
         assert_eq!(counts(&report), (0, 2, 1));
         assert_eq!(closing(&report)["queue"], 0);
-        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(report["error"]["kind"], "view_evaluation");
     } else {
         stops_unsupported(&report);
     }
@@ -404,7 +404,7 @@ Next == UNCHANGED x
 V == [i \in 1..2 |-> {error}]"#
         );
         let report = check_module(backend, &module, "VIEW V", 75, &[]);
-        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(report["error"]["kind"], "view_evaluation");
         assert_eq!(counts(&report), (1, 2, 1), "{backend}: {init}: {error}");
         assert_eq!(closing(&report)["queue"], 1);
         assert_eq!(report["trace"], trace, "{backend}: {init}: {error}");
@@ -418,7 +418,7 @@ V == [i \in 1..2 |-> {error}]"#
         )
     };
     let report = check_module(backend, &module("<<1>>", "y[2]"), "VIEW V", 75, &[]);
-    assert_eq!(report["error"]["kind"], "init_evaluation");
+    assert_eq!(report["error"]["kind"], "view_evaluation");
     assert_eq!(counts(&report), (0, 2, 1), "{backend}");
     let report = check_module(
         backend,

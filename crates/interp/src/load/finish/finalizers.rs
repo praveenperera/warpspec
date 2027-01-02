@@ -382,7 +382,7 @@ impl Scheduled<'_> {
             command_checks,
             sites,
             continue_search: opts.continue_search.then_some(opts.continue_policy),
-            simulate_mode: opts.simulate_mode,
+            walk: opts.walk,
             dfid: opts.dfid,
             jvm: opts.jvm.clone(),
             generate_spec_te: opts.generate_spec_te,

@@ -4,7 +4,7 @@
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
 use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu};
+use crate::{progress, report, request::Cpu, runner::storage::Storage};
 use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
 use warpspec_abi::{TrapClass, TrapReason};
@@ -103,6 +103,7 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         | Stop::Limit(_)
         | Stop::MaybeEval(_)
         | Stop::NoBehavior
+        | Stop::UncountedPossible(_)
         | Stop::Fault(_)
         | Stop::Output(_)
         | Stop::InvariantLevel { .. }
@@ -250,6 +251,7 @@ impl Policy {
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         };
@@ -282,6 +284,7 @@ impl Policy {
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         }
@@ -330,11 +333,12 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 pub(super) fn claim_decline(
     engine: Engine,
     reason: &ClaimStop,
+    storage: &Storage,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
+        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit, storage)),
         ClaimStop::Refusal {
             reason,
             trap,

@@ -341,6 +341,7 @@ fn frontier() -> BfsFrontier {
 fn pause(frontier: BfsFrontier) -> SearchExit {
     SearchExit::Bfs(BfsExit::Paused(Checkpoint {
         sequence: 0,
+        roots: frontier.distinct.saturating_sub(frontier.width.get()),
         frontier,
     }))
 }

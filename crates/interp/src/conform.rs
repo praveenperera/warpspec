@@ -14,6 +14,8 @@ use warpspec_abi::wire::observe::{
     mixed_violation_note, raised_note, temporal_property, undecidable_note,
 };
 
+use warpspec_sema::plan::Uncounted;
+
 use crate::action::{Sink, Succ, enumerate_from, enumerate_init};
 use crate::check::{Breach, Checks, InModel, Limits, Stop, Verdict, first_invariant};
 use crate::early::Known;
@@ -160,7 +162,9 @@ pub(crate) fn refusal(prog: &Program) -> Result<(), ConformStop> {
     let unsupported = |what: &str| Err(ConformStop::Stop(Stop::Unsupported(what.into())));
     // the walk checks no `_POSSIBLE` witness, which TLC reports on after its search
     if prog.possible {
-        return unsupported("the cfg's _POSSIBLE");
+        return Err(ConformStop::Stop(Stop::UncountedPossible(
+            Uncounted::Conform,
+        )));
     }
     // the walk keeps no behavior prefix per state, so `Trace` would show only the current one
     if prog.uses_trace {

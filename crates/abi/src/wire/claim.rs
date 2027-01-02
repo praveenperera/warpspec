@@ -1235,6 +1235,8 @@ pub enum BfsExit {
 pub struct Checkpoint {
     /// Zero-based manifest identifier
     pub sequence: u64,
+    /// Distinct initial states after constraints and deduplication
+    pub roots: u64,
     /// Work to resume
     pub frontier: BfsFrontier,
 }

@@ -16,6 +16,7 @@ use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
     BehaviorSelection, ConfigError, ConfigFault, ConfigField, ConfigReference, DefinitionRefusal,
     Destination, GeneratedModule, Scheduled, StartupError, StartupStep, SubstituteFailure,
+    Uncounted,
 };
 use warpspec_tableau::frontend::TableauError;
 use warpspec_value::error::TlcException;
@@ -30,6 +31,7 @@ use crate::error::Fault;
 use crate::eval::{Ctx, Deferral, Machine, Queue, RootEntry, Stage};
 use crate::live::{Plan, PlanError};
 use crate::load::SpecConstant;
+use crate::simulate::WalkKind;
 use crate::value::Value;
 
 pub(crate) use checks::{
@@ -155,6 +157,7 @@ fn scheduled(e: &StartupError) -> StartupFail {
         StartupError::GeneratedModule(s) => Stop::Spec(SpecError::Generated(s.clone())),
         StartupError::Raised(message) => return StartupFail::SpecError(message.clone()),
         StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
+        StartupError::UncountedPossible(by) => Stop::UncountedPossible(*by),
     };
     StartupFail::Stop(stop)
 }
@@ -392,7 +395,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
 /// `ASSUME`, where the spec can read it (`AbstractChecker.createConfig`): the order TLC made its
 /// strings in is the order it sorts them in
 fn configure(prog: &crate::load::Program) {
-    if !prog.simulate_mode {
+    if prog.walk.is_none() {
         prog.interner.atom("bfs");
     }
 }
@@ -605,9 +608,9 @@ impl StartupMode {
                         .into(),
                 ))
             }
-            Self::RandomWalk if m.prog.possible => {
-                Err(Stop::Unsupported("the cfg's _POSSIBLE".into()))
-            }
+            Self::RandomWalk if m.prog.possible => Err(Stop::UncountedPossible(
+                m.prog.walk.map_or(Uncounted::Simulate, WalkKind::uncounted),
+            )),
             Self::Search | Self::RandomWalk => Ok(()),
         }
     }

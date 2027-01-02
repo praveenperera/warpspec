@@ -822,3 +822,13 @@ pub fn file_size(path: &Path) -> Result<u64> {
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .len())
 }
+
+/// Whether a check's `error.kind`, with the `error.site` of an integer error, is an evaluation
+/// error on computing the initial states or checking one
+pub(crate) fn raised_in_init(kind: &str, site: Option<&str>) -> bool {
+    match kind {
+        "init_evaluation" | "view_evaluation" | "possible_evaluation" => true,
+        "int_overflow" | "int_error" => site == Some("init"),
+        _ => false,
+    }
+}

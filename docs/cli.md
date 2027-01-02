@@ -246,6 +246,8 @@ After `--recover`, `checkpoint.seconds_total` adds the time the search took befo
 
 When `cache` is present and not null, `cache.hit` tells you whether the check reused compiled code. `cache.inputs_hit` is always false, even when the check skipped startup.
 
+The text report's first line names the spec, the cfg and where the check ran, such as `warpspec 0.5.0: checking Spec.tla with Spec.cfg on the CPU (8 threads) with the Cranelift JIT`. A check that stops without an answer has no such line.
+
 A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue, the rate and the engine that searches: `[interpreter]`, `[Cranelift JIT]` or `[rustc runner]`. The clock starts at the search's first count, so it leaves out compiling the model. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports. A GPU search reports its counts only when it ends.
 
 With `--simulate` or `--generate`, a compiled CPU run reports the behaviors walked and states generated instead. GPU and interpreter walks report counts only when they end.
@@ -334,7 +336,7 @@ Some blockers appear only after others are fixed, because the model cannot be pr
 
 If a model is over a size limit you can raise, the hint gives the value that admits it, such as `raise --max-code-mb to 20`. Other GPU blockers can still apply. A variable whose values have no fixed layout gets a hint about its bounds.
 
-The report never prints what the spec's `Print` calls print, writes its files or starts its processes. It treats a CSV, JSON or CBOR write in an `ASSUME` or a constant as done and goes on. If startup needs a process, another kind of write or a read that could depend on a skipped write, the report stops with a usage error (exit 1). It also stops that way if startup finishes with a verdict or an error after a skipped write. A spec or cfg that stops a check, such as a parse error or a false `ASSUME`, stops the report with the same message and exit code, but without anything the spec printed (with `--json`, `prints` is empty); otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
+The report never prints what the spec's `Print` calls print, writes its files or starts its processes. It skips a CSV, JSON or CBOR write in an `ASSUME` or a constant, but still tries whether the file can be opened. If startup needs a process, another kind of write, or a later read or directory that could depend on a skipped write, the report stops with a usage error (exit 1). A spec or cfg that stops a check, such as a parse error or a false `ASSUME`, stops the report with the same message and exit code, but without anything the spec printed (with `--json`, `prints` is empty); otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
 
 `--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--auto-ram`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 
@@ -436,7 +438,7 @@ Notes go to stderr, and into `notes` with `--json`. `--quiet` leaves them out.
 - With Metal it confirms that the kernels compile. Metal compiles them again in each check, so only the pipelines of `--simulate` and `--generate` are kept.
 - If no GPU can run the model, or with `--cpu`, it builds for the CPU: the JIT's code, or a standalone runner with `--cpu-backend rustc`. `--gpu` stops with exit 1 instead. Walks on the CPU have nothing to build.
 
-Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write and treats it as done, since the check that follows makes it. It exits 1 if startup needs a process, another kind of write, a later read that could depend on a skipped write, or finishes with a verdict or error after skipping a write (since the skipped write would have run in a real check). It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu-report`, `--cpu-backend interp`, or `--cpu` and `--simulate` or `--generate`. With a cache limit of zero the JIT and the GPU compilers can compile but cannot keep their code. The rustc runner needs a cache and stops with exit 1.
+Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write, since the check that follows makes it, but still tries whether the file can be opened. A check that startup settles ends with the same exit code and message as `warpspec check`, without its prints: a false `ASSUME` exits 10, as does a write whose directory is missing. The build exits 1 if startup needs a process, another kind of write, or a later read or directory that could depend on a skipped write. It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu-report`, `--cpu-backend interp`, or `--cpu` and `--simulate` or `--generate`. With a cache limit of zero the JIT and the GPU compilers can compile but cannot keep their code. The rustc runner needs a cache and stops with exit 1.
 
 ## `warpspec gen`
 
@@ -463,7 +465,7 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 | `--lib DIR` | Add a module search directory. Repeat for more directories |
 | `--cache-dir DIR` | Select the cache directory for compiled code |
 | `--no-auto-widen` | Stop if the proven layout needs more integer, sequence or sparse-set room |
-| `--max-code-mb MB`, `--max-temps N` | The limits of [`check`](#warpspec-check), with the same defaults: no limit on the code and 4,000,000 temporaries. Zero removes the limit |
+| `--max-code-mb MB`, `--max-temps N` | The limits of [`check`](#warpspec-check), with the same defaults: no limit on the code and 4,000,000 temporaries. A stop names the limit that admits the model. Zero removes the limit |
 
 The manifest gives the intermediate code format, `skip_liveness`, and each file's target, path, SHA-256 and key. Relative paths start at the manifest directory. Keep the Rust file with its intermediate code. The reader checks the Rust file's digest. Generation stages all files first, then replaces each file atomically, with the manifest last.
 
@@ -622,7 +624,7 @@ An install a package manager owns is left to it, and `upgrade` prints the comman
 | Exit | Outcome |
 |---:|---|
 | 0 | No error |
-| 3 | A `--checkpoint` run paused by Ctrl-C or SIGTERM; resume it with `--recover` |
+| 3 | A `--checkpoint` run paused by Ctrl-C or SIGTERM, reported with its counts so far; resume it with `--recover` |
 | 10 | An `ASSUME` that is false, not a Boolean, or raises an error; once the search ends, a `POSTCONDITION` that is false or fails to evaluate, other than one TLC rejects at startup as a constant value (exit 255), or a `_POSSIBLE` predicate the search never witnessed |
 | 11 | Deadlock |
 | 12 | An invariant, or a `[]P` `PROPERTY`, violated |

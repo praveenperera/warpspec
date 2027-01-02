@@ -1,6 +1,6 @@
 //! Why a check gave no answer
 
-use warpspec_sema::plan::ConfigError;
+use warpspec_sema::plan::{ConfigError, Uncounted};
 
 use crate::check::PrintLog;
 use crate::error::Fault;
@@ -72,6 +72,8 @@ pub enum Stop {
     /// A random walk of a spec with no variables, which has no state to start from. TLC's
     /// simulator stops there (exit 255), where its model checker passes with zero states
     NoBehavior,
+    /// The cfg's `_POSSIBLE` predicates, in a check that does not count them
+    UncountedPossible(Uncounted),
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
     /// A file the command would write is one it reads
@@ -117,6 +119,7 @@ impl Stop {
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
             | Stop::NoBehavior
+            | Stop::UncountedPossible(_)
             | Stop::Fault(_)
             | Stop::Output(_)
             | Stop::InvariantLevel { .. }
@@ -157,6 +160,12 @@ impl Stop {
                     .into()
             }
             Stop::Output(clash) => clash.to_string().into(),
+            Stop::UncountedPossible(by) => format!(
+                "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on \
+                 its own, which does not combine with {}",
+                by.option().unwrap_or("conform")
+            )
+            .into(),
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -178,6 +187,7 @@ impl Stop {
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
             | Stop::NoBehavior
+            | Stop::UncountedPossible(_)
             | Stop::Fault(_)
             | Stop::Output(_)
             | Stop::InvariantLevel { .. }

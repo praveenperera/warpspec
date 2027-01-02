@@ -8,10 +8,11 @@ use crate::report::{OverflowEnd, OverflowPath};
 use warpspec_abi::TrapReason;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Check, DfidExit, Discovery, Emission, ExitClaim, ExpansionExit,
-    ExpansionFault, ExpansionStop, InitExit, InitFault, InitialCheck, Predicate, SearchExit,
-    SuccessorCheck,
+    Admission, BfsExit, Check, Checkpoint, DfidExit, Discovery, Dispatch, Emission, ExitClaim,
+    ExpansionExit, ExpansionFault, ExpansionStop, InitExit, InitFault, InitialCheck, Predicate,
+    SearchExit, SuccessorCheck,
 };
 use warpspec_interp::{InitCount, PackedModel, Stats, Stop};
 
@@ -246,6 +247,29 @@ fn ended<'c>(
         Fate::Seen => return Err(broken()),
     };
     Ok(OverflowPath { states, steps, end })
+}
+
+/// The counts of the search saved `at` a checkpoint, timed over every run it took
+pub(super) fn stats_so_far(
+    at: &Checkpoint,
+    saved: &CheckpointReport,
+    dispatch: Option<Dispatch>,
+) -> Stats {
+    let level = at.frontier;
+    Stats {
+        init: Some(InitCount {
+            generated: level.initial,
+            distinct: at.roots,
+        }),
+        generated: level.generated,
+        distinct: level.distinct,
+        depth: level.level.get(),
+        queue: level.width.get(),
+        widest_level: 0,
+        workers: None,
+        dispatch,
+        seconds: saved.seconds_total.unwrap_or_default(),
+    }
 }
 
 /// The compiled search's counts where its claim stopped

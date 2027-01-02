@@ -5,8 +5,8 @@ use std::cell::{Cell, OnceCell};
 
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
-    Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, SetCount, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
+    Budget, Cancel, Cutoff, Dom, FilterFailure, Items, KeyWalk, Lazy, LazyEval, LazyFilterId,
+    LazyFunId, LazySet, Listed, Origin, SetCount, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
     any_lazy_filter, check_diagnostic, check_interval_size, cmp, definitely_non_enumerable, eq,
     failed_filter_error, filter_failure, fingerprinted, fun_sorted, holds_unlisted_union,
     holds_unsized, holds_unsorted, is_empty_reducible, is_reducible, is_unlisted, lazy_count,

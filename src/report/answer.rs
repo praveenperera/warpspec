@@ -2,7 +2,7 @@
 use super::diagnostics::WrittenDump;
 use super::stop::FinalChecks;
 use super::totals::Search;
-use super::{Output, Staged};
+use super::{Hint, Output, Staged};
 use crate::progress::Deepening;
 use serde_json::Value;
 use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
@@ -348,7 +348,7 @@ fn closing_stats(
             ..
         } => return None,
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {
@@ -694,7 +694,17 @@ pub(super) enum ResolveStop {
     /// The search verdict itself has no known TLC exit code
     Verdict(String),
     /// A `POSTCONDITION` or `_POSSIBLE` check stopped the check
-    Checks(String),
+    Checks {
+        why: String,
+        /// What leaves the check its answer, none where the search found an error
+        hint: Option<Hint>,
+    },
+}
+
+impl ResolveStop {
+    fn checks(why: String) -> Self {
+        Self::Checks { why, hint: None }
+    }
 }
 
 impl Answer {
@@ -732,7 +742,7 @@ impl Answer {
         match self.post() {
             Postconditions::NotRun | Postconditions::None => {}
             Postconditions::OverIncompleteInit => {
-                return Err(ResolveStop::Checks(
+                return Err(ResolveStop::checks(
                     "postcondition over incomplete Init".into(),
                 ));
             }
@@ -743,7 +753,7 @@ impl Answer {
             } => match action {
                 Disposition::Swallow => {}
                 Disposition::Exit1 => {
-                    return Err(ResolveStop::Checks(resolution(name, *failure)));
+                    return Err(ResolveStop::checks(resolution(name, *failure)));
                 }
                 Disposition::Exit151 | Disposition::Exit255 => {
                     let raised = match (action, self.simulation()) {
@@ -753,7 +763,7 @@ impl Answer {
                         }
                         // the exception leaves `doInit`, which an initial state's failure ended
                         _ => {
-                            return Err(ResolveStop::Checks(format!(
+                            return Err(ResolveStop::checks(format!(
                                 "a POSTCONDITION {name} TLC cannot resolve after an initial \
                                  state fails, where TLC evaluates Init again before it stops"
                             )));
@@ -781,8 +791,12 @@ impl Answer {
                     match &check.held {
                         PostconditionHeld::Refused(_)
                             if self.simulation().is_some() && code != 0 => {}
-                        PostconditionHeld::Refused(why) => {
-                            return Err(ResolveStop::Checks(why.clone()));
+                        PostconditionHeld::Refused(_) => {
+                            return Err(ResolveStop::Checks {
+                                why: check.refusal().unwrap_or_default(),
+                                hint: matches!(self.verdict(), Verdict::Passed)
+                                    .then_some(Hint::DropCheck),
+                            });
                         }
                         PostconditionHeld::False | PostconditionHeld::Failed { .. }
                             if matches!(self.verdict(), Verdict::Passed)
@@ -881,7 +895,9 @@ mod tests {
     use serde_json::json;
     use warpspec_abi::check_order::KeepCallStack;
     use warpspec_interp::CheckError;
-    use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt, NextCause, TableauError};
+    use warpspec_interp::{
+        InitStep, InitTotals, InvariantErrorAt, NextCause, StateCheck, TableauError,
+    };
 
     #[test]
     fn trace_and_alias_must_cover_the_same_schedule() {
@@ -1153,7 +1169,7 @@ mod tests {
         for at in [
             InitStep::Incomplete,
             InitStep::Unprintable,
-            InitStep::State(InitTotals::Unknown),
+            InitStep::State(StateCheck::Constraint, InitTotals::Unknown),
         ] {
             assert_eq!(
                 closing_stats(
@@ -1170,7 +1186,7 @@ mod tests {
         let totals = InitTotals::Replayed(5);
         for verdict in [
             Verdict::InitError {
-                at: InitStep::State(totals),
+                at: InitStep::State(StateCheck::Constraint, totals),
                 message: CheckError::Raised(TlcError::Eval("bad".into())),
             },
             Verdict::InvariantError {

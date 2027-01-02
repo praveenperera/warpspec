@@ -150,14 +150,11 @@ pub(super) fn try_run(
     // stopped report without needing startup, avoiding a 2x re-run of a long search
     if let SearchExit::Stopped(stop) = claim.outcome() {
         if let ClaimStop::Capacity { limit } = &stop.reason {
-            if walk_plan.is_none() && storage.slots.is_some() {
-                output.hint = Some("Increase --slots or use a growing table");
-            }
             output.reached(report::Stage::Search);
             output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-            let stop = output.capacity_stop(*limit);
+            let stop = output.capacity_stop(*limit, &storage);
             return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);

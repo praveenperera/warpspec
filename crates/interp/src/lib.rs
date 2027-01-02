@@ -84,7 +84,8 @@ pub use check::{
     InitReported, InitStep, InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso,
     Limits, MemoryLimit, NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER,
     PossibleRegisters, PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner,
-    RecoveredTrace, Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    RecoveredTrace, Replay, Report, SpecError, StateCheck, Stats, Stop, Trace, UnderSymmetry,
+    Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -119,7 +120,7 @@ pub use snapshot::{
     EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use warpspec_sema::hir::IdSpace;
-pub use warpspec_sema::plan::{ConfigError, ConfigFault};
+pub use warpspec_sema::plan::{ConfigError, ConfigFault, Uncounted};
 pub use warpspec_sema::startup::PackedModel;
 pub use warpspec_sema::{IntegerPolicy, JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
@@ -568,7 +569,7 @@ mod tests {
                 matches!(
                     done.report.verdict,
                     Verdict::InitError {
-                        at: InitStep::State(InitTotals::Replayed(3)),
+                        at: InitStep::State(StateCheck::Constraint, InitTotals::Replayed(3)),
                         ..
                     }
                 ),

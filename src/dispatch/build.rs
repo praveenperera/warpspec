@@ -6,13 +6,12 @@
 //!
 //! Startup runs as a check's does, since the model is compiled from what it gives, but the
 //! check that follows makes startup's effects itself. So a build makes none of its writes,
-//! runs no process and never shows its prints ([`Withheld`]). A CSV, JSON or CBOR write counts
-//! as made only so compilation can proceed to a ready model. What a later read finds would
-//! depend on a write nobody made, so such a read stops the build rather than guess, and if
-//! startup settles the check or errors after skipping a write, the build refuses rather than
-//! publish a result computed past an unvalidated or skipped write
+//! runs no process and never shows its prints ([`Withheld`]). A CSV, JSON or CBOR write gives
+//! what it gives the check, as the build tries whether its file opens, so a check that startup
+//! settles ends here as it does there. What a later read finds would depend on a write nobody
+//! made, so such a read stops the build rather than guess
 
-use super::withheld::{Withheld, Without};
+use super::withheld::Withheld;
 use super::{
     CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks,
     eligibility::{self, BuildStep, Work},
@@ -112,26 +111,13 @@ pub(super) fn run(
         Some(walk) => interp::startup_walk(&r.spec, &r.cfg, config, walk, started),
         None => interp::startup(&r.spec, &r.cfg, config, started),
     };
-    match withheld.without() {
-        Without::Needed => {
-            return output.misused(
-                "--build-only cannot build this spec without the processes or writes its ASSUMEs \
-                 and constants need, such as IOExec's or a write a later read depends on, and a \
-                 build performs none",
-                Some("run `warpspec check` on the spec, which performs them and builds the model"),
-            );
-        }
-        Without::Write if matches!(result, Ok(StartupBuild::Settled(_)) | Err(_)) => {
-            return output.misused(
-                "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
-                 write, and a build performs no writes",
-                Some(
-                    "run `warpspec check` on the spec, which performs its writes and checks the \
-                     spec",
-                ),
-            );
-        }
-        Without::Write | Without::Nothing => {}
+    if withheld.needed() {
+        return output.misused(
+            "--build-only cannot build this spec without the processes or writes its ASSUMEs and \
+             constants need, such as IOExec's or a write a later read depends on, and a build \
+             performs none",
+            Some("run `warpspec check` on the spec, which performs them and builds the model"),
+        );
     }
     match result {
         Ok(StartupBuild::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
@@ -202,6 +188,7 @@ fn build(
         Ok(package) => package,
         Err(error) => {
             let reason = lower_decline(error)?;
+            output.record_decline(&reason);
             return Ok(Outcome::Declined(Fallback::new(
                 FallbackKind::from(&reason),
                 reason.to_string(),

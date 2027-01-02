@@ -2828,6 +2828,48 @@ fn tool_frames_possible_as_tlc_does() {
     }
 }
 
+/// A search other than the CPU's breadth-first one is refused, naming the option that asked for it
+#[test]
+fn possible_refuses_what_it_cannot_count() {
+    for (option, args) in [
+        ("--simulate", &["-simulate", "num=2"][..]),
+        ("--generate", &["-generate", "num=2"]),
+        ("--continue", &["-continue"]),
+        ("--dfid", &["-dfid", "3"]),
+    ] {
+        let spec = ["-config", "PossibleMixed.cfg", "tests/specs/tlc/Possible"];
+        let args = [args, &spec].concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        let why = format!("does not combine with {option}\n");
+        assert!(text.contains(&why), "{args:?}: {text}");
+    }
+    for (option, args) in [
+        ("--simulate", &["--simulate", "--traces", "2"][..]),
+        ("--generate", &["--generate", "--traces", "2"]),
+        ("--continue", &["--continue"]),
+        ("--dfid", &["--dfid", "3"]),
+    ] {
+        let spec = [
+            "check",
+            "tests/specs/tlc/Possible.tla",
+            "tests/specs/tlc/PossibleMixed.cfg",
+            "--json",
+        ];
+        let args = [&spec, args].concat();
+        let out = harness::run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
+        assert_eq!(
+            v["error"]["hint"],
+            format!("drop {option}, or the cfg's _POSSIBLE section"),
+            "{args:?}: {v}"
+        );
+    }
+}
+
 /// Only breadth-first search counts these predicates. An action constraint can
 /// prune a step without preventing the state predicate from being witnessed
 #[test]
@@ -2842,7 +2884,7 @@ fn possible_counts_states_with_action_constraints_but_not_on_other_searches() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
         assert!(
-            text.lines().any(|l| l == "Error: the cfg's _POSSIBLE"),
+            text.contains("Error: the cfg's _POSSIBLE predicates are counted by the CPU's"),
             "{args:?}: {text}"
         );
         assert!(

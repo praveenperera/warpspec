@@ -824,7 +824,14 @@ fn answer(
             Origin::NoStates
         }
         None => bail!("missing search backend"),
-        Some(Backend::Interp) if report.error["kind"] == "init_evaluation" => Origin::InitFault,
+        Some(Backend::Interp)
+            if util::raised_in_init(
+                report.error["kind"].as_str().unwrap_or_default(),
+                report.error["site"].as_str(),
+            ) =>
+        {
+            Origin::InitFault
+        }
         Some(_) => Origin::Check,
     };
     if let Some(error) = report.error.as_object_mut() {
@@ -1267,6 +1274,10 @@ mod tests {
             };
         assert_eq!(
             origin(report("interp", "init_evaluation")),
+            Origin::InitFault
+        );
+        assert_eq!(
+            origin(report("interp", "view_evaluation")),
             Origin::InitFault
         );
         assert_eq!(origin(report("interp", "next_evaluation")), Origin::Check);
