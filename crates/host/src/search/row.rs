@@ -166,14 +166,6 @@ pub(crate) enum RowStop {
 }
 
 impl RowStop {
-    pub(crate) fn encoding(site: u64, origin: EncodingOrigin, reason: Option<TrapReason>) -> Self {
-        let stage = match origin {
-            EncodingOrigin::Next => TrapStage::Next,
-            EncodingOrigin::Property => TrapStage::Property,
-        };
-        Self::trap(site, stage, reason)
-    }
-
     fn invariant_trap(trap: TrapReason) -> Self {
         Self::trap(warpspec_abi::NO_SITE, TrapStage::Invariant, Some(trap))
     }

@@ -3,15 +3,16 @@
 use warpspec_lir::build::BuildResult;
 use warpspec_lir::build::state::Leaf;
 use warpspec_sema::hir::VarId;
+use warpspec_value::canon::CanonValue;
 
-use super::super::rep::{Kind, MAX_UNIVERSE, Rep, Universes};
+use super::super::rep::{Keys, Kind, Rep, Universes};
 use super::super::stop::{LR, bug};
-use super::Field;
-use super::coding::{EnumValues, bit, konst};
+use super::coding::{EnumValues, bit, key_positions, konst};
 use super::write::all_fit;
+use super::{Field, Length, table};
 use crate::pipeline::control::Polling;
-use crate::pipeline::schema::Placement;
-use crate::pipeline::types::{DeclineReason, DeclineRule, VarRepr, Width};
+use crate::pipeline::schema::{Placement, length_width};
+use crate::pipeline::types::{DeclineReason, DeclineRule, Slots, VarRepr, Width};
 
 pub(super) fn limit(var: VarId, why: impl Into<String>) -> DeclineReason {
     DeclineReason::LayoutLimit {
@@ -61,6 +62,20 @@ impl Fields<'_> {
         }
     }
 
+    /// The leaves of `count` bits, 64 to a leaf
+    fn bits(&mut self, count: u32) -> LR<Vec<Leaf>> {
+        let mut leaves = Vec::new();
+        let mut left = count;
+        loop {
+            let width = left.min(64);
+            leaves.extend(self.leaf(Width::new(width))?);
+            left -= width;
+            if left == 0 {
+                return Ok(leaves);
+            }
+        }
+    }
+
     fn charge_node(&mut self) -> LR<()> {
         self.control.tick()?;
         self.remaining_nodes = self.remaining_nodes.checked_sub(1).ok_or_else(|| {
@@ -93,6 +108,20 @@ impl Fields<'_> {
         })?;
         self.check_budget(n)?;
         (0..count).map(|_| self.field(elem)).collect()
+    }
+
+    /// The fields of `count` slots, each of its own form where the layout gives it one
+    fn slots(&mut self, slots: &Slots<VarRepr>, count: usize) -> LR<Vec<Field>> {
+        self.check_budget(count)?;
+        match slots.own() {
+            Some(own) if own.len() != count => bug(format!(
+                "the layout of variable {} has {} forms for {count} slots",
+                self.var.index(),
+                own.len()
+            )),
+            Some(own) => own.iter().map(|slot| self.field(slot)).collect(),
+            None => (0..count).map(|_| self.field(slots)).collect(),
+        }
     }
 
     pub(super) fn field(&mut self, r: &VarRepr) -> LR<Field> {
@@ -151,18 +180,8 @@ impl Fields<'_> {
                         self.var.index()
                     ));
                 }
-                let mut leaves = Vec::new();
-                let mut left = bits.bits();
-                while left > 0 {
-                    let width = left.min(64);
-                    leaves.extend(self.leaf(Width::new(width))?);
-                    left -= width;
-                }
-                if bits.bits() == 0 {
-                    self.leaf(*bits)?;
-                }
                 Field::BitSet {
-                    leaves,
+                    leaves: self.bits(bits.bits())?,
                     universe: universe.clone(),
                 }
             }
@@ -192,17 +211,15 @@ impl Fields<'_> {
                         self.var.index()
                     ));
                 }
-                self.check_budget(keys.len())?;
                 Field::Fun {
                     keys: keys.clone(),
-                    range: keys.iter().map(|_| self.field(range)).collect::<LR<_>>()?,
+                    range: table::Slots::new(self.slots(range, keys.len())?),
                 }
             }
             VarRepr::Map { universe, range } => {
-                if !distinct(universe) || universe.len() > MAX_UNIVERSE {
+                if !distinct(universe) {
                     return bug(format!(
-                        "the layout of variable {} gives a function one key twice or more keys \
-                         than its presence bits hold",
+                        "the layout of variable {} gives a function one key twice",
                         self.var.index()
                     ));
                 }
@@ -210,24 +227,31 @@ impl Fields<'_> {
                 let bits = u32::try_from(universe.len())
                     .map_err(|_| limit(self.var, "too many keys to unroll in a packed state"))?;
                 Field::Map {
-                    present: self.leaf(Width::new(bits))?,
+                    present: self.bits(bits)?,
                     universe: universe.clone(),
                     range: self.elements(range, bits)?,
                 }
             }
-            VarRepr::Seq { max_len, elem, .. } => {
-                let count_width =
-                    Width::try_bits_for_count(u64::from(*max_len) + 1, Some(self.var))?;
+            VarRepr::Seq {
+                max_len,
+                fixed,
+                elem,
+                ..
+            } => {
+                let width = length_width(*max_len, *fixed, Some(self.var))?;
                 Field::Seq {
-                    len: self.leaf(count_width)?,
-                    elems: self.elements(elem, *max_len)?,
+                    len: match self.leaf(width)? {
+                        Some(leaf) => Length::Stored(leaf),
+                        None => Length::Fixed(*max_len),
+                    },
+                    elems: table::Slots::new(self.slots(elem, *max_len as usize)?),
                 }
             }
             VarRepr::SparseSet { cap, elem } => {
                 let count_width = Width::try_bits_for_count(u64::from(*cap) + 1, Some(self.var))?;
                 Field::Sparse {
                     count: self.leaf(count_width)?,
-                    elems: self.elements(elem, *cap)?,
+                    elems: table::Slots::new(self.elements(elem, *cap)?),
                 }
             }
             VarRepr::Interned => {
@@ -237,6 +261,14 @@ impl Fields<'_> {
                 Field::Handle(l)
             }
         })
+    }
+}
+
+/// Checks that a function in a register has a place for each of `keys`
+fn keyed(u: &Universes, k: Keys, keys: &[CanonValue]) -> LR<()> {
+    match keys.iter().all(|key| u.key_index(k, key).is_some()) {
+        true => Ok(()),
+        false => bug("a function layout over keys of another kind than its sort's"),
     }
 }
 
@@ -305,18 +337,18 @@ impl Field {
                 }
                 all_fit(pairs, u)
             }
+            (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
+                keyed(u, *k, keys)?;
+                range.index(r, key_positions(u, *k, keys)?.into_iter(), u);
+                all_fit(range.iter().map(|f| (f, &**r)), u)
+            }
             (
-                Field::Fun { keys, range }
-                | Field::Map {
-                    universe: keys,
-                    range,
-                    ..
+                Field::Map {
+                    universe, range, ..
                 },
                 Rep::Fun(k, r),
             ) => {
-                if keys.iter().any(|key| u.key_index(*k, key).is_none()) {
-                    return bug("a function layout over keys of another kind than its sort's");
-                }
+                keyed(u, *k, universe)?;
                 all_fit(range.iter().map(|f| (f, &**r)), u)
             }
             (Field::BitSet { universe, .. }, Rep::Members(e, cap)) => {
@@ -332,11 +364,16 @@ impl Field {
                 if elems.len() > *cap as usize {
                     return Ok(false);
                 }
+                elems.index(e, 0..elems.len(), u);
                 all_fit(elems.iter().map(|f| (f, &**e)), u)
             }
             (Field::Seq { elems, .. }, Rep::Seq(e, spec)) => {
                 if elems.len() > spec.cap as usize {
                     return Ok(false);
+                }
+                // a packed register takes whole words of the state
+                if spec.pack.is_none() {
+                    elems.index(e, 0..elems.len(), u);
                 }
                 all_fit(elems.iter().map(|f| (f, &**e)), u)
             }

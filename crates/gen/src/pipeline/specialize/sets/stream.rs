@@ -7,7 +7,7 @@ use warpspec_value::canon::CanonValue;
 
 use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::Demand;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
+use super::super::{Halt, MAX_LISTED, R, Spec, St, static_bool, too_large, unsupported};
 use super::{SetVal, member_frames};
 use crate::pipeline::analysis::{
     Application, FuncKind, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
@@ -148,6 +148,10 @@ impl<'a> Spec<'a> {
                 && let Some(rows) = self.product_filter(b, p, env, st)?
             {
                 return Ok(Stream::Static(rows));
+            }
+            // TLC lists the subsets of a set in their order, and a filter keeps it
+            if let Some(subsets) = self.narrowed_power((b, p), env, st)? {
+                return Ok(Stream::Static(self.set_members(&subsets, id)?.to_vec()));
             }
             if !self.narrows_lazily(st, e, &b.set, class, env)? {
                 return self.whole_stream(e, env, st);
@@ -312,7 +316,7 @@ impl<'a> Spec<'a> {
         match if swapped { (y, x) } else { (x, y) } {
             (Stream::Static(mut p), Stream::Static(q)) => {
                 p.extend(q);
-                if p.len() > MAX_UNROLL {
+                if p.len() > MAX_LISTED {
                     return too_large("a union", Some(p.len()), id);
                 }
                 Ok(Stream::Static(p))

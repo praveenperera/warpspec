@@ -5,11 +5,12 @@ use warpspec_lir::build::{BlockBuilder, StagedVal, TypedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::CanonValue;
 
-use super::super::mask::{self, Bits};
-use super::super::state::expand_mask;
+use super::super::mask::{self, Bits, each};
+use super::super::state::expand_words;
 
 use super::super::rep::{Keys, Rep, SetRep, index};
-use super::super::stop::{LR, bug};
+use super::super::stop::{LR, bug, carry};
+use super::graph::Graph;
 use super::{Ctx, u64v};
 use crate::pipeline::core_ir::{CoreUnOp, CoreVal, Sort};
 use crate::pipeline::specialize::sorts;
@@ -59,6 +60,7 @@ impl Ctx<'_> {
         match self.rep_of(v)? {
             r @ Rep::Variants(_) => self.variant_domain(v, &r, rep),
             r @ Rep::Fun(..) => self.function_domain(b, v, &r, rep),
+            r @ Rep::Graph(..) => self.listed_domain(b, v, &r, rep),
             r @ Rep::Seq(..) => self.sequence_domain(b, v, &r, rep),
             Rep::Handle
             | Rep::Bool
@@ -127,8 +129,25 @@ impl Ctx<'_> {
             return bug("a function in another form");
         };
         let mask = self.operand(v, r)?.field(0)?;
+        let mask = b.share("keys", mask)?;
+        let held = u.present(k).bits(&mask)?;
         match (rep, k) {
-            (Rep::Members(..), _) => expand_mask(b, mask, u.keys(k), rep, u),
+            (Rep::Members(e, size), _)
+                if let Some(table) = u.key_table(k)
+                    && **e == *u.universe(table).rep() =>
+            {
+                let out = b.let_val("domain", rep.zero(u)?)?;
+                let count = b.share("len", held.clone().count()?.cast(Int::U64)?)?;
+                self.guard_fail(b, count.le(u64v(u64::from(*size)))?, None)?;
+                each(b, &held, None, &mask, &mut |b, at| {
+                    let key = u.universe(table).member(b, &at, u)?;
+                    let n = out.get().field(0)?;
+                    b.assign(out.place().field(1)?.index(n.clone())?, key)?;
+                    b.assign(out.place().field(0)?, n.wrapping_add(u64v(1))?)
+                })?;
+                Ok(out.get())
+            }
+            (Rep::Members(..), _) => expand_words(b, held.words(), u.keys(k), rep, u),
             (Rep::Mask(id), _) => {
                 let listed = u.universe(*id);
                 let mut pairs = Vec::new();
@@ -138,14 +157,53 @@ impl Ctx<'_> {
                     };
                     pairs.push((i, at));
                 }
-                let mask = b.share("keys", mask)?;
                 let count = mask::words(listed.len());
-                let words = mask::moved(&[mask], pairs.into_iter(), count)?;
+                let words = mask::moved(held.words(), pairs.into_iter(), count)?;
                 Ok(StagedVal::array(Ty::Int(Int::U64), words)?)
             }
-            (_, Keys::Scalar(_)) => Ok(mask),
+            (Rep::Set(_), Keys::Scalar(_)) => Ok(mask),
+            (_, Keys::Scalar(_)) => bug("a function's keys as a set of another form"),
             (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
         }
+    }
+
+    /// The keys the function `v` lists, which are the members of a set in its order
+    fn listed_domain(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        v: &CoreVal,
+        r: &Rep,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        let Some(graph) = Graph::of(r) else {
+            return bug("a function in another form");
+        };
+        let f = b.share("fun", self.operand(v, r)?)?;
+        let n = b.share("len", Graph::len(&f)?)?;
+        let out = b.let_val("domain", rep.zero(u)?)?;
+        if let Rep::Members(e, size) = rep
+            && **e == *graph.key
+        {
+            self.guard_fail(b, n.clone().le(u64v(u64::from(*size)))?, None)?;
+            carry(|held| {
+                b.for_range_val("i", u64v(0), n.clone(), |b, i| {
+                    let key = held.hold(Graph::key_at(&f, i.clone()))?;
+                    b.assign(out.place().field(1)?.index(i)?, key)
+                })
+            })?;
+            b.assign(out.place().field(0)?, n)?;
+            return Ok(out.get());
+        }
+        let elem = self.elem_rep(rep)?;
+        carry(|held| {
+            b.for_range_val("i", u64v(0), n, |b, i| {
+                let key = held.hold(Graph::key_at(&f, i))?;
+                let key = b.share("key", key)?;
+                held.hold(self.collect_value(b, &out, rep, &elem, key))
+            })
+        })?;
+        Ok(out.get())
     }
 
     fn sequence_domain(
@@ -186,19 +244,31 @@ impl Ctx<'_> {
             Some(SetRep::Mask(id)) => mask::words(u.universe(id).len()),
             Some(SetRep::Bits(_) | SetRep::Members(_)) | None => 1,
         };
+        let at = |j: u64| {
+            let (word, bit) = place(self.l.tree.int(i32::try_from(j).ok()?))?;
+            Some(word as u64 * 64 + bit as u64)
+        };
+        let places: Option<Vec<u64>> = (1..=u64::from(cap)).map(at).collect();
+        let Some(places) = places else {
+            return self.l.no(
+                DeclineRule::LoweringCapacityLimit,
+                "DOMAIN of a sequence past the integers held",
+            );
+        };
         let mut words = vec![u64v(0); count];
-        for j in 1..=u64::from(cap) {
-            let Some((word, bit)) = i32::try_from(j)
-                .ok()
-                .and_then(|j| place(self.l.tree.int(j)))
-            else {
-                return self.l.no(
-                    DeclineRule::LoweringCapacityLimit,
-                    "DOMAIN of a sequence past the integers held",
-                );
-            };
-            let held = StagedVal::select(u64v(j).le(n.clone())?, u64v(1 << bit), u64v(0))?;
+        // the indices of a run of places come one after another, as do their bits in one word
+        let mut before = 0;
+        for run in places.chunk_by(|a, b| a + 1 == *b && a / 64 == b / 64) {
+            let (first, len) = (run[0], run.len() as u64);
+            let all = u64v(u64::MAX >> (64 - len));
+            let short = (n.clone().wrapping_sub(u64v(before))?).bit_and(u64v(63))?;
+            let some = u64v(1).shift_left(short)?.wrapping_sub(u64v(1))?;
+            let some = StagedVal::select(n.clone().gt(u64v(before))?, some, u64v(0))?;
+            let held = StagedVal::select(n.clone().ge(u64v(before + len))?, all, some)?;
+            let held = held.shift_left(u64v(first % 64))?;
+            let word = (first / 64) as usize;
             words[word] = words[word].clone().bit_or(held)?;
+            before += len;
         }
         match (rep, words.pop()) {
             (Rep::Set(_), Some(word)) => Ok(word),
@@ -222,7 +292,8 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no(
+            | Rep::Fun(..)
+            | Rep::Graph(..) => self.l.no(
                 DeclineRule::IncompatibleRegisterForm,
                 "Len of a value that is no represented sequence",
             ),
@@ -272,7 +343,8 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no(
+            | Rep::Fun(..)
+            | Rep::Graph(..) => self.l.no(
                 DeclineRule::IncompatibleRegisterForm,
                 "Head of a value that is no represented sequence",
             ),
@@ -339,7 +411,8 @@ impl Ctx<'_> {
                     | Rep::Tuple(_)
                     | Rep::Record(_)
                     | Rep::Variants(_)
-                    | Rep::Fun(..) => self.l.no(
+                    | Rep::Fun(..)
+                    | Rep::Graph(..) => self.l.no(
                         DeclineRule::IncompatibleRegisterForm,
                         "Tail in another form",
                     ),
@@ -380,7 +453,8 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no(
+            | Rep::Fun(..)
+            | Rep::Graph(..) => self.l.no(
                 DeclineRule::IncompatibleRegisterForm,
                 "Tail of a value that is no represented sequence",
             ),

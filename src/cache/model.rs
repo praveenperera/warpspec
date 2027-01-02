@@ -4,7 +4,10 @@ use super::{lookup::CodeUse, meta::JitMeta};
 use std::sync::Arc;
 use warpspec_abi::wire::claim::{ArtifactId, ExitClaim};
 use warpspec_cranelift::wscode::Artifact;
-use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
+use warpspec_gen::pipeline::{
+    CompileRequest,
+    types::{Guesses, StartupIdentity},
+};
 use warpspec_interp::PackedModel;
 use warpspec_lir::{
     ir::{InitReplay, Intern, LayoutId},
@@ -23,6 +26,7 @@ pub(crate) struct CachedModel {
     artifact_id: ArtifactId,
     pub(crate) meta: ModelMeta,
     pub(crate) layout: Layout,
+    pub(crate) guesses: Guesses,
     intern: Option<Intern>,
     pub(crate) init_replay: InitReplay,
     pub(crate) unkeyed_init: usize,
@@ -98,6 +102,7 @@ impl CachedModel {
             artifact_id: ArtifactId::from_hex(image.module_digest()).ok()?,
             meta: model,
             layout,
+            guesses,
             intern: image.intern().cloned(),
             init_replay: recorded.init_replay,
             unkeyed_init: recorded.unkeyed_init.len(),

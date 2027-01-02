@@ -53,7 +53,8 @@ pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, DeclineRule,
     EffectGrant, FaultSite, FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform,
-    SiteCause, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
+    Room, SiteCause, Slots, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr,
+    Width,
 };
 
 use std::rc::Rc;

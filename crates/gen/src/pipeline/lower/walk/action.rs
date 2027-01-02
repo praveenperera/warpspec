@@ -23,6 +23,7 @@ use super::iterate::Witnesses;
 use super::{Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
+use crate::pipeline::schema::ROW_SITE;
 use crate::pipeline::types::Sort;
 
 /// A slot has exactly one consumer. Measurement always has a meter,
@@ -311,7 +312,8 @@ impl<'m> Ctx<'m> {
     ) -> LR<()> {
         let val = self.operand_in(b, v, part.1)?;
         let x = b.let_val(&format!("x{}", at.0.index()), val)?;
-        let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_fail(b, fits, None);
+        let misfit =
+            |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_store(b, fits, at.0);
         (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
     }
 
@@ -374,7 +376,7 @@ impl<'m> Ctx<'m> {
                             };
                             let x = self.operand_in(b, value, cell.rep)?;
                             let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.guard_fail(b, fits, None)?;
+                            self.guard_store(b, fits, *var)?;
                             return cell.field.store(b, &t.place(), x, cell.rep, self.u());
                         }
                         self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
@@ -427,13 +429,11 @@ impl<'m> Ctx<'m> {
         if let Delivery::Measure(meter) = self.delivery()?.0 {
             return Ok(b.ret(meter.measured(Measurement::Full))?);
         }
-        self.fail_kind(
-            b,
-            FaultKind::new(
-                FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
-                FaultStage::Next,
-            ),
-        )
+        let kind = FaultKind::new(
+            FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
+            FaultStage::Next,
+        );
+        self.fail_at(b, kind, ROW_SITE)
     }
 
     pub(super) fn charge(

@@ -241,16 +241,6 @@ fn pair_for(rule: DeclineRule) -> RulePair {
                 "CONSTANTS a = a b = b\nSYMMETRY Sym\nINIT Init\nNEXT Next\n",
             ),
         },
-        DeclineRule::FunctionDomainLimit => RulePair {
-            trigger: Case::cpu(
-                "EXTENDS Naturals\nVARIABLE f\nInit == f = [i \\in 1..65 |-> 0]\nNext == f' = [f EXCEPT ![1] = 1 - @]",
-                "INIT Init\nNEXT Next\n",
-            ),
-            neighbor: Case::cpu(
-                "EXTENDS Naturals\nVARIABLE f\nInit == f = [i \\in 1..64 |-> 0]\nNext == f' = [f EXCEPT ![1] = 1 - @]",
-                "INIT Init\nNEXT Next\n",
-            ),
-        },
         DeclineRule::LoweringCapacityLimit => RulePair {
             trigger: Case::cpu(
                 "EXTENDS Naturals\nVARIABLES n, s\nInit == n = 1 /\\ s = {}\nNext == n' = n + 1 /\\ s' = 1..n",

@@ -6,6 +6,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, VarId};
 
 use super::super::callgraph::kept;
 use super::super::shape::{ShapeId, Shapes};
+use super::eval::EACH_MEMBER;
 use super::frames::{BinderSite, Callee, InferHost, Slot};
 use super::{Cx, Infer, MAX_DEPTH};
 
@@ -94,7 +95,7 @@ impl<'a> Infer<'a, '_> {
             }
             ExprKind::Quant(true, binds, body) => {
                 let site = |i| BinderSite::Quant(e.id(), i);
-                match self.contexts(binds, cx, site) {
+                match self.contexts(binds, cx, EACH_MEMBER, site) {
                     Some(envs) => {
                         let mut at = cx.next;
                         for env in envs {

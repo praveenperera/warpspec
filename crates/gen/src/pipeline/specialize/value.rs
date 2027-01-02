@@ -37,9 +37,8 @@ use crate::pipeline::core_ir::{CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
 pub(super) use access::SEQ_ROOM;
-pub(super) use build::{all_static, static_domains};
+pub(super) use build::{Factored, all_static, static_domains};
 pub(super) use compare::{comparable, contains_model, may_be_model, mixed};
-pub(super) use quantify::INIT_LISTED;
 
 /// What a function has at a key
 enum Made {

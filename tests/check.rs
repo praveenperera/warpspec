@@ -127,30 +127,26 @@ fn fan_fill_spill_to_files_keeps_tlc_counts() {
 /// about 200 MiB past the plain search's peak
 #[test]
 fn a_wide_frontier_spills_within_a_byte_budget() {
-    // no compiled backend takes WideFan's function over 1,024 values, so twelve functions over
-    // 64 hold its states' width, and the interpreter answers WideFan itself
-    declined_then_answered(
-        "tests/specs/WideFan.tla",
-        ("generation", "a function over more than 64 values"),
-        0,
-        (20_001, 20_001, 2),
-    );
-    let vars: Vec<String> = (1..=12).map(|v| format!("v{v}")).collect();
+    // thirteen functions whose entries all vary and need 31 bits, beside WideFan's one of 1,024
+    // keys, whose small entries take 2 KiB
+    let vars: Vec<String> = (1..=13).map(|v| format!("v{v}")).collect();
     let init: String = vars
         .iter()
-        .map(|v| format!("        /\\ {v} = Wide\n"))
+        .map(|v| format!("        /\\ {v} = Wide(0)\n"))
+        .collect();
+    let next: String = vars
+        .iter()
+        .map(|v| format!(" /\\ {v}' = Wide(n)"))
         .collect();
     let tla = format!(
         "---- MODULE WideSpan ----\n\
          EXTENDS Naturals\n\
          VARIABLES x, {}\n\
-         Wide == [i \\in 1..64 |-> 30000001 * i]\n\
+         Wide(n) == [i \\in 1..64 |-> 100000 * n + i]\n\
          Init == /\\ x = 0\n{init}\
          Next == /\\ x = 0\n        \
-         /\\ \\E n \\in 1..20000 : x' = n /\\ v1' = [v1 EXCEPT ![1] = n]\n        \
-         /\\ UNCHANGED <<{}>>\n====\n",
+         /\\ \\E n \\in 1..20000 : x' = n{next}\n====\n",
         vars.join(", "),
-        vars[1..].join(", "),
     );
     let files = tempfile::tempdir().expect("a temporary directory");
     let spec = files.path().join("WideSpan.tla");
@@ -163,7 +159,7 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     let spec = spec.to_str().expect("utf-8");
     let dir = target().join("spill-wide");
     std::fs::create_dir_all(&dir).expect("spill dir");
-    let check = |extra: &[&str]| {
+    let check = |spec: &str, bytes: u64, extra: &[&str]| {
         let base = [
             "check",
             spec,
@@ -182,28 +178,32 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         let words = v["compile"]["state"]["words"]
             .as_u64()
             .expect("the state width");
-        assert!(words >= 384, "a state of 3 KiB: {v}");
+        assert!(8 * words >= bytes, "a state of {bytes} bytes: {v}");
         (v, peak)
     };
-    let (_, plain) = check(&[]);
-    let (spilled, peak) = check(&[
+    let dir_name = dir.to_str().expect("utf-8");
+    let spilling = [
         "--compact",
         "65536",
         "--spill",
-        dir.to_str().expect("utf-8"),
+        dir_name,
         "--spill-ram",
         "64K",
-    ]);
-    let index = &spilled["runner"]["index"];
-    assert_eq!(index["kind"], "spill", "{spilled}");
-    assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
-    // only Linux's resident set leaves out what the system has compressed or reclaimed late
-    if cfg!(target_os = "linux") {
-        assert!(
-            peak < plain + (160 << 20),
-            "spilled peak RSS {peak} beside the plain search's {plain}"
-        );
+    ];
+    for (spec, bytes) in [(spec, 3 << 10), ("tests/specs/WideFan.tla", 2 << 10)] {
+        let (_, plain) = check(spec, bytes, &[]);
+        let (spilled, peak) = check(spec, bytes, &spilling);
+        let index = &spilled["runner"]["index"];
+        assert_eq!(index["kind"], "spill", "{spilled}");
+        assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        // only Linux's resident set leaves out what the system has compressed or reclaimed late
+        if cfg!(target_os = "linux") {
+            assert!(
+                peak < plain + (160 << 20),
+                "spilled peak RSS {peak} beside the plain search's {plain}"
+            );
+        }
     }
 }
 
@@ -472,15 +472,16 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
 }
 
 /// 80,000 initial states share one VIEW, and the check counts each one generated, as TLC does
-/// (80,001 generated, 1 distinct). A compiled backend declines an Init that lists so many
+/// (80,001 generated, 1 distinct)
 #[test]
 fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
-    declined_then_answered(
-        "tests/specs/ViewPressure.tla",
-        ("capacity", "an interval of 80000 is too large"),
-        0,
-        (1, 80_001, 1),
-    );
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto", "interp"]) {
+        let spec = "tests/specs/ViewPressure.tla";
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 80_001, 1), "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -1895,13 +1896,20 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     // TLC 2026.11.28, one worker: 131072 generated, 131072 distinct, depth 18
     let tlc = (131_072, 131_072, 18);
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        // TLC accepts this spec; with no Cardinality bound the set holds 16 members, so the
-        // 17th must stop the run rather than vanish from the state
-        for extra in [&[][..], &["--no-auto-widen"]] {
-            let (out, v) = check("SparseOverflow", backend, extra);
-            let at = format!("{backend} {extra:?}");
-            assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
-        }
+        // TLC accepts this spec; with no Cardinality bound the set starts at 16 members, so with
+        // no widening the 17th must stop the run rather than vanish from the state
+        let (out, v) = check("SparseOverflow", backend, &["--no-auto-widen"]);
+        assert_stopped(backend, &out, &v, ("encoding_overflow", "a value left the"));
+
+        // and the check that widens finishes with TLC's exact counts
+        let (out, v) = check("SparseOverflow", backend, &[]);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        let steps = v["auto_widen"]["steps"].as_array();
+        assert!(steps.is_some_and(|s| !s.is_empty()), "{backend}: {v}");
+
         // a limit under the bound's room stops before the search and names the field
         let extra = ["--no-auto-widen", "--set-cap", "16"];
         let (out, v) = check("SparseOverflowBounded", backend, &extra);
@@ -1914,8 +1922,8 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
         assert_eq!(v["cpu_backend"], backend, "{v}");
         assert_eq!(counts(&v), tlc, "{backend}: {v}");
     }
-    // the default check goes on to the interpreter, which has no such layout
-    let (out, v) = check("SparseOverflow", "auto", &[]);
+    // with no widening the default check goes on to the interpreter, which has no such layout
+    let (out, v) = check("SparseOverflow", "auto", &["--no-auto-widen"]);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), tlc, "{v}");
@@ -9405,15 +9413,59 @@ fn interned_action_exists_follows_tlc_on_rustc() {
     }
 }
 
+/// TLC asks whether what a bound ranges over is a set before it takes a member, and no compiled
+/// backend may take an integer for an empty one or for a value without room
+#[test]
+fn a_bound_over_no_set_fails_as_in_tlc() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (i, inv) in [
+        "\\E q \\in m[1] : q = 1",
+        "\\A q \\in m[1] : q < 3",
+        "~ \\E k \\in {}, q \\in m[1] : q = 1",
+        "~ \\E q \\in m[1], k \\in {} : q = 1",
+        "(CHOOSE q \\in m[1] : q >= 1) = 1",
+        "{q \\in m[1] : q > 5} = {}",
+        "{q + 1 : q \\in m[1]} # {}",
+        "m[1] \\subseteq {1, 2}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let spec = tmp.path().join(format!("NoSet{i}.tla"));
+        let body = format!(
+            "---- MODULE NoSet{i} ----\nEXTENDS Integers, Sequences\nVARIABLES m, n\n\
+             Init == m = <<{{1}}, TRUE>> /\\ n = 0\n\
+             Next == n < 2 /\\ n' = n + 1\n\
+             \x20       /\\ m' = IF n = 1 THEN <<7, TRUE, 0>> ELSE <<{{1, 2}}, FALSE>>\n\
+             Inv == {inv}\n====\n"
+        );
+        std::fs::write(&spec, body).unwrap();
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        for backend in ["jit", "interp"] {
+            let path = spec.to_str().unwrap();
+            let out = run(&["check", path, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(76), "{inv} {backend}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{inv} {backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().unwrap().len(),
+                3,
+                "{inv} {backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Regression tests for soundness edge cases in interned `\E` loops and sparse-bitset unions:
 /// an empty later bound does not hide a non-set earlier bound (`InternActionBadDom` and
 /// `InternActionBadDomTup`), an earlier member's invariant violation is reported before a
 /// later member's guard error (`InternActionEarlyInv`), a packed record EXCEPT with an
 /// arena-held key succeeds for strings (`InternActionRecKeyGood`) and stops with TLC's exit
 /// 75 for an untyped model value (`InternActionRecKey`), a compiled search asked for by name
-/// stopping where its layout has no room for the bad value, and neither an invariant union nor a
+/// stopping where its layout has no room for that value, and neither an invariant union nor a
 /// set difference dropping out-of-universe members falsely overflows against a wide bitset
-/// variable's universe (`SparseBitsetTransientUnion`)
+/// variable's universe (`SparseBitsetTransientUnion` and `SparseTupleTransientUnion`)
 #[test]
 fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
     for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
@@ -9434,12 +9486,6 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
                 "--json",
             ]);
             let v = json(&out);
-            // the compiled layout of BadDom's `msgs` has no room for the integer
-            if backend != "auto" && cfg.ends_with("BadDom.cfg") {
-                let why = ("encoding_overflow", "a value left the");
-                assert_stopped(&format!("{cfg} {backend}"), &out, &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
             assert_eq!(
                 v["error"]["kind"], "next_evaluation",
@@ -9503,20 +9549,23 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
         assert_eq!(out.status.code(), Some(0), "RecKeyGood {backend}: {v}");
         assert_eq!(counts(&v), (34, 34, 6), "RecKeyGood {backend}: {v}");
 
-        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds
-        let out = run(&[
-            "check",
-            "tests/specs/SparseBitsetTransientUnion.tla",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "TransientUnion {backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "TransientUnion {backend}: {v}");
+        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds, where the
+        // difference leaves a set that never has a member
+        for name in ["SparseBitsetTransientUnion", "SparseTupleTransientUnion"] {
+            let out = run(&[
+                "check",
+                &format!("tests/specs/{name}.tla"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
+        }
     }
 }
 
@@ -12751,10 +12800,10 @@ fn killing_warpspec_kills_its_runner() {
 
 /// A check of a model whose state, at `--int-bits 32`, is wider than the 512 words the model
 /// ABI's drivers take, so only the rustc runner runs it
-const WIDTH: [&str; 7] = [
+const PAST_WIDTH: [&str; 7] = [
     "check",
-    "tests/specs/Width.tla",
-    "tests/specs/Width.cfg",
+    "tests/specs/PastWidth.tla",
+    "tests/specs/PastWidth.cfg",
     "--cpu",
     "--int-bits",
     "32",
@@ -12794,7 +12843,8 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         i32,
         (u64, u64, u64),
     );
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
+        ("ChooseOrderVar", &[], "ok", 0, (216, 494, 6)),
         ("TraceRich", &[], "violation", 12, (131, 167, 6)),
         ("TraceValues", &[], "violation", 12, (70, 71, 2)),
         ("TraceDeadlock", &[], "deadlock", 11, (7, 8, 4)),
@@ -12850,13 +12900,6 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
             assert_eq!(v, rustc, "{name} {flags:?}: {backend} and rustc disagree");
         }
     }
-    // a CHOOSE whose value no compiled layout holds is the interpreter's, with TLC's counts
-    declined_then_answered(
-        "specs/regress/ChooseOrderVar.tla",
-        ("encoding_overflow", "a value left the"),
-        0,
-        (216, 494, 6),
-    );
     let v = json(&run(&[
         "check",
         "specs/regress/TraceRich.tla",
@@ -13512,11 +13555,11 @@ fn checks_run_without_cargo_on_path() {
 
     // both compiled CPU backends share the 512-word packed LIR state ABI, so a wider model
     // stops cleanly during generation on them, and the default backend interprets it
-    let out = check(&WIDTH);
+    let out = check(&PAST_WIDTH);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
-    let out = check(&[&WIDTH[..], &["--cpu-backend", "jit"]].concat());
+    let out = check(&[&PAST_WIDTH[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
@@ -13630,8 +13673,8 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert_eq!(v["result"], "ok", "{v}");
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
 
-    let wide = WIDTH;
-    // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
+    let wide = PAST_WIDTH;
+    // both jit and rustc share the single LIR lowering (max 512 state words), so a wider
     // model stops cleanly on each and falls back to the interpreter under auto
     for backend in harness::active_backends(&["rustc", "jit"]) {
         let extra = ["--cpu-backend", backend];
@@ -13900,7 +13943,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
 
 /// Writes `name`.tla to `dir` with a cfg of its invariant and one, `name`Ok.cfg, of none: two
 /// counters up to 2 beside functions of `lens` integers that all change with the counters'
-/// sum. Each integer packs in 32 bits, so each two take a word and the counters share one more,
+/// sum. Each integer packs in 28 bits, so each two take a word with room left for the counters,
 /// and the last word decides the invariant. TLC 2026.11.28 fails `Inv` at depth 4 on the
 /// counters' sum 3, after 7 distinct and 8 generated states, and with no invariant finishes with
 /// 9 distinct, 13 generated, depth 5
@@ -13940,7 +13983,7 @@ fn write_wide(dir: &Path, name: &str, lens: &[usize]) -> String {
 
 /// The functions that fill a state to 512 words, the most a compiled search holds
 fn words_512() -> Vec<usize> {
-    [vec![64; 15], vec![62]].concat()
+    vec![64; 16]
 }
 
 /// Models of 70 words, past the 64 the model ABI's drivers and the GPU lowerings once took,
@@ -13951,7 +13994,7 @@ fn words_512() -> Vec<usize> {
 fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
-        ("Wide70", vec![64, 64, 10], 70),
+        ("Wide70", vec![64, 64, 12], 70),
         ("Wide512", words_512(), 512),
     ];
     for (name, lens, words) in cases {
@@ -14000,16 +14043,27 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     }
 }
 
-/// The compiled searches decline a function over more than 64 keys, and one whose state is
-/// past 512 words, with no part of an answer, and the default check gives TLC's
+/// Functions over 140, 1,024 and 1,030 keys, the last of which decides the violation, check on
+/// every CPU backend and by default to TLC's verdict, counts and trace
 #[test]
-fn a_function_too_wide_to_compile_is_answered_as_tlc() {
+fn a_function_over_64_keys_runs_on_every_backend_as_tlc() {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "interp", "auto", AUTO_COLD]) {
+        let spec = ["tests/specs/Width.tla", "tests/specs/Width.cfg"];
+        let flags = [
+            "--int-bits",
+            "32",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        let v = json(&run(&[&["check"], &spec[..], &flags].concat()));
+        assert_eq!(v["result"], "ok", "Width {backend}: {v}");
+        assert_eq!(counts(&v), (3, 3, 3), "Width {backend}: {v}");
+    }
     // TLC: Inv violated with x[1] = 2 and x[last] = 1 after 8 generated, 7 distinct, at depth
     // 4; and with no invariant 13 generated, 9 distinct, depth 5
-    for (spec, why, last) in [
-        ("WideTrace", "a function over more than 64 values", 139),
-        ("WideMax", "past the 512 a search holds", 1023),
-    ] {
+    for (spec, last) in [("WideTrace", 139), ("WideMax", 1023)] {
         let tla = format!("tests/specs/{spec}.tla");
         for (cfg, result, code, want) in [
             (spec.to_owned(), "violation", 12, (7, 8, 4)),
@@ -14017,22 +14071,15 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
         ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", &tla, &cfg, "--int-bits", "32", "--cpu", "--json"];
-            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-                let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
-                let v = json(&out);
-                assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{cfg} {backend}: {v}");
-                let message = v["error"]["message"].as_str().expect("a message");
-                assert!(message.contains(why), "{cfg} {backend}: {v}");
-                for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {cfg} {backend}: {v}");
-                }
-            }
-            for backend in ["auto", AUTO_COLD] {
+            for backend in
+                crate::harness::active_backends(&["jit", "rustc", "interp", "auto", AUTO_COLD])
+            {
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
-                assert_eq!(v["cpu_backend"], "interp", "{cfg} {backend}: {v}");
+                if !matches!(backend, "auto" | AUTO_COLD) {
+                    assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}");
+                }
                 assert_eq!(v["result"], result, "{cfg} {backend}: {v}");
                 assert_eq!(counts(&v), want, "{cfg} {backend}: {v}");
                 let ends: Vec<(i64, i64)> = (v["trace"].as_array().into_iter().flatten())
@@ -14060,7 +14107,11 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     let cfg = spec.replace(".tla", "Ok.cfg");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("utf-8");
-    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+    let wide_max = ("tests/specs/WideMax.tla", "tests/specs/WideMaxOk.cfg");
+    for (backend, (spec, cfg)) in crate::harness::active_backends(&["jit", "rustc"])
+        .into_iter()
+        .flat_map(|backend| [(&*spec, &*cfg), wide_max].map(|model| (backend, model)))
+    {
         for mode in [
             &["--compact", "16", "--slots", "128"][..],
             &[
@@ -14078,8 +14129,8 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
             let args = [
                 &[
                     "check",
-                    &spec,
-                    &cfg,
+                    spec,
+                    cfg,
                     "--cpu",
                     "--cpu-backend",
                     backend,
@@ -14093,10 +14144,13 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
             let out = run(&args);
             let v = json(&out);
             let model = v["model"].as_str().unwrap_or_default();
-            assert!(model.starts_with("512 words, "), "{backend} {mode:?}: {v}");
-            assert_eq!(out.status.code(), Some(0), "{backend} {mode:?}: {v}");
-            assert_eq!(v["cpu_backend"], backend, "{backend} {mode:?}: {v}");
-            assert_eq!(counts(&v), (9, 13, 5), "{backend} {mode:?}: {v}");
+            assert!(
+                spec == wide_max.0 || model.starts_with("512 words, "),
+                "{spec} {backend} {mode:?}: {v}"
+            );
+            assert_eq!(out.status.code(), Some(0), "{spec} {backend} {mode:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{spec} {backend} {mode:?}: {v}");
+            assert_eq!(counts(&v), (9, 13, 5), "{spec} {backend} {mode:?}: {v}");
         }
     }
 }
@@ -14106,7 +14160,7 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
 /// both refuse it before compiling anything
 #[test]
 fn a_model_past_the_abi_width_goes_to_the_interpreter() {
-    let args = WIDTH;
+    let args = PAST_WIDTH;
     let out = tier0(&args)
         .env("WARPSPEC_TIER0_MAX_STATES", "1")
         .output()
@@ -14254,7 +14308,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
     std::fs::write(
         dir.join("Wide18.tla"),
         "---- MODULE Wide18 ----\nEXTENDS Naturals\nVARIABLE x\n\
-         Init == x = [i \\in 1..34 |-> 0]\n\
+         Init == x = [i \\in 1..36 |-> 0]\n\
          Next == \\E i \\in 1..3 : x[i] < 2000000000 /\\\n           \
          x' = [x EXCEPT ![i] = @ + 1000000001]\n====\n",
     )

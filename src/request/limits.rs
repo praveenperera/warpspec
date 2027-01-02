@@ -66,6 +66,7 @@ impl From<Limits> for CompileOptions {
                 )),
                 Some(n) => NonZeroU64::new(n).map(GenerationLimit::Requested),
             },
+            wider: Default::default(),
         }
     }
 }

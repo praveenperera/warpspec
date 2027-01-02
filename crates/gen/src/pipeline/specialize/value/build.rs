@@ -1,6 +1,8 @@
 //! Building sets, sequences, records and functions, and the sets of them
 
 use crate::pipeline::DeclineRule;
+use std::rc::Rc;
+
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name};
 use warpspec_value::canon::ops::FunctionParts;
@@ -10,24 +12,33 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
-use super::super::sets::{Arm, Asked, Choice, TupleWidth, member_frames, ranked_fields};
+use super::super::sets::{
+    Arm, Asked, BoundWalk, Choice, Join, TupleWidth, member_frames, ranked_fields,
+};
 use super::super::undo::Trial;
 use super::super::varying::varies;
 use super::super::{
     Fails, Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported,
 };
-use super::access::SEQ_ROOM;
 use super::compare::{comparable, may_be_model, mixed};
-use super::quantify::{CHOOSE_NONE, INIT_LISTED};
+use super::quantify::{CHOOSE_NONE, unrolled_sets};
 use super::{Demand, is_always_set};
-use crate::pipeline::analysis::{LazyForm, SetClass};
+use crate::pipeline::analysis::{LazyForm, ProvenShapes, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, PutKeys, SLOTS, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
 /// What is made of the set a [`Choice`] picks, in the frames it is evaluated in
 type OfChosen<'s, 'a> = dyn Fn(&mut Spec<'a>, (&'a Expr, &Env<'a>)) -> R<CoreVal> + 's;
+
+/// What the parts of a product or a record set come to
+pub(in crate::pipeline::specialize) enum Factored {
+    /// The whole set, where its parts are known at compile time and it has few enough members to
+    /// write code for each, or one part never has a member
+    Listed(CoreVal),
+    Parts(Vec<Factor<CoreVal>>, Join),
+}
 
 impl<'a> Spec<'a> {
     pub(super) fn set_literal(
@@ -123,10 +134,17 @@ impl<'a> Spec<'a> {
             return self.op(self.tree.seq(cs), id).map(CoreVal::Static);
         }
         let ss: Vec<Sort> = vs.iter().map(sorts::of).collect();
-        Ok(self.bind(CoreExpr::MakeSeq(vs), Sort::Tuple(ss)))
+        // many parts of one sort are an array, not as many parts with a type each
+        let sort = match ss.first() {
+            Some(one) if ss.len() > SLOTS && ss.iter().all(|s| s == one) => {
+                Sort::Seq(Box::new(one.clone()))
+            }
+            _ => Sort::Tuple(ss),
+        };
+        Ok(self.bind(CoreExpr::MakeSeq(vs), sort))
     }
 
-    pub(super) fn make_record(
+    pub(in crate::pipeline::specialize) fn make_record(
         &mut self,
         fs: Vec<(Name, CoreVal)>,
         id: Option<ExprId>,
@@ -206,7 +224,7 @@ impl<'a> Spec<'a> {
         let exact = binds
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
-        let Some(statics) = all_static(&sets) else {
+        let Some(statics) = unrolled_sets(&sets) else {
             let counted = exact && sets.len() == 1 && !self.facts.effects.at(body.id()).any();
             let plan = self.materialization(charge, counted, id)?;
             let first = self.b.sites().len();
@@ -291,10 +309,7 @@ impl<'a> Spec<'a> {
                     return unsupported(DeclineRule::OperandSort, "a non-integer sequence length");
                 };
                 if n.max(0) as usize > super::super::MAX_UNROLL {
-                    return unsupported(
-                        DeclineRule::LoweringCapacityLimit,
-                        "a sequence constructor too large to unroll",
-                    );
+                    return self.sequence_loop(upper, (binds, body), env, st, (width, raising));
                 }
                 let mut xs = Vec::new();
                 for j in 1..=n {
@@ -304,10 +319,8 @@ impl<'a> Spec<'a> {
                 }
                 return self.make_seq(xs, id);
             } else {
-                let most = self.range_of(&upper).hi.map_or(SEQ_ROOM, |hi| {
-                    u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
-                });
-                return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
+                let most = (self.range_of(&upper).hi).and_then(|hi| u32::try_from(hi.max(0)).ok());
+                return self.sequence_walk(upper, most, id, |s, i, acc| {
                     let inner = s.push_env(env, vec![Bound::value(i)]);
                     let x = s.raising(raising, |s| s.value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
@@ -331,10 +344,16 @@ impl<'a> Spec<'a> {
                 "a possibly empty multi-bound lazy function loses its arity",
             );
         }
-        let Some(statics) = all_static(&sets) else {
+        let Some(statics) = unrolled_sets(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
                 return self.merged_cons(binds, sets, body, env, st, (width, e.id()));
             };
+            // a function on 1..n is a sequence
+            if let CoreVal::Static(keys) = domain
+                && let Some(n) = self.positions(keys, id)?
+            {
+                return self.sequence_loop(n, (binds, body), env, st, (width, raising));
+            }
             return self.varying_cons(binds, domain.clone(), body, env, st, (width, e.id()));
         };
         if d.is_evaluated() && builds {
@@ -403,6 +422,41 @@ impl<'a> Spec<'a> {
         Ok(matches!(v, Some(CoreVal::Static(v)) if members(&v).is_none()))
     }
 
+    /// The `n` for which `keys` are `1..n`, the positions of a sequence
+    fn positions(&mut self, keys: &CanonValue, id: Option<ExprId>) -> R<Option<CoreVal>> {
+        let keys = self.set_members(keys, id)?;
+        let dense = (keys.iter().zip(1i64..)).all(|(k, i)| match k.node() {
+            Node::Int(k) => i64::from(k) == i,
+            Node::Bool(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => false,
+        });
+        Ok(keys.last().filter(|_| dense).cloned().map(CoreVal::Static))
+    }
+
+    /// The function with the one-name bound `binds` over `1..n`, built by a loop that appends the
+    /// value of `body` at each position
+    fn sequence_loop(
+        &mut self,
+        n: CoreVal,
+        (binds, body): (&'a [Bind], &'a Expr),
+        env: &Env<'a>,
+        st: &St,
+        (width, raising): (TupleWidth, super::super::Raising),
+    ) -> R<CoreVal> {
+        let id = Some(body.id());
+        let most = static_int(&n).and_then(|n| u32::try_from(n.max(0)).ok());
+        self.sequence_walk(n, most, id, |s, i, acc| {
+            let inner = s.raising(raising, |s| s.bind_loop(binds, vec![i], width, env, id))?;
+            let x = s.raising(raising, |s| s.value(body, &inner, st))?;
+            s.extend(true, acc, x, id)
+        })
+    }
+
     pub(super) fn function_entries(
         &mut self,
         binds: &'a [Bind],
@@ -439,9 +493,10 @@ impl<'a> Spec<'a> {
         self.raising(self.raising.entry(), |s| s.value(body, env, st))
     }
 
-    /// `[x \in S |-> e]` over a set known only at run time, unrolled over every key the
-    /// stored forms let the set hold, in the order TLC sorts and builds them: the body runs only
-    /// at the keys the set holds
+    /// `[x \in S |-> e]` over a set known only at run time. Where the stored forms let the set
+    /// hold few keys it is unrolled over every one, in the order TLC sorts and builds them, and
+    /// the body runs only at the keys the set holds. Where they let it hold more, a loop over its
+    /// members gives the function one entry for each
     fn varying_cons(
         &mut self,
         binds: &'a [Bind],
@@ -461,17 +516,38 @@ impl<'a> Spec<'a> {
         let shape = self.shape(&domain);
         let elem = self.shapes.elem(shape);
         let member = sorts::elem(&sorts::of(&domain));
-        let keys = self
-            .shapes
-            .list(elem, super::super::MAX_UNROLL)
-            .unwrap_or_default();
+        let keys = match &domain {
+            CoreVal::Static(listed) => self.set_members(listed, id)?.to_vec(),
+            CoreVal::Dynamic(..) => (self.shapes)
+                .list(elem, super::super::MAX_UNROLL)
+                .unwrap_or_default(),
+        };
         let sort = (keys.iter().map(sorts::of_value)).fold(member, |s, k| sorts::join(&s, &k));
         if keys.is_empty() || !comparable(&sort, &sort, self.types) {
             return self.merged_cons(binds, vec![domain], body, env, st, (width, at));
         }
-        self.charge(keys.len())?;
         let keys = self.op(self.tree.set(keys), id)?;
+        if self.set_members(&keys, id)?.len() > SLOTS {
+            let listed: Rc<[CanonValue]> = self.set_members(&keys, id)?.into();
+            let all = u32::try_from(listed.len()).unwrap_or(u32::MAX);
+            let most = self.most(&domain).unwrap_or(all).min(all);
+            let whole = matches!(domain, CoreVal::Static(_));
+            let keys = PutKeys { listed, most };
+            let built = self.looped_cons(
+                (binds, body),
+                vec![domain],
+                env,
+                st,
+                (width, at),
+                |s, f, k, v| s.put(f, k, v, (&sort, &keys)),
+            )?;
+            if whole {
+                self.holds_all_keys(&built, &keys.listed);
+            }
+            return Ok(built);
+        }
         let keys = self.set_members(&keys, id)?.to_vec();
+        self.charge(keys.len())?;
         let mut present = Vec::with_capacity(keys.len());
         for key in &keys {
             present.push(self.contains(CoreVal::Static(key.clone()), domain.clone(), id)?);
@@ -494,6 +570,22 @@ impl<'a> Spec<'a> {
         Ok(acc)
     }
 
+    /// Records that the function `f`, built a key at a time, has every one of `keys`
+    fn holds_all_keys(&mut self, f: &CoreVal, keys: &[CanonValue]) {
+        let CoreVal::Dynamic(t, Sort::Function { range, .. }) = f else {
+            return;
+        };
+        let range = match self.shape(f) {
+            ProvenShapes::DYNAMIC => self.sorted(range),
+            shape => match self.shapes.graph(shape) {
+                Some(graph) => graph.range,
+                None => return,
+            },
+        };
+        let all = (self.shapes).function(keys.to_vec(), vec![range; keys.len()]);
+        self.holds(*t, all);
+    }
+
     /// `[x \in S, ... |-> e]` over sets no stored form lists, built whole by one entry for
     /// each context the loop meets. The entries' order does not show: an error in one stops
     /// the run
@@ -513,6 +605,23 @@ impl<'a> Spec<'a> {
                 "a function over a set no stored form lists",
             );
         }
+        self.looped_cons((binds, body), sets, env, st, (width, at), |s, f, key, v| {
+            s.merged(f, key, v, id)
+        })
+    }
+
+    /// The function `put` builds from the empty one, with the value of `body` at each context a
+    /// loop over `sets` meets
+    fn looped_cons(
+        &mut self,
+        (binds, body): (&'a [Bind], &'a Expr),
+        sets: Vec<CoreVal>,
+        env: &Env<'a>,
+        st: &St,
+        (width, at): (TupleWidth, ExprId),
+        put: impl Fn(&mut Self, CoreVal, CoreVal, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let id = Some(at);
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let seed = self.make_seq(Vec::new(), id)?;
         self.fold_loop(seed, FoldSource::Members(plan), id, |s, acc| {
@@ -524,8 +633,51 @@ impl<'a> Spec<'a> {
                 [k] => k.clone(),
                 ks => s.make_seq(ks.to_vec(), id)?,
             };
-            s.merged(acc, key, v, id)
+            put(s, acc, key, v)
         })
+    }
+
+    /// `f` with `v` at `key`, which it lacks and whose sort is `dom`
+    fn put(
+        &mut self,
+        f: CoreVal,
+        key: CoreVal,
+        v: CoreVal,
+        (dom, domain): (&Sort, &PutKeys),
+    ) -> R<CoreVal> {
+        let (f, v, sort) = self.entry_sorts(f, v, dom)?;
+        if sort == Sort::Dynamic {
+            return self.merged(f, key, v, None);
+        }
+        let domain = domain.clone();
+        let put = CoreExpr::Put {
+            base: f,
+            key,
+            value: v,
+            domain,
+        };
+        Ok(self.bind(put, sort))
+    }
+
+    /// The sort of `f` with `v` at a key of sort `dom`, and both in the forms that sort gives
+    /// them: as they are when no function sort holds both
+    fn entry_sorts(&mut self, f: CoreVal, v: CoreVal, dom: &Sort) -> R<(CoreVal, CoreVal, Sort)> {
+        let entry = sorts::function(dom.clone(), sorts::of(&v));
+        let sort = sorts::join(&sorts::of(&f), &entry);
+        if !sorts::has_dynamic(&sort) {
+            return Ok((f, v, sort));
+        }
+        if !self.has_arena() {
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a function whose values have different shapes",
+            );
+        }
+        let Sort::Function { range, .. } = &sort else {
+            return Ok((f, v, Sort::Dynamic));
+        };
+        let (f, v) = (self.convert(f, &sort, None), self.convert(v, range, None));
+        Ok((f, v, sort))
     }
 
     /// `f` with `v` at `key`, whose keys all have the sort `dom`
@@ -536,26 +688,16 @@ impl<'a> Spec<'a> {
         v: CoreVal,
         dom: &Sort,
     ) -> R<CoreVal> {
-        let entry = sorts::function(dom.clone(), sorts::of(&v));
         if self.input.request.target().is_gpu() {
             return Err(super::Halt::from(
                 crate::pipeline::types::DeclineRule::GpuTargetRefusal
                     .with_detail("a GPU target: a function built a key at a time"),
             ));
         }
-        let sort = sorts::join(&sorts::of(&f), &entry);
-        let (f, v) = if !sorts::has_dynamic(&sort) {
-            (f, v)
-        } else if !self.has_arena() {
-            return unsupported(
-                DeclineRule::VaryingShape,
-                "a function whose values have different shapes",
-            );
-        } else if let Sort::Function { range, .. } = &sort {
-            (self.convert(f, &sort, None), self.convert(v, range, None))
-        } else {
+        let (f, v, sort) = self.entry_sorts(f, v, dom)?;
+        if sort == Sort::Dynamic {
             return self.merged(f, CoreVal::Static(key), v, None);
-        };
+        }
         Ok(self.bind(
             CoreExpr::Insert {
                 base: f,
@@ -987,6 +1129,19 @@ impl<'a> Spec<'a> {
         st: &St,
         demand: Demand,
     ) -> R<CoreVal> {
+        let factors = self.record_factors(fs, id, env, st, demand)?;
+        self.built_product(factors, id)
+    }
+
+    /// The field sets of `[f1: S1, ...]` in the order TLC walks them
+    pub(in crate::pipeline::specialize) fn record_factors(
+        &mut self,
+        fs: &'a [(warpspec_sema::hir::Name, Expr)],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+        demand: Demand,
+    ) -> R<Factored> {
         let field_demand = match fs.len() == 1 {
             true => demand.of_operand(),
             false => Demand::Value,
@@ -1000,37 +1155,57 @@ impl<'a> Spec<'a> {
         // TLC evaluates the expressions as written, then checks the product in name order
         let fields = ranked_fields(raw)?;
         let mut names = Vec::with_capacity(fields.len());
-        let mut keys = Vec::with_capacity(fields.len());
         let mut vals = Vec::with_capacity(fields.len());
         let mut earlier_empty = self.bool(false);
         for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
-            keys.push(self.string(*n)?);
             let is_set = self.is_set(value, id)?;
             let ok = self.short(false, earlier_empty.clone(), |_| Ok(is_set.clone()))?;
             self.kept_at_once(ok, demand, id)?;
             if static_bool(&is_set) == Some(false) {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+                let empty = self.op(self.tree.set(Vec::new()), id)?;
+                return Ok(Factored::Listed(CoreVal::Static(empty)));
             }
             let v = self.enumerable(value.clone(), id)?;
             // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
             {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+                let empty = self.op(self.tree.set(Vec::new()), id)?;
+                return Ok(Factored::Listed(CoreVal::Static(empty)));
             }
             earlier_empty = self.short(false, earlier_empty, |s| s.is_empty_set(&v, id))?;
             vals.push(self.factor(v, x, env, st));
         }
-        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
-            return self
-                .build_static_product(keys, choices, "a set of records", id)
-                .map(CoreVal::Static);
+        self.factored(vals, Join::Record(names.into()), id)
+    }
+
+    /// The product or record set of `vals`, listed where it is small and known at compile time
+    fn factored(
+        &mut self,
+        vals: Vec<Factor<CoreVal>>,
+        join: Join,
+        id: Option<ExprId>,
+    ) -> R<Factored> {
+        let sets: Vec<CoreVal> = vals.iter().map(|v| v.set().clone()).collect();
+        if unrolled_sets(&sets).is_none() {
+            return Ok(Factored::Parts(vals, join));
         }
-        self.dynamic_product(vals, id, move |s, members| {
-            let fields = names.iter().copied().zip(members).collect();
-            s.make_record(fields, id)
-        })
+        let set = self.built_product(Factored::Parts(vals, join), id)?;
+        Ok(Factored::Listed(set))
+    }
+
+    /// The set a product or a record set is, for a use that needs more than a walk of it
+    fn built_product(&mut self, factors: Factored, id: Option<ExprId>) -> R<CoreVal> {
+        match factors {
+            Factored::Listed(set) => Ok(set),
+            Factored::Parts(parts, join) => {
+                let Some(choices) = parts.iter().map(Factor::constant).collect() else {
+                    return self.dynamic_product(parts, &join, id);
+                };
+                self.static_product(choices, &join, id).map(CoreVal::Static)
+            }
+        }
     }
 
     /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order. TLC asks
@@ -1171,18 +1346,23 @@ impl<'a> Spec<'a> {
             }
             return self.discarded_set(id);
         }
-        let mut keys = Vec::with_capacity(xs.len());
+        let factors = self.product_factors(xs, id, env, st, demand)?;
+        self.built_product(factors, id)
+    }
+
+    /// The sets of `S1 \X ... \X Sn` in the order TLC walks them
+    pub(in crate::pipeline::specialize) fn product_factors(
+        &mut self,
+        xs: &'a [Expr],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+        demand: Demand,
+    ) -> R<Factored> {
         let mut raw = Vec::with_capacity(xs.len());
         let mut seen_static_empty = false;
         let mut all_earlier_nonempty = true;
-        for (i, x) in xs.iter().enumerate() {
-            let Ok(i) = i32::try_from(i + 1) else {
-                return unsupported(
-                    DeclineRule::LoweringCapacityLimit,
-                    "a product of more sets than 32-bit indices",
-                );
-            };
-            keys.push(self.tree.int(i));
+        for x in xs {
             let factor_demand = if seen_static_empty {
                 Demand::Evaluated
             } else if all_earlier_nonempty && xs.len() > 1 {
@@ -1197,7 +1377,9 @@ impl<'a> Spec<'a> {
             let v = match self.or_declined(|s| s.value_by(x, env, st, factor_demand))? {
                 Some(v) => v,
                 None if quiet && demand.lists() && self.opens_fail((x, env), st, id)? => {
-                    return self.fails_unless_empty(raw, (x, env), id, st);
+                    return self
+                        .fails_unless_empty(raw, (x, env), id, st)
+                        .map(Factored::Listed);
                 }
                 None => self.value_by(x, env, st, factor_demand)?,
             };
@@ -1222,24 +1404,46 @@ impl<'a> Spec<'a> {
             let ok = self.short(false, earlier_empty.clone(), |_| Ok(is_set.clone()))?;
             self.kept_at_once(ok, demand, id)?;
             if static_bool(&is_set) == Some(false) {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+                let empty = self.op(self.tree.set(Vec::new()), id)?;
+                return Ok(Factored::Listed(CoreVal::Static(empty)));
             }
             let v = self.enumerable(v, id)?;
             // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
             {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+                let empty = self.op(self.tree.set(Vec::new()), id)?;
+                return Ok(Factored::Listed(CoreVal::Static(empty)));
             }
             earlier_empty = self.short(false, earlier_empty, |s| s.is_empty_set(&v, id))?;
             vals.push(self.factor(v, x, env, st));
         }
-        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
-            return self
-                .build_static_product(keys, choices, "a product of sets", id)
-                .map(CoreVal::Static);
+        self.factored(vals, Join::Tuple, id)
+    }
+
+    /// The listing of a product or a record set whose parts are known at compile time
+    fn static_product(
+        &mut self,
+        choices: Vec<Factor<CanonValue>>,
+        join: &Join,
+        id: Option<ExprId>,
+    ) -> R<CanonValue> {
+        match join {
+            Join::Tuple => {
+                let Ok(n) = i32::try_from(choices.len()) else {
+                    return unsupported(
+                        DeclineRule::LoweringCapacityLimit,
+                        "a product of more sets than 32-bit indices",
+                    );
+                };
+                let keys = (1..=n).map(|i| self.tree.int(i)).collect();
+                self.build_static_product(keys, choices, "a product of sets", id)
+            }
+            Join::Record(names) => {
+                let keys = names.iter().map(|n| self.string(*n)).collect::<R<_>>()?;
+                self.build_static_product(keys, choices, "a set of records", id)
+            }
         }
-        self.dynamic_product(vals, id, move |s, members| s.make_seq(members, id))
     }
 
     /// Whether TLC fails opening the set `e`, whatever the state
@@ -1301,11 +1505,7 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
-        };
-        let rows = ops::product_rows(factors, most, what);
+        let rows = ops::product_rows(factors, super::super::MAX_LISTED, what);
         let rows = self.op(rows, id)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1319,8 +1519,8 @@ impl<'a> Spec<'a> {
     fn dynamic_product(
         &mut self,
         vals: Vec<Factor<CoreVal>>,
+        join: &Join,
         id: Option<ExprId>,
-        build: impl FnOnce(&mut Self, Vec<CoreVal>) -> R<CoreVal>,
     ) -> R<CoreVal> {
         let sizes: Vec<_> = vals
             .iter()
@@ -1331,7 +1531,7 @@ impl<'a> Spec<'a> {
         let (plan, members) = self.plan(domains.collect());
         let body = self.looped(|s| {
             s.block(|s| {
-                let v = build(s, members)?;
+                let v = s.join(members, join, id)?;
                 Ok(match s.needs_arena(&[&v]) {
                     true => s.whole(v, id),
                     false => v,
@@ -1444,17 +1644,18 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
         .collect()
 }
 
-/// The set `domain` is when its members are known at compile time
-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
-    match domain {
-        Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
-        Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,
+/// The set a bound ranges over when its members are known at compile time
+pub(super) fn static_domain(walk: &BoundWalk) -> Option<CanonValue> {
+    match walk {
+        BoundWalk::Each(Domain::Set(CoreVal::Static(set))) => Some(set.clone()),
+        BoundWalk::Each(Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. })
+        | BoundWalk::Joined(..) => None,
     }
 }
 
-/// The sets of `domains` when the members of every one are known at compile time
+/// The sets of the bounds `domains` when the members of every one are known at compile time
 pub(in crate::pipeline::specialize) fn static_domains(
-    domains: &[Domain],
+    domains: &[BoundWalk],
 ) -> Option<Vec<CanonValue>> {
     domains.iter().map(static_domain).collect()
 }

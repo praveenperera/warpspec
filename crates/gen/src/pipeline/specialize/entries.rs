@@ -2,15 +2,16 @@
 //! Keep those facts with the evaluated value, including through local caches and joins.
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Name, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
+use warpspec_value::integer::Division;
 
-use super::env::{Callable, Env};
+use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::{Arm, Choice, SetVal};
 use super::value::{Demand, all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
-use crate::pipeline::analysis::{Basis, FuncKind, MAX_REPEATS, ValueClass, kept};
+use crate::pipeline::analysis::{Basis, ExceptUpdate, FuncKind, MAX_REPEATS, ValueClass, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
@@ -230,6 +231,13 @@ pub(super) enum RawEntries {
     Unknown,
 }
 
+/// One step from a function to a value in it
+#[derive(Clone)]
+enum Selector<'a> {
+    Field(Name),
+    Key(&'a [Expr], Env<'a>),
+}
+
 /// What a conditional learns of the entries of the set one of its arms yields
 struct ArmEntries {
     raw: RawEntries,
@@ -323,10 +331,10 @@ impl Evaluated {
         match &self.raw {
             RawEntries::Distinct => spec.most(&self.value).map(u64::from),
             RawEntries::Listed(items) => Some(items.len() as u64),
-            RawEntries::Exact(v, _) => static_int(v).and_then(|n| u64::try_from(n).ok()),
-            RawEntries::FewRepeats(most) => spec
-                .most(&self.value)
-                .map(|n| u64::from(n) + u64::from(MAX_REPEATS))
+            RawEntries::Exact(v, repeats) => static_int(v)
+                .and_then(|n| u64::try_from(n).ok())
+                .or_else(|| repeats.upper(spec, &self.value)),
+            RawEntries::FewRepeats(most) => (Repeats::Few.upper(spec, &self.value))
                 .into_iter()
                 .chain(*most)
                 .min(),
@@ -399,6 +407,16 @@ pub(super) enum Repeats {
 }
 
 impl Repeats {
+    /// The most entries of the set `value` that repeats its members as this says
+    fn upper(self, spec: &mut Spec, value: &CoreVal) -> Option<u64> {
+        let more = match self {
+            Repeats::None => 0,
+            Repeats::Few => u64::from(MAX_REPEATS),
+            Repeats::Unknown => return None,
+        };
+        Some(u64::from(spec.most(value)?) + more)
+    }
+
     pub(super) fn of(self, value: CoreVal) -> Evaluated {
         let raw = match self {
             Self::None => RawEntries::Distinct,
@@ -620,6 +638,43 @@ impl<'a> Spec<'a> {
         self.charge_listing(charge, listed, id)
     }
 
+    /// Charges the listing TLC makes of a product or a record set as a bound starts to walk it:
+    /// TLC's error where the members it has pass `-maxSetSize`
+    pub(super) fn charge_walk(&mut self, parts: &[Factor<CoreVal>], id: Option<ExprId>) -> R<()> {
+        let sizes: Vec<_> = (parts.iter())
+            .map(|part| self.most(part.set()).map(u64::from))
+            .collect();
+        let charge = (parts.iter().zip(&sizes))
+            .try_fold(CardinalityCharge::EMPTY_PRODUCT, |charge, (part, size)| {
+                charge.product(part.charge((*size)?))
+            });
+        let canonical = parts.iter().all(|part| match part.walk {
+            SetWalk::Canonical => true,
+            SetWalk::Lazy(_) => false,
+        });
+        let limit = self.vector_limit();
+        if charge.is_some_and(|charge| charge.entries <= limit) || !canonical {
+            return self.charge_product(parts.iter().zip(sizes), id);
+        }
+        let Ok(max) = i32::try_from(limit) else {
+            return self.lists(None, id);
+        };
+        // dividing the limit by each count in turn is exact and cannot pass the integers
+        let (zero, one) = (self.tree.int(0), self.tree.int(1));
+        let (zero, one) = (CoreVal::Static(zero), CoreVal::Static(one));
+        let mut room = CoreVal::Static(self.tree.int(max));
+        let mut empty = self.bool(false);
+        for part in parts {
+            let count = self.set_count(part.set(), id)?;
+            let none = self.eq(count.clone(), zero.clone(), id)?;
+            let by = self.cond(none.clone(), |_| Ok(one.clone()), |_| Ok(count))?;
+            room = self.divide(Division::Quotient, room, by, id)?;
+            empty = self.short(false, empty, |_| Ok(none))?;
+        }
+        let fits = self.short(false, empty, |s| s.compare(CoreBinOp::Le, one, room, id))?;
+        self.check_set_size(fits, id)
+    }
+
     /// How a set built by walking contexts that cost `charge` stays within `-maxSetSize`, where
     /// `appends_kept` tells that TLC appends exactly the entries the walk keeps. Declines where
     /// the walk may pass the limit and nothing counts what TLC appends
@@ -798,8 +853,22 @@ impl<'a> Spec<'a> {
                 {
                     Some(self.vector_limit())
                 }
-                ExprKind::Field(..) if !self.facts.effects.at(expr.id()).any() => {
-                    match self.trial(|s| s.field_entries(expr, env, st)) {
+                ExprKind::Field(..) | ExprKind::App(..) | ExprKind::Local(_)
+                    if matches!(sorts::of(&v.value), Sort::Set(_) | Sort::Dynamic) =>
+                {
+                    let selected = self.trial(|s| {
+                        s.selected_entries(expr, env, &mut Vec::new(), st, super::MAX_UNFOLD)
+                    });
+                    match selected {
+                        Ok(n) => n,
+                        Err(h @ Halt::Halted(_)) => return Err(h),
+                        Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                    }
+                }
+                // a filter lists the entries of its set that pass
+                ExprKind::SetFilter(b, _) => {
+                    let most = self.trial(|s| Ok(s.operand(&b.set, env, st)?.upper(s)));
+                    match most {
                         Ok(n) => n,
                         Err(h @ Halt::Halted(_)) => return Err(h),
                         Err(Halt::Fails(_) | Halt::Decline(_)) => None,
@@ -814,46 +883,162 @@ impl<'a> Spec<'a> {
         Ok(v)
     }
 
-    /// Follow projections through pure record constructors. A trial can supply a static
-    /// bound, but none of the temporaries it emits can escape into the caller.
-    fn field_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<u64>> {
-        let mut fields = Vec::new();
-        let (mut current, mut scope) = (expr, env.clone());
-        for _ in 0..super::MAX_UNFOLD {
-            self.charge(1)?;
-            let Some(resolved) = self.unwrap_set_tracked(st, current, &scope) else {
-                return Ok(None);
-            };
-            (current, scope) = resolved;
-            match &current.kind {
-                ExprKind::Field(source, name) => {
-                    fields.push(*name);
-                    current = source;
-                }
-                ExprKind::Record(values) => {
-                    let Some((_, value)) = fields
-                        .pop()
-                        .and_then(|field| values.iter().find(|(name, _)| *name == field))
-                    else {
-                        return Ok(None);
-                    };
-                    current = value;
-                    if fields.is_empty() {
-                        let value = self.operand(current, &scope, st)?;
-                        return Ok(value.upper(self));
-                    }
-                }
-                ExprKind::Call(op, args) if !args.is_empty() => {
-                    let def = &self.input.program.ops[*op];
-                    if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
-                        return Ok(None);
-                    }
-                    (current, scope) = self.call_frame(&Callable::Global(*op), args, &scope)?;
-                }
-                _ => return Ok(None),
+    /// The most entries of the set a field, an application or `@` selects, from the constructor
+    /// and the updates that made it. A trial can supply the bound, but none of the temporaries
+    /// it emits can escape into the caller
+    fn selected_entries(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        path: &mut Vec<Selector<'a>>,
+        st: &St,
+        depth: u32,
+    ) -> R<Option<u64>> {
+        self.charge(1)?;
+        let Some(next) = depth.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some((current, scope)) = self.unwrap_set_tracked(st, expr, env) else {
+            return Ok(None);
+        };
+        if self.facts.effects.at(current.id()).any() {
+            return Ok(None);
+        }
+        match &current.kind {
+            ExprKind::Field(source, name) => {
+                path.push(Selector::Field(*name));
+                return self.selected_entries(source, &scope, path, st, next);
+            }
+            ExprKind::App(source, args) => {
+                path.push(Selector::Key(args, scope.clone()));
+                return self.selected_entries(source, &scope, path, st, next);
+            }
+            ExprKind::Local(slot) => {
+                let Some((Bound::Val(_), Some(frame))) = lookup(&scope, *slot) else {
+                    return Ok(None);
+                };
+                // `@` is what the clause's path selects before any clause changed it
+                let Source::PartOf(update, at) = &frame.from else {
+                    return Ok(None);
+                };
+                let (base, earlier) = update.before();
+                path.extend(update.path.iter().rev().map(|el| match el {
+                    PathEl::Field(name) => Selector::Field(*name),
+                    PathEl::Idx(key) => Selector::Key(key, at.clone()),
+                }));
+                return self.updated_entries((base, earlier), at, path, st, next);
+            }
+            ExprKind::Except(base, updates) => {
+                return self.updated_entries((base, updates), &scope, path, st, next);
+            }
+            ExprKind::If(_, yes, no) => {
+                let mut other = path.clone();
+                let yes = self.selected_entries(yes, &scope, path, st, next)?;
+                let no = self.selected_entries(no, &scope, &mut other, st, next)?;
+                return Ok(yes.zip(no).map(|(yes, no)| yes.max(no)));
+            }
+            _ => {}
+        }
+        let repeats = self.part_repeats(current, &scope, st);
+        if !path.is_empty() && repeats != Repeats::Unknown {
+            let mut part = self.value(current, &scope, st)?;
+            for step in path.iter().rev() {
+                let key = match step {
+                    Selector::Field(name) => CoreVal::Static(self.string(*name)?),
+                    Selector::Key(key, at) => self.key(key, at, st, None)?.value,
+                };
+                part = self.apply(part, key, None)?;
+            }
+            if let Some(n) = repeats.upper(self, &part) {
+                return Ok(Some(n));
             }
         }
-        Ok(None)
+        let (value, at) = match (&current.kind, path.pop()) {
+            (_, None) => return Ok(self.operand(current, &scope, st)?.upper(self)),
+            (ExprKind::Record(values), Some(Selector::Field(field))) => {
+                match values.iter().find(|(name, _)| *name == field) {
+                    Some((_, value)) => (value, scope),
+                    None => return Ok(None),
+                }
+            }
+            (ExprKind::FuncCons(binds, body), Some(Selector::Key(key, at))) => {
+                let [bind] = binds.as_slice() else {
+                    return Ok(None);
+                };
+                if bind.tuple || bind.n != 1 {
+                    return Ok(None);
+                }
+                let key = self.key(key, &at, st, Some(current.id()))?.value;
+                (&**body, self.push_env(&scope, vec![Bound::value(key)]))
+            }
+            (ExprKind::Call(op, args), Some(selector)) if !args.is_empty() => {
+                let def = &self.input.program.ops[*op];
+                if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
+                    return Ok(None);
+                }
+                path.push(selector);
+                self.call_frame(&Callable::Global(*op), args, &scope)?
+            }
+            _ => return Ok(None),
+        };
+        self.selected_entries(value, &at, path, st, next)
+    }
+
+    /// [`Self::selected_entries`] of `base` after `updates`: of the base itself or of any clause
+    /// that may have replaced what `path` selects
+    fn updated_entries(
+        &mut self,
+        (base, updates): (&'a Expr, &'a [(Vec<PathEl>, Expr)]),
+        env: &Env<'a>,
+        path: &[Selector<'a>],
+        st: &St,
+        depth: u32,
+    ) -> R<Option<u64>> {
+        let Some(mut most) = self.selected_entries(base, env, &mut path.to_vec(), st, depth)?
+        else {
+            return Ok(None);
+        };
+        for update in ExceptUpdate::walk(base, updates) {
+            let reaches = update
+                .path
+                .iter()
+                .zip(path.iter().rev())
+                .all(|pair| match pair {
+                    (PathEl::Field(own), Selector::Field(other)) => own == other,
+                    (PathEl::Field(_) | PathEl::Idx(_), _) => true,
+                });
+            if !reaches {
+                continue;
+            }
+            // a clause past the set changes what it holds
+            let Some(left) = path.len().checked_sub(update.path.len()) else {
+                return Ok(None);
+            };
+            // the clause selects from what the ones before it left
+            let (_, earlier) = update.before();
+            let mut at = match earlier {
+                [] => self.value(base, env, st)?,
+                _ => self.except(base, earlier, env, st, update.value)?,
+            };
+            for el in update.path {
+                let key = match el {
+                    PathEl::Field(name) => CoreVal::Static(self.string(*name)?),
+                    PathEl::Idx(key) => self.key(key, env, st, None)?.value,
+                };
+                at = self.apply(at, key, None)?;
+            }
+            let inner = self.push_env_from(
+                env,
+                vec![Bound::value(at)],
+                Source::PartOf(update, env.clone()),
+            );
+            let mut rest = path[..left].to_vec();
+            let Some(n) = self.selected_entries(update.value, &inner, &mut rest, st, depth)? else {
+                return Ok(None);
+            };
+            most = most.max(n);
+        }
+        Ok(Some(most))
     }
 
     /// The most entries of the set combination startup kept for the definition `expr` names
@@ -1339,7 +1524,9 @@ impl<'a> Spec<'a> {
                 a.raw,
                 RawEntries::FewRepeats(_) | RawEntries::Bounded(_) | RawEntries::Unknown
             )
-            && !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_))
+            // a bound settles a union that cannot pass the limit. Any other is counted
+            && (needs_count
+                || !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_)))
             && matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
             && (empty_set(&b.value)
                 || comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types));
@@ -1802,7 +1989,16 @@ impl<'a> Spec<'a> {
         } else if let Some(other) = b.exact(self, id)? {
             RawEntries::Exact(self.select(empty, other, count)?, repeats)
         } else {
-            RawEntries::Unknown
+            // a receiver with a member gave no more than the count allowed
+            let most = match needs_count {
+                true => b.upper(self).map(|n| n.max(self.vector_limit())),
+                false => None,
+            };
+            match (repeats, most) {
+                (Repeats::None | Repeats::Few, most) => RawEntries::FewRepeats(most),
+                (Repeats::Unknown, Some(n)) => RawEntries::Bounded(n),
+                (Repeats::Unknown, None) => RawEntries::Unknown,
+            }
         };
         Ok(Evaluated::new(value, raw))
     }

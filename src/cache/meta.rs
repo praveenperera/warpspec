@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::GenerationLimit,
+    types::{GenerationLimit, Guesses},
 };
 use warpspec_lir::{cpu::lower_cpu_module, meta::LiveMeta};
 use warpspec_trace::Layout;
@@ -40,6 +40,8 @@ pub(super) struct JitMeta {
     /// The tables of the image's liveness atoms, for a model that has them
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) live: Option<LiveMeta>,
+    /// The sizes the layout guessed, which a wider search may grow
+    pub(super) guesses: Guesses,
     /// Whether the run a claim asks for checks temporal properties
     pub(super) checks_liveness: bool,
     /// The widest integer the model computes with, in bits
@@ -64,6 +66,7 @@ impl JitMeta {
             wscode_sha256: Sha256::digest(image).into(),
             layout: package.layout().clone(),
             live: lowered.meta.live_meta().cloned(),
+            guesses: package.plan().guesses(),
             checks_liveness: package.checks_liveness(),
             int_bits: lowered.meta.int_bits,
             slot_famw: m.shape().map(|s| s.famw),

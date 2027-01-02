@@ -12,8 +12,8 @@ use super::super::{
 };
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
-use crate::pipeline::core_ir::{ArenaOp, CoreVal, Sort};
-use crate::pipeline::types::TrapReason;
+use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreVal, Sort};
+use crate::pipeline::types::{DeclineReason, TrapReason};
 
 /// The field names a record candidate may have
 pub(super) enum RecordNames {
@@ -130,9 +130,9 @@ impl<'a> Spec<'a> {
         Ok(keys)
     }
 
-    /// Whether the value `x` held whole is in the record set `product`. TLC walks the fields in
-    /// order until the names part, so a record of other names fails no test of a field both
-    /// have, whose errors stop the run
+    /// Whether the value `x` held whole is in the record set `product`. TLC tests no field of a
+    /// record with more or fewer. It walks the others in order until the names part, so a
+    /// record of other names fails no test of a field both have, whose errors stop the run
     pub(super) fn whole_record(
         &mut self,
         x: &CoreVal,
@@ -176,17 +176,23 @@ impl<'a> Spec<'a> {
                 Ok(acc)
             },
             |s| {
-                s.raising(s.raising.entry(), |s| {
-                    for (key, (_, want)) in keys.iter().zip(&fields) {
-                        let key = CoreVal::Static(key.clone());
-                        let pair = [key.clone(), have.clone()];
-                        let held = s.on_arena(ArenaOp::In, pair, id)?;
-                        s.short(true, held, |s| {
-                            let v = s.apply(x.clone(), key, id)?;
-                            s.member(v, want, FuncKind::Unknown, st, id)
-                        })?;
-                    }
-                    Ok(s.bool(false))
+                // as many fields as the set names, or TLC tests none
+                let count = s.on_arena_or_trap(ArenaOp::SetSize, [have.clone()], id)?;
+                let named = s.int(fields.len())?;
+                let alike = s.compare(CoreBinOp::Eq, count, named, id)?;
+                s.short(true, alike, |s| {
+                    s.raising(s.raising.entry(), |s| {
+                        for (key, (_, want)) in keys.iter().zip(&fields) {
+                            let key = CoreVal::Static(key.clone());
+                            let pair = [key.clone(), have.clone()];
+                            let held = s.on_arena(ArenaOp::In, pair, id)?;
+                            s.short(true, held, |s| {
+                                let v = s.apply(x.clone(), key, id)?;
+                                s.member(v, want, FuncKind::Unknown, st, id)
+                            })?;
+                        }
+                        Ok(s.bool(false))
+                    })
                 })
             },
         )

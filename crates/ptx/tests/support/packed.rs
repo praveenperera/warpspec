@@ -296,6 +296,7 @@ const FIXTURES: &[&str] = &[
     "init_prop_later_error",
     "init_prop_order",
     "init_prop_then_inv",
+    "key_widths",
     "lazy_union",
     "listed_runtime_effect",
     "membership_guards",

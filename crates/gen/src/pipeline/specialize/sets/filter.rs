@@ -4,11 +4,12 @@ use crate::pipeline::DeclineRule;
 use std::fmt;
 
 use warpspec_lir::budget::NODE_LIMIT;
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, OpError, ops};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
+use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::Env;
-use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
+use super::super::folds::{Values, reads_slot};
+use super::super::{Halt, MAX_LISTED, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::structure::ranked_fields;
@@ -26,17 +27,22 @@ const MEMBER_WORK: u64 = 4 * NODE_LIMIT.get();
 enum MemberTests {
     /// Each is code of its own
     Unrolled,
-    /// Init enumerates more members than code is written for, so each test must have an answer
-    /// at compile time
+    /// There are more than code is written for, so a loop over the listing tests them all where
+    /// some test has no answer at compile time
+    Looped,
+    /// The same many in Init, which enumerates only members it knows, so each test must have an
+    /// answer at compile time
     Decided,
 }
 
 impl MemberTests {
     fn of(members: usize, mode: Mode) -> Self {
+        if members <= MAX_UNROLL {
+            return Self::Unrolled;
+        }
         match mode {
-            Mode::Init if members > MAX_UNROLL => Self::Decided,
-            Mode::Init
-            | Mode::Next
+            Mode::Init => Self::Decided,
+            Mode::Next
             | Mode::Witness
             | Mode::WitnessPrime
             | Mode::State
@@ -46,7 +52,7 @@ impl MemberTests {
             | Mode::Primed
             | Mode::Atom
             | Mode::Edge
-            | Mode::Post => Self::Unrolled,
+            | Mode::Post => Self::Looped,
         }
     }
 }
@@ -220,11 +226,7 @@ impl<'a> Spec<'a> {
                 .map(|v| s.set_members(v, id))
                 .collect::<R<Vec<_>>>()?;
             // product_rows advances its first coordinate fastest, TLC its last.
-            let rows = match ops::product_rows(
-                factors,
-                super::super::value::INIT_LISTED,
-                "an initial product",
-            ) {
+            let rows = match ops::product_rows(factors, MAX_LISTED, "an initial product") {
                 Ok(rows) => rows,
                 Err(stop) => return Ok(Some(Err(stop))),
             };
@@ -393,6 +395,137 @@ impl<'a> Spec<'a> {
         Ok(kept)
     }
 
+    /// The `members` that `pred` keeps, each decided at compile time
+    fn decided(
+        &mut self,
+        members: &[CanonValue],
+        (bind, width): (&'a Bind, TupleWidth),
+        pred: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Vec<CanonValue>> {
+        // the probe discards its fault sites, so no failure can refer back to one
+        let scalar = self.probe(|s| {
+            let sort = sorts::join_all(members.iter().map(sorts::of_value));
+            let members = members.iter().cloned().map(Ok);
+            s.filter_initial(sort, members, (bind, width), pred, env, st)
+                .map(Trial::Folded)
+        });
+        match scalar {
+            Err(Halt::Decline(_)) => self.filter_each(members, (bind, width), pred, env, st),
+            result => result,
+        }
+    }
+
+    /// [`Self::decided`] over `set`, none where a test has no answer at compile time. A predicate
+    /// that reads the same values answers alike wherever it is met again
+    fn try_decided(
+        &mut self,
+        set: &CanonValue,
+        (bind, width): (&'a Bind, TupleWidth),
+        pred: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Vec<CanonValue>>> {
+        if self.facts.effects.at(pred.id()).any() || self.intermediate.is_some() {
+            return Ok(None);
+        }
+        let members = self.set_members(set, Some(pred.id()))?;
+        let kept = |tests: Values| {
+            let passing = tests?;
+            let passing = members.iter().zip(passing.iter());
+            let passing = passing.filter(|(_, test)| matches!(test.node(), Node::Bool(true)));
+            Some(passing.map(|(member, _)| member.clone()).collect())
+        };
+        let (stage, raising) = (self.stage, self.raising);
+        let probe = (self.probes).probe((Collect::Filter, width, pred), env, st, stage, raising);
+        if let Some(probe) = &probe
+            && let Some(tests) = self.answered(probe, members, st)?
+        {
+            return Ok(kept(tests));
+        }
+        let (decided, reads) =
+            self.track_primed_reads(|s| s.decided(members, (bind, width), pred, env, st));
+        let tests: Values = match decided {
+            Ok(decided) if reads.is_empty() => {
+                let mut decided = decided.iter().peekable();
+                let test = |member| decided.next_if_eq(&member).is_some();
+                Some(
+                    members
+                        .iter()
+                        .map(test)
+                        .map(|b| self.tree.bool(b))
+                        .collect(),
+                )
+            }
+            Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+            Err(halted @ Halt::Halted(_)) => return Err(halted),
+        };
+        if let Some(probe) = probe
+            && reads.is_empty()
+        {
+            (self.probes).record(probe, members.to_vec(), tests.clone());
+        }
+        Ok(kept(tests))
+    }
+
+    /// `{E \in SUBSET S : \A e \in E : P}`, where `P` does not name `E`, as `SUBSET {e \in S : P}`:
+    /// the members of a subset of `S` all satisfy `P` exactly where it is a subset of those that do.
+    /// Several such tests joined by `/\` narrow `S` in turn. None where `S` or a test has no
+    /// answer at compile time, where a test fails on a member, which TLC may never reach, and
+    /// where TLC would list more subsets than `-maxSetSize` allows
+    pub(in crate::pipeline::specialize) fn narrowed_power(
+        &mut self,
+        (b, p): (&'a Bind, &'a Expr),
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<CanonValue>> {
+        let mut tests = Vec::new();
+        if b.tuple || !tests_members(p, &mut tests) || tests.is_empty() {
+            return Ok(None);
+        }
+        let whole = LocalSlot { depth: 1, idx: 0 };
+        if tests.iter().any(|(_, test)| reads_slot(test, whole))
+            || self.facts.effects.at(p.id()).any()
+            || self.facts.effects.at(b.set.id()).any()
+        {
+            return Ok(None);
+        }
+        let narrowed = self.try_fold(|s| {
+            let Some((source, at)) = s.unwrap_set_tracked(st, &b.set, env) else {
+                return Ok(None);
+            };
+            let ExprKind::Builtin(BuiltinId::Subset, args) = &source.kind else {
+                return Ok(None);
+            };
+            let [base] = args.as_slice() else {
+                return Ok(None);
+            };
+            let Some(base) = s.known(base, &at, st)? else {
+                return Ok(None);
+            };
+            let id = Some(p.id());
+            let mut members = s.set_members(&base, id)?.to_vec();
+            // no test reads the set itself, so any member of the power set stands for it
+            let none = s.op(s.tree.set(Vec::new()), id)?;
+            let inner = s.bind_context(std::slice::from_ref(b), &[none], env, id)?;
+            for (e, test) in tests {
+                members = s.decided(&members, (e, TupleWidth::Exact), test, &inner, st)?;
+            }
+            let listed = u32::try_from(members.len()).ok();
+            let listed = listed.and_then(|n| 1u64.checked_shl(n));
+            if listed.is_none_or(|n| n > s.vector_limit()) {
+                return Ok(None);
+            }
+            s.op(s.tree.set(members), id).map(Some)
+        });
+        match narrowed {
+            Ok(Some(base)) => self.static_power(&base, Some(b.set.id())).map(Some),
+            Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            Err(halted @ Halt::Halted(_)) => Err(halted),
+        }
+    }
+
     /// The value of a filter `{x \in S : P}` computed whole over its already-evaluated domain
     /// `set`: every member's predicate evaluated in order
     pub(in crate::pipeline::specialize) fn filter_with(
@@ -411,7 +544,20 @@ impl<'a> Spec<'a> {
         let width = TupleWidth::of_filter(class);
         // TLC appends each member a filter of a listed set keeps
         let plan = self.materialization(charge, class.reduces() == Some(true), id)?;
-        let CoreVal::Static(set) = set else {
+        let tests = match &set {
+            CoreVal::Static(listed) => {
+                MemberTests::of(self.set_members(listed, id)?.len(), st.mode)
+            }
+            CoreVal::Dynamic(..) => MemberTests::Looped,
+        };
+        if let (CoreVal::Static(listed), MemberTests::Looped) = (&set, tests)
+            && let Some(kept) = self.try_decided(listed, (b, width), p, env, st)?
+        {
+            self.check_appended(plan, |s| s.int(kept.len()), id)?;
+            return self.op(self.tree.set(kept), id).map(CoreVal::Static);
+        }
+        let (CoreVal::Static(set), MemberTests::Unrolled | MemberTests::Decided) = (&set, tests)
+        else {
             let first_site = self.b.sites().len();
             let output = self.collect_set(
                 (Collect::Filter, width),
@@ -430,27 +576,16 @@ impl<'a> Spec<'a> {
             }
             return Ok(output);
         };
-        let members = self.set_members(&set, id)?;
-        if let MemberTests::Decided = MemberTests::of(members.len(), st.mode) {
-            // the probe discards its fault sites, so no failure can refer back to one
-            let scalar = self.probe(|s| {
-                let sort = sorts::join_all(members.iter().map(sorts::of_value));
-                let members = members.iter().cloned().map(Ok);
-                s.filter_initial(sort, members, (b, width), p, env, st)
-                    .map(Trial::Folded)
-            });
-            let kept = match scalar {
-                Err(Halt::Decline(_)) => self.filter_each(members, (b, width), p, env, st),
-                result => result,
-            };
-            let kept = match kept {
+        let members = self.set_members(set, id)?;
+        if tests == MemberTests::Decided {
+            let kept = match self.decided(members, (b, width), p, env, st) {
                 Err(Halt::Fails(_)) => return Err(FilterDecline::Fails.into()),
                 result => result?,
             };
             self.check_appended(plan, |s| s.int(kept.len()), id)?;
             return self.op(self.tree.set(kept), id).map(CoreVal::Static);
         }
-        let ctxs = self.contexts(std::slice::from_ref(&set))?;
+        let ctxs = self.contexts(std::slice::from_ref(set))?;
         let mut kept: Vec<CanonValue> = Vec::new();
         let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
         let mut size = CoreVal::Static(self.tree.int(0));
@@ -486,6 +621,25 @@ impl<'a> Spec<'a> {
         }
         Ok(acc)
     }
+}
+
+/// Whether `p` holds of a set exactly where it holds of each member: `\A e \in E : P` of the set
+/// `E` bound next, or several joined by `/\`. `tests` gets each `P` with its bound
+fn tests_members<'a>(p: &'a Expr, tests: &mut Vec<(&'a Bind, &'a Expr)>) -> bool {
+    if let ExprKind::And(xs) = &p.kind {
+        return xs.iter().all(|x| tests_members(x, tests));
+    }
+    let ExprKind::Quant(true, binds, test) = &p.kind else {
+        return false;
+    };
+    let [e] = binds.as_slice() else {
+        return false;
+    };
+    let ExprKind::Local(LocalSlot { depth: 0, idx: 0 }) = e.set.kind else {
+        return false;
+    };
+    tests.push((e, test));
+    true
 }
 
 /// A union TLC tests `parts` of in `order`, or in one the syntax does not tell

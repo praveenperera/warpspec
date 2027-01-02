@@ -9,11 +9,12 @@ use super::super::mask;
 use super::super::rep::{Rep, Universes};
 use super::super::stop::LR;
 use super::super::walk::u64v;
-use super::Field;
 use super::coding::{
-    Coding, Entry, Live, bit_words, expand_words, key_position, konst, named, places, unmatched,
+    Coding, Entry, Live, bit_words, expand_words, key_position, key_positions, konst, named,
+    places, unmatched,
 };
 use super::runs::packed_seq_runs;
+use super::{Field, Length};
 
 impl Field {
     /// The entry at the constant `key` of a function, record, tuple or sequence, with its
@@ -41,7 +42,7 @@ impl Field {
                 Some(Entry {
                     field: range.get(i)?,
                     rep: r,
-                    live: Live::Present((*present)?, i as u64),
+                    live: Live::Present(*present.get(i / 64)?, i as u64 % 64),
                 })
             }
             (Field::Seq { len, elems }, Rep::Seq(r, _)) => {
@@ -52,7 +53,10 @@ impl Field {
                 Some(Entry {
                     field: elems.get(i.checked_sub(1)?)?,
                     rep: r,
-                    live: Live::Within((*len)?, i as u64),
+                    live: match *len {
+                        Length::Stored(len) => Live::Within(len, i as u64),
+                        Length::Fixed(_) => Live::Always,
+                    },
                 })
             }
             (Field::Record(fs), Rep::Record(rs)) => {
@@ -139,11 +143,18 @@ impl Field {
             ),
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 let n = u.keys(*k).len();
-                let mut mask = 0u64;
+                if let Some(table) = range.table() {
+                    let held = key_positions(u, *k, keys)?;
+                    return Ok(StagedVal::tuple(vec![
+                        u.present(*k).only(held.into_iter())?,
+                        table.read(b, state, None, (r, n as u64), u)?,
+                    ]));
+                }
+                let mut held = Vec::with_capacity(keys.len());
                 let mut vals: Vec<Option<StagedVal>> = vec![None; n];
-                for (key, f) in keys.iter().zip(range) {
+                for (key, f) in keys.iter().zip(range.iter()) {
                     let g = key_position(u, *k, key)?;
-                    mask |= 1 << g;
+                    held.push(g);
                     vals[g] = Some(f.read(b, state, r, u)?);
                 }
                 // a key outside the domain holds the zero its register form pads with
@@ -155,7 +166,7 @@ impl Field {
                     elems.push(r.zero(u)?);
                 }
                 StagedVal::tuple(vec![
-                    StagedVal::u64(mask),
+                    u.present(*k).only(held.into_iter())?,
                     StagedVal::array(r.ty(u), elems)?,
                 ])
             }
@@ -167,13 +178,19 @@ impl Field {
                 },
                 Rep::Fun(k, r),
             ) => {
-                let bits = b.share("keys", raw(present)?)?;
-                let mut mask = u64v(0);
+                let mut held = Vec::with_capacity(present.len());
+                for l in present {
+                    held.push(b.share("keys", read(state.clone(), *l)?)?);
+                }
+                let places = key_positions(u, *k, universe)?;
+                let slots = u.present(*k);
+                let words = mask::moved(&held, places.into_iter().enumerate(), slots.words())?;
                 let mut vals: Vec<Option<StagedVal>> = vec![None; u.keys(*k).len()];
                 for (i, (key, f)) in universe.iter().zip(range).enumerate() {
                     let g = key_position(u, *k, key)?;
-                    let bit = bits.clone().shift_right(u64v(i as u64))?.bit_and(u64v(1))?;
-                    mask = mask.bit_or(bit.clone().shift_left(u64v(g as u64))?)?;
+                    let bit = (held[i / 64].clone())
+                        .shift_right(u64v(i as u64 % 64))?
+                        .bit_and(u64v(1))?;
                     // an absent key's zero bits read as the zero its register form pads with
                     vals[g] = Some(StagedVal::select(
                         bit.ne(u64v(0))?,
@@ -188,7 +205,7 @@ impl Field {
                 if elems.is_empty() {
                     elems.push(r.zero(u)?);
                 }
-                StagedVal::tuple(vec![mask, StagedVal::array(r.ty(u), elems)?])
+                StagedVal::tuple(vec![slots.held(words)?, StagedVal::array(r.ty(u), elems)?])
             }
             (Field::BitSet { leaves, universe }, Rep::Members(..)) => {
                 let words = leaves
@@ -199,6 +216,10 @@ impl Field {
             }
             (Field::Sparse { count: len, elems }, Rep::Members(e, cap)) => {
                 let n = b.share("len", raw(len)?)?;
+                if let Some(table) = elems.table() {
+                    let slots = table.read(b, state, Some(&n), (e, u64::from(*cap)), u)?;
+                    return Ok(StagedVal::tuple(vec![n, slots]));
+                }
                 let mut parts = Vec::with_capacity(*cap as usize);
                 for j in 0..*cap as usize {
                     parts.push(match elems.get(j) {
@@ -217,11 +238,11 @@ impl Field {
                 StagedVal::tuple(vec![n, StagedVal::array(e.ty(u), parts)?])
             }
             (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
-                let n = b.share("len", raw(len)?)?;
+                let n = b.share("len", len.read(state)?)?;
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     let mut words = vec![u64v(0); pack.data_words()];
-                    if let Some(runs) = packed_seq_runs(elems, e, pack, u) {
+                    if let Some(runs) = packed_seq_runs(elems.as_slice(), e, pack, u) {
                         for run in runs {
                             let mut slice = read(state.clone(), run.state_leaf)?;
                             if run.pack_off > 0 {
@@ -235,8 +256,10 @@ impl Field {
                             let val = f.read(b, state, e, u)?;
                             let val = b.share("elem", val)?;
                             let code = pack.elem.encode(&val)?;
-                            let live =
-                                StagedVal::select(u64v(j as u64).lt(n.clone())?, code, u64v(0))?;
+                            let live = match len.holds(&n, j)? {
+                                Some(held) => StagedVal::select(held, code, u64v(0))?,
+                                None => code,
+                            };
                             let w = j / pack.per_word as usize;
                             let off =
                                 (j % pack.per_word as usize) as u64 * u64::from(pack.elem_bits);
@@ -255,16 +278,22 @@ impl Field {
                         }
                     }
                     b.share("seq", pack.assemble_words(n, words)?)?
+                } else if let Some(table) = elems.table() {
+                    let held = len.leaf().is_some().then_some(&n);
+                    let slots = table.read(b, state, held, (e, u64::from(spec.cap)), u)?;
+                    StagedVal::tuple(vec![n, slots])
                 } else {
                     let mut parts = Vec::with_capacity(spec.cap as usize);
                     for j in 0..spec.cap as usize {
                         parts.push(match elems.get(j) {
                             // a slot past the length reads as the zero its register form pads with
-                            Some(f) => StagedVal::select(
-                                StagedVal::u64(j as u64).lt(n.clone())?,
-                                f.read(b, state, e, u)?,
-                                e.zero(u)?,
-                            )?,
+                            Some(f) => {
+                                let x = f.read(b, state, e, u)?;
+                                match len.holds(&n, j)? {
+                                    Some(held) => StagedVal::select(held, x, e.zero(u)?)?,
+                                    None => x,
+                                }
+                            }
                             None => e.zero(u)?,
                         });
                     }

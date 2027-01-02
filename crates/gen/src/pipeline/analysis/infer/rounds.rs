@@ -51,6 +51,8 @@ pub(in crate::pipeline::analysis) struct Searched {
     pub(super) states: ShapeId,
     /// The states seen before widening
     pub(super) exact: ShapeId,
+    /// The states Init gives
+    pub(super) first: ShapeId,
     /// How each variable's shape in `states` was arrived at, by [`VarId`](warpspec_sema::hir::VarId)
     pub(super) proofs: Vec<BoundProof>,
 }
@@ -111,6 +113,7 @@ impl<'a> Infer<'a, '_> {
         Searched {
             states: all,
             exact,
+            first,
             proofs,
         }
     }

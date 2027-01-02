@@ -31,6 +31,7 @@ mod coerce;
 mod construct;
 mod effect;
 mod fail;
+mod graph;
 mod iterate;
 mod sets;
 mod unary;
@@ -63,7 +64,7 @@ use super::symmetry;
 use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite, FaultSiteId, FoldPlan,
-    FoldSource, SetSource, Stmt, TempId,
+    FoldSource, Growth, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::{CanonMode, Group};
@@ -73,7 +74,6 @@ pub use action::{Cursor, Role, SinkWalk};
 pub(super) use action::{Delivery, Measurement, Meter};
 pub use effect::write_text;
 pub use fail::{FAULT_SHIFT, PRUNED_PROPERTIES, PrunedChecks, stopped};
-pub(super) use sets::bitmask_less;
 
 /// The packed result of a build that made one successor with `outcome`
 pub fn one(outcome: u32) -> u32 {
@@ -544,9 +544,24 @@ impl<'m> Ctx<'m> {
                 }
             }
             FoldPlan::Value { source, .. } => match source {
-                FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
-                    cx.fold_step(b, body, &local, &rep)
-                }),
+                FoldSource::Members(plan) => {
+                    if let Some(step) = self.grown(acc, body, &rep)? {
+                        let before = &body.stmts[..body.stmts.len() - 1];
+                        return self.plan(b, &plan.bounds, None, &|cx, b| {
+                            let mut cx = cx.clone();
+                            cx.stmts(b, before)?;
+                            match step {
+                                Growth::Append(x) => cx.push(b, &local, x, &rep),
+                                Growth::Put { key, value } => {
+                                    cx.put_into(b, &local, key, value, &rep)
+                                }
+                            }
+                        });
+                    }
+                    self.plan(b, &plan.bounds, None, &|cx, b| {
+                        cx.fold_step(b, body, &local, &rep)
+                    })
+                }
                 FoldSource::Copies { count, invalid } => {
                     let n = self.int(count)?;
                     self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
@@ -558,6 +573,30 @@ impl<'m> Ctx<'m> {
                 }
             },
         }
+    }
+
+    /// What each turn adds to the accumulator `acc` of form `rep`, where nothing but the next turn
+    /// reads the old one, so the loop can add to it where it is instead of to a copy
+    fn grown<'b>(&self, acc: TempId, body: &'b Block, rep: &Rep) -> LR<Option<Growth<'b>>> {
+        let Some((dst, sort, step)) = body.growth_of(acc) else {
+            return Ok(None);
+        };
+        let whole = self.l.parts.column(dst).is_none() && !self.l.parts.stays_packed(dst);
+        let listed = match rep {
+            Rep::Seq(_, spec) => spec.pack.is_none(),
+            Rep::Fun(..) | Rep::Graph(..) => true,
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Set(_)
+            | Rep::Mask(_)
+            | Rep::Members(..)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_) => false,
+        };
+        Ok((whole && listed && Rep::of(sort, self.u())? == *rep).then_some(step))
     }
 
     /// Only a yielding edge can overwrite the accumulator for the next iteration
@@ -767,7 +806,12 @@ impl<'m> Ctx<'m> {
             CoreExpr::MakeSeq(vs) => self.make_seq(b, vs, rep),
             CoreExpr::MakeRecord(fs) => self.make_record(b, fs, rep),
             CoreExpr::Except { base, key, value } => self.except(b, base, key, value, rep),
-            CoreExpr::Insert { base, key, value } => self.put(b, base, key, value, rep),
+            CoreExpr::Insert { base, key, value } => {
+                self.put(b, base, &CoreVal::Static(key.clone()), value, rep)
+            }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => self.put(b, base, key, value, rep),
             CoreExpr::Convert { value, site } => self.convert(b, value, rep, *site),
             CoreExpr::Arena { op, args, site } => self.on_arena(b, *op, args, *site),
         }

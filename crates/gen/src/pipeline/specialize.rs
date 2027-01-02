@@ -90,8 +90,13 @@ pub(crate) use stored::{Registers, Stored};
 /// static arguments do not bound is no loop this pass can lower
 const MAX_UNFOLD: u32 = 256;
 
-/// How many members a set known at compile time may have for the specializer to list
+/// How many members of a set known at compile time get code of their own. A larger set is walked
+/// by a loop
 const MAX_UNROLL: usize = 4096;
+
+/// How many members a set known at compile time may have for the specializer to list as data, as
+/// many as the interpreter lists
+const MAX_LISTED: usize = warpspec_value::LIST_LIMIT as usize;
 
 /// The most members of a narrowed mask an action tests one by one. A loop walks every word of the
 /// mask's universe and looks each member up, so a few tests cost less, while each one copies the

@@ -19,6 +19,7 @@ mod variables;
 use std::cell::Cell;
 
 use frozen::ConstProps;
+pub(super) use frozen::is_closed_const_expr;
 use scope::{Holders, Slots};
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
@@ -268,6 +269,11 @@ impl<'a> ExceptUpdate<'a> {
                 path,
                 value,
             })
+    }
+
+    /// The function the clause selects from: one value and the clauses already applied to it
+    pub(crate) fn before(&self) -> (&'a Expr, &'a [(Vec<PathEl>, Expr)]) {
+        (self.base, self.earlier)
     }
 
     /// Whether this clause leaves whatever `path` reaches as it is, since the two name

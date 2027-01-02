@@ -162,12 +162,21 @@ fn the_interpreter_reaches_tlcs_counts_where_the_compiled_model_cannot() {
 
 #[test]
 fn a_violation_past_the_compiled_encoding_is_tlcs() {
-    // the compiled model alone stops at x = 32 with an encoding overflow
+    // on the JIT alone and with no widening the compiled model stops at x = 32 with an
+    // encoding overflow
     let s = spec("Runaway");
-    let forced = ["check", &s, "--cpu", "--no-cache", "--json"];
-    let out = tier0(&[&forced[..], &["--cpu-backend", "jit"]].concat())
-        .output()
-        .expect("run warpspec");
+    let out = warpspec(&[
+        "check",
+        &s,
+        "--cpu-backend",
+        "jit",
+        "--cpu",
+        "--no-cache",
+        "--json",
+        "--no-auto-widen",
+    ])
+    .output()
+    .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
@@ -176,15 +185,22 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
     }
 
     // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
-    // overflows and falls back to the interpreter; with widening off the generator declines a
-    // model whose counter needs more bits
+    // overflows, widens and finds it on the JIT, a record of the promotion kept through the
+    // reruns, and with widening off the generator declines a model
+    // whose counter needs more bits
     let promote = ("WARPSPEC_TIER0_MAX_STATES", "1");
-    for (env, widen, kind) in [
-        (None, true, None),
-        (Some(promote), true, Some("encoding")),
-        (Some(promote), false, Some("declined")),
+    for (env, widen, how, backend, kind) in [
+        (None, true, "checked", "interp", Value::Null),
+        (Some(promote), true, "promoted", "jit", Value::Null),
+        (
+            Some(promote),
+            false,
+            "fallback",
+            "interp",
+            "declined".into(),
+        ),
     ] {
-        let mut cmd = tier0(&forced);
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
         cmd.envs(env);
         if !widen {
             cmd.arg("--no-auto-widen");
@@ -192,19 +208,58 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
         let out = cmd.output().expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{v}");
-        match kind {
-            None => assert_eq!(outcome(&v), "checked", "{v}"),
-            Some(kind) => {
-                assert_eq!(outcome(&v), "fallback", "{v}");
-                assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
-                assert_eq!(v["cpu_backend"], "interp", "{v}");
-            }
-        }
+        assert_eq!(outcome(&v), how, "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
+        let widenings = v["auto_widen"]["steps"].as_array().map_or(0, Vec::len);
+        assert_eq!(widenings > 0, backend == "jit", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
         assert_eq!(trace[40]["vars"]["x"], 40);
         assert_eq!(trace[40]["vars"]["log"].as_array().map(Vec::len), Some(40));
+    }
+}
+
+#[test]
+fn an_overflow_past_every_widening_falls_back_to_tlcs_verdict() {
+    // promoted at once, the compiled check widens --seq-words to 16, the most it gives, and
+    // still overflows, so tier 0 checks it; on the JIT alone the overflow stands
+    let s = spec("PastRoom");
+    for (tier0_on, code, how) in [(true, 12, "fallback"), (false, 1, "none")] {
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
+        cmd.env("WARPSPEC_TIER0_MAX_STATES", "1");
+        if !tier0_on {
+            cmd.args(["--cpu-backend", "jit"]);
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{v}");
+        assert_eq!(outcome(&v), how, "{v}");
+        let widened: Vec<Option<u64>> = v["auto_widen"]["steps"]
+            .as_array()
+            .expect("the widenings")
+            .iter()
+            .map(|step| step["to"]["seq_words"].as_u64())
+            .collect();
+        assert_eq!(widened, [Some(4), Some(8), Some(16)], "{v}");
+        assert!(
+            v["auto_widen"]["refused"]
+                .as_str()
+                .is_some_and(|r| r.contains("--seq-words is already 16")),
+            "{v}"
+        );
+        if tier0_on {
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(v["tier0"]["fallback_kind"], "encoding", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
+            assert_eq!(trace[40]["vars"]["s"].as_array().map(Vec::len), Some(40));
+            assert_eq!(trace[40]["vars"]["s"][39], 2147483647);
+        } else {
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+        }
     }
 }
 
@@ -628,17 +683,25 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (2, 3, 2));
     }
 
-    // an encoding overflow, or a counter the generator declines with widening off: TLC's
-    // violation from the interpreter
+    // an encoding overflow: TLC's violation, widened on the JIT, and with widening off from
+    // the interpreter
     let runaway = spec("Runaway");
-    for (extra, kind) in [(None, "encoding"), (Some("--no-auto-widen"), "declined")] {
+    for (extra, how, backend, kind) in [
+        (None, "promoted", "jit", Value::Null),
+        (
+            Some("--no-auto-widen"),
+            "fallback",
+            "interp",
+            "declined".into(),
+        ),
+    ] {
         let mut args = vec!["check", &runaway, "--cpu", "--no-cache", "--json"];
         args.extend(extra);
         let (code, v) = check(&args, &promote);
         assert_eq!(code, Some(12), "{v}");
         assert_eq!(
             (outcome(&v), &v["cpu_backend"]),
-            ("fallback", &"interp".into()),
+            (how, &backend.into()),
             "{v}"
         );
         assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");

@@ -508,9 +508,10 @@ fn ordered_universes(repr: &VarRepr, tree: &Tree) -> bool {
         VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => universe
             .windows(2)
             .all(|w| tree.cmp(&w[0], &w[1]) == Ok(Ordering::Less)),
-        VarRepr::SparseSet { elem, .. }
-        | VarRepr::Seq { elem, .. }
-        | VarRepr::Function { range: elem, .. } => ordered_universes(elem, tree),
+        VarRepr::SparseSet { elem, .. } => ordered_universes(elem, tree),
+        VarRepr::Seq { elem, .. } | VarRepr::Function { range: elem, .. } => {
+            ordered_universes(elem, tree)
+        }
         VarRepr::Tuple(parts) => parts.iter().all(|r| ordered_universes(r, tree)),
         VarRepr::Record(fields) => fields.iter().all(|(_, r)| ordered_universes(r, tree)),
         VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Enum { .. } | VarRepr::Interned => true,
@@ -821,6 +822,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => false,
         }
@@ -1013,6 +1015,17 @@ impl Verifier<'_> {
                 }
                 true
             }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => {
+                let Sort::Function { dom, range } = sort else {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                };
+                if !fits(base, sort) || !fits(key, dom) || !fits(value, range) {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                }
+                true
+            }
             CoreExpr::Val(_)
             | CoreExpr::ReadVar(_)
             | CoreExpr::ReadPrime(_)
@@ -1055,6 +1068,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => {}
         }
@@ -1285,6 +1299,7 @@ fn partial(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
     }
@@ -1342,6 +1357,7 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
     }

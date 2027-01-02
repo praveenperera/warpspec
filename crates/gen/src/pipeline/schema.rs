@@ -17,6 +17,7 @@
 //! state from it, so one packed state of no variables would count a state TLC never has
 
 mod decision;
+mod guess;
 mod placement;
 mod repr;
 mod sort;
@@ -30,10 +31,12 @@ use warpspec_sema::startup::CompilerInput;
 
 use self::decision::Unplaced;
 pub use self::decision::{LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, StateSchema};
+pub use self::guess::{Guess, Guesses};
+pub(super) use self::guess::{ROW_SITE, site_of};
 pub use self::placement::{Placement, Position};
-pub use self::repr::OPEN_LEN;
+pub(super) use self::repr::length_width;
 pub(crate) use self::sort::INT_SET;
-pub use self::sort::{Bounds, Sort, VarRepr, Width};
+pub use self::sort::{Bounds, Size, Slots, Sort, VarRepr, Width};
 pub(crate) use self::stored::{
     AtomCounts, SetForm, Stored, StoredForm, StoredLayout, WORD_MEMBERS,
 };
@@ -136,8 +139,15 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
             }
         });
         let mut opts = *program.options();
-        opts.seq_cap_room &= program.constrained_sequences().contains(&var);
-        vars.push(choose(var, name, hint, &program, &opts)?);
+        let constrained = program.constrained_sequences().contains(&var);
+        if !constrained {
+            opts.seq_cap_room = false;
+            opts.wider.seq_cap = false;
+        }
+        vars.push(Unplaced {
+            capped: constrained && !opts.cap_room(),
+            ..choose(var, name, hint, constrained, &program, &opts)?
+        });
     }
     let schema = StateSchema::pack(&vars)?;
     if schema.state_words > MAX_WORDS as u64 {
@@ -160,7 +170,7 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         // the VIEW's value occupies one slot past the state's variables
         Some(hint) => {
             let slot = VarId::from_index(input.program.vars.len());
-            let view = choose(slot, VIEW_SLOT, hint, &program, program.options())?;
+            let view = choose(slot, VIEW_SLOT, hint, false, &program, program.options())?;
             Some(StateSchema::pack(&[view])?)
         }
         // a run that reaches a state whose VIEW has a value then stops at it
@@ -254,11 +264,51 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
     .collect()
 }
 
-/// The storage of one variable, before it has a place
+/// Gives the arena each set of no known size whose members the state would list, and says whether
+/// there was one. The sort changes with the bounds, so that operators work on the set there
+fn whole_sets(
+    sort: &mut Sort,
+    bounds: &mut Bounds,
+    listed: &impl Fn(&Sort, &Bounds) -> bool,
+) -> bool {
+    let open = matches!(bounds, Bounds::SetCap { max_len, .. } if max_len.is_open());
+    if open && listed(sort, bounds) {
+        *sort = Sort::Dynamic;
+        *bounds = Bounds::Dynamic;
+        return true;
+    }
+    match (sort, bounds) {
+        (Sort::Set(sort), Bounds::SetCap { elem, .. }) => whole_sets(sort, elem, listed),
+        (Sort::Seq(sort), Bounds::SeqLen { elem: slots, .. })
+        | (Sort::Function { range: sort, .. }, Bounds::Function { range: slots, .. }) => {
+            // the slots have one sort, so a set in any of them moves from all
+            let mut all = (**slots).clone();
+            let moved = whole_sets(sort, &mut all, listed);
+            if moved {
+                *slots = Slots::alike(all);
+            }
+            moved
+        }
+        (Sort::Tuple(sorts), Bounds::Tuple(parts)) => (sorts.iter_mut().zip(parts))
+            .fold(false, |moved, (sort, part)| {
+                whole_sets(sort, part, listed) | moved
+            }),
+        (Sort::Record(sorts), Bounds::Record(parts)) => (sorts.values_mut())
+            .zip(parts.values_mut())
+            .fold(false, |moved, (sort, part)| {
+                whole_sets(sort, part, listed) | moved
+            }),
+        _ => false,
+    }
+}
+
+/// The storage of one variable, before it has a place. `constrained` where a CONSTRAINT bounds its
+/// sequences
 fn choose(
     var: VarId,
     name: &str,
     hint: Hint,
+    constrained: bool,
     program: &ProgramFacts<'_, '_>,
     opts: &CompileOptions,
 ) -> Result<Unplaced, DeclineReason> {
@@ -269,25 +319,42 @@ fn choose(
     } = hint;
     let input = program.input();
     let tree = &input.startup.tree;
+    // rounds that came to rest cover every state's lengths, even where they moved an integer's
+    // bound out to get there. Rounds cut off do not, and a successor a CONSTRAINT prunes may have
+    // another length
+    let settled = match proof {
+        BoundProof::Settled | BoundProof::Widened => true,
+        BoundProof::CutOff | BoundProof::Stated => false,
+    };
+    if !settled || constrained {
+        bounds.vary_lengths();
+    }
     let mut whole_sequences = false;
     // change the sort with the bounds so Append operates on the handle itself
     if !input.request.target().is_gpu()
         && opts.seq_words.is_none()
         && !opts.no_auto_widen
-        && let (Sort::Function { range, .. }, Bounds::Tuple(parts)) = (&mut sort, &mut bounds)
-        && let [Bounds::FiniteDomain(_), values] = parts.as_mut_slice()
+        && let (Sort::Function { range, .. }, Bounds::Function { range: values, .. }) =
+            (&mut sort, &mut bounds)
         && matches!(&**range, Sort::Seq(elem) if **elem == Sort::Dynamic)
         && matches!(
-            values,
+            &**values,
             Bounds::SeqLen {
-                max_len: OPEN_LEN,
+                max_len: Size::Open { .. },
                 ..
             }
         )
     {
         **range = Sort::Dynamic;
-        *values = Bounds::Dynamic;
+        *values = Slots::alike(Bounds::Dynamic);
         whole_sequences = true;
+    }
+    if opts.wider.set_whole && !input.request.target().is_gpu() {
+        let listed = |sort: &Sort, bounds: &Bounds| {
+            let repr = repr::repr_of(sort, bounds, opts, input, tree, Some(var));
+            matches!(repr, Ok((VarRepr::SparseSet { .. }, _)))
+        };
+        whole_sets(&mut sort, &mut bounds, &listed);
     }
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
@@ -299,5 +366,6 @@ fn choose(
         proof,
         repr,
         whole_sequences,
+        capped: false,
     })
 }

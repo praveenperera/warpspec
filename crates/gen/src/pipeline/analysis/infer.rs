@@ -9,6 +9,7 @@
 mod eval;
 mod frames;
 mod hold;
+mod reads;
 mod rounds;
 mod step;
 
@@ -17,13 +18,14 @@ use std::rc::Rc;
 
 use frames::{BinderSite, Frame, SlotKey};
 use hold::UnivBind;
+use reads::{Touches, touched};
 use rounds::{Searched, steps};
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
+use warpspec_sema::hir::{CallFacts, Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::CompilerInput;
 
 use super::LayoutHints;
 use super::search::SearchPlan;
-use super::shape::{Shape, ShapeId, Shapes};
+use super::shape::{Seen, Shape, ShapeId, Shapes};
 use crate::pipeline::control::{Halt, Polling};
 use crate::pipeline::symmetry::Group;
 
@@ -64,6 +66,8 @@ struct Cx {
 
 pub(super) struct Infer<'a, 'c> {
     input: &'a CompilerInput<'a>,
+    /// What each definition reads or assigns of a step
+    touched: CallFacts<'a, Touches>,
     s: Shapes<'a>,
     control: Polling<'c>,
     /// The stop the control asked for, after which every result is thrown away
@@ -72,6 +76,8 @@ pub(super) struct Infer<'a, 'c> {
     env_ids: HashMap<(EnvId, BinderSite, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
     acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
+    /// Sets closed over constants with more members than a round reads one at a time
+    closed: HashMap<ExprId, ShapeId>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
@@ -94,6 +100,7 @@ pub(super) fn infer<'a>(
 ) -> Result<LayoutHints<'a>, Halt> {
     let mut run = Infer {
         input,
+        touched: touched(input),
         s: Shapes::new(&input.startup.tree),
         control,
         halted: None,
@@ -105,6 +112,7 @@ pub(super) fn infer<'a>(
         env_ids: HashMap::new(),
         memo: HashMap::new(),
         acted: HashMap::new(),
+        closed: HashMap::new(),
         log: Vec::new(),
         active: HashMap::new(),
         univ: Vec::new(),
@@ -113,40 +121,45 @@ pub(super) fn infer<'a>(
     };
     let Searched {
         states,
-        exact: exact_states,
+        exact,
+        first,
         proofs,
     } = run.search(search);
-    let mut vars = run.parts(states);
-    let mut exact_vars = run.parts(exact_states);
-    if let Some(group) = symmetry {
-        vars = vars.into_iter().map(|v| run.s.closed(v, group)).collect();
-        exact_vars = exact_vars
-            .into_iter()
-            .map(|v| run.s.closed(v, group))
-            .collect();
-    }
-    let states = run.state(vars.clone());
-    let exact_states = run.state(exact_vars.clone());
-    let [view, exact_view] = [states, exact_states].map(|states| {
-        input.plan.view.as_ref().map(|view| {
-            let read = Cx {
-                env: ROOT,
-                now: states,
-                next: states,
-                init: false,
-            };
-            run.eval(view, read)
-        })
-    });
+    let [(vars, view), (exact, exact_view), (first, first_view)] =
+        [states, exact, first].map(|s| {
+            let mut vars = run.parts(s);
+            if let Some(group) = symmetry {
+                vars = vars.into_iter().map(|v| run.s.closed(v, group)).collect();
+            }
+            let states = run.state(vars.clone());
+            let view = input.plan.view.as_ref().map(|view| {
+                let read = Cx {
+                    env: ROOT,
+                    now: states,
+                    next: states,
+                    init: false,
+                };
+                run.eval(view, read)
+            });
+            (vars, view)
+        });
     match run.halted {
         Some(halt) => Err(halt),
         None => Ok(LayoutHints {
             shapes: run.s,
             vars,
             proofs,
-            exact_vars,
+            seen: (exact.into_iter().zip(first))
+                .map(|(exact, first)| Seen {
+                    exact: Some(exact),
+                    first: Some(first),
+                })
+                .collect(),
             view,
-            exact_view,
+            seen_view: Seen {
+                exact: exact_view,
+                first: first_view,
+            },
         }),
     }
 }
@@ -183,23 +196,6 @@ impl<'a> Infer<'a, '_> {
     /// The state an assignment writes
     fn read(&self, v: VarId, cx: Cx) -> ShapeId {
         self.var(if cx.init { cx.next } else { cx.now }, v)
-    }
-}
-
-/// Whether an argument must be read where it is used: it may read or assign a next state
-fn reads_next(e: &Expr, init: bool) -> bool {
-    match &e.kind {
-        ExprKind::Primed(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..) => true,
-        ExprKind::Var(_) => init,
-        _ => {
-            let mut found = false;
-            e.each_child(&mut |c| found = found || reads_next(c, init));
-            found
-        }
     }
 }
 

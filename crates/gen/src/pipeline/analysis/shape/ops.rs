@@ -502,10 +502,27 @@ impl<C: Claim> Shapes<'_, C> {
         }
         let f = self.open(f);
         let shape = match self.get(f).clone() {
-            Shape::Fun { keys, range } => Shape::Fun {
-                keys,
-                range: self.join(range, new),
-            },
+            Shape::Fun { keys, range, own } => {
+                let at = match self.list(key, 2).as_deref() {
+                    Some([k]) => keys.iter().position(|held| held == k),
+                    _ => None,
+                };
+                let mut vals = own.map_or_else(|| vec![range; keys.len()], |own| own.to_vec());
+                match (at, self.positions(&keys, key)) {
+                    (Some(i), _) => vals[i] = new,
+                    (None, Some(at)) => {
+                        for i in at {
+                            vals[i] = self.join(vals[i], new);
+                        }
+                    }
+                    (None, None) => {
+                        for v in &mut vals {
+                            *v = self.join(*v, new);
+                        }
+                    }
+                }
+                return self.valued(keys, vals);
+            }
             Shape::Map { keys, range } => Shape::Map {
                 keys,
                 range: self.join(range, new),
@@ -514,20 +531,7 @@ impl<C: Claim> Shapes<'_, C> {
                 elem: self.join(elem, new),
                 len,
             },
-            Shape::Tuple(xs) => {
-                let span = self.span(key).unwrap_or(Span::OPEN);
-                let one = span.lo.filter(|_| span.lo == span.hi);
-                Shape::Tuple(
-                    (1i64..)
-                        .zip(xs.iter())
-                        .map(|(i, x)| match one {
-                            Some(k) if k == i => new,
-                            Some(_) => *x,
-                            None => self.join(*x, new),
-                        })
-                        .collect(),
-                )
-            }
+            Shape::Tuple(xs) => self.updated_tuple(&xs, key, new),
             Shape::Records(rows) => {
                 let at = self.known(key).and_then(text);
                 let rows = rows.iter().map(|row| {
@@ -582,7 +586,9 @@ impl<C: Claim> Shapes<'_, C> {
                         return self.join_values(&out);
                     }
                 }
-                if self.is_seq_like(f) {
+                if let Some(xs) = self.uniform_tuple(f) {
+                    self.updated_tuple(&xs, key, new)
+                } else if self.is_seq_like(f) {
                     let (elem, len) = self.run(f);
                     Shape::Seq {
                         elem: self.join(elem, new),
@@ -596,6 +602,22 @@ impl<C: Claim> Shapes<'_, C> {
             _ => Shape::Dynamic,
         };
         self.add(shape)
+    }
+
+    /// [`Self::updated`] of sequences that all have the elements `xs`
+    fn updated_tuple(&mut self, xs: &[ShapeId<C>], key: ShapeId<C>, new: ShapeId<C>) -> Shape<C> {
+        let at = self.span(key).unwrap_or(Span::OPEN);
+        let one = at.one();
+        Shape::Tuple(
+            (1i64..)
+                .zip(xs)
+                .map(|(i, x)| match one {
+                    Some(k) if k == i => new,
+                    _ if at.lo.is_some_and(|l| i < l) || at.hi.is_some_and(|h| i > h) => *x,
+                    _ => self.join(*x, new),
+                })
+                .collect(),
+        )
     }
 
     /// The same bounds size the state layout and describe values in registers
@@ -797,6 +819,13 @@ fn arithmetic(b: BuiltinId, xs: &[Span]) -> Span {
             },
             checked_div_floor,
         ),
+        (B::Mod, [x, y])
+            if let (Some(a), Some(b)) = (x.one(), y.one())
+                && b > 0 =>
+        {
+            let left = a.rem_euclid(b);
+            Span::new(left, left)
+        }
         (B::Mod, [_, y]) if y.hi.is_some_and(|h| h > 0) => Span {
             lo: Some(0),
             hi: y.hi.and_then(|h| h.checked_sub(1)),
@@ -921,9 +950,15 @@ mod tests {
                 }),
                 _ => false,
             },
-            Shape::Fun { keys, range } => graph_of(s.tree, v).is_some_and(|kv| {
+            Shape::Fun { keys, range, own } => graph_of(s.tree, v).is_some_and(|kv| {
                 kv.len() == keys.len()
-                    && (kv.iter()).all(|(k, x)| keys.contains(k) && holds(s, *range, x))
+                    && (kv.iter()).all(|(k, x)| {
+                        let at = keys.iter().position(|held| held == k);
+                        at.is_some_and(|i| {
+                            holds(s, *range, x)
+                                && own.as_ref().is_none_or(|own| holds(s, own[i], x))
+                        })
+                    })
             }),
             Shape::Map { keys, range } => graph_of(s.tree, v).is_some_and(|kv| {
                 (kv.iter()).all(|(k, x)| keys.contains(k) && holds(s, *range, x))
@@ -1020,7 +1055,11 @@ mod tests {
             let keys = [s.tree.int(1), s.tree.int(2)];
             shapes.push(s.map(keys.to_vec(), elem));
             let keys = keys.into();
-            shapes.push(s.add(Shape::Fun { keys, range: elem }));
+            shapes.push(s.add(Shape::Fun {
+                keys,
+                range: elem,
+                own: None,
+            }));
         }
         let mut seen = HashSet::new();
         shapes.retain(|id| seen.insert(*id));

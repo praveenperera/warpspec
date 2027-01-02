@@ -9,7 +9,8 @@
 use warpspec_sema::hir::VarId;
 
 use super::placement::Placement;
-use super::repr::OPEN_LEN;
+use super::repr::bits_hold;
+use super::sort::Size;
 use super::sort::{Bounds, Sort, VarRepr, Width};
 use crate::pipeline::admission::DeclineReason;
 pub use crate::pipeline::analysis::BoundProof;
@@ -48,7 +49,11 @@ pub enum LossKind {
     /// No fact bounds the sequence's length
     OpenSequence { room: u32 },
     /// No fact bounds the set's size
-    OpenSet { room: u32 },
+    OpenSet {
+        room: u32,
+        /// The members come from a range so short that one bit for each holds every set
+        in_range: bool,
+    },
     /// A handle into the run's arena, whose contents the schema says nothing of
     Interned,
 }
@@ -70,6 +75,8 @@ pub struct LayoutDecision {
     pub proof: BoundProof,
     pub repr: VarRepr,
     pub reason: Reason,
+    /// Whether a CONSTRAINT reads its length and it has no room past the cap
+    pub capped: bool,
     placement: Placement,
 }
 
@@ -83,28 +90,36 @@ pub(super) struct Unplaced {
     pub repr: VarRepr,
     /// Whether the layout gave up a function's packed sequences for whole handles
     pub whole_sequences: bool,
+    pub capped: bool,
 }
 
 impl Unplaced {
     /// The decision placed from bit `start`, which is less than `u32::MAX`
     pub fn place(&self, start: Width) -> Result<LayoutDecision, DeclineReason> {
-        let placement = Placement::of(&self.repr, start, Some(self.var))?;
-        let reason = match &self.repr {
+        let repr = self.repr.without_own_slots();
+        let placement = Placement::of(&repr, start, Some(self.var))?;
+        Ok(self.decided(repr, placement))
+    }
+
+    /// The decision to store the variable as `repr` at `placement`
+    fn decided(&self, repr: VarRepr, placement: Placement) -> LayoutDecision {
+        let reason = match &repr {
             _ if self.whole_sequences => Reason::WholeSequences,
             VarRepr::Interned => Reason::Interned,
             repr if repr.uses_intern() => Reason::InternedParts,
             _ => Reason::Packed,
         };
-        Ok(LayoutDecision {
+        LayoutDecision {
             var: self.var,
             name: self.name.clone(),
             sort: self.sort.clone(),
             bounds: self.bounds.clone(),
             proof: self.proof,
-            repr: self.repr.clone(),
+            repr,
             reason,
+            capped: self.capped,
             placement,
-        })
+        }
     }
 }
 
@@ -151,6 +166,7 @@ impl LayoutDecision {
             proof: BoundProof::Stated,
             repr,
             whole_sequences: false,
+            capped: false,
         }
         .place(start)
     }
@@ -178,7 +194,7 @@ fn lost(bounds: &Bounds, repr: &VarRepr, at: &mut Vec<Part>, out: &mut Vec<Loss>
             max: *max,
         },
         (
-            Bounds::SeqLen { max_len, elem },
+            Bounds::SeqLen { max_len, elem, .. },
             VarRepr::Seq {
                 max_len: room,
                 elem: r,
@@ -187,22 +203,22 @@ fn lost(bounds: &Bounds, repr: &VarRepr, at: &mut Vec<Part>, out: &mut Vec<Loss>
         ) => {
             inside(Part::Element, elem, r, out);
             match *max_len {
-                OPEN_LEN => LossKind::OpenSequence { room: *room },
-                _ => return,
+                Size::Open { .. } => LossKind::OpenSequence { room: *room },
+                Size::Within(_) => return,
             }
         }
         (Bounds::SetCap { max_len, elem }, VarRepr::SparseSet { cap, elem: r }) => {
             inside(Part::Element, elem, r, out);
             match *max_len {
-                OPEN_LEN => LossKind::OpenSet { room: *cap },
-                _ => return,
+                Size::Open { .. } => LossKind::OpenSet {
+                    room: *cap,
+                    in_range: bits_hold(elem),
+                },
+                Size::Within(_) => return,
             }
         }
-        (Bounds::Tuple(parts), VarRepr::Function { range: r, .. }) => {
-            if let [_, range] = parts.as_slice() {
-                inside(Part::Range, range, r, out);
-            }
-            return;
+        (Bounds::Function { range, .. }, VarRepr::Function { range: r, .. }) => {
+            return inside(Part::Range, range, r, out);
         }
         (Bounds::Map { range, .. }, VarRepr::Map { range: r, .. }) => {
             return inside(Part::Range, range, r, out);
@@ -269,16 +285,28 @@ impl StateSchema {
     ///
     /// A set of more than 64 members takes whole words, so one placed after narrower variables
     /// wastes the rest of their word. The wide sets go first where that saves a word, and
-    /// otherwise every variable keeps its declared place
+    /// otherwise every variable keeps its declared place. A state still wider than it has to be
+    /// gives each slot of a sequence or function its own width, and each leaf the first word with
+    /// room for it
     pub(super) fn pack(vars: &[Unplaced]) -> Result<Self, DeclineReason> {
-        let declared = Self::placed_in(vars, |_| true)?;
-        if !vars.iter().any(|v| v.repr.holds_wide_set()) {
-            return Ok(declared);
+        let mut best = Self::placed_in(vars, |_| true)?;
+        if vars.iter().any(|v| v.repr.holds_wide_set()) {
+            let wide_first = Self::placed_in(vars, |v| v.repr.holds_wide_set())?;
+            if wide_first.state_words < best.state_words {
+                best = wide_first;
+            }
         }
-        let wide_first = Self::placed_in(vars, |v| v.repr.holds_wide_set())?;
-        Ok(match wide_first.state_words < declared.state_words {
-            true => wide_first,
-            false => declared,
+        if best.state_words == 1 {
+            return Ok(best);
+        }
+        let reprs: Vec<&VarRepr> = vars.iter().map(|v| &v.repr).collect();
+        Ok(match Placement::first_fit(&reprs, best.state_words)? {
+            Some(placed) => Self::of(
+                (vars.iter().zip(placed))
+                    .map(|(v, at)| v.decided(v.repr.clone(), at))
+                    .collect(),
+            ),
+            None => best,
         })
     }
 

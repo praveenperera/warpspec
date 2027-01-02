@@ -587,6 +587,24 @@ fn every_kind_of_report_matches_the_schema() {
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
     assert_eq!(harness::counts(&widened), (101, 101, 101));
     assert!(pass["auto_widen"].is_null());
+    // a check that widened its layout, and one whose widening was refused
+    let jit = ["--cpu", "--cpu-backend", "jit"];
+    let widened = check(
+        &v,
+        &[&["tests/specs/tier0/Runaway.tla"][..], &jit].concat(),
+        12,
+        "violation",
+    );
+    let step = &widened["auto_widen"]["steps"][0];
+    assert!(step["cause"]["kind"].is_string(), "{widened}");
+    assert!(widened["auto_widen"]["refused"].is_null(), "{widened}");
+    let refused = check(
+        &v,
+        &[&["tests/specs/tier0/PastRoom.tla"][..], &jit].concat(),
+        1,
+        "stopped",
+    );
+    assert!(refused["auto_widen"]["refused"].is_string(), "{refused}");
     let overflow = check(
         &v,
         &[

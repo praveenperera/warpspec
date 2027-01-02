@@ -22,6 +22,7 @@
 
 mod binds;
 mod choice;
+mod count;
 mod filter;
 mod finite;
 mod masks;
@@ -50,18 +51,19 @@ use super::env::{
 use super::undo::Trial;
 use super::value::all_static;
 use super::varying::varies;
-use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
+use super::{Halt, MAX_LISTED, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
     ExceptUpdate, FuncKind, IfSets, LazySet, Origin, SetClass, SetForm, Shape, ShapeFrames,
     ShapeId, UnionOrder, ValueClass, computed, enumerates_distinct, func_kind, func_kind_at,
     inspect_set, member_func_kind, unwrap_set, value_class,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort,
+    stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
-pub(super) use binds::TupleWidth;
+pub(super) use binds::{BoundMember, BoundWalk, Join, TupleWidth};
 pub(super) use choice::{Arm, Choice};
 pub(super) use stream::Stream;
 pub(super) use structure::ranked_fields;
@@ -458,7 +460,7 @@ impl<'a> Spec<'a> {
             None if self.has_arena() => UNSIZED_ROOM,
             None => return too_large("a set no stored form bounds", None, id),
         };
-        if capacity as usize > MAX_UNROLL {
+        if capacity as usize > MAX_LISTED {
             return too_large("a set temporary", Some(capacity as usize), id);
         }
         Ok(self.bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))

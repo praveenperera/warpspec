@@ -18,7 +18,7 @@ use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
-    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
+    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Slots, Sort, StateSchema,
     VarRepr, Width,
 };
 use warpspec_interp::{
@@ -1019,7 +1019,7 @@ fn functions_records_tuples_sets_and_model_values_count_as_tlc() {
                     },
                     VarRepr::Function {
                         keys: ints(tree, 1..=3),
-                        range: Box::new(int(0, 2)),
+                        range: Slots::alike(int(0, 2)),
                     },
                 ),
                 (
@@ -1203,7 +1203,8 @@ fn a_part_that_would_span_two_words_starts_the_next() {
                     // 40-bit elements: one word each, so their stride is no element's width
                     VarRepr::Seq {
                         max_len: 3,
-                        elem: Box::new(int(0, 40)),
+                        fixed: false,
+                        elem: Slots::alike(int(0, 40)),
                         word_bits: Width::new(40),
                     },
                 ),
@@ -1739,6 +1740,66 @@ fn a_failed_view_stops_before_insertion_on_init_and_next() {
     assert_eq!(fault.raised, warpspec_abi::RaisedKind::Module);
 }
 
+const ROTATE: &str = r#"---- MODULE Rotate ----
+EXTENDS Naturals, Sequences
+CONSTANT Last
+VARIABLES q, n
+Init == q = <<1, 2, 3>> /\ n = 0
+Next == /\ n < 3
+        /\ n' = n + 1
+        /\ q' = IF n < 2 THEN <<q[2], q[3], q[1]>> ELSE SubSeq(q \o q, 1, Last)
+Inv == n < 3 \/ Len(q) = Last
+====
+"#;
+
+/// A layout that says every sequence has three elements stores no length. A longer or a shorter
+/// one stops the search, packed in the register or not, and is never read back as three
+#[test]
+fn a_length_no_state_stores_is_checked() {
+    for (bits, form) in [(2, "packed"), (40, "listed")] {
+        for (last, fixed) in [(2, true), (3, true), (4, true), (2, false), (3, false)] {
+            let what = format!("{form} {last} {fixed}");
+            let cfg = format!(
+                "CONSTANT Last = {last}\nINIT Init\nNEXT Next\nINVARIANT Inv\n\
+                 CHECK_DEADLOCK FALSE\n"
+            );
+            let vars = match (bits, fixed) {
+                (2, true) => |_: &Tree| rotated(2, true),
+                (2, false) => |_: &Tree| rotated(2, false),
+                (_, true) => |_: &Tree| rotated(40, true),
+                (_, false) => |_: &Tree| rotated(40, false),
+            };
+            let name = format!("rotate_{form}_{last}_{fixed}");
+            let ran = run(&name, ROTATE, &cfg, vars, ModelPurpose::VerdictReady);
+            let found = both(&ran);
+            if fixed && last != 3 {
+                assert_eq!(found.stop.as_deref(), Some("fault"), "{what}: {found:?}");
+                continue;
+            }
+            let (distinct, generated) = passed(&ran);
+            let want = Found {
+                distinct,
+                generated,
+                stop: None,
+            };
+            assert_eq!(found, want, "{what}");
+        }
+    }
+}
+
+fn rotated(bits: u32, fixed: bool) -> Vec<(Sort, VarRepr)> {
+    let seq = VarRepr::Seq {
+        max_len: 3,
+        fixed,
+        elem: Slots::alike(int(0, bits)),
+        word_bits: Width::new(bits),
+    };
+    vec![
+        (Sort::Seq(Box::new(Sort::Int)), seq),
+        (Sort::Int, int(0, 2)),
+    ]
+}
+
 const QUEUE: &str = r#"---- MODULE Queue ----
 EXTENDS Naturals, Sequences
 VARIABLES q, n
@@ -1768,7 +1829,8 @@ fn queue_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
             Sort::Seq(Box::new(Sort::Int)),
             VarRepr::Seq {
                 max_len: 3,
-                elem: Box::new(int(0, 2)),
+                fixed: false,
+                elem: Slots::alike(int(0, 2)),
                 word_bits: Width::new(2),
             },
         ),
@@ -2350,7 +2412,7 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     },
                     VarRepr::Function {
                         keys,
-                        range: Box::new(VarRepr::Bool),
+                        range: Slots::alike(VarRepr::Bool),
                     },
                 )
             };
@@ -2383,7 +2445,8 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     Sort::Seq(Box::new(Sort::Int)),
                     VarRepr::Seq {
                         max_len: 2,
-                        elem: Box::new(int(0, 1)),
+                        fixed: false,
+                        elem: Slots::alike(int(0, 1)),
                         word_bits: Width::new(1),
                     },
                 ),
@@ -3717,7 +3780,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
                         },
                         VarRepr::Function {
                             keys: vec![],
-                            range: Box::new(int(0, 1)),
+                            range: Slots::alike(int(0, 1)),
                         },
                     ),
                     (Sort::Int, int(0, 1)),
@@ -3744,7 +3807,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
                     },
                     VarRepr::Function {
                         keys: vec![],
-                        range: Box::new(int(0, 1)),
+                        range: Slots::alike(int(0, 1)),
                     },
                 ),
                 (Sort::Int, int(0, 1)),
@@ -3886,11 +3949,7 @@ Next == x' = IF Cardinality(SUBSET (1 .. 17)) > 0 THEN 0 ELSE 1
 #[test]
 fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
     let large = |set: &str| LARGE_SUBSET.replace("SUBSET (1 .. 17)", set);
-    let (interval, records, product) = (
-        large("1 .. 5000"),
-        large("[a : 1 .. 100, b : 1 .. 100]"),
-        large("(1 .. 100) \\X (1 .. 100)"),
-    );
+    let interval = large("1 .. 5000000");
     let doubled = LARGE_SUBSET
         .replace("FiniteSets", "FiniteSets, Sequences")
         .replace(
@@ -3900,20 +3959,13 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
         .replace("Cardinality(SUBSET (1 .. 17))", "Len(D(<<1>>, 13))");
     for (name, spec, what, size) in [
         ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
-        ("large_interval", interval.as_str(), "an interval", 5000),
         (
-            "large_records",
-            records.as_str(),
-            "a set of records",
-            10_000,
+            "large_interval",
+            interval.as_str(),
+            "an interval",
+            5_000_000,
         ),
         ("large_sequence", doubled.as_str(), "a sequence", 8192),
-        (
-            "large_product",
-            product.as_str(),
-            "a product of sets",
-            10_000,
-        ),
     ] {
         let ran = run(
             name,
@@ -3928,6 +3980,21 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             Some(Declined::Resource(ResourceStop::TooLarge { what, size })),
             "{name}"
         );
+    }
+    for (name, set) in [
+        ("interval", "1 .. 5000"),
+        ("records", "[a : 1 .. 100, b : 1 .. 100]"),
+        ("product", "(1 .. 100) \\X (1 .. 100)"),
+    ] {
+        let ran = run(
+            name,
+            &large(set),
+            "INIT Init\nNEXT Next\n",
+            |_| vec![(Sort::Int, int(0, 1))],
+            ModelPurpose::VerdictReady,
+        );
+        assert_eq!(passed(&ran), (1, 2), "{name}");
+        assert!(ran.core.is_ok(), "{name}: {:?}", ran.core.err());
     }
 }
 

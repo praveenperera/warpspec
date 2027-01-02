@@ -251,6 +251,13 @@ fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
     }
 }
 
+/// Whether `e` reads `slot`, as the frames around it number the slots
+pub(super) fn reads_slot(e: &Expr, slot: LocalSlot) -> bool {
+    let mut slots = Vec::new();
+    free_slots(e, 0, &mut slots);
+    slots.contains(&slot)
+}
+
 fn is_closed(e: &Expr) -> bool {
     let mut slots = Vec::new();
     free_slots(e, 0, &mut slots);

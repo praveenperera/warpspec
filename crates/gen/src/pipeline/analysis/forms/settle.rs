@@ -207,8 +207,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                     self.settled_parts(&b.set, frames, next)
                 } else {
                     of(&b.set)
+                        // a filter repeats no member its set does not
                         && (built
                             || tuples
+                            || counted
                             || self.class(&b.set, frames, next).reduces() == Some(true))
                 }
             }
@@ -306,6 +308,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                         (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
                 }
+                // built at once or kept lazily, each walks one operand and keeps some of its
+                // entries. A difference walks the left one, an intersection either
+                B::SetMinus if counted => of(&args[0]),
+                B::Intersect if counted => all(args),
                 B::Intersect | B::SetMinus => {
                     if listed || enum_sets || non_interval {
                         (non_interval || self.class(e, frames, next) == SetClass::Enumerated)

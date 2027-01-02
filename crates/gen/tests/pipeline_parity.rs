@@ -1371,7 +1371,7 @@ fn regression_specs() {
         ),
         (
             "SparseBitsetUnion",
-            Answer::Stops(End::Pass, (301, 301, 301), None),
+            Answer::Compiles(End::Pass, (301, 301, 301)),
         ),
         (
             "SparseNatField",

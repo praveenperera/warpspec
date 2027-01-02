@@ -10,8 +10,7 @@ use super::super::env::{Bound, Env};
 use super::super::value::{Demand, may_be_model, mixed};
 use super::super::varying::varies;
 use super::super::{
-    MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
-    unsupported,
+    MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, unsupported,
 };
 use super::SetVal;
 use super::choice::{Arm, Choice};
@@ -361,11 +360,7 @@ impl<'a> Spec<'a> {
     ) -> R<Stream> {
         match self.value(s, env, st)? {
             CoreVal::Static(c) => {
-                if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {
-                    return too_large("SUBSET of a set", Some(n), id);
-                }
-                let all = ops::subset::<_, OpError>(self.tree, &c);
-                let all = self.op(all, id)?;
+                let all = self.static_power(&c, id)?;
                 Ok(Stream::Static(self.set_members(&all, id)?.to_vec()))
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_)) => {

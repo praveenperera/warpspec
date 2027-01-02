@@ -31,8 +31,6 @@ pub enum DeclineRule {
     SymmetryUnsupported,
     /// Interned state storage combined with a SYMMETRY over typed or non-model values
     SymmetryTypedModelIntern,
-    /// A function register domain exceeds the 64-entry single-word key mask
-    FunctionDomainLimit,
     /// A lowered temporary, universe, or runtime table exceeds a static lowering capacity limit
     LoweringCapacityLimit,
     /// A function domain sort has no register key representation on the selected target
@@ -85,7 +83,6 @@ impl DeclineRule {
         Self::MissingLivenessPlan,
         Self::SymmetryUnsupported,
         Self::SymmetryTypedModelIntern,
-        Self::FunctionDomainLimit,
         Self::LoweringCapacityLimit,
         Self::UnsupportedFunctionDomainSort,
         Self::GpuTargetRefusal,
@@ -119,7 +116,6 @@ impl DeclineRule {
             Self::MissingLivenessPlan => "missing-liveness-plan",
             Self::SymmetryUnsupported => "symmetry-unsupported",
             Self::SymmetryTypedModelIntern => "symmetry-typed-model-intern",
-            Self::FunctionDomainLimit => "function-domain-limit",
             Self::LoweringCapacityLimit => "lowering-capacity-limit",
             Self::UnsupportedFunctionDomainSort => "unsupported-function-domain-sort",
             Self::GpuTargetRefusal => "gpu-target-refusal",
@@ -156,7 +152,6 @@ impl DeclineRule {
             Self::MissingLivenessPlan => "a temporal property without a startup liveness plan",
             Self::SymmetryUnsupported => "an unsupported SYMMETRY group or image table",
             Self::SymmetryTypedModelIntern => "SYMMETRY over typed or non-model values",
-            Self::FunctionDomainLimit => "a function over more than 64 values of one kind",
             Self::LoweringCapacityLimit => "a lowered temporary or table exceeds static capacity",
             Self::UnsupportedFunctionDomainSort => "a function on an unsupported domain sort",
             Self::GpuTargetRefusal => "a GPU target refused the lowered module",
