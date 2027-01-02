@@ -274,6 +274,58 @@ Next == \E i \in (IF x = 1 THEN x ELSE {1}), j \in (IF x = 1 THEN <<1>>[2] ELSE 
 }
 
 crate::support::case_tests! {
+    /// A key known only while the check runs reads or updates whichever record the value is, and an
+    /// update of a field that record lacks leaves it as it is
+    a_record_field_a_run_chooses, agrees;
+    read => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"f", "g", "h"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2]} /\ x[key] < 9"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (5, 5, 2), &[r#"{"key":"\"g\"","x":"[f |-> 0]"}"#]),
+    },
+    parts_of_two_kinds => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f"}
+Next == key' \in {"f", "g", "h"} /\ x' \in {[f |-> 1], [g |-> 0, h |-> <<2>>]} /\ x[key] = x[key]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (8, 8, 2), &[r#"{"key":"\"g\"","x":"[f |-> 0]"}"#]),
+    },
+    update_by_name => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2], [x EXCEPT !["h"] = 7], [x EXCEPT !.g = 4]}"#,
+        cfg: "",
+        want: Want::Passes((12, 42, 4)),
+    },
+    through_a_constructor => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f", "z"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2], [k \in DOMAIN x \cup {key} |-> IF k \in DOMAIN x THEN x[k] ELSE 6]}"#,
+        cfg: "",
+        want: Want::Passes((15, 46, 3)),
+    },
+    under_a_view => Case {
+        body: r#"VARIABLES x, key
+Init == x = [f |-> 0] /\ key \in {"g", "f"}
+Next == UNCHANGED key /\ x' \in {[f |-> 1], [g |-> 0, h |-> 2], [x EXCEPT ![key] = 6]}
+V == <<x, key = "f">>
+Inv == x[CHOOSE k \in DOMAIN x : TRUE] < 6"#,
+        cfg: "VIEW V\nINVARIANT Inv",
+        want: Want::Violates("Inv", (4, 4, 2), &[r#"{"key":"\"f\"","x":"[f |-> 0]"}"#, r#"{"key":"\"f\"","x":"[f |-> 6]"}"#]),
+    },
+    under_symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLES x, key
+Init == x = [f |-> {}] /\ key \in {"g", "f"}
+Next == UNCHANGED key /\ x' \in {[f |-> p] : p \in P} \cup {[g |-> p, h |-> {p}] : p \in P} \cup {[x EXCEPT ![key] = p] : p \in P}
+S == Permutations(P)"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S",
+        want: Want::Passes((7, 33, 3)),
+    },
+}
+
+crate::support::case_tests! {
     /// TLC keeps a function, record set, function set or product over a non-set unbuilt, and fails only
     /// where something lists it, after it counted the successor. `DOMAIN` of such a function lists nothing.
     /// Where TLC then ends with a `RuntimeException` (exit 1), the answer is the evaluation error it holds

@@ -423,22 +423,24 @@ impl<'m> Ctx<'m> {
                 }
             }
             Rep::Variants(rows) => {
-                let CoreVal::Static(key) = k else {
-                    return self.l.no("a variant field chosen at run time");
-                };
+                let key = self.field_key(b, k)?;
                 let mut fields = Vec::with_capacity(rows.len());
                 for (tag, row) in rows.iter().enumerate() {
                     let Rep::Record(fs) = row else {
                         return bug("non-record variant");
                     };
-                    if let Some(i) = field_index(fs, key) {
-                        let here = (fv.clone().field(0)?)
-                            .eq(StagedVal::u32(super::super::rep::index(tag)?))?;
-                        let field = fv
-                            .clone()
-                            .field(super::super::rep::index(tag + 1)?)?
-                            .field(super::super::rep::index(i)?)?;
-                        fields.push((here, &fs[i].1, field));
+                    let here = b.share("alternative", variant_is(&fv, tag)?)?;
+                    let record = fv.clone().field(super::super::rep::index(tag + 1)?)?;
+                    for (i, (name, r)) in fs.iter().enumerate() {
+                        let here = match &key {
+                            FieldKey::Named(key) if *key == Some(name.as_str()) => here.clone(),
+                            FieldKey::Named(_) => continue,
+                            FieldKey::Ranked(key) => {
+                                (here.clone()).and(key.clone().eq(self.field_rank(name)?)?)?
+                            }
+                        };
+                        let field = record.clone().field(super::super::rep::index(i)?)?;
+                        fields.push((here, r, field));
                     }
                 }
                 self.one_of(b, fields, rep)
@@ -501,6 +503,71 @@ impl<'m> Ctx<'m> {
             Some(rank) => Ok(StagedVal::u32(super::super::rep::index(rank)?)),
             None => self.l.no("a record field without a string rank"),
         }
+    }
+
+    /// `key` as the key of a record
+    fn field_key<'k>(&self, b: &mut BlockBuilder<'_, '_>, key: &'k CoreVal) -> LR<FieldKey<'k>> {
+        Ok(match key {
+            CoreVal::Static(c) => FieldKey::Named(match c.node() {
+                Node::Str(s) => Some(s.as_str()),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => None,
+            }),
+            CoreVal::Dynamic(..) => {
+                let key = self.operand(key, &Rep::Atom(Kind::Str))?;
+                FieldKey::Ranked(b.share("key", key)?)
+            }
+        })
+    }
+
+    /// The record `old` of the fields `fs` with `value` at `key`, where `here` holds if given. A
+    /// key outside the domain names no field and leaves the record as it is
+    fn record_except<'r>(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        (fs, old, here): (&'r [(String, Rep)], StagedVal, Option<StagedVal>),
+        key: &FieldKey<'_>,
+        value: &CoreVal,
+        replacements: &mut HashMap<&'r Rep, StagedVal>,
+    ) -> LR<StagedVal> {
+        let mut parts = Vec::with_capacity(fs.len());
+        for (i, (name, r)) in fs.iter().enumerate() {
+            let old = old.clone().field(super::super::rep::index(i)?)?;
+            let hit = match key {
+                FieldKey::Named(key) if *key != Some(name.as_str()) => {
+                    parts.push(old);
+                    continue;
+                }
+                FieldKey::Named(_) => here.clone(),
+                FieldKey::Ranked(key) => {
+                    let hit = key.clone().eq(self.field_rank(name)?)?;
+                    Some(match &here {
+                        Some(here) => here.clone().and(hit)?,
+                        None => hit,
+                    })
+                }
+            };
+            // the sort of every field the key may name joined the new value's, so each form
+            // holds it
+            let new = match replacements.entry(r) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    let val = self.operand_in(b, value, r)?;
+                    slot.insert(b.share("replacement", val)?)
+                }
+            }
+            .clone();
+            parts.push(match hit {
+                Some(hit) => StagedVal::select(hit, new, old)?,
+                None => new,
+            });
+        }
+        Ok(StagedVal::tuple(parts))
     }
 
     pub(super) fn except(
@@ -622,45 +689,27 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(s.get())
             }
-            Rep::Variants(_) => self.l.no("EXCEPT on a variant record"),
-            Rep::Record(fs) => match key {
-                CoreVal::Static(c) => match field_index(fs, c) {
-                    Some(j) => {
-                        let v = self.operand_in(b, value, &fs[j].1)?;
-                        let parts = (0..fs.len())
-                            .map(|n| {
-                                if n == j {
-                                    Ok(v.clone())
-                                } else {
-                                    fv.clone().field(n as u32)
-                                }
-                            })
-                            .collect::<BuildResult<_>>()?;
-                        Ok(StagedVal::tuple(parts))
-                    }
-                    None => Ok(fv),
-                },
-                CoreVal::Dynamic(..) => {
-                    // a key outside the domain matches no field and leaves the record as it is
-                    let key = b.share("key", self.operand(key, &Rep::Atom(Kind::Str))?)?;
-                    let mut replacements = HashMap::new();
-                    let mut parts = Vec::with_capacity(fs.len());
-                    for (i, (name, r)) in fs.iter().enumerate() {
-                        let old = fv.clone().field(super::super::rep::index(i)?)?;
-                        // every field's sort joined the new value's, so each form holds it
-                        let v = match replacements.entry(r) {
-                            Entry::Occupied(slot) => slot.into_mut(),
-                            Entry::Vacant(slot) => {
-                                let val = self.operand_in(b, value, r)?;
-                                slot.insert(b.share("replacement", val)?)
-                            }
-                        };
-                        let hit = key.clone().eq(self.field_rank(name)?)?;
-                        parts.push(StagedVal::select(hit, v.clone(), old)?);
-                    }
-                    Ok(StagedVal::tuple(parts))
+            Rep::Variants(rows) => {
+                // the other alternatives hold zeros, which the update leaves as they are
+                let key = self.field_key(b, key)?;
+                let mut replacements = HashMap::new();
+                let mut parts = Vec::with_capacity(rows.len() + 1);
+                parts.push(fv.clone().field(0)?);
+                for (tag, row) in rows.iter().enumerate() {
+                    let Rep::Record(fs) = row else {
+                        return bug("non-record variant");
+                    };
+                    let here = b.share("alternative", variant_is(&fv, tag)?)?;
+                    let record = fv.clone().field(super::super::rep::index(tag + 1)?)?;
+                    let fields = (fs.as_slice(), record, Some(here));
+                    parts.push(self.record_except(b, fields, &key, value, &mut replacements)?);
                 }
-            },
+                Ok(StagedVal::tuple(parts))
+            }
+            Rep::Record(fs) => {
+                let key = self.field_key(b, key)?;
+                self.record_except(b, (fs, fv, None), &key, value, &mut HashMap::new())
+            }
             Rep::Handle
             | Rep::Bool
             | Rep::Int
@@ -741,6 +790,21 @@ impl Ctx<'_> {
         b.assign(out.place().field(0)?, total)?;
         Ok(out.get())
     }
+}
+
+/// What a record is read or updated at
+enum FieldKey<'k> {
+    /// The field of a name known here, none for a key that is no string
+    Named(Option<&'k str>),
+    /// A string by its rank, as a field's name has one
+    Ranked(StagedVal),
+}
+
+/// Whether the variant record `v` holds its alternative `tag`
+fn variant_is(v: &StagedVal, tag: usize) -> LR<StagedVal> {
+    Ok(v.clone()
+        .field(0)?
+        .eq(StagedVal::u32(super::super::rep::index(tag)?))?)
 }
 
 /// The position of the field a static string names among `fs`
