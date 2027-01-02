@@ -273,7 +273,10 @@ impl<'a> Infer<'a, '_> {
             free_slots(e, u32::from(params), &mut slots);
             for slot in slots {
                 let callee = match self.lookup(env, slot) {
-                    Some((Slot::Lazy(_), _)) => return true,
+                    Some((Slot::Lazy(x), _)) => {
+                        open.push((x.expr, x.env, false));
+                        continue;
+                    }
                     Some((Slot::Let(d), at)) => Callee::Let(d, at),
                     Some((Slot::Op(callee), _)) => callee,
                     Some((Slot::Shape(_), _)) | None => continue,
