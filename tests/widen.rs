@@ -291,53 +291,69 @@ Safe == Len(s) = 6
 
 #[test]
 fn forced_jit_keeps_widened_passing_counts() {
-    let cases: &[(&str, Option<&str>, &[&str], (u64, u64, u64))] = &[
-        (
-            "tests/specs/UnionRecordsBesideBitset.tla",
-            None,
-            &[],
-            (28, 81, 5),
-        ),
-        (
-            "tests/specs/UnionLiteralBesideBitset.tla",
-            None,
-            &[],
-            (8, 8, 3),
-        ),
-        ("tests/specs/IntShrinksSeq.tla", None, &[], (2, 3, 2)),
-        (
-            "tests/specs/IntShrinksSeq.tla",
-            None,
-            &["--seq-words", "4"],
-            (2, 3, 2),
-        ),
-        ("tests/specs/TraceOption.tla", None, &[], (41, 41, 41)),
-        (
-            "tests/specs/TraceOption.tla",
-            None,
-            &["--no-trace"],
-            (41, 41, 41),
-        ),
-        (
-            "specs/regress/TraceWideSeq.tla",
-            Some("specs/regress/TraceWideSeqAll.cfg"),
-            &[],
-            (2402, 2999, 6),
-        ),
+    struct PassCase<'a> {
+        spec: &'a str,
+        cfg: Option<&'a str>,
+        extra: &'a [&'a str],
+        totals: (u64, u64, u64),
+    }
+    let cases = [
+        PassCase {
+            spec: "tests/specs/UnionRecordsBesideBitset.tla",
+            cfg: None,
+            extra: &[],
+            totals: (28, 81, 5),
+        },
+        PassCase {
+            spec: "tests/specs/UnionLiteralBesideBitset.tla",
+            cfg: None,
+            extra: &[],
+            totals: (8, 8, 3),
+        },
+        PassCase {
+            spec: "tests/specs/IntShrinksSeq.tla",
+            cfg: None,
+            extra: &[],
+            totals: (2, 3, 2),
+        },
+        PassCase {
+            spec: "tests/specs/IntShrinksSeq.tla",
+            cfg: None,
+            extra: &["--seq-words", "4"],
+            totals: (2, 3, 2),
+        },
+        PassCase {
+            spec: "tests/specs/TraceOption.tla",
+            cfg: None,
+            extra: &[],
+            totals: (41, 41, 41),
+        },
+        PassCase {
+            spec: "tests/specs/TraceOption.tla",
+            cfg: None,
+            extra: &["--no-trace"],
+            totals: (41, 41, 41),
+        },
+        PassCase {
+            spec: "specs/regress/TraceWideSeq.tla",
+            cfg: Some("specs/regress/TraceWideSeqAll.cfg"),
+            extra: &[],
+            totals: (2402, 2999, 6),
+        },
     ];
-    for &(spec, cfg, extra, totals) in cases {
+    for case in cases {
         for backend in [AUTO_COLD, "interp", "jit"] {
-            let mut args = vec!["check", spec];
-            if let Some(cfg) = cfg {
+            let mut args = vec!["check", case.spec];
+            if let Some(cfg) = case.cfg {
                 args.push(cfg);
             }
             args.extend_from_slice(&["--cpu", "--json", "--cpu-backend", backend]);
-            args.extend_from_slice(extra);
+            args.extend_from_slice(case.extra);
             let out = run(&args);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
             assert_eq!(v["exit_code"], 0, "{args:?}: {v}");
-            assert_eq!(counts(&v), totals, "{args:?}: {v}");
+            assert_eq!(counts(&v), case.totals, "{args:?}: {v}");
             assert!(
                 v["trace"].is_null() && v["error"].is_null(),
                 "{args:?}: {v}"
