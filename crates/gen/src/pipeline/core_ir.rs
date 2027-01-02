@@ -260,7 +260,8 @@ impl FoldPlan {
     }
 }
 
-/// A value fold visits a domain or repeats the body for each copy of one bag key
+/// A value fold visits a domain, or repeats the body for each copy of one bag key or while its
+/// accumulator says so
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FoldSource {
     /// The members in the order of a proven listing
@@ -270,6 +271,9 @@ pub enum FoldSource {
         count: CoreVal,
         invalid: FaultSiteId,
     },
+    /// Again while the accumulator, a tuple, holds `TRUE` at its first position, but no more
+    /// than `most` times
+    While { most: u32 },
 }
 
 /// Ordered statements and the one way they end

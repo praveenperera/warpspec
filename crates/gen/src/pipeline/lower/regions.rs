@@ -478,6 +478,7 @@ impl Names<'_> {
                                 self.val(count);
                                 self.site(invalid);
                             }
+                            FoldSource::While { .. } => {}
                         }
                     }
                     FoldPlan::Entries { at, .. } => {

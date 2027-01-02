@@ -1,13 +1,14 @@
 //! Recursive calls that nest deeper than the compiler unfolds
 //!
-//! Each call unfolded nests the compiler's own, so only [`MAX_UNFOLD`] of them may. Two rules
-//! make a deeper recursion shallow, and neither lets one more call nest:
+//! Each call unfolded nests the compiler's own, so only [`MAX_UNFOLD`] of them may. Three rules
+//! make a deeper recursion shallow, and none lets one more call nest:
 //!
 //! - A call whose arguments are all known is evaluated in stages. Where it nests too deep, one
 //!   of the calls it leads to is evaluated first, from the point the outer one starts at, and
 //!   the outer one then ends where it reaches that value.
 //! - A call whose shrinking argument is known only at run time and bounds no depth that may be
 //!   unfolded, but has few values, is compiled once for each of them, with that value known.
+//! - A call whose calls are all tail calls runs as a loop over its arguments (`tail.rs`).
 
 use std::collections::HashMap;
 
@@ -22,7 +23,7 @@ use super::env::{Bound, Env, FrameId};
 use super::sites::Raising;
 use super::value::Demand;
 use super::{Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool};
-use crate::pipeline::analysis::{ProvenShape, RecursionPlan};
+use crate::pipeline::analysis::{ProvenShape, RecursionPlan, TailCalls};
 use crate::pipeline::core_ir::{CoreVal, EffectPhase, FaultSite};
 use crate::pipeline::types::TrapReason;
 
@@ -41,6 +42,8 @@ pub(super) struct Call<'a> {
     /// Whether nothing but the arguments decides what it gives: the body reads no variable and
     /// has no effects
     pub constant: bool,
+    /// Whether it defines an operator, not a function
+    pub operator: bool,
 }
 
 /// The known values without parts that calls of definitions which read no variable gave, by
@@ -133,25 +136,49 @@ impl<'a> Spec<'a> {
             return self.call_body(call, st, d);
         }
         let context = self.context(st);
-        if let Some(stages) = &self.stages {
-            if stages.context == context
-                && let Some(known) = self.known_call(call, st, d)?
-            {
-                return self.staged(known, st);
-            }
-            return self.call_body(call, st, d);
+        if let Some(stages) = &self.stages
+            && stages.context == context
+            && let Some(known) = self.known_call(call, st, d)?
+        {
+            return self.staged(known, st);
         }
         if self.unfolding(call.body.id()) {
             return self.call_body(call, st, d);
         }
-        if let Some((param, values)) = self.split(call, st)? {
+        if let Some(tail) = self.loops(call, st, d)?
+            && let Some(value) = self.tail_call(call, tail, st, d)?
+        {
+            return Ok(value);
+        }
+        if self.stages.is_none()
+            && let Some((param, values)) = self.split(call, st)?
+        {
             return self.case_of(call, param, &values, st, d);
+        }
+        self.outermost(call, st, d)
+    }
+
+    /// The calls of `call` a loop may run. What known arguments alone decide is found when the
+    /// model is compiled, and so is that it has no end
+    fn loops(&mut self, call: &Call<'a>, st: &St, d: Demand) -> R<Option<TailCalls>> {
+        let effects = self.facts.effects.at(call.body.id()).any();
+        let Some(tail) = call.plan.loops().filter(|_| call.operator && !effects) else {
+            return Ok(None);
+        };
+        let decided = call.constant && self.known_call(call, st, d)?.is_some();
+        Ok((!decided).then_some(tail))
+    }
+
+    /// The value of `call`, which no call of the same body is around, unfolded
+    pub(super) fn outermost(&mut self, call: &Call<'a>, st: &St, d: Demand) -> R<Evaluated> {
+        if self.stages.is_some() {
+            return self.call_body(call, st, d);
         }
         let Some(first) = self.known_call(call, st, d)? else {
             return self.call_body(call, st, d);
         };
         self.stages = Some(Stages {
-            context,
+            context: self.context(st),
             late: MAX_UNFOLD - MAX_UNFOLD.saturating_sub(self.depth) / 8,
             next: None,
             past: false,
@@ -187,36 +214,48 @@ impl<'a> Spec<'a> {
     /// nested too deep is taken back once the next can get further
     fn in_stages(&mut self, first: Known<'a>, st: &St) -> R<Evaluated> {
         loop {
-            let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
-            let mark = self.mark();
-            self.open();
-            let value = self.known_body(&first, st);
-            let deeper = self
-                .deeper()
-                .filter(|_| matches!(value, Err(Halt::Decline(_))));
-            if let Some(next) = deeper
-                // a frame without an identity has no call that is seen to be another
-                && next.same(&next)
-                && !next.same(&first)
-                && self.settle(next, st)?
-            {
-                self.names.truncate(names);
-                self.levels.truncate(levels);
-                self.entries = entries;
-                self.forget(mark);
-                continue;
+            let mut settled = Ok(false);
+            let value = self.attempt(
+                |s| s.known_body(&first, st),
+                |s, value| {
+                    let (past, next) = s.deeper();
+                    if let Some(next) = next
+                        && matches!(value, Err(Halt::Decline(_)))
+                        // a frame without an identity has no call that is seen to be another
+                        && next.same(&next)
+                        && !next.same(&first)
+                    {
+                        settled = s.settle(next, st);
+                    }
+                    let again = matches!(settled, Ok(true) | Err(_));
+                    if past && !again {
+                        s.has_no_end();
+                    }
+                    again
+                },
+            );
+            match value {
+                Some(value) => return value,
+                None => settled.map(|_| ())?,
             }
-            self.merge_scope();
-            self.keep(mark);
-            return value;
         }
     }
 
-    /// The call to evaluate first, where the walk just made nested too deep
-    fn deeper(&mut self) -> Option<Known<'a>> {
-        let stages = self.stages.as_mut()?;
+    /// Whether the walk just made nested too deep, and the call to evaluate first if so
+    fn deeper(&mut self) -> (bool, Option<Known<'a>>) {
+        let Some(stages) = self.stages.as_mut() else {
+            return (false, None);
+        };
         let next = stages.next.take();
-        std::mem::take(&mut stages.past).then_some(next).flatten()
+        let past = std::mem::take(&mut stages.past);
+        (past, next.filter(|_| past))
+    }
+
+    /// Notes that nothing known ends a recursion unfolded here
+    pub(super) fn has_no_end(&mut self) {
+        if let Some(unfolded) = &mut self.unfolded {
+            unfolded.open = true;
+        }
     }
 
     /// Evaluates `call`, and first the calls it leads to where it nests too deep as well.
@@ -245,7 +284,7 @@ impl<'a> Spec<'a> {
                 Ok(given?.filter(|_| reads.is_empty()))
             });
             self.entries = entries;
-            let deeper = self.deeper();
+            let (_, deeper) = self.deeper();
             match given {
                 Ok(Some(given)) => {
                     let stages = self.stages.as_mut().expect("a recursion in stages");
@@ -301,6 +340,7 @@ impl<'a> Spec<'a> {
             body: call.body,
             env,
             constant: call.constant,
+            operator: true,
         };
         if !call.constant {
             return self.call_body(&at, st, call.demand);
@@ -403,8 +443,8 @@ impl<'a> Spec<'a> {
         let found = self.trial(|s| {
             let first = s.b.sites().len();
             let v = s.value(scoped.expr, &scoped.env, st)?;
-            let raises = (s.b.sites()[first..].iter()).any(|site| !s.overflows.contains(&site.id));
-            Ok((!raises).then(|| s.shape(&v)))
+            let total = s.only_overflows(first);
+            Ok(total.then(|| s.shape(&v)))
         });
         match found {
             Err(Halt::Halted(h)) => Err(Halt::Halted(h)),

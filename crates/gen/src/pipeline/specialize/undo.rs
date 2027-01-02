@@ -83,6 +83,28 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Runs `f` on the current path, and takes back what it did where `undo` says so
+    pub(super) fn attempt<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<T>,
+        undo: impl FnOnce(&mut Self, &R<T>) -> bool,
+    ) -> Option<R<T>> {
+        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
+        let mark = self.mark();
+        self.open();
+        let value = f(self);
+        if undo(self, &value) {
+            self.names.truncate(names);
+            self.levels.truncate(levels);
+            self.entries = entries;
+            self.forget(mark);
+            return None;
+        }
+        self.merge_scope();
+        self.keep(mark);
+        Some(value)
+    }
+
     /// Keep a shared Init body only if it can run for every member. Charge the
     /// selected code to the model and never refund the separate trial allowance
     pub(super) fn init_trial<T>(

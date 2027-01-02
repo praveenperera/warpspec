@@ -180,6 +180,7 @@ pub(crate) trait Visit<'a> {
                             self.read(count);
                             self.fault();
                         }
+                        FoldSource::While { .. } => {}
                     }
                     self.block(body);
                 }

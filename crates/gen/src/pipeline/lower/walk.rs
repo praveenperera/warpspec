@@ -561,6 +561,17 @@ impl<'m> Ctx<'m> {
                         })
                     })
                 }
+                FoldSource::While { most } => {
+                    let rounds = b.let_val("rounds", u64v(0))?;
+                    let under = rounds.get().lt(u64v(u64::from(*most)))?;
+                    let again = local.get().field(0)?.and(under)?;
+                    carry(|k| {
+                        b.while_loop(again, |b| {
+                            b.assign_local(&rounds, rounds.get().wrapping_add(u64v(1))?)?;
+                            k.hold(self.fold_step(b, body, &local, &rep))
+                        })
+                    })
+                }
             },
             FoldPlan::Entries { .. } => bug("entries lowered as an accumulator"),
         }

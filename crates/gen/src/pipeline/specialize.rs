@@ -51,6 +51,7 @@ mod sites;
 pub(crate) mod sorts;
 mod steps;
 mod stored;
+mod tail;
 mod undo;
 mod value;
 mod varying;
@@ -351,6 +352,8 @@ pub(crate) struct Spec<'a> {
     calls: deep::Calls,
     /// The stages of the recursion on known arguments around the current point
     stages: Option<deep::Stages<'a>>,
+    /// The innermost recursion being unfolded that a loop may run instead
+    unfolded: Option<tail::Unfolded>,
     entries: entries::LazyListings,
     /// The effects the target grants, from the input's request
     effects: EffectGrant,
@@ -461,6 +464,7 @@ impl<'a> Spec<'a> {
             levels: Vec::new(),
             calls: deep::Calls::new(),
             stages: None,
+            unfolded: None,
             entries: entries::LazyListings::default(),
             guards: 0,
             order: OperandOrder::OnDemand,

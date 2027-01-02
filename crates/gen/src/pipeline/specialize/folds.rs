@@ -176,7 +176,7 @@ impl<'a> Spec<'a> {
     }
 }
 
-fn is_scalar(v: &CoreVal) -> bool {
+pub(super) fn is_scalar(v: &CoreVal) -> bool {
     match v {
         CoreVal::Static(v) => match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,

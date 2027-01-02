@@ -27,8 +27,13 @@ pub(crate) enum RecursionPlan {
     Loop(LoopShape),
     /// No argument is seen to shrink. A definition evaluated twice on the same arguments
     /// never ends, so the values they may have bound its levels. Bit `i` of `kept` says that
-    /// every call passes the argument `i` on as it is. A `chain` is as for [`Self::Shrinking`]
-    General { kept: u64, chain: bool },
+    /// every call passes the argument `i` on as it is. A `chain` is as for [`Self::Shrinking`].
+    /// `tail` is there where every call is the last thing its caller does and calls the same body
+    General {
+        kept: u64,
+        chain: bool,
+        tail: Option<TailCalls>,
+    },
 }
 
 /// How an argument shrinks
@@ -47,13 +52,24 @@ pub(crate) enum Shrink {
 pub(crate) struct LoopShape {
     pub param: usize,
     pub by: Shrink,
+    pub tail: TailCalls,
+}
+
+/// Calls a loop over the arguments can run
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TailCalls {
+    /// As in [`RecursionPlan::General`]
+    pub kept: u64,
+    /// Whether the body holds one call, so that unfolding it writes one body at each level. One
+    /// that calls itself on two paths doubles them
+    pub once: bool,
 }
 
 impl RecursionPlan {
     /// The argument every call shrinks, where there is one
     pub fn measure(self) -> Option<(usize, Shrink)> {
         match self {
-            Self::Shrinking { param, by, .. } | Self::Loop(LoopShape { param, by }) => {
+            Self::Shrinking { param, by, .. } | Self::Loop(LoopShape { param, by, .. }) => {
                 Some((param, by))
             }
             Self::General { .. } => None,
@@ -68,9 +84,19 @@ impl RecursionPlan {
         }
     }
 
+    /// The calls, where a loop over the arguments can run them
+    pub fn loops(self) -> Option<TailCalls> {
+        match self {
+            Self::Loop(LoopShape { tail, .. }) => Some(tail),
+            Self::General { tail, .. } => tail,
+            Self::Shrinking { .. } => None,
+        }
+    }
+
     const UNKNOWN: Self = Self::General {
         kept: 0,
         chain: false,
+        tail: None,
     };
 }
 
@@ -469,23 +495,29 @@ fn classify(group: &[Member]) -> RecursionPlan {
     let params = group.iter().map(|m| m.params).min().unwrap_or(0);
     let mut calls = Calls::new(&names, params, 1);
     let mut chain = true;
+    let mut once = true;
     for m in group {
         calls.visit(m.body, true);
         chain &= Calls::new(&names, params, 1).on_a_path(m.body) <= 1;
+        once &= Calls::new(&names, params, 1).written(m.body) <= 1;
     }
     let Some(shrinks) = &calls.shrinks else {
         return RecursionPlan::UNKNOWN;
     };
+    // a loop runs the one body again
+    let tail = (calls.tail && group.len() == 1).then_some(TailCalls {
+        kept: calls.kept,
+        once,
+    });
     let measure = shrinks.iter().enumerate();
-    match measure.filter_map(|(i, s)| Some((i, (*s)?))).next() {
-        // a loop runs the one body again
-        Some((param, by)) if calls.tail && group.len() == 1 => {
-            RecursionPlan::Loop(LoopShape { param, by })
-        }
-        Some((param, by)) => RecursionPlan::Shrinking { param, by, chain },
-        None => RecursionPlan::General {
+    let measure = measure.filter_map(|(i, s)| Some((i, (*s)?))).next();
+    match (measure, tail) {
+        (Some((param, by)), Some(tail)) => RecursionPlan::Loop(LoopShape { param, by, tail }),
+        (Some((param, by)), None) => RecursionPlan::Shrinking { param, by, chain },
+        (None, tail) => RecursionPlan::General {
             kept: calls.kept,
             chain,
+            tail,
         },
     }
 }
@@ -657,6 +689,33 @@ impl<'c, 'p> Calls<'c, 'p> {
         let depth = self.frames.len();
         self.frames.resize(depth + frames, None);
         let calls = self.on_a_path(e);
+        self.frames.truncate(depth);
+        calls
+    }
+
+    /// How many calls of the group stand in `e`, each of them a tail call. One in a binder's
+    /// body is none, and is not looked for
+    fn written(&mut self, e: &'p Expr) -> usize {
+        let here = usize::from(self.call(e).is_some());
+        let mut calls = here;
+        match &e.kind {
+            ExprKind::Let(g, body) => {
+                self.frames.push(Some(g));
+                calls += self.written(body);
+                for d in &g.defs {
+                    calls += self.written_within(usize::from(!d.params.is_empty()), &d.body);
+                }
+                self.frames.pop();
+            }
+            _ => e.each_child(&mut |c| calls += self.written(c)),
+        }
+        calls
+    }
+
+    fn written_within(&mut self, frames: usize, e: &'p Expr) -> usize {
+        let depth = self.frames.len();
+        self.frames.resize(depth + frames, None);
+        let calls = self.written(e);
         self.frames.truncate(depth);
         calls
     }

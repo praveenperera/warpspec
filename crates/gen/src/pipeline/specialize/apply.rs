@@ -451,6 +451,7 @@ impl<'a> Spec<'a> {
                     body,
                     env,
                     constant,
+                    operator: false,
                 };
                 self.recursive_value(&call, st, d)
             }
@@ -519,7 +520,13 @@ impl<'a> Spec<'a> {
         if !counts_on && let Some(Some(left)) = outer.map(|l| l.left) {
             return match left.checked_sub(1) {
                 Some(left) => Ok(Level::entered(id, Some(left))),
-                None => deep("a call past the levels a stored form bounds"),
+                None => {
+                    // the values of the first call alone may not be all
+                    if matches!(plan, RecursionPlan::General { .. }) {
+                        self.has_no_end();
+                    }
+                    deep("a call past the levels a stored form bounds")
+                }
             };
         }
         let slots = env.as_ref().map(|f| f.slots.clone()).unwrap_or_default();
@@ -530,23 +537,61 @@ impl<'a> Spec<'a> {
                 return self.repeated(plan, kept, id, slots, st);
             }
         };
+        if self.unfolds_many(id) {
+            let mut all_known = true;
+            for slot in &slots {
+                let now = self.argument(slot.clone(), plan, st)?;
+                all_known &= matches!(now, Argument::Known(_) | Argument::Stops);
+            }
+            if !all_known {
+                self.has_no_end();
+                return deep("a call a loop may run");
+            }
+        }
         let left = match slots.into_iter().nth(param) {
             None => None,
             Some(slot) => match self.argument(slot, plan, st)? {
                 Argument::Known(_) | Argument::Stops => None,
-                Argument::Bounded(n) if n < MAX_UNFOLD => Some(n),
+                Argument::Bounded(n) if n < MAX_UNFOLD && !self.rather_loops(id, n) => Some(n),
                 Argument::Bounded(_) | Argument::Among(_) | Argument::Open => {
                     // the body may end or fail before it calls itself
-                    (!self.unfolds_open(plan)).then_some(0)
+                    (!self.unfolds_open(plan, id)).then_some(0)
                 }
             },
         };
         Ok(Level::entered(id, left))
     }
 
+    /// Whether a loop is tried for the calls of `id` before they are unfolded `levels` deep.
+    /// Unfolded, each raises its own errors, so only a body that doubles at each level is not
+    fn rather_loops(&self, id: ExprId, levels: u32) -> bool {
+        let tried = self.unfolded.as_ref().filter(|u| u.body == id);
+        tried.is_some_and(|u| levels >= if u.once { MAX_UNFOLD } else { 7 })
+    }
+
+    /// Counts a call of the body `id`, and says whether so many were unfolded that a loop is
+    /// tried: what is known at compile time does not end them soon
+    fn unfolds_many(&mut self, id: ExprId) -> bool {
+        match &mut self.unfolded {
+            Some(u) if u.body == id => {
+                u.calls += 1;
+                let many = match u.once {
+                    true => MAX_UNFOLD,
+                    false => 64,
+                };
+                u.calls > many
+            }
+            Some(_) | None => false,
+        }
+    }
+
     /// Whether a recursion whose arguments bound no depth is unfolded as deep as any may be,
     /// where a run that goes on stops without an answer. Each level of a chain adds the same
-    fn unfolds_open(&mut self, plan: RecursionPlan) -> bool {
+    fn unfolds_open(&mut self, plan: RecursionPlan, id: ExprId) -> bool {
+        if self.unfolded.as_ref().is_some_and(|u| u.body == id) {
+            self.has_no_end();
+            return false;
+        }
         let open = plan.is_chain() && self.written != Written::Shallow;
         self.deepens |= open;
         open
@@ -577,13 +622,16 @@ impl<'a> Spec<'a> {
         let settled = usize::try_from(calls).is_ok_and(|calls| calls > slots.len());
         // an argument known at compile time may still end it
         let mut known = false;
+        let mut all_known = true;
         let mut bounded = true;
         // whether the values counted so far may not be all
         let mut grows = false;
         let mut seen = Vec::with_capacity(slots.len());
         for (i, slot) in slots.into_iter().enumerate() {
             let before = (outer.iter()).find_map(|(_, _, seen)| seen.get(i).copied().flatten());
-            let now = match self.argument(slot, plan, st)? {
+            let now = self.argument(slot, plan, st)?;
+            all_known &= matches!(now, Argument::Known(_) | Argument::Stops);
+            let now = match now {
                 Argument::Known(x) => {
                     known = true;
                     Some(x)
@@ -617,7 +665,13 @@ impl<'a> Spec<'a> {
         let most = (seen.iter().flatten())
             .try_fold(1u64, |n, x| n.checked_mul(self.shapes.count(*x)?))
             .filter(|n| bounded && *n < u64::from(MAX_UNFOLD));
-        match most.and_then(|n| u32::try_from(n).ok()) {
+        let most = most.and_then(|n| u32::try_from(n).ok());
+        let many = !all_known && self.unfolds_many(id);
+        if many || !known && self.rather_loops(id, most.unwrap_or(MAX_UNFOLD)) {
+            self.has_no_end();
+            return deep("a call a loop may run");
+        }
+        match most {
             // not counted on, so the calls that reach a value the first has not are allowed for
             Some(n) if n > 1 && self.written == Written::Shallow => Ok(Level::entered(id, Some(n))),
             Some(n) if counted || n > 1 => match n.checked_sub(calls + 1) {
@@ -628,11 +682,11 @@ impl<'a> Spec<'a> {
                     seen,
                 }),
                 // counted again from the values of this call
-                None if grows && self.unfolds_open(plan) => Ok(Level::entered(id, None)),
+                None if grows && self.unfolds_open(plan, id) => Ok(Level::entered(id, None)),
                 None => deep("a call past as many as its arguments have values"),
             },
             Some(_) | None if outer.is_none() || known => Ok(Level::entered(id, None)),
-            Some(_) | None if self.unfolds_open(plan) => Ok(Level::entered(id, None)),
+            Some(_) | None if self.unfolds_open(plan, id) => Ok(Level::entered(id, None)),
             Some(_) | None => deep("a call whose arguments are all known only at run time"),
         }
     }

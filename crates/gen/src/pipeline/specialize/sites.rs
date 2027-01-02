@@ -167,6 +167,14 @@ impl<'a> Spec<'a> {
         self.admitted(admission)
     }
 
+    /// Whether the code written since the site `first` can only stop, and that only at an
+    /// integer past its range
+    pub(super) fn only_overflows(&self, first: usize) -> bool {
+        self.b.sites()[first..].iter().all(|site| {
+            matches!(site.cause, SiteCause::Trap { .. }) && self.overflows.contains(&site.id)
+        })
+    }
+
     /// Runs `f` with its errors reported as `raising` says
     pub(super) fn raising<T>(&mut self, raising: Raising, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.raising, raising);

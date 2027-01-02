@@ -484,8 +484,9 @@ impl<'a> Spec<'a> {
         f: impl FnOnce(&mut Self) -> R<T>,
     ) -> R<T> {
         if self.depth >= MAX_UNFOLD {
-            if let Some(stages) = &mut self.stages {
-                stages.nests_too_deep();
+            match &mut self.stages {
+                Some(stages) => stages.nests_too_deep(),
+                None => self.has_no_end(),
             }
             return Err(Halt::from(DeclineReason::UnboundedRecursion {
                 scc: Vec::new(),
@@ -592,6 +593,7 @@ impl<'a> Spec<'a> {
                     body,
                     env,
                     constant,
+                    operator: true,
                 };
                 self.recursive_value(&call, st, d)
             }

@@ -382,9 +382,92 @@ Next == x < {most} /\ x' = x + 1 /\ s' = <<Bits(x), Gcd(x, 360)>>"
         stepped(
             "Past",
             r"RECURSIVE Up(_, _)
-Up(n, k) == IF n >= k THEN n ELSE Up(n + 1, k)",
+Up(n, k) == IF n >= k THEN 0 ELSE 1 + Up(n + 1, k)",
             "Up(0, IF x < 5 THEN x ELSE 1000)",
         )
         .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::RecursionDepth));
+    });
+}
+
+/// Calls that are the last thing their caller does run as a loop, however many a run makes
+#[test]
+fn tail_calls_without_a_bound_run_as_a_loop() {
+    on_checker_stack(|| {
+        stepped(
+            "Far",
+            r"RECURSIVE Up(_, _)
+Up(n, k) == IF n >= k THEN n ELSE Up(n + 1, k)",
+            "Up(0, IF x < 5 THEN x ELSE 1000)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        // one of a LET, that reads what is around it
+        stepped(
+            "Inner",
+            r"G(k) == LET RECURSIVE H(_, _)
+            H(n, a) == IF n = 0 THEN a + k ELSE H(n - 1, a + 1)
+        IN H(700 + k, 2)",
+            "(G(x) + G(1)) % 100",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        // the state decides where it ends, not the arguments
+        stepped(
+            "Until",
+            r"RECURSIVE Up(_)
+Up(n) == IF n >= 300 * x THEN n ELSE Up(n + 1)",
+            r"Up(0) \div 300",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        // Booleans and strings are carried, and a CASE decides
+        stepped(
+            "Kinds",
+            r#"RECURSIVE Walk(_, _, _)
+Walk(n, odd, name) ==
+  LET m == n - 1 IN
+  CASE n = 0 -> <<odd, name>>
+    [] n > 0 /\ odd -> Walk(m, FALSE, IF name = "a" THEN "b" ELSE "a")
+    [] OTHER -> Walk(m, TRUE, name)"#,
+            r#"Walk(300 + 7 * x, x % 2 = 0, "a")"#,
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// A body that calls itself on two paths doubles when it is unfolded, and an argument known at
+/// compile time that ends none of its calls, or only the last of many, does not change that
+#[test]
+fn a_loop_runs_calls_on_two_paths() {
+    on_checker_stack(|| {
+        stepped(
+            "Steps",
+            r"RECURSIVE Steps(_, _), Two(_, _)
+Steps(n, c) == IF n <= 1 THEN c
+               ELSE IF n % 2 = 0 THEN Steps(n \div 2, c + 1) ELSE Steps(3 * n + 1, c + 1)
+Two(n, a) == IF n = 0 THEN a
+             ELSE IF a % 2 = 0 THEN Two(n - 1, a \div 2) ELSE Two(n - 1, 3 * a + 1)",
+            "(Steps(x + 1, 0) + Two(40, x + 1)) % 100",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// An error is raised by the call TLC raises it in, and an argument that fails where no call
+/// reads it raises none. The loop evaluates every argument, so it carries no such one
+#[test]
+fn a_loop_raises_what_its_calls_raise() {
+    on_checker_stack(|| {
+        stepped(
+            "Fails",
+            r"RECURSIVE Down(_, _)
+Down(n, k) == IF 10 \div (n - k) = 77 THEN 1 ELSE Down(n - 1, k)",
+            "IF x < 3 THEN x ELSE Down(x + 500, 1)",
+        )
+        .compiles(End::NextError, (4, 4, 4));
+        stepped(
+            "Unread",
+            r"RECURSIVE Lazy(_, _)
+Lazy(n, a) == IF n = 0 THEN 5 ELSE Lazy(n - 1, 1 \div (n - 1))",
+            "Lazy(x % 4, 3)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
     });
 }

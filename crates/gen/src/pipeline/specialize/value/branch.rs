@@ -49,12 +49,20 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<Evaluated> {
+        self.if_by(c, [a, b], env, st, &|s, arm| s.evaluated(arm, env, st, d))
+    }
+
+    /// `IF c THEN a ELSE b`, where `f` gives the value of the arm it takes
+    pub(in crate::pipeline::specialize) fn if_by(
+        &mut self,
+        c: &'a Expr,
+        [a, b]: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+        f: &dyn Fn(&mut Self, &'a Expr) -> R<Evaluated>,
+    ) -> R<Evaluated> {
         let c = self.truth(c, env, st, "an IF condition")?;
-        self.conditional_value(
-            c,
-            |s| s.evaluated(a, env, st, d),
-            |s| s.evaluated(b, env, st, d),
-        )
+        self.conditional_value(c, |s| f(s, a), |s| f(s, b))
     }
 
     pub(super) fn implies(
@@ -390,9 +398,24 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         d: Demand,
     ) -> R<Evaluated> {
+        self.case_by(arms, other, env, st, e, &|s, arm| {
+            s.evaluated(arm, env, st, d)
+        })
+    }
+
+    /// The `CASE` `e`, where `f` gives the value of the arm it takes
+    pub(in crate::pipeline::specialize) fn case_by(
+        &mut self,
+        arms: &'a [(Expr, Expr)],
+        other: Option<&'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+        e: &'a Expr,
+        f: &dyn Fn(&mut Self, &'a Expr) -> R<Evaluated>,
+    ) -> R<Evaluated> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
-                Some(o) => self.evaluated(o, env, st, d),
+                Some(o) => f(self, o),
                 None => self.fail(
                     FaultCause::EvalError,
                     "Attempted to evaluate a CASE with no conditions true".into(),
@@ -401,11 +424,7 @@ impl<'a> Spec<'a> {
             };
         };
         let c = self.truth(p, env, st, "a CASE guard")?;
-        self.conditional_value(
-            c,
-            |s| s.evaluated(x, env, st, d),
-            |s| s.case(rest, other, env, st, e, d),
-        )
+        self.conditional_value(c, |s| f(s, x), |s| s.case_by(rest, other, env, st, e, f))
     }
 }
 

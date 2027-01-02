@@ -20,6 +20,15 @@ use crate::pipeline::types::DeclineReason;
 /// Most times the body of a fold is specialized to settle what its accumulator holds
 const FOLD_ROUNDS: usize = 8;
 
+/// The rounds before an accumulator that still grows is bounded only by its register
+fn exact_rounds(source: &FoldSource) -> usize {
+    match source {
+        FoldSource::Members(_) | FoldSource::Copies { .. } => FOLD_ROUNDS - 2,
+        // what a count first reaches once it is open, such as its end, grows others after it
+        FoldSource::While { .. } => 2,
+    }
+}
+
 /// A resolved binary operator with its lexical frame, not the caller's
 struct FoldBody<'a> {
     method: FoldMethod,
@@ -362,7 +371,7 @@ impl<'a> Spec<'a> {
     /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
     /// accumulators, and on ones that may repeat more entries, until it gives back no more than
     /// it took
-    fn fold_steps(
+    pub(in crate::pipeline::specialize) fn fold_steps(
         &mut self,
         seed: Evaluated,
         source: FoldSource,
@@ -420,8 +429,7 @@ impl<'a> Spec<'a> {
                 continue;
             }
             held.sort = wider;
-            // an accumulator that keeps growing is bounded only by its register
-            held.shape = match round + 2 < FOLD_ROUNDS {
+            held.shape = match round < exact_rounds(&source) {
                 true => joined,
                 false => self.shapes.widen(held.shape, joined, &[]),
             };

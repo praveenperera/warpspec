@@ -756,6 +756,17 @@ impl Verifier<'_> {
                                         }
                                         v.site(*invalid, r)?;
                                     }
+                                    FoldSource::While { .. } => {
+                                        let holds = matches!(
+                                            sort,
+                                            Sort::Tuple(parts) if parts.first() == Some(&Sort::Bool)
+                                        );
+                                        if !holds {
+                                            return Err(CoreVerifyError::Plan(
+                                                "a loop without its test".into(),
+                                            ));
+                                        }
+                                    }
                                 }
                                 // only the body can read the current value before the fold
                                 // defines the final result in the enclosing scope

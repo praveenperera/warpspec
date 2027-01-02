@@ -45,7 +45,9 @@ pub(crate) use self::forms::{
     lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };
 pub use self::infer::BoundProof;
-pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
+pub(crate) use self::recursion::{
+    LoopShape, RecursionPlan, RecursionPlans, Shrink, TailCalls, kept_domain,
+};
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};
