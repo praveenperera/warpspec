@@ -430,6 +430,64 @@ fn a_search_that_leaves_its_encoding_drops_its_lines() {
     assert_eq!(v["prints"], value!([]), "{v}");
 }
 
+/// TLC writes a record under `ToString` in the order it holds it, which an earlier comparison may
+/// have changed, a set as `1..2` where it holds an interval, and a large powerset as an
+/// expression. A compiled search keeps none of that, so it declines what the spec does not show.
+/// `specs/effects/PrintHeldText` has the forms it prints. TLC 2026.12.27 prints these lines
+#[test]
+fn text_that_depends_on_how_tlc_holds_a_value_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let record = "ToString of a record that TLC may hold, and write, as it was built";
+    let interval = "a print of a set that TLC may hold, and print, as an interval";
+    let large = "a print of a set so large that TLC may write it as an expression";
+    for (name, shown, lines, why) in [
+        (
+            "Named",
+            "ToString(LET v == [b |-> x, a |-> 1] IN v)",
+            [r#""[b |-> 0, a |-> 1]""#, r#""[b |-> 1, a |-> 1]""#],
+            record,
+        ),
+        (
+            "Compared",
+            "ToString(LET v == [b |-> x, a |-> 1] IN IF v = r THEN v ELSE v)",
+            [r#""[a |-> 1, b |-> 0]""#, r#""[a |-> 1, b |-> 1]""#],
+            record,
+        ),
+        ("Domain", "DOMAIN <<x, 1>>", ["1..2"; 2], interval),
+        ("EmptyUnion", "{} \\cup (1..2)", ["1..2"; 2], interval),
+        (
+            "Powerset",
+            "SUBSET {1, 2, 3, 4, 5, 6, 7}",
+            ["SUBSET {1, 2, 3, 4, 5, 6, 7}"; 2],
+            large,
+        ),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nNames == [a |-> 0, b |-> 0]\n\
+                 VARIABLES x, r\nInit == x = 0 /\\ r = [b |-> 1, a |-> 2]\n\
+                 Next == x < 2 /\\ x' = x + 1 /\\ r' = r /\\ PrintT({shown})\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = report(&mut tier0(&arguments(&files, &["--cpu-backend", backend])));
+            Answer::new(0, (3, 3, 3))
+                .prints(&lines)
+                .assert(&format!("{name} {backend}"), code, &v);
+        }
+        let (code, v) = report(&mut warpspec(&arguments(&files, &["--cpu-backend", "jit"])));
+        assert_eq!(code, Some(1), "{name}: {v}");
+        assert_eq!(v["result"], "stopped", "{name}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(why), "{name}: {v}");
+        assert_eq!(v["prints"], value!([]), "{name}: {v}");
+    }
+}
+
 /// A check stopped by a signal without a checkpoint gives no part of an answer
 #[cfg(unix)]
 #[test]
