@@ -933,6 +933,27 @@ host's unit tests and its chaos and forced-spill suites, whose host runs are ins
 too; `--threads` (default `1,4,8`) keeps the instrumented chaos matrix small. It needs a
 nightly toolchain with `rust-src` and says how to install whichever is missing.
 
+`cargo xtask verify gpu --bin WARPSPEC --out DIR` runs the CUDA kernels of a built WarpSpec
+under compute-sanitizer's `memcheck`, `racecheck` and `synccheck`. `specs/gpu/sanitizer.toml`
+names small models for the search, symmetry, trace, simulation and liveness kernels, and each
+runs with direct PTX and with NVRTC. A run passes only if the GPU gave the listed answer and the
+tool's summary counts nothing. A tool that printed no summary fails the run. So that a blind tool
+cannot pass, kernels with a planted out-of-bounds write, shared-memory race and bad warp barrier
+run first and must be reported, and a program without CUDA must not count as clean.
+
+`racecheck` looks only at shared memory and `synccheck` only at barriers. The command disassembles
+the kernels each `memcheck` run cached, and where they hold neither, it records the tool as
+`not_applicable` with the reason. The planted kernels check that reading too. Today's kernels have no
+shared memory and no barrier, only shuffles over the full warp, so `memcheck` is the only tool that
+says anything about them. No tool sees a race on global memory, where the search keeps its tables,
+queues and counters, and the record lists that under `not_covered`.
+
+It starts only in a job of the homebased GPU queue, which sets `HOMEBASED_JOB_ID` and
+`CUDA_VISIBLE_DEVICES`. An empty `CUDA_VISIBLE_DEVICES` is no protection: compute-sanitizer starts
+its target without it. Every finished run is kept under `DIR/runs`, so a job that had to yield
+(exit 75) goes on from there, and `DIR/gpu.json` has all results with the binary's SHA-256, the
+GPU and the tool's version. A directory with another binary's runs is refused.
+
 ## Built-in models
 
 `cargo xtask gen models` and `cargo xtask gen models --check` verify the files in
