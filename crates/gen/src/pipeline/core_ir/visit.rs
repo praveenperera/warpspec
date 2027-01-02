@@ -101,6 +101,17 @@ pub(crate) trait Visit<'a> {
                 self.seen(Seen::Val(key, Use::Key));
                 self.read(value);
             }
+            CoreExpr::Put {
+                base,
+                key,
+                value,
+                domain,
+            } => {
+                self.read(base);
+                domain.listed.iter().for_each(|k| self.seen(Seen::Key(k)));
+                self.seen(Seen::Val(key, Use::Key));
+                self.read(value);
+            }
             CoreExpr::Insert { base, key, value } => {
                 self.read(base);
                 self.seen(Seen::Key(key));

@@ -101,7 +101,7 @@ impl Rep {
                 out.extend(vec![Leaf::Bits; u.present(*k).words()]);
                 (0..u.keys(*k).len()).for_each(|_| r.leaves(u, out));
             }
-            Rep::Members(e, cap) => {
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => {
                 out.push(Leaf::Bits);
                 (0..*cap).for_each(|_| e.leaves(u, out));
             }
@@ -115,7 +115,7 @@ impl Rep {
         }
     }
 
-    fn width(&self, u: &Universes) -> usize {
+    pub(super) fn width(&self, u: &Universes) -> usize {
         match self {
             Rep::Handle | Rep::Atom(_) | Rep::Bool | Rep::Int | Rep::Set(_) => 1,
             Rep::Mask(id) => words(u.universe(*id).len()),
@@ -123,7 +123,7 @@ impl Rep {
             Rep::Record(fs) => fs.iter().map(|(_, x)| x.width(u)).sum(),
             Rep::Variants(rows) => 1 + rows.iter().map(|x| x.width(u)).sum::<usize>(),
             Rep::Fun(k, r) => u.present(*k).words() + u.keys(*k).len() * r.width(u),
-            Rep::Members(e, cap) => 1 + *cap as usize * e.width(u),
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => 1 + *cap as usize * e.width(u),
             Rep::Seq(e, spec) => match spec.pack {
                 Some(id) => u.seq_pack(id).leaf_count(),
                 None => 1 + spec.cap as usize * e.width(u),
@@ -232,6 +232,30 @@ impl Rep {
                 }
                 return Ok(true);
             }
+            (Rep::Graph(k, entry, cap), _) => {
+                let (Some(graph), Some((key, range))) = (graph(v, u), Rep::entry(entry)) else {
+                    return Ok(false);
+                };
+                if graph.len() > *cap as usize {
+                    return Ok(false);
+                }
+                let (n, mut entries) = (graph.len(), Vec::with_capacity(graph.len()));
+                for (x, value) in graph {
+                    let Some(at) = u.key_index(*k, &x) else {
+                        return Ok(false);
+                    };
+                    let mut part = Vec::new();
+                    if !key.codes(&x, u, &mut part)? || !range.codes(&value, u, &mut part)? {
+                        return Ok(false);
+                    }
+                    entries.push((at, part));
+                }
+                entries.sort_by_key(|(at, _)| *at);
+                out.push(n as i128);
+                entries.iter().for_each(|(_, part)| out.extend(part));
+                zeros(out, (*cap as usize - n) * entry.width(u));
+                return Ok(true);
+            }
             (Rep::Fun(k, r), _) => {
                 let Some(graph) = graph(v, u) else {
                     return Ok(false);
@@ -316,7 +340,7 @@ impl Rep {
                     run(r, n, first, part)
                 }
             }
-            Rep::Members(e, cap) => {
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => {
                 let first = part(Leaf::Bits)?;
                 let n = *cap as usize;
                 if n == 0 {
@@ -368,7 +392,12 @@ impl Rep {
             }
             Rep::Tuple(xs) => xs.iter().collect(),
             Rep::Record(fs) => fs.iter().map(|(_, r)| r).collect(),
-            Rep::Mask(_) | Rep::Variants(_) | Rep::Fun(..) | Rep::Members(..) | Rep::Seq(..) => {
+            Rep::Mask(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Graph(..)
+            | Rep::Members(..)
+            | Rep::Seq(..) => {
                 return Ok(false);
             }
         };
@@ -824,9 +853,12 @@ impl Rep {
             Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => true,
             Rep::Tuple(xs) => xs.iter().all(Rep::splits),
             Rep::Record(fs) => fs.iter().all(|(_, r)| r.splits()),
-            Rep::Mask(_) | Rep::Variants(_) | Rep::Fun(..) | Rep::Members(..) | Rep::Seq(..) => {
-                false
-            }
+            Rep::Mask(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Graph(..)
+            | Rep::Members(..)
+            | Rep::Seq(..) => false,
         }
     }
 }
@@ -841,7 +873,9 @@ fn holds_handle(r: &Rep) -> bool {
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => false,
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(holds_handle),
         Rep::Record(fs) => fs.iter().any(|(_, x)| holds_handle(x)),
-        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_handle(e),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) | Rep::Graph(_, e, _) => {
+            holds_handle(e)
+        }
     }
 }
 
@@ -923,6 +957,7 @@ impl Bits {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => None,
         })
     }

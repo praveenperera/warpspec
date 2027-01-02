@@ -1,6 +1,8 @@
 //! The operands and expressions of the region program, each a pure computation or one that
 //! names the site where it stops
 
+use std::rc::Rc;
+
 use warpspec_abi::{FaultCause, FaultKind, FaultStage, TrapReason};
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_value::canon::CanonValue;
@@ -175,6 +177,19 @@ pub struct SetExpr {
     pub source: SetSource,
 }
 
+/// Most keys every function of a sort has a slot for, whichever of them it has. Past it, one
+/// may be held as a list of those it has
+pub const SLOTS: usize = 64;
+
+/// The keys a loop may give a function
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PutKeys {
+    /// Every key it may give
+    pub(in crate::pipeline) listed: Rc<[CanonValue]>,
+    /// The most of them one function has
+    pub(in crate::pipeline) most: u32,
+}
+
 /// ANF expression node over [`CoreVal`] operands
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CoreExpr {
@@ -206,6 +221,14 @@ pub enum CoreExpr {
         base: CoreVal,
         key: CanonValue,
         value: CoreVal,
+    },
+    /// `base`, which a loop over a set builds from the empty function, with `value` at `key`, a
+    /// member of the set the loop has come to
+    Put {
+        base: CoreVal,
+        key: CoreVal,
+        value: CoreVal,
+        domain: PutKeys,
     },
     /// `value` in the sort of the temporary it is bound to, where one of the two holds values
     /// of varying shape: a run stops at `site` on a value the sort has none for

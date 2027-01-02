@@ -326,6 +326,27 @@ pub fn plain_rows(s: &Sort) -> bool {
     }
 }
 
+/// Runs `f` on the sort of each part of a value of sort `s`, those of its parts left out
+pub fn each_part(s: &Sort, f: &mut dyn FnMut(&Sort)) {
+    match s {
+        Sort::Dynamic
+        | Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model => {}
+        Sort::Set(e) | Sort::Seq(e) => f(e),
+        Sort::Tuple(xs) => xs.iter().for_each(f),
+        Sort::Record(fs) => fs.values().for_each(f),
+        Sort::Variants(rows) => rows.iter().flat_map(|fs| fs.values()).for_each(f),
+        Sort::Function { dom, range } => {
+            f(dom);
+            f(range);
+        }
+    }
+}
+
 /// Whether a sort includes the given leaf, including within a record alternative
 pub fn contains(s: &Sort, leaf: &Sort) -> bool {
     let has = |part: &Sort| contains(part, leaf);

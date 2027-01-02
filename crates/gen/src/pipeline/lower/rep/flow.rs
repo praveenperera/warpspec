@@ -444,7 +444,7 @@ impl Bounds<'_> {
                     | ValInfo::Set(_) => ValInfo::Unknown,
                 }
             }
-            CoreExpr::Insert { base, value, .. } => {
+            CoreExpr::Insert { base, value, .. } | CoreExpr::Put { base, value, .. } => {
                 let vinfo = self.info(value);
                 match self.info(base) {
                     ValInfo::Bottom => ValInfo::Fun(Box::new(vinfo)),

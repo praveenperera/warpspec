@@ -109,7 +109,9 @@ fn holds_model(rep: &Rep, u: &Universes) -> bool {
         Rep::Fun(Keys::Compound(c), e) => Positions::compound(*c, u).is_some() || holds_model(e, u),
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
         Rep::Mask(id) => holds_model(u.universe(*id).rep(), u),
-        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_model(e, u),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) | Rep::Graph(_, e, _) => {
+            holds_model(e, u)
+        }
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(|x| holds_model(x, u)),
         Rep::Record(fs) => fs.iter().any(|(_, x)| holds_model(x, u)),
     }
@@ -145,7 +147,9 @@ fn universes(rep: &Rep, u: &Universes, out: &mut Vec<Positions>) {
             }
             universes(e, u, out);
         }
-        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => universes(e, u, out),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) | Rep::Graph(_, e, _) => {
+            universes(e, u, out)
+        }
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().for_each(|x| universes(x, u, out)),
         Rep::Record(fs) => fs.iter().for_each(|(_, x)| universes(x, u, out)),
         Rep::Mask(_) | Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => {}
@@ -158,7 +162,9 @@ fn holds_handle(rep: &Rep, u: &Universes) -> bool {
         Rep::Handle => true,
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
         Rep::Mask(id) => holds_handle(u.universe(*id).rep(), u),
-        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_handle(e, u),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) | Rep::Graph(_, e, _) => {
+            holds_handle(e, u)
+        }
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(|x| holds_handle(x, u)),
         Rep::Record(fs) => fs.iter().any(|(_, x)| holds_handle(x, u)),
     }
@@ -612,6 +618,8 @@ impl Images<'_> {
                 Ok(to.get())
             }
             Rep::Members(e, _) => self.members(b, rep, e, x, k),
+            // a state keeps a place for each key, so only a computed function is listed
+            Rep::Graph(..) => bug("a listed function in a state"),
             Rep::Tuple(parts) => Ok(V::tuple(self.parts(b, parts.iter(), x, k)?)),
             Rep::Record(fields) => {
                 let forms = fields.iter().map(|(_, r)| r);

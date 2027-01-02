@@ -93,7 +93,9 @@ impl Compared {
             Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => {}
             Rep::Tuple(rs) | Rep::Variants(rs) => rs.iter().for_each(|r| self.add(r, u)),
             Rep::Record(fs) => fs.iter().for_each(|(_, r)| self.add(r, u)),
-            Rep::Fun(_, r) | Rep::Members(r, _) | Rep::Seq(r, _) => self.add(r, u),
+            Rep::Fun(_, r) | Rep::Members(r, _) | Rep::Graph(_, r, _) | Rep::Seq(r, _) => {
+                self.add(r, u)
+            }
         }
         if parts(rep, u) >= self.repeats.compared() {
             self.forms.push(rep.clone());
@@ -169,7 +171,7 @@ fn parts(rep: &Rep, u: &Universes) -> usize {
             .fold(1, usize::saturating_add),
         Rep::Record(fs) => (fs.iter().map(|(_, r)| parts(r, u))).fold(1, usize::saturating_add),
         // a loop over the entries
-        Rep::Fun(_, r) | Rep::Members(r, _) => parts(r, u).saturating_add(5),
+        Rep::Fun(_, r) | Rep::Members(r, _) | Rep::Graph(_, r, _) => parts(r, u).saturating_add(5),
         Rep::Seq(r, spec) => match spec.pack {
             Some(id) => u.seq_pack(id).leaf_count(),
             None => parts(r, u).saturating_add(5),
@@ -184,7 +186,7 @@ fn ordered(rep: &Rep, l: &Lowering<'_>) -> bool {
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => true,
         Rep::Tuple(rs) | Rep::Variants(rs) => rs.iter().all(|r| ordered(r, l)),
         Rep::Record(fs) => fs.iter().all(|(_, r)| ordered(r, l)),
-        Rep::Fun(_, r) | Rep::Members(r, _) | Rep::Seq(r, _) => ordered(r, l),
+        Rep::Fun(_, r) | Rep::Members(r, _) | Rep::Graph(_, r, _) | Rep::Seq(r, _) => ordered(r, l),
     }
 }
 
@@ -371,7 +373,7 @@ fn eq_parts(
         }
         Rep::Tuple(rs) => eq_fields(b, rs.iter(), x, y, u),
         Rep::Record(fs) => eq_fields(b, fs.iter().map(|(_, r)| r), x, y, u),
-        Rep::Members(e, cap) => eq_listed(b, e, *cap, x, y, u),
+        Rep::Members(e, cap) | Rep::Graph(_, e, cap) => eq_listed(b, e, *cap, x, y, u),
         Rep::Seq(e, spec) => match spec.pack {
             Some(id) => u.seq_pack(id).eq(x, y),
             None => eq_listed(b, e, spec.cap, x, y, u),
@@ -600,6 +602,33 @@ impl Lowering<'_> {
                     Ok(())
                 })?;
                 Ok(less.get())
+            }
+            Rep::Graph(_, entry, cap) => {
+                let Some((key, value)) = Rep::entry(entry) else {
+                    return bug("a listed function without entries");
+                };
+                // a domain is a set, compared as one before any value is
+                let part = |x: &StagedVal, y: &StagedVal, j: StagedVal, part| {
+                    let x = x.clone().field(1)?.index(j.clone())?.field(part)?;
+                    BuildResult::Ok((x, y.clone().field(1)?.index(j)?.field(part)?))
+                };
+                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
+                let end = b.share("end", walked(m.clone(), *cap)?)?;
+                let same = b.let_val("same", m.clone().eq(n.clone())?)?;
+                b.if_then(same.get(), |b| {
+                    b.for_range_val("j", u64v(0), end.clone(), |b, j| {
+                        let (p, q) = part(&x, &y, j, 0)?;
+                        let differ = eq(b, key, &p, &q, u)?.logical_not()?;
+                        b.if_then(differ, |b| {
+                            b.assign_local(&same, StagedVal::bool(false))?;
+                            b.break_loop()
+                        })
+                    })
+                })?;
+                let domains = self.less_listed(b, key, *cap, (m, n), |_, j| part(&x, &y, j, 0))?;
+                self.less_entries(b, value, (domains, same.get()), end, |_, j| {
+                    part(&x, &y, j, 1)
+                })
             }
             Rep::Fun(k, r) => {
                 // a domain is a set, compared as one before any value is

@@ -8,10 +8,20 @@ use warpspec_value::canon::CanonValue;
 use super::super::mask::Bits;
 use super::super::rep::{Keys, Kind, Rep};
 use super::super::stop::{LR, bug, carry};
+use super::graph::Graph;
 use super::{Ctx, u64v};
 use crate::pipeline::core_ir::CoreVal;
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
+
+/// The sorts of the keys and the values of the functions of `sort`
+fn function_sorts(sort: &Sort) -> (&Sort, &Sort) {
+    if let Sort::Function { dom, range } = sort {
+        (dom, range)
+    } else {
+        (&Sort::Dynamic, &Sort::Dynamic)
+    }
+}
 
 /// Only a block can emit a loop, a call to the arena or a fit check.
 pub(super) enum Conversion<'b, 'f, 'm> {
@@ -60,7 +70,7 @@ impl<'m> Ctx<'m> {
             (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(u)?)
             }
-            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..))
+            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..) | Rep::Graph(..))
                 if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom)
                     && (matches!(rep, Rep::Seq(..)) || matches!(mode, Conversion::Block(_))) =>
             {
@@ -99,7 +109,11 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(StagedVal::tuple(parts))
             }
-            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e)) => {
+            (
+                Rep::Record(fs),
+                Rep::Fun(Keys::Scalar(Kind::Str), _) | Rep::Graph(Keys::Scalar(Kind::Str), ..),
+            ) => {
+                let e = self.range_form(rep)?;
                 let mut parts = Vec::with_capacity(fs.len());
                 for (i, (name, r)) in fs.iter().enumerate() {
                     let st = if let Sort::Record(map) = sort {
@@ -117,7 +131,7 @@ impl<'m> Ctx<'m> {
                 }
                 let names = self.l.tree.names();
                 let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
-                self.graph_vals(parts, keys, *k, e)
+                self.graph_vals(parts, keys, rep)
             }
             (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
                 let parts = self.tuple_parts(mode, val, sort, rs.iter().zip(ts))?;
@@ -139,11 +153,14 @@ impl<'m> Ctx<'m> {
                     (None, _) => Ok(Rep::seq(e, spec.cap, parts, u)?),
                 }
             }
-            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
-                let parts =
-                    self.tuple_parts(mode, val, sort, rs.iter().map(|r| (r, e.as_ref())))?;
+            (
+                Rep::Tuple(rs),
+                Rep::Fun(Keys::Scalar(Kind::Int), _) | Rep::Graph(Keys::Scalar(Kind::Int), ..),
+            ) => {
+                let e = self.range_form(rep)?;
+                let parts = self.tuple_parts(mode, val, sort, rs.iter().map(|r| (r, e)))?;
                 let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
-                self.graph_vals(parts, keys, *k, e)
+                self.graph_vals(parts, keys, rep)
             }
             _ => match mode {
                 Conversion::Pure => self
@@ -178,6 +195,15 @@ impl<'m> Ctx<'m> {
                 )
             })
             .collect()
+    }
+
+    /// The form of the values of a function of form `rep`
+    fn range_form<'r>(&self, rep: &'r Rep) -> LR<&'r Rep> {
+        match (rep, Graph::of(rep)) {
+            (Rep::Fun(_, range), _) => Ok(range),
+            (_, Some(graph)) => Ok(graph.range),
+            _ => bug("a function held in another form"),
+        }
     }
 
     fn convert_in_block(
@@ -242,6 +268,65 @@ impl<'m> Ctx<'m> {
                             let converted = held.hold(self.coerce_in(b, item, fr, range, tr))?;
                             b.assign(out.place().field(1)?.index(i)?, converted)
                         })
+                    })
+                })?;
+                Ok(out.get())
+            }
+            (Rep::Graph(k, ..), Rep::Graph(l, ..)) if k == l => {
+                let (Some(source), Some(target)) = (Graph::of(from), Graph::of(rep)) else {
+                    return bug("a listed function without entries");
+                };
+                let (dom, range) = function_sorts(sort);
+                self.relisted(b, source, val, (rep, target), &|b, key, value| {
+                    Ok((
+                        self.coerce_in(b, key, source.key, dom, target.key)?,
+                        self.coerce_in(b, value, source.range, range, target.range)?,
+                    ))
+                })
+            }
+            (Rep::Fun(k, fr), Rep::Graph(l, ..)) if k == l => {
+                let Some(target) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let src = b.share("fun_src", val)?;
+                let out = b.let_val("fun_dst", rep.zero(u)?)?;
+                let (_, range) = function_sorts(sort);
+                for (i, key) in u.keys(*k).iter().enumerate() {
+                    let at = u64v(i as u64);
+                    let present = u.present(*k).has(src.clone().field(0)?, &at)?;
+                    let Some(key) = target.key.konst(key, u)? else {
+                        return bug("a listed key outside the form of its sort");
+                    };
+                    carry(|held| {
+                        b.if_then(present, |b| {
+                            let item = src.clone().field(1)?.index(at)?;
+                            let item =
+                                held.hold(self.coerce_in(b, item, fr, range, target.range))?;
+                            held.hold(self.enter(b, target, &out, key, item))
+                        })
+                    })?;
+                }
+                Ok(out.get())
+            }
+            (Rep::Graph(k, ..), Rep::Fun(l, tr)) if k == l => {
+                let Some(source) = Graph::of(from) else {
+                    return bug("a listed function without entries");
+                };
+                let src = b.share("fun_src", val)?;
+                let out = b.let_val("fun_dst", rep.zero(u)?)?;
+                let (dom, range) = function_sorts(sort);
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), src.clone().field(0)?, |b, i| {
+                        let key = held.hold(Graph::key_at(&src, i.clone()))?;
+                        let item = held.hold(Graph::value_at(&src, i))?;
+                        let (found, at) =
+                            held.hold(self.value_position(b, (source.key, dom), key, *k))?;
+                        held.hold(self.guard_fail(b, found, None))?;
+                        let at = b.share("at", at)?;
+                        let item = held.hold(self.coerce_in(b, item, source.range, range, tr))?;
+                        b.assign(out.place().field(1)?.index(at.clone())?, item)?;
+                        let (place, keys) = (out.place().field(0)?, out.get().field(0)?);
+                        u.present(*k).add(b, place, keys, &at)
                     })
                 })?;
                 Ok(out.get())
@@ -375,10 +460,16 @@ impl<'m> Ctx<'m> {
         &self,
         parts: Vec<StagedVal>,
         keys: impl Iterator<Item = Option<CanonValue>>,
-        k: Keys,
-        range: &Rep,
+        rep: &Rep,
     ) -> LR<StagedVal> {
         let u = self.u();
+        if let Some(graph) = Graph::of(rep) {
+            return self.graph_of(graph, parts, keys);
+        }
+        let Rep::Fun(k, range) = rep else {
+            return bug("a function held in another form");
+        };
+        let k = *k;
         let mut held = Vec::new();
         let mut vals = vec![None; u.keys(k).len()];
         for (part, key) in parts.into_iter().zip(keys) {

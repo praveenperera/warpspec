@@ -160,6 +160,8 @@ impl Lowering<'_> {
                 let h = self.view_masked(b, held, present, keys, Some((&values, &**r)))?;
                 Ok(finish(b, FUN, h)?)
             }
+            // the layout holds such a part of a VIEW in the arena, which no VIEW may read
+            Rep::Graph(..) => self.no("a VIEW of a function built at run time"),
             Rep::Variants(rows) => {
                 let h = b.let_val("variant", u64v(0))?;
                 for (i, row) in rows.iter().enumerate() {

@@ -68,6 +68,7 @@ impl Universes {
         let mut static_sorts = Vec::new();
         let mut constant_functions = Vec::new();
         let mut constants = Vec::new();
+        let mut inserted: Vec<(Sort, HashSet<CanonValue>)> = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
@@ -180,7 +181,26 @@ impl Universes {
                         rooms.flow(&sorts::of(value), t);
                     }
                 }
-                CoreExpr::Insert { base, value, .. } => {
+                CoreExpr::Put {
+                    base,
+                    key,
+                    value,
+                    domain,
+                } => {
+                    rooms.reserve_fun(sort, domain.most as usize);
+                    rooms.flow(&sorts::of(base), sort);
+                    if let Sort::Function { dom, range } = sort {
+                        rooms.flow(&sorts::of(key), dom);
+                        rooms.flow(&sorts::of(value), range);
+                    }
+                }
+                CoreExpr::Insert { base, key, value } => {
+                    match inserted.iter_mut().find(|(s, _)| s == sort) {
+                        Some((_, keys)) => {
+                            keys.insert(key.clone());
+                        }
+                        None => inserted.push((sort.clone(), HashSet::from([key.clone()]))),
+                    }
                     rooms.flow(&sorts::of(base), sort);
                     if let Sort::Function { range, .. } = sort {
                         rooms.flow(&sorts::of(value), range);
@@ -268,6 +288,10 @@ impl Universes {
             },
             Seen::State(..) => {}
         });
+        // a function built a known key at a time has some of those its sort is given
+        for (sort, keys) in &inserted {
+            rooms.reserve_fun(sort, keys.len());
+        }
         // DOMAIN lists every key a function of its sort may have in the form of that sort
         let mut doms: Vec<&Sort> = Vec::new();
         for sort in &program.temps {
@@ -286,6 +310,7 @@ impl Universes {
         }
         let bounds = collect_bounds(program, &stored, &mut rooms, registers.joined);
         rooms.propagate_sequences();
+        rooms.propagate_functions();
         let domain_seq_cap = domain_seq_sorts
             .iter()
             .map(|s| rooms.seq_cap(s))
@@ -345,6 +370,7 @@ impl Universes {
             symbols: Vec::new(),
             compounds: Vec::new(),
             listed: Vec::new(),
+            key_tables: Vec::new(),
             rooms,
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),
@@ -404,7 +430,7 @@ impl Universes {
             match sort {
                 Sort::Function { dom, .. } => {
                     if let Some(k) = u.keys_of(dom) {
-                        let n = u.keys(k).len() as u32;
+                        let n = u.rooms.fun_cap(sort, u.keys(k).len());
                         u.rooms.reserve_set(&Sort::Set(dom.clone()), n);
                     }
                 }
@@ -435,6 +461,8 @@ impl Universes {
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
         u.list_sets(&stored, constants, &set_members, registers, bounds, tree)?;
+        u.index_keys()
+            .map_err(|e| unsupported(format!("the keys of a function: {e}")))?;
         Ok(u)
     }
 
@@ -566,6 +594,11 @@ fn covering(
     }
     // values that no two sets of a run hold together may have no order
     Ok(canonical([&stored[..], &besides].concat(), tree).unwrap_or(stored))
+}
+
+/// Whether the integers `xs`, in order, leave none out between the first and the last
+pub(in crate::pipeline::lower) fn contiguous(xs: &[i64]) -> bool {
+    xs.windows(2).all(|w| w[1] == w[0] + 1)
 }
 
 /// The integers among `xs`, in order

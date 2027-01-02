@@ -581,6 +581,13 @@ impl Names<'_> {
                 self.val(key);
                 self.val(value);
             }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => {
+                self.val(base);
+                self.val(key);
+                self.val(value);
+            }
             CoreExpr::Insert { base, value, .. } => {
                 self.val(base);
                 self.val(value);
@@ -699,6 +706,7 @@ impl Size<'_> {
             CoreExpr::MakeRecord(fs) => 2 + fs.len(),
             CoreExpr::Except { base, key, .. } => 6 + 3 * of(base) + scanned(base, key),
             CoreExpr::Insert { base, .. } => 8 + 3 * of(base),
+            CoreExpr::Put { base, key, .. } => 24 + 3 * of(base) + scanned(base, key),
             CoreExpr::Convert { value, .. } => 6 + 12 * of(value).max(leaves(sort)),
             CoreExpr::Arena { .. } => 10,
         })

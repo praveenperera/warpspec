@@ -135,7 +135,7 @@ impl<'m> Ctx<'m> {
 
     /// [`Self::place`] in the universe `id` for the value `x` of form `rep`, taken first to
     /// the form the universe holds such a value in
-    fn place_form(
+    pub(super) fn place_form(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         id: UniverseId,
@@ -356,6 +356,7 @@ impl<'m> Ctx<'m> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => {}
         }
         let at = self.place(b, x, rep)?;

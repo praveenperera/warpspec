@@ -523,6 +523,7 @@ impl Spec<'_> {
                 | SetSource::Power(_)
                 | SetSource::Comprehension { .. } => false,
             },
+            CoreExpr::Put { .. } => false,
             CoreExpr::Insert { base, value, .. } => {
                 let known = matches!(base, CoreVal::Static(_));
                 matches!(
@@ -847,7 +848,22 @@ impl Spec<'_> {
             }
             CoreExpr::Insert { base, key, value } => {
                 let (f, v) = (self.shape(base), self.shape(value));
-                self.inserted(f, key, v)
+                self.inserted(f, std::slice::from_ref(key), v)
+            }
+            CoreExpr::Put {
+                base,
+                value,
+                domain,
+                ..
+            } => {
+                let (f, v) = (self.shape(base), self.shape(value));
+                let shape = self.inserted(f, &domain.listed, v);
+                // the loop may give it some of them alone
+                let Shape::Fun { keys, range } = self.shapes.get(shape) else {
+                    return shape;
+                };
+                let (keys, range) = (keys.to_vec(), *range);
+                self.shapes.map(keys, range)
             }
             CoreExpr::Convert { value, .. } => match self.shape(value) {
                 ProvenShapes::DYNAMIC => self.sorted(sort),
@@ -881,21 +897,19 @@ impl Spec<'_> {
     }
 
     /// The functions of `f` with `key` added, which `f` is known not to hold
-    fn inserted(&mut self, f: ProvenShape, key: &CanonValue, v: ProvenShape) -> ProvenShape {
+    fn inserted(&mut self, f: ProvenShape, given: &[CanonValue], v: ProvenShape) -> ProvenShape {
         let f = self.shapes.open(f);
         let (mut keys, range) = match self.shapes.get(f) {
             Shape::Fun { keys, range } => (keys.to_vec(), *range),
             Shape::Map { keys, range } => {
                 let (keys, range) = (keys.to_vec(), *range);
                 let range = self.shapes.join(range, v);
-                return self
-                    .shapes
-                    .map(joined(keys, std::slice::from_ref(key)), range);
+                return self.shapes.map(joined(keys, given), range);
             }
             Shape::Seq { len: Some(0), .. } => (Vec::new(), ProvenShapes::BOTTOM),
             _ => return ProvenShapes::DYNAMIC,
         };
-        keys.push(key.clone());
+        keys.extend_from_slice(given);
         let Some(keys) = self.shapes.sorted(keys) else {
             return ProvenShapes::DYNAMIC;
         };
@@ -992,7 +1006,7 @@ fn is_scalar(sort: &Sort) -> bool {
 /// `Stmt::Check` having already proved it succeeds
 fn may_fail_or_run(expr: &CoreExpr) -> bool {
     match expr {
-        CoreExpr::Arena { .. } | CoreExpr::Convert { .. } => true,
+        CoreExpr::Arena { .. } | CoreExpr::Convert { .. } | CoreExpr::Put { .. } => true,
         CoreExpr::Set(set) => match set.source {
             SetSource::Comprehension { .. }
             | SetSource::Power(_)

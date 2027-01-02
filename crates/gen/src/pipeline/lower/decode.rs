@@ -459,7 +459,9 @@ fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
             out.add(n.clone())?;
             field_names(x, out)
         }),
-        Rep::Members(x, _) | Rep::Fun(_, x) | Rep::Seq(x, _) => field_names(x, out),
+        Rep::Members(x, _) | Rep::Fun(_, x) | Rep::Graph(_, x, _) | Rep::Seq(x, _) => {
+            field_names(x, out)
+        }
     }
 }
 
@@ -719,6 +721,8 @@ impl Visit<'_> {
                 Self::close(b)
             }
             Rep::Fun(k, r) => self.function(b, x, *k, r),
+            // a state keeps a place for each key, so only a computed function is listed
+            Rep::Graph(..) => bug("a listed function in a state"),
         }
     }
 

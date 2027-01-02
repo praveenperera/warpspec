@@ -4,11 +4,12 @@ use warpspec_lir::build::{BlockBuilder, StagedVal, TypedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::CanonValue;
 
-use super::super::mask::{self, Bits};
+use super::super::mask::{self, Bits, each};
 use super::super::state::expand_words;
 
 use super::super::rep::{Keys, Rep, SetRep, index};
-use super::super::stop::{LR, bug};
+use super::super::stop::{LR, bug, carry};
+use super::graph::Graph;
 use super::{Ctx, u64v};
 use crate::pipeline::core_ir::{CoreUnOp, CoreVal, Sort};
 use crate::pipeline::specialize::sorts;
@@ -57,6 +58,7 @@ impl Ctx<'_> {
         match self.rep_of(v)? {
             r @ Rep::Variants(_) => self.variant_domain(v, &r, rep),
             r @ Rep::Fun(..) => self.function_domain(b, v, &r, rep),
+            r @ Rep::Graph(..) => self.listed_domain(b, v, &r, rep),
             r @ Rep::Seq(..) => self.sequence_domain(b, v, &r, rep),
             Rep::Handle
             | Rep::Bool
@@ -124,6 +126,21 @@ impl Ctx<'_> {
         let mask = b.share("keys", mask)?;
         let held = u.present(k).bits(&mask)?;
         match (rep, k) {
+            (Rep::Members(e, size), _)
+                if let Some(table) = u.key_table(k)
+                    && **e == *u.universe(table).rep() =>
+            {
+                let out = b.let_val("domain", rep.zero(u)?)?;
+                let count = b.share("len", held.clone().count()?.cast(Int::U64)?)?;
+                self.guard_fail(b, count.le(u64v(u64::from(*size)))?, None)?;
+                each(b, &held, None, &mask, &mut |b, at| {
+                    let key = u.universe(table).member(b, &at, u)?;
+                    let n = out.get().field(0)?;
+                    b.assign(out.place().field(1)?.index(n.clone())?, key)?;
+                    b.assign(out.place().field(0)?, n.wrapping_add(u64v(1))?)
+                })?;
+                Ok(out.get())
+            }
             (Rep::Members(..), _) => expand_words(b, held.words(), u.keys(k), rep, u),
             (Rep::Mask(id), _) => {
                 let listed = u.universe(*id);
@@ -142,6 +159,45 @@ impl Ctx<'_> {
             (_, Keys::Scalar(_)) => bug("a function's keys as a set of another form"),
             (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
         }
+    }
+
+    /// The keys the function `v` lists, which are the members of a set in its order
+    fn listed_domain(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        v: &CoreVal,
+        r: &Rep,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        let Some(graph) = Graph::of(r) else {
+            return bug("a function in another form");
+        };
+        let f = b.share("fun", self.operand(v, r)?)?;
+        let n = b.share("len", Graph::len(&f)?)?;
+        let out = b.let_val("domain", rep.zero(u)?)?;
+        if let Rep::Members(e, size) = rep
+            && **e == *graph.key
+        {
+            self.guard_fail(b, n.clone().le(u64v(u64::from(*size)))?, None)?;
+            carry(|held| {
+                b.for_range_val("i", u64v(0), n.clone(), |b, i| {
+                    let key = held.hold(Graph::key_at(&f, i.clone()))?;
+                    b.assign(out.place().field(1)?.index(i)?, key)
+                })
+            })?;
+            b.assign(out.place().field(0)?, n)?;
+            return Ok(out.get());
+        }
+        let elem = self.elem_rep(rep)?;
+        carry(|held| {
+            b.for_range_val("i", u64v(0), n, |b, i| {
+                let key = held.hold(Graph::key_at(&f, i))?;
+                let key = b.share("key", key)?;
+                held.hold(self.collect_value(b, &out, rep, &elem, key))
+            })
+        })?;
+        Ok(out.get())
     }
 
     fn sequence_domain(
@@ -215,7 +271,8 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no("Len of a value that is no represented sequence"),
+            | Rep::Fun(..)
+            | Rep::Graph(..) => self.l.no("Len of a value that is no represented sequence"),
         }
     }
 
@@ -260,7 +317,8 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no("Head of a value that is no represented sequence"),
+            | Rep::Fun(..)
+            | Rep::Graph(..) => self.l.no("Head of a value that is no represented sequence"),
         }
     }
 
@@ -319,7 +377,8 @@ impl Ctx<'_> {
                     | Rep::Tuple(_)
                     | Rep::Record(_)
                     | Rep::Variants(_)
-                    | Rep::Fun(..) => self.l.no("Tail in another form"),
+                    | Rep::Fun(..)
+                    | Rep::Graph(..) => self.l.no("Tail in another form"),
                 }
             }
             Rep::Seq(e, spec) => {
@@ -357,7 +416,8 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no("Tail of a value that is no represented sequence"),
+            | Rep::Fun(..)
+            | Rep::Graph(..) => self.l.no("Tail of a value that is no represented sequence"),
         }
     }
 }

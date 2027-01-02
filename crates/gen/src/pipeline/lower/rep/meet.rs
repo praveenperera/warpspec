@@ -47,7 +47,7 @@ impl Rep {
             Rep::Seq(_, spec) => Form::Sequence(spec.cap),
             Rep::Tuple(_) => Form::Tuple,
             Rep::Record(_) | Rep::Variants(_) => Form::Record,
-            Rep::Fun(..) => Form::Function,
+            Rep::Fun(..) | Rep::Graph(..) => Form::Function,
         }
     }
 }
@@ -79,7 +79,8 @@ pub(in crate::pipeline::lower) fn meet_rep(
         | Rep::Tuple(_)
         | Rep::Record(_)
         | Rep::Variants(_)
-        | Rep::Fun(..) => super::super::stop::bug("missing element form for comparison"),
+        | Rep::Fun(..)
+        | Rep::Graph(..) => super::super::stop::bug("missing element form for comparison"),
     };
     let decision = match (&ra, &rb) {
         (Rep::Mask(a), Rep::Mask(b)) if a == b => return Ok(ra),
@@ -109,6 +110,18 @@ pub(in crate::pipeline::lower) fn meet_rep(
     }
     Ok(match (ra, rb) {
         (Rep::Fun(k, x), Rep::Fun(l, y)) if k == l => Rep::Fun(k, Box::new(meet(*x, *y)?)),
+        (Rep::Graph(k, x, m), Rep::Graph(l, y, n)) if k == l => {
+            Rep::Graph(k, Box::new(meet(*x, *y)?), m.max(n))
+        }
+        // any function has room in the list for as many keys as it has slots
+        (Rep::Graph(k, entry, m), Rep::Fun(l, y)) | (Rep::Fun(l, y), Rep::Graph(k, entry, m))
+            if k == l =>
+        {
+            let (key, value) = Rep::entry(&entry).ok_or_else(incompatible)?;
+            let value = meet(value.clone(), *y)?;
+            let entry = Rep::Tuple(vec![key.clone(), value]);
+            Rep::Graph(k, Box::new(entry), m.max(index(u.keys(l).len())?))
+        }
         (Rep::Tuple(ts), Rep::Seq(e, spec)) | (Rep::Seq(e, spec), Rep::Tuple(ts)) => {
             let cap = spec.cap.max(index(ts.len())?);
             let mut items = ts.into_iter();

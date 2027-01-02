@@ -27,12 +27,13 @@ use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
 
 use super::compare::Compared;
 use super::mask::{Present, Universe, UniverseId, words};
-use crate::pipeline::core_ir::Sort;
+use crate::pipeline::core_ir::{SLOTS, Sort};
 use crate::pipeline::schema::AtomCounts;
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::DeclineReason;
 
 pub(super) use crate::pipeline::core_ir::visit::Seen;
+pub(super) use collect::contiguous;
 pub use collect::{ints, tested_sets};
 pub use flow::visit_program;
 pub(super) use meet::meet_rep;
@@ -129,6 +130,9 @@ pub struct Universes {
     compounds: Vec<Compounds>,
     /// The universes sets are held as bits over, each after those its members' forms name
     listed: Vec<Universe>,
+    /// The tables that find a key among those of more than [`SLOTS`], named after the universes
+    /// of sets
+    key_tables: Vec<(Keys, Universe)>,
     /// The longest sequence whose `DOMAIN` the model takes
     domain_seq_cap: u32,
     /// The forms compared by functions of their own
@@ -138,13 +142,48 @@ pub struct Universes {
 impl Universes {
     /// The universe `id` names
     pub fn universe(&self, id: UniverseId) -> &Universe {
-        &self.listed[id.0 as usize]
+        let at = id.0 as usize;
+        match at.checked_sub(self.listed.len()) {
+            None => &self.listed[at],
+            Some(at) => &self.key_tables[at].1,
+        }
+    }
+
+    /// The universe whose tables find a key among `k`, none where the keys are few or their form
+    /// is already a place among them
+    pub(super) fn key_table(&self, k: Keys) -> Option<UniverseId> {
+        let at = self.key_tables.iter().position(|(keys, _)| *keys == k)?;
+        u32::try_from(self.listed.len() + at).ok().map(UniverseId)
+    }
+
+    /// Makes the tables of every function sort with more keys than a lookup compares in turn
+    fn index_keys(&mut self) -> BuildResult<()> {
+        let compound = (0..self.compounds.len()).map(Keys::Compound);
+        for k in compound.chain([Keys::Scalar(Kind::Int)]) {
+            let keys = self.keys(k).to_vec();
+            if keys.len() <= SLOTS || matches!(k, Keys::Scalar(_)) && contiguous(&ints(&keys)) {
+                continue;
+            }
+            let sort = match k {
+                Keys::Scalar(_) => Sort::Int,
+                Keys::Compound(i) => self.compounds[i].sort.clone(),
+            };
+            // a sort without a form is declined where the walk meets it
+            let Ok(rep) = Rep::of(&sort, self) else {
+                continue;
+            };
+            let id = UniverseId(index(self.listed.len() + self.key_tables.len())?);
+            let table = Universe::new(id, sort, rep, keys, self)?;
+            self.key_tables.extend(table.map(|table| (k, table)));
+        }
+        Ok(())
     }
 
     /// Adds the tables of every listed universe to the module that reads them, and the handles
     /// of every atom and key where the module has an arena
     pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
         self.listed.iter().try_for_each(|u| u.declare(out))?;
+        (self.key_tables.iter()).try_for_each(|(_, u)| u.declare(out))?;
         let Some(seed) = &self.seed else {
             return Ok(());
         };
@@ -372,6 +411,9 @@ pub enum Rep {
     /// The mask of the keys present over their universe and the value at each, zero where the
     /// key is absent
     Fun(Keys, Box<Rep>),
+    /// The count of the keys present and the pair of each with its value, in TLC's order, with a
+    /// zero suffix
+    Graph(Keys, Box<Rep>, u32),
     /// A sequence of at most `spec.cap` elements, either bit-packed or an unpacked array
     /// with zero-padded trailing slots so plain equality is the value's
     Seq(Box<Rep>, SeqSpec),
@@ -417,8 +459,20 @@ impl Rep {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => None,
         }
+    }
+
+    /// The forms of the key and the value in an entry of a listed function
+    pub(super) fn entry(pair: &Rep) -> Option<(&Rep, &Rep)> {
+        let Rep::Tuple(xs) = pair else {
+            return None;
+        };
+        let [key, value] = xs.as_slice() else {
+            return None;
+        };
+        Some((key, value))
     }
 
     /// The representation of sort `sort`, or why it has none
@@ -514,15 +568,16 @@ impl Rep {
                         Self::shape(dom, u, 1, width)?;
                     }
                 }
-                Rep::Fun(
-                    k,
-                    Box::new(Self::part(
-                        range,
-                        u,
-                        copies.saturating_mul(u.keys(k).len() as u64),
-                        width,
-                    )?),
-                )
+                let n = u.keys(k).len();
+                let cap = u.rooms.fun_cap(sort, n);
+                if n > SLOTS && Self::lists_keys(dom, range, u, (n, cap))? {
+                    let count = copies.saturating_mul(u64::from(cap));
+                    let key = Self::shape(dom, u, count, width)?;
+                    let value = Self::part(range, u, count, width)?;
+                    return Ok(Rep::Graph(k, Box::new(Rep::Tuple(vec![key, value])), cap));
+                }
+                let copies = copies.saturating_mul(n as u64);
+                Rep::Fun(k, Box::new(Self::part(range, u, copies, width)?))
             }
             Sort::Seq(e) => {
                 let spec = u.seq_spec_of(sort);
@@ -537,6 +592,21 @@ impl Rep {
                 return Err(unsupported(format!("a value of sort {other:?}")));
             }
         })
+    }
+
+    /// Whether a function from `dom` to `range` takes less room as a list of the `cap` keys it
+    /// has at most than with a slot for each of the `n` it may have
+    fn lists_keys(
+        dom: &Sort,
+        range: &Sort,
+        u: &Universes,
+        (n, cap): (usize, u32),
+    ) -> Result<bool, DeclineReason> {
+        let key = Self::of(dom, u)?.width(u) as u64;
+        let value = Self::part(range, u, 1, &mut NodeBudget::default())?.width(u) as u64;
+        let listed = u64::from(cap).saturating_mul(key + value);
+        let slots = (n as u64).saturating_mul(value) + words(n) as u64;
+        Ok(1 + listed < slots)
     }
 
     /// The LIR type of the representation
@@ -561,7 +631,7 @@ impl Rep {
                 u.present(*k).ty(),
                 Ty::Array(Box::new(r.ty(u)), (u.keys(*k).len() as u64).max(1)),
             ]),
-            Rep::Members(e, cap) => Ty::Tuple(vec![
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(e.ty(u)), u64::from(*cap).max(1)),
             ]),
@@ -578,7 +648,7 @@ impl Rep {
     /// Whether a test of a function of this form for a key needs no list of its keys
     pub(super) fn tests_keys(&self) -> bool {
         match self {
-            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) | Rep::Variants(_) => true,
+            Rep::Fun(Keys::Scalar(_), _) | Rep::Graph(..) | Rep::Seq(..) | Rep::Variants(_) => true,
             Rep::Fun(Keys::Compound(_), _)
             | Rep::Handle
             | Rep::Bool
@@ -619,7 +689,7 @@ impl Rep {
                 u.present(*k).only(std::iter::empty())?,
                 StagedVal::fill(r.zero(u)?, (u.keys(*k).len() as u64).max(1)),
             ]),
-            Rep::Members(e, cap) => StagedVal::tuple(vec![
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
                 StagedVal::fill(e.zero(u)?, u64::from(*cap).max(1)),
             ]),
@@ -718,6 +788,7 @@ mod tests {
                 keys: Vec::new(),
             }],
             listed: Vec::new(),
+            key_tables: Vec::new(),
             rooms: Rooms::default(),
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),

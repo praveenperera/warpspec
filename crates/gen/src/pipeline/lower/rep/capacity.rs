@@ -8,7 +8,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::bounds::ValInfo;
 use super::collect::held_parts;
 use super::sequence::ElemBounds;
-use crate::pipeline::core_ir::{CoreVal, Sort};
+use crate::pipeline::core_ir::{CoreVal, SLOTS, Sort};
 use crate::pipeline::schema::{Stored, StoredForm};
 use crate::pipeline::specialize::sorts;
 
@@ -99,6 +99,8 @@ pub(super) enum Transfer {
 pub(super) struct Rooms {
     sets: Capacities,
     seqs: Capacities,
+    /// The most keys one function of a sort has
+    funs: Capacities,
     elements: ElementBounds,
 }
 
@@ -109,6 +111,35 @@ impl Rooms {
 
     pub(super) fn reserve_seq(&mut self, sort: &Sort, cap: u32) {
         self.seqs.reserve(sort, cap);
+    }
+
+    /// One function of `sort` may have `keys` keys
+    pub(super) fn reserve_fun(&mut self, sort: &Sort, keys: usize) {
+        self.funs
+            .reserve(sort, u32::try_from(keys).unwrap_or(u32::MAX));
+    }
+
+    /// A function of each sort in `sort` may have every key of its sort
+    pub(super) fn every_key(&mut self, sort: &Sort) {
+        if let Sort::Function { .. } = sort {
+            self.funs.reserve(sort, u32::MAX);
+        }
+        sorts::each_part(sort, &mut |part| self.every_key(part));
+    }
+
+    /// The most keys a function of `sort` has, out of the `keys` its sort has. One with a slot
+    /// for each key may have them all, and so may one no producer names
+    pub(super) fn fun_cap(&self, sort: &Sort, keys: usize) -> u32 {
+        let all = u32::try_from(keys).unwrap_or(u32::MAX);
+        match self.funs.get(sort) {
+            _ if keys <= SLOTS => all,
+            0 => all,
+            n => n.min(all),
+        }
+    }
+
+    pub(super) fn propagate_functions(&mut self) {
+        self.funs.propagate(|_, _| false);
     }
 
     pub(super) fn seq_cap(&self, sort: &Sort) -> u32 {
@@ -324,16 +355,23 @@ impl Rooms {
                     self.transfer_row(row, rows, kind);
                 }
             }
+            // a value of no known shape may be any function of the sort it is read at
+            (Sort::Dynamic, _) => self.every_key(to),
             (Sort::Tuple(xs), Sort::Function { range, .. }) => {
+                self.reserve_fun(to, xs.len());
                 xs.iter().for_each(|x| self.transfer(x, range, kind));
             }
             (Sort::Record(fs), Sort::Function { range, .. }) => {
+                self.reserve_fun(to, fs.len());
                 fs.values().for_each(|x| self.transfer(x, range, kind));
             }
             (
                 Sort::Function { range: fr, .. },
                 Sort::Function { range: tr, .. } | Sort::Seq(tr),
             ) => {
+                if let Sort::Function { .. } = to {
+                    self.funs.edge(from, to);
+                }
                 self.transfer(fr, tr, kind);
             }
             _ => {}
@@ -366,6 +404,9 @@ impl Rooms {
 
     pub(super) fn constant_as(&mut self, sort: &Sort, c: &CanonValue, kind: Transfer) {
         held_parts(sort, c, &mut |sort, v| match (sort, v.node()) {
+            (Sort::Function { .. }, Node::Fun(graph)) => self.reserve_fun(sort, graph.len()),
+            (Sort::Function { .. }, Node::Seq(xs)) => self.reserve_fun(sort, xs.len()),
+            (Sort::Function { .. }, Node::Rec(fs)) => self.reserve_fun(sort, fs.len()),
             (Sort::Seq(_), Node::Seq(xs)) if kind != Transfer::Sets => {
                 self.seqs
                     .reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
@@ -383,6 +424,8 @@ impl Rooms {
     /// [`super::super::state::Field::loaded`] requires of the register
     pub(super) fn layout(&mut self, slot: &Stored<'_>) {
         slot.each_part(&mut |part| {
+            // a stored function has a place for each key, which its register follows
+            self.every_key(part.sort());
             let (place, values) = part.listed();
             for v in values {
                 self.constant_as(place, v, Transfer::Both);

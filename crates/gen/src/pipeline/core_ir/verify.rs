@@ -821,6 +821,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => false,
         }
@@ -1013,6 +1014,17 @@ impl Verifier<'_> {
                 }
                 true
             }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => {
+                let Sort::Function { dom, range } = sort else {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                };
+                if !fits(base, sort) || !fits(key, dom) || !fits(value, range) {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                }
+                true
+            }
             CoreExpr::Val(_)
             | CoreExpr::ReadVar(_)
             | CoreExpr::ReadPrime(_)
@@ -1055,6 +1067,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => {}
         }
@@ -1285,6 +1298,7 @@ fn partial(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
     }
@@ -1342,6 +1356,7 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
     }

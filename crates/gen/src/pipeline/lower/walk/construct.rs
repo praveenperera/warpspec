@@ -1,12 +1,12 @@
 //! Building a sequence, a record or one more entry of a function, and the first member of a set
 
 use warpspec_lir::build::{BlockBuilder, StagedVal};
-use warpspec_value::canon::CanonValue;
 
 use super::super::mask::Bits;
 
 use super::super::rep::Rep;
 use super::super::stop::{LR, bug};
+use super::graph::Graph;
 use super::{Ctx, u64v};
 use crate::pipeline::core_ir::CoreVal;
 
@@ -87,6 +87,7 @@ impl Ctx<'_> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => self.l.no("a tuple built in another form"),
         }
     }
@@ -119,33 +120,51 @@ impl Ctx<'_> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => self.l.no("a record built in another form"),
         }
     }
 
-    /// `base` with the key whose register slot is known at compile time
+    /// `base` with `value` at `key`, whether or not it has the key
     pub(super) fn put(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         base: &CoreVal,
-        key: &CanonValue,
+        key: &CoreVal,
         value: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
         let u = self.u();
+        if let Some(graph) = Graph::of(rep) {
+            let base = self.operand_in(b, base, rep)?;
+            let f = b.let_val("put", base)?;
+            let key = self.operand_in(b, key, graph.key)?;
+            let value = self.operand_in(b, value, graph.range)?;
+            self.enter(b, graph, &f, key, value)?;
+            return Ok(f.get());
+        }
         let Rep::Fun(k, r) = rep else {
             return bug("a key put into a value that is no represented function");
         };
-        let Some(j) = u.key_index(*k, key) else {
-            return bug("a key put into a function whose registers have no slot for it");
+        let at = match key {
+            CoreVal::Static(key) => match u.key_index(*k, key) {
+                Some(at) => u64v(at as u64),
+                None => {
+                    return bug("a key put into a function whose registers have no slot for it");
+                }
+            },
+            CoreVal::Dynamic(..) => {
+                let (found, at) = self.key_position(b, key, *k)?;
+                self.guard_fail(b, found, None)?;
+                b.share("at", at)?
+            }
         };
-        let j = j as u64;
         let base_val = self.operand_in(b, base, rep)?;
         let f = b.let_val("put", base_val)?;
         let val = self.operand_in(b, value, r)?;
-        b.assign(f.place().field(1)?.index(u64v(j))?, val)?;
+        b.assign(f.place().field(1)?.index(at.clone())?, val)?;
         u.present(*k)
-            .add(b, f.place().field(0)?, f.get().field(0)?, &u64v(j))?;
+            .add(b, f.place().field(0)?, f.get().field(0)?, &at)?;
         Ok(f.get())
     }
 }

@@ -9,9 +9,10 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::compare::eq;
 use super::super::parts::Part;
-use super::super::rep::{Keys, Kind, Rep, ints};
+use super::super::rep::{Keys, Kind, Rep, contiguous, ints};
 use super::super::state::Field;
 use super::super::stop::{LR, bug, carry};
+use super::graph::Graph;
 use super::{Ctx, u64v};
 use crate::pipeline::core_ir::{Block, CoreVal, End, Stmt, TempId};
 use crate::pipeline::specialize::sorts;
@@ -64,14 +65,30 @@ impl<'m> Ctx<'m> {
                 None => (StagedVal::bool(false), u64v(0)),
             });
         }
-        if let Keys::Scalar(k) = keys {
-            return self.scalar_position(b, x, k);
-        }
         let rep = self.rep_of(x)?;
-        if rep == Rep::Handle {
+        let v = self.operand(x, &rep)?;
+        self.value_position(b, (&rep, &sorts::of(x)), v, keys)
+    }
+
+    /// [`Self::key_position`] of the value `v` of form `rep` and sort `sort`
+    pub(super) fn value_position(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        (rep, sort): (&Rep, &Sort),
+        v: StagedVal,
+        keys: Keys,
+    ) -> LR<(StagedVal, StagedVal)> {
+        if let Some(table) = self.u().key_table(keys) {
+            let (found, at) = self.place_form(b, table, rep, sort, v, &Rep::Mask(table))?;
+            return Ok((found.unwrap_or_else(|| StagedVal::bool(true)), at));
+        }
+        if let Keys::Scalar(k) = keys {
+            return self.scalar_position(b, rep, v, k);
+        }
+        if *rep == Rep::Handle {
             return self.l.no("a key held behind a handle");
         }
-        let v = b.let_val("key", self.operand(x, &rep)?)?;
+        let v = b.let_val("key", v)?;
         let found = b.let_val("found", StagedVal::bool(false))?;
         let at = b.let_val("at", u64v(0))?;
         for (j, key) in self.u().keys(keys).iter().enumerate() {
@@ -79,7 +96,7 @@ impl<'m> Ctx<'m> {
             let Some(key) = rep.konst(key, self.u())? else {
                 continue;
             };
-            let hit = eq(b, &rep, &v.get(), &key, self.u())?;
+            let hit = eq(b, rep, &v.get(), &key, self.u())?;
             b.if_then(hit, |b| {
                 b.assign_local(&found, StagedVal::bool(true))?;
                 b.assign_local(&at, u64v(j as u64))
@@ -109,20 +126,21 @@ impl<'m> Ctx<'m> {
                 None => (StagedVal::bool(false), u64v(0)),
             });
         }
-        self.scalar_position(b, x, k)
+        let rep = self.rep_of(x)?;
+        let v = self.operand(x, &rep)?;
+        self.scalar_position(b, &rep, v, k)
     }
 
-    /// Whether the computed scalar `x` of kind `k` is in its kind's universe, for an integer
+    /// Whether the computed scalar `v` of form `rep` of kind `k` is in its kind's universe, for an integer
     /// one of the keys functions have, and its position there
     fn scalar_position(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        x: &CoreVal,
+        rep: &Rep,
+        v: StagedVal,
         k: Kind,
     ) -> LR<(StagedVal, StagedVal)> {
-        let rep = self.rep_of(x)?;
-        let v = self.operand(x, &rep)?;
-        match (k, &rep) {
+        match (k, rep) {
             (Kind::Bool, Rep::Bool) => Ok((StagedVal::bool(true), v.cast(Int::U64)?)),
             (Kind::Str | Kind::Model | Kind::Symbol, Rep::Atom(j)) if *j == k => {
                 Ok((StagedVal::bool(true), v.cast(Int::U64)?))
@@ -143,9 +161,8 @@ impl<'m> Ctx<'m> {
             }
             (Kind::Int, Rep::Int) => {
                 let ints = ints(self.u().keys(Keys::Scalar(Kind::Int)));
-                let contiguous = ints.windows(2).all(|w| w[1] == w[0] + 1);
                 match (ints.first(), ints.last()) {
-                    (Some(&lo), Some(&hi)) if contiguous => {
+                    (Some(&lo), Some(&hi)) if contiguous(&ints) => {
                         let found = v
                             .clone()
                             .ge(StagedVal::i64(lo))?
@@ -215,6 +232,10 @@ impl<'m> Ctx<'m> {
                 .clone()
                 .ge(StagedVal::i64(1))?
                 .and(i.le(StagedVal::i64(xs.len() as i64))?)?);
+        }
+        if let Some(graph) = Graph::of(&rep) {
+            let held = b.share("base", self.operand(f, &rep)?)?;
+            return Ok(self.graph_position(b, graph, &held, x)?.0);
         }
         let Rep::Fun(keys, _) = rep else {
             return bug("the keys of a value that is no represented function");
@@ -368,6 +389,16 @@ impl<'m> Ctx<'m> {
                 }
                 let (_, idx) = self.key_position(b, k, *kind)?;
                 Ok(fv.field(1)?.index(idx)?)
+            }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(&fr) else {
+                    return bug("a listed function without entries");
+                };
+                if *graph.range != *rep {
+                    return self.l.no("a function's value in another form");
+                }
+                let (_, at) = self.graph_position(b, graph, &fv, k)?;
+                Graph::value_at(&fv, at)
             }
             Rep::Tuple(rs) => match k {
                 CoreVal::Static(c) => match c.node() {
@@ -526,6 +557,18 @@ impl<'m> Ctx<'m> {
                 let present = found.and(held)?;
                 let v = self.operand_in(b, value, r)?;
                 b.if_then(present, |b| b.assign(f.place().field(1)?.index(idx)?, v))?;
+                Ok(f.get())
+            }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let (present, at) = self.graph_position(b, graph, &fv, key)?;
+                let f = b.let_val("ex", fv)?;
+                let v = self.operand_in(b, value, graph.range)?;
+                b.if_then(present, |b| {
+                    b.assign(f.place().field(1)?.index(at)?.field(1)?, v)
+                })?;
                 Ok(f.get())
             }
             Rep::Tuple(rs) => match key {

@@ -1,5 +1,7 @@
 //! Building sets, sequences, records and functions, and the sets of them
 
+use std::rc::Rc;
+
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name};
 use warpspec_value::canon::ops::FunctionParts;
@@ -18,7 +20,8 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, PutKeys, SLOTS, SetSource,
+    Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -337,9 +340,10 @@ impl<'a> Spec<'a> {
         self.raising(self.raising.entry(), |s| s.value(body, env, st))
     }
 
-    /// `[x \in S |-> e]` over a set known only at run time, unrolled over every key the
-    /// stored forms let the set hold, in the order TLC sorts and builds them: the body runs only
-    /// at the keys the set holds
+    /// `[x \in S |-> e]` over a set known only at run time. Where the stored forms let the set
+    /// hold few keys it is unrolled over every one, in the order TLC sorts and builds them, and
+    /// the body runs only at the keys the set holds. Where they let it hold more, a loop over its
+    /// members gives the function one entry for each
     fn varying_cons(
         &mut self,
         binds: &'a [Bind],
@@ -364,9 +368,23 @@ impl<'a> Spec<'a> {
         if keys.is_empty() || !comparable(&sort, &sort, self.types) {
             return self.merged_cons(binds, vec![domain], body, env, st, (width, at));
         }
-        self.charge(keys.len())?;
         let keys = self.op(self.tree.set(keys), id)?;
+        if self.set_members(&keys, id)?.len() > SLOTS {
+            let listed: Rc<[CanonValue]> = self.set_members(&keys, id)?.into();
+            let all = u32::try_from(listed.len()).unwrap_or(u32::MAX);
+            let most = self.most(&domain).unwrap_or(all).min(all);
+            let keys = PutKeys { listed, most };
+            return self.looped_cons(
+                (binds, body),
+                vec![domain],
+                env,
+                st,
+                (width, at),
+                |s, f, k, v| s.put(f, k, v, (&sort, &keys)),
+            );
+        }
         let keys = self.set_members(&keys, id)?.to_vec();
+        self.charge(keys.len())?;
         let mut present = Vec::with_capacity(keys.len());
         for key in &keys {
             present.push(self.contains(CoreVal::Static(key.clone()), domain.clone(), id)?);
@@ -405,6 +423,23 @@ impl<'a> Spec<'a> {
         if !self.has_arena() {
             return unsupported("a function over a set no stored form lists");
         }
+        self.looped_cons((binds, body), sets, env, st, (width, at), |s, f, key, v| {
+            s.merged(f, key, v, id)
+        })
+    }
+
+    /// The function `put` builds from the empty one, with the value of `body` at each context a
+    /// loop over `sets` meets
+    fn looped_cons(
+        &mut self,
+        (binds, body): (&'a [Bind], &'a Expr),
+        sets: Vec<CoreVal>,
+        env: &Env<'a>,
+        st: &St,
+        (width, at): (TupleWidth, ExprId),
+        put: impl Fn(&mut Self, CoreVal, CoreVal, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let id = Some(at);
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let seed = self.make_seq(Vec::new(), id)?;
         self.fold_loop(seed, FoldSource::Members(plan), id, |s, acc| {
@@ -416,8 +451,48 @@ impl<'a> Spec<'a> {
                 [k] => k.clone(),
                 ks => s.make_seq(ks.to_vec(), id)?,
             };
-            s.merged(acc, key, v, id)
+            put(s, acc, key, v)
         })
+    }
+
+    /// `f` with `v` at `key`, which it lacks and whose sort is `dom`
+    fn put(
+        &mut self,
+        f: CoreVal,
+        key: CoreVal,
+        v: CoreVal,
+        (dom, domain): (&Sort, &PutKeys),
+    ) -> R<CoreVal> {
+        let (f, v, sort) = self.entry_sorts(f, v, dom)?;
+        if sort == Sort::Dynamic {
+            return self.merged(f, key, v, None);
+        }
+        let domain = domain.clone();
+        let put = CoreExpr::Put {
+            base: f,
+            key,
+            value: v,
+            domain,
+        };
+        Ok(self.bind(put, sort))
+    }
+
+    /// The sort of `f` with `v` at a key of sort `dom`, and both in the forms that sort gives
+    /// them: as they are when no function sort holds both
+    fn entry_sorts(&mut self, f: CoreVal, v: CoreVal, dom: &Sort) -> R<(CoreVal, CoreVal, Sort)> {
+        let entry = sorts::function(dom.clone(), sorts::of(&v));
+        let sort = sorts::join(&sorts::of(&f), &entry);
+        if !sorts::has_dynamic(&sort) {
+            return Ok((f, v, sort));
+        }
+        if !self.has_arena() {
+            return unsupported("a function whose values have different shapes");
+        }
+        let Sort::Function { range, .. } = &sort else {
+            return Ok((f, v, Sort::Dynamic));
+        };
+        let (f, v) = (self.convert(f, &sort, None), self.convert(v, range, None));
+        Ok((f, v, sort))
     }
 
     /// `f` with `v` at `key`, whose keys all have the sort `dom`
@@ -428,20 +503,13 @@ impl<'a> Spec<'a> {
         v: CoreVal,
         dom: &Sort,
     ) -> R<CoreVal> {
-        let entry = sorts::function(dom.clone(), sorts::of(&v));
         if self.input.request.target().is_gpu() {
             return unsupported("a GPU target: a function built a key at a time");
         }
-        let sort = sorts::join(&sorts::of(&f), &entry);
-        let (f, v) = if !sorts::has_dynamic(&sort) {
-            (f, v)
-        } else if !self.has_arena() {
-            return unsupported("a function whose values have different shapes");
-        } else if let Sort::Function { range, .. } = &sort {
-            (self.convert(f, &sort, None), self.convert(v, range, None))
-        } else {
+        let (f, v, sort) = self.entry_sorts(f, v, dom)?;
+        if sort == Sort::Dynamic {
             return self.merged(f, CoreVal::Static(key), v, None);
-        };
+        }
         Ok(self.bind(
             CoreExpr::Insert {
                 base: f,

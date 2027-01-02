@@ -767,7 +767,7 @@ impl<'a> Spec<'a> {
                     if matches!(sorts::of(&v.value), Sort::Set(_) | Sort::Dynamic) =>
                 {
                     let selected = self.trial(|s| {
-                        s.selected_entries(expr, env, &mut Vec::new(), st, super::MAX_UNFOLD as u32)
+                        s.selected_entries(expr, env, &mut Vec::new(), st, super::MAX_UNFOLD)
                     });
                     match selected {
                         Ok(n) => n,

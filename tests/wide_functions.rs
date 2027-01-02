@@ -239,3 +239,108 @@ fn a_fixed_domain_is_known_in_every_form() {
         answers(&spec, "interp", &[], (0, (38, 43, 5)));
     }
 }
+
+/// A function over few of many possible keys: the same answer as TLC wherever it is read,
+/// changed, compared, converted to one over every key, or kept in a set
+#[test]
+fn a_function_over_few_of_many_keys_answers() {
+    let cases: &[(&str, &str, (i64, (u64, u64, u64)), usize)] = &[
+        (
+            "Read",
+            "DOMAIN F(x, q) = {x, q} /\\ F(x, q)[x] = x + 1 /\\ F(x, q) = F(q, x) \
+             /\\ (F(x, q) = F(x, x)) = (x = q) \
+             /\\ Cardinality({F(x, q), F(q, x), F(x, x)}) = IF x = q THEN 1 ELSE 2",
+            (0, (21, 38, 7)),
+            0,
+        ),
+        (
+            "Changed",
+            "LET g == [F(x, q) EXCEPT ![x] = 0] IN g[x] = 0 /\\ (x # q => g[q] = q + 1) \
+             /\\ [g EXCEPT ![x] = @ + x + 1] = F(x, q) /\\ DOMAIN g = {q, x}",
+            (0, (21, 38, 7)),
+            0,
+        ),
+        (
+            "Converted",
+            "LET g == IF x < q THEN F(x, q) ELSE [k \\in 1..LAST |-> k + 1] \
+             IN g[x] = x + 1 /\\ Cardinality(DOMAIN g) = IF x < q THEN 2 ELSE LAST",
+            (0, (21, 38, 7)),
+            0,
+        ),
+        (
+            "Merged",
+            "LET g == F(x, q) @@ (3 :> 9) IN g[x] = x + 1 \
+             /\\ g[3] = (IF 3 \\in {x, q} THEN 4 ELSE 9) /\\ DOMAIN g = {x, q, 3}",
+            (0, (21, 38, 7)),
+            0,
+        ),
+        (
+            "Nested",
+            "LET f == [k \\in {x, q} |-> F(k, 2)] IN f[x][2] = 3 /\\ f[q] = F(2, q) \
+             /\\ <<f, 1>> = <<[k \\in {q, x} |-> F(2, k)], 1>>",
+            (0, (21, 38, 7)),
+            0,
+        ),
+        (
+            "TupleKeys",
+            "LET f == [k \\in {<<x, 1>>, <<q, 2>>} |-> k[1] + k[2]] IN f[<<x, 1>>] = x + 1 \
+             /\\ f[<<q, 2>>] = q + 2 /\\ DOMAIN f = {<<q, 2>>, <<x, 1>>}",
+            (0, (21, 38, 7)),
+            0,
+        ),
+        ("Violated", "F(x, q)[x] < LAST", (12, (16, 24, 6)), 6),
+        (
+            "BadBody",
+            "LET f == [k \\in {x, q} |-> IF k = LAST THEN <<1>>[2] ELSE k] IN f[x] = x",
+            (75, (20, 29, 7)),
+            7,
+        ),
+        ("BadKey", "F(x, q)[2] = 3", (75, (1, 1, 1)), 1),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, inv, (code, totals), length) in cases {
+        for last in [64, 65, 129, 1_000] {
+            let module = format!("{name}{last}");
+            let body = format!(
+                "q == n\nF(a, b) == [k \\in {{a, b}} |-> k + 1]\n\
+                 Init == x = 1 /\\ n \\in {{1, 2, LAST}}\n\
+                 Next == /\\ x' = IF x = LAST THEN 1 \
+                 ELSE IF x < 4 \\/ x > LAST - 3 THEN x + 1 ELSE LAST - 2\n        \
+                 /\\ n' \\in {{n, 2}}\n\
+                 TypeOK == x \\in 1..LAST /\\ n \\in 1..LAST\nInv == {inv}\n"
+            );
+            let cfg = "INVARIANT TypeOK\n";
+            let spec = write(dir.path(), &module, last + 1, "", &body, cfg);
+            let spill = tempfile::tempdir().unwrap();
+            let spill = spill.path().to_str().unwrap();
+            for (backend, flags) in [
+                ("jit", &[][..]),
+                ("interp", &[]),
+                ("jit", &["--compact", "65536"]),
+                ("auto", &["--compact", "65536", "--spill", spill]),
+            ] {
+                let v = check(&spec, backend, flags);
+                assert_eq!(v["exit_code"], *code, "{module} {backend} {flags:?}: {v}");
+                assert_eq!(counts(&v), *totals, "{module} {backend} {flags:?}");
+                let trace = v["trace"].as_array().map_or(0, Vec::len);
+                assert_eq!(trace, *length, "{module} {backend} {flags:?}: {v}");
+            }
+        }
+    }
+}
+
+/// A function over as many records as a set of them has, with each value read from another
+#[test]
+fn a_function_over_a_set_of_records_answers() {
+    let spec = "specs/regress/RuntimeFcn.tla";
+    let v = check(spec, "jit", &[]);
+    assert_eq!(v["exit_code"], 0, "{v}");
+    assert_eq!(counts(&v), (5_566, 32_604, 13));
+
+    let flags = ["specs/regress/RuntimeFcnTrace.cfg"];
+    let v = check(spec, "jit", &flags);
+    assert_eq!(v["exit_code"], 12, "{v}");
+    assert_eq!(counts(&v), (24, 24, 3));
+    assert_eq!(v["violation"]["property"], "Calm", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
+}

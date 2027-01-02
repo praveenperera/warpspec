@@ -8,6 +8,7 @@
 use warpspec_lir::build::{BlockBuilder, BuildError, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, LazySet};
 
+use super::graph::Graph;
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
 use crate::pipeline::lower::arena::discard_buffer;
@@ -413,6 +414,25 @@ impl Ctx<'_> {
                 }
                 self.intern_call(b, ArenaFn::FunOfVec, out.get(), parents)
             }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let x = b.share("fun", x)?;
+                let out = self.buffer(b)?;
+                let active = with_buffer(&out);
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), x.clone().field(0)?, |b, i| {
+                        let key = held.hold(Graph::key_at(&x, i.clone()))?;
+                        let key = held.hold(self.intern_part(b, graph.key, key, &active))?;
+                        let key = b.share("handle", key)?;
+                        let part = held.hold(Graph::value_at(&x, i))?;
+                        let part = held.hold(self.intern_part(b, graph.range, part, &active))?;
+                        b.arena_stmt(ArenaFn::VecPush2, vec![out.get(), key, part])
+                    })
+                })?;
+                self.intern_call(b, ArenaFn::FunOfVec, out.get(), parents)
+            }
         }
     }
 
@@ -431,6 +451,7 @@ impl Ctx<'_> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => return Ok(None),
         };
         let Some(seed) = &u.seed else {
@@ -573,6 +594,20 @@ impl Ctx<'_> {
                     })?;
                 }
                 self.guard_fail(b, found.get(), site)?;
+                Ok(out.get())
+            }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let out = b.let_val("fun", rep.zero(u)?)?;
+                let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
+                self.each_whole(b, ArenaFn::Members, dom, site, &|b, _, key| {
+                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key.clone()], site)?;
+                    let key = self.typed(b, key, graph.key, site)?;
+                    let part = self.typed(b, part, graph.range, site)?;
+                    self.enter(b, graph, &out, key, part)
+                })?;
                 Ok(out.get())
             }
             Rep::Fun(k, r) => {
