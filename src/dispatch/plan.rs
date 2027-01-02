@@ -4,7 +4,7 @@
 //! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
-use crate::request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
+use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use warpspec_gen::pipeline::types::GenerationLimit;
@@ -50,7 +50,7 @@ impl MayInterpret {
 
 /// The option that only a compiled search has, which bars the interpreter from the check
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NeedsCompiled {
+pub(crate) enum NeedsCompiled {
     Checkpoint,
     /// A compact table, a spill budget or a fixed frontier
     Storage,
@@ -72,11 +72,100 @@ impl NeedsCompiled {
     }
 }
 
+/// The option that keeps the interpreter from searching whatever the spec
+fn needs_compiled(asked: &Asked<'_>) -> Option<NeedsCompiled> {
+    let Features {
+        checkpoint,
+        recover,
+        auto_ram,
+        frontier,
+        ..
+    } = asked.features;
+    let compact = match asked.storage.table {
+        Table::Compact { .. } => true,
+        Table::Fixed(_) | Table::Growing => false,
+    };
+    if checkpoint.is_some() || recover.is_some() {
+        Some(NeedsCompiled::Checkpoint)
+    } else if compact
+        || asked.storage.spill.is_some()
+        || auto_ram.is_some()
+        || frontier.is_some_and(|states| states > 0)
+    {
+        Some(NeedsCompiled::Storage)
+    } else {
+        None
+    }
+}
+
+/// Why no effect-free run of the interpreter beside a check can answer in its place
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unprobed {
+    Continue,
+    Dfid,
+    Walk,
+    /// A state dump or coverage, which the command writes from its own search
+    Graph,
+    /// A counterexample file of the command's own
+    TraceFile,
+    /// A compile budget of the user's that must stop the check
+    CompileBudget,
+    /// The command compiles or reports, and searches nothing
+    NoSearch,
+    Barred(NeedsCompiled),
+}
+
+impl Unprobed {
+    /// Why no probe runs beside the search `asked` for, if none does
+    pub(crate) fn of(asked: &Asked<'_>) -> Option<Self> {
+        match asked.mode {
+            Mode::Bfs => {}
+            Mode::Continue => return Some(Self::Continue),
+            Mode::Dfid(_) => return Some(Self::Dfid),
+            Mode::Walk(_) => return Some(Self::Walk),
+        }
+        let compile = asked.compile;
+        if asked.features.build_only || asked.features.gpu_report {
+            Some(Self::NoSearch)
+        } else if asked.dumps.graph_flag().is_some() {
+            Some(Self::Graph)
+        } else if asked.dumps.traces().next().is_some() {
+            Some(Self::TraceFile)
+        } else if let Some(barred) = needs_compiled(asked) {
+            Some(Self::Barred(barred))
+        } else if matches!(compile.max_temps, Some(GenerationLimit::Requested(_)))
+            || compile.locks_capacity()
+            || compile.max_code_bytes.is_some()
+        {
+            Some(Self::CompileBudget)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Self::Continue => "a continued search runs on one engine",
+            Self::Dfid => "a depth-first search runs on one engine",
+            Self::Walk => "random walks run on one engine",
+            Self::Graph => "a state dump or coverage follows one engine's search",
+            Self::TraceFile => "one engine alone writes a counterexample file",
+            Self::CompileBudget => {
+                "a compile budget must stop the check whatever the interpreter finds"
+            }
+            Self::NoSearch => "this command searches nothing",
+            Self::Barred(barred) => barred.why(),
+        }
+    }
+}
+
 /// What the command line alone decides, fixed before the spec loads
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) storage: Storage,
     pub(super) depth: Option<NonZeroU32>,
+    /// The option that bars the interpreter whatever the spec
+    barred: Option<NeedsCompiled>,
     live_spill_ram: Option<u64>,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
@@ -137,15 +226,9 @@ impl CpuOnly {
 impl Plan {
     /// Whether the interpreter has what the options ask for whatever the spec
     fn interpreter(&self) -> Result<MayInterpret, NeedsCompiled> {
-        if self.storage.checkpoint.active() {
-            Err(NeedsCompiled::Checkpoint)
-        } else if matches!(self.storage.table, Keys::Compact(_))
-            || self.storage.spill.is_some()
-            || self.storage.frontier.is_some()
-        {
-            Err(NeedsCompiled::Storage)
-        } else {
-            Ok(MayInterpret(()))
+        match self.barred {
+            Some(barred) => Err(barred),
+            None => Ok(MayInterpret(())),
         }
     }
 
@@ -336,9 +419,10 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         memory,
     )
     .map_err(|e| Refusal::Storage(e.to_string()))?;
-    let mut plan = Plan {
+    Ok(Plan {
         storage,
         depth,
+        barred: needs_compiled(&r.asked()),
         live_spill_ram: r.storage.live_spill_ram,
         cpu_only,
         graph,
@@ -347,7 +431,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             .state
             .as_ref()
             .is_some_and(|d| matches!(d.format, interp::DumpFormat::Dot { .. })),
-        probes: false,
+        probes: Unprobed::of(&r.asked()).is_none(),
         admits_cpu: match r.backend {
             Backend::Automatic { .. } | Backend::Cpu(_) => true,
             Backend::Gpu { .. } => false,
@@ -355,17 +439,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         streams_from_interpreter: !matches!(r.mode, Mode::Continue)
             && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
                 || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
-    };
-    // a breadth-first search with no file of the command's own to write, on storage the
-    // interpreter has, and with no compile budget of the user's that must stop the check
-    plan.probes = matches!(r.mode, Mode::Bfs)
-        && plan.graph.is_none()
-        && r.dumps.traces().next().is_none()
-        && plan.interpreter().is_ok()
-        && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
-        && !r.compile.locks_capacity()
-        && r.compile.max_code_bytes.is_none();
-    Ok(plan)
+    })
 }
 
 #[cfg(test)]

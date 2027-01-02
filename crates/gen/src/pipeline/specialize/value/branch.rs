@@ -1,6 +1,7 @@
 //! Boolean operators and the values a condition picks between, each operand evaluated only where
 //! TLC evaluates it
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, Literal};
 
@@ -98,9 +99,10 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
                 Ok(self.convert(v, &Sort::Bool, id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
-                unsupported("an invariant whose shape varies across states")
-            }
+            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
+                DeclineRule::VaryingShape,
+                "an invariant whose shape varies across states",
+            ),
             CoreVal::Static(_)
             | CoreVal::Dynamic(
                 _,
@@ -114,7 +116,10 @@ impl<'a> Spec<'a> {
                 | Sort::Record(_)
                 | Sort::Variants(_)
                 | Sort::Function { .. },
-            ) => unsupported("an invariant that evaluates to a non-boolean value"),
+            ) => unsupported(
+                DeclineRule::OperandSort,
+                "an invariant that evaluates to a non-boolean value",
+            ),
         }
     }
 
@@ -145,9 +150,10 @@ impl<'a> Spec<'a> {
                 let label = format!("A non-boolean expression was used as {what}");
                 Ok(self.of_kind(v, Sort::Bool, (FaultCause::EvalError, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
-                unsupported(format!("{what} whose shape varies across states"))
-            }
+            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
+                DeclineRule::VaryingShape,
+                format!("{what} whose shape varies across states"),
+            ),
             CoreVal::Dynamic(
                 _,
                 Sort::Int
@@ -272,7 +278,10 @@ impl<'a> Spec<'a> {
                 }
                 let sort = sorts::join(&x.sort(), &y.sort());
                 if sorts::has_dynamic(&sort) && !self.has_arena() {
-                    return unsupported("a conditional whose arms have values of different shapes");
+                    return unsupported(
+                        DeclineRule::VaryingShape,
+                        "a conditional whose arms have values of different shapes",
+                    );
                 }
                 let shapes: Vec<ShapeId> = [&x, &y]
                     .into_iter()
@@ -367,7 +376,10 @@ impl<'a> Spec<'a> {
         }
         let sort = sorts::join(&sorts::of(&x), &sorts::of(&y));
         if sorts::has_dynamic(&sort) && !self.has_arena() {
-            return unsupported("a conditional whose arms have values of different shapes");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a conditional whose arms have values of different shapes",
+            );
         }
         // a choice joins both to a wider sort, whose conversions no value fails
         let (x, y) = (self.convert(x, &sort, None), self.convert(y, &sort, None));

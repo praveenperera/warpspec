@@ -9,11 +9,14 @@
 //! and every spill budget on each), `WARPSPEC_STRESS_REPS` (repeats of every run) and
 //! `WARPSPEC_STRESS_THREADS` (a comma-separated thread list)
 
+#[path = "support/runner.rs"]
+mod runner;
+
 use std::path::PathBuf;
 use std::num::NonZeroUsize;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use runner::warpspec_host;
 use serde_json::Value;
 
 /// distinct, generated and depth of a completed search
@@ -216,7 +219,7 @@ impl Drop for SpillDir {
 fn run(model: &str, threads: usize, sizing: Sizing) -> Outcome {
     let spill = SpillDir::new();
     let dir = &spill.0;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec-host"));
+    let mut cmd = warpspec_host();
     cmd.args([
         "gen-cpu-bfs",
         "--model",

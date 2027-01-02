@@ -1,6 +1,7 @@
 //! Static policy guardrails: single-owner environment variable reads and forbidden
 //! `#[derive(Default)]` on soundness, dispatch, and admission policy types
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use syn::punctuated::Punctuated;
@@ -8,9 +9,42 @@ use syn::{Attribute, Item, Meta, Token};
 
 use super::report::{Found, RuleKind};
 use super::rules::{ENV_VAR_OWNERS, FORBIDDEN_DEFAULT_DERIVES};
-use super::scan::{Omit, flatten, parse, path_pairs, production_tokens, workspace_sources};
+use super::scan::{
+    Omit, Tok, flatten, parse, path_pairs, production_tokens, use_leaves, workspace_sources,
+};
 
-/// Flags any production `std::env::var` or `std::env::var_os` call outside [`ENV_VAR_OWNERS`]
+/// The functions of `std::env` that read environment variables
+const ENV_READS: &[&str] = &["var", "var_os", "vars", "vars_os"];
+
+/// Each production read of an environment variable among `toks`, and each `use` that lets one
+/// pass under a name this cannot see: a glob of `std::env`, or a rename of it or of `std`
+fn env_reads(toks: &[Tok]) -> BTreeMap<String, Vec<usize>> {
+    let mut reads = BTreeMap::new();
+    for name in ENV_READS {
+        let lines = path_pairs(toks, "env", name);
+        if !lines.is_empty() {
+            reads.insert(format!("env::{name}"), lines);
+        }
+    }
+    for leaf in use_leaves(toks) {
+        let path: Vec<&str> = leaf.path.iter().map(String::as_str).collect();
+        let hides = match path.as_slice() {
+            ["std", "env", "*"] => true,
+            ["std"] | ["std", "self" | "env"] | ["std", "env", "self"] => leaf.renamed,
+            _ => false,
+        };
+        if hides {
+            let rename = if leaf.renamed { " as" } else { "" };
+            reads
+                .entry(format!("use {}{rename}", path.join("::")))
+                .or_default()
+                .push(leaf.line);
+        }
+    }
+    reads
+}
+
+/// Flags any production read of an environment variable outside [`ENV_VAR_OWNERS`]
 pub(super) fn check_env_owners(root: &Path, found: &mut Found) {
     for src in workspace_sources(root, "env-var-owner", found) {
         for (path, streams) in production_tokens(root, &src, Omit::Tests, found) {
@@ -29,17 +63,14 @@ pub(super) fn check_env_owners(root: &Path, found: &mut Found) {
                 })
                 .map(|o| format!(" (sibling owner `{}`: {})", o.file, o.why))
                 .unwrap_or_default();
-            for (name, lines) in [
-                ("env::var", path_pairs(&toks, "env", "var")),
-                ("env::var_os", path_pairs(&toks, "env", "var_os")),
-            ] {
+            for (name, lines) in env_reads(&toks) {
                 for line in lines {
                     found.at_path(
                         RuleKind::UnownedEnvRead,
                         &path,
                         Some(line),
                         format!(
-                            "direct `{name}` read outside ENV_VAR_OWNERS; route environment \
+                            "`{name}` outside ENV_VAR_OWNERS; route environment \
                              parsing through a single-owner config/env module{hint} or register \
                              the owner in xtask/src/arch/rules.rs"
                         ),

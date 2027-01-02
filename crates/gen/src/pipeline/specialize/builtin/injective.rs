@@ -1,5 +1,6 @@
 //! `IsInjective`, over the form of the function
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId};
 
@@ -20,13 +21,18 @@ impl<'a> Spec<'a> {
         let mut images = Vec::with_capacity(fields.len());
         for (_, value) in fields {
             if self.form(st, value, env).reduces() != Some(true) {
-                return unsupported_builtin("IsInjective on a record set with lazy fields", id);
+                return unsupported_builtin(
+                    DeclineRule::LazyValue,
+                    "IsInjective on a record set with lazy fields",
+                    id,
+                );
             }
             images.push(self.value(value, env, st)?);
         }
         let sort = sorts::join_all(images.iter().map(sorts::of));
         if !comparison_is_total(&sort, self.types) {
             return unsupported_builtin(
+                DeclineRule::IncomparableOperands,
                 "IsInjective may compare incompatible record-set fields",
                 id,
             );
@@ -66,7 +72,11 @@ impl<'a> Spec<'a> {
         let possible_record_set = matches!(&sort, Sort::Set(elem)
             if matches!(**elem, Sort::Bottom | Sort::Dynamic | Sort::Record(_) | Sort::Variants(_)));
         if sort == Sort::Dynamic || possible_record_set {
-            return unsupported_builtin("IsInjective needs a known function or record set", id);
+            return unsupported_builtin(
+                DeclineRule::RuntimeOperand,
+                "IsInjective needs a known function or record set",
+                id,
+            );
         }
         if !sort.is_function() {
             return self.fail(
@@ -77,7 +87,11 @@ impl<'a> Spec<'a> {
         }
         let image = sorts::apply(&sort);
         if !comparison_is_total(&image, self.types) {
-            return unsupported_builtin("IsInjective may compare incompatible function images", id);
+            return unsupported_builtin(
+                DeclineRule::IncomparableOperands,
+                "IsInjective may compare incompatible function images",
+                id,
+            );
         }
         let different = |s: &mut Self, i, j| {
             let a = s.apply(f.clone(), i, id)?;

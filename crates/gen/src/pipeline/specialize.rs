@@ -53,6 +53,7 @@ mod undo;
 mod value;
 mod varying;
 
+use crate::pipeline::DeclineRule;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -228,11 +229,22 @@ impl<'a> St<'a> {
             Mode::Witness => Mode::WitnessPrime,
             Mode::Edge => Mode::Post,
             Mode::Primed | Mode::WitnessPrime | Mode::Post => {
-                return unsupported("a doubly primed expression");
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "a doubly primed expression",
+                );
             }
-            Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
+            Mode::Candidate => {
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "a primed expression in a CONSTRAINT",
+                );
+            }
             Mode::Init | Mode::State | Mode::View | Mode::Atom => {
-                return unsupported("a primed expression outside an action");
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "a primed expression outside an action",
+                );
             }
         };
         Ok(St {
@@ -573,7 +585,7 @@ impl<'a> Spec<'a> {
         if matches!(result, Ok(_) | Err(Halt::Fails(_))) && self.b.sites()[first..].iter().any(|site| {
             matches!(site.cause, SiteCause::Trap { reason, .. } if order_sensitive(reason))
         }) {
-            result = unsupported("a Java operand with an unresolved evaluation order");
+            result = unsupported(DeclineRule::UnprovenOperation, "a Java operand with an unresolved evaluation order");
         }
         result.map_err(|halt| match halt {
             Halt::Decline(decline) if decline.needs_order() => {

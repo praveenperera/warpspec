@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::util::{self, Waited};
 use crate::verify::release_record::{
-    AUDIT_SHARDS, CommitSha, Platform, Sha256Digest, ShardInventory, ShardResult, ShardStatus,
+    AUDIT_SHARDS, AuditEngines, CommitSha, Platform, Sha256Digest, ShardInventory, ShardResult,
+    ShardStatus,
 };
 
 /// Selection and resource limits for the soundness audit
@@ -265,6 +266,7 @@ struct Checkout {
 fn evidence(
     checkout: Option<&Checkout>,
     prebuilt: bool,
+    engines: AuditEngines,
     summaries: &BTreeMap<Shard, Summary>,
 ) -> Result<Option<ShardInventory>> {
     let Some(Checkout {
@@ -285,6 +287,7 @@ fn evidence(
             platform,
             commit_sha: commit_sha.clone(),
             tests_sha256: Sha256Digest::from_hasher(s.tests.clone()),
+            engines,
             index,
             passed: s.passed,
             failed: s.failed,
@@ -358,6 +361,7 @@ struct Suite<'a> {
     bin: &'a Path,
     filtered: usize,
     timeout: Duration,
+    engines: AuditEngines,
 }
 
 impl Suite<'_> {
@@ -371,6 +375,7 @@ impl Suite<'_> {
             .env("HOME", home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("WARPSPEC_TEST_CACHE_DIR", home.join("models"));
+        self.engines.require(&mut cmd);
         // keep the installed toolchain, registry and mirrors visible under an isolated HOME
         for (key, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
             if env::var_os(key).is_none() {
@@ -445,6 +450,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
         bin: &bin,
         filtered: names.len() - 1,
         timeout,
+        engines: AuditEngines::EVERY,
     };
     let mut jobs = Vec::new();
     for (shard, test) in partition(&names) {
@@ -534,7 +540,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
     }
     if let Some(path) = opts.json_out {
         let report = ReportFile {
-            soundness_audit: evidence(checkout.as_ref(), prebuilt, &summaries)?,
+            soundness_audit: evidence(checkout.as_ref(), prebuilt, suite.engines, &summaries)?,
             checkout,
             prebuilt,
             total_tests: names.len(),
@@ -563,13 +569,15 @@ mod tests {
         let results = BTreeMap::from([(Shard(1), summary)]);
         if !matches!(env::consts::OS, "linux" | "macos") {
             assert!(
-                evidence(Some(&checkout), false, &results)
+                evidence(Some(&checkout), false, AuditEngines::EVERY, &results)
                     .unwrap()
                     .is_none()
             );
             return;
         }
-        let counts = evidence(Some(&checkout), false, &results).unwrap().unwrap();
+        let counts = evidence(Some(&checkout), false, AuditEngines::EVERY, &results)
+            .unwrap()
+            .unwrap();
         let shard = counts.shard(1).unwrap();
         assert_eq!(shard.passed, 2);
         assert_eq!(shard.commit_sha, checkout.commit_sha);
@@ -578,17 +586,54 @@ mod tests {
             env::consts::OS
         );
         assert_eq!(
+            serde_json::to_value(shard).unwrap()["engines"],
+            serde_json::json!(["interp", "jit", "rustc"])
+        );
+        assert_eq!(
             shard.tests_sha256.to_string(),
             "d41b1f4e990f02500bee6eea5539409c21aea378741d9a566463d5192f526ecd"
         );
-        assert!(evidence(None, false, &results).unwrap().is_none());
-        assert!(evidence(Some(&checkout), true, &results).unwrap().is_none());
-        checkout.dirty = true;
         assert!(
-            evidence(Some(&checkout), false, &results)
+            evidence(None, false, AuditEngines::EVERY, &results)
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            evidence(Some(&checkout), true, AuditEngines::EVERY, &results)
+                .unwrap()
+                .is_none()
+        );
+        checkout.dirty = true;
+        assert!(
+            evidence(Some(&checkout), false, AuditEngines::EVERY, &results)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A stand-in for the audit binary whose only test passes when it covers the rustc runner
+    #[cfg(unix)]
+    #[test]
+    fn a_shard_covers_every_engine_it_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("soundness_audit");
+        fs::write(
+            &bin,
+            "#!/bin/sh\n[ \"$WARPSPEC_TEST_RUSTC\" = 1 ] || exit 1\n\
+             echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let suite = Suite {
+            root: dir.path(),
+            bin: &bin,
+            filtered: 0,
+            timeout: Duration::from_secs(60),
+            engines: AuditEngines::EVERY,
+        };
+        assert!(suite.execute(dir.path(), "a::b").unwrap().is_none());
     }
 
     #[test]

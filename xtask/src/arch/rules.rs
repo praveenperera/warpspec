@@ -1109,7 +1109,7 @@ pub struct EnvVarOwner {
     pub why: &'static str,
 }
 
-/// Production modules allowed to call `std::env::var` or `std::env::var_os` directly
+/// Production modules allowed to read environment variables through `std::env`
 pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
     EnvVarOwner {
         file: "crates/cuda/src/driver/api.rs",
@@ -1146,6 +1146,10 @@ pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
     EnvVarOwner {
         file: "crates/interp/src/host.rs",
         why: "owns live host adapter PATH and TLA+ IOEnv lookups",
+    },
+    EnvVarOwner {
+        file: "crates/sema/src/order.rs",
+        why: "owns reading the whole environment for the compiler's System.getenv order",
     },
     EnvVarOwner {
         file: "src/cache.rs",

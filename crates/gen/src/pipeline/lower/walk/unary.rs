@@ -1,5 +1,6 @@
 //! Operators of one operand
 
+use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, StagedVal, TypedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::CanonValue;
@@ -47,9 +48,10 @@ impl Ctx<'_> {
         let x = b.share("set", self.operand(v, &r)?)?;
         match Bits::of(&r, &x, u)? {
             Some(bits) => Ok(bits.count()?),
-            None => self
-                .l
-                .no("Cardinality of a value that is no represented set"),
+            None => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "Cardinality of a value that is no represented set",
+            ),
         }
     }
 
@@ -66,9 +68,10 @@ impl Ctx<'_> {
             | Rep::Mask(_)
             | Rep::Members(..)
             | Rep::Tuple(_)
-            | Rep::Record(_) => self
-                .l
-                .no("DOMAIN of a value that is no represented function"),
+            | Rep::Record(_) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "DOMAIN of a value that is no represented function",
+            ),
         }
     }
 
@@ -98,7 +101,10 @@ impl Ctx<'_> {
                 return bug("invalid variant domain");
             };
             let Some(domain) = rep.konst(&dom, u)? else {
-                return self.l.no("unrepresented variant domain");
+                return self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    "unrepresented variant domain",
+                );
             };
             result = StagedVal::select(
                 x.clone().field(0)?.eq(StagedVal::u32(index(tag)?))?,
@@ -186,7 +192,10 @@ impl Ctx<'_> {
                 .ok()
                 .and_then(|j| place(self.l.tree.int(j)))
             else {
-                return self.l.no("DOMAIN of a sequence past the integers held");
+                return self.l.no(
+                    DeclineRule::LoweringCapacityLimit,
+                    "DOMAIN of a sequence past the integers held",
+                );
             };
             let held = StagedVal::select(u64v(j).le(n.clone())?, u64v(1 << bit), u64v(0))?;
             words[word] = words[word].clone().bit_or(held)?;
@@ -213,7 +222,10 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no("Len of a value that is no represented sequence"),
+            | Rep::Fun(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "Len of a value that is no represented sequence",
+            ),
         }
     }
 
@@ -223,7 +235,9 @@ impl Ctx<'_> {
         match &vrep {
             Rep::Tuple(rs) => {
                 if rs.is_empty() {
-                    return self.l.no("Head of an empty tuple");
+                    return self
+                        .l
+                        .no(DeclineRule::CertainFailure, "Head of an empty tuple");
                 }
                 let tv = self.operand_in(b, v, &vrep)?;
                 let first = tv.field(0)?;
@@ -258,7 +272,10 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no("Head of a value that is no represented sequence"),
+            | Rep::Fun(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "Head of a value that is no represented sequence",
+            ),
         }
     }
 
@@ -268,7 +285,9 @@ impl Ctx<'_> {
         match &vrep {
             Rep::Tuple(rs) => {
                 if rs.is_empty() {
-                    return self.l.no("Tail of an empty tuple");
+                    return self
+                        .l
+                        .no(DeclineRule::CertainFailure, "Tail of an empty tuple");
                 }
                 let tup = self.operand_in(b, v, &vrep)?;
                 let tv = b.share("tup", tup)?;
@@ -285,7 +304,10 @@ impl Ctx<'_> {
                 match rep {
                     Rep::Seq(e, spec) => {
                         if rs.len() - 1 > spec.cap as usize {
-                            return self.l.no("Tail of a tuple longer than its target sequence");
+                            return self.l.no(
+                                DeclineRule::LoweringCapacityLimit,
+                                "Tail of a tuple longer than its target sequence",
+                            );
                         }
                         let mut parts = Vec::with_capacity(rs.len() - 1);
                         for (j, r) in rs.iter().enumerate().skip(1) {
@@ -317,7 +339,10 @@ impl Ctx<'_> {
                     | Rep::Tuple(_)
                     | Rep::Record(_)
                     | Rep::Variants(_)
-                    | Rep::Fun(..) => self.l.no("Tail in another form"),
+                    | Rep::Fun(..) => self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "Tail in another form",
+                    ),
                 }
             }
             Rep::Seq(e, spec) => {
@@ -355,7 +380,10 @@ impl Ctx<'_> {
             | Rep::Members(..)
             | Rep::Record(_)
             | Rep::Variants(_)
-            | Rep::Fun(..) => self.l.no("Tail of a value that is no represented sequence"),
+            | Rep::Fun(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "Tail of a value that is no represented sequence",
+            ),
         }
     }
 }

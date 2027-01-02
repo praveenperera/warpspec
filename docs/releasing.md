@@ -35,7 +35,7 @@ compiler memory use. Pass `-- --test-threads=N` to `scripts/ci_tests.py run`
 to override this limit.
 Use [Release records](../xtask/README.md#release-records) for the metadata, TLC suite, fuzz campaigns, cross-product tests and queued hardware checks. Collect the audit and corpus results below before assembling the record. Record the GitHub workflow runs in `$inputs/metadata.json`.
 
-The collector compares the candidate with the previous stable release in four modes. It runs with no backend flags, `--cpu-backend jit`, `--cpu` and `--cpu --cpu-backend jit`. Each run records the requested and actual backends. Schema 3 requires complete suite inventories. The verifier rejects known-wrong TLC answers in the TLC suite and any disagreement with a recorded TLC success in the corpus, even if the previous release gave the same answer.
+The collector compares the candidate with the previous stable release in four modes. It runs with no backend flags, `--cpu-backend jit`, `--cpu` and `--cpu --cpu-backend jit`. Each run records the requested and actual backends. Schema 4 requires complete suite inventories and the engines each audit shard ran. The verifier rejects known-wrong TLC answers in the TLC suite and any disagreement with a recorded TLC success in the corpus, even if the previous release gave the same answer.
 
 Only a baseline from before 0.5 can report both a GPU and a CPU engine or stop at exit 1 with `usage` or `runner` without a reason. The record keeps the old version and any CPU engine that the GPU report echoed. These stops supply no verified evidence. The text stop `init_encoding` corresponds to JSON kind `generation` with reason `init_encoding`.
 
@@ -43,7 +43,9 @@ A runner fault fails verification on either side, regardless of version. For a c
 
 ### Collect the audit results
 
-Capture one file per shard on a single platform (Linux or macOS). Use the same candidate commit on every machine.
+Capture one file per shard on a single platform (Linux or macOS). Use the same candidate commit on every machine. Both commands below set `WARPSPEC_TEST_RUSTC=1` for the tests they run, so the shards cover the interpreter, the JIT and the rustc runner, and record those engines. A shard that does not name all three is refused, so collect again with this version if yours has no `engines`. An audit run another way covers rustc only if you export `WARPSPEC_TEST_RUSTC=1` yourself.
+
+Leave `WARPSPEC_PREBUILT_MANIFEST` unset, unless it names binaries of this commit. The collector refuses a manifest with no `commit_sha` or with another commit’s.
 
 ```bash
 for k in {1..18}; do

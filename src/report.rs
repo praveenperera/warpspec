@@ -271,6 +271,11 @@ impl Output {
         self.answered_by(path, started, Answerer::Tier0Probe);
     }
 
+    /// The path of the run that last set out to answer the check
+    pub(crate) fn answered_path(&self) -> Option<&Path> {
+        self.path.as_ref().map(|started| &started.path)
+    }
+
     /// Records that the check goes on to `stage`
     pub(crate) fn reached(&mut self, stage: Stage) {
         self.stage = stage;

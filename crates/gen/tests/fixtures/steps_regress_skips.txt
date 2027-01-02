@@ -1,0 +1,187 @@
+# The specs of specs/regress that tests/steps_regress.rs can read but does not compare, and why
+AnyEq: startup stops: settled
+AnyToString: startup stops: JavaTime requires a live startup clock
+AssumeAssert: startup stops: settled
+AssumeNext: startup stops: settled
+AssumeNonBool: startup stops: settled
+BundledExt: the compiler declines: unsupported effect: an effect in an invariant or the VIEW
+CfgInvUndefined: startup stops: The invariant Inv specified in the configuration file is not defined in the specification.
+ChooseOrderMixed: the compiler declines: identity-sensitive: cannot build the set {[a |-> 0], (2 :> 0 @@ 3 :> 0)}: TLC's order cannot compare every pair of its members
+ChooseOrderSets: the compiler declines: identity-sensitive: cannot build the set {{<<0, 0>>}, {(3 :> 0), (3 :> 1)}}: TLC's order cannot compare every pair of its members
+ChooseOrderVar: its state space is too large
+CodeLimit: its state space is too large
+CrossTypeEnumErr: its states hold interned values
+CrossTypeShortCircuit: the compiler declines: identity-sensitive: cannot check equality of <<0, 1>> with <<1, "s">> as TLC does whichever is the receiver
+CupBitsetIntoEnum: its states hold interned values
+CupModelOrSet: its states hold interned values
+CupRuntimeIntoEnum: its states hold interned values
+DeepRecursion: the compiler declines: unbounded recursion: operator calls nest past 256 levels
+DyadicMsgs: its states hold interned values
+EmptyDomainOrderCycle: the compiler declines: unsupported feature: an infinite set as a value
+EmptyEnumCup: its state space is too large
+EnumExceptKinds: its states hold interned values
+EnumLargeSubset: its states hold interned values
+EnumSelect: its state space is too large
+ExceptMixedKey: its states hold interned values
+ExceptNestedFailed: its states hold interned values
+ExceptNullableNestedKey: its states hold interned values
+FamilyLoops: its state space is too large
+FieldImport: the compiler declines: identity-sensitive: cannot check equality of [zzz |-> 0, aaa |-> <<0, 0>>] with [zzz |-> 1, aaa |-> <<"s", 0>>] as TLC does whichever is the receiver
+FieldOrderReverse: the compiler declines: identity-sensitive: cannot check equality of [zzzField |-> 0, aaaField |-> <<0, 0>>] with [zzzField |-> 1, aaaField |-> <<"s", 1>>] as TLC does whichever is the receiver
+FloorDiv: its state space is too large
+FunKeyLater: the compiler declines: identity-sensitive: cannot check equality of <<"s", 0>> with (1 :> 0 @@ 3 :> 0) as TLC does whichever is the receiver
+FunMerge: its state space is too large
+FunMergeOver: the interpreter stops: semantic error in module Probe at line 3, col 19 to line 3, col 19: Unknown operator: `a'.
+FuncSetDomain: its state space is too large
+FuncSetTooMany: startup stops: settled
+FunctionDomainsPass: the compiler declines: identity-sensitive: cannot check equality of [a |-> 0] with <<1, 2>> as TLC does whichever is the receiver
+GrowFixpoint: its state space is too large
+GuardedCase: its state space is too large
+GuardedEnumCounter: its states hold interned values
+InitAssertFails: the compiler declines: Init fails before the first state
+InitFilterRuns: its state space is too large
+InitPrunedInvError: it has no states
+InstStoreModelKey: the compiler declines: identity-sensitive: an EXCEPT whose key's kind depends on the function's form
+IntBelowInit: its state space is too large
+IntOverflow: its state space is too large
+IntUnbounded: its state space is too large
+InternActionError: its states hold interned values
+InternActionExists: its states hold interned values
+InternActionNest: its states hold interned values
+InternSetOfSets: its state space is too large
+InternShapes: its state space is too large
+InternTemps: its state space is too large
+InvConstFalse: startup stops: The invariant of InvB is equal to FALSE
+InvKindClashTyped: the compiler declines: identity-sensitive: cannot check equality of {0} with A_m as TLC does whichever is the receiver
+InvNotBoolean: the compiler declines: unsupported feature: an invariant that evaluates to a non-boolean value
+InvRuntimeNotBoolean: the compiler declines: unsupported feature: an invariant that evaluates to a non-boolean value
+KeySubset: its state space is too large
+LargeConst: the compiler declines: resource limit: an interval of 10000 is too large
+LazyAlias: the compiler declines: unsupported feature: a function entry that fails, which TLC may never build: The second argument of \div is 0.
+LcpSeq: the compiler declines: unsupported feature: SequencesExt!LongestCommonPrefix, a Java method without a proven operand plan
+LocalInstance: its state space is too large
+LoopCounts: its state space is too large
+MapApplyInv: the interpreter stops: an error checking an initial state, on a value whose source the interpreter does not track, where Init gives more initial states after it and TLC counts them only when its second pass built that value
+MapBag: the compiler declines: identity-sensitive: cannot build the set {<<>>, [a |-> 1], [a |-> 1, b |-> 1]}: TLC's order cannot compare every pair of its members
+MapBagArith: its states hold interned values
+MapBagUnrelated: its states hold interned values
+MapEnumStore: the compiler declines: identity-sensitive: cannot build the set {{<<>>}, {(0 :> 0), (0 :> 1), (0 :> 2)}, {<<0>>, <<1>>, <<2>>}, {(2 :> 0), (2 :> 1), (2 :> 2)}, {(3 :> 0), (3 :> 1), (3 :> 2)}, {(0 :> 0 @@ 1 :> 0), (0 :> 0 @@ 1 :> 1), (0 :> 0 @@ 1 :> 2), (0 :> 1 @@ 1 :> 0), (0 :> 1 @@ 1 :> 1), (0 :> 1 @@ 1 :> 2), (0 :> 2 @@ 1 :> 0), (0 :> 2 @@ 1 :> 1), (0 :> 2 @@ 1 :> 2)}, {(0 :> 0 @@ 2 :> 0), (0 :> 0 @@ 2 :> 1), (0 :> 0 @@ 2 :> 2), (0 :> 1 @@ 2 :> 0), (0 :> 1 @@ 2 :> 1), (0 :> 1 @@ 2 :> 2), (0 :> 2 @@ 2 :> 0), (0 :> 2 @@ 2 :> 1), (0 :> 2 @@ 2 :> 2)}, {(0 :> 0 @@ 3 :> 0), (0 :> 0 @@ 3 :> 1), (0 :> 0 @@ 3 :> 2), (0 :> 1 @@ 3 :> 0), (0 :> 1 @@ 3 :> 1), (0 :> 1 @@ 3 :> 2), (0 :> 2 @@ 3 :> 0), (0 :> 2 @@ 3 :> 1), (0 :> 2 @@ 3 :> 2)}, {<<0, 0>>, <<0, 1>>, <<0, 2>>, <<1, 0>>, <<1, 1>>, <<1, 2>>, <<2, 0>>, <<2, 1>>, <<2, 2>>}, {(1 :> 0 @@ 3 :> 0), (1 :> 0 @@ 3 :> 1), (1 :> 0 @@ 3 :> 2), (1 :> 1 @@ 3 :> 0), (1 :> 1 @@ 3 :> 1), (1 :> 1 @@ 3 :> 2), (1 :> 2 @@ 3 :> 0), (1 :> 2 @@ 3 :> 1), (1 :> 2 @@ 3 :> 2)}, {(2 :> 0 @@ 3 :> 0), (2 :> 0 @@ 3 :> 1), (2 :> 0 @@ 3 :> 2), (2 :> 1 @@ 3 :> 0), (2 :> 1 @@ 3 :> 1), (2 :> 1 @@ 3 :> 2), (2 :> 2 @@ 3 :> 0), (2 :> 2 @@ 3 :> 1), (2 :> 2 @@ 3 :> 2)}, {(0 :> 0 @@ 1 :> 0 @@ 2 :> 0), (0 :> 0 @@ 1 :> 0 @@ 2 :> 1), (0 :> 0 @@ 1 :> 0 @@ 2 :> 2), (0 :> 0 @@ 1 :> 1 @@ 2 :> 0), (0 :> 0 @@ 1 :> 1 @@ 2 :> 1), (0 :> 0 @@ 1 :> 1 @@ 2 :> 2), (0 :> 0 @@ 1 :> 2 @@ 2 :> 0), (0 :> 0 @@ 1 :> 2 @@ 2 :> 1), (0 :> 0 @@ 1 :> 2 @@ 2 :> 2), (0 :> 1 @@ 1 :> 0 @@ 2 :> 0), (0 :> 1 @@ 1 :> 0 @@ 2 :> 1), (0 :> 1 @@ 1 :> 0 @@ 2 :> 2), (0 :> 1 @@ 1 :> 1 @@ 2 :> 0), (0 :> 1 @@ 1 :> 1 @@ 2 :> 1), (0 :> 1 @@ 1 :> 1 @@ 2 :> 2), (0 :> 1 @@ 1 :> 2 @@ 2 :> 0), (0 :> 1 @@ 1 :> 2 @@ 2 :> 1), (0 :> 1 @@ 1 :> 2 @@ 2 :> 2), (0 :> 2 @@ 1 :> 0 @@ 2 :> 0), (0 :> 2 @@ 1 :> 0 @@ 2 :> 1), (0 :> 2 @@ 1 :> 0 @@ 2 :> 2), (0 :> 2 @@ 1 :> 1 @@ 2 :> 0), (0 :> 2 @@ 1 :> 1 @@ 2 :> 1), (0 :> 2 @@ 1 :> 1 @@ 2 :> 2), (0 :> 2 @@ 1 :> 2 @@ 2 :> 0), (0 :> 2 @@ 1 :> 2 @@ 2 :> 1), (0 :> 2 @@ 1 :> 2 @@ 2 :> 2)}, {(0 :> 0 @@ 1 :> 0 @@ 3 :> 0), (0 :> 0 @@ 1 :> 0 @@ 3 :> 1), (0 :> 0 @@ 1 :> 0 @@ 3 :> 2), (0 :> 0 @@ 1 :> 1 @@ 3 :> 0), (0 :> 0 @@ 1 :> 1 @@ 3 :> 1), (0 :> 0 @@ 1 :> 1 @@ 3 :> 2), (0 :> 0 @@ 1 :> 2 @@ 3 :> 0), (0 :> 0 @@ 1 :> 2 @@ 3 :> 1), (0 :> 0 @@ 1 :> 2 @@ 3 :> 2), (0 :> 1 @@ 1 :> 0 @@ 3 :> 0), (0 :> 1 @@ 1 :> 0 @@ 3 :> 1), (0 :> 1 @@ 1 :> 0 @@ 3 :> 2), (0 :> 1 @@ 1 :> 1 @@ 3 :> 0), (0 :> 1 @@ 1 :> 1 @@ 3 :> 1), (0 :> 1 @@ 1 :> 1 @@ 3 :> 2), (0 :> 1 @@ 1 :> 2 @@ 3 :> 0), (0 :> 1 @@ 1 :> 2 @@ 3 :> 1), (0 :> 1 @@ 1 :> 2 @@ 3 :> 2), (0 :> 2 @@ 1 :> 0 @@ 3 :> 0), (0 :> 2 @@ 1 :> 0 @@ 3 :> 1), (0 :> 2 @@ 1 :> 0 @@ 3 :> 2), (0 :> 2 @@ 1 :> 1 @@ 3 :> 0), (0 :> 2 @@ 1 :> 1 @@ 3 :> 1), (0 :> 2 @@ 1 :> 1 @@ 3 :> 2), (0 :> 2 @@ 1 :> 2 @@ 3 :> 0), (0 :> 2 @@ 1 :> 2 @@ 3 :> 1), (0 :> 2 @@ 1 :> 2 @@ 3 :> 2)}, {(0 :> 0 @@ 2 :> 0 @@ 3 :> 0), (0 :> 0 @@ 2 :> 0 @@ 3 :> 1), (0 :> 0 @@ 2 :> 0 @@ 3 :> 2), (0 :> 0 @@ 2 :> 1 @@ 3 :> 0), (0 :> 0 @@ 2 :> 1 @@ 3 :> 1), (0 :> 0 @@ 2 :> 1 @@ 3 :> 2), (0 :> 0 @@ 2 :> 2 @@ 3 :> 0), (0 :> 0 @@ 2 :> 2 @@ 3 :> 1), (0 :> 0 @@ 2 :> 2 @@ 3 :> 2), (0 :> 1 @@ 2 :> 0 @@ 3 :> 0), (0 :> 1 @@ 2 :> 0 @@ 3 :> 1), (0 :> 1 @@ 2 :> 0 @@ 3 :> 2), (0 :> 1 @@ 2 :> 1 @@ 3 :> 0), (0 :> 1 @@ 2 :> 1 @@ 3 :> 1), (0 :> 1 @@ 2 :> 1 @@ 3 :> 2), (0 :> 1 @@ 2 :> 2 @@ 3 :> 0), (0 :> 1 @@ 2 :> 2 @@ 3 :> 1), (0 :> 1 @@ 2 :> 2 @@ 3 :> 2), (0 :> 2 @@ 2 :> 0 @@ 3 :> 0), (0 :> 2 @@ 2 :> 0 @@ 3 :> 1), (0 :> 2 @@ 2 :> 0 @@ 3 :> 2), (0 :> 2 @@ 2 :> 1 @@ 3 :> 0), (0 :> 2 @@ 2 :> 1 @@ 3 :> 1), (0 :> 2 @@ 2 :> 1 @@ 3 :> 2), (0 :> 2 @@ 2 :> 2 @@ 3 :> 0), (0 :> 2 @@ 2 :> 2 @@ 3 :> 1), (0 :> 2 @@ 2 :> 2 @@ 3 :> 2)}, {<<0, 0, 0>>, <<0, 0, 1>>, <<0, 0, 2>>, <<0, 1, 0>>, <<0, 1, 1>>, <<0, 1, 2>>, <<0, 2, 0>>, <<0, 2, 1>>, <<0, 2, 2>>, <<1, 0, 0>>, <<1, 0, 1>>, <<1, 0, 2>>, <<1, 1, 0>>, <<1, 1, 1>>, <<1, 1, 2>>, <<1, 2, 0>>, <<1, 2, 1>>, <<1, 2, 2>>, <<2, 0, 0>>, <<2, 0, 1>>, <<2, 0, 2>>, <<2, 1, 0>>, <<2, 1, 1>>, <<2, 1, 2>>, <<2, 2, 0>>, <<2, 2, 1>>, <<2, 2, 2>>}, {(0 :> 0 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 0), (0 :> 0 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 1), (0 :> 0 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 2), (0 :> 0 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 0), (0 :> 0 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 1), (0 :> 0 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 2), (0 :> 0 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 0), (0 :> 0 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 1), (0 :> 0 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 2), (0 :> 0 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 0), (0 :> 0 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 1), (0 :> 0 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 2), (0 :> 0 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 0), (0 :> 0 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 1), (0 :> 0 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 2), (0 :> 0 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 0), (0 :> 0 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 1), (0 :> 0 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 2), (0 :> 0 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 0), (0 :> 0 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 1), (0 :> 0 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 2), (0 :> 0 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 0), (0 :> 0 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 1), (0 :> 0 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 2), (0 :> 0 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 0), (0 :> 0 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 1), (0 :> 0 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 2), (0 :> 1 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 0), (0 :> 1 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 1), (0 :> 1 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 2), (0 :> 1 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 0), (0 :> 1 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 1), (0 :> 1 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 2), (0 :> 1 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 0), (0 :> 1 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 1), (0 :> 1 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 2), (0 :> 1 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 0), (0 :> 1 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 1), (0 :> 1 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 2), (0 :> 1 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 0), (0 :> 1 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 1), (0 :> 1 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 2), (0 :> 1 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 0), (0 :> 1 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 1), (0 :> 1 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 2), (0 :> 1 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 0), (0 :> 1 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 1), (0 :> 1 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 2), (0 :> 1 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 0), (0 :> 1 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 1), (0 :> 1 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 2), (0 :> 1 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 0), (0 :> 1 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 1), (0 :> 1 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 2), (0 :> 2 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 0), (0 :> 2 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 1), (0 :> 2 @@ 1 :> 0 @@ 2 :> 0 @@ 3 :> 2), (0 :> 2 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 0), (0 :> 2 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 1), (0 :> 2 @@ 1 :> 0 @@ 2 :> 1 @@ 3 :> 2), (0 :> 2 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 0), (0 :> 2 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 1), (0 :> 2 @@ 1 :> 0 @@ 2 :> 2 @@ 3 :> 2), (0 :> 2 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 0), (0 :> 2 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 1), (0 :> 2 @@ 1 :> 1 @@ 2 :> 0 @@ 3 :> 2), (0 :> 2 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 0), (0 :> 2 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 1), (0 :> 2 @@ 1 :> 1 @@ 2 :> 1 @@ 3 :> 2), (0 :> 2 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 0), (0 :> 2 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 1), (0 :> 2 @@ 1 :> 1 @@ 2 :> 2 @@ 3 :> 2), (0 :> 2 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 0), (0 :> 2 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 1), (0 :> 2 @@ 1 :> 2 @@ 2 :> 0 @@ 3 :> 2), (0 :> 2 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 0), (0 :> 2 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 1), (0 :> 2 @@ 1 :> 2 @@ 2 :> 1 @@ 3 :> 2), (0 :> 2 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 0), (0 :> 2 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 1), (0 :> 2 @@ 1 :> 2 @@ 2 :> 2 @@ 3 :> 2)}}: TLC's order cannot compare every pair of its members
+MapExceptErr: its states hold interned values
+MapMember: the compiler declines: identity-sensitive: cannot build the set {(0 :> 0 @@ 1 :> 1 @@ 2 :> 2), <<1, 2>>, <<0, 0, 0>>}: TLC's order cannot compare every pair of its members
+MapMixedTrace: its states hold interned values
+MapPairSingle: its states hold interned values
+MapSeqConstraint: the compiler declines: unsupported feature: Len of a value whose sort is no sequence
+MapSmallTypeOK: the compiler declines: identity-sensitive: cannot build the set {(0 :> 1), (0 :> 2 @@ 1 :> 2), <<3>>}: TLC's order cannot compare every pair of its members
+MapToSeq: the compiler declines: unsupported feature: a Seq membership test on a value without a sequence sort
+MapTupleKey: the compiler declines: unsupported feature: a function constructor mixing a tuple bound with others
+MapTypedSure: its states hold interned values
+MapZSeq: the compiler declines: identity-sensitive: walking a constant definition whose set may repeat members: TLC shares the value and meets each repeat only until some operation builds it in place
+MemFilter: its states print intervals
+MemberOrder: its states print intervals
+MemberSuffix: its states print intervals
+MemberSuffixView: its states print intervals
+MixedEnumBoolEq: its states hold interned values
+MixedKindLeaf: its states hold interned values
+MixedUniverseSet: its states hold interned values
+ModelKeyTuple: the compiler declines: identity-sensitive: cannot check equality of (m :> 0) with <<1>> as TLC does whichever is the receiver
+NatSubsetKey: its state space is too large
+NestFwd: the interpreter stops: load error in module NestFwd: cannot find source file for module NestFwdCommon imported in module NestFwd
+NestParam: its state space is too large
+NestedHandles: its states hold interned values
+ParamStateInst: its state space is too large
+ParamStoreModelKey: the compiler declines: identity-sensitive: an EXCEPT whose key's kind depends on the function's form
+PermsOfRuntime: the compiler declines: identity-sensitive: an assignment from a set TLC may or may not keep lazily over a set that repeats members, which decides whether it enumerates the repeats
+RecAccumLoop: the compiler declines: identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell
+RecAgeBound: its state space is too large
+RecCacheGuard: the interpreter stops: evaluation recursed deeper than the interpreter allows
+RecDataWalk: its state space is too large
+RecFunLoop: its state space is too large
+RecRunaway: the interpreter stops: evaluation recursed deeper than the interpreter allows
+RecTailLoop: its state space is too large
+RecordFieldsBothErrorNext: its states hold interned values
+RuntimeAssertEq: the compiler declines: unsupported effect: an effect in an invariant or the VIEW
+RuntimeFcn: the compiler declines: unsupported feature: a function over more than 64 values of one kind
+RuntimeTupleModelKey: the compiler declines: identity-sensitive: an EXCEPT whose key's kind depends on the function's form
+SameLevel: its state space is too large
+ScopedValue: startup stops: parameterized instance changes the arguments to Q!None in ScopedNone
+SelectSeqRuntime: its state space is too large
+SeqCons: its state space is too large
+SeqElemKindError: its states hold interned values
+SeqInfer: its state space is too large
+SeqOfConstSet: its states print intervals
+SeqSelect: its state space is too large
+SeqSubset: its state space is too large
+SetInternOrder: the compiler declines: identity-sensitive: cannot build the set {<<"zq", "s">>, <<"yq", 2>>}: TLC's order cannot compare every pair of its members
+SetInternOrderReverse: the compiler declines: identity-sensitive: cannot build the set {<<"zq", "s">>, <<"yq", 2>>}: TLC's order cannot compare every pair of its members
+SetJoin: its state space is too large
+SetMapCard: the compiler declines: unsupported feature: a set of functions over a set known only at run time
+SetMapImages: its state space is too large
+SetOrderPass: the compiler declines: identity-sensitive: cannot check equality of {<<0, 0>>, <<2, 0>>} with {<<1, "s">>, <<2, "s">>} as TLC does whichever is the receiver
+SetSortSizes: the compiler declines: identity-sensitive: cannot build the set {0, "s"}: TLC's order cannot compare every pair of its members
+SetSortStop: the compiler declines: identity-sensitive: cannot build the set {0, "s"}: TLC's order cannot compare every pair of its members
+SetSortSymbolic: the compiler declines: identity-sensitive: cannot build the set {0, "s"}: TLC's order cannot compare every pair of its members
+SetSortTupleRecord: the compiler declines: identity-sensitive: cannot build the set {<<0>>, [a |-> 1]}: TLC's order cannot compare every pair of its members
+SetSymbolOrder: the compiler declines: identity-sensitive: cannot build the set {<<"+", "s">>, <<"-", 1>>}: TLC's order cannot compare every pair of its members
+SetSymbolOrderStop: the compiler declines: identity-sensitive: cannot build the set {<<"[", "s">>, <<"+", 1>>}: TLC's order cannot compare every pair of its members
+SetToSeqStrings: the compiler declines: unsupported feature: SequencesExt!SetToSeq, a Java method without a proven operand plan
+SortSeqRuntime: the compiler declines: unsupported feature: a Java method without a proven operand plan
+SparseBitsetUnion: its state space is too large
+SparseCap64: its state space is too large
+SparseEqMay: the compiler declines: identity-sensitive: cannot \cup {[a |-> 1, v |-> {1}]} with {[a |-> 2, v |-> {TRUE}]} as TLC does whichever is the receiver
+SparseEqSize: the compiler declines: identity-sensitive: cannot check equality of {FALSE, TRUE} with {1} as TLC does whichever is the receiver
+SparseHostile: its state space is too large
+SparseInts: its state space is too large
+SparseJoinMiss: the compiler declines: identity-sensitive: cannot check equality of {[a |-> 1, c |-> {2}]} with {[a |-> 2, c |-> {TRUE}]} as TLC does whichever is the receiver
+SparseMem: its state space is too large
+SparseNatField: its state space is too large
+SparseNatFieldOverflow: its state space is too large
+SparseNested: its state space is too large
+SparseSet: its state space is too large
+SparseStoreWide: its state space is too large
+SparseSubsetStop: the compiler declines: identity-sensitive: cannot build the set {[a |-> 0, c |-> 1], [a |-> 1, c |-> TRUE]}: TLC's order cannot compare every pair of its members
+SpillAllPruned: it has no states
+SpillFullPruned: its state space is too large
+StaticMemo: the compiler declines: resource limit: the contexts of a bound of 65536 is too large
+StringLoopTrace: its state space is too large
+StringPsetTrace: its state space is too large
+SubSeqFun: its state space is too large
+SubsetBaseCheck: the compiler declines: unsupported feature: an infinite set as a value
+SubsetFilter: the compiler declines: resource limit: SUBSET of a set of 21 is too large
+SubsetFilterEqual: the compiler declines: resource limit: SUBSET of a set of 21 is too large
+SubsetFilterForms: the compiler declines: startup definition F is not canonical: TLC holds this value in a form that matters: TLC keeps this SetPred unlisted or unbuilt
+SubsetListedMember: its states hold interned values
+SubstScope: the compiler declines: startup action Next at split 2 capture 0:0 is not canonical: TLC holds this value in a form that matters: a FcnRcd built in a form the canonical value does not keep
+TraceActionNames: the interpreter stops: semantic error in module Probe at line 3, col 22 to line 3, col 23: Unknown operator: `p1'. semantic error in module Probe at line 3, col 33 to line 3, col 34: Unknown operator: `p2'.
+TraceRich: its state space is too large
+TraceValues: its state space is too large
+TraceWideSeq: its state space is too large
+TupleRecordEq: the compiler declines: identity-sensitive: cannot check equality of <<0>> with [a |-> 1] as TLC does whichever is the receiver
+TupleRecordSizes: the compiler declines: identity-sensitive: cannot check equality of <<0, 1>> with [a |-> 1] as TLC does whichever is the receiver
+VarCycleModelKey: the compiler declines: identity-sensitive: an EXCEPT whose key's kind depends on the function's form
+VarExceptDynamicKey: the compiler declines: unsupported feature: a variant field chosen at run time
+VarFunctionSet: its states hold interned values
+VarInternDomain: its states hold interned values
+VarInternEq: its states hold interned values
+VarMapCoerce: the compiler declines: identity-sensitive: cannot build the set {<<1>>, (2 :> 2)}: TLC's order cannot compare every pair of its members
+VarMixedField: its states hold interned values
+VarModelJoin: its states hold interned values
+VarModelSelect: its states hold interned values
+VarNullDomain: its states hold interned values
+VarNullFunEq: the compiler declines: identity-sensitive: cannot build the set {<<>>, [f |-> 1]}: TLC's order cannot compare every pair of its members
+VarPackedTuple: its states hold interned values
+VarPackedTupleRight: its states hold interned values
+VarRecExceptKey: its states hold interned values
+VarRecordDomain: the compiler declines: unsupported feature: a variant field chosen at run time
+VarRecordTuple: its states hold interned values
+VarRuntimeTuple: its states hold interned values
+VarRuntimeTupleEq: its states hold interned values
+VarRuntimeTupleEqRight: its states hold interned values
+VarRuntimeTupleRight: its states hold interned values
+VarSelectProduct: its states hold interned values
+VarTransferShape: its states hold interned values
+VarTupleEq: its states hold interned values
+VariantMsgs: its states hold interned values
+VariantRecordEqStop: the compiler declines: identity-sensitive: cannot check equality of [a |-> 0, b |-> 1] with [a |-> 1, b |-> "s"] as TLC does whichever is the receiver
+WideEnum: its states hold interned values
+WideSeq: its state space is too large
+WitnessPowersetOrder: its states print intervals

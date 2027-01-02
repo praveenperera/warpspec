@@ -1,5 +1,6 @@
 //! Reading and replacing a part of a function, record, tuple or sequence
 
+use crate::pipeline::DeclineRule;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
@@ -57,7 +58,10 @@ impl<'m> Ctx<'m> {
         keys: Keys,
     ) -> LR<(StagedVal, StagedVal)> {
         if !self.u().comparable_key(keys, &sorts::of(x)) {
-            return self.l.no("a key of another shape than its function's keys");
+            return self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a key of another shape than its function's keys",
+            );
         }
         if let CoreVal::Static(c) = x {
             return Ok(match self.u().key_index(keys, c) {
@@ -70,7 +74,10 @@ impl<'m> Ctx<'m> {
         }
         let rep = self.rep_of(x)?;
         if rep == Rep::Handle {
-            return self.l.no("a key held behind a handle");
+            return self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a key held behind a handle",
+            );
         }
         let v = b.let_val("key", self.operand(x, &rep)?)?;
         let found = b.let_val("found", StagedVal::bool(false))?;
@@ -101,9 +108,10 @@ impl<'m> Ctx<'m> {
     ) -> LR<(StagedVal, StagedVal)> {
         if let CoreVal::Static(c) = x {
             if Kind::of_value(c) != Some(k) {
-                return self
-                    .l
-                    .no(format!("the constant {c} as a key of another kind"));
+                return self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    format!("the constant {c} as a key of another kind"),
+                );
             }
             return Ok(match self.u().index(c) {
                 Some(i) => (StagedVal::bool(true), u64v(i as u64)),
@@ -167,7 +175,10 @@ impl<'m> Ctx<'m> {
                     }
                 }
             }
-            _ => self.l.no("a key whose form is not its domain's kind"),
+            _ => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a key whose form is not its domain's kind",
+            ),
         }
     }
 
@@ -243,7 +254,10 @@ impl<'m> Ctx<'m> {
                 return bug("a variant that is no record");
             };
             if tag >= 64 {
-                return self.l.no("a record of more than 64 alternatives");
+                return self.l.no(
+                    DeclineRule::LoweringCapacityLimit,
+                    "a record of more than 64 alternatives",
+                );
             }
             for (name, _) in fields {
                 *names.entry(name).or_default() |= 1 << tag;
@@ -361,7 +375,10 @@ impl<'m> Ctx<'m> {
         match &fr {
             Rep::Fun(kind, r) => {
                 if **r != *rep {
-                    return self.l.no("a function's value in another form");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a function's value in another form",
+                    );
                 }
                 if self.u().keys(*kind).is_empty() {
                     return self.no_part(b, rep);
@@ -373,7 +390,10 @@ impl<'m> Ctx<'m> {
                 CoreVal::Static(c) => match c.node() {
                     Node::Int(i) if i >= 1 && (i as usize) <= rs.len() => {
                         if rs[i as usize - 1] != *rep {
-                            return self.l.no("a tuple part in another form");
+                            return self.l.no(
+                                DeclineRule::IncompatibleRegisterForm,
+                                "a tuple part in another form",
+                            );
                         }
                         Ok(fv.field(i as u32 - 1)?)
                     }
@@ -384,9 +404,10 @@ impl<'m> Ctx<'m> {
                     | Node::Set(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
-                    | Node::Fun(_) => self
-                        .l
-                        .no(format!("the tuple applied to {c}, outside its domain")),
+                    | Node::Fun(_) => self.l.no(
+                        DeclineRule::CertainFailure,
+                        format!("the tuple applied to {c}, outside its domain"),
+                    ),
                 },
                 CoreVal::Dynamic(..) => {
                     let i = self.int(k)?;
@@ -403,7 +424,10 @@ impl<'m> Ctx<'m> {
                     return self.no_part(b, rep);
                 }
                 if **e != *rep {
-                    return self.l.no("a sequence's element in another form");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a sequence's element in another form",
+                    );
                 }
                 // the check before the application rules out a position past the length, and
                 // the index stays in bounds whatever the check proved
@@ -424,7 +448,10 @@ impl<'m> Ctx<'m> {
             }
             Rep::Variants(rows) => {
                 let CoreVal::Static(key) = k else {
-                    return self.l.no("a variant field chosen at run time");
+                    return self.l.no(
+                        DeclineRule::RuntimeOperand,
+                        "a variant field chosen at run time",
+                    );
                 };
                 let mut fields = Vec::with_capacity(rows.len());
                 for (tag, row) in rows.iter().enumerate() {
@@ -448,13 +475,17 @@ impl<'m> Ctx<'m> {
                     CoreVal::Static(c) => match (c.node(), field_index(fs, c)) {
                         (_, Some(j)) => {
                             if fs[j].1 != *rep {
-                                return self.l.no("a record field in another form");
+                                return self.l.no(
+                                    DeclineRule::IncompatibleRegisterForm,
+                                    "a record field in another form",
+                                );
                             }
                             Ok(fv.field(j as u32)?)
                         }
-                        _ => self
-                            .l
-                            .no(format!("the record applied to {c}, outside its domain")),
+                        _ => self.l.no(
+                            DeclineRule::CertainFailure,
+                            format!("the record applied to {c}, outside its domain"),
+                        ),
                     },
                     CoreVal::Dynamic(..) => {
                         // the domain check dominates this lookup. Match string ranks,
@@ -475,9 +506,10 @@ impl<'m> Ctx<'m> {
             | Rep::Atom(_)
             | Rep::Set(_)
             | Rep::Mask(_)
-            | Rep::Members(..) => self
-                .l
-                .no("an application of a value that is no represented function"),
+            | Rep::Members(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "an application of a value that is no represented function",
+            ),
         }
     }
 
@@ -499,7 +531,10 @@ impl<'m> Ctx<'m> {
             .position(|x| matches!(x.node(), Node::Str(s) if s.as_str() == name));
         match rank {
             Some(rank) => Ok(StagedVal::u32(super::super::rep::index(rank)?)),
-            None => self.l.no("a record field without a string rank"),
+            None => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a record field without a string rank",
+            ),
         }
     }
 
@@ -622,7 +657,10 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(s.get())
             }
-            Rep::Variants(_) => self.l.no("EXCEPT on a variant record"),
+            Rep::Variants(_) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "EXCEPT on a variant record",
+            ),
             Rep::Record(fs) => match key {
                 CoreVal::Static(c) => match field_index(fs, c) {
                     Some(j) => {
@@ -667,9 +705,10 @@ impl<'m> Ctx<'m> {
             | Rep::Atom(_)
             | Rep::Set(_)
             | Rep::Mask(_)
-            | Rep::Members(..) => self
-                .l
-                .no("EXCEPT on a value that is no represented function"),
+            | Rep::Members(..) => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "EXCEPT on a value that is no represented function",
+            ),
         }
     }
 }
@@ -685,7 +724,10 @@ impl Ctx<'_> {
         rep: &Rep,
     ) -> LR<StagedVal> {
         let Rep::Seq(e, spec) = rep else {
-            return self.l.no("Append in another form");
+            return self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "Append in another form",
+            );
         };
         let sv = self.operand_in(b, x, rep)?;
         if let Some(id) = spec.pack {
@@ -716,7 +758,9 @@ impl Ctx<'_> {
         rep: &Rep,
     ) -> LR<StagedVal> {
         let Rep::Seq(_, spec) = rep else {
-            return self.l.no("\\o in another form");
+            return self
+                .l
+                .no(DeclineRule::IncompatibleRegisterForm, "\\o in another form");
         };
         let lv = self.operand_in(b, x, rep)?;
         let rv = self.operand_in(b, y, rep)?;

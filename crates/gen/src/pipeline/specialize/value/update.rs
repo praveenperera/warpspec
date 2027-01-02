@@ -1,5 +1,6 @@
 //! EXCEPT: each clause checked and applied to the value the one before it left
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
@@ -79,17 +80,29 @@ impl<'a> Spec<'a> {
             None
         } else {
             let Some(c) = self.constructor(f, env) else {
-                return unsupported("EXCEPT on a possibly unconverted lazy function");
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT on a possibly unconverted lazy function",
+                );
             };
             let [b] = c.binds else {
-                return unsupported("EXCEPT on a multi-bound lazy function");
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT on a multi-bound lazy function",
+                );
             };
             if self.facts.effects.at(b.set.id()).any() {
                 self.require_effects()?;
-                return unsupported("repeating an effectful lazy domain for EXCEPT");
+                return unsupported(
+                    DeclineRule::EffectPlacement,
+                    "repeating an effectful lazy domain for EXCEPT",
+                );
             }
             if b.tuple || !c.fresh_at(f, env) {
-                return unsupported("EXCEPT without a fresh, repeatable lazy function domain");
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT without a fresh, repeatable lazy function domain",
+                );
             }
             Some(self.set_val(&b.set, &c.env, st)?)
         };
@@ -113,7 +126,10 @@ impl<'a> Spec<'a> {
                         .iter()
                         .any(|other| !comparable(&sort, other, self.types))
                     {
-                        return unsupported("lazy EXCEPT clauses with incomparable keys");
+                        return unsupported(
+                            DeclineRule::IncomparableOperands,
+                            "lazy EXCEPT clauses with incomparable keys",
+                        );
                     }
                     prior_keys.push(sort);
                 }
@@ -143,7 +159,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let x = clause.value;
         let Some((k, rest)) = keys.split_first() else {
-            return unsupported("an EXCEPT with an empty path");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "an EXCEPT with an empty path",
+            );
         };
         let (f, graph) = match base {
             UpdateBase::InDomain(f) => (f, None),
@@ -162,7 +181,10 @@ impl<'a> Spec<'a> {
                         .then_some(GraphKeys::Listed)
                     })
                 else {
-                    return unsupported("EXCEPT on a possibly unconverted lazy function");
+                    return unsupported(
+                        DeclineRule::LazyValue,
+                        "EXCEPT on a possibly unconverted lazy function",
+                    );
                 };
                 (f, Some(kind))
             }
@@ -334,7 +356,10 @@ impl<'a> Spec<'a> {
                 if known && sorts::has_dynamic(&sorts::join(&fs, &sort)) =>
             {
                 let CoreVal::Static(key) = &k else {
-                    return unsupported("an EXCEPT of an unknown field");
+                    return unsupported(
+                        DeclineRule::RuntimeOperand,
+                        "an EXCEPT of an unknown field",
+                    );
                 };
                 let mut parts = Vec::with_capacity(fields.len());
                 for name in fields.keys() {
@@ -368,7 +393,10 @@ impl<'a> Spec<'a> {
                 } =>
             {
                 if sorts::has_dynamic(&sort) && !self.has_arena() {
-                    return unsupported("an EXCEPT whose new value changes the function's shape");
+                    return unsupported(
+                        DeclineRule::VaryingShape,
+                        "an EXCEPT whose new value changes the function's shape",
+                    );
                 }
                 let entry = sorts::apply(&sort);
                 (
@@ -387,7 +415,10 @@ impl<'a> Spec<'a> {
                 return self.on_arena(ArenaOp::Except, [f, k, v], id);
             }
             (Some(_) | None, _) => {
-                return unsupported("an EXCEPT whose new value changes the function's shape");
+                return unsupported(
+                    DeclineRule::VaryingShape,
+                    "an EXCEPT whose new value changes the function's shape",
+                );
             }
         };
         Ok(self.bind(

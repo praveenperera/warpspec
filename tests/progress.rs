@@ -379,7 +379,11 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
     const PIPE: usize = 4096;
     const ROOM: usize = 400;
 
-    for (backend, engine) in [("jit", "Cranelift JIT"), ("interp", "interpreter")] {
+    // each engine's model takes it long enough to fill what is left of the pipe
+    for (backend, engine, model, distinct) in [
+        ("jit", "Cranelift JIT", "WidePlane", WIDE_PLANE.1),
+        ("interp", "interpreter", "Plane", 3_721),
+    ] {
         let (mut unread, mut err) = std::io::pipe().expect("a pipe");
         // SAFETY: fcntl on a pipe descriptor this function owns
         let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE as i32) };
@@ -387,7 +391,7 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
         err.write_all(&[b'\n'; PIPE - ROOM]).unwrap();
         let mut child = warpspec(&[
             "check",
-            "tests/specs/tlc/Plane.tla",
+            &format!("tests/specs/tlc/{model}.tla"),
             "--cpu",
             "--threads",
             "1",
@@ -411,7 +415,10 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
         unread.read_to_string(&mut log).unwrap();
         assert_eq!(status.code(), Some(0), "{backend}: {text}\n{log}");
         assert!(text.contains("No error has been found"), "{text}");
-        assert!(text.contains("3721 distinct states found"), "{text}");
+        assert!(
+            text.contains(&format!("{distinct} distinct states found")),
+            "{text}"
+        );
         let lines: Vec<&str> = log.trim_start_matches('\n').lines().collect();
         assert!(
             lines.iter().all(|l| l.ends_with(&format!("[{engine}]"))),
@@ -634,10 +641,11 @@ fn live_continue_reports_initial_violations_before_init_totals() {
     }
 }
 
-/// The JIT stops once level 3 leaves its integers, after its counts were shown, and the
-/// interpreter starts again at Init
+/// The JIT stops once `x * 2148` leaves its integers, after its counts were shown, and the
+/// interpreter starts again at Init. An optimized build takes some 80 ms to get there, as
+/// Windows wakes a timed wait only at its next 15.6 ms tick
 #[test]
-fn a_short_compiled_search_explains_the_restart_before_totals() {
+fn a_compiled_search_explains_the_restart_before_totals() {
     use std::fs::{File, read_to_string};
 
     // `warpspec tlc` has no such handoff, as an integer that leaves the encoding is TLC's
@@ -647,8 +655,7 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
         "--cpu",
         "--threads",
         "1",
-        "tests/specs/tlc/Plane.tla",
-        "tests/specs/tlc/PlaneWide.cfg",
+        "tests/specs/tlc/LateOverflow.tla",
     ];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("output");
@@ -681,7 +688,7 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
     );
     assert!(
         after.contains(
-            "453963 states generated, 3721 distinct states found, 0 states left on queue."
+            "1000001 states generated, 1000001 distinct states found, 0 states left on queue."
         ),
         "{text}"
     );

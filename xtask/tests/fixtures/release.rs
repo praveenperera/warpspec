@@ -21,7 +21,7 @@ pub fn shards(sha: &str) -> Vec<Value> {
         .enumerate()
         .map(|(i, row)| {
             json!({
-                "platform":"macos","index":i+1,"passed":row["passed"],"tests_sha256":row["tests_sha256"],
+                "platform":"macos","engines":["interp","jit","rustc"],"index":i+1,"passed":row["passed"],"tests_sha256":row["tests_sha256"],
                 "failed":0,"status":"passed","commit_sha":sha
             })
         })

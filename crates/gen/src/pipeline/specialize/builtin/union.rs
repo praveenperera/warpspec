@@ -1,5 +1,6 @@
 //! UNION, `\cup`, `\cap` and `\`, and `@@`
 
+use crate::pipeline::DeclineRule;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
@@ -128,7 +129,10 @@ impl<'a> Spec<'a> {
                 (all, listed)
             }
             CoreVal::Dynamic(..) => {
-                return unsupported("UNION of a value other than a set of sets");
+                return unsupported(
+                    DeclineRule::OperandSort,
+                    "UNION of a value other than a set of sets",
+                );
             }
         };
         let reducible = walk.reducible();

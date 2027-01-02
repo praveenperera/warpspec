@@ -19,6 +19,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +28,10 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::verify::conformance::Engine;
+
 /// The only record layout this module reads and writes
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The release asset listing every archive's SHA-256, as `warpspec upgrade` reads it
 pub const SUMS_FILE: &str = "SHA256SUMS.txt";
@@ -573,6 +576,46 @@ pub enum ShardStatus {
     TimedOut,
 }
 
+/// The CPU engines a soundness-audit shard ran its cases on. A record can name only the whole
+/// set, and [`AuditEngines::require`] makes a test run cover it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Engine>", into = "Vec<Engine>")]
+pub struct AuditEngines(());
+
+impl AuditEngines {
+    const ALL: [Engine; 3] = [Engine::Interp, Engine::Jit, Engine::Rustc];
+    /// What `tests/support/harness.rs` reads before it checks a case on the rustc runner
+    const TEST_RUSTC: &str = "WARPSPEC_TEST_RUSTC";
+
+    pub(crate) const EVERY: Self = Self(());
+
+    /// Has the audit tests `cmd` runs cover these engines, whatever this process's environment
+    /// says
+    pub(crate) fn require(self, cmd: &mut Command) {
+        cmd.env(Self::TEST_RUSTC, "1");
+    }
+}
+
+impl From<AuditEngines> for Vec<Engine> {
+    fn from(_: AuditEngines) -> Self {
+        AuditEngines::ALL.to_vec()
+    }
+}
+
+impl TryFrom<Vec<Engine>> for AuditEngines {
+    type Error = String;
+
+    fn try_from(engines: Vec<Engine>) -> Result<Self, String> {
+        if engines == Self::ALL {
+            Ok(Self::EVERY)
+        } else {
+            Err(format!(
+                "an audit shard must run on interp, jit and rustc, not {engines:?}"
+            ))
+        }
+    }
+}
+
 /// One shard's result, its index counting from 1 as `scripts/ci_tests.py run soundness_audit K/N`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -580,6 +623,7 @@ pub struct ShardResult {
     pub(crate) platform: Platform,
     pub commit_sha: CommitSha,
     pub tests_sha256: Sha256Digest,
+    pub engines: AuditEngines,
     pub index: u32,
     pub passed: u64,
     pub failed: u64,
@@ -1836,6 +1880,32 @@ mod tests {
     }
 
     #[test]
+    fn an_audit_shard_must_name_every_engine() {
+        let refusal = |change: &dyn Fn(&mut Value)| {
+            let mut v = good();
+            change(&mut v["soundness_audit"]["shards"][4]);
+            parse(&v).unwrap_err()
+        };
+        let err = refusal(&|shard| {
+            shard.as_object_mut().unwrap().remove("engines");
+        });
+        assert!(err.contains("missing field `engines`"), "{err}");
+        for engines in [
+            json!([]),
+            json!(["interp", "jit"]),
+            json!(["jit", "jit", "rustc"]),
+        ] {
+            let err = refusal(&|shard| shard["engines"] = engines.clone());
+            assert!(err.contains("must run on interp, jit and rustc"), "{err}");
+        }
+
+        // the test harness reads the variable the collectors set
+        let harness = include_str!("../../../tests/support/harness.rs");
+        let name = format!("const TEST_RUSTC: &str = {:?};", AuditEngines::TEST_RUSTC);
+        assert!(harness.contains(&name), "{name}");
+    }
+
+    #[test]
     fn audit_requires_one_complete_platform() {
         let mut v = good();
         let reference: Value =
@@ -1899,7 +1969,7 @@ mod tests {
 
     #[test]
     fn duplicate_out_of_range_and_contradictory_shards_do_not_parse() {
-        let shard = |index: u32| json!({"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": index, "passed": 1, "failed": 0, "status": "passed"});
+        let shard = |index: u32| json!({"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"engines":["interp","jit","rustc"],"index": index, "passed": 1, "failed": 0, "status": "passed"});
         let cases = [
             (
                 json!([shard(1), shard(1), shard(2)]),
@@ -1914,11 +1984,11 @@ mod tests {
                 "shard 19 is outside 1..=18",
             ),
             (
-                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
+                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"engines":["interp","jit","rustc"],"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
                 "marked passed with 3 failed",
             ),
             (
-                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
+                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"engines":["interp","jit","rustc"],"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
                 "unknown variant `flaky`",
             ),
         ];
@@ -2962,7 +3032,7 @@ mod tests {
         }
 
         let bad = [
-            ("/schema_version", json!(2), "schema 3, not 2"),
+            ("/schema_version", json!(3), "schema 4, not 3"),
             ("/commit_sha", json!(COMMIT.to_uppercase()), "lowercase hex"),
             ("/commit_sha", json!(&COMMIT[..12]), "lowercase hex"),
             ("/version", json!("v0.5.0"), "no leading v"),

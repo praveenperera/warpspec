@@ -17,6 +17,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use crate::pipeline::DeclineRule;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -135,9 +136,10 @@ impl<'a> Cont<'a> {
             | Self::Unchanged(..)
             | Self::Found
             | Self::Passed(_)
-            | Self::ForallTail { .. } => {
-                unsupported("action composition in a witness or subscript")
-            }
+            | Self::ForallTail { .. } => unsupported(
+                DeclineRule::IntermediateState,
+                "action composition in a witness or subscript",
+            ),
         }
     }
 
@@ -325,7 +327,10 @@ impl<'a> Spec<'a> {
             Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
             Cont::Compose(right, env, output, rest) => {
                 if st.primed.iter().any(Option::is_none) {
-                    return unsupported("a partially assigned intermediate state");
+                    return unsupported(
+                        DeclineRule::IntermediateState,
+                        "a partially assigned intermediate state",
+                    );
                 }
                 // Keep primed reads on the output and isolate cached local values
                 // from the previous unprimed state.
@@ -341,11 +346,17 @@ impl<'a> Spec<'a> {
             Cont::Found => Ok(Action::Found),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
-                false => unsupported("a new assignment inside a universal action loop"),
+                false => unsupported(
+                    DeclineRule::IntermediateState,
+                    "a new assignment inside a universal action loop",
+                ),
             },
             Cont::Changed(v, env, rest) => {
                 if self.intermediate.is_some() {
-                    return unsupported("an action subscript evaluated on an intermediate state");
+                    return unsupported(
+                        DeclineRule::IntermediateState,
+                        "an action subscript evaluated on an intermediate state",
+                    );
                 }
                 let same = self.action_comparison(v, env, &st)?;
                 let changed = self.not(same);
@@ -397,7 +408,10 @@ impl<'a> Spec<'a> {
             | Mode::Atom
             | Mode::Edge
             | Mode::Post => {
-                return unsupported("action outside a state walk");
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "action outside a state walk",
+                );
             }
         };
         let entry = walk.entry(&st.primed, Option::is_some);
@@ -416,7 +430,10 @@ impl<'a> Spec<'a> {
                 body,
             } => {
                 if self.intermediate.is_some() {
-                    return unsupported("a kept function action on an intermediate state");
+                    return unsupported(
+                        DeclineRule::IntermediateState,
+                        "a kept function action on an intermediate state",
+                    );
                 }
                 self.kept_once(body, &st)?;
                 let entry = self.kept_entry((op, owner), key, body, env, &st, id)?;
@@ -430,7 +447,10 @@ impl<'a> Spec<'a> {
                 return self.local_action(slot, args, e, env, k, st);
             }
             Application::Value | Application::Builtin(..) => {
-                return unsupported("a value without an action entry");
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "a value without an action entry",
+                );
             }
         }
         if self.intermediate.is_none()
@@ -481,9 +501,10 @@ impl<'a> Spec<'a> {
             }
             ExprKind::Quant(false, binds, body) => self.exists(binds, body, env, k, st, e),
             ExprKind::Quant(true, binds, body) => self.forall(binds, body, env, k, st, e),
-            ExprKind::Call(..) | ExprKind::CallLocal(..) => {
-                unsupported("operator without a call proof")
-            }
+            ExprKind::Call(..) | ExprKind::CallLocal(..) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "operator without a call proof",
+            ),
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(arg), at)) => self.argument_action(arg, at, *slot, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
@@ -499,7 +520,10 @@ impl<'a> Spec<'a> {
             ExprKind::Builtin(warpspec_sema::hir::BuiltinId::Subseteq, args) if args.len() == 2 => {
                 self.assign_subset(&args[0], &args[1], e, env, k, st)
             }
-            ExprKind::App(..) => unsupported("application without a function proof"),
+            ExprKind::App(..) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "application without a function proof",
+            ),
             ExprKind::Unchanged(x) => {
                 let parts = self.unchanged_parts(x, env, &st)?;
                 self.unchanged(parts, 0, e, k, st)
@@ -523,7 +547,10 @@ impl<'a> Spec<'a> {
                 self.b.composed_since(first);
                 Ok(action)
             }
-            ExprKind::Temporal(..) => unsupported("a temporal form in an action"),
+            ExprKind::Temporal(..) => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a temporal form in an action",
+            ),
             ExprKind::Lit(_)
             | ExprKind::Const(_)
             | ExprKind::EvalError(_)
@@ -551,7 +578,10 @@ impl<'a> Spec<'a> {
             | ExprKind::Except(..)
             | ExprKind::Field(..)
             | ExprKind::Tuple(_)
-            | ExprKind::Product(_) => unsupported("a predicate without a value entry"),
+            | ExprKind::Product(_) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "a predicate without a value entry",
+            ),
         }
     }
 
@@ -567,7 +597,10 @@ impl<'a> Spec<'a> {
     ) -> A {
         let id = Some(e.id());
         if self.intermediate.is_some() {
-            return unsupported("a function action on an intermediate state");
+            return unsupported(
+                DeclineRule::IntermediateState,
+                "a function action on an intermediate state",
+            );
         }
         let built = self.constructor(f, env);
         let target = entry.function_target();
@@ -620,9 +653,10 @@ impl<'a> Spec<'a> {
                 self.argument_action(arg, at, slot, k, st)
             }
             Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
-                unsupported("an unresolved local action call")
-            }
+            Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => unsupported(
+                DeclineRule::UnprovenOperation,
+                "an unresolved local action call",
+            ),
         }
     }
 
@@ -738,12 +772,14 @@ impl<'a> Spec<'a> {
             Target::Variable(v) => Ok(Some(v)),
             Target::Apart(f, _) => Ok(Some(VarId::from_index(f.slot as usize))),
             Target::Argument | Target::NotAVariable => Ok(None),
-            Target::Unresolved(Why::Depth) => {
-                unsupported("an assignment through a long chain of names")
-            }
-            Target::Unresolved(Why::NestedPrime) => {
-                unsupported("a primed expression inside a prime")
-            }
+            Target::Unresolved(Why::Depth) => unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "an assignment through a long chain of names",
+            ),
+            Target::Unresolved(Why::NestedPrime) => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a primed expression inside a prime",
+            ),
         }
     }
 
@@ -758,7 +794,10 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         if st.mode != Mode::Next {
-            return unsupported("composition outside a successor walk");
+            return unsupported(
+                DeclineRule::IntermediateState,
+                "composition outside a successor walk",
+            );
         }
         // s0.copyWith(s1) copies the source value for each already assigned slot.
         // B starts instead with s1, including its original assignments.
@@ -1121,7 +1160,10 @@ impl<'a> Spec<'a> {
         };
         let Some(statics) = static_domains(&domains) else {
             if self.intermediate.is_some() {
-                return unsupported("a dynamic universal on an intermediate state");
+                return unsupported(
+                    DeclineRule::IntermediateState,
+                    "a dynamic universal on an intermediate state",
+                );
             }
             if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
                 && !bind.tuple
@@ -1163,7 +1205,10 @@ impl<'a> Spec<'a> {
             && let Some(factors) = self.guard_factors(body, first, rest, &st)?
         {
             if !k.generates() {
-                return unsupported("a guard product in a path-counting test");
+                return unsupported(
+                    DeclineRule::IncompatibleRegisterForm,
+                    "a guard product in a path-counting test",
+                );
             }
             // share the continuation instead of cloning it once per combination. Keep
             // the factors separate so the slot walk owns packed multiplicity and overflow
@@ -1200,7 +1245,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> A {
         if !st.mode.action() {
-            return unsupported("a universal action over a set known only at run time in Init");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a universal action over a set known only at run time in Init",
+            );
         }
         let (domains, reversed) = match domains {
             ForallDomains::Unordered(domains) => (domains, false),
@@ -1301,7 +1349,10 @@ impl<'a> Spec<'a> {
         match alias::unchanged_parts(&mut host, x, env.clone(), order, &mut parts) {
             Ok(()) => {}
             Err(UnchangedError::Depth) => {
-                return unsupported("an UNCHANGED through a long chain of names");
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "an UNCHANGED through a long chain of names",
+                );
             }
             Err(UnchangedError::Host(never)) => match never {},
         }
@@ -1328,7 +1379,10 @@ impl<'a> Spec<'a> {
         mut st: St<'a>,
     ) -> A {
         if !st.mode.action() {
-            return unsupported("UNCHANGED outside Next");
+            return unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "UNCHANGED outside Next",
+            );
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
@@ -1354,7 +1408,10 @@ impl<'a> Spec<'a> {
                 ),
                 Part::Whole(x, env) => {
                     if self.intermediate.is_some() {
-                        return unsupported("UNCHANGED of an expression on an intermediate state");
+                        return unsupported(
+                            DeclineRule::IntermediateState,
+                            "UNCHANGED of an expression on an intermediate state",
+                        );
                     }
                     let same = self.action_comparison(x, env, &st)?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));

@@ -114,10 +114,12 @@ Classify every TLC difference before changing code or test expectations:
   `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT and a
   cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
   never turn tier 0 off for it. Per-spec `--cpu-backend rustc` runs in `BACKENDS`, `Run::ALL`,
-  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1` (set by
-  every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
-  tag; off in PR loops). `scripts/ci_tests.py validate` fails when a suite that reads the
-  variable has no job there.
+  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1`, off by default.
+  Every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
+  tag, sets it, and `scripts/ci_tests.py validate` fails when a suite that reads the variable
+  has no job there. The release collectors (`cargo xtask release-evidence --run audit-K` and
+  `cargo xtask audit-shards`) set it too. Set it yourself for any other run that must cover
+  rustc.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.
@@ -165,8 +167,8 @@ Classify every TLC difference before changing code or test expectations:
 - Run `cargo test --locked -p warpspec-gen --lib` on the final commit before tagging or
   publishing by hand. Require the full suite to pass. Repeat the check if the commit
   changes or if the run was skipped, cancelled or incomplete.
-- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/18` for
-  each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
+- Run the full sharded `soundness_audit` with `WARPSPEC_TEST_RUSTC=1` (`scripts/ci_tests.py run
+  soundness_audit K/18` for each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse (replacing a documented TLC
   soundness-bug verdict with the sound result is an improvement, not a regression).

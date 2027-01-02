@@ -1,6 +1,7 @@
 //! Whether two register values are equal, or which one TLC orders first. The comparison of a
 //! form of many parts is one function the module's others call
 
+use crate::pipeline::DeclineRule;
 use warpspec_intern::gm::FAILED;
 use warpspec_lir::build::{BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg};
 use warpspec_lir::build::{StagedLocal, StagedVal};
@@ -518,7 +519,10 @@ impl Lowering<'_> {
     ) -> LR<StagedVal> {
         let u = self.u;
         match rep {
-            Rep::Handle if self.view.is_some() => self.no("an ambiguous handle order under VIEW"),
+            Rep::Handle if self.view.is_some() => self.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "an ambiguous handle order under VIEW",
+            ),
             Rep::Handle => Ok(StagedVal::arena(
                 warpspec_lir::ir::ArenaFn::SymLess,
                 vec![x, y],

@@ -13,19 +13,22 @@ use tempfile::TempDir;
 use harness::{counts, json, run};
 
 /// Four climbers, each of whom reaches the top alone, in levels wide enough for the workers to
-/// share. `held` changes back and forth, so steps meet states of several parents
+/// share. `held` changes back and forth, so steps meet states of several parents. `Toil` holds
+/// everywhere and filters `2^Load` sets for each parent, so that no worker finishes a level
+/// before the others wake
 const CLIMB: &str = r#"---- MODULE Climb ----
 EXTENDS Integers, FiniteSets, Sequences, TLC
-CONSTANTS Climbers, Top, a, b, c, d
+CONSTANTS Climbers, Top, Load, a, b, c, d
 VARIABLES at, held, kit
 vars == <<at, held, kit>>
 Init == at = [k \in Climbers |-> 0] /\ held = {} /\ kit = {}
+Toil == Cardinality({S \in SUBSET (1..Load) : Cardinality(S) + at[a] >= 0}) > 0
 Climb(k) == /\ at[k] < Top
             /\ at' = [at EXCEPT ![k] = @ + 1]
             /\ held' = IF k \in held THEN held \ {k} ELSE held \cup {k}
             /\ UNCHANGED kit
 Rest == (\A k \in Climbers : at[k] = Top) /\ UNCHANGED vars
-Next == (\E k \in Climbers : Climb(k)) \/ Rest
+Next == Toil /\ ((\E k \in Climbers : Climb(k)) \/ Rest)
 Fair == \A k \in Climbers : WF_vars(Climb(k))
 Spec == Init /\ [][Next]_vars /\ Fair
 
@@ -48,8 +51,11 @@ AtView == at
 ====
 "#;
 
-const CLIMB_CONSTANTS: &str =
-    "CONSTANTS a = a b = b c = c d = d Climbers = {a, b, c, d} Top = 4\nSPECIFICATION";
+/// A `Load` for a search of the whole graph, with many levels to share
+const WHOLE_LOAD: u32 = 10;
+
+/// A `Load` for a search that fails after the first level or two worth sharing
+const SHORT_LOAD: u32 = 12;
 
 /// TLC's counts for the whole graph of `Climb`
 const WHOLE: (u64, u64, u64) = (625, 2002, 17);
@@ -165,13 +171,20 @@ fn workers(v: &Value) -> Option<(u64, u64)> {
     Some((v["workers_ran"].as_u64()?, v["parallel_batches"].as_u64()?))
 }
 
-fn climb(cfg: &str) -> String {
-    format!("{CLIMB_CONSTANTS} {cfg}\n")
+fn climb(load: u32, cfg: &str) -> String {
+    format!(
+        "CONSTANTS a = a b = b c = c d = d Climbers = {{a, b, c, d}} Top = 4 Load = {load}\n\
+         SPECIFICATION {cfg}\n"
+    )
 }
 
 #[test]
 fn workers_share_a_search_with_temporal_properties() {
-    let v = Case::climb().agrees(&climb("Spec\nPROPERTIES Arrive LetGo"), 0, Search::Shared);
+    let v = Case::climb().agrees(
+        &climb(WHOLE_LOAD, "Spec\nPROPERTIES Arrive LetGo"),
+        0,
+        Search::Shared,
+    );
     assert_eq!(v["result"], "ok");
     assert_eq!(counts(&v), WHOLE);
 }
@@ -180,7 +193,10 @@ fn workers_share_a_search_with_temporal_properties() {
 fn workers_report_the_lasso_one_worker_reports() {
     for property in ["AllHeld", "Lasting"] {
         let v = Case::climb().agrees(
-            &climb(&format!("Spec\nPROPERTY Arrive\nPROPERTY {property}")),
+            &climb(
+                WHOLE_LOAD,
+                &format!("Spec\nPROPERTY Arrive\nPROPERTY {property}"),
+            ),
             13,
             Search::Shared,
         );
@@ -204,7 +220,7 @@ fn workers_report_the_lasso_one_worker_reports() {
 fn workers_stop_a_temporal_check_at_the_first_failure() {
     let model = Case::climb();
     let v = model.agrees(
-        &climb("Spec\nPROPERTY LetGo\nINVARIANT Gap"),
+        &climb(SHORT_LOAD, "Spec\nPROPERTY LetGo\nINVARIANT Gap"),
         12,
         Search::Shared,
     );
@@ -213,7 +229,7 @@ fn workers_stop_a_temporal_check_at_the_first_failure() {
     assert_eq!(v["trace"].as_array().unwrap().len(), 6);
 
     let v = model.agrees(
-        &climb("Spec\nPROPERTY Arrive\nPROPERTY NoPass"),
+        &climb(SHORT_LOAD, "Spec\nPROPERTY Arrive\nPROPERTY NoPass"),
         13,
         Search::Shared,
     );
@@ -224,7 +240,11 @@ fn workers_stop_a_temporal_check_at_the_first_failure() {
     assert_eq!(counts(&v), (138, 311, 7));
     assert_eq!(v["trace"].as_array().unwrap().len(), 7);
 
-    let v = model.agrees(&climb("SlipSpec\nPROPERTY Arrive"), 14, Search::Shared);
+    let v = model.agrees(
+        &climb(SHORT_LOAD, "SlipSpec\nPROPERTY Arrive"),
+        14,
+        Search::Shared,
+    );
     assert_eq!(v["error"]["kind"], "assert");
     assert_eq!(counts(&v), (203, 495, 8));
     assert_eq!(v["trace"].as_array().unwrap().len(), 7);
@@ -235,7 +255,7 @@ fn workers_stop_a_temporal_check_at_the_first_failure() {
 #[test]
 fn a_temporal_predicate_fails_alike_on_any_workers() {
     let model = Case::climb();
-    let cfg = climb("Spec\nPROPERTY Arrive\nPROPERTY Faulty");
+    let cfg = climb(SHORT_LOAD, "Spec\nPROPERTY Arrive\nPROPERTY Faulty");
     let reports = [1, 4].map(|workers| {
         let (code, v) = model.check(&cfg, workers);
         assert_eq!(code, Some(255), "{v}");
@@ -261,7 +281,7 @@ fn a_search_whose_steps_affect_each_other_stays_on_one_worker() {
         "PackSpec\nPROPERTIES Arrive LetGo",
         "Spec\nPROPERTY Arrive\nVIEW AtView",
     ] {
-        let v = model.agrees(&climb(cfg), 0, Search::Alone);
+        let v = model.agrees(&climb(0, cfg), 0, Search::Alone);
         assert_eq!(v["result"], "ok", "{cfg}");
         assert_eq!(counts(&v), WHOLE, "{cfg}");
     }

@@ -1,6 +1,7 @@
 //! Conversion of a value from the form it is in to the one a place holds. Each step that could
 //! lose a value writes the check that stops the run first
 
+use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
 use warpspec_value::canon::CanonValue;
 
@@ -70,7 +71,10 @@ impl<'m> Ctx<'m> {
                     .position(|r| r == from)
                     .or_else(|| rows.iter().position(|r| r.same_fields(from)))
                 else {
-                    return self.l.no("unknown record shape");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "unknown record shape",
+                    );
                 };
                 let row = self.coerce(mode, val, from, sort, &rows[i])?;
                 Ok(Rep::variant(rows, i, row, u)?)
@@ -144,9 +148,10 @@ impl<'m> Ctx<'m> {
                 self.graph_vals(parts, keys, *k, e)
             }
             _ => match mode {
-                Conversion::Pure => self
-                    .l
-                    .no(format!("a value held as {from:?} used as {rep:?}")),
+                Conversion::Pure => self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    format!("a value held as {from:?} used as {rep:?}"),
+                ),
                 Conversion::Block(b) => self.convert_in_block(b, val, from, sort, rep),
             },
         }
@@ -351,9 +356,10 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(out.get())
             }
-            _ => self
-                .l
-                .no(format!("a value held as {from:?} used as {rep:?}")),
+            _ => self.l.no(
+                DeclineRule::IncompatibleRegisterForm,
+                format!("a value held as {from:?} used as {rep:?}"),
+            ),
         }
     }
 
@@ -370,9 +376,10 @@ impl<'m> Ctx<'m> {
         let mut vals = vec![None; u.keys(k).len()];
         for (part, key) in parts.into_iter().zip(keys) {
             let Some(j) = key.and_then(|key| u.key_index(k, &key)) else {
-                return self
-                    .l
-                    .no("a function on a key no function the model holds has");
+                return self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    "a function on a key no function the model holds has",
+                );
             };
             mask |= 1 << j;
             vals[j] = Some(part);

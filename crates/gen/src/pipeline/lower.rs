@@ -521,10 +521,16 @@ fn module(
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
     let Ok(slots) = u32::try_from(actions.len()) else {
-        return l.no("more actions than a slot number holds");
+        return l.no(
+            DeclineRule::LoweringCapacityLimit,
+            "more actions than a slot number holds",
+        );
     };
     if slots == 0 {
-        return l.no("a program with no action");
+        return l.no(
+            DeclineRule::UnsupportedActionEntry,
+            "a program with no action",
+        );
     }
     let masks = u64::from(slots.div_ceil(64));
     let mut out = ModuleBuilder::with_budget(*budget);
