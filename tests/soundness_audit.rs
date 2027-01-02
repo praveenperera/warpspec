@@ -239,6 +239,9 @@ mod init_order;
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
 
+#[path = "soundness_audit/unlistable_successor.rs"]
+mod unlistable_successor;
+
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;
 

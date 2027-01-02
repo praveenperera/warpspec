@@ -348,8 +348,8 @@ impl PrimedDeps {
                         st.primed
                             .get(*idx)
                             .and_then(Option::as_ref)
-                            .map(|a| &a.value)
-                            == val.as_ref()
+                            .map(|a| (!a.unlisted()).then_some(&a.value))
+                            == val.as_ref().map(Some)
                     })
             }
         }
@@ -373,6 +373,11 @@ impl PrimedReads {
     /// Whether the evaluation read no primed slot
     pub(super) fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Each primed slot the evaluation read, repeats included
+    pub(super) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots.iter().copied()
     }
 
     pub(super) fn mark(&self) -> ReadMark {

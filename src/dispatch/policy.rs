@@ -248,7 +248,6 @@ impl Policy {
             | DeclineReason::Budget { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
@@ -293,7 +292,6 @@ impl Policy {
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }

@@ -99,7 +99,7 @@ pub enum Tlc<'a> {
 }
 
 /// One way the audit checks a fixture: a CPU backend and its storage
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
     /// `--cpu-backend interp`
     Interp,
@@ -463,10 +463,29 @@ fn visit_fixture_runs(
     }
 }
 
+/// Totals from a completed search or from where a search stopped
+pub fn totals(v: &Value) -> &Value {
+    [&v["stopped_bfs"], &v["compiled_bfs"]]
+        .into_iter()
+        .find(|t| !t.is_null())
+        .unwrap_or(&v["stats"])
+}
+
 /// The exit code and report of checking module `M`, written with `tla` and `cfg` beside the
 /// modules `others`, with the extra flags `extra` on every [`Run`], in [`Run::ALL`]'s order,
 /// with tier 0 on as a user's check runs
 pub fn check_every_run(
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    extra: &[&str],
+) -> Vec<(Run, Option<i32>, Value)> {
+    check_runs(&Run::ALL, tla, cfg, others, extra)
+}
+
+/// [`check_every_run`] on `runs` alone, [`Run::Jit`] before [`Run::AutoWarm`]
+pub fn check_runs(
+    runs: &[Run],
     tla: &str,
     cfg: &str,
     others: &[(&str, &str)],
@@ -481,6 +500,7 @@ pub fn check_every_run(
     let mut cache = RunCache::new();
     Run::active()
         .into_iter()
+        .filter(|r| runs.contains(r))
         .map(|r| {
             let mut args: Vec<String> = ["check", arg(&spec), arg(&conf), "--cpu", "--json"]
                 .map(String::from)

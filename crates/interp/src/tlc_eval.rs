@@ -189,6 +189,16 @@ fn convert(v: Value, constant: bool, budget: Budget<'_>) -> R<Value> {
     if let Value::LazyFun(_) = v {
         return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
     }
+    // `toFcnRcd` makes a function of a tuple or record, which has no source
+    let v = match v {
+        Value::Seq(xs, dom) if v.sourced() == Some(true) => {
+            Value::Seq(budget.items_of(&xs)?, dom).with_source(false)
+        }
+        Value::Rec(fs, form) if v.sourced() == Some(true) => {
+            Value::Rec(budget.items_of(&fs)?, form).with_source(false)
+        }
+        v => v,
+    };
     value::to_set_enum(v, constant, budget)
 }
 
@@ -226,7 +236,12 @@ impl<'p> Machine<'p> {
     }
 
     fn eval_constant(&self, e: &'p Expr, env: &Env<'p>) -> R<Value> {
-        convert(self.eval(e, env, &Ctx::CONSTANT)?, true, self.budget())
+        let v = convert(self.eval(e, env, &Ctx::CONSTANT)?, true, self.budget())?;
+        if self.in_diagnostic() {
+            // TLC kept the value its first pass computed
+            v.each_listed_part(&mut |x| drop(x.clone().with_source(false)));
+        }
+        Ok(v)
     }
 
     /// How TLC computes `TLCEval(e)` where its context binds nothing, the same at every call

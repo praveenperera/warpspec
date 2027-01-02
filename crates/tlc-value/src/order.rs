@@ -23,7 +23,6 @@ use warpspec_sema::Atom;
 use warpspec_value::{ArithmeticFault, Fault, R, TlcError};
 
 use crate::{Budget, Items, Lazy, LazySet, Origin, Value};
-use warpspec_value::LIST_LIMIT;
 
 /// The canonical slot of each entry in the order TLC visits a list's entries: the `i`th entry
 /// TLC visits is at storage position `slots[i]`. Always a permutation of `0..len`
@@ -872,11 +871,9 @@ fn listed(v: &mut Value, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
 fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
     match &**l {
         Lazy::Interval(lo, hi) => {
-            let len = crate::val::interval_len(*lo, *hi);
-            if len > LIST_LIMIT {
-                return Err(Fault::unsupported(format!(
-                    "keeping the interval {lo}..{hi} of {len} members, more than the interpreter lists"
-                )));
+            // TLC's IntervalValue.fingerPrint asks the size before it walks the members
+            if crate::val::oversized_interval(*lo, *hi) {
+                crate::listing_size(v, b)?;
             }
             return Ok(());
         }
@@ -916,7 +913,7 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
         // TLC's SubsetValue.toSetEnum allocates `new ValueVec(this.size())` first, raising a
         // 32-bit overflow error when the base has 31 or more members or cannot be enumerated
         Lazy::Subset(_) => {
-            crate::tlc_size(v, b)?;
+            crate::listing_size(v, b)?;
         }
         Lazy::Perms(_) => {}
         Lazy::FunSet(..)

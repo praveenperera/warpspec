@@ -303,6 +303,10 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "crates/gen/src/pipeline/specialize/unlisted",
+        &["unlistable_successor", "lazy_fingerprint"],
+    ),
+    (
         "crates/gen/src/pipeline/specialize/env",
         &[
             "startup_effects",

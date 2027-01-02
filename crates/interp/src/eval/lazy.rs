@@ -1113,7 +1113,7 @@ impl<'p> Machine<'p> {
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
             for set in &entry.sets {
-                let sz = value::tlc_size(set, budget).inspect_err(|f| {
+                let sz = value::listing_size(set, budget).inspect_err(|f| {
                     // TLC counts these as sets, and the constructor then refuses to walk them
                     let source = match set.runtime_class() {
                         RuntimeClass::Tuple | RuntimeClass::Record | RuntimeClass::FcnRcd => {
@@ -1124,12 +1124,7 @@ impl<'p> Machine<'p> {
                     self.raised_on(source, &[], f);
                 })?;
                 total = total.saturating_mul(sz);
-                if total > *self.prog.integers.range().end() as u64 {
-                    if self.prog.integers == crate::IntegerPolicy::Math {
-                        return Err(Fault::unsupported(
-                            "function domain size exceeds the signed 64-bit range",
-                        ));
-                    }
+                if total > i32::MAX as u64 {
                     return Err(Fault::eval(
                         "Overflow when computing the number of elements in a function's domain",
                     ));

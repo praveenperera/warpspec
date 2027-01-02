@@ -118,12 +118,13 @@ enum FirstStep {
     Unsettled(&'static str),
 }
 
-/// An interval domain uses DomIVEnumerator. All other domains normalize before sizing
+/// An interval domain uses DomIVEnumerator. All other domains list with `toSetEnum` before
+/// sizing
 fn funset_domain_len(dom: &Value, budget: Budget<'_>) -> R<u64> {
     if matches!(dom, Value::Lazy(l) if matches!(**l, Lazy::Interval(..))) {
         return tlc_size(dom, budget);
     }
-    Ok(dom.members(budget)?.len() as u64)
+    Ok(dom.set_enum(budget)?.len() as u64)
 }
 
 /// Whether no later `nextElement()` or `reset()` of `set`'s open enumerator can raise an error
@@ -131,7 +132,7 @@ fn funset_domain_len(dom: &Value, budget: Budget<'_>) -> R<u64> {
 /// members their constructor already normalized, and an odometer or union only steps the
 /// enumerators of its parts. The interpreter has met every member an [`Lazy::Unreduced`] set
 /// stands for, and keeps a filter whose predicate has effects as [`Lazy::Filter`]
-fn steps_cannot_fail(set: &Value, budget: Budget<'_>) -> R<bool> {
+pub(super) fn steps_cannot_fail(set: &Value, budget: Budget<'_>) -> R<bool> {
     let l = match set {
         Value::Set(_) => return Ok(true),
         Value::Lazy(l) => l,

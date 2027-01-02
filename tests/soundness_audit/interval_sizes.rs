@@ -18,8 +18,8 @@ fn an_interval_tlc_cannot_size_stops_the_comparison_on_every_run() {
         ("OversizeNeq", error),
         // the small left interval is unequal without sizing the right one
         ("OversizeRight", Tlc::Deadlock(&first)),
-        // the interpreter cannot keep the oversized interval inside a tuple
-        ("OversizeTuple", Tlc::Refused),
+        // a tuple keeps the interval as it is until the comparison sizes it
+        ("OversizeTuple", error),
     ] {
         for_each_fixture_run(module, &["--tlc-ints"], |run, code, v| {
             let at = format!("{module} on {run:?}");

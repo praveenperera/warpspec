@@ -246,7 +246,7 @@ impl<'p> Machine<'p> {
                 | BuiltinId::Domain
                 | BuiltinId::Subset),
                 args,
-            ) => self.builtin((e, *bi), args, env, cx).map(Value::at_source),
+            ) => self.operator_result(self.builtin((e, *bi), args, env, cx)?),
             ExprKind::Builtin(bi, args) => self.builtin((e, *bi), args, env, cx),
             ExprKind::And(xs) => {
                 for x in xs {
@@ -358,7 +358,7 @@ impl<'p> Machine<'p> {
                     vs.push(self.eval(x, env, cx)?);
                 }
                 // TLC's SetEnumerate allocates `new ValueVec(alen)` and never grows it
-                Value::enumeration(vs, budget)
+                Ok(self.literal(Value::enumeration(vs, budget)?))
             }
             ExprKind::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
@@ -371,7 +371,8 @@ impl<'p> Machine<'p> {
                 site.eval(self, set, None)
             }
             ExprKind::SetMap(body, binds) => {
-                Value::enumeration(self.images(body, binds, env, cx)?, self.budget())
+                let images = self.images(body, binds, env, cx)?;
+                Ok(self.literal(Value::enumeration(images, self.budget())?))
             }
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.function_domains(binds, env, cx)?;
@@ -403,11 +404,7 @@ impl<'p> Machine<'p> {
                     .iter()
                     .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                if self.in_diagnostic() && !self.untraced() && !self.in_fold() {
-                    Value::diagnostic_record(fs, self.budget())
-                } else {
-                    Value::written_record(fs, self.budget())
-                }
+                Ok(self.literal(Value::written_record(fs, self.budget())?))
             }
             ExprKind::RecordSet(fs) => {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
@@ -431,9 +428,8 @@ impl<'p> Machine<'p> {
                 if let Some(key) = self.direct_tlc_get_key(r, env) {
                     let direct = match key {
                         "config" => Some(self.config_field(a.as_str())),
-                        "stats" if self.context().finalizer_slots().is_some() => {
-                            Some(self.stats_field(a.as_str()))
-                        }
+                        // the record shows its fields in the error for one it lacks
+                        "stats" => self.stats_field(a.as_str()).transpose(),
                         "spec" => Some(self.spec_field(a.as_str())),
                         _ => None,
                     };
@@ -489,12 +485,13 @@ impl<'p> Machine<'p> {
                     ))
                 }
             }
-            ExprKind::Tuple(xs) => Value::seq(
-                xs.iter()
+            ExprKind::Tuple(xs) => {
+                let xs = xs
+                    .iter()
                     .map(|x| self.eval(x, env, cx))
-                    .collect::<R<Vec<_>>>()?,
-                self.budget(),
-            ),
+                    .collect::<R<Vec<_>>>()?;
+                Ok(self.literal(Value::seq(xs, self.budget())?))
+            }
             ExprKind::Product(xs) => {
                 // TLC checks that each factor is a set only when an operation inspects it
                 let ss = xs
@@ -585,8 +582,8 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through nullary `LET`,
-    /// thunk, or argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
+    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through definitions
+    /// without parameters, thunks and argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
     /// fields without materializing unmodeled fields like wall-clock duration
     fn direct_tlc_get_key(&self, mut e: &'p Expr, env: &Env<'p>) -> Option<&'static str> {
         let mut cur = env.clone();
@@ -604,6 +601,10 @@ impl<'p> Machine<'p> {
                         };
                     }
                     return None;
+                }
+                ExprKind::Call(id, args) if args.is_empty() => {
+                    e = &self.prog.hir.ops[*id].body;
+                    cur = None;
                 }
                 ExprKind::Local(s) => {
                     let (b, frame) = lookup(&cur, *s);

@@ -639,7 +639,7 @@ pub(super) fn compile_error(error: DeclineReason) -> Blocker {
         | DeclineReason::ResourceLimit { .. }
         | DeclineReason::LayoutLimit { .. } => Kind::Capacity,
         // no initial state exists to start a device search
-        DeclineReason::InitialEvaluation | DeclineReason::StateArithmetic => Kind::Mode,
+        DeclineReason::InitialEvaluation => Kind::Mode,
         DeclineReason::UnsupportedEffect { .. } => Kind::CpuOnlyBuiltin,
         DeclineReason::UnsupportedFeature { .. }
         | DeclineReason::UnboundedSet { .. }

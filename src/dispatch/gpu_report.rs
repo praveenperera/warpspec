@@ -427,7 +427,6 @@ impl Report<'_> {
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::LayoutLimit { .. }
@@ -556,7 +555,6 @@ fn hint(reason: &DeclineReason) -> String {
         | DeclineReason::Expansion(_)
         | DeclineReason::InitialEvaluation
         | DeclineReason::IntegerWidth
-        | DeclineReason::StateArithmetic
         | DeclineReason::IdentitySensitive { .. }
         | DeclineReason::StartupAdmission { .. }
         | DeclineReason::UnsupportedEffect { .. }

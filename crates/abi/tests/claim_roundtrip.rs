@@ -202,6 +202,9 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
             fault: fault(),
         };
         reject(search.clone(), exit(cut));
+        let mut cut = e.clone();
+        cut.failure = fingerprint(occ(2), fault());
+        reject(search.clone(), exit(cut));
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),
@@ -622,6 +625,13 @@ fn simulation_counts_complete_emissions_only_even_when_pruned() {
         ClosingTotals::Unavailable
     );
     reject(walks(None), sim(1, 1, 0, raised));
+    // the simulator fingerprints no state
+    let listed = WalkEnd::Failure {
+        path: path(0),
+        successors: vec![],
+        failure: fingerprint(occ(1), fault()),
+    };
+    reject(walks(None), sim(1, 2, 0, listed));
     let t = WalkEnd::TemporalEvalError {
         path: path(2),
         property: check(),
@@ -1559,6 +1569,29 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
             }
         }
     }
+}
+
+/// TLC's error for a value it cannot list to fingerprint the state `occurrence` generated
+fn fingerprint(occurrence: Occurrence, fault: Fault) -> ExpansionFault {
+    ExpansionFault::Fingerprint { occurrence, fault }
+}
+
+#[test]
+fn a_fingerprint_fault_counts_the_state_no_emission_lists() {
+    let raise = |occurrence, fault| {
+        stopped(
+            history(vec![row(0, vec![child(1)])]),
+            fingerprint(occurrence, fault),
+        )
+    };
+    assert_eq!(
+        round(Search::Bfs, raise(occ(2), fault())),
+        bfs(1, 3, 2, 1, 2)
+    );
+    // a state an emission lists was fingerprinted
+    reject(Search::Bfs, raise(occ(1), fault()));
+    let raised = RaisedKind::Unknown;
+    reject(Search::Bfs, raise(occ(2), Fault { raised, ..fault() }));
 }
 
 #[test]
