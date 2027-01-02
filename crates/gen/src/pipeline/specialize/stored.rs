@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_sema::hir::{BuiltinId, VarId};
 use warpspec_value::canon::{self, CanonValue, Node, OpError, Told, Tree, ops};
 
+use super::value::comparable;
 use super::{Spec, sorts};
 use crate::pipeline::analysis::{
     BitCall, MAX_SET_BITS, ProvenShape, ProvenShapes, RecursionPlan, Row, Shape, Span, joined,
@@ -613,9 +614,10 @@ impl Spec<'_> {
         Told::new(self.tree, self.functions)
     }
 
-    /// Whether `v` is and holds no set TLC fails to sort. Only a value held whole may
+    /// Whether `v` is and holds no set TLC fails to sort
     pub(super) fn always_sorted(&mut self, v: &CoreVal) -> bool {
-        if !sorts::has_dynamic(&sorts::of(v)) {
+        let sort = sorts::of(v);
+        if comparable(&sort, &sort, self.types) {
             return true;
         }
         let v = self.shape(v);

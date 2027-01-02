@@ -12,7 +12,6 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -501,13 +500,13 @@ impl CoreProgram {
     }
 }
 
-/// Whether every listed universe within `repr` is strictly ascending in TLC's order, which a
-/// walk over a set's bits relies on
+/// Whether every listed universe within `repr` holds its values once each in canonical order,
+/// which a walk over a set's bits relies on. That is TLC's order on every two values TLC orders
 fn ordered_universes(repr: &VarRepr, tree: &Tree) -> bool {
     match repr {
-        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => universe
-            .windows(2)
-            .all(|w| tree.cmp(&w[0], &w[1]) == Ok(Ordering::Less)),
+        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => {
+            tree.listed(universe) == *universe
+        }
         VarRepr::SparseSet { elem, .. }
         | VarRepr::Seq { elem, .. }
         | VarRepr::Function { range: elem, .. } => ordered_universes(elem, tree),

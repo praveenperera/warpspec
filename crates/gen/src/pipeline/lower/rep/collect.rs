@@ -10,8 +10,7 @@ use super::bounds::ValInfo;
 use super::capacity::{Rooms, Transfer};
 use super::flow::{collect_bounds, visit_program};
 use super::{
-    CompoundKeys, Compounds, Kind, MAX_UNIVERSE, Rep, Universes, canonical, check_universe, index,
-    unsupported,
+    CompoundKeys, Compounds, Kind, MAX_UNIVERSE, Rep, Universes, check_universe, index, unsupported,
 };
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::visit::{Seen, Use};
@@ -324,20 +323,22 @@ impl Universes {
                 }
             }
         }
+        // the values of one kind once each, in an order TLC agrees with on every two it orders. A
+        // comparison TLC stops at is the business of the operation that makes it
+        let of_kind = |xs: &[CanonValue], k| {
+            let xs: Vec<_> = (xs.iter())
+                .filter(|v| Kind::of_value(v) == Some(k))
+                .cloned()
+                .collect();
+            tree.listed(&xs)
+        };
         let mut u = Universes {
             compared: Compared::default(),
             seed: needs_arena
                 .then(|| std::cell::RefCell::new(super::super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
-            int_keys: canonical(
-                fun_keys
-                    .iter()
-                    .filter(|v| Kind::of_value(v) == Some(Kind::Int))
-                    .cloned()
-                    .collect(),
-                tree,
-            )?,
+            int_keys: of_kind(&fun_keys, Kind::Int),
             strs: Vec::new(),
             models: Vec::new(),
             symbols: Vec::new(),
@@ -348,19 +349,13 @@ impl Universes {
             seq_packs: HashMap::new(),
             domain_seq_cap,
         };
-        // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
-            let xs = seen
-                .iter()
-                .filter(|v| Kind::of_value(v) == Some(k))
-                .cloned()
-                .collect();
-            *u.values_mut(k) = canonical(xs, tree)?;
+            *u.values_mut(k) = of_kind(&seen, k);
         }
         if (stored.vars().iter()).any(|v| sorts::contains(v.sort(), &Sort::Symbol)) {
             // the register conversion keeps model ranks and offsets string ranks
             let symbols: Vec<_> = u.models.iter().chain(&u.strs).cloned().collect();
-            if canonical(symbols.clone(), tree)? != symbols {
+            if tree.listed(&symbols) != symbols {
                 return Err(unsupported("mixed symbols without a common order".into()).into());
             }
             index(symbols.len()).map_err(|_| unsupported("too many scalar symbols".into()))?;
@@ -388,12 +383,12 @@ impl Universes {
                 }
                 .into());
             }
-            let keys = fun_keys
+            let keys: Vec<_> = fun_keys
                 .iter()
                 .filter(|v| sorts::join(&sort, &sorts::of_value(v)) == sort)
                 .cloned()
                 .collect();
-            let keys = canonical(keys, tree)?;
+            let keys = tree.listed(&keys);
             u.compounds.push(Compounds { sort, keys });
         }
         // DOMAIN of a function or a variant record yields its whole domain, which a temporary of
@@ -456,11 +451,7 @@ impl Universes {
         bounds: Vec<(Sort, ValInfo)>,
         tree: &Tree,
     ) -> Result<(), DeclineReason> {
-        enum Domain {
-            Known,
-            Inferred,
-        }
-        let mut domains: Vec<(Sort, Vec<CanonValue>, Domain)> = Vec::new();
+        let mut domains: Vec<(Sort, Vec<CanonValue>)> = Vec::new();
         let atoms = self.atoms();
         let mut stored: Vec<&Sort> = Vec::new();
         for slot in layout.slots() {
@@ -475,7 +466,7 @@ impl Universes {
         for elem in stored {
             match layout.set_form(elem, atoms) {
                 SetForm::Bits(universes) => {
-                    domains.push((elem.clone(), universes.concat(), Domain::Known));
+                    domains.push((elem.clone(), universes.concat()));
                 }
                 SetForm::Word | SetForm::Integers | SetForm::Unstored | SetForm::Members => {}
             }
@@ -484,7 +475,7 @@ impl Universes {
             match layout.set_form(&Sort::Int, atoms) {
                 SetForm::Integers | SetForm::Unstored => {
                     let ints = ints.iter().map(|i| tree.int(*i));
-                    domains.push((Sort::Int, ints.collect(), Domain::Known));
+                    domains.push((Sort::Int, ints.collect()));
                 }
                 SetForm::Word | SetForm::Bits(_) | SetForm::Members => {}
             }
@@ -496,7 +487,7 @@ impl Universes {
             match layout.set_form(&elem, atoms) {
                 SetForm::Unstored => {
                     if let Some(values) = info.finite(&elem, self, tree) {
-                        domains.push((elem, values, Domain::Inferred));
+                        domains.push((elem, values));
                     }
                 }
                 SetForm::Word | SetForm::Bits(_) | SetForm::Integers | SetForm::Members => {}
@@ -514,7 +505,7 @@ impl Universes {
         parts.sort_by_cached_key(|v| format!("{v:?}"));
         parts.dedup();
         let parts: Vec<_> = parts.into_iter().map(|v| (sorts::of_value(v), v)).collect();
-        for (sort, mut values, domain) in domains {
+        for (sort, mut values) in domains {
             match Kind::of(&sort) {
                 Some(Kind::Int) => values.extend_from_slice(&self.ints),
                 Some(k) => values = self.values(k).to_vec(),
@@ -529,11 +520,7 @@ impl Universes {
                         ),
                 ),
             }
-            // An inferred product can contain incomparable values that never occur together.
-            let values = match (domain, canonical(values, tree)) {
-                (Domain::Inferred, Err(DeclineReason::IdentitySensitive { .. })) => continue,
-                (_, result) => result?,
-            };
+            let values = tree.listed(&values);
             if values.is_empty() || values.len() > MAX_SET_BITS {
                 continue;
             }

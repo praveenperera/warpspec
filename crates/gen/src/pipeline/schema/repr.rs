@@ -16,6 +16,7 @@ use super::stored::WORD_MEMBERS;
 use crate::pipeline::admission::{DeclineReason, EncodingLimit};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::options::{CompileOptions, LimitSource};
+use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
 
 /// A sequence length or set cardinality no fact bounds
@@ -163,9 +164,16 @@ pub(crate) fn repr_of(
                 bits,
             ))
         }
-        // such a set may be one TLC cannot sort, which only the arena holds
-        (Sort::Set(_), Bounds::SetCap { elem, .. }) if !orders_all(elem, tree) => interned(),
-        (Sort::Function { .. }, Bounds::Map { universe, .. }) if !tree.orders_all(universe) => {
+        // such a set may be one TLC cannot sort, which the arena holds as a value held whole.
+        // Model values of several types have a register form, whose sets a state write checks
+        (Sort::Set(e), Bounds::SetCap { elem, .. })
+            if sorts::has_dynamic(e) && !orders_all(elem, tree) =>
+        {
+            interned()
+        }
+        (Sort::Function { dom, .. }, Bounds::Map { universe, .. })
+            if sorts::has_dynamic(dom) && !tree.orders_all(universe) =>
+        {
             interned()
         }
         (Sort::Set(s), Bounds::SetCap { max_len, elem }) => {
@@ -254,7 +262,7 @@ pub(crate) fn repr_of(
             let n = u32::try_from(universe.len()).map_err(|_| limit(var))?;
             Ok((
                 VarRepr::Map {
-                    universe: universe.clone(),
+                    universe: tree.listed(universe),
                     range: Box::new(rr),
                 },
                 rw.try_mul(n, var)?.try_add(Width::new(n), var)?,
@@ -399,7 +407,7 @@ fn orders_all(bounds: &Bounds, tree: &Tree) -> bool {
 fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> {
     match (sort, elem) {
         (Sort::Bool, _) => Some(vec![tree.bool(false), tree.bool(true)]),
-        (_, Bounds::FiniteDomain(vs)) if vs.len() <= MAX_SET_BITS => Some(vs.clone()),
+        (_, Bounds::FiniteDomain(vs)) if vs.len() <= MAX_SET_BITS => Some(tree.listed(vs)),
         (
             Sort::Int,
             Bounds::IntRange {
