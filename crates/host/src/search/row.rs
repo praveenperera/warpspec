@@ -311,7 +311,10 @@ fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
     let constraint = ConstraintKind::of(kind.stage());
     let classified = classify_site(site);
     match (kind.raised(), classified) {
-        (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
+        (None, SiteRef::Incomplete) if kind.stage() == warpspec_abi::FaultStage::Next => {
+            RowStop::Fault(ExpansionFault::SuccessorUnassigned { occurrence, state: None })
+        }
+        (_, SiteRef::Incomplete) => RowStop::Damaged("invalid unassigned variable site"),
         (None, SiteRef::Table(_) | SiteRef::None) => {
             let stage = match kind.stage() {
                 warpspec_abi::FaultStage::Next => TrapStage::Next,
@@ -331,7 +334,7 @@ fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
                 SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated => {
                     return RowStop::Damaged("invalid raised fault site");
                 }
-                SiteRef::Incomplete => unreachable!("unassigned successor"),
+                SiteRef::Incomplete => unreachable!("damaged above"),
             }
             let fault = ClaimFault { site, raised };
             RowStop::Fault(match constraint {

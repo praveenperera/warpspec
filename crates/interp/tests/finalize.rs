@@ -2007,13 +2007,13 @@ Show == [n |-> x]"#,
                     let occurrence = history.rows[0].emissions.remove(0).occurrence;
                     let failure = ExpansionFault::SuccessorUnassigned {
                         occurrence,
-                        state: PartialState {
+                        state: Some(PartialState {
                             words: if valid {
                                 vec![Some(1), None]
                             } else {
                                 vec![None, Some(1)]
                             },
-                        },
+                        }),
                     };
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,

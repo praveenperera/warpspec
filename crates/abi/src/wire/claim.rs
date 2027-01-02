@@ -1605,7 +1605,8 @@ pub enum ExpansionFault {
     /// Incomplete emission after the complete prefix
     SuccessorUnassigned {
         occurrence: Occurrence,
-        state: PartialState,
+        /// The state as built, from a search that keeps one. The replay builds it again
+        state: Option<PartialState>,
     },
     /// A constraint raised on the state this occurrence generated, which TLC counts and no
     /// emission lists: the build that failed kept its site in place of the state

@@ -351,7 +351,7 @@ impl WireReplay {
                 source_states(source, &mut add);
                 match failure {
                     claim::ExpansionFault::SuccessorUnassigned { state, .. } => {
-                        partial(state, &mut add);
+                        state.iter().for_each(|state| partial(state, &mut add));
                     }
                     claim::ExpansionFault::Check(claim::SuccessorCheck::Unclassified {
                         later,

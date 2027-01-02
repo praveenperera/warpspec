@@ -742,8 +742,10 @@ impl WireReplay {
             (Failure::Next(b), _, Some(X::SuccessorUnassigned { state, .. })) => {
                 b.cause == NextCause::Incomplete
                     && b.successor.as_ref().is_some_and(|(values, _)| {
-                        self.partial_matches(s.m.budget(), values, state)
-                            .unwrap_or(false)
+                        state.as_ref().is_none_or(|state| {
+                            self.partial_matches(s.m.budget(), values, state)
+                                .unwrap_or(false)
+                        })
                     })
             }
             (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {

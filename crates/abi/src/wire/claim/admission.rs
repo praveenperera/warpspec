@@ -401,7 +401,7 @@ impl<'a> AdmissionContext<'a> {
             }
             Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
                 builds.incomplete(&mut self.index, occurrence)?;
-                self.partial(state)?;
+                state.iter().try_for_each(|state| self.partial(state))?;
                 VisitEnd::Incomplete
             }
             Some(ExpansionFault::Constraint {
@@ -970,7 +970,7 @@ impl<'a> AdmissionContext<'a> {
                             }
                             ExpansionFault::SuccessorUnassigned { occurrence, state } => {
                                 builds.incomplete(&mut self.index, occurrence)?;
-                                self.partial(state)?;
+                                state.iter().try_for_each(|state| self.partial(state))?;
                             }
                             ExpansionFault::Constraint {
                                 occurrence,

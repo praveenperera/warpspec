@@ -3552,8 +3552,9 @@ mod tests {
             for site in [warpspec_abi::GENERATED_SITE, warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_EVAL, site)), "invalid raised fault site");
             }
-            assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
-            assert_eq!(refusal(&failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
+            assert_eq!(damage(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "invalid unassigned variable site");
+            let exit = failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE);
+            assert_eq!(expansion(&exit).failure, ExpansionFault::SuccessorUnassigned { occurrence: at(0, 1), state: None });
             // a constraint raises on a successor TLC counted, which no emission lists
             for (stage, constraint) in [(FAULT_CONSTRAINT, ConstraintKind::State), (FAULT_ACTION_CONSTRAINT, ConstraintKind::Action)] {
                 for site in [0, 3, warpspec_abi::GENERATED_SITE] {

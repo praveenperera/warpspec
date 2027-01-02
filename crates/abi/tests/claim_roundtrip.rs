@@ -590,7 +590,7 @@ fn simulation_counts_complete_emissions_only_even_when_pruned() {
         successors: vec![],
         failure: ExpansionFault::SuccessorUnassigned {
             occurrence: occ(1),
-            state: PartialState { words: vec![None] },
+            state: Some(PartialState { words: vec![None] }),
         },
     };
     assert_eq!(
@@ -1166,7 +1166,7 @@ fn initial_and_successor_checks_obey_their_own_scan_rules() {
 fn simulation_and_worker_place_unassigned_on_opposite_sides_of_the_increment() {
     let failure = ExpansionFault::SuccessorUnassigned {
         occurrence: occ(0),
-        state: PartialState { words: vec![None] },
+        state: Some(PartialState { words: vec![None] }),
     };
     assert_eq!(
         round(
@@ -1461,7 +1461,7 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
     });
     let unassigned = ExpansionFault::SuccessorUnassigned {
         occurrence: occ(2),
-        state: PartialState { words: vec![None] },
+        state: Some(PartialState { words: vec![None] }),
     };
     let raise = |constraint| ExpansionFault::Constraint {
         occurrence: occ(3),
