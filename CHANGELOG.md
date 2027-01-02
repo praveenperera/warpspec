@@ -14,6 +14,9 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_ISOLATE_RUNNER` has no effect any more, and a check that finds it set says so in a note. Every compiled CPU search runs inside `warpspec`, so unset the variable.
+- The separate program `warpspec-gen` is gone. Run `warpspec gen Spec.tla Spec.cfg Out.rs` instead, which takes the same paths and its options `--int-bits`, `--tlc-ints`, `--seq-words`, `--seq-cap-room`, `--set-cap`, `--lib`, `--skip-liveness`, `--max-code-mb`, `--max-temps`, `--emit-lir`, `--emit-msl` and `--emit-cuda`. Use `warpspec check --gpu-report` for `--gpu-eligibility`. The options that `warpspec check` alone passed to it, such as `--meta-out` and `--explain-error`, are gone with it.
+- The C interface of the `warpspec-intern` crate is gone. Call the Rust methods of `InternArena` instead, which each C function wrapped.
+- The public Rust interfaces of `warpspec-abi`, `warpspec-cachefile`, `warpspec-cranelift`, `warpspec-gen`, `warpspec-gpu`, `warpspec-interp`, `warpspec-lir`, `warpspec-ptx`, `warpspec-sema`, `warpspec-syntax`, `warpspec-tableau` and `warpspec-value` changed without replacements for the old names. A program built on them can run `warpspec check --json` or `warpspec gen`, or pin `=0.4.0`.
 
 ### Compiler and backends
 
