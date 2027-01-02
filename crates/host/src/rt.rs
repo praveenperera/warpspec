@@ -1394,6 +1394,30 @@ mod tests {
         assert_eq!(finish().unwrap().prints, initial(lines(&["1", "2", "3", "11", "21", "12", "22"])));
     }
 
+    /// A random walk tries the actions in the order it draws, so a later one can run first
+    #[test]
+    fn an_action_walked_alone_does_its_own_effects() {
+        let walk = || {
+            expand_begin();
+            reg_set(true, 1, 0, 1, 5);
+            print(2, 2);
+            reg_set(true, 3, 0, 2, 7);
+            print(4, 4);
+        };
+        let made = |cuts: &[ActionCut]| {
+            let _runtime = runtime_alone();
+            for cut in cuts {
+                depth_first(|| through_action(*cut, walk));
+            }
+            let made = finish().unwrap();
+            (made.registers, made.prints)
+        };
+        let (first, second) = (ActionCut { after: 0, last: 2 }, ActionCut { after: 2, last: 4 });
+        assert_eq!(made(&[second]), (vec![(2, 7)], initial(lines(&["4"]))));
+        assert_eq!(made(&[second, first]), (vec![(1, 5), (2, 7)], initial(lines(&["4", "2"]))));
+        assert_eq!(made(&[ActionCut::ALL]), (vec![(1, 5), (2, 7)], initial(lines(&["2", "4"]))));
+    }
+
     #[test]
     fn successors_never_checked_leave_no_effect_of_their_checks() {
         let _runtime = runtime_alone();
