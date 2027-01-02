@@ -1,6 +1,7 @@
 # The first answer to a pull request, in one job so that nothing waits for a second runner
 #
-#   slice    the tests the changed lines reach, edited tests first (scripts/ci_slice.py). When
+#   slice    the tests the changed lines reach, edited tests first (scripts/ci_slice.py), and
+#            beside them the quick gate's checks of the sources, when xtask is in the cache. When
 #            the change can reach the product, then the models in specs/sentinel it affects,
 #            interpreter scaling, and fixed adversarial samples compared with TLC
 #
@@ -63,6 +64,7 @@ jobs:
         if: steps.plan.outputs.rust == 'true'
         with:
           toolchain: stable
+          components: rustfmt
       # beside the steps that wait for the network
       - name: Start to fetch the corpus and libraries the tests parse
         if: steps.plan.outputs.rust == 'true'
@@ -108,6 +110,7 @@ jobs:
         if: env.BASE != ''
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: python3 scripts/ci_tests.py slice --base "$BASE"
       # a failed test above must not hide what the models say
       - name: Build the CPU checker and xtask

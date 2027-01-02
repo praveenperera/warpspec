@@ -19,7 +19,7 @@ import textwrap
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -63,7 +63,7 @@ class WorkflowCommands(unittest.TestCase):
     """Each ci_tests.py command of a workflow is one the script accepts"""
 
     HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
-                "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run",
+                "emit_pr_plan", "quick_pr", "kani_matrix", "miri_plan", "build_linux_bins", "run",
                 "slice_plan", "run_slice", "slice_units", "script_tests")
 
     def commands(self):
@@ -91,7 +91,7 @@ class WorkflowCommands(unittest.TestCase):
                 self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
                 seen.add(argv[0])
         self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
-                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice", "slice-units",
+                              "kani-matrix", "miri-plan", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice", "slice-units",
                               "script-tests"}, seen)
 
     def test_the_script_tests_do_not_start_themselves(self):
@@ -140,6 +140,7 @@ class FastLocal(unittest.TestCase):
             with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
                     patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
                     patch.object(ci, "run_checks", return_value=True), \
+                    patch.object(ci, "run_static", return_value=True), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
                 if message:
                     with self.assertRaises(SystemExit):
@@ -251,6 +252,7 @@ class FastLocal(unittest.TestCase):
                 self.assertIn("rust", self.slice_plan(name))
                 with patch.object(ci, "changed_since", return_value={name}), \
                         patch.object(ci, "sliced", return_value=ci.Slice()), \
+                        patch.object(ci, "run_static", return_value=True), \
                         patch.object(ci.subprocess, "run", run), self.assertRaises(SystemExit):
                     ci.main(["slice", "--base", "master"])
                 self.assertEqual(ran, [rules])
@@ -284,7 +286,8 @@ class FastLocal(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 tests = [c.command for c in ci.impact({path}) if c.name == "test"]
             self.assertEqual(len(tests), 1, path)
-            self.assertNotIn("--", tests[0], path)
+            left_out = ("--", "--skip", ci.ONLY_RUSTC)
+            self.assertNotIn("--", tests[0][:-3] if tests[0][-3:] == left_out else tests[0], path)
 
     def test_only_the_interpreters_own_unit_tests_build_unoptimized_and_they_run_first(self):
         level = ("--config", "profile.dev.package.warpspec-interp.opt-level=0")
@@ -322,6 +325,74 @@ class FastLocal(unittest.TestCase):
         self.assertEqual(sorted(built), sorted((*command, "--no-run") for command in tested))
         # a second build of them here would take a level of its own
         self.assertNotRegex(step, r"cargo test .*(-p \S*warpspec-|crates/)")
+
+    def test_the_static_checks_are_those_of_the_quick_gate(self):
+        text = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        [gate] = re.findall(r"^  quick-gate:\n(.*?)^  [a-z-]+:\n", text, re.M | re.S)
+        # one command a line, with a folded or continued one joined
+        gate = re.sub(r"\s*\\?\n\s+", " ", gate).replace('"', "")
+        gate = re.sub(r"cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml --", "xtask", gate)
+        with patch.dict(os.environ, PR_TITLE="A title"):
+            checks = [*ci.repository_checks("$BASE_SHA"), *ci.format_checks()]
+        self.assertEqual(len(checks), 9)
+        for check in checks:
+            command = " ".join(check.command).replace("cargo xtask", "xtask").replace("$BASE_SHA..HEAD", "${BASE_SHA}..${HEAD_SHA}")
+            self.assertIn(command, gate)
+        workflow = (ci.ROOT / ".github/workflows/pr-fast-feedback.yml").read_text()
+        [step] = [s for s in workflow.split("\n      - ") if s.startswith("name: Run the tests this change reaches\n")]
+        self.assertIn("PR_TITLE: ${{ github.event.pull_request.title }}", step)
+
+    def test_xtask_counts_as_built_only_when_nothing_has_to_be_compiled(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            package = Path(tmp) / "xtask"
+            source = package / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            (package / "Cargo.toml").write_text('[package]\nname = "xtask"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n')
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUST"))}
+            build = ("cargo", "build", "--quiet", "--manifest-path", str(package / "Cargo.toml"))
+            with patch.dict(os.environ, {**env, "CARGO_TARGET_DIR": str(package / "target")}, clear=True):
+                subprocess.run((*build[:2], "--manifest-path", build[-1], "--offline"), check=True, capture_output=True)
+                self.assertTrue(ci.xtask_is_built())
+                source.write_text('fn main() { println!("new") }')
+                self.assertFalse(ci.xtask_is_built())
+                # the refused build left nothing that passes for one
+                self.assertFalse(ci.xtask_is_built())
+
+    def test_every_static_check_answers_beside_the_tests(self):
+        """Each fault is reported, whatever the others and the tests say"""
+        script = "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))"
+
+        def fake(name, code):
+            return ci.Check(name, "the repository", (sys.executable, "-c", script, f"said by {name}", str(int(code))))
+
+        for tested, faults in ((True, ()), (False, ()), (True, ("a", "c")), (False, ("b",))):
+            with patch.object(ci, "changed_since", return_value={"src/main.rs"}), \
+                    patch.object(ci, "sliced", return_value=ci_slice.Slice()), \
+                    patch.object(ci, "slice_checks", return_value=iter(())), \
+                    patch.object(ci, "require_answer"), \
+                    patch.object(ci, "run_checks", return_value=tested), \
+                    patch.object(ci, "xtask_is_built", return_value=True), \
+                    patch.object(ci, "format_checks", return_value=iter(())), \
+                    patch.object(ci, "repository_checks",
+                                 return_value=iter([fake(name, name in faults) for name in "abc"])), \
+                    patch.dict(os.environ, GITHUB_ACTIONS="false"), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
+                with (nullcontext() if tested and not faults else self.assertRaises(SystemExit)):
+                    ci.run_slice("base")
+            for name in "abc":
+                self.assertEqual(f'"check": "{name}"' in log.getvalue(), name in faults)
+                self.assertEqual(f"\nsaid by {name}\n" in log.getvalue(), name in faults)
+                self.assertIn(f"{'FAILED' if name in faults else 'ok'} {name} ", log.getvalue())
+
+    def test_without_a_current_xtask_only_the_formatting_is_checked(self):
+        for paths, ran in (({"xtask/src/lib.rs"}, 3), ({"README.md"}, 0)):
+            with patch.object(ci, "xtask_is_built", return_value=False), \
+                    patch.object(ci, "run_beside", return_value=True) as run, \
+                    redirect_stderr(io.StringIO()) as log:
+                self.assertTrue(ci.run_static("base", paths))
+            self.assertEqual([call.args[0].name for call in run.call_args_list], ["fmt"] * ran)
+            self.assertIn("left to quick-gate in ci.yml", log.getvalue())
 
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
@@ -1338,12 +1409,19 @@ class RustcComparison(unittest.TestCase):
         gated = self.workspace.gated_by(ci.TEST_RUSTC)
         with patch.object(ci, "rustc_cli_shards", return_value=[["alias"]] * 4):
             self.rejected("compares with the rustc backend in")
+        plan = ci.rustc_cli_shards(self.workspace)
+        for lost in sum(plan, []):
+            with self.subTest(lost), patch.object(
+                    ci, "rustc_cli_shards", return_value=[[s for s in shard if s != lost] for shard in plan]):
+                name = ci.command_target(lost).suite or "unit tests"
+                self.rejected(f"compares with the rustc backend in warpspec/{name}\n")
         with patch.object(ci_impact.Workspace, "gated_by",
                           return_value=gated | {ci.Target("warpspec-gen", "new_suite")}):
             self.rejected("warpspec-gen/new_suite")
 
     def test_each_system_compares_the_suites_it_compared_before(self):
-        moved = ("alias", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
+        moved = ("alias", "conform", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "progress",
+                 "small_shapes_cli", "symmetry")
         for system, suites, skips in (("macos", (*moved, "tlc"), ["real_rustc", "metal"]),
                                       ("windows", moved, ["real_rustc"])):
             ran = []
@@ -1354,7 +1432,17 @@ class RustcComparison(unittest.TestCase):
             build, tests = (args for _, args in ran)
             self.assertEqual(build, (*tests[:tests.index("--")], "--no-run"))
             self.assertEqual(re.findall(r"--test (\S+)", " ".join(tests)), sorted(suites))
+            self.assertIn("--bins", build)
             self.assertEqual(re.findall(r"--skip (\S+)", " ".join(tests)), skips)
+
+    def test_a_shard_runs_the_unit_tests_with_the_comparison(self):
+        plan = ci.rustc_cli_shards(self.workspace)
+        [k] = [k for k, suites in enumerate(plan, 1) if ci.UNIT_TESTS in suites]
+        ran = []
+        with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
+                patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
+            ci.main(["run", "rustc-cli", f"{k}/{len(plan)}"])
+        self.assertEqual([on for on, args in ran if "--bins" in args], ["1"])
 
     def test_a_system_without_the_comparison_is_refused(self):
         audit, nightly = self.workflows["soundness-audit.yml"], self.workflows["nightly-soundness.yml"]
@@ -1373,15 +1461,15 @@ class RustcComparison(unittest.TestCase):
             self.rejected("macos: no job there compares with the rustc backend in warpspec/widen")
         [row] = ci.LINUX_ONLY_RUSTC
         for change, message in (
-            ({"suites": row.suites[1:]}, "no job there compares with the rustc backend in warpspec/conform"),
+            ({"suites": row.suites[1:]}, "no job there compares with the rustc backend in warpspec/dfid"),
             ({"systems": ("macos",)}, "windows: no job there"),
             ({"suites": (*row.suites, "alias")}, "excuses without need warpspec/alias"),
-            ({"suites": (*row.suites, "progress")}, "excuses without need warpspec/progress"),
+            ({"suites": (*row.suites, "cache_doctor")}, "excuses without need warpspec/cache_doctor"),
         ):
             with patch.object(ci, "LINUX_ONLY_RUSTC", (replace(row, **change),)):
                 self.rejected(message)
-        with patch.object(ci, "PLATFORM_RUSTC", {**ci.PLATFORM_RUSTC, "macos": (*ci.PLATFORM_RUSTC["macos"], "progress")}):
-            self.rejected("in suites that cannot: warpspec/progress")
+        with patch.object(ci, "PLATFORM_RUSTC", {**ci.PLATFORM_RUSTC, "macos": (*ci.PLATFORM_RUSTC["macos"], "cache_doctor")}):
+            self.rejected("in suites that cannot: warpspec/cache_doctor")
 
     def test_the_workflow_must_set_the_variable_and_be_called(self):
         audit = self.workflows["soundness-audit.yml"]
@@ -1711,35 +1799,103 @@ class KaniPlan(unittest.TestCase):
                 ci.kani_matrix(root)
             self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
                 {"package": "warpspec-sema", "flags": ""},
-                {"package": "warpspec-tableau", "flags": "--no-default-features"}]})
+                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"}]})
             (root / "crates/tableau/proofs/p.rs").unlink()
             (root / "crates/sema/proofs/p.rs").unlink()
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.kani_matrix(root)
 
-    def test_every_harness_crate_starts_the_workflow(self):
-        workflow = (ci.ROOT / ".github/workflows/kani.yml").read_text()
-        crates = ci.kani_crates(ci.ROOT)
-        self.assertLessEqual({"abi", "gen", "gpu", "lir", "sema", "store", "trace", "value"},
-                             set(crates))
-        ci.validate_kani(crates, workflow)
-        for broken in [workflow.replace("      - 'crates/sema/**'\n", "", 1),
-                       workflow.replace("      - 'crates/sema/**'\n", "")]:
-            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-                ci.validate_kani(crates, broken)
-            self.assertIn("crates/sema", err.getvalue())
+    def test_affected_kani_crates_follow_what_kani_builds(self):
+        def affected(*paths):
+            return ci.affected_kani_crates(ci.ROOT, set(paths))
 
-    def test_affected_kani_crates_follows_reverse_dependencies(self):
-        # changing warpspec-store affects store and gpu (which depends on store), not sema/tableau
-        store_affected = ci.affected_kani_crates(ci.ROOT, {"crates/store/src/lib.rs"})
-        self.assertIn("store", store_affected)
-        self.assertIn("gpu", store_affected)
-        self.assertNotIn("sema", store_affected)
-        self.assertNotIn("tableau", store_affected)
-        # changing Cargo.toml or kani.yml runs every Kani crate
-        self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"Cargo.toml"}), ci.kani_crates(ci.ROOT))
-        # unrelated files select no Kani crates
-        self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"README.md"}), [])
+        self.assertEqual(affected("crates/store/src/lib.rs"), ["gpu", "store"])
+        self.assertEqual(affected("crates/intern/src/lib.rs"), ["gen"])
+        self.assertEqual(affected("crates/syntax/src/lib.rs"), ["gen", "sema"])
+        # a dev-dependency of gen and lir, and a dependency that tableau leaves out with its defaults
+        self.assertEqual(affected("crates/interp/src/lib.rs"), [])
+        self.assertNotIn("tableau", affected("crates/sema/src/lib.rs"))
+        for path in (*ci.PROOF_INPUTS, ".github/workflows/kani.yml"):
+            self.assertEqual(affected(path), ci.kani_crates(ci.ROOT), path)
+        self.assertEqual(affected("README.md", ".github/workflows/miri.yml"), [])
+
+
+class ProofTriggers(unittest.TestCase):
+    """A change to what a proof or Miri run builds starts its workflow"""
+
+    WORKSPACE = ci.workspace_at(ci.ROOT)
+    WORKFLOWS = {name: (ci.ROOT / ".github/workflows" / name).read_text() for name in ("kani.yml", "miri.yml")}
+
+    def refused(self, name, text, workspace=None):
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_proofs(workspace or self.WORKSPACE, {**self.WORKFLOWS, name: text})
+        return err.getvalue()
+
+    def test_each_path_is_needed_under_both_events(self):
+        ci.validate_proofs(self.WORKSPACE, self.WORKFLOWS)
+        # reading every source for harnesses takes most of a check
+        kani = patch.object(ci, "kani_crates", return_value=ci.kani_crates(ci.ROOT))
+        kani.start()
+        self.addCleanup(kani.stop)
+        for name, text in self.WORKFLOWS.items():
+            paths = re.findall(r"      - '(.+)'\n", text)
+            self.assertLessEqual({*ci.PROOF_INPUTS, "crates/intern/**", "crates/trace/**"}, set(paths))
+            for path in set(paths):
+                line = f"      - '{path}'\n"
+                before, _, after = text.partition(line)
+                self.assertIn(f"{name} must start on a change to {path}", self.refused(name, before + after))
+                before, _, after = text.rpartition(line)
+                self.assertIn(f"{name} must start on a change to {path}", self.refused(name, before + after))
+
+    def test_a_new_dependency_of_a_proved_crate_must_start_the_workflow(self):
+        workspace = ci.Workspace(ci.ROOT)
+        store = workspace.packages["warpspec-store"]
+        pcal = ci_impact.Dependency("warpspec-pcal", optional=False, features=True)
+        for links, dev, workflows in (((pcal,), (), ["kani.yml", "miri.yml"]), ((), (pcal,), ["miri.yml"])):
+            workspace.packages["warpspec-store"] = replace(store, links=links, dev=dev)
+            for name in ("kani.yml", "miri.yml"):
+                proofs = ci.kani_proofs(workspace) if name == "kani.yml" else \
+                    ci.miri_proofs(workspace, self.WORKFLOWS[name])
+                builds = any("warpspec-pcal" in proof.packages for proof in proofs.values())
+                self.assertEqual(builds, name in workflows, (name, links, dev))
+            self.assertIn(f"{workflows[0]} must start on a change to crates/pcal/**",
+                          self.refused("kani.yml", self.WORKFLOWS["kani.yml"], workspace))
+
+    def test_a_path_no_job_builds_is_refused(self):
+        name = "miri.yml"
+        text = self.WORKFLOWS[name].replace("      - 'crates/abi/**'\n",
+                                            "      - 'crates/abi/**'\n      - 'crates/syntax/**'\n")
+        self.assertIn("starts on crates/syntax/**", self.refused(name, text))
+
+    def test_a_miri_job_builds_what_its_commands_name(self):
+        jobs = ci.miri_proofs(self.WORKSPACE, self.WORKFLOWS["miri.yml"])
+        self.assertEqual({job: sorted(name.removeprefix("warpspec-") for name in proof.packages)
+                          for job, proof in jobs.items()},
+                         {"miri-core": ["abi", "host", "intern", "store", "tableau", "trace", "value"],
+                          "miri-tableau": ["tableau"]})
+        name, command = "miri.yml", "cargo miri test --locked -p warpspec-intern"
+        more = self.WORKFLOWS[name].replace(command, f"cargo miri test --locked -p warpspec-pcal\n          {command}")
+        self.assertIn("crates/pcal/**", self.refused(name, more))
+        renamed = self.WORKFLOWS[name].replace("outputs.run_core == 'true'", "outputs.run_cores == 'true'")
+        self.assertIn("miri-core", self.refused(name, renamed))
+
+    def plan(self, *paths):
+        with patch.object(ci, "changed_since", return_value=set(paths)), redirect_stdout(io.StringIO()) as out:
+            ci.main(["miri-plan", "--base", "BASE"])
+        return [line.partition("=")[0] for line in out.getvalue().splitlines() if line.endswith("=true")]
+
+    def test_the_miri_plan_follows_the_crates_each_job_builds(self):
+        both = ["run_core", "run_tableau"]
+        for path in (*ci.PROOF_INPUTS, ".github/workflows/miri.yml", "crates/tableau/src/gba.rs"):
+            self.assertEqual(self.plan(path), both, path)
+        for path in ("crates/trace/src/lib.rs", "crates/host/Cargo.lock", "crates/intern/src/lib.rs"):
+            self.assertEqual(self.plan(path), ["run_core"], path)
+        self.assertEqual(self.plan("scripts/miri_tableau.py"), ["run_tableau"])
+        self.assertEqual(self.plan("crates/sema/src/lib.rs", "README.md"), [])
+        with patch.object(ci, "changed_since", side_effect=subprocess.CalledProcessError(1, "git")), \
+                redirect_stdout(io.StringIO()) as out:
+            ci.miri_plan(ci.ROOT, "BASE")
+        self.assertEqual(out.getvalue(), "run_core=true\nrun_tableau=true\n")
 
 
 class JobShards(unittest.TestCase):

@@ -109,12 +109,15 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for (backend, want) in [
-        ("interp", &Tlc::Evaluation),
-        ("jit", &Tlc::Refused),
-        ("rustc", &Tlc::Refused),
-        (AUTO_COLD, &Tlc::Evaluation),
-    ] {
+    for (backend, want) in crate::harness::active_rows(
+        [
+            ("interp", &Tlc::Evaluation),
+            ("jit", &Tlc::Refused),
+            ("rustc", &Tlc::Refused),
+            (AUTO_COLD, &Tlc::Evaluation),
+        ],
+        |row| row.0,
+    ) {
         let (code, v): (Option<i32>, Value) = check(&spec, &cfg, backend, &[]);
         assert_report(
             &format!("PastEmptyRuntimeProduct on {backend}"),

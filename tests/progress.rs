@@ -252,12 +252,15 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
 /// Compiled walks count behaviors as they finish them, where the interpreter's show nothing
 #[test]
 fn check_shows_the_progress_of_random_walks() {
-    for (mode, backend, traces, engine) in [
-        ("--simulate", "jit", "500", Some("[Cranelift JIT]")),
-        ("--generate", "jit", "500", Some("[Cranelift JIT]")),
-        ("--simulate", "rustc", "50000", Some("[rustc runner]")),
-        ("--simulate", "interp", "50", None),
-    ] {
+    for (mode, backend, traces, engine) in crate::harness::active_rows(
+        [
+            ("--simulate", "jit", "500", Some("[Cranelift JIT]")),
+            ("--generate", "jit", "500", Some("[Cranelift JIT]")),
+            ("--simulate", "rustc", "50000", Some("[rustc runner]")),
+            ("--simulate", "interp", "50", None),
+        ],
+        |row| row.1,
+    ) {
         let out = warpspec(&[
             "check",
             "tests/specs/tlc/Plane.tla",
@@ -299,7 +302,9 @@ fn check_shows_the_progress_of_random_walks() {
 /// must still carry the initial states that TLC reports before any walk
 #[test]
 fn a_simulations_initial_states_come_before_its_first_progress() {
-    for (backend, traces) in [("rustc", "50000"), ("jit", "5000")] {
+    for (backend, traces) in
+        crate::harness::active_rows([("rustc", "50000"), ("jit", "5000")], |row| row.0)
+    {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-tool", "-workers", "1", "-simulate"])
             .arg(format!("num={traces}"))

@@ -43,6 +43,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py matrix --soundness-only IDS   only the audit shards with these numbers (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
+  ci_tests.py miri-plan [--base REF]        which jobs of miri.yml run, as `run_<job>=<bool>`
   ci_tests.py build-linux-bins ARCHIVE      builds warpspec and its Linux test binaries once
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-cli              lists what each Windows job runs of warpspec
@@ -134,9 +135,12 @@ PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
 # The jobs they share, each of which builds warpspec: 10 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
 PLATFORM_SHARDS = {"macos": 2, "windows": 2}
+# the unit tests of the command, among the names of its suites
+UNIT_TESTS = "warpspec unit tests"
 # the suites those systems compared with the rustc backend when that left pull requests.
 # nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
-PLATFORM_RUSTC = {"macos": ("alias", *PLATFORM_GENERATED, "tlc"), "windows": ("alias", *PLATFORM_GENERATED)}
+PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress", UNIT_TESTS)
+PLATFORM_RUSTC = {"macos": (*PLATFORM_COMPARED, "tlc"), "windows": PLATFORM_COMPARED}
 
 
 @dataclass(frozen=True)
@@ -149,7 +153,7 @@ class LinuxOnly:
 
 
 LINUX_ONLY_RUSTC = (
-    LinuxOnly(("conform", "dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
+    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
               "only Linux compared them when the comparison left pull requests"),
 )
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator", "rustc")}
@@ -221,8 +225,14 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # queue, as docs/releasing.md lists them
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
-# crates whose harnesses leave out the default features, which link the whole front end
-KANI_FLAGS = {"tableau": "--no-default-features"}
+# crates whose harnesses leave out the default features, which link the whole front end. Its 23
+# harnesses prove two at a time, which Kani allows with terse output only. gpu stays serial: two of
+# its proofs at a time leave 3 GB of a hosted runner, and four run out of memory
+KANI_FLAGS = {"tableau": "--no-default-features --jobs 2 --output-format terse"}
+
+# what every proof and Miri run depends on beside the sources it builds: how cargo resolves and
+# builds them, and the scripts that choose which run
+PROOF_INPUTS = (".cargo/config.toml", "Cargo.lock", "Cargo.toml", "scripts/ci_impact.py", "scripts/ci_tests.py")
 
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
 # a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time
@@ -334,10 +344,15 @@ def validate_groups():
             fail(f"{suite} must have at least 1 shard, not {n}")
 
 
+def workflow_jobs(source: str) -> dict[str, str]:
+    """The text of each job"""
+    blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
+    return dict(zip(blocks[1::2], blocks[2::2]))
+
+
 def validate_workflow(source):
     """Check the job dependencies in ci.yml's single-line needs lists."""
-    blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
-    jobs = dict(zip(blocks[1::2], blocks[2::2]))
+    jobs = workflow_jobs(source)
     if "GITHUB_EVENT_NAME" in source:
         fail("a step must follow the scope of the plan: a pull request can run the full batch")
     for step in re.split(r"^      - ", source, flags=re.M):
@@ -401,6 +416,18 @@ def validate_audit(root: Path) -> None:
                 fail(f"{path}:{line}: remove #[ignore] from {suite}")
 
 
+@dataclass(frozen=True)
+class Proof:
+    """What one job of a proof workflow builds and runs, beside PROOF_INPUTS and its workflow"""
+    packages: frozenset[str]
+    scripts: frozenset[str] = frozenset()
+
+    def reached(self, workspace: Workspace, workflow: str, changed: set[str]) -> bool:
+        if changed & {*PROOF_INPUTS, *self.scripts, f".github/workflows/{workflow}"}:
+            return True
+        return any(owner.name in self.packages for path in changed if (owner := workspace.owner(path)))
+
+
 def kani_crates(root: Path) -> list[str]:
     """The directories under crates/ with a Kani harness, each of which kani.yml must cover"""
     harness = re.compile(r"^\s*#\[kani::proof", re.M)
@@ -412,25 +439,86 @@ def kani_crates(root: Path) -> list[str]:
     return sorted(found)
 
 
-def validate_kani(crates: list[str], workflow: str) -> None:
-    """A change to a crate with a harness must start the workflow on a push and a pull request"""
-    for crate in crates:
-        if workflow.count(f"\n      - 'crates/{crate}/**'\n") != 2:
-            fail(f"kani.yml must list crates/{crate}/** under both paths filters")
+def kani_proofs(workspace: Workspace) -> dict[str, Proof]:
+    """The proof of each crate with a harness. Kani compiles the library, so no dev-dependency"""
+    names = {package.root: name for name, package in workspace.packages.items()}
+    return {crate: Proof(frozenset(workspace.built_from(
+                names[f"crates/{crate}/"], tests=False,
+                features="--no-default-features" not in KANI_FLAGS.get(crate, ""))))
+            for crate in kani_crates(workspace.root)}
+
+
+def miri_proofs(workspace: Workspace, workflow: str) -> dict[str, Proof]:
+    """What each job of miri.yml builds, by the commands it holds"""
+    from miri_tableau import MIRI
+
+    roots = {package.root: name for name, package in workspace.packages.items()}
+    found = {}
+    for job, block in workflow_jobs(workflow).items():
+        scripts = frozenset(re.findall(r"python3 (scripts/\S+\.py)", block))
+        commands = [shlex.split(line) for line in re.findall(r"\bcargo miri test (.+)", block)]
+        if "scripts/miri_tableau.py" in scripts:
+            commands.append(list(MIRI))
+        built: set[str] = set()
+        for command in commands:
+            given = dict(itertools.pairwise(command))
+            name = given.get("-p") or roots[given["--manifest-path"].removesuffix("Cargo.toml")]
+            built |= workspace.built_from(name, features="--no-default-features" not in command)
+        if built:
+            found[job] = Proof(frozenset(built), scripts)
+    return found
+
+
+def validate_proofs(workspace: Workspace, workflows: dict[str, str]) -> None:
+    """A change to anything a proof or Miri run is built from starts its workflow, on a push and
+    on a pull request"""
+    miri = miri_proofs(workspace, workflows["miri.yml"])
+    for name, proofs in (("kani.yml", kani_proofs(workspace)), ("miri.yml", miri)):
+        needed = {f".github/workflows/{name}", *PROOF_INPUTS}
+        for proof in proofs.values():
+            needed |= proof.scripts | {f"{workspace.packages[package].root}**" for package in proof.packages}
+        filters = re.findall(r"^    paths:\n((?:      - '.+'\n)+)", workflows[name], re.M)
+        if len(filters) != 2:
+            fail(f"{name} must list its paths for a push and for a pull request")
+        for listed_paths in filters:
+            given = set(re.findall(r"- '(.+)'", listed_paths))
+            if missing := needed - given:
+                fail(f"{name} must start on a change to {', '.join(sorted(missing))}")
+            if idle := given - needed:
+                fail(f"{name} starts on {', '.join(sorted(idle))}, which none of its jobs builds")
+    jobs = workflow_jobs(workflows["miri.yml"])
+    for job in miri:
+        flag = miri_flag(job)
+        if f"    if: needs.plan.outputs.{flag} == 'true'\n" not in jobs[job] \
+                or f"      {flag}: ${{{{ steps.plan.outputs.{flag} }}}}\n" not in jobs["plan"]:
+            fail(f"{job} in miri.yml must run when the plan sets {flag}")
 
 
 def affected_kani_crates(root: Path, changed: set[str]) -> list[str]:
-    """Kani crates directly or transitively affected by `changed` repository paths."""
-    all_kani = kani_crates(root)
-    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_impact.py",
-                 "scripts/ci_tests.py"} for p in changed):
-        return all_kani
+    """The crates whose proofs build something at the `changed` repository paths"""
     workspace = Workspace(root)
-    owners = {owner.name for path in changed if (owner := workspace.owner(path))}
-    reached = owners.union(*(workspace.dependents[name] for name in owners))
-    return [crate for crate in all_kani
-            if any(p.root == f"crates/{crate}/" and p.name in reached
-                   for p in workspace.packages.values())]
+    return [crate for crate, proof in kani_proofs(workspace).items()
+            if proof.reached(workspace, "kani.yml", changed)]
+
+
+def changed_or_all(base: str) -> set[str]:
+    """The paths changed since `base`, or one that reaches every proof when git cannot say"""
+    try:
+        return changed_since(base)
+    except subprocess.CalledProcessError:
+        return {"Cargo.toml"}
+
+
+def miri_flag(job: str) -> str:
+    return f"run_{job.removeprefix('miri-')}"
+
+
+def miri_plan(root: Path, base: str | None = None) -> None:
+    workspace = Workspace(root)
+    changed = None if base is None else changed_or_all(base)
+    for job, proof in miri_proofs(workspace, (root / ".github/workflows/miri.yml").read_text()).items():
+        runs = changed is None or proof.reached(workspace, "miri.yml", changed)
+        print(f"{miri_flag(job)}={str(runs).lower()}")
 
 
 def kani_matrix(root: Path, base: str | None = None) -> None:
@@ -438,11 +526,7 @@ def kani_matrix(root: Path, base: str | None = None) -> None:
 
     selected = kani_crates(root)
     if base is not None:
-        try:
-            changed = changed_since(base)
-        except subprocess.CalledProcessError:
-            changed = {"Cargo.toml"}
-        selected = affected_kani_crates(root, changed)
+        selected = affected_kani_crates(root, changed_or_all(base))
     jobs = [{"package": tomllib.loads((root / "crates" / crate / "Cargo.toml").read_text())
              ["package"]["name"], "flags": KANI_FLAGS.get(crate, "")}
             for crate in selected]
@@ -462,9 +546,7 @@ def validate_test_coverage(root: Path, ci_workflow: str) -> None:
     if missing_xtask:
         fail(f"XTASK_NEEDS_TLC names missing suites: {', '.join(missing_xtask)}")
 
-    blocks = re.split(r"^  ([\w-]+):$", ci_workflow.split("\njobs:\n", 1)[-1], flags=re.M)
-    jobs = dict(zip(blocks[1::2], blocks[2::2]))
-    host_block = jobs.get("host", "")
+    host_block = workflow_jobs(ci_workflow).get("host", "")
     host_suites = sorted(p.stem for p in (root / "crates/host/tests").glob("*.rs"))
     runs = [line for line in re.findall(r"^ +(cargo test .+)$", host_block, re.M) if "--no-run" not in line]
     unrun_host = [s for s in host_suites
@@ -491,7 +573,7 @@ def validate():
     releasing = (ROOT / "docs/releasing.md").read_text()
     validate_metal(ci_workflow, releasing, metal_sources())
     validate_cuda(releasing, cuda_sources())
-    validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
+    validate_proofs(workspace_at(ROOT), workflows)
 
 
 def cli_suites():
@@ -666,15 +748,20 @@ def part_targets(workspace: Workspace, part: str, shard: str) -> set[Target]:
         return {Target(CLI, s) for s in suites} | ({Target(CLI, None)} if k == 1 else set())
     if part == "rustc-cli":
         k = parse_shard(part, shard, RUSTC_SHARDS[part])
-        return {Target(CLI, s) for s in rustc_cli_shards(workspace)[k - 1]}
+        return {command_target(s) for s in rustc_cli_shards(workspace)[k - 1]}
     suites = CLI_JOBS.get(part) or (SHARDED_PARTS[part][0],)
     return {Target(CLI, suite) for suite in suites}
 
 
+def command_target(suite: str) -> Target:
+    """The target of a suite of the command, or of its unit tests"""
+    return Target(CLI, None if suite == UNIT_TESTS else suite)
+
+
 def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
-    """The suites outside the sharded ones that compare with the rustc backend"""
-    suites = sorted(target.suite for target in workspace.gated_by(TEST_RUSTC)
-                    if target.package == CLI and target.suite
+    """The suites outside the sharded ones, and the unit tests, that compare with the rustc backend"""
+    suites = sorted(target.suite or UNIT_TESTS for target in workspace.gated_by(TEST_RUSTC)
+                    if target.package == CLI
                     and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
     return shards(suites, RUSTC_SHARDS["rustc-cli"], load_timings("rustc-cli"))
 
@@ -752,7 +839,7 @@ def compared_on(workflows: dict[str, str], system: str) -> set[Target]:
     if system == "windows" and f'{TEST_RUSTC}: "1"' in nightly \
             and re.search(r"^ +cargo test .*-p warpspec --test tlc$", nightly, re.M):
         suites.add("tlc")
-    return {Target(CLI, suite) for suite in suites}
+    return {command_target(suite) for suite in suites}
 
 
 def validate_platform_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
@@ -1408,10 +1495,6 @@ def run_cli(part: str, shard: str | None, extra: list[str]) -> None:
         run_suites(attempt, [*([UNIT_TESTS] if part == "cli" and k == 1 else []), *suites], extra)
 
 
-# the unit tests of the command, among the names of its suites
-UNIT_TESTS = "warpspec unit tests"
-
-
 def warpspec_targets(suites: list[str]) -> list[str]:
     return ["-p", CLI, *(["--bins"] if UNIT_TESTS in suites else []),
             *(arg for suite in suites if suite != UNIT_TESTS for arg in ("--test", suite))]
@@ -1534,6 +1617,85 @@ def run_platform(system: str, part: str, shard: str | None) -> None:
                 attempt(*test, *command.selection, *(["--", *arguments] if arguments else []))
 
 
+def library_command(part: str) -> list[str]:
+    """The cargo arguments of a job that tests library crates, for all their targets"""
+    if part == "crates":
+        elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
+        select = ["--workspace", *(arg for crate in elsewhere for arg in ("--exclude", crate))]
+    else:
+        select = [arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)]
+        if part == "crates-lir":
+            select += ["--features", "warpspec-lir/runner"]
+    return ["test", "--locked", "--no-fail-fast", *profile_args(), *select]
+
+
+XTASK_COMMAND = ("test", "--locked", "--no-fail-fast", "--manifest-path", "xtask/Cargo.toml")
+
+
+def separate_cache(suite: str) -> dict[str, str]:
+    """The test cache of a suite in CLI_JOBS, which no other suite may share"""
+    root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
+    return {"WARPSPEC_TEST_CACHE_DIR": str(root.resolve() / suite)}
+
+
+@dataclass(frozen=True)
+class JobCommand:
+    """How a Linux job of ci.yml tests one target, and the shared key of the cache it builds from"""
+    cache: str
+    cargo: tuple[str, ...]
+    env: dict[str, str]
+    libtest: tuple[str, ...] = ()
+
+    def exactly(self, names: Iterable[str]) -> tuple[str, ...]:
+        """The command for these tests alone"""
+        env = ("env", *(f"{name}={value}" for name, value in sorted(self.env.items()))) if self.env else ()
+        return (*env, "cargo", *self.cargo, "--", "--exact", *names, *self.libtest)
+
+
+def unit_flag(target: Target) -> str:
+    """Cargo's flag for a package's unit tests: those of warpspec are in its command"""
+    return "--bins" if target.package == CLI else "--lib"
+
+
+def host_command(target: Target, workflow: str) -> JobCommand:
+    """The command of the host job that runs `target`, cut down to it, with its step's settings"""
+    wanted = ("--test", target.suite) if target.suite else ("--lib",)
+    for step in re.split(r"^      - ", workflow_jobs(workflow)["host"], flags=re.M):
+        for line in re.findall(r"^ +cargo (test .+)$", step, re.M):
+            words = shlex.split(re.split(r" (?:\d?>|\|)", line)[0])
+            targets = [words[i:i + 2] if word == "--test" else [word]
+                       for i, word in enumerate(words) if word in {"--test", "--lib"}]
+            if "--no-run" in words or list(wanted) not in targets:
+                continue
+            kept = [word for i, word in enumerate(words)
+                    if word not in {"--test", "--lib"} and words[i - 1] != "--test"]
+            settings = re.search(r"^        env:\n((?:          \w+: .+\n)+)", step, re.M)
+            env = dict(re.findall(r"^ +(\w+): (.+)$", settings[1], re.M)) if settings else {}
+            env = {name: value.replace("${{ github.workspace }}", str(ROOT)) for name, value in env.items()}
+            part = re.search(r"matrix\.part == '(\w+)'", step)
+            if part is None or any("${{" in value for value in env.values()):
+                fail(f"cannot read the host job's step for {line}")
+            return JobCommand(f"host-{part[1]}", (*kept, *wanted), env)
+    fail(f"no step of the host job runs {' '.join(wanted)}")
+
+
+def job_command(target: Target) -> JobCommand:
+    """How the job that holds `target` tests it on Linux, which decides the features of every crate"""
+    if target.package == HOST:
+        return host_command(target, (ROOT / ".github/workflows/ci.yml").read_text())
+    which = ("--test", target.suite) if target.suite else (unit_flag(target),)
+    if target.package == XTASK:
+        return JobCommand("test-xtask-ci-test", (*XTASK_COMMAND, *which), {})
+    if target.package != CLI:
+        part = next((part for part, crates in CRATE_JOBS.items() if target.package in crates), "crates")
+        return JobCommand("test-crates-ci-test", (*library_command(part), *which), {})
+    threads = 1 if target.suite in SERIAL_CLI else SHARD_THREADS.get(target.suite)
+    return JobCommand(
+        "build-linux-ci-test", ("test", "--locked", "--no-fail-fast", *profile_args(), "-p", CLI, *which),
+        separate_cache(target.suite) if target.suite in SEPARATE_CLI else {},
+        (f"--test-threads={threads}",) if threads else ())
+
+
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     validate_groups()
     if part in RUSTC_SHARDS or part in {f"{system}-rustc" for system in PLATFORM_RUSTC}:
@@ -1553,27 +1715,20 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
         fail(f"{part} is not sharded")
     tail = ["--", *extra] if extra else []
     if part == "crates":
-        elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
         with every_command() as attempt:
-            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-                                      *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail])
+            build_then_test(attempt, [*library_command(part), *tail])
     elif part in CRATE_JOBS:
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(),
-              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
-              *(["--features", "warpspec-lir/runner"] if part == "crates-lir" else []), *tail)
+        cargo(*library_command(part), *tail)
     elif part in CLI_JOBS:
         cli_suites()
-        root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
         with every_command() as attempt:
             for suite in CLI_JOBS[part]:
-                env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
-                run_suites(attempt, [suite], extra, env=env)
+                run_suites(attempt, [suite], extra, env={**os.environ, **separate_cache(suite)})
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
         with every_command() as attempt:
-            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", "--manifest-path",
-                                      "xtask/Cargo.toml", "--lib", "--bins", *tests, *tail])
+            build_then_test(attempt, [*XTASK_COMMAND, "--lib", "--bins", *tests, *tail])
             attempt("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
                     "--check")
     else:
@@ -2042,17 +2197,90 @@ def slice_plan(base: str | None) -> None:
         print(f"{name}={json.dumps(needed)}")
 
 
+# stands in for the compiler, so that cargo fails where it would compile something
+NO_COMPILER = """#!/bin/sh
+case "$*" in *-vV*|*--print*) exec "$@" ;; esac
+exit 1
+"""
+
+
+def xtask_is_built() -> bool:
+    """Whether cargo finds the built xtask current, without compiling or downloading anything"""
+    with tempfile.TemporaryDirectory() as folder:
+        wrapper = Path(folder) / "no-compiler"
+        wrapper.write_text(NO_COMPILER)
+        wrapper.chmod(0o755)
+        return subprocess.run(
+            ("cargo", "build", "--locked", "--offline", *profile_args(), "--manifest-path", "xtask/Cargo.toml"),
+            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)), capture_output=True).returncode == 0
+
+
+def format_checks() -> Iterator[Check]:
+    yield Check("fmt", "the workspace", ("cargo", "fmt", "--all", "--check"))
+    for folder in ("xtask", "xtask/fetch-corpus"):
+        yield Check("fmt", folder, ("cargo", "fmt", "--manifest-path", f"{folder}/Cargo.toml", "--check"))
+
+
+def repository_checks(base: str) -> Iterator[Check]:
+    """The checks of the quick gate that xtask makes of a pull request, the longest first"""
+    titled = ("--check-env", "PR title", "PR_TITLE") if "PR_TITLE" in os.environ else ()
+    for name, *command in (
+        ("kept-tests", "verify", "kept-tests", "check", "--base", base),
+        ("kept-answers", "verify", "kept-answers", "history", "--base", base),
+        ("check-internal-ids", "check-internal-ids"),
+        ("check-internal-ids", "check-internal-ids", "--commit-range", f"{base}..HEAD", *titled),
+        ("release-inventory", "verify", "release-inventory"),
+        ("check-arch", "check-arch"),
+    ):
+        yield Check(name, "the repository", xtask_command(*command))
+
+
+def run_beside(check: Check) -> bool:
+    """Run a check at the lowest priority and print what it says in one piece"""
+    started = time.monotonic()
+    nice = ("nice", "-n", "19") if shutil.which("nice") else ()
+    ran = subprocess.run((*nice, *check.command), cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, errors="replace")
+    took = f"{check.name} ({check.owner}) in {time.monotonic() - started:.2f}s, beside the tests"
+    said = ran.stdout if ran.returncode else ""
+    print(f"+ {shlex.join(check.command)}\n{said}  {'FAILED' if ran.returncode else 'ok'} {took}",
+          file=sys.stderr, flush=True)
+    if ran.returncode:
+        check.failure(ran.returncode)
+    return ran.returncode == 0
+
+
+def run_static(base: str, paths: set[str]) -> bool:
+    """The checks that read the sources alone, each to its end. Without a current xtask, those
+    that need it are left to the quick gate of ci.yml"""
+    checks = []
+    if xtask_is_built():
+        checks += repository_checks(base)
+    else:
+        print("slice: left to quick-gate in ci.yml, because xtask has to be compiled: "
+              "the checks of the repository", file=sys.stderr, flush=True)
+    if changes_rust(paths):
+        checks += format_checks()
+    with ThreadPoolExecutor(2) as pool:
+        return all(list(pool.map(run_beside, checks)))
+
+
 def run_slice(base: str) -> None:
-    """Run the tests a pull request's changed lines reach"""
+    """Run the tests a pull request's changed lines reach, and the static checks beside them"""
     started = time.monotonic()
     paths = changed_since(base)
     found = sliced(base, paths)
     checks = list(slice_checks(paths, found))
-    passed = run_checks(checks)
-    require_answer(paths, found, checks)
+    with ThreadPoolExecutor(1) as pool:
+        static = pool.submit(run_static, base, paths)
+        passed = run_checks(checks)
+        tested = time.monotonic() - started
+        require_answer(paths, found, checks)
+        passed = static.result() and passed
     if not passed:
         sys.exit(1)
-    print(f"slice: passed {len(checks)} checks in {time.monotonic() - started:.2f}s")
+    print(f"slice: passed {len(checks)} checks in {tested:.2f}s, and the static checks beside them "
+          f"after {time.monotonic() - started:.2f}s")
 
 
 def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
@@ -2253,6 +2481,10 @@ def dispatch(argv: list[str]) -> None:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:
             kani_matrix(ROOT, base)
+        case ["miri-plan"] if not extra:
+            miri_plan(ROOT)
+        case ["miri-plan", "--base", base] if not extra:
+            miri_plan(ROOT, base)
         case ["build-linux-bins", archive] if not extra:
             build_linux_bins(archive)
         case ["run", part]:

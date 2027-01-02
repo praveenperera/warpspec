@@ -174,15 +174,18 @@ fn forced_cpu_runners() {
 
 #[test]
 fn cpu_selection_bypasses_device_admission() {
-    for (args, cpu) in [
-        (&["--cpu"][..], "jit"),
-        (&["--cpu", "--cpu-backend", "jit"], "jit"),
-        (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
-        (&["--cpu", "--cpu-backend", "interp"], "interp"),
-        (&["--cpu-backend", "jit"], "jit"),
-        (&["--cpu-backend", "rustc"], "rustc"),
-        (&["--cpu-backend", "interp"], "interp"),
-    ] {
+    for (args, cpu) in crate::harness::active_rows(
+        [
+            (&["--cpu"][..], "jit"),
+            (&["--cpu", "--cpu-backend", "jit"], "jit"),
+            (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu", "--cpu-backend", "interp"], "interp"),
+            (&["--cpu-backend", "jit"], "jit"),
+            (&["--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu-backend", "interp"], "interp"),
+        ],
+        |row| row.1,
+    ) {
         let r = check("", args, Some("nvrtc"), 0);
         assert_eq!(r["backend"], "cpu");
         assert_eq!(r["cpu_backend"], cpu);
@@ -799,4 +802,34 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
             Err(DeviceStop::Request(Mismatch::Model))));
         Ok(())
     }).unwrap();
+}
+
+/// A test whose runs are all rustc's must not pass where rustc is left out
+#[test]
+fn a_gate_that_leaves_nothing_to_run_panics() {
+    use crate::harness::{BackendList, rows_to_run};
+    use std::panic::catch_unwind;
+
+    assert!(catch_unwind(|| rows_to_run(["rustc", "rustc"], |b| b, false)).is_err());
+    assert_eq!(rows_to_run(["rustc"], |b| b, true).concat(), "rustc");
+    assert_eq!(rows_to_run(["jit", "rustc"], |b| b, false), ["jit"]);
+    assert_eq!(rows_to_run(["jit", "rustc"], |b| b, true), ["jit", "rustc"]);
+    assert_eq!(rows_to_run([""; 0], |b| b, false), [""; 0]);
+
+    let only_rustc = BackendList {
+        all: &["rustc"],
+        fast: &[],
+    };
+    assert!(catch_unwind(|| only_rustc.to_run(false)).is_err());
+    assert_eq!(only_rustc.to_run(true).concat(), "rustc");
+    let mixed = BackendList {
+        all: &["jit", "rustc"],
+        fast: &["jit"],
+    };
+    assert_eq!(mixed.to_run(false), ["jit"]);
+    let empty = BackendList {
+        all: &[],
+        fast: &[],
+    };
+    assert!(empty.to_run(false).is_empty());
 }

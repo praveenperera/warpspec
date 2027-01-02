@@ -2551,14 +2551,17 @@ fn domain_of_tuple_prints_as_interval() {
         "{1, 2, 7}",
         "\"1..3\""
     ]);
-    let backends = [
-        ("interp", false, true),
-        ("auto", false, true),
-        ("auto", true, false),
-        ("jit", true, false),
-        ("rustc", true, false),
-    ];
-    for (backend, tier0_off, must_answer) in backends {
+    let backends = crate::harness::active_rows(
+        [
+            ("interp", false, true),
+            ("auto", false, true),
+            ("auto", true, false),
+            ("jit", true, false),
+            ("rustc", true, false),
+        ],
+        |row| row.0,
+    );
+    for &(backend, tier0_off, must_answer) in &backends {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
@@ -2604,7 +2607,7 @@ fn domain_of_tuple_prints_as_interval() {
     std::fs::write(&plain_cfg, "INIT Init\nNEXT Next\n").expect("write DomTuplePrintPlain.cfg");
     let plain_expected =
         serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
-    for (backend, tier0_off, must_answer) in backends {
+    for &(backend, tier0_off, must_answer) in &backends {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
@@ -2723,12 +2726,15 @@ fn random_element_function_domain_is_listed() {
     )
     .expect("write RandFunDom.tla");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write RandFunDom.cfg");
-    for (backend, tier0_off) in [
-        ("interp", false),
-        ("auto", false),
-        ("jit", true),
-        ("rustc", true),
-    ] {
+    for (backend, tier0_off) in crate::harness::active_rows(
+        [
+            ("interp", false),
+            ("auto", false),
+            ("jit", true),
+            ("rustc", true),
+        ],
+        |row| row.0,
+    ) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
@@ -4281,10 +4287,7 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
 /// print part of a trace as a whole one
 #[test]
 fn view_printing_refuses_a_state_whose_view_fails() {
-    for backend in [None, Some("rustc")]
-        .into_iter()
-        .filter(|b| *b != Some("rustc") || crate::harness::test_rustc_enabled())
-    {
+    for backend in crate::harness::active_rows([None, Some("rustc")], |b| b.unwrap_or_default()) {
         let spec = format!("{DIR}/BadView");
         let args = ["-workers", "1", "-view", spec.as_str()];
         let out = match backend {

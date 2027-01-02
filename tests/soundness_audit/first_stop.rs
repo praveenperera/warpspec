@@ -1369,23 +1369,28 @@ After == PrintT(<<\"POST-AFTER-FAILED-TRACE\", TLCGet(\"level\")>>)
             vec!["--compact", "64", "--spill", arg(d), "--spill-ram", "16M"],
         ),
     ] {
-        let mut args = vec![
-            "check",
-            "--json",
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--threads",
-            "1",
-        ];
-        args.extend(extra);
-        args.push(arg(&tla));
-        args.push(arg(&cfg_over));
-        let out = run(&args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{mode}: {v}");
-        assert_eq!(v["trace_rebuild"], "too_many_next_states", "{mode}: {v}");
-        assert_eq!(v["postcondition"], Value::Null, "{mode}: {v}");
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let mut args = vec![
+                "check",
+                "--json",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+            ];
+            args.extend(&extra);
+            args.push(arg(&tla));
+            args.push(arg(&cfg_over));
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{mode} {backend}: {v}");
+            assert_eq!(
+                v["trace_rebuild"], "too_many_next_states",
+                "{mode} {backend}: {v}"
+            );
+            assert_eq!(v["postcondition"], Value::Null, "{mode} {backend}: {v}");
+        }
     }
 }
 

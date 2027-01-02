@@ -138,7 +138,8 @@ SKIPS = (
          "they take about 20 minutes, and `master` checks them before any tag",
          (Run(Trigger.MASTER),)),
     Skip("Kani, Miri and Lean", PROOFS.__contains__,
-         "the change touches a path the workflow lists",
+         "the change touches a crate that a Kani or Miri job builds, a cargo manifest or lockfile, the "
+         "planner, or the Lean sources",
          "each proves named crates or models", (Run(Trigger.MASTER_PATHS), Run(Trigger.HAND))),
     Skip("Answers of the previous release", KEPT_ANSWERS.__eq__, "never",
          "the build does not give every recorded answer yet, so each pull request would fail. "

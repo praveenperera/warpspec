@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::Delimiter;
@@ -48,9 +49,11 @@ pub(super) fn test_sources(root: &Path, found: &mut Found) -> Vec<PathBuf> {
 
 /// One function of a test file, by its tokens
 pub(super) struct TestFn<'a> {
-    name: &'a str,
+    pub(super) name: &'a str,
     line: usize,
     returns: &'a [Tok],
+    /// Where `body` stands among the file's tokens
+    pub(super) at: Range<usize>,
     pub(super) body: &'a [Tok],
 }
 
@@ -80,11 +83,13 @@ pub(super) fn test_fns(toks: &[Tok]) -> Vec<TestFn<'_>> {
             let returns = at_level(toks, arrow, |j| {
                 j >= open || ident_at(toks, j).is_some_and(|(s, _)| s == "where")
             })?;
+            let at = open..group_end(toks, open);
             Some(TestFn {
                 name,
                 line,
                 returns: &toks[arrow..returns],
-                body: &toks[open..group_end(toks, open)],
+                body: &toks[at.clone()],
+                at,
             })
         })
         .collect()

@@ -1837,7 +1837,43 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
     // LetAssign and LetInitAssign violate Inv with x = 0 -> x = 1 on every backend and auto mode
     for name in ["LetAssign", "LetInitAssign"] {
         let spec = format!("crates/interp/tests/specs/{name}.tla");
-        for (label, extra, env) in [
+        for (label, extra, env) in crate::harness::active_rows(
+            [
+                (
+                    "interp",
+                    &["--no-cache", "--cpu-backend", "interp"][..],
+                    &[][..],
+                ),
+                (
+                    "auto-cold",
+                    &["--no-cache", "--cpu-backend", "auto"][..],
+                    &[][..],
+                ),
+                (
+                    "auto-promoted",
+                    &["--no-cache", "--cpu-backend", "auto"][..],
+                    &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+                ),
+                ("jit", &["--cpu-backend", "jit"][..], &[][..]),
+                ("rustc", &["--cpu-backend", "rustc"][..], &[][..]),
+                ("auto-warm", &["--cpu-backend", "auto"][..], &[][..]),
+            ],
+            |row| row.0,
+        ) {
+            let (code, v) = run(&spec, extra, env);
+            assert_eq!(code, Some(12), "{name} {label}: {v}");
+            assert_eq!(v["result"], "violation", "{name} {label}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{name} {label}: {v}");
+            assert_eq!(trace_x(&v), ["0", "1"], "{name} {label}: {v}");
+            if label == "auto-warm" {
+                assert_eq!(v["cache"]["hit"], true, "{name} {label}: {v}");
+            }
+        }
+    }
+    // EnabledLet passes with 2 distinct, 3 generated, depth 2 on every backend and auto mode
+    let spec = "crates/interp/tests/specs/EnabledLet.tla";
+    for (label, extra, env) in crate::harness::active_rows(
+        [
             (
                 "interp",
                 &["--no-cache", "--cpu-backend", "interp"][..],
@@ -1856,39 +1892,9 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
             ("jit", &["--cpu-backend", "jit"][..], &[][..]),
             ("rustc", &["--cpu-backend", "rustc"][..], &[][..]),
             ("auto-warm", &["--cpu-backend", "auto"][..], &[][..]),
-        ] {
-            let (code, v) = run(&spec, extra, env);
-            assert_eq!(code, Some(12), "{name} {label}: {v}");
-            assert_eq!(v["result"], "violation", "{name} {label}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{name} {label}: {v}");
-            assert_eq!(trace_x(&v), ["0", "1"], "{name} {label}: {v}");
-            if label == "auto-warm" {
-                assert_eq!(v["cache"]["hit"], true, "{name} {label}: {v}");
-            }
-        }
-    }
-    // EnabledLet passes with 2 distinct, 3 generated, depth 2 on every backend and auto mode
-    let spec = "crates/interp/tests/specs/EnabledLet.tla";
-    for (label, extra, env) in [
-        (
-            "interp",
-            &["--no-cache", "--cpu-backend", "interp"][..],
-            &[][..],
-        ),
-        (
-            "auto-cold",
-            &["--no-cache", "--cpu-backend", "auto"][..],
-            &[][..],
-        ),
-        (
-            "auto-promoted",
-            &["--no-cache", "--cpu-backend", "auto"][..],
-            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
-        ),
-        ("jit", &["--cpu-backend", "jit"][..], &[][..]),
-        ("rustc", &["--cpu-backend", "rustc"][..], &[][..]),
-        ("auto-warm", &["--cpu-backend", "auto"][..], &[][..]),
-    ] {
+        ],
+        |row| row.0,
+    ) {
         let (code, v) = run(spec, extra, env);
         assert_eq!(code, Some(0), "EnabledLet {label}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "EnabledLet {label}: {v}");

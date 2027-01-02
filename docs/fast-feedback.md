@@ -67,6 +67,14 @@ answers on one runner. It builds the product and runs the sentinel models only w
 can reach them. The tests of the sentinel's grader run only when the change can reach `xtask`, a
 crate it builds from, or the models. `ci.yml` runs the slice's tests again and decides the merge.
 
+Beside these tests, at the lowest priority, the job makes the quick gate's checks of the sources:
+formatting, internal IDs in files, commits and the title, architecture rules, the release inventory,
+kept tests, and changes to recorded answers. Each runs to its end and prints its own failure. They
+need `xtask`, and the job does not compile it for them: with a compiler that only refuses,
+`cargo build` shows whether the cached one is current. If it is not, the log says that they are left
+to `quick-gate` in `ci.yml`, which always runs them, and the job checks the formatting of changed
+Rust alone.
+
 The job starts from the crates the last push to `master` compiled. Cargo rebuilds a crate whose
 files are newer than its build, and a checkout makes every file new, so `scripts/ci_mtimes.py`
 gives each file whose Git object is in the cached record the time its content first came in. A
@@ -121,7 +129,7 @@ does not exist.
 | `rustc` comparison | `macos-rustc`, `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1, `windows-rustc` | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `platform-rustc`, `soundness-audit.yml` `shards`: by hand |
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Release archives and packaged install | `build-linux`, `crates-smoke`, `upload-assets` | The change touches the release files, npm packages or manifests | They take about 20 minutes, and `master` checks them before any tag | `release.yml` `build-linux`, `release.yml` `crates-smoke`, `release.yml` `upload-assets`: push to `master` |
-| Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a path the workflow lists | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
+| Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a crate that a Kani or Miri job builds, a cargo manifest or lockfile, the planner, or the Lean sources | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
 | Answers of the previous release | `check` | Never | The build does not give every recorded answer yet, so each pull request would fail. `preflight` checks that no recorded answer changes | `nightly-soundness.yml` `kept-answers`: nightly on `master`; `release.yml` `kept-answers`: version tag |
 | Sentinel models and their TLC samples | `sentinel` | The change can reach the product, the models or `xtask` | A test, a script or documentation cannot change an answer of the product | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Tests of the sentinel's grader | `sentinel_grader` | The change can reach `xtask`, a crate it builds from, or the models | The grader's tests run on fake checkers, so a change to the product alone cannot fail them | `pr-fast-feedback.yml` `slice`: push to `master` |
@@ -144,10 +152,16 @@ The tests that run whole checks on macOS and Windows compare with `rustc` there 
 `macos-rustc` and `windows-rustc` of `soundness-audit.yml`. On Windows, `windows-tlc` of
 `nightly-soundness.yml` compares the tests in `tests/tlc.rs`: nightly or by hand, and a release
 needs its success. On a pull request these tests run with `auto`, `interp` and `jit`.
+
+To make the comparison on your machine, set `WARPSPEC_TEST_RUSTC=1`. Without it, leave out the
+tests that only run `rustc` with `cargo test -- --skip _on_rustc`, since each fails rather than
+pass and check nothing.
+
 `LINUX_ONLY_RUSTC` in `scripts/ci_tests.py` lists the suites that only Linux compares, with the
 reason. Preflight fails when any other suite that can make the comparison runs on a system where
-no job makes it. `cache_eviction`, `code_cache` and `progress` build and run `rustc` runners on
-both systems in the full batch.
+no job makes it. In the full batch `cache_eviction`, `code_cache`, `conform` and `progress` build
+`rustc` runners on both systems, for the tests about the runner itself that `RUSTC_TESTS` of
+`xtask/src/arch/rules.rs` names.
 
 GitHub runs a scheduled workflow only on `master`, so the nightly run never sees a branch. To
 get the `rustc` comparison and the full audit before a merge, dispatch them on the branch:
@@ -204,8 +218,8 @@ there would end the batch later. A `generator` job on each system runs the tests
 New cases get the suite median weight. Plan totals estimate serial work and
 exclude compilation and runner queues.
 
-macOS and Windows jobs start beside `quick-gate`, not after it, so a commit that fails the gate
-still uses their runners. Waiting would end every full batch about 6 minutes later.
+macOS, Windows and `host` jobs start beside `quick-gate`, not after it, so a commit that fails the
+gate still uses their runners. Waiting would end each of them about 5 minutes later.
 
 A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
 a branch's caches for that branch alone, except for those of `master`, which every branch reads.
@@ -221,7 +235,10 @@ python3 scripts/ci_timings.py RUN windows-cli 1 'windows \(cli .*'
 
 On a pull request, `failed-last` first runs the Linux tests that failed in the
 last failing run of the same branch. It waits for no other build, so a failure
-that remains shows early. The planned jobs still run every test they hold.
+that remains shows early. The planned jobs still run every test they hold. Each
+test runs with the command, settings and cache of the job that holds it, and the
+job fails unless exactly the named tests ran. A test that the sources no longer
+hold is left out with a notice, and so is one whose job has passed since.
 
 A failed shard emits a GitHub annotation and job summary while other shards
 continue. Reproduce on the reported platform at the same commit. Retry only

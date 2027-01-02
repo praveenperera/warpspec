@@ -190,11 +190,14 @@ class Workspace:
             return self.packages.get(CLI)
         return None
 
-    def built_from(self, name: str) -> set[str]:
-        """The workspace packages `name`'s own tests compile, itself included"""
+    def built_from(self, name: str, *, features: bool = True, tests: bool = True) -> set[str]:
+        """The workspace packages `name`'s own tests compile, itself included
+
+        Without `tests`, those its library compiles, and without `features`, none of its optional ones.
+        """
         start = self.packages[name]
         seen: set[tuple[str, bool]] = set()
-        stack = [(name, True), *((d.name, d.features) for d in start.dev)]
+        stack = [(name, features), *((d.name, d.features) for d in start.dev if tests)]
         while stack:
             key = stack.pop()
             if key in seen or key[0] not in self.packages:

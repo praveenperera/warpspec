@@ -4020,12 +4020,15 @@ Next == x' = 3 - x
     )
     .unwrap();
     let spill = dir.path().join("spill");
-    for flags in [
-        &["--cpu-backend", "jit"][..],
-        &["--cpu-backend", "rustc"],
-        &["--compact", "64"],
-        &["--spill", spill.to_str().unwrap()],
-    ] {
+    for flags in crate::harness::active_rows(
+        [
+            &["--cpu-backend", "jit"][..],
+            &["--cpu-backend", "rustc"],
+            &["--compact", "64"],
+            &["--spill", spill.to_str().unwrap()],
+        ],
+        |flags| crate::harness::selected(flags),
+    ) {
         let out = command()
             .env_remove("WARPSPEC_CPU_BACKEND")
             .args(["check", "--json", "--cpu"])

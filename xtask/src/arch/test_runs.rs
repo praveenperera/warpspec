@@ -10,10 +10,10 @@ use quote::ToTokens;
 
 use super::binaries::{test_fns, test_sources};
 use super::report::{Found, RuleKind};
-use super::rules::{CLI, CPU_ENGINES, TEST_HARNESS};
+use super::rules::{CLI, CPU_ENGINES, RUNNER_BUILDS, RUSTC_GATES, RUSTC_TESTS, TEST_GATE};
 use super::scan::{
     Tok, at_level, brace_at, flatten, group_end, has_ident, ident_at, literal_text, paren_at,
-    parse, path_sep_at, punct_at, rel,
+    parse, path_sep_at, punct_at, rel, rust_files, use_leaves,
 };
 
 pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
@@ -39,19 +39,101 @@ pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
                 );
             }
         }
-        if path != Path::new(TEST_HARNESS) {
-            for line in ungated_rustc_lines(&toks) {
+        if path == Path::new(TEST_GATE) {
+            continue;
+        }
+        if path.starts_with("tests") {
+            let about: Vec<_> = RUSTC_TESTS
+                .iter()
+                .filter(|t| path == Path::new(t.path))
+                .collect();
+            let names: Vec<_> = about.iter().map(|t| t.test).collect();
+            let mut lone = lone_rustc_lines(&toks, &names);
+            let builds = ungated_builds(&toks, &names);
+            lone.exempted.extend(builds.exempted);
+            report_builds(&path, builds.ungated, found);
+            for line in lone.ungated {
                 found.at_path(
                     RuleKind::UngatedRustcRun,
                     &path,
                     Some(line),
-                    "runs each backend of a list that names `rustc` on every test run; iterate it \
-                     through `harness::active_backends`, which keeps `rustc` for \
+                    "selects `rustc` on every test run; take the backend from \
+                     `harness::active_backends` or `harness::active_rows`, which keep `rustc` for \
                      WARPSPEC_TEST_RUSTC=1"
                         .to_owned(),
                 );
             }
+            for line in rustc_return_lines(&toks) {
+                found.at_path(
+                    RuleKind::RustcTestReturns,
+                    &path,
+                    Some(line),
+                    "returns where `rustc` is left out, so the test passes without a check; loop \
+                     over `harness::active_backends`, which panics when nothing is left to run"
+                        .to_owned(),
+                );
+            }
+            for t in about {
+                if !lone.exempted.contains(t.test) {
+                    found.at_path(
+                        RuleKind::StaleRustcTest { test: t.test },
+                        &path,
+                        None,
+                        format!(
+                            "`{}`, listed in RUSTC_TESTS as it {}, runs no `rustc` of its own; \
+                             drop it from the list",
+                            t.test, t.reason
+                        ),
+                    );
+                }
+            }
         }
+        for line in ungated_rustc_lines(&toks) {
+            found.at_path(
+                RuleKind::UngatedRustcRun,
+                &path,
+                Some(line),
+                "runs each backend of a list that names `rustc` on every test run; iterate it \
+                 through `harness::active_backends`, which keeps `rustc` for \
+                 WARPSPEC_TEST_RUSTC=1"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+/// Reports each unit test of the command that builds a runner past the gate
+pub(super) fn check_unit_test_builds(root: &Path, found: &mut Found) {
+    // the rules of the single owners read the same files and report one they cannot list or parse
+    let (mut files, mut unreadable) = (Vec::new(), Found::default());
+    let _ = rust_files(&root.join("src"), &mut files);
+    for path in files {
+        let Some((_, file)) = parse(root, &path, &mut unreadable) else {
+            continue;
+        };
+        let mut toks = Vec::new();
+        flatten(file.into_token_stream(), &mut toks, true);
+        let path = rel(root, &path);
+        let own: Vec<_> = RUNNER_BUILDS
+            .iter()
+            .filter(|(file, _)| path == Path::new(file))
+            .map(|&(_, name)| name)
+            .collect();
+        report_builds(&path, ungated_builds(&toks, &own).ungated, found);
+    }
+}
+
+fn report_builds(path: &Path, lines: BTreeSet<usize>, found: &mut Found) {
+    for line in lines {
+        found.at_path(
+            RuleKind::UngatedRustcRun,
+            path,
+            Some(line),
+            "builds a `rustc` runner on every test run; take the engine from \
+             `active_rows([.., (\"rustc\", Engine::Rustc)], ..)` of tests/support/backends.rs and \
+             build in its `Engine::Rustc =>` arm"
+                .to_owned(),
+        );
     }
 }
 
@@ -154,6 +236,182 @@ fn is_public(toks: &[Tok], at: usize) -> bool {
     })
 }
 
+/// The condition and the opening token of the body of the `if` at `i`
+fn if_block(toks: &[Tok], i: usize) -> Option<(&[Tok], usize)> {
+    ident_at(toks, i).filter(|(s, _)| *s == "if")?;
+    let open = at_level(toks, i + 1, |j| brace_at(toks, j))?;
+    Some((&toks[i + 1..open], open))
+}
+
+/// The body of the `if` at `i` where its condition holds only for a backend that is `rustc`
+fn is_rustc_branch(toks: &[Tok], i: usize) -> Option<usize> {
+    let (condition, open) = if_block(toks, i)?;
+    let compares = (2..condition.len()).any(|j| {
+        is_backend(condition, j, "rustc")
+            && punct_at(condition, j - 1, '=')
+            && punct_at(condition, j - 2, '=')
+    });
+    let weakened =
+        (0..condition.len()).any(|j| punct_at(condition, j, '!') || punct_at(condition, j, '|'));
+    (compares && !weakened).then_some(open)
+}
+
+/// The lines of each `if` that asks whether `rustc` runs and returns, which ends a test that
+/// has checked nothing as passed
+fn rustc_return_lines(toks: &[Tok]) -> Vec<usize> {
+    (0..toks.len())
+        .filter_map(|i| {
+            let (condition, open) = if_block(toks, i)?;
+            let returns = has_ident(condition, &["test_rustc_enabled"])
+                && has_ident(&toks[open..group_end(toks, open)], &["return"]);
+            returns.then(|| ident_at(toks, i).map(|(_, line)| line))?
+        })
+        .collect()
+}
+
+fn is_backend(toks: &[Tok], i: usize, name: &str) -> bool {
+    text_at(toks, i).is_some_and(|(text, _)| text == name)
+}
+
+/// Whether the `rustc::prepare` at `i` is asked only for its refusal or the label of its model,
+/// which builds nothing
+fn only_emits(toks: &[Tok], i: usize, opens: &[Option<usize>]) -> bool {
+    let mut end = i + 4;
+    if !paren_at(toks, end) {
+        return false;
+    }
+    loop {
+        end = group_end(toks, end);
+        if !punct_at(toks, end, '.') {
+            break;
+        }
+        match ident_at(toks, end + 1) {
+            Some(("label" | "is_ok" | "is_err" | "unwrap_err", _)) => return true,
+            Some(("unwrap" | "expect", _)) if paren_at(toks, end + 2) => end += 2,
+            _ => return false,
+        }
+    }
+    opens[i].is_some_and(|open| {
+        open >= 2
+            && ident_at(toks, open - 2).is_some_and(|(s, _)| s == "matches")
+            && punct_at(toks, open - 1, '!')
+            && !(open + 1..i).any(|j| punct_at(toks, j, ','))
+    })
+}
+
+/// The places that name `rustc::prepare`, where each runner starts, other than in a function of
+/// `about` or in the arm for an engine that came through the gate
+fn ungated_builds(toks: &[Tok], about: &[&str]) -> Lone {
+    let scan = Scan::new(toks);
+    let opens = enclosing(toks);
+    let fns = test_fns(toks);
+    let engine = |i: usize| {
+        ident_at(toks, i).is_some_and(|(s, _)| s == "Engine")
+            && path_sep_at(toks, i + 1)
+            && ident_at(toks, i + 3).is_some_and(|(s, _)| s == "Rustc")
+    };
+    let arm = |i: usize| engine(i) && punct_at(toks, i + 4, '=') && punct_at(toks, i + 5, '>');
+    // an import would let a call go by another name
+    let mut lone = Lone {
+        ungated: use_leaves(toks)
+            .into_iter()
+            .filter(|leaf| {
+                let from = leaf.path.iter().rev().nth(1);
+                from.is_some_and(|s| s == "rustc")
+                    && leaf.path.last().is_some_and(|s| s == "prepare" || s == "*")
+            })
+            .map(|leaf| leaf.line)
+            .collect(),
+        ..Lone::default()
+    };
+    for i in 0..toks.len() {
+        let Some(("rustc", line)) = ident_at(toks, i) else {
+            continue;
+        };
+        if !(path_sep_at(toks, i + 1) && ident_at(toks, i + 3).is_some_and(|(s, _)| s == "prepare"))
+            || only_emits(toks, i, &opens)
+        {
+            continue;
+        }
+        let within = fns.iter().rev().find(|f| f.at.contains(&i));
+        if let Some(f) = within.filter(|f| about.contains(&f.name)) {
+            lone.exempted.insert(f.name.to_owned());
+            continue;
+        }
+        let gated = within.is_some_and(|f| {
+            let mut values = f.at.clone().filter(|&j| engine(j) && !arm(j)).peekable();
+            let in_arm = f.at.clone().filter(|&j| arm(j)).any(|j| {
+                let value = j + 6;
+                let end = if brace_at(toks, value) {
+                    Some(group_end(toks, value))
+                } else {
+                    at_level(toks, value, |k| {
+                        punct_at(toks, k, ',') || matches!(toks[k], Tok::Close)
+                    })
+                };
+                end.is_some_and(|end| (value..end).contains(&i))
+            });
+            in_arm && values.peek().is_some() && values.all(|j| scan.is_gated(j))
+        });
+        if !gated {
+            lone.ungated.insert(line);
+        }
+    }
+    lone
+}
+
+/// The places that select `rustc` outside a list of backends
+#[derive(Default)]
+struct Lone {
+    ungated: BTreeSet<usize>,
+    /// The functions of `about` with such a place
+    exempted: BTreeSet<String>,
+}
+
+/// Each `rustc` that is a run rather than a name: an element of a row or of an argument list,
+/// an argument of a call or macro, or a value kept for one
+fn lone_rustc_lines(toks: &[Tok], about: &[&str]) -> Lone {
+    let scan = Scan::new(toks);
+    let opens = enclosing(toks);
+    let exempt: Vec<_> = test_fns(toks)
+        .into_iter()
+        .filter(|f| about.contains(&f.name))
+        .collect();
+    let mut lone = Lone::default();
+    for i in 0..toks.len() {
+        let Some((text, line)) = text_at(toks, i) else {
+            continue;
+        };
+        let flag = text == "--cpu-backend=rustc";
+        if !(flag || text == "rustc" && !scan.only_names(i, &opens)) || scan.is_gated(i) {
+            continue;
+        }
+        match exempt.iter().find(|f| f.at.contains(&i)) {
+            Some(f) => lone.exempted.insert(f.name.to_owned()),
+            None => lone.ungated.insert(line),
+        };
+    }
+    lone
+}
+
+/// The opening token of the group each token stands in
+fn enclosing(toks: &[Tok]) -> Vec<Option<usize>> {
+    let mut stack = Vec::new();
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if matches!(t, Tok::Close) {
+                stack.pop();
+            }
+            let open = stack.last().copied();
+            if matches!(t, Tok::Open(_)) {
+                stack.push(i);
+            }
+            open
+        })
+        .collect()
+}
+
 /// One token range with the groups the harness filters marked
 struct Scan<'a> {
     toks: &'a [Tok],
@@ -164,13 +422,12 @@ impl<'a> Scan<'a> {
     fn new(toks: &'a [Tok]) -> Self {
         let gated = (0..toks.len())
             .filter(|&i| {
-                ident_at(toks, i).is_some_and(|(s, _)| match s {
-                    "active_backends" => paren_at(toks, i + 1),
-                    "BackendList" => brace_at(toks, i + 1),
-                    _ => false,
-                })
+                ident_at(toks, i).is_some_and(|(s, _)| RUSTC_GATES.contains(&s))
+                    && (paren_at(toks, i + 1) || brace_at(toks, i + 1))
             })
-            .map(|i| i + 1..group_end(toks, i + 1))
+            .map(|i| i + 1)
+            .chain((0..toks.len()).filter_map(|i| is_rustc_branch(toks, i)))
+            .map(|open| open..group_end(toks, open))
             .collect();
         Scan { toks, gated }
     }
@@ -181,6 +438,96 @@ impl<'a> Scan<'a> {
 
     fn opens_bracket(&self, i: usize) -> bool {
         matches!(self.toks.get(i), Some(Tok::Open(Delimiter::Bracket)))
+    }
+
+    /// Whether the `rustc` at `i` starts no run where it stands: a pattern, a comparison, an
+    /// expected value, a key, a tool's name, or an element of a list of backends, which
+    /// [`ungated_rustc_lines`] follows
+    fn only_names(&self, i: usize, opens: &[Option<usize>]) -> bool {
+        let mut value = i..i + 1;
+        loop {
+            if self.is_compared(&value) {
+                return true;
+            }
+            let Some(open) = opens[value.start] else {
+                return false;
+            };
+            let before = |back: usize| open.checked_sub(back).and_then(|j| ident_at(self.toks, j));
+            match self.toks[open] {
+                _ if open > 0 && punct_at(self.toks, open - 1, '!') && before(2).is_some() => {
+                    return before(2).is_some_and(|(name, _)| {
+                        name == "matches"
+                            || name.starts_with("assert")
+                            || self.asks_harness("macro_rules", name)
+                    });
+                }
+                Tok::Open(Delimiter::Bracket) => {
+                    let indexes = open > 0
+                        && (before(1).is_some_and(|(s, _)| s != "in")
+                            || matches!(self.toks[open - 1], Tok::Close));
+                    let tools = split_items(self.toks, open)
+                        .iter()
+                        .any(|item| item.len() == 1 && is_backend(self.toks, item.start, "cargo"));
+                    let list = self.is_list(open) && !self.is_argument(open, opens);
+                    return value.start == i && (indexes || tools || list);
+                }
+                Tok::Open(Delimiter::Parenthesis) => match before(1) {
+                    Some(("Some", _)) => value = open - 1..group_end(self.toks, open),
+                    Some(("join", _)) => return true,
+                    Some(("new", _)) => {
+                        return before(4).is_some_and(|(s, _)| s == "Command");
+                    }
+                    Some(("in", _)) | None => value = open..group_end(self.toks, open),
+                    Some(_) => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether the bracket at `open` is an argument of a function that no rule here sees go
+    /// through the harness
+    fn is_argument(&self, open: usize, opens: &[Option<usize>]) -> bool {
+        opens[open].is_some_and(|call| {
+            paren_at(self.toks, call)
+                && call > 0
+                && ident_at(self.toks, call - 1).is_some_and(|(s, _)| {
+                    !matches!(s, "in" | "Some") && !self.asks_harness("fn", s)
+                })
+        })
+    }
+
+    /// Whether `value` is a pattern, one side of `==` or `!=`, or the value of the arm for
+    /// `rustc`
+    fn is_compared(&self, value: &Range<usize>) -> bool {
+        let pair = |i: usize, first: &[char]| {
+            first.iter().any(|&c| punct_at(self.toks, i, c)) && punct_at(self.toks, i + 1, '=')
+        };
+        let (start, end) = (value.start, value.end);
+        let literal = |i: usize| matches!(self.toks.get(i), Some(Tok::Lit(..)));
+        pair(end, &['=', '!'])
+            || start >= 2 && pair(start - 2, &['=', '!'])
+            || punct_at(self.toks, end, '=') && punct_at(self.toks, end + 1, '>')
+            || punct_at(self.toks, end, '|') && literal(end + 1)
+            || start >= 2 && punct_at(self.toks, start - 1, '|') && literal(start - 2)
+            || start >= 3
+                && punct_at(self.toks, start - 2, '=')
+                && punct_at(self.toks, start - 1, '>')
+                && (is_backend(self.toks, start - 3, "rustc")
+                    || ident_at(self.toks, start - 3).is_some_and(|(s, _)| s == "Rustc"))
+    }
+
+    /// Whether this file defines a `fn` or `macro_rules!` of that name that goes through the
+    /// harness
+    fn asks_harness(&self, keyword: &str, name: &str) -> bool {
+        (0..self.toks.len()).any(|i| {
+            let named = if keyword == "fn" { i + 1 } else { i + 2 };
+            ident_at(self.toks, i).is_some_and(|(s, _)| s == keyword)
+                && ident_at(self.toks, named).is_some_and(|(s, _)| s == name)
+                && at_level(self.toks, named, |j| brace_at(self.toks, j)).is_some_and(|open| {
+                    has_ident(&self.toks[open..group_end(self.toks, open)], RUSTC_GATES)
+                })
+        })
     }
 
     /// Whether the bracket at `open` lists `rustc` beside another engine
