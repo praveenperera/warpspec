@@ -6,13 +6,7 @@ use std::rc::Rc;
 use warpspec_sema::startup::{ActiveConstraint, ConstraintUse};
 
 use super::super::control::{ControlledError, Polling};
-<<<<<<< HEAD
-use super::super::core_ir::{Action, CoreParts, InitStart, init_start, needs_runtime};
-||||||| 3e86a7b80
-use super::super::core_ir::{Action, CoreParts, needs_runtime};
-=======
-use super::super::core_ir::{Action, CoreParts, invariant_writes_registers};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use super::super::core_ir::{Action, CoreParts, InitStart, init_start, invariant_writes_registers};
 use super::super::schema::Layout;
 use super::super::types::{DeclineReason, LowerError};
 use super::outcome::Halt;

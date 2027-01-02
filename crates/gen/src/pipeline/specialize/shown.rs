@@ -149,7 +149,7 @@ impl<'a> Spec<'a> {
             return false;
         };
         let mut fails =
-            |x: &'a Expr| self.unlisted(x, &env, st) || self.never_lists(x, &env, st, depth);
+            |x: &'a Expr| self.infinite(x, &env, st) || self.never_lists(x, &env, st, depth);
         match &e.kind {
             ExprKind::Builtin(B::Union, xs) => match xs.as_slice() {
                 [a, b] => (fails(a) && (listed(b) || fails(b))) || (listed(a) && fails(b)),
@@ -179,7 +179,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether `e` is an infinite set TLC writes by its name
-    fn unlisted(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
+    fn infinite(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
         use BuiltinId as B;
         self.named_set(st, e, env).is_some_and(|(e, _)| {
             matches!(

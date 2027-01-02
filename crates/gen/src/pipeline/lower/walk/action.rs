@@ -429,17 +429,6 @@ impl<'m> Ctx<'m> {
         j: &Judge,
     ) -> LR<()> {
         match j {
-<<<<<<< HEAD
-            Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
-            Judge::Keep => self.emission(b, BuildOutcome::Built),
-            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
-            Judge::Raise(site) | Judge::Unlisted(site) => self.fail(b, Some(*site)),
-||||||| 3e86a7b80
-            Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
-            Judge::Keep => self.emission(b, BuildOutcome::Built),
-            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, Some(*site)),
-=======
             Judge::Constraint { index, check } => {
                 let Role::InitialConstraint(_) = &self.role else {
                     return bug("initial constraint in a successor walk");
@@ -458,8 +447,7 @@ impl<'m> Ctx<'m> {
             }
             Judge::Keep => self.judged(b, BuildOutcome::Built),
             Judge::Prune => self.judged(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, At::Check(*site)),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            Judge::Raise(site) | Judge::Unlisted(site) => self.fail(b, At::Check(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.judge(b, rest)

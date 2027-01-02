@@ -293,7 +293,6 @@ enum UnionOrder {
 }
 
 impl Assignment<'_> {
-<<<<<<< HEAD
     /// Whether the value is one TLC cannot list
     fn unlisted(&self) -> bool {
         matches!(self.facts, Binding::Unlisted(_))
@@ -301,6 +300,7 @@ impl Assignment<'_> {
 
     /// The value, where it can be read
     fn observe(&self) -> R<&CoreVal> {
+        self.order.used();
         match &self.facts {
             Binding::Witness(w) => {
                 if let Some(union) = &w.union {
@@ -311,20 +311,6 @@ impl Assignment<'_> {
             Binding::Unlisted(_) => {
                 return unsupported(DeclineRule::LazyValue, "a read of a set TLC cannot list");
             }
-||||||| 3e86a7b80
-    fn observe(&self) -> &CoreVal {
-        if let Binding::Witness(w) = &self.facts
-            && let Some(union) = &w.union
-        {
-            union.order.set(UnionOrder::Observed);
-=======
-    fn observe(&self) -> &CoreVal {
-        self.order.used();
-        if let Binding::Witness(w) = &self.facts
-            && let Some(union) = &w.union
-        {
-            union.order.set(UnionOrder::Observed);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
         Ok(&self.value)
     }
@@ -520,13 +506,7 @@ impl<'a> Spec<'a> {
             branching: HashSet::new(),
             changing: false,
             in_method: false,
-<<<<<<< HEAD
             reaches_states: true,
-            loops: 0,
-||||||| 3e86a7b80
-            loops: 0,
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             depth: 0,
             unlisted: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),

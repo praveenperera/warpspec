@@ -21,7 +21,7 @@ impl<'p> From<&'p Expr> for Root<'p> {
 
 impl<'p> Root<'p> {
     /// The expression with the definitions of the scopes around it
-    fn written(&self) -> impl Iterator<Item = &'p Expr> {
+    pub(super) fn written(&self) -> impl Iterator<Item = &'p Expr> {
         let defs = self.around.iter().flat_map(|scope| match *scope {
             Around::Definitions(group) => group.defs.as_slice(),
             Around::Values => &[],

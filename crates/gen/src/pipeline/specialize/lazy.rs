@@ -134,7 +134,6 @@ impl<'a> Spec<'a> {
             Demand::Value
             | Demand::Assignment
             | Demand::Truth(_)
-            | Demand::Invariant
             | Demand::Injectivity(_) => Demand::Value,
         };
         let (result, reads) =

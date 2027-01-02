@@ -231,16 +231,8 @@ impl<'a> Spec<'a> {
         };
         if let Bound::Val(v) = b {
             return match d {
-<<<<<<< HEAD
-                Demand::Value | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Injectivity(_) => {
-||||||| 3e86a7b80
-                Demand::Value | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
-=======
                 Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+                Demand::Truth(_) | Demand::Injectivity(_) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
@@ -271,16 +263,10 @@ impl<'a> Spec<'a> {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-<<<<<<< HEAD
-            (Demand::Value | Demand::Truth(_), Some(frame)) => Some(frame),
-||||||| 3e86a7b80
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
-=======
             (
-                Demand::Value | Demand::Listed | Demand::Truth(_) | Demand::Invariant,
+                Demand::Value | Demand::Listed | Demand::Truth(_),
                 Some(frame),
             ) => Some(frame),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)
@@ -368,26 +354,14 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         match st.mode {
-<<<<<<< HEAD
-            Mode::Next if let Some(mid) = &self.intermediate => mid.primed[v.index()]
-                .as_ref()
-                .expect("complete intermediate")
-                .observe()
-                .cloned(),
-||||||| 3e86a7b80
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
-                .as_ref()
-                .expect("complete intermediate")
-                .observe()
-                .clone()),
-=======
             Mode::Next | Mode::Witness | Mode::Step | Mode::Edge
                 if let Some(mid) = &self.intermediate =>
             {
-                let now = mid.primed[v.index()].as_ref().map(|b| b.observe().clone());
+                let now = (mid.primed[v.index()].as_ref())
+                    .map(|b| b.observe().cloned())
+                    .transpose()?;
                 now.map_or_else(|| self.undefined(v, Some(e.id())), Ok)
             }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)

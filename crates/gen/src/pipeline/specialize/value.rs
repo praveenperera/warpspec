@@ -71,31 +71,15 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-<<<<<<< HEAD
-            (Self::Value | Self::Truth(_), Self::Value) => true,
-||||||| 3e86a7b80
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
-=======
             (
-                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Listed | Self::Truth(_),
                 Self::Value | Self::Listed,
             ) => true,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-<<<<<<< HEAD
-            (Self::Value | Self::Truth(_), Self::Truth(_)) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
-||||||| 3e86a7b80
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
-=======
             (
-                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
-                Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Listed | Self::Truth(_),
+                Self::Truth(_),
             ) => self == needed || sorts::of(val) == Sort::Bool,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
 }
@@ -121,33 +105,6 @@ impl<'a> Spec<'a> {
         v
     }
 
-<<<<<<< HEAD
-||||||| 3e86a7b80
-    /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
-    /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
-    pub(super) fn invariant_truth(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let entries = self.entries;
-        let v = self.value_by(e, env, st, Demand::Invariant);
-        self.entries = entries;
-        v
-    }
-
-=======
-    /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
-    /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
-    pub(super) fn invariant_truth(
-        &mut self,
-        e: &'a Expr,
-        env: &Env<'a>,
-        st: &St<'a>,
-    ) -> R<CoreVal> {
-        let entries = self.entries;
-        let v = self.value_by(e, env, st, Demand::Invariant);
-        self.entries = entries;
-        v
-    }
-
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     pub(super) fn value_by(
         &mut self,
         e: &'a Expr,

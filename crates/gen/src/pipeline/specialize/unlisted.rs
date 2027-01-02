@@ -50,7 +50,7 @@ impl<'a> Spec<'a> {
         &mut self,
         rhs: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Unlisted>> {
         // Init packs its states before the search, a VIEW fingerprints its own value, a random
         // walk fingerprints nothing and goes on from the state, and a GPU trace has no record of
@@ -59,7 +59,7 @@ impl<'a> Spec<'a> {
             || self.input.request.target().is_gpu()
             || self.input.plan.view.is_some()
             || self.input.config.admission == StateAdmission::RandomWalk
-            || self.facts.effects.at(rhs.id()).any()
+            || self.effects_of(rhs, env).any()
         {
             return Ok(None);
         }
@@ -116,7 +116,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         f: Visit<'_, 'a, T>,
     ) -> R<Option<T>> {
         let (callee, args) = match &e.kind {
@@ -155,7 +155,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         place: Place,
     ) -> R<Option<Unlisted>> {
         self.form_of(e, env, st, &mut |s, e, env| {
@@ -236,7 +236,7 @@ impl<'a> Spec<'a> {
         &mut self,
         parts: impl Iterator<Item = &'a Expr>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Unlisted>> {
         for x in parts {
             if let Some(u) = self.unlisted_in(x, env, st, Place::Part)? {
@@ -283,7 +283,7 @@ impl<'a> Spec<'a> {
 
     /// Evaluates the parts of `e` that TLC lists, which fail as TLC builds the value and so
     /// before it counts the successor
-    fn listed_parts(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
+    fn listed_parts(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<()> {
         self.form_of(e, env, st, &mut |s, e, env| {
             let parts: Vec<&'a Expr> = match &e.kind {
                 ExprKind::SetEnum(xs) | ExprKind::Tuple(xs) => xs.iter().collect(),
@@ -311,9 +311,9 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<CanonValue>> {
-        if [&b.set, body].map(|e| self.facts.effects.at(e.id()).any()) != [false; 2] {
+        if [&b.set, body].map(|e| self.effects_of(e, env).any()) != [false; 2] {
             return Ok(None);
         }
         self.proved(|s| {

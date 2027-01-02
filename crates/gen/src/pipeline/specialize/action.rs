@@ -862,26 +862,7 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         match self.target(lhs, env, &st)? {
-<<<<<<< HEAD
             Some(v) if st.primed[v.index()].is_none() => self.assign_rhs(v, rhs, env, k, st),
-||||||| 3e86a7b80
-            Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.value(rhs, env, &st)?;
-                let binding = self.binding(Given::Value, rhs, env, &st);
-                self.assign(v, x, &binding, k, st)
-            }
-=======
-            Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.held(rhs, env, &st)?;
-                let binding = self.binding(Given::Value, rhs, env, &st);
-                let mut st = st;
-                st.primed[v.index()] = Some(super::Assignment {
-                    order: x.order,
-                    ..binding.bind(x.value, self.frames.loops)
-                });
-                self.next_conj(k, st)
-            }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Some(_) | None => self.guard_value(e, env, k, st),
         }
     }
@@ -900,9 +881,14 @@ impl<'a> Spec<'a> {
         {
             return Ok(walked);
         }
-        let x = self.value(rhs, env, &st)?;
+        let x = self.held(rhs, env, &st)?;
         let binding = self.binding(Given::Value, rhs, env, &st);
-        self.assign(v, x, &binding, k, st)
+        let mut st = st;
+        st.primed[v.index()] = Some(super::Assignment {
+            order: x.order,
+            ..binding.bind(x.value, self.frames.loops)
+        });
+        self.next_conj(k, st)
     }
 
     /// `x' \in set`, which assigns `x'` each member
@@ -1968,7 +1954,6 @@ impl<'a> Spec<'a> {
                 site,
             }));
         }
-<<<<<<< HEAD
         // TLC lists the variables in order to fingerprint the state, and stops at the first
         let unlisted = (st.primed.iter().flatten()).find_map(|x| match &x.facts {
             Binding::Unlisted(u) => Some(u.clone()),
@@ -1981,12 +1966,8 @@ impl<'a> Spec<'a> {
             }
             None => Judge::Keep,
         };
-||||||| 3e86a7b80
-        let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
-=======
         let judged = !self.runs_init(&st);
-        let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+
         self.open();
         let (state, facts): (Vec<CoreVal>, Vec<Binding<'a>>) = (st.primed.into_iter().flatten())
             .enumerate()
@@ -2041,30 +2022,26 @@ impl<'a> Spec<'a> {
             }
         };
         let before = std::mem::replace(&mut self.phase, phase);
-<<<<<<< HEAD
         let candidate = St {
             mode: st.mode,
             primed: (facts.iter().zip(&state))
-                .map(|(facts, v)| Some(facts.bind(v.clone())))
+                .map(|(facts, v)| Some(facts.bind(v.clone(), 0)))
                 .collect(),
         };
-        let judge = match &end {
-            Judge::Unlisted(_) => self.checks_read_no_unlisted(&candidate),
-            Judge::Constraint { .. }
-            | Judge::Keep
-            | Judge::Prune
-            | Judge::Raise(_)
-            | Judge::Do(..)
-            | Judge::If { .. } => Ok(()),
-        }
-        .and_then(|()| self.judge(&cs, &candidate, &end));
-||||||| 3e86a7b80
-        let judge = self.judge(&cs, &state);
-=======
         let intermediate = self.intermediate.take();
-        let judge = self.at_levels(Some(ActionLevels::NEXT), |s| s.judge(&cs, &state));
+        let judge = self.at_levels(Some(ActionLevels::NEXT), |s| {
+            match &end {
+                Judge::Unlisted(_) => s.checks_read_no_unlisted(&candidate),
+                Judge::Constraint { .. }
+                | Judge::Keep
+                | Judge::Prune
+                | Judge::Raise(_)
+                | Judge::Do(..)
+                | Judge::If { .. } => Ok(()),
+            }
+            .and_then(|()| s.judge(&cs, &candidate, &end))
+        });
         self.intermediate = intermediate;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         self.phase = before;
         let judge = judge?;
         Ok(prefix(
@@ -2073,47 +2050,20 @@ impl<'a> Spec<'a> {
         ))
     }
 
-<<<<<<< HEAD
     /// The constraints `cs` on `candidate`, in order: a false one prunes it with no later one
     /// evaluated, and `end` follows where they all hold
-    fn judge(
-        &mut self,
-        cs: &[(&'a Expr, FaultStage, Mode)],
-        candidate: &St<'a>,
-        end: &Judge,
-||||||| 3e86a7b80
-    /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
-    /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
-=======
-    /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
-    /// later one evaluated
     pub(super) fn judge(
         &mut self,
         cs: &[(ActiveConstraint<'a>, FaultStage, Mode)],
-        state: &[CoreVal],
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        candidate: &St<'a>,
+        end: &Judge,
     ) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return Ok(end.clone());
         };
         let st = St {
             mode: *mode,
-<<<<<<< HEAD
             primed: candidate.primed.clone(),
-||||||| 3e86a7b80
-            primed: state
-                .iter()
-                .cloned()
-                .map(|v| Some(Binding::Stored.bind(v)))
-                .collect(),
-=======
-            primed: state
-                .iter()
-                .cloned()
-                .map(|v| Some(Binding::Stored.bind(v, 0)))
-                .collect(),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         };
         let entries = self.entries;
         self.open();

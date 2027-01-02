@@ -80,16 +80,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.receiver(e, frames, next);
         }
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
-<<<<<<< HEAD
-        let enum_sets = self.asked == Asked::EnumSets;
-        let non_interval = matches!(self.asked, Asked::NonInterval | Asked::Alike);
-||||||| 3e86a7b80
-        let enum_sets = self.asked == Asked::EnumSets;
-        let non_interval = self.asked == Asked::NonInterval;
-=======
         let enum_sets = matches!(self.asked, Asked::EnumSets | Asked::EnumMembers);
-        let non_interval = self.asked == Asked::NonInterval;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let non_interval = matches!(self.asked, Asked::NonInterval | Asked::Alike);
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::EvalError(_)
@@ -135,17 +127,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
                     Asked::Tuples => false,
                     Asked::Listed | Asked::Records => props.listed,
-<<<<<<< HEAD
-                    Asked::EnumSets => props.enum_sets,
+                    Asked::EnumSets | Asked::EnumMembers => props.enum_sets,
                     // startup captures no function TLC keeps unbuilt
                     Asked::NonInterval | Asked::Alike => props.non_interval,
-||||||| 3e86a7b80
-                    Asked::EnumSets => props.enum_sets,
-                    Asked::NonInterval => props.non_interval,
-=======
-                    Asked::EnumSets | Asked::EnumMembers => props.enum_sets,
-                    Asked::NonInterval => props.non_interval,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 },
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
                 Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
@@ -368,15 +352,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     | Asked::Built
                     | Asked::Listed
                     | Asked::EnumSets
-<<<<<<< HEAD
+                    | Asked::EnumMembers
                     | Asked::NonInterval
                     | Asked::Alike => self.settled_parts(&args[0], frames, next),
-||||||| 3e86a7b80
-                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
-=======
-                    | Asked::EnumMembers
-                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 },
                 // the definition's own body gives a bag operation's result
                 B::BagMethod(_) if built => all(&args[..args.len() - 1]),

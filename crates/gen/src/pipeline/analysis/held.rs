@@ -377,7 +377,7 @@ impl KeptFunctions {
                 called: HashMap::new(),
                 before: HashMap::new(),
             };
-            for root in &graph.roots {
+            for root in &graph.written {
                 match after_init.contains(&root.id()) {
                     true => walk.walk(root, &initial),
                     false => walk.walk(root, &Owners::new()),

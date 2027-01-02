@@ -36,6 +36,7 @@ impl SetVal<'_> {
             SetVal::Value(_)
             | SetVal::Opaque
             | SetVal::Doubtful(_)
+            | SetVal::Unsettled(_)
             | SetVal::Listed(_)
             | SetVal::Nat
             | SetVal::Int
@@ -134,6 +135,7 @@ impl<'a> Spec<'a> {
             }
             SetVal::Opaque
             | SetVal::Doubtful(_)
+            | SetVal::Unsettled(_)
             | SetVal::Union(_)
             | SetVal::Intersect(..)
             | SetVal::Difference(..)
@@ -156,6 +158,7 @@ impl<'a> Spec<'a> {
             SetVal::Interval(lo, hi) => self.walked_interval(lo.clone(), hi.clone(), id)?,
             SetVal::Opaque
             | SetVal::Doubtful(_)
+            | SetVal::Unsettled(_)
             | SetVal::Listed(_)
             | SetVal::Nat
             | SetVal::Int

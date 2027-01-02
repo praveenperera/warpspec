@@ -93,66 +93,20 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
-<<<<<<< HEAD
         let receiver = if kind.is_built() || kind == FuncKind::LazyListed {
             Receiver::Value
         } else if let Some(c) = self.updated_constructor(f, env, st) {
             if c.binds
                 .iter()
-                .any(|b| self.facts.effects.at(b.set.id()).any())
+                .any(|b| self.effects_of(&b.set, &c.env).any())
             {
-||||||| 3e86a7b80
-        let domain = if kind.is_built()
-            || kind == FuncKind::LazyListed
-            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-                || self.form_scope(st).takes_whole_key(self.input, f, env))
-                && self.constructor(f, env).is_none())
-        {
-            None
-        } else {
-            let Some(c) = self.constructor(f, env) else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a possibly unconverted lazy function",
-                );
-            };
-            let [b] = c.binds else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a multi-bound lazy function",
-                );
-            };
-            if self.facts.effects.at(b.set.id()).any() {
-=======
-        let domain = if kind.is_built()
-            || kind == FuncKind::LazyListed
-            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-                || self.form_scope(st).takes_whole_key(self.input, f, env))
-                && self.constructor(f, env).is_none())
-        {
-            None
-        } else {
-            let Some(c) = self.constructor(f, env) else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a possibly unconverted lazy function",
-                );
-            };
-            let [b] = c.binds else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a multi-bound lazy function",
-                );
-            };
-            if self.effects_of(&b.set, &c.env).any() {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 self.require_effects()?;
                 return unsupported(
                     DeclineRule::EffectPlacement,
                     "repeating an effectful lazy domain for EXCEPT",
                 );
             }
-            match self.held(&c, id) {
+            match self.held_at(&c, id) {
                 Held::Built => Receiver::Built,
                 Held::Either if !c.fresh_at(f, env) => Receiver::Either(c),
                 Held::Unbuilt | Held::Either => Receiver::Unbuilt(c),
@@ -230,7 +184,7 @@ impl<'a> Spec<'a> {
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Option<Constructor<'a>> {
         if let Some(c) = self.constructor(f, env) {
             return Some(c);
@@ -264,7 +218,7 @@ impl<'a> Spec<'a> {
         &mut self,
         c: &Constructor<'a>,
         key: &CoreVal,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let domains = self.bound_domains(c, self.target, st)?;
@@ -295,7 +249,7 @@ impl<'a> Spec<'a> {
         b: &Bind,
         x: CoreVal,
         domain: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let inside = self.member(x.clone(), domain, FuncKind::Unknown, st, id)?;

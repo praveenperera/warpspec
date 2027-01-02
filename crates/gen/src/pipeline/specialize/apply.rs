@@ -128,7 +128,7 @@ impl<'a> Spec<'a> {
     }
 
     /// What TLC holds of the function of `c` at the operation `at`
-    pub(super) fn held(&self, c: &Constructor<'a>, at: Option<ExprId>) -> Held {
+    pub(super) fn held_at(&self, c: &Constructor<'a>, at: Option<ExprId>) -> Held {
         match c.kept {
             _ if c.anew => Held::Unbuilt,
             Some(op) => self.facts.held_functions.at(op, at),
@@ -187,18 +187,8 @@ impl<'a> Spec<'a> {
             });
         }
         if let ExprKind::Call(op, args) = &f.kind
-<<<<<<< HEAD
             && (!args.is_empty() || !kept(self.input, *op))
-            && !self.facts.effects.op(*op).any()
-||||||| 3e86a7b80
-            && (!args.is_empty()
-                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
-            && !self.facts.effects.op(*op).any()
-=======
-            && (!args.is_empty()
-                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
             && !self.effects_of(f, env).any()
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         {
             let def = &self.input.program.ops[*op];
             let plan = self.facts.recursion.op(*op);
@@ -222,7 +212,7 @@ impl<'a> Spec<'a> {
         &mut self,
         c: &Constructor<'a>,
         target: FunctionTarget,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<Option<SetVal<'a>>>> {
         let mut domains = Vec::with_capacity(c.binds.len());
         for b in c.binds {
@@ -270,7 +260,7 @@ impl<'a> Spec<'a> {
             };
             inner = self.push_env(&inner, slots);
         } else {
-            let usage = match self.held(&c, id) {
+            let usage = match self.held_at(&c, id) {
                 Held::Unbuilt => TupleUse::FirstParts,
                 Held::Built => TupleUse::WholeKey,
                 Held::Either => TupleUse::Unsettled,

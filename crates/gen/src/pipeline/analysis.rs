@@ -31,20 +31,14 @@ mod written;
 use std::collections::BTreeSet;
 use std::fmt;
 
-<<<<<<< HEAD
+use warpspec_abi::check_order::{CycleSearch, Reductions, TemporalGraph};
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
-||||||| 3e86a7b80
-use warpspec_sema::evaluation::Entry;
-=======
-use warpspec_abi::check_order::{Reductions, TemporalGraph};
-use warpspec_sema::evaluation::Entry;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{ActiveConstraint, CompilerInput, TemporalPlan};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
-use self::callgraph::CallGraph;
+use self::callgraph::{CallGraph, Root};
 pub(super) use self::callgraph::{kept, private_union};
 pub(crate) use self::effects::EffectFacts;
 pub use self::effects::EffectSummary;
@@ -510,15 +504,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
-<<<<<<< HEAD
-        let steps = prepared.steps();
-        let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, steps.clone()));
-||||||| 3e86a7b80
-        let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let steps: Vec<&Expr> = prepared.steps().iter().flat_map(Root::written).collect();
         let search = prepared.admit()?;
         let recursion = RecursionPlans::of(input);
         let kept = KeptFunctions::of(input);
@@ -956,10 +942,13 @@ fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
 /// The temporal checks startup prepared, none where no graph answers them under the cfg's VIEW
 /// and the permutations in effect
 pub(super) fn temporal_plan<'i, 's>(input: &'i CompilerInput<'s>) -> Option<&'i TemporalPlan<'s>> {
-    let graph = TemporalGraph::select(Reductions {
-        view: input.plan.view.is_some(),
-        permutes: !input.symmetry.is_empty(),
-    });
+    let graph = TemporalGraph::select(
+        CycleSearch::Run,
+        Reductions {
+            view: input.plan.view.is_some(),
+            permutes: !input.symmetry.is_empty(),
+        },
+    );
     input.temporal.as_ref().filter(|_| graph.is_ok())
 }
 

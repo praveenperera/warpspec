@@ -160,7 +160,15 @@ impl<'a> Spec<'a> {
             })
             .collect();
         let constraints = self.constraints();
-        let judge = self.at_levels(Some(ActionLevels::NEXT), |s| s.judge(&constraints, &state));
+        let candidate = St {
+            mode: Mode::Candidate,
+            primed: (state.into_iter())
+                .map(|v| Some(super::Binding::Stored.bind(v, 0)))
+                .collect(),
+        };
+        let judge = self.at_levels(Some(ActionLevels::NEXT), |s| {
+            s.judge(&constraints, &candidate, &crate::pipeline::core_ir::Judge::Keep)
+        });
         let reads = self.close();
         let judge = match judge {
             Ok(judge) => judge_prefix(reads, judge),

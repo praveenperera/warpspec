@@ -3346,7 +3346,6 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
-<<<<<<< HEAD
     // a value TLC cannot list fails the successor that holds it, and no state of Init
     let unlisted = || {
         Action::Generate(Generated::Complete {
@@ -3364,15 +3363,8 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             "an unlisted value outside Next".into()
         ))
     );
-    // an invariant may read a register afresh on each check, but never print or write one:
-    // TLC does those on every check, which no numbered effect or trace recovery replays
-||||||| 3e86a7b80
-    // an invariant may read a register afresh on each check, but never print or write one:
-    // TLC does those on every check, which no numbered effect or trace recovery replays
-=======
     // an invariant prints, writes and reads afresh each time the search checks it, which the VIEW
     // and a temporal check cannot, as the search evaluates those as often as it likes
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     let state = EffectSite {
         phase: EffectPhase::State,
         number: None,

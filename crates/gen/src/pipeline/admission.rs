@@ -16,12 +16,8 @@
 
 use std::fmt;
 
-<<<<<<< HEAD
 use warpspec_abi::MAX_WORDS;
-||||||| 3e86a7b80
-=======
 use warpspec_abi::check_order::MergedTwice;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
@@ -119,13 +115,6 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-<<<<<<< HEAD
-||||||| 3e86a7b80
-            | Self::StateArithmetic
-            | Self::Encoding { .. }
-=======
-            | Self::StateArithmetic
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             | Self::IdentitySensitive { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
@@ -276,19 +265,11 @@ impl DeclineReason {
             DeclineReason::UnsupportedFeature { .. } => DeclineScope::Path(TrapReason::Unsupported),
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
-<<<<<<< HEAD
             | DeclineReason::StateWidth { .. }
-            | DeclineReason::IntegerWidth => TrapReason::Capacity,
-            DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
-||||||| 3e86a7b80
-            | DeclineReason::IntegerWidth => TrapReason::Capacity,
-            DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
-=======
             | DeclineReason::IntegerWidth => DeclineScope::Path(TrapReason::Capacity),
             DeclineReason::UnboundedRecursion { .. } => {
                 DeclineScope::Path(TrapReason::RecursionDepth)
             }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
@@ -615,7 +596,7 @@ mod tests {
                 DeclineReason::IntegerWidth,
                 DeclineScope::Path(TrapReason::Capacity),
             ),
-            (DeclineReason::StateArithmetic, DeclineScope::WholeCheck),
+            (DeclineReason::InitialEvaluation, DeclineScope::WholeCheck),
             (
                 DeclineReason::UnsupportedEffect {
                     op: None,
