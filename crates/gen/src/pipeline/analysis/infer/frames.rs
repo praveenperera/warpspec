@@ -56,7 +56,8 @@ impl std::hash::Hash for Scoped<'_> {
 #[derive(Clone)]
 pub(super) enum Slot<'a> {
     Shape(ShapeId),
-    /// An argument that reads a next state, read again at each use
+    /// An argument that reads a next state or one a composition walks through, read again at
+    /// each use
     Lazy(Scoped<'a>),
     Let(&'a LetDef),
     Op(Callee<'a>),
@@ -211,7 +212,7 @@ impl<'a> Infer<'a, '_> {
         for (arity, a) in arities.into_iter().zip(args) {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
-            } else if named(self, a) || reads_next(a, cx.init) {
+            } else if named(self, a) || reads_next(a, cx.init) || self.reads_walked(a, cx) {
                 Slot::Lazy(Scoped {
                     expr: a,
                     env: cx.env,
@@ -229,6 +230,16 @@ impl<'a> Infer<'a, '_> {
             false => self.push(outer, site, slots),
         };
         Some((body, Cx { env, ..cx }))
+    }
+
+    /// Whether the definition may read the argument `a` from another state than the one it is
+    /// called in, as the second action of a composition does
+    fn reads_walked(&mut self, a: &'a Expr, cx: Cx) -> bool {
+        if !self.composes {
+            return false;
+        }
+        let none = self.state(vec![Shapes::BOTTOM; self.input.program.vars.len()]);
+        self.eval(a, cx) != self.eval(a, Cx { now: none, ..cx })
     }
 
     pub(super) fn enter_shapes(&mut self, c: Callee<'a>, args: Vec<ShapeId>) -> Scoped<'a> {

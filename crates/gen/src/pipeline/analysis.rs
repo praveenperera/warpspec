@@ -447,6 +447,8 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
     symmetry: Option<Group>,
+    /// The check reaches an action composition
+    composes: bool,
 }
 
 impl<'i, 's> ProgramFacts<'i, 's> {
@@ -487,9 +489,9 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
-        let composition = composes(input, &graph);
+        let composes = composes(input, &graph);
         let search = prepared.admit()?;
-        if composition {
+        if composes {
             // A pure operand can be replayed to visit its paths in order. Include
             // effects in actual arguments and captured definitions in this proof.
             if effects.reached().any() {
@@ -512,6 +514,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             compilation,
             search,
             symmetry,
+            composes,
         })
     }
 }
@@ -679,7 +682,13 @@ fn with_hints<'i, 's>(
     control: Polling<'_>,
 ) -> Result<PipelineFacts<'i, 's>, ControlledError> {
     let input = program.input;
-    let hints = infer::infer(input, &program.search, program.symmetry(), control)?;
+    let hints = infer::infer(
+        input,
+        &program.search,
+        program.symmetry(),
+        program.composes,
+        control,
+    )?;
     Ok(PipelineFacts { program, hints })
 }
 

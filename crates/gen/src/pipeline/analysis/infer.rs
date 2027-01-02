@@ -81,6 +81,8 @@ pub(super) struct Infer<'a, 'c> {
     univ: Vec<UnivBind<'a>>,
     depth: u32,
     steps: Vec<i64>,
+    /// The check reaches an action composition
+    composes: bool,
 }
 
 const ROOT: EnvId = EnvId(0);
@@ -90,6 +92,7 @@ pub(super) fn infer<'a>(
     input: &'a CompilerInput<'a>,
     search: &SearchPlan<'a>,
     symmetry: Option<&Group>,
+    composes: bool,
     control: Polling<'_>,
 ) -> Result<LayoutHints<'a>, Halt> {
     let mut run = Infer {
@@ -110,6 +113,7 @@ pub(super) fn infer<'a>(
         univ: Vec::new(),
         depth: 0,
         steps: steps(input),
+        composes,
     };
     let Searched {
         states,
