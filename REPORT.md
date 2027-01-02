@@ -3,7 +3,9 @@ Mode:       1 "permissionMode":"auto"
 
 # Graph options (`--coverage`, `--dump-states`, `--dump-dot`), third session
 
-Takes over `cloud/graph-recording-b` at `a9efd688a`. No code changed yet.
+Takes over `cloud/graph-recording-b` at `a9efd688a` (nothing newer there at 15:08 UTC).
+The coverage rule is implemented in the interpreter and for compiled searches (JIT, and the
+rustc runner through the same log). The commits named `WIP` have no tests of their own yet.
 
 ## Set-up
 
@@ -20,10 +22,24 @@ Takes over `cloud/graph-recording-b` at `a9efd688a`. No code changed yet.
 
 ## State of the four tasks
 
-1. Suites and sweep: builds running; no suite result yet.
-2. Coverage and state list under liveness: TLC's rule found, below. Being implemented.
+1. Suites and sweep: not run on the changed code yet. The run on the unchanged head was stopped
+   after 9 of 271 test programs (none failed), because the code under it has changed.
+2. Coverage and state list under liveness: implemented. Tests and documentation follow.
 3. Not started.
 4. Not started.
+
+## Compared with TLC so far (interpreter and forced `jit`: exit, totals, every row, state list)
+
+| probe set | cases | equal to TLC | differences |
+| --- | --- | --- | --- |
+| Revisits, errors, traces (`CoverAgain`) | 20 | 19 | `cycle`: another lasso |
+| Passing tableau checks, half with SYMMETRY or VIEW, half with a CONSTRAINT | 24 | 24 | |
+| Init forms, SYMMETRY, VIEW, CONSTRAINT | 22 | 22 | |
+| Violations under SYMMETRY and VIEW | 10 | 2 | other lassos, and refusals the base has too |
+
+A lasso's count follows the printed lasso, and TLC's own choice changes between runs: one
+configuration gave `Add` 21:44 and then 21:42 with the same `-fp 0`. So the rule is fixed, but a
+temporal counterexample has no single right number. WarpSpec counts for the lasso it prints.
 
 ## TLC's coverage rule (one worker)
 
@@ -58,7 +74,15 @@ WarpSpec's list is `0 1 2 3` on all of them.
 
 ## Found on the way
 
-The Init row differs from TLC without liveness too, in v0.4.0 as well. TLC prints
+**Losses against v0.4.0 that the base `7e32ce302` already has**, without any graph option. I have
+not changed them; the project owner decides:
+
+- An invariant violation with a liveness PROPERTY under SYMMETRY stops with "the liveness step
+  after a stop under SYMMETRY needs the reduced graph". v0.4.0 reports the violation.
+- The same under a VIEW stops with "an earlier successor that fingerprints alike".
+- A temporal violation under a VIEW stops on a forced `jit`. The interpreter answers.
+
+**Init row.** It differed from TLC without liveness too, in v0.4.0 as well; now fixed. TLC prints
 `generated : generated + rejected`, where a rejected candidate has every variable assigned and
-then fails a later conjunct. WarpSpec prints `distinct : generated`. Example:
-`x = 0 /\ y \in {1,2,3} /\ y < 3` is `2:3` in TLC and `2:2` in WarpSpec.
+then fails a later conjunct. WarpSpec printed `distinct : generated`. Example:
+`x = 0 /\ y \in {1,2,3} /\ y < 3` is `2:3` in TLC and was `2:2` in WarpSpec.
