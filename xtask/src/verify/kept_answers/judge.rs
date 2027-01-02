@@ -908,9 +908,7 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                 (Was::MatchedTlc(_), _) | (Was::Answered { .. }, Reference::Baseline { .. }) => {
                     true
                 }
-                (Was::Answered { answer, .. }, Reference::Tlc(tlc)) => {
-                    same_verdict(tlc, answer, mode)
-                }
+                (Was::Answered { answer, .. }, Reference::Tlc(tlc)) => same_exit(tlc, answer, mode),
                 (Was::Answered { .. }, Reference::None) => false,
             };
             if baseline_right {
@@ -1012,6 +1010,12 @@ fn fails_at_once(breadth: &Answer, got: &Answer, mode: Mode) -> bool {
     let replayed = got.replay == Replay::Legal && got.trace.len() == 1 && got.back_to.is_none();
     got.verdict() == breadth.verdict().in_mode(mode)
         || replayed && matches!(got.failure, Some(AnswerFailure::Properties(_)))
+}
+
+/// Whether `got` ends as TLC does, though it may name another invariant or property
+fn same_exit(tlc: &Tlc, got: &Answer, mode: Mode) -> bool {
+    tlc.differences(got, mode)
+        .is_some_and(|differs| !differs.contains(&Aspect::Exit))
 }
 
 /// Whether `got` passes or fails as TLC does, whatever else it leaves out

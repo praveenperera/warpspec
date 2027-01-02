@@ -642,7 +642,7 @@ earlier pass to compare, it runs. `--always` makes it run, as for a release.
 | `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
 | `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
 | `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
-| `EXCUSED` | The build stops where v0.4.0's verdict was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
+| `EXCUSED` | The build stops where v0.4.0's exit code was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
 
 TLC decides what is right, so an answer that differs from TLC's fails even where v0.4.0 gave the
 same one. `results/kept-answers/differences.toml` lists the known differences, one entry for each

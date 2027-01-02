@@ -347,6 +347,29 @@ fn an_answer_tlc_gives_only_by_default_is_wrong() {
     assert!(why.to_string().contains("exit"), "{why}");
 }
 
+/// As on a property named through an operator's parameter, which the baseline named otherwise
+#[test]
+fn a_stop_is_lost_where_the_baseline_only_named_another_failure() {
+    let stopped_where = |pointer: &str, value: serde_json::Value| {
+        let mut before = answer();
+        *before.pointer_mut(pointer).unwrap() = value;
+        let mut record = record();
+        *case(&mut record).was.get_mut(Mode::Jit) = was(before);
+        judgement(&record, &kept_but(&record, Mode::Jit, stop()))
+    };
+    let named = stopped_where("/failure/invariant", "Other".into());
+    assert_eq!(named.failures, jit(stopped()));
+    let ended = stopped_where("/exit", 11.into());
+    assert_eq!(ended.failures, []);
+    assert!(matches!(
+        ended.excused.as_slice(),
+        [Excused {
+            why: Excuse::BaselineWrong,
+            ..
+        }]
+    ));
+}
+
 #[test]
 fn a_model_that_draws_values_is_wrong_only_if_it_is_so_twice() {
     let known = Tlc::Answered(parsed(answer()));
