@@ -293,7 +293,7 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     };
     if left_to_interpreter(
         &what,
-        (backend, &[]),
+        backend,
         interpreter_only,
         out.status.code(),
         &v,

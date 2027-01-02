@@ -442,7 +442,7 @@ fn check_all_modes_writing(
             let at = format!("{name} {backend} {label}");
             assert_case(
                 &at,
-                forced(backend) || !extra.is_empty(),
+                forced(backend),
                 out.status.code(),
                 &json(&out),
                 files,

@@ -134,9 +134,13 @@ fn an_initial_violation_stops_init_prints() {
     }
 }
 
-/// A search that requires compiled storage declines before Init can print
+/// A spec that prints in Init answers under `--compact` and `--spill` as it does without them:
+/// TLC (2026.12.01, `-workers 1`) prints `"init"` once for InitOnly (2 generated, 1 distinct,
+/// depth 1), stops InitStopPrint on Inv at `x = 2` after printing 0, 1 and 2 (exit 12), and
+/// prints each state's invariant after the state for InitInvPrint. A compiled search declines
+/// before Init can print
 #[test]
-fn compact_and_spill_decline_before_init_prints() {
+fn init_only_prints_run_compact_and_spill_in_init_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill).to_string();
@@ -155,28 +159,44 @@ Next == UNCHANGED x
     let stop_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let inv = printing("InitInvPrint", 1, "Inv == PrintT(<<\"inv\", x>>)\n");
     let inv_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        (
+            ("InitOnly", only, cfg),
+            Answer::new(0, (1, 2, 1)).prints(&["\"init\""]),
+        ),
+        (
+            ("InitStopPrint", stop.as_str(), stop_cfg),
+            Answer::initial(12, &["x = 2"]).prints(&[
+                r#"<<"init", 0>>"#,
+                r#"<<"init", 1>>"#,
+                r#"<<"init", 2>>"#,
+            ]),
+        ),
+        (
+            ("InitInvPrint", inv.as_str(), inv_cfg),
+            Answer::new(0, (2, 4, 1)).prints(&[
+                r#"<<"init", 0>>"#,
+                r#"<<"inv", 0>>"#,
+                r#"<<"init", 1>>"#,
+                r#"<<"inv", 1>>"#,
+            ]),
+        ),
+    ];
     for b in EVERY_BACKEND {
-        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-        let (code, v) = check(dir.path(), "InitOnly", only, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-        } else {
-            Answer::new(0, (1, 2, 1))
-                .prints(&["\"init\""])
-                .assert(b, code, &v);
-        }
-        if b == "interp" {
-            continue;
-        }
-        for mode in modes {
-            for (name, tla, cfg) in [
-                ("InitOnly", only, cfg),
-                ("InitStopPrint", stop.as_str(), stop_cfg),
-                ("InitInvPrint", inv.as_str(), inv_cfg),
-            ] {
+        for mode in std::iter::once(&[][..]).chain(modes) {
+            if b == "interp" && !mode.is_empty() {
+                continue;
+            }
+            for ((name, tla, cfg), answer) in &cases {
                 let _ = std::fs::remove_dir_all(&spill);
                 let (code, v) = check(dir.path(), name, tla, cfg, b, mode);
-                Decline::Effects.assert(&format!("{name} {mode:?} {b}"), code, &v);
+                let at = format!("{name} {mode:?} {b}");
+                if forced(b) {
+                    Decline::Effects.assert(&at, code, &v);
+                } else {
+                    answer.assert(&at, code, &v);
+                }
             }
         }
     }
@@ -779,7 +799,7 @@ Prop == (p \\in {a, b}) /\\ []<>(p \\in {a, b})
     for b in EVERY_BACKEND {
         for cfg in [safety, live.as_str()] {
             let (code, v) = check(dir.path(), "SimOrbit", tla, cfg, b, &sim);
-            if left_to_interpreter("SimOrbit", (b, &sim), cfg == live, code, &v) {
+            if left_to_interpreter("SimOrbit", b, cfg == live, code, &v) {
                 continue;
             }
             assert_eq!(v["simulation"]["states_generated"], 2, "{b} {cfg}: {v}");
@@ -838,7 +858,7 @@ Inv == PrintT(<<\"inv\", x>>)
             ("SimPrint", print_tla, print_cfg, vec!["<<\"inv\", 0>>"; 3]),
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b, &sim);
-            if left_to_interpreter(name, (b, &sim), true, code, &v) {
+            if left_to_interpreter(name, b, true, code, &v) {
                 assert_declined(b, code, &v, SIMULATION_EFFECTS);
                 continue;
             }
@@ -1159,7 +1179,7 @@ Inv == IF x = 0 THEN
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimDuplicate", tla, cfg, b, &SIM_ONE);
-        if left_to_interpreter("SimDuplicate", (b, &SIM_ONE), true, code, &v) {
+        if left_to_interpreter("SimDuplicate", b, true, code, &v) {
             assert_declined(b, code, &v, SIMULATION_EFFECTS);
             continue;
         }
@@ -1193,7 +1213,7 @@ P == (x # 0) /\\ []<>(x = 1)
     let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY P\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimChecks", tla, cfg, b, &SIM_ONE);
-        if left_to_interpreter("SimChecks", (b, &SIM_ONE), true, code, &v) {
+        if left_to_interpreter("SimChecks", b, true, code, &v) {
             continue;
         }
         assert_eq!(v["simulation"]["states_generated"], 2, "{b}: {v}");
@@ -1399,7 +1419,7 @@ I == (1 \\div x) > 0
             b,
             &SIM_ONE,
         );
-        if !left_to_interpreter("SimPrunedPropError", (b, &SIM_ONE), true, code, &v) {
+        if !left_to_interpreter("SimPrunedPropError", b, true, code, &v) {
             assert_eq!(code, Some(12), "prop {b}: {v}");
             assert_eq!(v["violation"]["property"], "I", "prop {b}: {v}");
             assert_eq!(xs(&v), vec![2], "prop {b}: {v}");
@@ -1410,7 +1430,7 @@ I == (1 \\div x) > 0
         no_trace.push("--no-trace");
         for args in [SIM_ONE.as_slice(), &no_trace] {
             let (code, v) = check(dir.path(), "SimPrunedFatal", fatal_tla, fatal_cfg, b, args);
-            if left_to_interpreter("SimPrunedFatal", (b, args), true, code, &v) {
+            if left_to_interpreter("SimPrunedFatal", b, true, code, &v) {
                 assert!(prints(&v).is_empty());
                 continue;
             }
@@ -1720,8 +1740,7 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
 /// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
 /// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
 /// first, prints `"late-init"` on both passes and reports the Assert (exit 75). Init's print is an effect no
-/// compiled search is granted. Compact storage requires a compiled search, so it reaches
-/// the same division only in the control without the print
+/// compiled search is granted, and the interpreter reaches the same division under `--compact`
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");

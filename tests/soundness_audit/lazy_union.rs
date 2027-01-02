@@ -30,16 +30,14 @@ const SHARED_S: Decline = Decline::Runner(
 const SHARED_R: Decline = Decline::Runner(
     "walking the constant definition R, an unbuilt union with a member on both sides",
 );
-/// An explicit storage mode forces compilation even on the default backend
+/// Neither engine can answer, whatever keeps the states
 fn refused(tla: &std::path::Path, cfg: &std::path::Path, why: Refusals) {
     let name = tla.file_stem().unwrap().to_str().unwrap();
     for backend in crate::gen_error_class::EVERY_BACKEND {
         for mode in modes(tla.parent().unwrap(), name) {
             let (code, v) = check(tla, cfg, backend, &mode);
             let at = format!("{name} {backend} {mode:?}");
-            if mode.is_empty() {
-                why.assert(&at, code, &v);
-            } else if backend == "interp" {
+            if backend == "interp" && !mode.is_empty() {
                 assert_declined(
                     &at,
                     code,
@@ -49,7 +47,7 @@ fn refused(tla: &std::path::Path, cfg: &std::path::Path, why: Refusals) {
                     ),
                 );
             } else {
-                assert_declined(&at, code, &v, why.compiled);
+                why.assert(&at, code, &v);
             }
         }
     }
@@ -75,7 +73,7 @@ fn verify_storage(
             let (code, v) = check(tla, cfg, backend, mode);
             let at = format!("{name} mode {i} {backend}");
             let why = if mode.is_empty() { exact } else { compact };
-            if let Some(stop) = why.filter(|_| i > 0 || forces_compiled(backend)) {
+            if let Some(stop) = why.filter(|_| forces_compiled(backend)) {
                 assert_declined(&at, code, &v, stop);
             } else {
                 assert_answer(&at, code, &v, &want);

@@ -199,7 +199,7 @@ fn a_composition_in_a_fairness_condition_takes_the_shortcut() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{cfg:?} {b} {extra:?}: {v}");
-                if forced(b) || !extra.is_empty() {
+                if forced(b) {
                     assert_declined(
                         &at,
                         out.status.code(),

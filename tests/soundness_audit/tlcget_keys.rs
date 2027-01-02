@@ -116,7 +116,7 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                     }
                     let (code, v) = check(&tla, &cfg, backend, &mode);
                     let at = format!("{name} {mode:?} {backend}");
-                    if forced(backend) || !mode.is_empty() {
+                    if forced(backend) {
                         assert_declined(&at, code, &v, decline);
                         continue;
                     }

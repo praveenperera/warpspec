@@ -55,13 +55,6 @@ fn trace(v: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Asserts automatic selection declined a storage mode only a compiled search has, on a model
-/// whose effects no compiled search may run
-fn assert_storage_declined(at: &str, code: Option<i32>, v: &Value) {
-    let why = evaluation_order::Decline::Generation("require a compiled CPU search");
-    assert_declined_after(at, code, v, why, &[]);
-}
-
 /// The liveness cfgs, then the same checks with the safety search alone
 const WITH_LIVENESS: &str = "PROPERTY P\n";
 
@@ -138,10 +131,6 @@ fn init_prints_nothing_after_a_failed_invariant() {
                 let at = format!("{keep:?} {live:?} {b} {extra:?}: {v}");
                 if forced(b) {
                     Decline::Effects.assert(&at, code, &v);
-                    continue;
-                }
-                if !extra.is_empty() {
-                    assert_storage_declined(&at, code, &v);
                     continue;
                 }
                 assert_eq!(code, Some(12), "{at}");
@@ -319,11 +308,6 @@ fn init_effects_with_a_failing_initial_tableau_atom_print_both_passes() {
                     Decline::Effects.assert(&at, code, &v);
                     continue;
                 }
-                // a spill budget needs a compiled search, which grants no effects
-                if !extra.is_empty() {
-                    assert_report(&at, code, v, &Tlc::Unsupported);
-                    continue;
-                }
                 assert_eq!(code, Some(255), "{at}");
                 assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
                 assert_eq!(
@@ -370,7 +354,7 @@ Goal == <>(x = 0)
     for b in BACKENDS {
         for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
             let refused = |at: &str, code, v: &Value| {
-                let refused = forced(b) || !extra.is_empty();
+                let refused = forced(b);
                 if refused {
                     Decline::Effects.assert_after(at, code, v, &["\"assumed\""]);
                 }

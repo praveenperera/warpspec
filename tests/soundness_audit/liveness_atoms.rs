@@ -71,7 +71,7 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{property} {b} {extra:?}: {v}");
-                if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
+                if left_to_interpreter(&at, b, true, out.status.code(), &v) {
                     continue;
                 }
                 assert_eq!(out.status.code(), Some(255), "{at}");
@@ -545,7 +545,7 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
                 let composed = name == "CdotMaskedError";
-                if left_to_interpreter(&at, (b, extra), composed, out.status.code(), &v) {
+                if left_to_interpreter(&at, b, composed, out.status.code(), &v) {
                     continue;
                 }
                 assert_eq!(out.status.code(), Some(255), "{at}");
@@ -716,7 +716,7 @@ L == <>({atom})
         ]);
         let v = json(&out);
         let at = format!("{atom} {b}: {v}");
-        if left_to_interpreter(&at, (b, &[]), !compiled, out.status.code(), &v) {
+        if left_to_interpreter(&at, b, !compiled, out.status.code(), &v) {
             continue;
         }
         assert_eq!(out.status.code(), Some(75), "{at}");
@@ -1690,7 +1690,7 @@ P == [][IF n = 0 THEN Q ELSE ~Q]_n
             let v = json(&out);
             let at = format!("{} {b}: {v}", c.name);
             let composed = c.name.contains("Cdot");
-            if left_to_interpreter(&at, (b, &[]), composed, out.status.code(), &v) {
+            if left_to_interpreter(&at, b, composed, out.status.code(), &v) {
                 continue;
             }
             assert_eq!(out.status.code(), Some(c.exit), "{at}");
@@ -2246,7 +2246,7 @@ Prop == [](ENABLED ({action}) ~> x = 1)
             let at = format!("{action} on {backend}: {v}");
             // Compiled checks decline filters with uncertain fault order and ENABLED
             // on a partially assigned witness. Cold auto must answer either case
-            if left_to_interpreter(&at, (backend, &[]), true, code, &v) {
+            if left_to_interpreter(&at, backend, true, code, &v) {
                 continue;
             }
             assert_eq!(code, Some(exit), "{at}");
@@ -2326,7 +2326,7 @@ Prop == [](({guard}ENABLED ({action})) ~> {goal})
             crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
         let at = format!("{action} on {backend}: {v}");
         let deferred = matches!(support, AtomSupport::Interpreter);
-        if left_to_interpreter(&at, (backend, &[]), deferred, code, &v) {
+        if left_to_interpreter(&at, backend, deferred, code, &v) {
             continue;
         }
         assert!(v["violation"].is_null(), "{at}");
@@ -2589,7 +2589,7 @@ P == [](ENABLED (x' = 1 /\ {action}) ~> x = 1)
                 crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
             let at = format!("{action} on {backend}: {v}");
             // explicit compiled backends have no operand plan for this Java method
-            if left_to_interpreter(&at, (backend, &[]), action.contains("SortSeq"), code, &v) {
+            if left_to_interpreter(&at, backend, action.contains("SortSeq"), code, &v) {
                 continue;
             }
             let Some(message) = want else {

@@ -287,7 +287,7 @@ fn check_lazy(
             let at = format!("{} {backend} {mode:?}", tla.display());
             let (code, v) = check(tla, cfg, backend, mode);
             if let Some(reason) = why
-                && (forced(backend) || !mode.is_empty())
+                && (forced(backend))
             {
                 assert_declined(&at, code, &v, reason);
             } else {
@@ -455,7 +455,7 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             }
             let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
             let what = format!("DelayedNested mode {i} {backend}: {v}");
-            if forced(backend) || !mode.is_empty() {
+            if forced(backend) {
                 assert_declined(&what, code, &v, Decline::SetOrder);
                 continue;
             }

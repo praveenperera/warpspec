@@ -201,7 +201,7 @@ Apply(Op(_), v) == Op(v)
         let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
         for b in EVERY_BACKEND {
             let (code, v) = check(&spec, &conf, b, &[]);
-            if left_to_interpreter(name, (b, &[]), unsupported, code, &v) {
+            if left_to_interpreter(name, b, unsupported, code, &v) {
                 continue;
             }
             if name == "Prop1" {

@@ -579,10 +579,11 @@ Inv == {inv}
     assert_eq!(prints(&v), want, "{v}");
 }
 
-/// The interpreter reads the level at each state's actual depth. Compiled searches
-/// decline the named register even when the model only reads it
+/// The interpreter reads the level at each state's actual depth, and with `--compact` or
+/// `--spill` as without them. Compiled searches decline the named register even when the
+/// model only reads it
 #[test]
-fn read_only_tlcget_level_requires_the_interpreter() {
+fn read_only_tlcget_runs_under_compact_and_spill_on_one_worker() {
     let dir = tempfile::tempdir().expect("temp dir");
     let ok_tla = "---- MODULE ReadOnlyLevel ----
 EXTENDS Integers, TLC
@@ -638,7 +639,7 @@ Inv == TLCGet(\"level\") <= 2
             if backend == "interp" && !extra.is_empty() {
                 continue;
             }
-            if forces_compiled(backend) || !extra.is_empty() {
+            if forces_compiled(backend) {
                 for (name, tla) in [("ReadOnlyLevel", ok_tla), ("ReadOnlyLevelFail", fail_tla)] {
                     let (code, v) = run_case(name, tla, extra);
                     assert_declined(
@@ -673,10 +674,10 @@ Inv == TLCGet(\"level\") <= 2
     }
 }
 
-/// TLC prints 100, 101 and 102 once each on two workers. A compiled search
-/// must decline before printing anything
+/// TLC prints 100, 101 and 102 once each on two workers, and so does a check with `--compact` or
+/// `--spill`. A compiled search must decline before printing anything
 #[test]
-fn init_invariants_print_once_or_compilation_declines() {
+fn compact_and_spill_print_init_invariants_once() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE InitPrintTwice ----
 EXTENDS TLC, Integers
@@ -710,7 +711,7 @@ I == PrintT(100 + x)
             let _ = std::fs::remove_dir_all(&spill);
             let out = run(&[&base[..], extra].concat());
             let v = json(&out);
-            if forces_compiled(b) || !extra.is_empty() {
+            if forces_compiled(b) {
                 assert_declined(b, out.status.code(), &v, Decline::Effects);
                 continue;
             }

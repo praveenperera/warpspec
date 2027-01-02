@@ -1045,22 +1045,18 @@ pub fn stop_totals(v: &Value) -> &Value {
     .unwrap_or(&v["stats"])
 }
 
-/// Whether run `v` on backend `b` with `extra` flags needs a compiled search of a spec only
-/// the interpreter answers, where `unsupported` says no compiler takes the spec's construct
-/// yet. The decline must name itself unsupported and carry no part of an answer. The default
-/// check answers all the same, unless a flag asks for storage only a compiled search has
+/// Whether run `v` on backend `b` needs a compiled search of a spec only the interpreter
+/// answers, where `unsupported` says no compiler takes the spec's construct yet. The decline
+/// must name itself unsupported and carry no part of an answer. The default check answers all
+/// the same
 pub fn left_to_interpreter(
     at: &str,
-    (b, extra): (&str, &[&str]),
+    b: &str,
     unsupported: bool,
     code: Option<i32>,
     v: &Value,
 ) -> bool {
-    let compiled = ["jit", "rustc"].contains(&b)
-        || extra
-            .iter()
-            .any(|flag| ["--compact", "--spill"].contains(flag));
-    let left = unsupported && compiled;
+    let left = unsupported && ["jit", "rustc"].contains(&b);
     if left {
         assert_report(at, code, v.clone(), &Tlc::Unsupported);
     }

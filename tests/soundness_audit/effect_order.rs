@@ -182,10 +182,10 @@ fn the_first_failing_initial_state_in_inits_order_wins() {
     }
 }
 
-/// The interpreter prints in model order. A compiler without permission to print
-/// must stop before the first effect in Init
+/// The interpreter prints in model order, and with `--compact` or `--spill` as without them. A
+/// compiler without permission to print must stop before the first effect in Init
 #[test]
-fn init_prints_once_and_a_refusal_prints_nothing() {
+fn init_prints_run_compact_and_spill_and_a_refusal_prints_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintInit", PRINT_INIT_TLA, PRINT_INIT_CFG);
     let (step_tla, step_cfg) = write_spec(dir.path(), "PrintStep", PRINT_STEP_TLA, PRINT_INIT_CFG);
@@ -225,7 +225,7 @@ fn init_prints_once_and_a_refusal_prints_nothing() {
                 let out = run(&[&base[..], mode].concat());
                 let v = json(&out);
                 let at = format!("{backend} {mode:?}");
-                if forces_compiled(backend) || !mode.is_empty() {
+                if forces_compiled(backend) {
                     assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
                 } else {
                     assert_answer(
@@ -351,8 +351,8 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
         let modes: [(&str, &[&str]); 2] = [("exact", &[]), ("compact", &["--compact", "16"])];
         for backend in EVERY_BACKEND {
             for (label, mode) in modes {
-                // tier 0 runs no compact search
-                if !forces_compiled(backend) && label != "exact" {
+                // the named interpreter has no compact table
+                if backend == "interp" && label != "exact" {
                     continue;
                 }
                 let base = [
