@@ -32,6 +32,9 @@ pub enum Deferral {
     /// A liveness atom or a constant part of a temporal formula, which TLC evaluates as it
     /// builds the behavior graph and its tableau, at times the interpreter does not follow
     Liveness,
+    /// The rest of an evaluation that took one of two readings of a record TLC misreads, which
+    /// TLC may not reach, or one made again under the other
+    Reading,
     /// The search over every state that checks the temporal PROPERTIES under a SYMMETRY once
     /// the search by orbits is done, which TLC never makes
     Unreduced,
@@ -51,6 +54,9 @@ impl Deferral {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
             Deferral::Verification | Deferral::FixedRegisters => "compiled witness verification",
+            Deferral::Reading => {
+                "an evaluation that depends on a record field whose name TLC sorted away from its value"
+            }
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
@@ -83,7 +89,10 @@ impl Drop for EffectScope<'_> {
 impl Machine<'_> {
     /// Whether an effect may run now
     pub(crate) fn effects(&self) -> Effects {
-        self.effects.get()
+        match self.took_reading() {
+            true => Effects::Deferred(Deferral::Reading),
+            false => self.effects.get(),
+        }
     }
 
     /// Defers effects for `why` where they would run. An outer deferral keeps its own,

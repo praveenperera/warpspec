@@ -174,6 +174,7 @@ impl<'p> Machine<'p> {
             &self.limits.memory,
         )
         .with_eval(self)
+        .with_order_log(&self.readings.normalized)
         .with_sources(self.value_sources());
         if self.startup.rereads_written.get() {
             budget.speculative()

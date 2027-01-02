@@ -92,10 +92,15 @@ impl<'p> Machine<'p> {
                 m.output.prints.len() != *p || *m.registers.values.borrow() != *r
             })
         };
-        let members = xs
-            .iter()
-            .map(|e| self.eval(e, &xenv, &xcx))
-            .collect::<R<Vec<_>>>()?;
+        let build = || {
+            (xs.iter())
+                .map(|e| self.eval(e, &xenv, &xcx))
+                .collect::<R<Vec<_>>>()
+        };
+        let members = match keeps {
+            Some(_) => self.for_any_reading(build)?,
+            None => build()?,
+        };
         if let Some(keep) = keeps {
             let built = match keep {
                 Keep::Global(_) => Value::set_unsized(members.clone(), budget, false),

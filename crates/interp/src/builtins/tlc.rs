@@ -34,6 +34,10 @@ fn nondeterministic(bi: BuiltinId) -> Fault {
 impl<'p> Machine<'p> {
     /// The text `Print` and `PrintT` give `x`
     pub(super) fn print_operand(&self, x: &Value) -> R<String> {
+        self.text_of(x, |x| self.printed(x))
+    }
+
+    fn printed(&self, x: &Value) -> R<String> {
         let opaque = x.has_opaque_lazy();
         if opaque {
             let mut filter = false;

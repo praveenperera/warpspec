@@ -17,6 +17,7 @@ use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
+use crate::eval::misread::Read;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::fingerprint::State;
@@ -214,7 +215,7 @@ impl<'p> Machine<'p> {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
             }
-            Callable::Val(v, _) => self.domain_of(&v),
+            Callable::Val(v, _) => self.taken_whole(v)?.domain(self.budget()),
         }
     }
 
@@ -243,10 +244,15 @@ impl<'p> Machine<'p> {
         {
             return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
         }
-        if let Some(value) = self.conditional(None, e, env, cx) {
-            return value.map(|v| Callable::Val(v, ValueSource::Unknown));
-        }
-        if let Branch::Into { expr, env: inner } = self.branch(e, env, cx)? {
+        let branch = match self.read(|| self.branch(e, env, cx))? {
+            // the condition made no effect, so it can be evaluated again
+            Read::Each(own, beside) if !own.is_one_with(&beside) => {
+                let value = self.eval_node(e, env, cx)?;
+                return Ok(Callable::Val(value, ValueSource::Unknown));
+            }
+            Read::One(branch) | Read::Each(branch, _) => branch,
+        };
+        if let Branch::Into { expr, env: inner } = branch {
             return self.eval_lazy_mode(expr, inner.as_ref().unwrap_or(env), cx, mode);
         }
         match &e.kind {
