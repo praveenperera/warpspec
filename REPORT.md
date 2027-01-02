@@ -1,5 +1,15 @@
-WORKING
+READY: cbdcdeaeced35e9b772f01eaab83f2a8c90d7066
 Mode:  1 "permissionMode":"auto" 
+
+# For the integration owner
+- **Closes:** both failing tests; the seven cases, equal to v0.4.0 in kind and name; the site number in the JIT, the LIR interpreter and the PTX simulator, with MSL and CUDA C++ compiled for the
+  host, all from one fixture; the code size that stopped `lm_n4c3`.
+- **Holds another branch:** `83fb49959` merged `cloud/default-losses-b` up to `91f62232` before this request. Nothing else was merged.
+- **Checks that ran:** see "Checks so far". Clippy, `check-arch`, `check-internal-ids` and `cargo fmt` are clean on this commit. Suites ran on `fee4afb15`. After it came only documentation and
+  `cbdcdeae`, which writes out match arms and changes no behavior.
+- **Still missing:** most root suites and the filtered `soundness_audit` modules are running. `trap_reasons` last ran in full at `5dd6de663`. No GPU and no Mac.
+- **Conflicts:** `cloud/jit-representation` touches the same code. Use "How to merge" below. That merge also answers four of the ten configs v0.4.0 answers and this branch does not.
+- **No wrong answer and no new loss is known.** All ten lost configs stop the same way on the base.
 
 # The work between the simplified modules
 
@@ -76,7 +86,7 @@ time on a loaded machine with 4 cores.
 Every success that `results/examples-oracle.tsv` records for TLC and this branch answers has TLC's generated and distinct counts (127 configs).
 
 **`bcastFolklore`** answers as v0.4.0: ok, 9718336 generated, 501552 distinct, depth 9. 73.5 s here, 66.1 s on v0.4.0, one after the other. In the sweep v0.4.0 took 110 s and this branch went over 120 s
-by the load, so the sweep alone would call it lost. BCAST_QUIET
+by the load, so the sweep alone would call it lost.
 
 **Configs v0.4.0 answers within 120 s and this branch does not.** All ten stop in the same way on the base `7e32ce302`, so none comes from this work.
 
@@ -104,8 +114,16 @@ MCDieHardest: v0.4.0 calls an assumption false (10), this branch finds the viola
 | `warpspec` unit tests | `fee4afb15` | 194 passed |
 | all of `warpspec-lir`, `-abi`, `-trace` | `fee4afb15` | pass |
 | `warpspec-ptx` `ptxas`, `migrated_packed`; `warpspec-cuda`; `warpspec-metal` | `fee4afb15` | pass, but without a GPU or a Mac the device parts do nothing |
-| `warpspec-cranelift` `traced` | `fee4afb15` | 9 passed |
-| `warpspec-gen`, 12 of its suites | `fee4afb15` | pass; the others, root suites and the release comparison are running |
+| `warpspec-cranelift` `traced`, `models`, `differential` | `fee4afb15` | 9, 16, 24 passed |
+| the other `warpspec-cranelift` suites | `bbed3d3b1` | pass, but for `compile_fail` below |
+| `warpspec-ptx --lib`, with the fixture on the simulator | `fee4afb15` | 69 passed |
+| `warpspec-gen`, 13 suites, with `--lib`, `context_matrix`, `checkpoint_coordination`, `maps` | `fee4afb15` | pass |
+| `warpspec-gen` `perf_builtins` | `fee4afb15` | 2 passed; `predicates_on_every_cpu_backend_and_storage` was cut at 25 minutes under load, will be rerun alone |
+| root `schema`, `eval_errors`, `compiled_stop`, `dispatch_soundness` | `fee4afb15` | 26, 11, 1, 11 passed |
+| root `tier0` | `fee4afb15` | 40 passed, 1 failed: `a_search_past_the_memory_it_may_hold_stops_with_a_report`. The loaded machine allowed 886 MiB, less than the 1536 MiB limit the test needs to meet. Will be rerun alone |
+| clippy `-D warnings`, workspace, all targets | `cbdcdeae` | clean |
+| clippy `xtask`, library and binaries; `check-arch`; `check-internal-ids` | `cbdcdeae` | clean |
+| clippy and tests of `xtask`, all targets | `cbdcdeae` | do not compile: `xtask/src/sentinel.rs:518` needs a type with rustc 1.100.1. This branch does not touch `xtask` |
 | cranelift `compile_fail` | base `7e32ce302` and here | fails on both: the expected compiler text is of another rustc |
 
 Installed for `diff_fuzz`: `libclang-rt-18-dev` (the sanitizer runtime).
