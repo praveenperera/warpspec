@@ -363,8 +363,8 @@ pub(crate) struct Spec<'a> {
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
-    /// The registers that hold an integer once Init is done, which Next may read at run time:
-    /// Next writes only integers, so a read of one of these is an integer
+    /// The registers that hold an integer wherever the walk reads them: a run sets only
+    /// integers. A read of another one tests first whether the run has set it
     int_registers: BTreeSet<StartupRegister>,
     /// Whether Init read a register, which a run replaying Init would have to read from the
     /// registers startup left

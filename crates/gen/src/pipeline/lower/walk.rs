@@ -438,7 +438,9 @@ impl<'m> Ctx<'m> {
         let rep = Rep::of(sort, self.u())?;
         let v = match def {
             Def::Expr(e) => self.expr(b, dst, e, &rep)?,
-            Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
+            Def::ReadRegister { key, site, unset } => {
+                self.read_register(b, key, site, *unset, &rep)?
+            }
         };
         let local = b.let_val(&format!("v{}", dst.0), v)?;
         if let Def::Expr(CoreExpr::Set(set)) = def

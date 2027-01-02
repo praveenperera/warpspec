@@ -20,7 +20,7 @@ use warpspec_value::canon::{Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Delivery, Lowering, Role, u64v};
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite};
+use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, FaultSiteId};
 use crate::pipeline::lower::mask::{self, Bits};
 use crate::pipeline::lower::rep::Rep;
 use crate::pipeline::lower::stop::{LR, bug, carry};
@@ -79,8 +79,8 @@ impl Lowering<'_> {
 
 impl Ctx<'_> {
     /// The number the runtime knows the print, register write or register read at `site` by: its
-    /// own where a slot walk does it, and 0 in an invariant, which the runtime does each time the
-    /// search checks it
+    /// own where a slot walk does it, and 0 in an invariant, in Init and in a CONSTRAINT on an
+    /// initial state, which the runtime does each time it is evaluated
     fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
         let in_slot = matches!(
             self.role,
@@ -89,6 +89,12 @@ impl Ctx<'_> {
         match (site.phase, site.number) {
             (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
             (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => Ok(u64v(0)),
+            (EffectPhase::Init, None) if matches!(self.role, Role::Slot(Delivery::Initial)) => {
+                Ok(u64v(0))
+            }
+            (EffectPhase::InitCheck, None) if matches!(self.role, Role::InitialConstraint(_)) => {
+                Ok(u64v(0))
+            }
             (EffectPhase::Successor, None) => self.l.no_effect(
                 "a print or register access inside a loop over a set known only at run time",
             ),
@@ -126,13 +132,13 @@ impl Ctx<'_> {
         }
     }
 
-    /// An invariant can run before Init's first write. Test presence at the read itself
-    /// so a short-circuited branch never faults
+    /// Tests presence at the read itself, so a short-circuited branch never faults
     pub(super) fn read_register(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         key: &StartupRegister,
         site: &EffectSite,
+        unset: Option<FaultSiteId>,
         rep: &Rep,
     ) -> LR<StagedVal> {
         if *rep != Rep::Int {
@@ -142,13 +148,9 @@ impl Ctx<'_> {
         }
         let fx = self.effect_number(site)?;
         let i = self.l.register(key)?;
-        if let Role::Check(code) = self.role {
+        if unset.is_some() {
             let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;
-            b.guard(set, |b| {
-                b.ret(StagedVal::u32(
-                    warpspec_abi::FaultCause::EvalError.check_code(code),
-                ))
-            })?;
+            self.guard_fail(b, set, unset)?;
         }
         Ok(StagedVal::host(
             HostFn::RegGet,

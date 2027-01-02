@@ -53,8 +53,8 @@ pub(in crate::pipeline) fn runtime_plan(
         StartupRegister::Index(i) => Some(*i),
         StartupRegister::Named(_) => None,
     };
-    // the search starts from the registers startup left; one holding no integer is never
-    // read as the search runs (the specializer declines that read), so it is left out
+    // the search starts from the registers startup left; one holding no integer is left out,
+    // and a read of it stops the run until the run sets it
     let mut start: Vec<(InitEffect, StartEffect)> = input
         .startup
         .registers

@@ -61,6 +61,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
 pub use super::schema::Sort;
+pub(super) use initial::registers_set;
 pub use initial::{Initial, InitialSource, Opening};
 pub use term::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
@@ -107,10 +108,12 @@ pub enum Def {
     /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
     /// `Head`, `Tail`) follows the check that guards it or is total on its operands
     Expr(CoreExpr),
-    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other
+    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other.
+    /// `unset` is raised where the register holds none, absent where the program proves it set
     ReadRegister {
         key: StartupRegister,
         site: EffectSite,
+        unset: Option<FaultSiteId>,
     },
 }
 
@@ -1230,12 +1233,17 @@ impl CoreBuilder {
     }
 
     /// Binds a read of integer register `key`, never shared with another read
-    pub fn read_register(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+    pub fn read_register(
+        &mut self,
+        key: StartupRegister,
+        site: EffectSite,
+        unset: Option<FaultSiteId>,
+    ) -> CoreVal {
         let dst = self.fresh_temp(Sort::Int);
         self.push(Stmt::Let {
             dst,
             sort: Sort::Int,
-            def: Def::ReadRegister { key, site },
+            def: Def::ReadRegister { key, site, unset },
         });
         CoreVal::Dynamic(dst, Sort::Int)
     }

@@ -700,8 +700,11 @@ impl Verifier<'_> {
                             }
                             self.defs.insert(*dst, e.clone());
                         }
-                        Def::ReadRegister { site, .. } => {
+                        Def::ReadRegister { site, unset, .. } => {
                             self.effect_site(*site, r)?;
+                            if let Some(unset) = unset {
+                                self.site(*unset, r)?;
+                            }
                             if *sort != Sort::Int {
                                 return Err(CoreVerifyError::SortMismatch {
                                     temp: *dst,

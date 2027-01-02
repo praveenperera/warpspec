@@ -138,9 +138,13 @@ pub(crate) trait Visit<'a> {
                 self.expr(expr);
             }
             Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { unset, .. },
                 ..
-            } => {}
+            } => {
+                if unset.is_some() {
+                    self.fault();
+                }
+            }
             Stmt::Check { cond, .. } => {
                 self.read(cond);
                 self.fault();

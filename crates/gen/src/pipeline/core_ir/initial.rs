@@ -1,9 +1,15 @@
 //! Init as a run walks it, and what its text says of every state it can generate
 
+use std::collections::BTreeSet;
+
 use warpspec_sema::hir::VarId;
+use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::{Action, CoreVal, Def, Domain, Generated, Judge, Stmt, each_action_stmt, stmts_raise};
+use super::{
+    Action, CoreVal, Def, Domain, Effect, Generated, Judge, Stmt, action_needs_runtime,
+    each_action_stmt, judge_needs_runtime, stmts_raise,
+};
 
 /// Init as a run walks it, apart from the checks on the states it generates
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +85,12 @@ impl Initial {
         }
     }
 
+    /// Whether the walk or a CONSTRAINT reads, prints or sets anything, so each state must be
+    /// judged before the walk goes on
+    pub fn calls_runtime(&self) -> bool {
+        action_needs_runtime(&self.walk) || judge_needs_runtime(&self.judge)
+    }
+
     /// What a run of the walk meets first
     pub fn opening(&self) -> Opening {
         opening(&self.walk)
@@ -99,6 +111,49 @@ fn each_state<'w>(a: &'w Action, f: &mut impl FnMut(&'w [CoreVal])) {
             each_state(els, f);
         }
         Action::ForEach { body, .. } => each_state(body, f),
+    }
+}
+
+/// The registers every path of `walk` sets before it generates a state
+pub(in crate::pipeline) fn registers_set(walk: &Action) -> BTreeSet<StartupRegister> {
+    set_before_state(walk).unwrap_or_default()
+}
+
+/// The registers each path that generates a state sets first, none where no path does
+fn set_before_state(a: &Action) -> Option<BTreeSet<StartupRegister>> {
+    let both = |a: Option<BTreeSet<_>>, b: Option<BTreeSet<_>>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    match a {
+        Action::Generate(Generated::Complete { .. }) => Some(BTreeSet::new()),
+        Action::Disabled
+        | Action::Raise(_)
+        | Action::Found
+        | Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => None,
+        Action::Do(stmts, rest) => {
+            let mut set = set_before_state(rest)?;
+            set.extend(stmts.iter().filter_map(|s| match s {
+                Stmt::Effect {
+                    effect: Effect::WriteRegister { key, .. },
+                    ..
+                } => Some(key.clone()),
+                Stmt::Effect {
+                    effect: Effect::Print { .. } | Effect::PrintT { .. },
+                    ..
+                }
+                | Stmt::Let { .. }
+                | Stmt::Check { .. }
+                | Stmt::If { .. }
+                | Stmt::Fold { .. }
+                | Stmt::Witness { .. } => None,
+            }));
+            Some(set)
+        }
+        Action::Choose(xs) => xs.iter().map(set_before_state).fold(None, both),
+        Action::If { then, els, .. } => both(set_before_state(then), set_before_state(els)),
+        Action::ForEach { body, .. } => set_before_state(body),
     }
 }
 

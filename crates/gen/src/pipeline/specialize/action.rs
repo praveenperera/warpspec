@@ -1693,7 +1693,14 @@ fn stmts_may_raise(stmts: &[Stmt]) -> bool {
         Stmt::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
         Stmt::Fold { body, .. } => block_may_raise(body),
         Stmt::Witness { .. } => true,
-        Stmt::Let { .. } | Stmt::Effect { .. } => false,
+        Stmt::Let {
+            def: Def::ReadRegister { unset, .. },
+            ..
+        } => unset.is_some(),
+        Stmt::Let {
+            def: Def::Expr(_), ..
+        }
+        | Stmt::Effect { .. } => false,
     })
 }
 

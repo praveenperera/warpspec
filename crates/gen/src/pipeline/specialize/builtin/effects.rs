@@ -113,7 +113,8 @@ impl<'a> Spec<'a> {
 
     /// Declines an effect where the runtime cannot run it as TLC does: in an atom the search
     /// evaluates as often as it likes, inside a run-time loop of Init or Next, whose effects the
-    /// runtime does not number, or in an entry of a function TLC may leave unbuilt
+    /// runtime does not number, or in an entry of a function TLC may leave unbuilt. A run's own
+    /// walk of Init does each effect as it reaches it, in a loop or not
     fn effect_gate(&self, mode: Mode) -> R<()> {
         let why = match self.phase {
             _ if self.raising == Raising::Entry => {
@@ -134,9 +135,10 @@ impl<'a> Spec<'a> {
             {
                 "an effect in the VIEW, a PROPERTY or an ENABLED"
             }
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
-                if self.loops > 0 =>
-            {
+            EffectPhase::Successor if self.loops > 0 => {
+                "an effect inside a loop over a set known only at run time"
+            }
+            EffectPhase::Init | EffectPhase::InitCheck if self.loops > 0 && self.regs.is_some() => {
                 "an effect inside a loop over a set known only at run time"
             }
             EffectPhase::Init
@@ -217,68 +219,31 @@ impl<'a> Spec<'a> {
                 ),
             };
         }
-        // a register Init leaves unset or holding no integer is declined rather than read: TLC
-        // would raise on the first or give a value whose sort the walk cannot know. When no
-        // reachable expression writes any register and startup left it unset, TLC always raises
-        // EvalError if the read is reached
-        if !self.int_registers.contains(&reg) {
-            if !self.facts.effects.reached().writes_registers
-                && !self
-                    .input
-                    .startup
-                    .registers
-                    .iter()
-                    .any(|(key, _)| key == &reg)
-            {
-                return self.fail(
-                    FaultCause::EvalError,
-                    format!("TLCGet({reg:?}) is not set"),
-                    id,
-                );
-            }
-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
-            }));
+        let startup = (self.input.startup.registers.iter()).find(|(key, _)| key == &reg);
+        if startup.is_none() && !self.facts.effects.reached().writes_registers {
+            return self.fail(
+                FaultCause::EvalError,
+                format!("TLCGet({reg:?}) is not set"),
+                id,
+            );
         }
-        if self.effects == EffectGrant::Denied {
-            let why = match self.input.request.target().is_gpu() {
-                true => "a GPU target performs no print, register or random effect",
-                false => "the compilation is granted no effects",
-            };
-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: why.into(),
-            }));
+        self.require_effects()?;
+        // a check of a state reads the registers afresh each time, as TLC does
+        if self.phase != EffectPhase::State {
+            self.effect_gate(mode)?;
         }
-        self.read_gate(&reg, mode)?;
+        // every value the run sets is an integer, as tlc_set declines any other
+        let unset = if self.int_registers.contains(&reg) {
+            None
+        } else if startup.is_some() {
+            let label = format!("TLCGet({reg:?}) of the value startup left, no integer");
+            Some(self.trap(TrapReason::Unsupported, label, id))
+        } else {
+            let label = format!("TLCGet({reg:?}) is not set");
+            Some(self.site(FaultCause::EvalError, label, id))
+        };
         let site = self.b.effect_site(self.phase, self.loops > 0);
-        Ok(self.b.read_register(reg, site))
-    }
-
-    /// Declines a register read where the runtime cannot read as TLC does: inside a loop of
-    /// Init or Next over a set known only at run time, whose reads the runtime does not
-    /// number. A check of a state reads the registers afresh each time, as TLC does, so its
-    /// read needs no number; the lowering declines one in the VIEW
-    fn read_gate(&self, reg: &StartupRegister, mode: Mode) -> R<()> {
-        match self.phase {
-            EffectPhase::State => {
-                // startup can leave a value which the integer runtime cannot represent, even
-                // when Init overwrites it before Next. A missing register is guarded in LIR
-                if self.input.startup.registers.iter().any(|(key, value)| {
-                    key == reg && !matches!(value, Ok(v) if matches!(v.node(), warpspec_value::canon::Node::Int(_)))
-                }) {
-                    return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                        op: None,
-                        why: format!("an invariant reads register {reg:?}, which holds a non-integer at startup"),
-                    }));
-                }
-                Ok(())
-            }
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
-                self.effect_gate(mode)
-            }
-        }
+        Ok(self.b.read_register(reg, site, unset))
     }
 
     pub(super) fn tlc_set(
@@ -312,7 +277,7 @@ impl<'a> Spec<'a> {
             (None, _) if sorts::of(&value) != Sort::Int => {
                 return Err(Halt::from(DeclineReason::UnsupportedEffect {
                     op: None,
-                    why: "TLCSet in Next of a value that is no integer".into(),
+                    why: "TLCSet of a value that is no integer as the run reaches it".into(),
                 }));
             }
             (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, st.mode)?,
