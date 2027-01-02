@@ -9,7 +9,7 @@ GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 2. **Older, in the base as well: `Len({V, 1})`** with a model value `V` exits 75 on `auto` and `interp`, where TLC and v0.4.0 exit 255. `check_diagnostic` takes every unsorted literal for one that fails to sort.
 3. **Audit tests with outdated expectations.** They ask for a stop where a forced backend now gives an answer. The list is under *Audit modules on `95f4d04f6`*.
 
-A fix for 1 and 2 is at the end of this section as a patch. It is **not on the code branch**, as you asked for no new work there. Of 80 formulas, nearly all with `Len`, none is wrong with it. It is not complete: `LET s == V \cup {1} IN Len(s)` still stopped on `auto` (TLC, the base and v0.4.0 give 255; the base makes the same false claim on `jit`), and forced `jit` stops on `Len({V \cup {1}, {2}})`, which the base answers. No test suite has run on it. Your call whether to take it.
+A fix for 1 and 2 is at the end of this section as a patch. It is **not on the code branch**, as you asked for no new work there. Of 100 formulas, nearly all with `Len`, none is wrong with it. It is not complete: `LET s == V \cup {1} IN Len(s)` still stopped on `auto` (TLC, the base and v0.4.0 give 255; the base makes the same false claim on `jit`), and forced `jit` stops on `Len({V \cup {1}, {2}})` and `Len({V \cup {1}, 2})`, which the base answers. No test suite has run on it. Your call whether to take it.
 
 **Commit author.** `0f473d3`, `f63a16a` and `9994c7a` carry the container's default git identity, as I had not set the author. Root took the same tree with the right author, so the branch stays as it is. Commits since then have the right author.
 
