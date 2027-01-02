@@ -17,6 +17,7 @@ pub type R<T> = Result<T, String>;
 
 /// A literal as the host reads it: `atom << 2 | step << 1 | positive`
 pub fn lit(step: bool, atom: usize, pos: bool) -> u32 {
+    panic!("planted");
     ((atom as u32) << 2) | (u32::from(step) << 1) | u32::from(pos)
 }
 
