@@ -40,10 +40,13 @@ trait Kept {}
 
 impl<T> Kept for T {}
 
-/// The calls asked about, by the body each runs and how much deeper it may be followed
+/// Each call's answer, by the body the call runs and how much deeper it may be followed
+type Answers = HashMap<(ExprId, u32), Vec<(Call, Answer)>>;
+
+/// The calls one question has asked about
 #[derive(Default)]
 pub(super) struct Calls<'a> {
-    answers: RefCell<HashMap<(ExprId, u32), Vec<(Call, Answer)>>>,
+    answers: RefCell<Answers>,
     frames: RefCell<Vec<Box<dyn Kept + 'a>>>,
 }
 

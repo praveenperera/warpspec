@@ -217,7 +217,15 @@ impl<'m> Ctx<'m> {
                     | CoreExpr::ReadVar(_)
                     | CoreExpr::MakeSeq(_)
                     | CoreExpr::MakeRecord(_) => {}
-                    _ => return false,
+                    CoreExpr::ReadPrime(_)
+                    | CoreExpr::Unary(..)
+                    | CoreExpr::Binary(..)
+                    | CoreExpr::Select { .. }
+                    | CoreExpr::Set(_)
+                    | CoreExpr::First(_)
+                    | CoreExpr::Except { .. }
+                    | CoreExpr::Insert { .. }
+                    | CoreExpr::Arena { .. } => return false,
                 }
             }
             rest = next;

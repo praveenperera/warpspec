@@ -641,7 +641,7 @@ impl<'a> Spec<'a> {
                 Domain::Set(CoreVal::Static(c)) => {
                     Ok(Stream::Static(self.set_members(&c, id)?.to_vec()))
                 }
-                domain => Ok(Stream::Walked(domain)),
+                domain @ (Domain::Set(_) | Domain::Interval { .. }) => Ok(Stream::Walked(domain)),
             };
         }
         let v = self.value_by(e, env, st, Demand::Assignment)?;

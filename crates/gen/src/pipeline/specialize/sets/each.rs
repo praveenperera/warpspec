@@ -310,7 +310,11 @@ impl<'a> Spec<'a> {
                     let alts = one.map(|x| passing(s, x)).collect::<R<_>>()?;
                     Ok(choose(alts))
                 }
-                part => s.each_kept(part, tests, st, visit),
+                part @ (Stream::Static(_)
+                | Stream::Walked(_)
+                | Stream::Product(_)
+                | Stream::Concat(_)
+                | Stream::Tested(..)) => s.each_kept(part, tests, st, visit),
             })?;
             if matches!(a, Action::Disabled) {
                 continue;
