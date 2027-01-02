@@ -215,6 +215,7 @@ impl<'a> Spec<'a> {
                 let plain = match slot {
                     // a value was read before, by the conjunct that bound the name
                     Bound::Val(_) => true,
+                    Bound::Held(_) => false,
                     Bound::Lazy(scoped) => {
                         self.unprimed(scoped.expr, seen) && self.unprimed_names(&scoped.env, seen)
                     }

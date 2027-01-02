@@ -249,7 +249,7 @@ impl<'a> Spec<'a> {
             let scoped = match &b {
                 Bound::Lazy(arg) => (arg.expr, &arg.env),
                 Bound::Let(def) if def.params.is_empty() => (&def.body, &at),
-                Bound::Let(_) | Bound::Op(_) | Bound::Val(_) => {
+                Bound::Held(_) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_) => {
                     return unsupported(
                         DeclineRule::UnprovenOperation,
                         "an operator used as a value",
@@ -279,6 +279,10 @@ impl<'a> Spec<'a> {
             Bound::Let(def) if def.params.is_empty() => {
                 s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
+            Bound::Held(_) => unsupported(
+                DeclineRule::LazyValue,
+                "a function held unbuilt where TLC needs its value",
+            ),
             Bound::Let(_) | Bound::Op(_) => unsupported(
                 DeclineRule::UnprovenOperation,
                 "an operator used as a value",
@@ -325,10 +329,10 @@ impl<'a> Spec<'a> {
             }
             Some((Bound::Let(def), at)) => self.call(&Callable::Let(def, at), args, env, st, d),
             Some((Bound::Op(c), _)) => self.call(&c, args, env, st, d),
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) if args.is_empty() => {
+            Some((Bound::Held(_) | Bound::Lazy(..) | Bound::Val(_), _)) if args.is_empty() => {
                 self.local(slot, env, st, d)
             }
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) => unsupported(
+            Some((Bound::Held(_) | Bound::Lazy(..) | Bound::Val(_), _)) => unsupported(
                 DeclineRule::UnprovenOperation,
                 "a value applied as an operator",
             ),
@@ -531,7 +535,7 @@ impl<'a> Spec<'a> {
         match lookup(env, slot) {
             Some((Bound::Op(c), _)) => Ok(c),
             Some((Bound::Let(def), at)) => Ok(Callable::Let(def, at)),
-            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => unsupported(
+            Some((Bound::Held(_) | Bound::Val(_) | Bound::Lazy(..), _)) | None => unsupported(
                 DeclineRule::UnprovenOperation,
                 "an operator argument that is no operator",
             ),

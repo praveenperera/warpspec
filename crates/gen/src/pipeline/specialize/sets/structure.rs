@@ -45,6 +45,16 @@ impl<'a> Spec<'a> {
         Ok(CoreVal::Static(dom))
     }
 
+    /// The product of `parts`, each listed
+    pub(in crate::pipeline::specialize) fn listed_product(
+        &mut self,
+        parts: &[SetVal<'a>],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let keys = self.product_keys(parts, id)?;
+        self.op(self.tree.set(keys), id).map(CoreVal::Static)
+    }
+
     /// Bound the rows and columns before materializing any interval
     fn product_keys(&mut self, parts: &[SetVal<'a>], id: Option<ExprId>) -> R<Vec<CanonValue>> {
         enum Factor<'v> {

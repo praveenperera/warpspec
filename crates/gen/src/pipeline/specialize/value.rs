@@ -17,6 +17,7 @@ mod access;
 mod branch;
 mod build;
 mod compare;
+mod held;
 mod names;
 mod quantify;
 mod update;
@@ -38,6 +39,7 @@ use crate::pipeline::types::DeclineReason;
 pub(super) use access::SEQ_ROOM;
 pub(super) use build::{all_static, static_domain, static_domains};
 pub(super) use compare::{comparable, contains_model, mixed};
+pub(super) use held::Held;
 pub(super) use quantify::INIT_LISTED;
 
 /// What a function has at a key

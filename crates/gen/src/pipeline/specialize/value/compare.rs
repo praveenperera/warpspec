@@ -68,7 +68,8 @@ impl<'a> Spec<'a> {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     return self.unfold(|s| s.tuple_parts(&def.body, &at, out));
                 }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {}
+                Some((Bound::Held(_) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
+                }
             }
         }
         out.push((x, env.clone()));

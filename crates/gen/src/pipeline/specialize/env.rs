@@ -15,7 +15,7 @@ use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::entries::Evaluated;
-use super::value::Demand;
+use super::value::{Demand, Held};
 use super::{Mode, Raising, Spec, St};
 
 /// Unique deterministic identifier of a lexical frame within one [`super::Spec`] run
@@ -97,6 +97,8 @@ pub(crate) enum Source<'a> {
 pub(super) enum Bound<'a> {
     /// A value
     Val(Evaluated),
+    /// What an EXCEPT selected of a function TLC holds unbuilt
+    Held(Rc<Held<'a>>),
     /// An argument whose first value evaluation can change a later action walk
     Lazy(LazyArgument<'a>),
     /// An operator argument
@@ -310,7 +312,8 @@ pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
                 Bound::Op(Callable::Lambda(_, lenv)) | Bound::Op(Callable::Let(_, lenv)) => {
                     track_env(ids, lenv);
                 }
-                Bound::Val(_) | Bound::Let(_) | Bound::Op(Callable::Global(_)) => {}
+                Bound::Val(_) | Bound::Held(_) | Bound::Let(_) | Bound::Op(Callable::Global(_)) => {
+                }
             }
         }
         at = frame.next.as_ref();

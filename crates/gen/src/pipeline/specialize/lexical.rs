@@ -48,6 +48,7 @@ impl<'a> Spec<'a> {
                     }
                     Some((Bound::Lazy(a), _)) => self.unfold(|s| s.state_read(a.expr, &a.env))?,
                     Some((Bound::Op(c), _)) => self.call_read(&c, args, env)?,
+                    Some((Bound::Held(_), _)) => StateRead::Visible,
                     // member frames bind values whose domains are visited separately
                     Some((Bound::Val(_), _)) | None => StateRead::None,
                 }

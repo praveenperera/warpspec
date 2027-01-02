@@ -662,7 +662,7 @@ impl<'a> Spec<'a> {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.unfold(|s| s.act(&def.body, &at, k, st))
                 }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
+                Some((Bound::Held(_) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
                     self.guard_value(e, env, k, st)
                 }
             },
@@ -797,7 +797,7 @@ impl<'a> Spec<'a> {
                 self.argument_action(arg, at, slot, k, st)
             }
             Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => unsupported(
+            Some((Bound::Held(_) | Bound::Lazy(..) | Bound::Val(_), _)) | None => unsupported(
                 DeclineRule::UnprovenOperation,
                 "an unresolved local action call",
             ),

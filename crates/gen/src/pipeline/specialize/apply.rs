@@ -15,6 +15,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
+use super::entries::Evaluated;
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
@@ -143,7 +144,7 @@ impl<'a> Spec<'a> {
                     let plan = self.facts.recursion.local(def);
                     self.constructor_at(&def.body, &at, plan, next)
                 }
-                (Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
+                (Bound::Held(_) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
             }?;
             // evaluating the constructor evaluates its domains alone, once for the name, and each
             // application evaluates the body
@@ -189,6 +190,25 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
+        let domains = self.domains(&c, target, st)?;
+        let key = self.key(args, env, st, id)?;
+        let key = if let [arg] = args
+            && (c.recursive || (c.anew && target == FunctionTarget::KeepLazy))
+        {
+            self.bound_key(key, arg, env, st)
+        } else {
+            key.value.into()
+        };
+        self.entry_at(&c, domains, key, st, id)
+    }
+
+    /// The domains of `c` in order, none for a name bound over the set before it
+    pub(super) fn domains(
+        &mut self,
+        c: &Constructor<'a>,
+        target: FunctionTarget,
+        st: &St<'a>,
+    ) -> R<Vec<Option<SetVal<'a>>>> {
         let mut domains = Vec::with_capacity(c.binds.len());
         for b in c.binds {
             // names bound over one set share the bound
@@ -202,14 +222,18 @@ impl<'a> Spec<'a> {
                 domains.push(None);
             }
         }
-        let key = self.key(args, env, st, id)?;
-        let key = if let [arg] = args
-            && (c.recursive || (c.anew && target == FunctionTarget::KeepLazy))
-        {
-            self.bound_key(key, arg, env, st)
-        } else {
-            key.value.into()
-        };
+        Ok(domains)
+    }
+
+    /// The entry of `c`, whose `domains` are evaluated, at `key`
+    pub(super) fn entry_at(
+        &mut self,
+        c: &Constructor<'a>,
+        mut domains: Vec<Option<SetVal<'a>>>,
+        key: Evaluated,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Entry<'a>> {
         let mut last = None;
         let mut inner = c.env.clone();
         if let [b] = c.binds {
@@ -542,7 +566,7 @@ impl<'a> Spec<'a> {
         };
         match slot {
             Bound::Val(v) => Ok(of(self, &v.value)),
-            Bound::Op(_) | Bound::Let(_) => Ok(Argument::Stops),
+            Bound::Held(_) | Bound::Op(_) | Bound::Let(_) => Ok(Argument::Stops),
             Bound::Lazy(scoped) => {
                 match self.trial(|s| s.value(scoped.expr, &scoped.env, st).map(|v| of(s, &v))) {
                     Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Argument::Stops),

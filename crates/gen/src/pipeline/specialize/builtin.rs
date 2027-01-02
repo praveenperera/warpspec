@@ -615,8 +615,14 @@ impl<'a> Spec<'a> {
                 |s| s.function_domain(no, env, st, id),
             );
         }
-        let value = self.value(f, env, st)?;
-        self.domain(value, id)
+        self.unless_held(
+            f,
+            |s| {
+                let value = s.value(f, env, st)?;
+                s.domain(value, id)
+            },
+            |s| s.domain_held(f, env, st, id),
+        )
     }
 
     /// `SetToBag(S)` and `BagToSet(B)`: TLC converts the operand in Java, failing on a value

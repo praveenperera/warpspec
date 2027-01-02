@@ -655,7 +655,9 @@ impl<'a> Spec<'a> {
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.shared_repeats(st, &def.body, &at, next)
                 }
-                Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => Ok(None),
+                Some((Bound::Held(_) | Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
+                    Ok(None)
+                }
             };
         }
         if let ExprKind::Call(op, args) = &e.kind

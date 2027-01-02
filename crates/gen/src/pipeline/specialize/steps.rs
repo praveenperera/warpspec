@@ -183,7 +183,7 @@ fn name<'a>(env: &Env<'a>, slot: LocalSlot) -> Name<'a> {
         }
         Some((Bound::Let(_) | Bound::Op(_), _)) => return Name::Operator,
         // the frames of an entry no key was given hold no values
-        Some((Bound::Val(_), _)) | None => {}
+        Some((Bound::Held(_) | Bound::Val(_), _)) | None => {}
     }
     let frame = (0..slot.depth).try_fold(env, |at, _| at.as_ref().map(|frame| &frame.next));
     match frame.and_then(Option::as_ref).map(|frame| &frame.from) {
@@ -406,7 +406,7 @@ impl<'a> Paths<'_, 'a> {
                         &scoped.env,
                     ),
                     Some((Bound::Val(_), _)) => true,
-                    Some((Bound::Op(_), _)) | None => false,
+                    Some((Bound::Held(_) | Bound::Op(_), _)) | None => false,
                 };
             }
             Ok(Application::Walk) => {}

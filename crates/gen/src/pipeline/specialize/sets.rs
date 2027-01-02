@@ -106,7 +106,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
             (Bound::Let(def), at) => {
                 (def.params.is_empty() && !def.recursive).then_some((&def.body, at))
             }
-            (Bound::Op(_) | Bound::Val(_), _) => None,
+            (Bound::Held(_) | Bound::Op(_) | Bound::Val(_), _) => None,
         }
     }
 
@@ -121,14 +121,16 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
             Some((Bound::Let(def), at)) => Local::Let(def, at),
             Some((Bound::Op(Callable::Global(op)), _)) => Local::Global(op),
             Some((Bound::Op(Callable::Let(def, at)), _)) => Local::Let(def, at),
-            Some((Bound::Op(Callable::Lambda(..)) | Bound::Val(_), _)) | None => Local::Value,
+            Some((Bound::Op(Callable::Lambda(..)) | Bound::Held(_) | Bound::Val(_), _)) | None => {
+                Local::Value
+            }
         }
     }
 
     fn func_kind(&self, slot: LocalSlot) -> Option<FuncKind> {
         match lookup(self, slot)? {
             (Bound::Val(v), _) => (v.func != FuncKind::Unknown).then_some(v.func),
-            (Bound::Lazy(_) | Bound::Let(_) | Bound::Op(_), _) => None,
+            (Bound::Held(_) | Bound::Lazy(_) | Bound::Let(_) | Bound::Op(_), _) => None,
         }
     }
 
@@ -151,7 +153,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         };
         let held = match frame.slots.get(slot.idx as usize) {
             Some(Bound::Val(v)) => Some(sorts::of(&v.value)),
-            Some(Bound::Lazy(_) | Bound::Op(_) | Bound::Let(_)) | None => None,
+            Some(Bound::Held(_) | Bound::Lazy(_) | Bound::Op(_) | Bound::Let(_)) | None => None,
         };
         match (&frame.from, held) {
             // even a set-free value selected by EXCEPT can have a form-sensitive domain

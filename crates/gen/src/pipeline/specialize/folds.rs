@@ -62,7 +62,7 @@ impl Captured {
                 passed.push(arg);
                 return Some(held);
             }
-            (Bound::Let(_) | Bound::Op(_), _) => return None,
+            (Bound::Held(_) | Bound::Let(_) | Bound::Op(_), _) => return None,
         };
         if is_scalar(&v.value) {
             return Some(Self::Scalar(v.value));

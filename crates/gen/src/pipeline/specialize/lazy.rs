@@ -78,6 +78,11 @@ impl<'a> Spec<'a> {
     ) -> EffectSummary {
         match bound {
             Bound::Val(_) => EffectSummary::default(),
+            // its entries run where they are applied
+            Bound::Held(_) => EffectSummary {
+                unknown_call: true,
+                ..EffectSummary::default()
+            },
             Bound::Lazy(arg) => self.effects_from(arg.expr, 0, &arg.env, seen),
             Bound::Let(def) => {
                 self.effects_from(&def.body, u32::from(!def.params.is_empty()), at, seen)

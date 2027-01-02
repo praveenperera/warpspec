@@ -82,7 +82,11 @@ impl<'a> Spec<'a> {
                 self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
             }
             None => {
-                let applied = self.applied(f, args, env, st, id)?;
+                let applied = self.unless_held(
+                    f,
+                    |s| s.applied(f, args, env, st, id),
+                    |s| s.applied_held(f, args, env, st, id),
+                )?;
                 self.demanded(applied.into(), d, id)
             }
         }
