@@ -15,6 +15,9 @@
 //! Every answer below is TLC 2026.11.28's (`tools/tla2tools.jar`, `-workers 1 -fp 0`); a refusal
 //! stands where TLC's answer depends on its fingerprint order
 
+#[path = "liveness_schedule/joined_parts.rs"]
+mod joined_parts;
+
 use serde_json::Value;
 
 use crate::harness::AUTO_COLD;
