@@ -1,0 +1,13 @@
+error[E0451]: fields `program`, `meta`, `pruned` and `tables` of struct `Admitted` are private
+ --> tests/compile_fail/forged.rs:6:9
+  |
+5 |     Admitted {
+  |     -------- in this type
+6 |         program: meta,
+  |         ^^^^^^^ private field
+7 |         meta,
+  |         ^^^^ private field
+8 |         pruned: None,
+  |         ^^^^^^ private field
+9 |         tables: (),
+  |         ^^^^^^ private field

@@ -212,13 +212,29 @@ fn repeated_lazy_operands_are_bounded_before_lowering() {
             let mut buf = StateBuf::new(1);
             assert_eq!(jit.successors(&[0], &mut buf), 1);
             assert_eq!(buf.states().collect::<Vec<_>>(), [&[0]]);
-            // an operand written twice is walked twice, which the shared limit ends
-            let mut body = String::from("Init == x = 0\nA0 == x\n");
+            // a definition written twice has one value, which is walked once
+            let mut body = String::from("Init == x = 1\nA0 == x\n");
             for j in 1..=20 {
                 let prev = j - 1;
-                writeln!(body, "A{j} == (A{prev} + A{prev}) % 2").unwrap();
+                writeln!(body, "A{j} == (A{prev} + A{prev} + 1) % 4").unwrap();
             }
             let snap = frozen(&format!("{body}Next == x' = A20"), "");
+            let input = snap.compiler_input(VERDICT).unwrap();
+            let package = compile(&input, CompileOptions::default()).unwrap();
+            let jit = CompiledModel::compile(package.lir().unwrap()).unwrap();
+            let mut buf = StateBuf::new(1);
+            assert_eq!(
+                jit.successors(&package.lir().unwrap().meta.init, &mut buf),
+                1
+            );
+            assert_eq!(buf.states().collect::<Vec<_>>(), [&[3]]);
+            // a call with other arguments has a value of its own, which the shared limit ends
+            let mut body = String::from("Init == x = 0\nA0(k) == x + k\n");
+            for j in 1..=20 {
+                let prev = j - 1;
+                writeln!(body, "A{j}(k) == (A{prev}(k) + A{prev}(k + 1)) % 2").unwrap();
+            }
+            let snap = frozen(&format!("{body}Next == x' = A20(0)"), "");
             let input = snap.compiler_input(VERDICT).unwrap();
             assert!(matches!(
                 compile(&input, CompileOptions::default()),

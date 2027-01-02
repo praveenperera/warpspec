@@ -5,11 +5,10 @@ use std::collections::BTreeMap;
 
 use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
-use super::{Kind, MAX_UNIVERSE, Universes};
+use super::{Kind, Universes};
 use crate::pipeline::core_ir::Sort;
 use crate::pipeline::schema::{Stored, StoredForm};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::INT_SET;
 
 /// Sound abstract value bounds used to size temporary sequence capacities and element ranges
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,13 +116,13 @@ impl ValInfo {
                     })
                     .collect(),
             ),
-            (Sort::Set(elem), Node::Set(xs)) => {
+            (Sort::Set(elem), Node::Set(xs) | Node::Unsorted(xs)) => {
                 let joined = xs.iter().fold(Self::Bottom, |acc, x| {
                     acc.join(&Self::from_const_as(elem, x))
                 });
                 Self::Set(Box::new(joined))
             }
-            (_, Node::Set(xs)) => {
+            (_, Node::Set(xs) | Node::Unsorted(xs)) => {
                 let joined = xs.iter().fold(Self::Bottom, |acc, x| {
                     acc.join(&Self::from_const_as(&sorts::of_value(x), x))
                 });
@@ -234,18 +233,20 @@ impl ValInfo {
         }
     }
 
-    /// Enumerate a bounded superset. Every runtime insertion still checks its position.
+    /// Enumerate a superset of at most `most`. Every runtime insertion still checks its position.
     pub(super) fn finite(
         &self,
         sort: &Sort,
         u: &Universes,
         tree: &Tree,
+        most: usize,
     ) -> Option<Vec<CanonValue>> {
         fn product(
             columns: &[Vec<CanonValue>],
+            most: usize,
         ) -> Option<impl Iterator<Item = Vec<CanonValue>> + '_> {
             let factors = columns.iter().map(Vec::as_slice).collect();
-            ops::product_rows(factors, INT_SET, "a temporary set universe").ok()
+            ops::product_rows(factors, most, "a temporary set universe").ok()
         }
         match (sort, self) {
             (_, Self::Bottom) => Some(Vec::new()),
@@ -253,28 +254,32 @@ impl ValInfo {
             (Sort::Int, Self::Int { min, max }) => {
                 let lo = i32::try_from(*min).ok()?;
                 let hi = i32::try_from(*max).ok()?;
-                (lo <= hi && hi.abs_diff(lo) < INT_SET as u32)
+                (lo <= hi && hi.abs_diff(lo) < most as u32)
                     .then(|| (lo..=hi).map(|i| tree.int(i)).collect())
             }
             (Sort::Model | Sort::Str, Self::Atom(Some(values))) => Some(values.clone()),
             (Sort::Model | Sort::Str, _) => {
                 let values = u.values(Kind::of(sort)?);
-                (values.len() <= INT_SET).then(|| values.to_vec())
+                (values.len() <= most).then(|| values.to_vec())
             }
             (Sort::Seq(t), Self::Tuple(xs)) => {
                 let columns = xs
                     .iter()
-                    .map(|x| x.finite(t, u, tree))
+                    .map(|x| x.finite(t, u, tree, most))
                     .collect::<Option<Vec<_>>>()?;
-                product(&columns)?.map(|row| tree.seq(row).ok()).collect()
+                product(&columns, most)?
+                    .map(|row| tree.seq(row).ok())
+                    .collect()
             }
             (Sort::Tuple(ts), Self::Tuple(xs)) if ts.len() == xs.len() => {
                 let columns = ts
                     .iter()
                     .zip(xs)
-                    .map(|(t, x)| x.finite(t, u, tree))
+                    .map(|(t, x)| x.finite(t, u, tree, most))
                     .collect::<Option<Vec<_>>>()?;
-                product(&columns)?.map(|row| tree.seq(row).ok()).collect()
+                product(&columns, most)?
+                    .map(|row| tree.seq(row).ok())
+                    .collect()
             }
             (Sort::Record(fs), Self::Record(xs)) => {
                 let names = fs
@@ -283,17 +288,17 @@ impl ValInfo {
                     .collect::<Option<Vec<_>>>()?;
                 let columns = fs
                     .iter()
-                    .map(|(n, t)| xs.get(n)?.finite(t, u, tree))
+                    .map(|(n, t)| xs.get(n)?.finite(t, u, tree, most))
                     .collect::<Option<Vec<_>>>()?;
-                product(&columns)?
+                product(&columns, most)?
                     .map(|row| tree.record(names.iter().cloned().zip(row).collect()).ok())
                     .collect()
             }
             (Sort::Variants(rows), Self::Record(_)) => {
                 let mut values = Vec::new();
                 for row in rows {
-                    values.extend(self.finite(&Sort::Record(row.clone()), u, tree)?);
-                    if values.len() > INT_SET {
+                    values.extend(self.finite(&Sort::Record(row.clone()), u, tree, most)?);
+                    if values.len() > most {
                         return None;
                     }
                 }
@@ -305,13 +310,13 @@ impl ValInfo {
                     max_len: Some(n),
                     elem,
                 },
-            ) if (*n as usize) < INT_SET => {
-                let elems = elem.finite(t, u, tree)?;
+            ) if (*n as usize) < most => {
+                let elems = elem.finite(t, u, tree, most)?;
                 let mut values = Vec::new();
                 for len in 0..=*n as usize {
                     let rows = ops::product_rows(
                         vec![elems.as_slice(); len],
-                        INT_SET - values.len(),
+                        most - values.len(),
                         "a temporary sequence universe",
                     )
                     .ok()?;
@@ -322,8 +327,8 @@ impl ValInfo {
                 Some(values)
             }
             (Sort::Set(t), Self::Set(elem)) => {
-                let members = elem.finite(t, u, tree)?;
-                if members.len() > INT_SET.ilog2() as usize {
+                let members = elem.finite(t, u, tree, most)?;
+                if members.len() > most.ilog2() as usize {
                     return None;
                 }
                 let base = tree.set(members).ok()?;
@@ -335,14 +340,11 @@ impl ValInfo {
             }
             (Sort::Function { dom, range }, Self::Fun(info)) => {
                 let keys = u.keys(u.keys_of(dom)?);
-                if keys.len() > MAX_UNIVERSE {
-                    return None;
-                }
                 let mut cells = vec![None];
-                cells.extend(info.finite(range, u, tree)?.into_iter().map(Some));
+                cells.extend(info.finite(range, u, tree, most)?.into_iter().map(Some));
                 let rows = ops::product_rows(
                     vec![cells.as_slice(); keys.len()],
-                    INT_SET,
+                    most,
                     "a temporary function universe",
                 )
                 .ok()?;

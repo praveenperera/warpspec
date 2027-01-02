@@ -1,13 +1,19 @@
 //! SplitMix64 streams shared by the interpreter and compiled walks
 
 fn mix(z: u64) -> u64 {
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let z = (z ^ (z >> 30)).wrapping_mul(MIX_1);
+    let z = (z ^ (z >> 27)).wrapping_mul(MIX_2);
     z ^ (z >> 31)
 }
 
 /// SplitMix64's increment, which every device's generator also steps by
 pub const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// SplitMix64's first multiplier
+pub const MIX_1: u64 = 0xBF58_476D_1CE4_E5B9;
+
+/// SplitMix64's second multiplier
+pub const MIX_2: u64 = 0x94D0_49BB_1331_11EB;
 
 /// What separates the retries' seed from the kept-state stream's
 pub const RETRY_SEED: u64 = 0xA5A5_5A5A_5A5A_5A5A;

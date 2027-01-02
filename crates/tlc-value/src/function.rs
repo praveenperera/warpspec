@@ -174,6 +174,15 @@ fn tlc_normalize(
     Ok(())
 }
 
+/// `FcnRcdValue.sort` of keys that are in order, for the errors its comparisons raise
+pub(crate) fn sort_sorted<T>(entries: &[(Value, T)], b: Budget<'_>) -> R<()> {
+    let mut slots: Vec<usize> = (0..entries.len()).collect();
+    tlc_normalize(&mut slots, |i, j| {
+        b.tick()?;
+        cmp(&entries[i].0, &entries[j].0, b)
+    })
+}
+
 pub(crate) fn prepare_insertion<T: Clone>(
     entries: Vec<(Value, T)>,
     b: Budget<'_>,

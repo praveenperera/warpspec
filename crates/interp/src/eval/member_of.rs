@@ -224,7 +224,7 @@ impl<'p> Machine<'p> {
                 if !value::is_reducible(&a) {
                     return Ok(Held::Minus(source, a, b));
                 }
-                let from = self.receiver(ea, &a, env, cx);
+                let from = self.operand(ea, &a, env, cx);
                 self.builtin_set_minus_vals(a, b, from).map(built)
             }
             (BuiltinId::Intersect, [ea, eb]) => {
@@ -232,11 +232,8 @@ impl<'p> Machine<'p> {
                 if !value::is_reducible(&a) && !value::is_reducible(&b) {
                     return Ok(Held::Cap(source, a, b));
                 }
-                let sources = [
-                    self.receiver(ea, &a, env, cx),
-                    self.receiver(eb, &b, env, cx),
-                ];
-                self.builtin_intersect_vals(a, b, sources).map(built)
+                let built_from = [self.operand(ea, &a, env, cx), self.operand(eb, &b, env, cx)];
+                self.builtin_intersect_vals(a, b, built_from).map(built)
             }
             (BuiltinId::BigUnion, [s]) => self.big_union(s, env, cx).map(built),
             _ => Err(Fault::Internal("a set operation's operand count".into())),

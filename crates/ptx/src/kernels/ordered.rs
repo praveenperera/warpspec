@@ -1,6 +1,9 @@
 //! The search under SYMMETRY or VIEW, which keeps the state one worker would reach first:
 //! `ws_seed` in Init's order, `ws_expand_sym` and `ws_sym_commit`
 
+use warpspec_abi::SATURATED;
+use warpspec_abi::kernel::cuda::{FLAG_CSET, FLAG_DEADLOCK, FLAG_DEFER_INV, ST_ERR};
+
 use crate::isa::{Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op2, Reg, Space, Src};
 use crate::kernels::cset::cset_has;
 use crate::kernels::frame::{
@@ -8,11 +11,11 @@ use crate::kernels::frame::{
     store_state, stride_loop, tid, update,
 };
 use crate::kernels::key::Key;
-use crate::kernels::model::{invariant_code, state_val};
+use crate::kernels::model::invariant_code;
 use crate::kernels::table::{contains, insert, publish_full};
 use crate::kernels::tally::Failures;
-use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels, abi};
-use crate::lower::{DataSet, PrunedCodes, R, Sink, Val, translate};
+use crate::kernels::{ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, Kernels};
+use crate::lower::{DataSet, PrunedCodes, R, Sink};
 
 /// Sink for deterministic SYMMETRY/VIEW span expansion (`ws_expand_sym`): probes the read-only
 /// visited set (FpTable or CSet) and writes non-visited candidates with `(parent << 32) | ord`
@@ -45,8 +48,8 @@ impl Sink for SymSink {
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
         let w = state.len() as u64;
         update(b, Op2::Add, It::U64, self.gen_in, 1);
-        let key = Key::of(b, &state);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
+        let key = Key::of(b, &state, missing);
         let emit_cand = b.label();
         let no_probe = b.setp(Cmp::Eq, It::U64, self.cap_or_nb, 0);
         b.branch(no_probe, true, emit_cand);
@@ -61,7 +64,7 @@ impl Sink for SymSink {
         b.place(emit_cand);
         let my_ord = b.copy(self.ord);
         let inc = b.op2(Op2::Add, It::U32, self.ord, 1);
-        let sat = b.setp(Cmp::Lt, It::U32, self.ord, 0xffff_ffffu64);
+        let sat = b.setp(Cmp::Lt, It::U32, self.ord, u64::from(SATURATED));
         b.push(Inst::Selp {
             t: It::U32,
             d: self.ord,
@@ -92,6 +95,9 @@ impl Sink for SymSink {
         b.goto(done);
         b.place(over);
         self.fail.add(b, ERR_FRONTIER_FULL);
+        b.goto(done);
+        b.place(missing);
+        self.fail.add(b, ERR_ENCODING);
         b.place(done);
     }
 
@@ -152,9 +158,9 @@ impl Kernels<'_, '_> {
         mov(&mut b, visited, vg);
         b.place(got_vis);
 
-        let dl = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEADLOCK);
+        let dl = b.op2(Op2::And, It::U64, flags, FLAG_DEADLOCK);
         let check = b.setp(Cmp::Ne, It::U64, dl, 0);
-        let cs = b.op2(Op2::And, It::U64, flags, abi::FLAG_CSET);
+        let cs = b.op2(Op2::And, It::U64, flags, FLAG_CSET);
         let use_cset = b.setp(Cmp::Ne, It::U64, cs, 0);
         let sink = SymSink {
             visited,
@@ -178,18 +184,7 @@ impl Kernels<'_, '_> {
         let src_idx = b.op2(Op2::Add, It::U64, base_in, i);
         let a = entry_addr(&mut b, cur, src_idx, self.w);
         let s = load_state(&mut b, a, self.w);
-        let f = self.cx.func("successors")?;
-        let count = translate(
-            self.cx,
-            data,
-            &mut b,
-            f,
-            vec![state_val(&s)],
-            Some(&sink as &dyn Sink),
-        )?;
-        let Val::S(count) = count else {
-            return Err("successors returns no count".into());
-        };
+        let count = self.successors(data, &mut b, &s, &sink)?;
         sink.fail.deadlock(&mut b, count, check);
         next_index(&mut b, i, top);
         b.place(done);
@@ -226,8 +221,8 @@ impl Kernels<'_, '_> {
         mov(&mut b, table, tg);
         b.place(got_tab);
 
-        let err_word = b.op2(Op2::Add, It::U64, stats, 24);
-        let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEFER_INV);
+        let err_word = b.op2(Op2::Add, It::U64, stats, ST_ERR.offset());
+        let d = b.op2(Op2::And, It::U64, flags, FLAG_DEFER_INV);
         let defer = b.setp(Cmp::Ne, It::U64, d, 0);
         let added = b.imm(Class::B64, 0);
         let fail = Failures::new(&mut b);

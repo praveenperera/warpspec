@@ -4,13 +4,15 @@ use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
     name_symmetry, take_over,
 };
-use super::warm::keep::{Candidate, Cold, Searched};
+use super::warm::keep::{Candidate, Cold, Searched as Kept};
+use super::widen::{Compiled, MadeFor, Outgrown, Widening};
 use super::{
     CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
-    InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, tier0,
+    InvariantOverflow, REPLAYS_REGISTERS, Ran, Run, Source, TraceWalks, TrapStage, before_decode,
+    invariant_overflow, prepare, prepare_cached_jit, replays_registers, run, startup_registers,
+    stats_at, tier0,
 };
-use crate::cache::{InputKey, WarmLookup, key::Key};
+use crate::cache::{WarmLookup, key::Key};
 use crate::{
     report,
     request::Cpu,
@@ -19,24 +21,38 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
-use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
+use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };
-use warpspec_lir::ir::InitReplay;
 
 type Outcome = Result<report::Completion, Stop>;
+
+/// What came of one compiled search
+enum Searched<'a, 'run> {
+    /// The check's result
+    Done(report::Completion),
+    /// A value outgrew its layout, and this model of a wider one searches from the start
+    Again(Box<Again<'a, 'run>>),
+}
+
+struct Again<'a, 'run> {
+    attempt: Attempt<'a, 'run>,
+    compiled: Compiled<'a>,
+}
+
+type Launched<'a, 'run> = Result<Searched<'a, 'run>, Stop>;
 
 struct Attempt<'a, 'run> {
     ready: ReadyRun<'run, LiveEffects>,
     plan: &'a DispatchPlan<'a>,
     policy: Policy,
-    opts: CompileOptions,
+    layout: Widening,
     engines: Engines<'a>,
     output: &'a mut report::Output,
 }
@@ -80,11 +96,13 @@ pub(super) fn execute<'a>(
         return interpret(ready, may, Some(why), output);
     }
 
+    let fixed = (plan.options.storage.checkpoint.active())
+        .then_some("a checkpoint keeps the layout its states are saved in");
     Attempt {
+        layout: Widening::new(opts, fixed),
         ready,
         plan,
         policy,
-        opts,
         engines,
         output,
     }
@@ -131,7 +149,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
 
     fn generate(mut self, snap: &Arc<StartupSnapshot>, input: &CompilerInput<'_>) -> Outcome {
         let engine = self.engine();
-        let opts = self.opts;
+        let opts = self.layout.options();
         let compilation = engine.compilation(opts);
         let cache_key = match std::mem::replace(&mut self.engines.cpu_key, CacheKey::Uncomputed) {
             CacheKey::Computed(key) => key,
@@ -143,7 +161,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
             WarmLookup::Hit(warm) => {
                 tier0.give_up_for_warm_cache();
                 output.generated_cached(&warm.model);
-                return self.launch(snap, input, cache_key, Source::Cached(warm));
+                let source = Source::Cached(warm);
+                return self.search(snap, input, Compiled { cache_key, source });
             }
             WarmLookup::Miss
                 if matches!(engine, Engine::Jit)
@@ -199,7 +218,46 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if package.lir().is_none() {
             return Err(Stop::Fault("probe in verdict search".into()));
         }
-        self.launch(snap, input, cache_key, Source::Generated(Box::new(package)))
+        let source = Source::Generated(Box::new(package));
+        self.search(snap, input, Compiled { cache_key, source })
+    }
+
+    /// Searches with `compiled`, then with each wider layout its values need. A search given up
+    /// is dropped with all it holds before the next one starts
+    fn search(
+        self,
+        snap: &Arc<StartupSnapshot>,
+        input: &CompilerInput<'_>,
+        compiled: Compiled<'a>,
+    ) -> Outcome {
+        let mut next = Again {
+            attempt: self,
+            compiled,
+        };
+        loop {
+            match next.attempt.launch(snap, input, next.compiled)? {
+                Searched::Done(completion) => return Ok(completion),
+                Searched::Again(again) => next = *again,
+            }
+        }
+    }
+
+    /// The model of a wider layout for the value that `outgrown` the one of `model`, none where
+    /// the stop stands
+    fn wider(
+        &mut self,
+        outgrown: Outgrown,
+        model: &ExecModel,
+        input: &CompilerInput<'_>,
+    ) -> Result<Option<Compiled<'a>>, Stop> {
+        let made_for = MadeFor {
+            engine: self.engine(),
+            cache: self.engines.cache,
+            ready: &self.ready,
+            input,
+        };
+        self.layout
+            .search_again(outgrown, model, &made_for, self.output)
     }
 
     fn declined(self, reason: &DeclineReason) -> Outcome {
@@ -236,15 +294,15 @@ impl<'a, 'run> Attempt<'a, 'run> {
         self,
         snap: &Arc<StartupSnapshot>,
         input: &CompilerInput<'_>,
-        cache_key: Option<InputKey<'_>>,
-        source: Source,
-    ) -> Outcome {
+        Compiled { cache_key, source }: Compiled<'a>,
+    ) -> Launched<'a, 'run> {
         let engine = self.engine();
         if source.has_view() && self.ready.prove_unused::<interp::SeenStates>().is_none() {
-            return self.decline(Fallback::new(
+            let why = Fallback::new(
                 FallbackKind::Declined(Decline::ViewMembership),
                 "a finalizer that queries VIEW membership".into(),
-            ));
+            );
+            return self.decline(why).map(Searched::Done);
         }
         let bound = self
             .ready
@@ -273,14 +331,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     warm.code,
                     &request,
                     snap,
-                    engine.compilation(self.opts),
+                    engine.compilation(self.layout.options()),
                 );
                 let prepared = match prepared {
                     Ok(p) => p,
-                    Err(e) => return self.runner_stop(e),
+                    Err(e) => return self.runner_stop(e).map(Searched::Done),
                 };
                 if let Some(settled) = tier0.before_search(output) {
-                    return settled;
+                    return settled.map(Searched::Done);
                 }
                 (
                     ExecModel::Cached(Box::new(warm.model)),
@@ -296,7 +354,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 if warm.is_some() {
                     tier0.give_up_for_warm_cache();
                 } else if let Some(settled) = tier0.cold(output) {
-                    return settled;
+                    return settled.map(Searched::Done);
                 }
                 let prepared = match prepare(
                     engine,
@@ -308,10 +366,10 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     output,
                 ) {
                     Ok(p) => p,
-                    Err(e) => return self.runner_stop(e),
+                    Err(e) => return self.runner_stop(e).map(Searched::Done),
                 };
                 if let Some(settled) = tier0.before_search(output) {
-                    return settled;
+                    return settled.map(Searched::Done);
                 }
                 let ran = run(prepared, &storage, cache, keyed.as_ref(), output);
                 drop(keyed);
@@ -320,7 +378,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         };
         let Ran { exit, traces } = match ran {
             Ok(ran) => ran,
-            Err(e) => return self.runner_stop(e),
+            Err(e) => return self.runner_stop(e).map(Searched::Done),
         };
         self.accept(
             Search {
@@ -336,11 +394,11 @@ impl<'a, 'run> Attempt<'a, 'run> {
         )
     }
 
-    fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
+    fn accept(mut self, mut search: Search<'run, '_>, mut exit: HostExit) -> Launched<'a, 'run> {
         if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return match exit.checkpoint() {
                 Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
+                    Ok(Searched::Done(report::Completion::Paused(saved.clone())))
                 }
                 Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
             };
@@ -348,16 +406,29 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let arena = exit.take_arena();
         let claim = exit.claim();
         if let SearchExit::Stopped(stop) = claim.outcome() {
-            return self.stopped(search, claim, &stop.reason, arena.as_deref());
+            if let Some(outgrown) = Outgrown::of(&stop.reason)
+                && let Some(compiled) = self.wider(outgrown, &search.model, search.input)?
+            {
+                let attempt = self;
+                return Ok(Searched::Again(Box::new(Again { attempt, compiled })));
+            }
+            return (self.stopped(search, claim, &stop.reason, arena.as_deref()))
+                .map(Searched::Done);
         }
         search
             .model
             .install_arena(arena.as_deref())
             .map_err(Stop::Fault)?;
         if let Some(overflow) = invariant_overflow(claim, &search.model)? {
-            return self.overflow(search, claim, overflow, arena.as_deref());
+            if let Some(outgrown) = Outgrown::in_invariant(overflow.reason)
+                && let Some(compiled) = self.wider(outgrown, &search.model, search.input)?
+            {
+                let attempt = self;
+                return Ok(Searched::Again(Box::new(Again { attempt, compiled })));
+            }
+            return (self.overflow(search, claim, overflow, arena.as_deref())).map(Searched::Done);
         }
-        self.verify(search, exit)
+        self.verify(search, exit).map(Searched::Done)
     }
 
     fn stopped(
@@ -438,7 +509,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 super::test_support::record(&super::test_support::current_counter());
                 let mut package = self
                     .engine()
-                    .compilation(self.opts)
+                    .compilation(self.layout.options())
                     .compile(search.input)
                     .map_err(|e| Stop::Fault(format!("compile model for overflow trace: {e:?}")))?;
                 package.install_arena(arena).map_err(Stop::Fault)?;
@@ -463,26 +534,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
             return self.decline(why);
         }
-        let registers = match (registers, ready.prove_unused()) {
-            (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
-            (Registers::Unchanged {}, None) => {
-                // the search runs with no effects, so the registers are startup's
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .iter()
-                    .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    let why = Fallback::new(
-                        FallbackKind::Unsupported,
-                        "noncanonical startup register".into(),
-                    );
-                    return self.decline(why);
-                };
-                CompiledRegisters::Supplied(entries)
-            }
-            (other, _) => {
+        let registers = match registers {
+            Registers::Unchanged {} => match startup_registers(ready, input) {
+                Ok(registers) => registers,
+                Err(why) => {
+                    return self.decline(Fallback::new(FallbackKind::Unsupported, why.into()));
+                }
+            },
+            other => {
                 return Err(Stop::Fault(format!(
                     "the {} runner changed registers it may not: {other:?}",
                     engine.name()
@@ -509,35 +568,38 @@ impl<'a, 'run> Attempt<'a, 'run> {
         // a pass supplies totals directly. verification of a witness repeats Init
         // with effects deferred, so it cannot read even a register fixed at startup.
         // bind first so malformed claims never turn into interpreter retries
-        let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
-            && !matches!(
-                claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
-                    | SearchExit::Dfid(DfidExit::Finished { .. })
-            );
+        let needs_registers = replays_registers(exec_model.init_replay(), claim.outcome());
         let cold = Cold {
             ready,
             input,
             request: &search.request,
             model: exec_model,
             image: search.warm_code_key.as_ref(),
-            searched: Searched::Bfs {
+            searched: Kept::Bfs {
                 plan: self.plan.options,
                 traces: search.traces,
             },
         };
-        let warm = Candidate::of(&cold, &claim, self.output);
+        // a warm run answers for the options asked for, and could not say that the check widened
+        let warm = (!self.layout.has_widened())
+            .then(|| Candidate::of(&cold, &claim, self.output))
+            .flatten();
         let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
         if needs_registers {
             return self.decline(Fallback::new(
                 FallbackKind::Unsupported,
-                "verifying this witness requires a TLC register read in Init".into(),
+                REPLAYS_REGISTERS.into(),
             ));
         }
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;
         if let (Some(warm), Some(store)) = (warm, self.engines.cache) {
-            warm.keep(&finished, self.engines.effects, store, self.opts);
+            warm.keep(
+                &finished,
+                self.engines.effects,
+                store,
+                self.layout.options(),
+            );
         }
         Ok(report::Completion::searched(finished, evidence))
     }

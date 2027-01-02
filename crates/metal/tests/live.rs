@@ -2,6 +2,7 @@
 //! `warpspec_lir::lower_module`, against the CPU pass's verdicts (host/src/liveness.rs)
 #![cfg(target_os = "macos")]
 
+use warpspec_lir::admission::Admitted;
 use warpspec_metal::Liveness;
 use warpspec_metal::bfs::{self, Options};
 use warpspec_metal::live::{self, Verdict};
@@ -18,14 +19,19 @@ fn check(name: &str) -> live::Outcome {
         "{name}: {:?}",
         model.meta().liveness
     );
-    let pre = bfs::run(&model, &Options::fixed(18, 1 << 16)).expect("the safety search");
+    let pre = bfs::run(
+        Admitted::check(&model).unwrap(),
+        &Options::fixed(18, 1 << 16),
+    )
+    .expect("the safety search");
     let opts = live::Options {
         slots_log2: pre.slots_log2,
         states: pre.totals.distinct,
         edges: pre.totals.gen_in - model.init_states() as u64,
         group: warpspec_metal::DEFAULT_GROUP,
     };
-    let out = live::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let out = live::run(Admitted::check(&model).unwrap(), &opts)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!("{name}: {:?} {:?}", out.totals, out.verdict);
     // a run that reached the checks recorded what the safety search counted
     assert_eq!(

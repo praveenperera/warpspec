@@ -28,6 +28,11 @@ pub(super) struct Tree {
 
 impl Tree {
     pub fn at(root: &Path, commit: &str) -> Result<Self> {
+        Self::of_paths(root, commit, &["*.rs", "*Cargo.toml"])
+    }
+
+    /// The files of `commit` that `paths` match
+    pub fn of_paths(root: &Path, commit: &str, paths: &[&str]) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let tar = dir.path().join("tree.tar");
         let run = |cmd: &mut Command| -> Result<()> {
@@ -43,7 +48,8 @@ impl Tree {
             .current_dir(root)
             .args(["archive", "--format=tar", "-o"])
             .arg(&tar)
-            .args([commit, "--", "*.rs", "*Cargo.toml"]))?;
+            .args([commit, "--"])
+            .args(paths))?;
         run(Command::new("tar")
             .current_dir(dir.path())
             .arg("xf")
@@ -85,6 +91,35 @@ impl Tree {
     pub(super) fn root(&self) -> Result<PathBuf> {
         Ok(self.dir.path().canonicalize()?)
     }
+
+    /// Each file by its path in the repository, its text read as far as it is UTF-8
+    pub fn texts(&self) -> Result<Vec<(String, String)>> {
+        let root = self.root()?;
+        let read = |path: PathBuf| {
+            let text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+            let name = path.strip_prefix(&root)?.display().to_string();
+            Ok((name, text))
+        };
+        files(&root)?.into_iter().map(read).collect()
+    }
+}
+
+/// Every file below `root`
+fn files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                open.push(entry.path());
+            } else if kind.is_file() {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A test's place: `package/target::module::name`, or `file::module::name` for one read from a
@@ -439,16 +474,10 @@ struct Sources {
 impl Sources {
     fn read(root: &Path) -> Result<Self> {
         let mut texts = BTreeMap::new();
-        let mut open = vec![root.to_path_buf()];
-        while let Some(dir) = open.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    open.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = fs::read_to_string(&path)?;
-                    texts.insert(path, text);
-                }
+        for path in files(root)? {
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = fs::read_to_string(&path)?;
+                texts.insert(path, text);
             }
         }
         Ok(Self::of(texts))

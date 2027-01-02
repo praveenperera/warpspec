@@ -81,7 +81,7 @@ mkdir -p "$inputs"
   cargo test --locked --no-fail-fast -p warpspec --test check -- --test-threads=2 metal view_shared_by_a_violating_state frontier_states_with_a_shared_view one_worker_under_a_view_checks view_specs_match_tlc a_model_past_64_words gpu_refuses_by_name
   cargo test --locked --no-fail-fast -p warpspec --test alias -- metal
   cargo test --locked --no-fail-fast -p warpspec --test device_walks -- --include-ignored --test-threads=1
-  cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- c2c_gpu
+  cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- --include-ignored c2c_gpu
 } 2>&1 | tee "$inputs/metal.log"
 ```
 
@@ -90,15 +90,81 @@ The run counts as evidence only if all of these are true:
 - The first line of the log is the candidate commit, and `git status` printed nothing after it.
 - The log names an Apple GPU as the chipset model.
 - The block ended with exit code 0.
-- 17 test binaries passed, and none of them ignored a test or ran none:
+- 18 test binaries passed, and none of them ignored a test or ran none:
 
 ```bash
 test "$(head -n 1 "$inputs/metal.log")" = "$(git rev-parse HEAD)"
-test "$(grep -c '^test result: ok' "$inputs/metal.log")" -eq 17
+test "$(grep -c '^test result: ok' "$inputs/metal.log")" -eq 18
 test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$inputs/metal.log")" -eq 0
 ```
 
 Tests that a filter leaves out show as `filtered out`. Those need no GPU, and CI runs them on Linux. A missing or refused GPU fails a test rather than skipping it.
+
+### Run the CUDA tests on an NVIDIA machine
+
+No workflow runs a test that needs the CUDA driver, NVRTC or `ptxas`. Those tests are ignored, and each fails where what it needs is missing. Run them on Linux with an NVIDIA GPU of the Volta generation or later and the CUDA toolkit, from a clean checkout of the candidate.
+
+The first block needs the toolkit and 10 GB of free memory but no GPU. It also builds the tests of the second block.
+
+```bash
+set -eo pipefail
+unset WARPSPEC_NVRTC
+mkdir -p "$inputs"
+{
+  git rev-parse HEAD
+  git status --porcelain
+  "${WARPSPEC_PTXAS:-/usr/local/cuda/bin/ptxas}" --version
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec-cuda --test nvrtc --test nvrtc_discovery -- --ignored
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec-ptx --lib --test ptxas -- --ignored
+} 2>&1 | tee "$inputs/cuda-toolkit.log"
+cargo test --locked --profile ci-test --no-run -p warpspec-cuda --lib --test live --test sim
+cargo test --locked --profile ci-test --no-run -p warpspec --test cuda_matrix --test cuda_package --test backend_contract --test check --test symmetry_generated --test device_walks
+```
+
+Send the second block through the GPU queue. Nothing else should use the GPU.
+
+```bash
+set -eo pipefail
+unset WARPSPEC_NO_GPU WARPSPEC_ARCH WARPSPEC_CACHE_MAX WARPSPEC_CUDA_BACKEND WARPSPEC_LIBCUDA WARPSPEC_NVRTC
+{
+  git rev-parse HEAD
+  git status --porcelain
+  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec-cuda --lib --test live --test sim -- --ignored --test-threads=1
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec --test cuda_matrix --test cuda_package --test backend_contract --test check --test symmetry_generated -- --ignored --test-threads=1
+  WARPSPEC_CUDA_BACKEND=ptx cargo test --locked --profile ci-test --no-fail-fast -p warpspec --test device_walks -- --ignored --test-threads=1
+  WARPSPEC_CUDA_BACKEND=nvrtc cargo test --locked --profile ci-test --no-fail-fast -p warpspec --test device_walks -- --ignored --test-threads=1
+} 2>&1 | tee "$inputs/cuda.log"
+```
+
+The run counts as evidence only if all of these are true:
+
+- The first line of each log is the candidate commit, and `git status` printed nothing after it.
+- The first log has the version of `ptxas`, and the second names the GPU and its driver.
+- Both blocks ended with exit code 0.
+- 4 test binaries passed in the first log and 10 in the second, and none of them ignored a test or ran none:
+
+```bash
+for log in cuda-toolkit cuda; do
+  test "$(head -n 1 "$inputs/$log.log")" = "$(git rev-parse HEAD)"
+  test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$inputs/$log.log")" -eq 0
+done
+test "$(grep -c '^test result: ok' "$inputs/cuda-toolkit.log")" -eq 4
+test "$(grep -c '^test result: ok' "$inputs/cuda.log")" -eq 10
+```
+
+Tests that need no GPU show as `filtered out`. CI runs them on Linux.
+
+### Check the CUDA kernels under compute-sanitizer
+
+No workflow has an NVIDIA GPU. Once for each candidate, and again after any change to `crates/ptx`, `crates/cuda`, `crates/gpu` or `crates/lir`, run the release binary under compute-sanitizer's three tools. Build `xtask` and get the binary first, then send only the last command through the GPU queue, where it takes a few minutes and can be stopped and started again:
+
+```bash
+cargo build --locked --manifest-path xtask/Cargo.toml
+xtask/target/debug/xtask verify gpu --bin "$candidate" --out "$inputs/gpu"
+```
+
+Keep `$inputs/gpu/gpu.json`. It counts as evidence only if `passed` is true and `binary_sha256` is the candidate's. Report a run marked `not_applicable` as that, not as clean, and what `not_covered` lists as unchecked. `xtask/README.md` says what it covers.
 
 ### Compare with earlier releases
 
@@ -109,10 +175,65 @@ The collector uses the same local tag lookup as the command above. If your check
 cargo xtask release-evidence "$inputs" --run corpus
 ```
 
+One run at a time, this takes hours, mostly on models that reach the 120 s limit. The same
+comparison can run in parts. Run the previous release's half before the freeze. It stays valid
+until the release, the Examples revision, the models, a run's settings or the toolchain change:
+
+```bash
+cargo xtask release-evidence "$inputs" --run corpus-binary-baseline
+for k in $(seq 12); do
+  cargo xtask release-evidence "$inputs" --run "corpus-baseline-$k-of-12"
+done
+```
+
+A part writes each run when it ends. Repeat an interrupted command to continue it. Each run may
+hold 9 GiB, so start another part beside it only if the machine has that much free as well.
+
+These parts may also be made in any GitHub Actions run of this repository, with the Rust version
+of the machine that will assemble the record. Upload each part with its binary and build record,
+and take them with `--run corpus-import-RUN_ID` before the artifacts expire.
+
+The half can be used now. On the machine that will assemble the record, try its timeouts once
+more, so that a slow moment cannot hide an answer the candidate lost:
+
+```bash
+for k in $(seq 12); do
+  cargo xtask release-evidence "$inputs" --run "corpus-baseline-again-$k-of-12"
+done
+```
+
+After the freeze, run the candidate's half on GitHub. A push starts it, so the release commit need
+not be on the default branch. Push the commit itself, to a branch named after the local Rust
+version:
+
+```bash
+branch="corpus-shards/$(rustc --version | cut -d' ' -f2)"
+git push origin "$sha:refs/heads/$branch"
+gh run list --workflow corpus-shards.yml --commit "$sha"
+```
+
+When the run has passed, take its parts on the release commit, join them and delete the branch:
+
+```bash
+cargo xtask release-evidence "$inputs" --run "corpus-import-$run_id"
+cargo xtask release-evidence "$inputs" --run corpus-join
+git push origin --delete "$branch"
+```
+
+The collector refuses a run on any other commit. To run the shards locally instead, use
+`corpus-binary-candidate` and `corpus-candidate-K-of-N`. Joining saves the same `corpus.json`.
+It makes the second tries that are still missing and could matter, and tries a candidate timeout
+once more if the previous release answered.
+
+The join fails where the candidate stops and the previous release only reached the time or
+memory limit, since more room might have given an answer. Check that model by hand on the previous
+release with more time and memory. If nothing is lost, or the loss is acceptable, list the stop
+with its reason in `results/corpus-accepted-stops.toml`.
+
 Keep `corpus.json` unchanged. The collector saves its checksum in the shared Git directory.
 To reuse the capture during assembly, use the same Git
 repository and host with the same candidate and previous release commits, Examples
-revision, models, thread count, timeout, `rustc -vV` output, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`.
+revision, models, run settings, `rustc -vV` output, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`.
 Otherwise the collector refuses it. Capture it again, or leave out `--reuse-corpus` to
 run the comparison during assembly.
 

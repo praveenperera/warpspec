@@ -16,6 +16,7 @@ eyre = "0.6"
 libloading = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+warpspec-abi = { workspace = true }
 warpspec-cachefile = { workspace = true }
 warpspec-gpu = { workspace = true }
 warpspec-lir = { workspace = true }
@@ -23,9 +24,14 @@ warpspec-ptx = { workspace = true }
 warpspec-store = { workspace = true }
 warpspec-trace = { workspace = true }
 
+[features]
+# kernels with a planted fault, which `cargo xtask verify gpu` runs to see that its tools find them
+planted = []
+
 [dev-dependencies]
 warpspec-interp.workspace = true
 warpspec-gen = { path = "../gen", features = ["fixtures"] }
 # the host simulator of the PTX kernels, which the liveness driver's tests run on
 warpspec-ptx = { workspace = true, features = ["host"] }
 tempfile = "3"
+trybuild = "1"

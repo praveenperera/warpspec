@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use warpspec_gpu::trace::{OrderedRecords, TraceCounts, TraceDevice, Tracer as SharedTracer};
+use warpspec_lir::admission::{Admitted, Trace};
 use warpspec_trace::twopass::{Emitted, Offsets, OrderedOffsets};
 use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 
@@ -12,7 +13,6 @@ pub use warpspec_gpu::trace::MAX_RUN;
 use crate::compile::Kernels;
 use crate::driver::{Arg, Buffer, Device, Function};
 use crate::search::{R, SearchError, drv_err};
-use crate::{Model, Program};
 
 use warpspec_gpu::launch::{BLOCK, grid};
 
@@ -261,25 +261,21 @@ pub struct Tracer {
 }
 
 impl Tracer {
-    /// Loads the trace kernels of `kernels`, which must be the search's ([`Program::Search`]),
-    /// on CUDA device `device`.
-    pub fn open(kernels: &Kernels, device: usize) -> R<Self> {
-        Self::with_run(kernels, device, MAX_RUN)
+    /// Loads the trace kernels of the admitted model on CUDA device `device`.
+    pub fn open(admitted: Admitted<'_, Trace, Kernels>, device: usize) -> R<Self> {
+        Self::with_run(admitted, device, MAX_RUN)
     }
 
     /// `open`, expanding at most `max_run` states at once.
-    pub fn with_run(kernels: &Kernels, device: usize, max_run: usize) -> R<Self> {
-        if kernels.program() != Program::Search {
-            return Err(SearchError::Load(
-                "the trace needs the search's kernels, not the simulation's".into(),
-            ));
-        }
+    pub fn with_run(
+        admitted: Admitted<'_, Trace, Kernels>,
+        device: usize,
+        max_run: usize,
+    ) -> R<Self> {
         let t = Instant::now();
-        let model: &Model = kernels.model();
-        warpspec_gpu::checks_pruned(model.meta())?;
-        let (dev, f) = crate::search::load_functions(kernels, device)?;
+        let (dev, f) = crate::search::load_functions(admitted, device)?;
         let dev = CudaTraceDev {
-            words: model.meta().words,
+            words: admitted.meta().words,
             dev,
             count: f("ws_tr_count")?,
             emit: f("ws_tr_emit")?,
@@ -287,7 +283,7 @@ impl Tracer {
             eval: f("ws_tr_eval")?,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, model.meta(), max_run)?,
+            inner: SharedTracer::new(dev, admitted.model(), max_run)?,
             setup_s: t.elapsed().as_secs_f64(),
         })
     }

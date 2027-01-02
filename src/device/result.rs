@@ -20,8 +20,8 @@ use warpspec_abi::wire::claim::{
     Acceptance, Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, Check,
     ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
     ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
-    Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop, SuccessorCheck,
-    TemporalStatus, TrapStage, Visit,
+    LassoStates, Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop,
+    SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{
     DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, TrapReason,
@@ -32,6 +32,7 @@ use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
 use warpspec_gpu::live::{ProductWalk, Verdict as LiveVerdict};
 use warpspec_gpu::trace::OrderedRecordError;
 use warpspec_gpu::{Inconsistency, LiveError, SearchError, Totals};
+use warpspec_lir::admission::Refusal;
 use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
@@ -146,7 +147,6 @@ impl TraceExpandError for SearchError {
             | Self::CapacityLimit { .. }
             | Self::Stopped(_)
             | Self::Init(_)
-            | Self::Checks(_)
             | Self::Inconsistent(_) => None,
         }
     }
@@ -158,7 +158,6 @@ impl TraceExpandError for SearchError {
             | Self::Load(_)
             | Self::Stopped(_)
             | Self::Init(_)
-            | Self::Checks(_)
             | Self::Inconsistent(_)
             | Self::OrderedRecord(_) => None,
         }
@@ -274,7 +273,6 @@ impl DeviceStop {
                 | Mismatch::Words { .. }
                 | Mismatch::Deadlock { .. }
                 | Mismatch::Liveness
-                | Mismatch::Storage
                 | Mismatch::Backend { .. }
                 | Mismatch::Package
                 | Mismatch::Model
@@ -290,11 +288,22 @@ impl DeviceStop {
             SearchError::Capacity(m) => Self::Memory(m),
             SearchError::Stopped(m) => Self::Driver(m),
             SearchError::Init(e) => Self::Metadata(Metadata::Init(e)),
-            SearchError::Checks(r) => Self::Metadata(r.into()),
             SearchError::Inconsistent(i) => Self::Evidence(Evidence::Device(i)),
             SearchError::OrderedRecord(e) => Self::Evidence(Evidence::OrderedRecord(e)),
             // a typed capacity stop is a claim, which `settle` makes before this
             SearchError::CapacityLimit { message, .. } => Self::Driver(message),
+        }
+    }
+}
+
+impl From<Refusal> for DeviceStop {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Checks(checks) => Self::Metadata(checks.into()),
+            Refusal::Kernels(_) => Self::Load(refusal.to_string()),
+            Refusal::Limit(_) | Refusal::View(_) | Refusal::NoInitialState => {
+                Self::Lowering(Box::new(refusal.blocker("GPU")))
+            }
         }
     }
 }
@@ -990,6 +999,7 @@ fn product_lasso(
     Ok(Lasso {
         property,
         initial,
+        states: LassoStates::Found,
         nodes,
         close_to: walk.close as u64,
         acceptance: if witnesses.is_empty() {

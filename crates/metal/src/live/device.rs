@@ -5,14 +5,24 @@ use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
 use eyre::Result;
+use warpspec_abi::kernel::metal::{
+    R_ACT_MAX, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATE_MAX, R_STATE_MIN,
+    R_STATES, R_STEP_MAX, R_STEP_MIN, R_WORDS, Slot,
+};
 use warpspec_gpu::abi::{NONE, P_FOUND, P_WORDS, flag_words};
 use warpspec_gpu::error::LiveError;
 use warpspec_gpu::live::{LiveDevice, RecCtl, Sweep, SweepArgs, Tableau};
 
 use crate::Check;
 use crate::bfs::bytes_of;
-use crate::live::{R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS};
 use crate::runtime::{Arg, Batch, Buffer, Gpu, Kernel};
+
+/// The least and greatest failure keys of `[][A]_v`, a step atom error and a state atom error
+const ACT_MINMAX: [(Slot, Slot); 3] = [
+    (R_ACT_MIN, R_ACT_MAX),
+    (R_STEP_MIN, R_STEP_MAX),
+    (R_STATE_MIN, R_STATE_MAX),
+];
 
 /// The per-cell arrays, by index into `MetalLive::prod`
 const REACH: usize = 0;
@@ -225,9 +235,9 @@ impl LiveDevice for MetalLive {
     fn reset_act_mins(&mut self) -> Result<(), LiveError> {
         // SAFETY: nothing is queued
         let c = unsafe { self.ctl.slice_mut::<u32>(R_WORDS) };
-        for i in 0..3 {
-            c[R_ACT_MIN + 2 * i] = u32::MAX;
-            c[R_ACT_MIN + 2 * i + 1] = 0;
+        for (min, max) in ACT_MINMAX {
+            c[min] = u32::MAX;
+            c[max] = 0;
         }
         Ok(())
     }
@@ -269,19 +279,14 @@ impl LiveDevice for MetalLive {
     fn read_rec_ctl(&self) -> Result<RecCtl, LiveError> {
         // SAFETY: called only between command buffers
         let c = unsafe { self.ctl.slice::<u32>(R_WORDS) };
-        let pair = |i: usize| u64::from(c[i]) | (u64::from(c[i + 1]) << 32);
         Ok(RecCtl {
             states: u64::from(c[R_STATES]),
             edges: u64::from(c[R_EDGES]),
-            gen_all: pair(R_GEN_ALL),
-            gen_in: pair(R_GEN_IN),
+            gen_all: R_GEN_ALL.pair(c),
+            gen_in: R_GEN_IN.pair(c),
             err: u64::from(c[R_ERR]),
             inv_key: c[R_INV],
-            act_minmax: [
-                (u64::from(c[R_ACT_MIN]), u64::from(c[R_ACT_MIN + 1])),
-                (u64::from(c[R_ACT_MIN + 2]), u64::from(c[R_ACT_MIN + 3])),
-                (u64::from(c[R_ACT_MIN + 4]), u64::from(c[R_ACT_MIN + 5])),
-            ],
+            act_minmax: ACT_MINMAX.map(|(min, max)| (u64::from(c[min]), u64::from(c[max]))),
         })
     }
 
@@ -310,7 +315,7 @@ impl LiveDevice for MetalLive {
             n_acc: t.n_acc,
             accw: t.accw,
             n_fair: self.n_fair,
-            fw: flag_words(t.n_acc, self.n_fair),
+            fw: flag_words(t.n_acc as usize, self.n_fair as usize)?,
             ..ProdArgs::default()
         };
         let mut b = self.gpu.batch().map_err(live_err)?;

@@ -35,7 +35,7 @@ pub(in crate::pipeline::lower) fn symbol_offset(source: Kind, models: u32) -> Op
     }
 }
 
-pub(in crate::pipeline::lower) fn rank<T: Eq>(domain: &[T], value: &T) -> Option<usize> {
+fn rank<T: Eq>(domain: &[T], value: &T) -> Option<usize> {
     let mut i = 0;
     while i < domain.len() {
         if domain[i] == *value {
@@ -101,14 +101,15 @@ pub(super) fn decide(a: Form, b: Form, allow_handle: bool) -> Join {
     }
 }
 
-pub(in crate::pipeline::lower) fn ranks<T: Eq>(
+/// Emits each place of `source` with the one `rank` gives its value among those it goes to
+pub(in crate::pipeline::lower) fn ranks<T>(
     source: &[T],
-    target: &[T],
+    rank: impl Fn(&T) -> Option<usize>,
     mut emit: impl FnMut(usize, usize),
 ) {
     let mut i = 0;
     while i < source.len() {
-        if let Some(j) = rank(target, &source[i]) {
+        if let Some(j) = rank(&source[i]) {
             emit(i, j);
         }
         i += 1;

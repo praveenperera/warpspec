@@ -228,11 +228,14 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/gen/src/pipeline/specialize",
         &[
             "evaluation_order",
+            "known_sets",
             "let_effects",
             "runtime_effects",
+            "runtime_kinds",
             "successor_order",
             "pruned_invariant",
             "argument_order",
+            "unlike_values",
             "lazy_filter_errors",
         ],
     ),
@@ -249,6 +252,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/gen/src/pipeline/lower",
         &[
             "evaluation_order",
+            "known_sets",
             "pruned_invariant",
             "successor_order",
             "check_order",
@@ -266,6 +270,7 @@ const RULES: &[(&str, &[&str])] = &[
         &[
             "assigned",
             "composition",
+            "composition_places",
             "filtered_init",
             "lazy_filter_errors",
             "multiplicity",
@@ -352,7 +357,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/gen/src/pipeline/analysis/infer",
-        &["level_bounds", "possible_dump"],
+        &["composition_places", "level_bounds", "possible_dump"],
     ),
     (
         "crates/gen/src/pipeline/symmetry",
@@ -395,6 +400,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/pipeline/specialize/value",
         &[
+            "composition_places",
             "lazy_apply",
             "argument_order",
             "lazy_filter_errors",
@@ -511,7 +517,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["trace_validation", "invariant_replay", "trace_rebuild"],
     ),
     (
-        "crates/host/src/model_abi",
+        "crates/host/src/compiled",
         &["emitted_stop", "trace_rebuild", "replay_raise"],
     ),
     (
@@ -547,6 +553,7 @@ const RULES: &[(&str, &[&str])] = &[
         &[
             "assigned",
             "composition",
+            "composition_places",
             "multiplicity",
             "let_effects",
             "startup",
@@ -631,7 +638,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/load",
-        &["fresh_constants", "startup_scope", "property_setup"],
+        &[
+            "fresh_constants",
+            "startup_scope",
+            "property_setup",
+            "copied_operators",
+        ],
     ),
     (
         "crates/interp/src/startup",
@@ -704,7 +716,10 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/pcal/", &["startup_errors"]),
     ("crates/ptx/", ENGINE_TESTS),
     ("crates/ptx/fixtures/", &["liveness_atoms"]),
-    ("crates/sema/", &["operator_scope", "instance_refs"]),
+    (
+        "crates/sema/",
+        &["operator_scope", "instance_refs", "copied_operators"],
+    ),
     ("crates/sema/src/actions", &["action_split", "primed_split"]),
     ("crates/sema/src/cfg", &["config_props", "property_setup"]),
     (
@@ -714,7 +729,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/jvm", &["jvm_properties"]),
     (
         "crates/sema/src/let_instance",
-        &["let_instance_params", "local_instance", "let_instance_java"],
+        &[
+            "let_instance_params",
+            "local_instance",
+            "let_instance_java",
+            "copied_operators",
+        ],
     ),
     (
         "crates/sema/src/level",
@@ -727,7 +747,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/order", &["startup_scope", "hostile_text"]),
     (
         "crates/sema/src/overrides",
-        &["overrides", "local_instance"],
+        &["overrides", "local_instance", "copied_operators"],
     ),
     (
         "crates/sema/src/symmetry",
@@ -743,10 +763,15 @@ const RULES: &[(&str, &[&str])] = &[
             "spec_conjuncts",
             "property_instances",
             "instance_enabled",
+            "parameterized_enabled",
             "overrides",
             "standard_replacement",
             "startup_scope",
         ],
+    ),
+    (
+        "crates/sema/src/resolve/fresh",
+        &["instance_enabled", "parameterized_enabled"],
     ),
     ("crates/store/", &["symmetry_storage", "full_table"]),
     ("crates/store/src/dense", &["dense_bitmap"]),
@@ -757,7 +782,13 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/store/src/memory", &["allocation"]),
     (
         "crates/syntax/",
-        &["surrogates", "shadowing", "strict_text", "cfg_reading"],
+        &[
+            "surrogates",
+            "shadowing",
+            "strict_text",
+            "cfg_reading",
+            "copied_operators",
+        ],
     ),
     (
         "crates/tableau/",

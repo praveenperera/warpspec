@@ -30,11 +30,12 @@ fn runtime_hash_distinguishes_equal_receivers_and_snapshots() {
     apart(&tuple, &seq(Dom::Listed));
     apart(&seq(Dom::Interval), &seq(Dom::Listed));
     let entries = vec![(record, zero.clone()), (tuple, zero)];
-    let good = Value::on_normalized_domain(entries.clone(), Dom::Listed, B).unwrap();
+    // no sort has met the keys yet, which TLC cannot compare with the record first
+    let good = Value::Fun(Items::small(entries.clone()), Dom::Listed);
     let bad = Value::insertion_function(entries.clone(), B).unwrap();
     assert_eq!(bad.fcn_spec().unwrap().order, DomainOrder::Failed);
     apart(&good, &bad);
-    let again = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
+    let again = Value::Fun(Items::small(entries), Dom::Listed);
     assert_eq!(digest(&good), digest(&again));
     let snapshot = |keys: [i64; 2]| {
         Value::insertion_function(keys.map(|i| (Value::Int(i), Value::Bool(true))).to_vec(), B)

@@ -2,7 +2,7 @@
 // helpers the emitter's CUDA output calls, over C++'s promoted operand types only (int and
 // wider), as metal/msl/prelude.metal gives MSL's. An 8- or 16-bit operand promotes to int and
 // the emitter casts the result back, so a helper with a narrow overload of its own would
-// hide a missing cast. The host defines WS_W, the words per state, before this file
+// hide a missing cast. The host writes `program_head` before this file
 #include <cstddef>
 #include <cstring>
 

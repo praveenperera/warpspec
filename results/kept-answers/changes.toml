@@ -4,3 +4,10 @@
 # case = "RuntimePrint"
 # row_sha256 = "the new row file's SHA-256"
 # reason = "why TLC's answer or the release's is different now"
+#
+# An answer that joins open-losses.toml after that file was merged needs its own entry:
+#
+# [[open_loss]]
+# case = "RuntimePrint"
+# modes = ["jit"]  # none for an option list
+# reason = "why losing this answer is accepted for now"

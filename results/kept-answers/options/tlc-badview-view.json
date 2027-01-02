@@ -1,0 +1,67 @@
+{
+  "list": {
+    "id": "tlc-badview-view",
+    "spec": "tests/specs/tlc/BadView.tla",
+    "cfg": "BadView",
+    "ask": {
+      "tlc": [
+        "-view"
+      ]
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "BadView.cfg": "2ef9aaacfb95b4027af9372e0474448a0527ce5018eddaff5c8b9bab807efc15",
+    "BadView.tla": "55600e7e62f96105a23ced3e14a1138342edbc95152101267b8073ca86d4e2f2"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 12,
+      "counts": {
+        "generated": 2,
+        "distinct": 1,
+        "depth": 1
+      },
+      "failure": {
+        "invariant": "Inv"
+      },
+      "trace": [
+        {}
+      ],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {}
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

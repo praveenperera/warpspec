@@ -3,7 +3,7 @@
 
 use warpspec_abi::SiteRef;
 use warpspec_abi::finalization::SearchCounts;
-use warpspec_abi::wire::claim::{self, Admission};
+use warpspec_abi::wire::claim::{self, Admission, ConstraintKind};
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
@@ -214,9 +214,9 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
         }
         let full_states =
             self.live.is_none() && matches!(self.unrecorded, Some(Unrecorded::Symmetry(_)));
-        if full_states {
-            // an unreduced SYMMETRY lasso walks concrete states that were not orbit
-            // representatives, so safety checks do not run on them during replay
+        if full_states || lasso.states == claim::LassoStates::Replayed {
+            // these lassos walk concrete states the search need not have found, as one of their
+            // orbit or view stood for them, so safety checks do not run on them during replay
             self.checks = Checks::Temporal;
         }
         let (verdict, states) = match (&self.live, &self.unrecorded) {
@@ -295,6 +295,23 @@ impl Evidence for Claimed {
             return Ok(());
         }
         self.0.generation(split)
+    }
+
+    fn failed_to_sort(&mut self) -> R<bool> {
+        let Terminal::Expansion {
+            failure:
+                claim::ExpansionFault::Constraint {
+                    constraint: ConstraintKind::State,
+                    fault,
+                    ..
+                },
+            ..
+        } = self.0.terminal()?
+        else {
+            return Ok(false);
+        };
+        self.0.admission_fault = Some(AdmissionFault::Unsorted(fault.raised));
+        Ok(true)
     }
 
     fn failed_view(
@@ -754,9 +771,13 @@ impl WireReplay {
                     constraint, fault, ..
                 }),
             ) => {
-                b.cause.pruner().map(Pruner::kind) == Some(*constraint)
-                    && b.successor.is_some()
-                    && b.raised() == fault.raised
+                let unsorted = *constraint == ConstraintKind::State
+                    && self.admission_fault == Some(AdmissionFault::Unsorted(fault.raised))
+                    && !b.cause.constraint()
+                    && b.successor.is_none();
+                let judged = b.cause.pruner().map(Pruner::kind) == Some(*constraint)
+                    && b.successor.is_some();
+                (unsorted || judged) && b.raised() == fault.raised
             }
             _ => false,
         };

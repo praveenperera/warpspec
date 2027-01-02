@@ -130,7 +130,7 @@ jobs:
           python3 scripts/ci_tests.py slice-units warpspec-gen warpspec-interp warpspec-tableau
           cargo test --locked --no-run --manifest-path xtask/Cargo.toml --lib --test completion_gate
       - name: Save our own crates
-        if: github.event_name == 'push'
+        if: github.ref == 'refs/heads/master'
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: ${{ env.OWN_CRATES }}
@@ -180,7 +180,7 @@ jobs:
           cp "$tools/dist/tla2tools.jar" tools/
       # at once, as a step at the end of the job saves nothing when a test failed
       - name: Save TLC
-        if: ${{ !cancelled() && steps.tlc-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.tlc-build.outcome == 'success' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') }}
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: tools/tla2tools.jar

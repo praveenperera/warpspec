@@ -57,6 +57,7 @@ impl Model {
             end: End::Pass,
             counts: Some(self.counts),
             prints: Vec::new(),
+            trace: Vec::new(),
         }
     }
 
@@ -184,11 +185,7 @@ fn a_run_that_reaches_a_trap_stops_without_an_answer() {
     let interval = "EXTENDS Integers, FiniteSets\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\n\
                     Next == x < 14 /\\ x' = x + 1 /\\ y' = (y * 7) % 100003\n\
                     Inv == x < 10 \\/ Cardinality(1 .. y) >= 0";
-    Case::new("ReachInterval", interval, cfg).stops(
-        End::Pass,
-        Some((15, 15, 15)),
-        Some(TrapReason::IntervalRoom),
-    );
+    Case::new("ReachInterval", interval, cfg).compiles(End::Pass, (15, 15, 15));
     let wide = "EXTENDS Integers\nVARIABLE x\nInit == x = 1\n\
                 Next == x' = IF x > 1000000 THEN 1 ELSE x * 10\nInv == x * 5000 > 0";
     Case::new("ReachCapacity", wide, cfg).stops(
@@ -308,8 +305,8 @@ fn ewd840_preserves_initial_order_and_both_temporal_checks() {
             live.meta()
                 .unwrap()
                 .checks
-                .into_iter()
-                .map(|c| c.property)
+                .iter()
+                .map(|c| &c.property)
                 .collect::<Vec<_>>(),
             ["Liveness", "TDSpec"]
         );

@@ -7,13 +7,15 @@
 
 use crate::pipeline::DeclineRule;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
-use super::{R, Spec, sorts, unsupported};
+use super::{R, Spec, is_set, sorts, unsupported};
+use crate::pipeline::analysis::{ProvenShape, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, Sort, Stmt,
 };
@@ -23,6 +25,9 @@ use crate::pipeline::types::TrapReason;
 /// enough for the pairs of two such sets to stay below TLC's own limit
 const LISTED_ROOM: u32 = 512;
 
+/// The error of `Cardinality` for a value that is no set
+pub(super) const NO_SET: &str = "Attempted to compute cardinality of a non-set";
+
 /// Most members a set held whole may have for its subsets to be listed
 const POWER_ROOM: u32 = 12;
 
@@ -31,18 +36,21 @@ pub(super) fn varies(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Dynamic(_, sort) if sorts::has_dynamic(sort))
 }
 
-/// The set of every model value a run of `cfg` may name, none where startup kept one of its
+/// Every model value a run of `cfg` may name, none where startup kept one of its
 /// constants in no canonical form
 pub(super) fn model_values<'t>(
     tree: &Tree,
     cfg: impl Iterator<Item = Option<&'t CanonValue>>,
     made: &[String],
-) -> Option<CanonValue> {
+) -> Option<Rc<[CanonValue]>> {
     fn models(v: &CanonValue, out: &mut Vec<CanonValue>) {
         match v.node() {
+            Node::Model(_) if out.contains(v) => {}
             Node::Model(_) => out.push(v.clone()),
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => {}
-            Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| models(x, out)),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+                xs.iter().for_each(|x| models(x, out))
+            }
             Node::Rec(fs) => fs.iter().for_each(|(_, x)| models(x, out)),
             Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
                 models(k, out);
@@ -55,9 +63,9 @@ pub(super) fn model_values<'t>(
         models(v?, &mut out);
     }
     for name in made {
-        out.push(tree.model(tree.names().get(name)?).ok()?);
+        models(&tree.model(tree.names().get(name)?).ok()?, &mut out);
     }
-    tree.set(out).ok()
+    Some(out.into())
 }
 
 /// The types of the model values a run may name, which TLC reads from their names. It stops
@@ -73,10 +81,10 @@ pub(crate) enum ModelTypes {
 impl ModelTypes {
     /// The types of `models` where they are known, or else of every name the spec states
     pub(super) fn of<'n>(
-        models: Option<&CanonValue>,
+        models: Option<&[CanonValue]>,
         names: impl Iterator<Item = &'n String>,
     ) -> Self {
-        let types: BTreeSet<char> = match models.and_then(super::members) {
+        let types: BTreeSet<char> = match models {
             Some(models) => (models.iter())
                 .filter_map(|m| match m.node() {
                     Node::Model(m) => m.model_type(),
@@ -107,6 +115,11 @@ impl Spec<'_> {
     /// is computed before there is one
     pub(super) fn has_arena(&self) -> bool {
         !self.input.request.target().is_gpu() && !self.raising.is_fingerprint()
+    }
+
+    /// How many members a set or sequence known at compile time may have to be listed as data
+    pub(super) fn max_listed(&self) -> usize {
+        self.facts.options().listed_room()
     }
 
     /// `v` in the sort `to`, stopping the run at `site` on a value it has no form for
@@ -169,6 +182,19 @@ impl Spec<'_> {
         args: [CoreVal; N],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        let error = (op.fault_cause(), format!("{op:?} of values TLC fails on"));
+        self.on_arena_as(op, args, error, id)
+    }
+
+    /// [`Self::on_arena`] with the TLC error `cause` and `label` where it fails, for an operator
+    /// that tests its operand as `op` does and raises an error of its own
+    pub(super) fn on_arena_as<const N: usize>(
+        &mut self,
+        op: ArenaOp,
+        args: [CoreVal; N],
+        (cause, label): (FaultCause, String),
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         if !self.has_arena() {
             return unsupported(
                 DeclineRule::VaryingShape,
@@ -181,12 +207,17 @@ impl Spec<'_> {
             .zip(wants)
             .map(|(v, want)| self.convert(v, want, id))
             .collect();
-        let site = self.site(
-            op.fault_cause(),
-            format!("{op:?} of values TLC fails on"),
-            id,
-        );
-        Ok(self.bind(CoreExpr::Arena { op, args, site }, result))
+        let site = self.site(cause, label, id);
+        let held = self.functions;
+        Ok(self.bind(
+            CoreExpr::Arena {
+                op,
+                held,
+                args,
+                site,
+            },
+            result,
+        ))
     }
 
     /// [`Self::on_arena`] where TLC may answer a value of another kind rather than fail, so a
@@ -198,6 +229,59 @@ impl Spec<'_> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.raising(self.raising.entry(), |s| s.on_arena(op, args, id))
+    }
+
+    /// Whether the value `v` is a set
+    pub(super) fn is_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let known = match v {
+            CoreVal::Static(c) => Some(is_set(c)),
+            CoreVal::Dynamic(_, Sort::Set(_) | Sort::Bottom) => Some(true),
+            CoreVal::Dynamic(
+                _,
+                Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Symbol
+                | Sort::Model
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Variants(_)
+                | Sort::Record(_)
+                | Sort::Function { .. },
+            ) => Some(false),
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
+                let shape = self.shape(v);
+                self.holds_sets(shape)
+            }
+        };
+        match known {
+            Some(known) => Ok(self.bool(known)),
+            None => self.on_arena(ArenaOp::IsSet, [v.clone()], id),
+        }
+    }
+
+    /// Whether the values of `shape` are sets, none where some may be and others not
+    pub(super) fn holds_sets(&mut self, shape: ProvenShape) -> Option<bool> {
+        let open = self.shapes.open(shape);
+        match self.shapes.get(open) {
+            Shape::Set { .. } => Some(true),
+            Shape::Value(c) => Some(is_set(c)),
+            Shape::Atoms(all) => {
+                let sets = all.iter().filter(|c| is_set(c));
+                match sets.count() {
+                    0 => Some(false),
+                    n if n == all.len() => Some(true),
+                    _ => None,
+                }
+            }
+            Shape::Int(_)
+            | Shape::Seq { .. }
+            | Shape::Tuple(_)
+            | Shape::Records(_)
+            | Shape::Fun { .. }
+            | Shape::Map { .. } => Some(false),
+            Shape::Bottom | Shape::Dynamic => None,
+        }
     }
 
     /// How many members TLC may list of the set `v`, which a run holding more than the room
@@ -231,13 +315,21 @@ impl Spec<'_> {
         )
     }
 
-    /// `Cardinality(set)` of a value known only at run time
+    /// `Cardinality(set)` of a value known only at run time. TLC raises the error of the module
+    /// for a value that is no set, and the error of its comparison for one it fails to sort
     pub(super) fn cardinality(&mut self, set: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match &set {
             CoreVal::Dynamic(_, Sort::Set(_)) => {
                 Ok(self.bind(CoreExpr::Unary(CoreUnOp::Card, set), Sort::Int))
             }
-            CoreVal::Static(_) | CoreVal::Dynamic(..) => self.on_arena(ArenaOp::Card, [set], id),
+            CoreVal::Static(_) | CoreVal::Dynamic(..) if self.always_sorted(&set) => {
+                self.on_arena(ArenaOp::Card, [set], id)
+            }
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => {
+                let is_set = self.is_set(&set, id)?;
+                self.check_printed(is_set, &set, NO_SET.into(), id)?;
+                self.on_arena(ArenaOp::SetSize, [set], id)
+            }
         }
     }
 
@@ -263,9 +355,10 @@ impl Spec<'_> {
                 "a value of varying shape where some constant has no canonical form",
             );
         };
-        if super::members(&models).is_some_and(|xs| xs.is_empty()) {
+        if models.is_empty() {
             return Ok(self.bool(false));
         }
+        let models = self.op(self.tree.set(models.to_vec()), id)?;
         self.on_arena(ArenaOp::In, [x.clone(), CoreVal::Static(models)], id)
     }
 

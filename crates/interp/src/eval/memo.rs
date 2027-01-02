@@ -431,6 +431,7 @@ mod tests {
                 uses_cfg_replace: false,
                 recursive: false,
                 instance: Default::default(),
+                evaluated_as: None,
             }],
         }
     }

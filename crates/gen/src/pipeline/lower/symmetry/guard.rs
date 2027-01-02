@@ -16,7 +16,7 @@ use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::symmetry::FactorSupport;
 use warpspec_value::canon::CanonValue;
 
-use super::super::mask::{Bits, each};
+use super::super::mask::{Bits, Way, each};
 use super::super::rep::{Keys, Kind, Rep, index};
 use super::super::stop::{LR, bug, carry};
 use super::super::walk::{Lowering, u64v};
@@ -143,13 +143,14 @@ impl<'a> Guard<'a> {
         }
         match rep {
             Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => Ok(()),
+            Rep::Graph(..) => bug("a listed function in a state"),
             Rep::Handle => bug("a handle in a state taken by factors"),
             Rep::Mask(id) => {
                 let table = self.positions(Positions::Mask(*id))?;
                 let Some(bits) = Bits::of(rep, x, self.l.u)? else {
                     return bug("a set of bits without words");
                 };
-                Ok(each(b, &bits, None, x, &mut |b, at| {
+                Ok(each(b, &bits, &Way::Up, x, &mut |b, at| {
                     let moved = b.share("moved", table.val().index(at)?)?;
                     keep(b, apart, at_most_one(moved)?)
                 })?)
@@ -202,6 +203,7 @@ impl<'a> Guard<'a> {
         };
         match rep {
             Rep::Bool | Rep::Int => Ok(()),
+            Rep::Graph(..) => bug("a listed function in a state"),
             Rep::Handle => bug("a handle in a state taken by factors"),
             Rep::Atom(_) => {
                 let at = x.clone().cast(warpspec_lir::ir::Int::U64)?;
@@ -215,7 +217,7 @@ impl<'a> Guard<'a> {
                 let Some(bits) = Bits::of(rep, x, u)? else {
                     return bug("a set of bits without words");
                 };
-                Ok(each(b, &bits, None, x, &mut |b, at| add(b, table, at))?)
+                Ok(each(b, &bits, &Way::Up, x, &mut |b, at| add(b, table, at))?)
             }
             Rep::Members(e, _) | Rep::Seq(e, _) => {
                 self.each_slot(b, x, &mut |b, item| self.moved(b, e, &item, moved))

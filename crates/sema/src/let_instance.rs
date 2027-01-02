@@ -94,7 +94,13 @@ impl LetOverrides {
         let mut needs_context = HashSet::new();
         // SANY copies the body of F into I!F, but a reference to F inside G still
         // points to F's declaration. Resolve that edge before adding I's arguments
-        for r in &x.internal_refs {
+        let reads: Vec<(usize, lower::InternalRef)> = (x.defs.iter().enumerate())
+            .flat_map(|(i, d)| {
+                let reads = d.origin.iter().flat_map(|copied| &copied.reads);
+                reads.map(move |r| (i, r.clone()))
+            })
+            .collect();
+        for (at, r) in &reads {
             if r.copied_by.is_some()
                 || !self.targets.contains(&DeclId {
                     name: r.name.clone(),
@@ -104,7 +110,7 @@ impl LetOverrides {
                 continue;
             }
             if contextual {
-                needs_context.insert(r.def.clone());
+                needs_context.insert(x.defs[*at].name.clone());
                 continue;
             }
             // neither an enclosing binder nor a later INSTANCE can capture the
@@ -138,18 +144,9 @@ impl LetOverrides {
                     origin: None,
                 })
             });
-            for d in x.defs.iter_mut().filter(|d| d.name == r.def) {
-                let body = lower::rename(&d.body, &r.names, &forward.name)?;
-                *d = Arc::new(Def {
-                    name: d.name.clone(),
-                    params: d.params.clone(),
-                    op_arity: d.op_arity.clone(),
-                    in_recursive: d.in_recursive,
-                    instance: d.instance,
-                    origin: d.origin.clone(),
-                    body,
-                });
-            }
+            let d = &mut x.defs[*at];
+            let body = lower::rename(&d.body, &r.names, &forward.name)?;
+            *d = Arc::new(d.with_body(body));
         }
         if inst.params.is_empty() {
             pinst::check_group(inst, group)?;

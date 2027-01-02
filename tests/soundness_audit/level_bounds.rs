@@ -179,7 +179,7 @@ fn higher_order_let_properties_preserve_the_operators_level() {
     for (name, formula, unsupported) in [
         ("Prop1", "LET P(v) == <>(x = v) IN []Apply(P, 1)", true),
         ("Prop2", "LET P(v) == x = v IN <>Apply(P, 1)", false),
-        ("Prop3", "LET P(v) == <>(x = v) IN <>Apply(P, 1)", true),
+        ("Prop3", "LET P(v) == <>(x = v) IN <>Apply(P, 1)", false),
         (
             "Rec",
             "LET RECURSIVE P(_) P(v) == IF v = 0 THEN x = 1 ELSE P(v-1) IN <>Apply(P, 1)",
@@ -223,6 +223,63 @@ Apply(Op(_), v) == Op(v)
                 assert_eq!(lasso["cycle"].as_array().unwrap().len(), 1);
                 assert_eq!(lasso["cycle"][0]["vars"]["x"], 0);
                 assert_eq!(lasso["back_to"]["action"], "Stuttering");
+            }
+        }
+    }
+}
+
+/// TLC sorts a conjunct of a SPECIFICATION it does not unfold by its own bound, which counts
+/// each definition of a LET in it, used or not. One that defines an action makes the conjunct an
+/// action, which TLC refuses to handle (exit 151), though only an ENABLED reads it. One that
+/// defines a temporal formula makes it a temporal assumption, so it prunes no initial state. A
+/// LET TLC reaches by unfolding counts nothing, and neither does an action passed to an operator
+/// TLC unfolds. WarpSpec sorted them by SANY's level, as 0.4.0 did, and took each for an
+/// initial predicate
+#[test]
+fn a_let_definition_counts_toward_the_bound_of_a_specification_conjunct() {
+    use crate::support::{check, write_spec};
+
+    let instance = "---- MODULE D ----\nVARIABLES c, d\nNever == LET S == c' = 1 /\\ d' = 2 IN ~ENABLED S\n====\n";
+    let other = "P(k) == INSTANCE D WITH c <- k, d <- k\nI == INSTANCE D WITH c <- x, d <- x\n";
+    let defs = "Never == LET S == x' = 1 IN ~ENABLED S\nUnused == LET S == x' = 1 IN x # 0
+Later == LET S == []<>(x = 1) IN x # 1\nAny(a) == a\nCan(a) == ENABLED a\n";
+    let action = None;
+    for (init, want) in [
+        ("x = 0 /\\ ~Never", action),
+        ("x = 0 /\\ ~Unused", action),
+        ("x = 0 /\\ ~P(x)!Never", action),
+        ("x = 0 /\\ ~I!Never", action),
+        (
+            "x = 0 /\\ \\A i \\in 0..1 : LET S == x' = i IN ENABLED S",
+            action,
+        ),
+        // TLC unfolds these to the ENABLED
+        ("x = 0 /\\ LET S == x' = 1 IN ENABLED S", Some((4, 5, 4))),
+        ("x = 0 /\\ Can(x' = 1)", Some((4, 5, 4))),
+        ("x = 0 /\\ Any(x = 0)", Some((4, 5, 4))),
+        // every initial state is kept, where the predicate holds in `x = 1` alone
+        ("x \\in 0..2 /\\ ~Later", Some((4, 7, 2))),
+    ] {
+        let tla = spec(&format!(
+            "{other}{defs}Start == {init}\nSpec == Start /\\ [][Next]_x"
+        ));
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("D.tla"), instance).expect("write D");
+        let (tla, cfg) = write_spec(dir.path(), "M", &tla, "SPECIFICATION Spec\n");
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{init} on {backend}: {v}");
+            match want {
+                None => {
+                    assert_eq!((code, &v["result"]), (Some(151), &"stopped".into()), "{at}");
+                    let message = v["error"]["message"].as_str().expect("a message");
+                    let why = "TLC cannot handle this conjunct of the spec";
+                    assert!(message.contains(why), "{at}");
+                }
+                Some(answer) => {
+                    assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
+                    assert_eq!(crate::harness::counts(&v), answer, "{at}");
+                }
             }
         }
     }

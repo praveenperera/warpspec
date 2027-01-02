@@ -49,6 +49,7 @@ fn admit(request: &DeviceRequest<'_>, sealed: Option<&RunnableGpu>) -> Result<()
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod available {
+    use warpspec_lir::admission::Admitted;
     use warpspec_metal::Model;
     use warpspec_metal::live::{self, TableFull, TooLarge};
     use warpspec_metal::runtime::ArchiveUse;
@@ -87,19 +88,24 @@ mod available {
 
     /// `run`, reporting how the binary archive served the search
     pub fn run_reporting(request: &DeviceRequest<'_>, model: &Model, opts: &Options) -> MetalRun {
-        if let Err(stop) = admit(request, model.sealed()) {
-            return MetalRun {
-                exit: Err(stop),
-                archive: None,
-            };
-        }
-        let searched = warpspec_metal::bfs::search(model, opts);
+        let admitted = admit(request, model.sealed())
+            .and_then(|()| Ok((Admitted::check(model)?, Admitted::check(model)?)));
+        let (search, trace) = match admitted {
+            Ok(admitted) => admitted,
+            Err(stop) => {
+                return MetalRun {
+                    exit: Err(stop),
+                    archive: None,
+                };
+            }
+        };
+        let searched = warpspec_metal::bfs::search(search, opts);
         let archive = searched.as_ref().ok().map(|s| s.archive);
         let search = searched.map(|s| s.plain);
         let exit = settle_with(
             request,
             search,
-            || Tracer::open(model, MAX_RUN).map(Box::new),
+            || Tracer::open(trace, MAX_RUN).map(Box::new),
             |size| properties(model, size, opts),
         );
         MetalRun { exit, archive }
@@ -108,7 +114,7 @@ mod available {
     /// Runs the liveness pass over the graph the model's search found
     fn properties(model: &Model, size: GraphSize, opts: &Options) -> Result<PassEnd, DeviceStop> {
         let sized = live::Options::of_graph(size.states, size.edges, opts.group);
-        match live::run(model, &sized) {
+        match live::run(Admitted::check(model)?, &sized) {
             Ok(out) => Ok(out.verdict.into()),
             Err(e) if e.is::<TooLarge>() || e.is::<TableFull>() => {
                 Err(DeviceStop::Memory(e.to_string()))
@@ -121,9 +127,10 @@ mod available {
     /// only for a failing one
     pub fn walk(request: &WalkRequest<'_>, model: &Model) -> Result<DeviceExit, DeviceStop> {
         admit(request.device(), model.sealed())?;
-        let mut sim = Simulator::open(model, request.rule()).map_err(DeviceStop::of_search)?;
+        let mut sim = Simulator::open(Admitted::check(model)?, request.rule())
+            .map_err(DeviceStop::of_search)?;
         settle_walks(request, &mut sim, || {
-            Tracer::open(model, MAX_RUN)
+            Tracer::open(Admitted::check(model)?, MAX_RUN)
                 .map(Box::new)
                 .map_err(DeviceStop::of_search)
         })

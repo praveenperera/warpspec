@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::allowed::{Entry, Ground};
-use super::answer::{Answer, Aspect, Fallback, Limit, Run};
+use super::answer::{Answer, Aspect, Fallback, Limit, Part, Run};
+use super::differences::{Differences, Known};
+use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
 use super::record::{CaseId, Mode, Record, Row, Scope, Tlc, Was};
 use crate::verify::expected::TlcBug;
@@ -24,6 +27,14 @@ pub(super) struct Evidence {
     pub options: BTreeMap<CaseId, Ran>,
 }
 
+/// What reviewers accepted in place of TLC's answer
+#[derive(Clone, Copy)]
+pub(super) struct Reviewed<'a> {
+    pub stops: &'a [Entry],
+    pub differences: &'a Differences,
+    pub open: &'a OpenLosses,
+}
+
 /// One case's run in each mode of the check's scope
 pub(super) type Runs = BTreeMap<Mode, Run>;
 
@@ -31,8 +42,10 @@ pub(super) type Runs = BTreeMap<Mode, Run>;
 pub(super) struct Judgement {
     /// Why the evidence does not show that every answer is kept
     pub failures: Vec<Failure>,
-    /// Stops that replace an answer and do not fail
+    /// What is not TLC's answer and does not fail
     pub excused: Vec<Excused>,
+    /// How many lost answers `open-losses.toml` has, which fail no check but a release's
+    pub open: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +70,27 @@ pub(super) enum Failure {
         list: CaseId,
         why: Loss,
     },
+    /// `differences.toml` lists a difference from TLC that is gone in these modes
+    StaleDifference {
+        case: CaseId,
+        part: Part,
+        modes: Vec<Mode>,
+    },
+    /// A release has a listed difference that `docs/tlc-compatibility.md` does not explain
+    Undocumented {
+        case: CaseId,
+        part: Part,
+    },
+    /// An answer `open-losses.toml` has is not lost
+    OpenLossGone(Cell),
+    /// An answer `open-losses.toml` has is lost in another way
+    OpenLossChanged {
+        cell: Cell,
+        was: Gives,
+        now: Gives,
+    },
+    /// A release with this many entries in `open-losses.toml`
+    OpenLosses(usize),
 }
 
 /// What is wrong with one mode's run
@@ -92,7 +126,7 @@ pub(super) struct Excused {
     pub why: Excuse,
 }
 
-/// Why a stop may replace the baseline's answer
+/// Why a run that is not TLC's answer loses nothing
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Excuse {
     /// The baseline's verdict was not TLC's, or was TLC's documented wrong one
@@ -100,6 +134,28 @@ pub(super) enum Excuse {
     /// The baseline ran out of time or memory, so whether it had an answer is not known
     NotCaptured(Limit),
     Allowed(Ground),
+    /// No stop: TLC's verdict, with listed differences that the baseline had too
+    Listed(Vec<Part>),
+}
+
+impl Failure {
+    /// Whether it is about the evidence and not about an answer
+    pub fn is_of_evidence(&self) -> bool {
+        match self {
+            Self::StaleCommit { .. }
+            | Self::OtherRecord
+            | Self::MissingCase(_)
+            | Self::MissingMode { .. }
+            | Self::UnknownCase(_) => true,
+            Self::Mode { .. }
+            | Self::Options { .. }
+            | Self::StaleDifference { .. }
+            | Self::Undocumented { .. }
+            | Self::OpenLossGone(_)
+            | Self::OpenLossChanged { .. }
+            | Self::OpenLosses(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for Failure {
@@ -114,6 +170,27 @@ impl fmt::Display for Failure {
             Self::UnknownCase(case) => write!(f, "UNKNOWN {case}: not in the record"),
             Self::Mode { case, mode, why } => write!(f, "{} {case} {mode}: {why}", why.label()),
             Self::Options { list, why } => write!(f, "{} {list}: {why}", why.label()),
+            Self::StaleDifference { case, part, modes } => write!(
+                f,
+                "STALE {case}: {part} is TLC's now in {}; remove that from differences.toml",
+                list(modes)
+            ),
+            Self::Undocumented { case, part } => write!(
+                f,
+                "UNDOCUMENTED {case}: {part} is not TLC's, and docs/tlc-compatibility.md does not say so"
+            ),
+            Self::OpenLossGone(cell) => write!(
+                f,
+                "STALE {cell}: not lost any more; remove it from open-losses.toml"
+            ),
+            Self::OpenLossChanged { cell, was, now } => write!(
+                f,
+                "STALE {cell}: open-losses.toml says {was}, and the build gives {now}"
+            ),
+            Self::OpenLosses(count) => write!(
+                f,
+                "OPEN open-losses.toml: a release keeps every answer, and {count} are lost"
+            ),
         }
     }
 }
@@ -134,10 +211,6 @@ impl Loss {
 
 impl fmt::Display for Loss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let list = |aspects: &[Aspect]| {
-            let names: Vec<_> = aspects.iter().map(Aspect::to_string).collect();
-            names.join(", ")
-        };
         match self {
             Self::Stopped { kind, message } => {
                 write!(f, "the baseline answered, now stopped ({kind}): {message}")
@@ -168,11 +241,16 @@ impl fmt::Display for Loss {
 
 impl fmt::Display for Excused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "EXCUSED {} {}: ", self.case, self.mode)?;
+        let label = match &self.why {
+            Excuse::Listed(_) => "DIFFERS",
+            Excuse::BaselineWrong | Excuse::NotCaptured(_) | Excuse::Allowed(_) => "EXCUSED",
+        };
+        write!(f, "{label} {} {}: ", self.case, self.mode)?;
         match &self.why {
+            Excuse::Listed(parts) => write!(f, "{} not TLC's, as listed", list(parts)),
             Excuse::BaselineWrong => f.write_str("stops where the baseline's verdict was wrong"),
             Excuse::NotCaptured(limit) => {
-                write!(f, "stops where the baseline ran out of {limit}")
+                write!(f, "no answer, where the baseline ran out of {limit}")
             }
             Excuse::Allowed(ground) => {
                 let (document, _) = ground.rule();
@@ -182,15 +260,20 @@ impl fmt::Display for Excused {
     }
 }
 
+fn list<T: fmt::Display>(items: &[T]) -> String {
+    let names: Vec<_> = items.iter().map(T::to_string).collect();
+    names.join(", ")
+}
+
 /// Whether `evidence` shows that the build of `commit` keeps the answers of `shard`, except
-/// where `entries` allow a stop
+/// where `reviewed` allows a stop or a difference from TLC
 pub(super) fn judge(
     record: &Record,
     record_sha256: &Sha256Digest,
     (scope, shard): (Scope, Shards),
     commit: &CommitSha,
     evidence: &Evidence,
-    entries: &[Entry],
+    reviewed: Reviewed<'_>,
 ) -> Judgement {
     let stale = if evidence.commit != *commit {
         Some(Failure::StaleCommit {
@@ -205,7 +288,7 @@ pub(super) fn judge(
     if let Some(stale) = stale {
         return Judgement {
             failures: vec![stale],
-            excused: Vec::new(),
+            ..Judgement::default()
         };
     }
     let rows: BTreeMap<_, _> = shard.of(record).map(|row| (&row.case.id, row)).collect();
@@ -215,18 +298,25 @@ pub(super) fn judge(
             judgement.failures.push(Failure::MissingCase((*id).clone()));
             continue;
         };
-        for &mode in scope.modes() {
+        for mode in row.modes(scope) {
             let case = (*id).clone();
             let Some(run) = runs.get(&mode) else {
                 judgement.failures.push(Failure::MissingMode { case, mode });
                 continue;
             };
-            match with_entries(row, runs, mode, run, entries) {
+            match with_entries(row, runs, mode, run, reviewed) {
                 Finding::Kept => {}
                 Finding::Lost(why) => judgement.failures.push(Failure::Mode { case, mode, why }),
                 Finding::Excused(why) => judgement.excused.push(Excused { case, mode, why }),
             }
         }
+        let now = |mode| match runs.get(&mode) {
+            Some(Run::Answered { answer, .. }) => {
+                row.tlc.get(mode.search()).differences(answer, mode)
+            }
+            Some(Run::Stopped { .. } | Run::CutOff(_) | Run::NoReport { .. }) | None => None,
+        };
+        (judgement.failures).extend(reviewed.differences.problems(id, scope, scope.modes(), now));
     }
     judgement.failures.extend(
         (evidence.runs.keys())
@@ -237,12 +327,16 @@ pub(super) fn judge(
     for (id, row) in &lists {
         match evidence.options.get(*id) {
             None => judgement.failures.push(Failure::MissingCase((*id).clone())),
-            Some(ran) => judgement
-                .failures
-                .extend(row.loss(ran).map(|why| Failure::Options {
+            Some(ran) => {
+                let why = row.loss(ran, reviewed.differences);
+                judgement.failures.extend(why.map(|why| Failure::Options {
                     list: (*id).clone(),
                     why,
-                })),
+                }));
+                let mode = row.list.mode();
+                let now = |_| row.differences(ran);
+                (judgement.failures).extend(reviewed.differences.problems(id, scope, &[mode], now));
+            }
         }
     }
     judgement.failures.extend(
@@ -250,6 +344,21 @@ pub(super) fn judge(
             .filter(|id| !lists.contains_key(id))
             .map(|id| Failure::UnknownCase(id.clone())),
     );
+    match scope {
+        Scope::Engines | Scope::Full => {
+            let ran = |cell: &Cell| match cell {
+                Cell::Case(case, mode) => {
+                    (evidence.runs.get(case)).is_some_and(|runs| runs.contains_key(mode))
+                }
+                Cell::Options(list) => evidence.options.contains_key(list),
+            };
+            judgement.open = reviewed.open.settle(&mut judgement.failures, ran);
+        }
+        Scope::Release if reviewed.open.len() > 0 => {
+            (judgement.failures).push(Failure::OpenLosses(reviewed.open.len()));
+        }
+        Scope::Release => {}
+    }
     judgement
 }
 
@@ -259,8 +368,66 @@ enum Finding {
     Excused(Excuse),
 }
 
-fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, entries: &[Entry]) -> Finding {
-    let found = finding(row, mode, run);
+impl Differences {
+    /// The entries for `case` that do not hold in the `ran` modes, or may not ship. `now` gives what
+    /// the answer differs in, or none where there is no answer to compare
+    fn problems(
+        &self,
+        case: &CaseId,
+        scope: Scope,
+        ran: &[Mode],
+        now: impl Fn(Mode) -> Option<Vec<Aspect>>,
+    ) -> Vec<Failure> {
+        let mut problems = Vec::new();
+        for (part, entry) in self.of(case) {
+            let gone = |mode: &Mode| {
+                entry.modes.contains(mode)
+                    && now(*mode).is_some_and(|differs| !differs.contains(&Aspect::Part(part)))
+            };
+            let modes: Vec<_> = ran.iter().copied().filter(gone).collect();
+            if !modes.is_empty() {
+                let case = case.clone();
+                problems.push(Failure::StaleDifference { case, part, modes });
+            }
+            match (scope, entry.known) {
+                (Scope::Release, Known::Undocumented) => problems.push(Failure::Undocumented {
+                    case: case.clone(),
+                    part,
+                }),
+                (Scope::Release, Known::Documented) | (Scope::Engines | Scope::Full, _) => {}
+            }
+        }
+        problems
+    }
+
+    /// The listed parts where `got` has TLC's verdict, and every part it differs in is listed and
+    /// is what the baseline gave
+    pub(super) fn cover(
+        &self,
+        case: &CaseId,
+        mode: Mode,
+        differs: &[Aspect],
+        was: Option<&Answer>,
+        got: &Answer,
+    ) -> Option<Vec<Part>> {
+        let was = was?;
+        // both ways, as an answer that leaves a part out does not differ in it from any other
+        let changed = [was.differences(got, mode), got.differences(was, mode)].concat();
+        differs
+            .iter()
+            .map(|aspect| match aspect {
+                Aspect::Exit | Aspect::Failure => None,
+                Aspect::Part(part) => {
+                    (self.lists(case, *part, mode) && !changed.contains(aspect)).then_some(*part)
+                }
+            })
+            .collect()
+    }
+}
+
+fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, reviewed: Reviewed<'_>) -> Finding {
+    let entries = reviewed.stops;
+    let found = finding(row, mode, run, reviewed.differences);
     if let Finding::Lost(Loss::NoLongerCompiled(_)) = found {
         return match entries
             .iter()
@@ -274,9 +441,9 @@ fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, entries: &[Entry]
         return found;
     };
     match found {
-        Finding::Kept => Finding::Lost(Loss::StaleEntry),
+        Finding::Kept | Finding::Excused(Excuse::Listed(_)) => Finding::Lost(Loss::StaleEntry),
         Finding::Lost(Loss::Stopped { .. }) | Finding::Excused(_) => {
-            if holds(entry.ground, row, runs, mode) {
+            if holds(entry.ground, row, runs, mode, reviewed.differences) {
                 Finding::Excused(Excuse::Allowed(entry.ground))
             } else {
                 Finding::Lost(Loss::GroundFails(entry.ground))
@@ -286,7 +453,7 @@ fn with_entries(row: &Row, runs: &Runs, mode: Mode, run: &Run, entries: &[Entry]
     }
 }
 
-fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode) -> bool {
+fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode, differences: &Differences) -> bool {
     let tlc = row.tlc.get(mode.search());
     match ground {
         Ground::JavaStringOrder { .. } => [Mode::Interp, Mode::AutoCold, Mode::AutoWarm]
@@ -295,13 +462,15 @@ fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode) -> bool {
             .all(|(mode, run)| {
                 matches!(run, Run::Answered { .. })
                     && matches!(
-                        finding(row, mode, run),
-                        Finding::Kept | Finding::Lost(Loss::NoLongerCompiled(_))
+                        finding(row, mode, run, differences),
+                        Finding::Kept
+                            | Finding::Excused(Excuse::Listed(_))
+                            | Finding::Lost(Loss::NoLongerCompiled(_))
                     )
             }),
         Ground::InitErrorTotals { .. } => match row.was.get(mode) {
             Was::Answered { answer, .. } => (tlc.differences(answer, mode))
-                .is_some_and(|differs| differs.contains(&Aspect::Counts)),
+                .is_some_and(|differs| differs.contains(&Aspect::Part(Part::Counts))),
             Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => false,
         },
         Ground::TlcBug { bug, .. } => row.case.tlc_bug(mode.search()) == Some(bug),
@@ -348,10 +517,15 @@ impl<'a> Reference<'a> {
     }
 }
 
-fn finding(row: &Row, mode: Mode, run: &Run) -> Finding {
+fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Finding {
     let reference = Reference::of(row, mode);
     match run {
-        Run::CutOff(limit) => Finding::Lost(Loss::CutOff(*limit)),
+        Run::CutOff(limit) => match row.was.get(mode) {
+            Was::NotCaptured(_) => Finding::Excused(Excuse::NotCaptured(*limit)),
+            Was::MatchedTlc(_) | Was::Answered { .. } | Was::Stopped { .. } => {
+                Finding::Lost(Loss::CutOff(*limit))
+            }
+        },
         Run::NoReport { detail } => Finding::Lost(Loss::NoReport(detail.clone())),
         Run::Stopped { kind, message } => {
             let baseline_right = match (row.was.get(mode), &reference) {
@@ -391,13 +565,25 @@ fn finding(row: &Row, mode: Mode, run: &Run) -> Finding {
                 }
                 Reference::OnlyTlcsWrong(_) | Reference::None => (None, Loss::NotTlcs),
             };
-            match differs {
-                Some(differs) if !differs.is_empty() => Finding::Lost(loss(differs)),
-                Some(_) | None => (row.was.get(mode).by())
-                    .and_then(|was| by.no_longer_compiled(was))
-                    .map_or(Finding::Kept, |why| {
-                        Finding::Lost(Loss::NoLongerCompiled(why.clone()))
-                    }),
+            let was = row.was.get(mode);
+            let before = match was {
+                Was::Answered { answer, .. } => Some(answer),
+                Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => None,
+            };
+            let kept = match differs {
+                Some(differs) if !differs.is_empty() => {
+                    match differences.cover(&row.case.id, mode, &differs, before, got) {
+                        Some(listed) => Finding::Excused(Excuse::Listed(listed)),
+                        None => return Finding::Lost(loss(differs)),
+                    }
+                }
+                Some(_) | None => Finding::Kept,
+            };
+            // a race reports a fallback only where the compiled model stops first
+            let compiled = was.by().filter(|_| !mode.is_race());
+            match compiled.and_then(|was| by.no_longer_compiled(was)) {
+                Some(why) => Finding::Lost(Loss::NoLongerCompiled(why.clone())),
+                None => kept,
             }
         }
     }
@@ -408,18 +594,14 @@ pub(super) fn same_verdict(tlc: &Tlc, got: &Answer, mode: Mode) -> bool {
     tlc.differences(got, mode).is_some_and(|differs| {
         differs.iter().all(|aspect| match aspect {
             Aspect::Exit | Aspect::Failure => false,
-            Aspect::OtherProperties
-            | Aspect::Counts
-            | Aspect::Trace
-            | Aspect::Prints
-            | Aspect::RepeatedPrints
-            | Aspect::Registers => true,
+            Aspect::Part(_) => true,
         })
     })
 }
 
 /// The share of the record one job checks
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub(super) struct Shards {
     index: usize,
     total: usize,
@@ -427,6 +609,15 @@ pub(super) struct Shards {
 
 impl Shards {
     pub const ALL: Self = Self { index: 1, total: 1 };
+
+    /// Fails where the share is empty, as a check of nothing passes
+    pub fn ensure_cases(self, record: &Record) -> Result<()> {
+        ensure!(
+            self.of(record).next().is_some(),
+            "part {self} of the record has no case"
+        );
+        Ok(())
+    }
 
     pub fn of(self, record: &Record) -> impl Iterator<Item = &Row> {
         self.share(record.rows.values())
@@ -441,6 +632,26 @@ impl Shards {
 
     fn share<T>(self, items: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
         items.skip(self.index - 1).step_by(self.total)
+    }
+}
+
+impl fmt::Display for Shards {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.index, self.total)
+    }
+}
+
+impl From<Shards> for String {
+    fn from(shards: Shards) -> Self {
+        shards.to_string()
+    }
+}
+
+impl TryFrom<String> for Shards {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
     }
 }
 

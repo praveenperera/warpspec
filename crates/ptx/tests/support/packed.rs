@@ -296,6 +296,7 @@ const FIXTURES: &[&str] = &[
     "init_prop_later_error",
     "init_prop_order",
     "init_prop_then_inv",
+    "key_widths",
     "lazy_union",
     "listed_runtime_effect",
     "membership_guards",
@@ -311,6 +312,7 @@ const FIXTURES: &[&str] = &[
     "pruning_fault",
     "runtime_effect",
     "sim_pruned_copies",
+    "swap_keys",
     "sym_bitset_wide",
     "variant_msgs",
     "varying_domain",
@@ -476,7 +478,7 @@ fn catalog() -> &'static Catalog {
     &MODELS
 }
 
-const EXPECTED_VERDICT_DECLINED: [&str; 11] = [
+const EXPECTED_VERDICT_DECLINED: [&str; 10] = [
     "init_prop_error_pruned",
     "live_ewd998_atd",
     "live_init_prune_div",
@@ -487,15 +489,9 @@ const EXPECTED_VERDICT_DECLINED: [&str; 11] = [
     "pruned_seq_guard_fork",
     "pruned_seq_prop",
     "variant_msgs",
-    "varying_domain",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 4] = [
-    "membership_guards",
-    "normalized_fn",
-    "variant_msgs",
-    "varying_domain",
-];
+const EXPECTED_PROBE_DECLINED: [&str; 3] = ["membership_guards", "normalized_fn", "variant_msgs"];
 
 pub const EXPECTED_PROBE_ONLY: [&str; 7] = [
     "init_prop_error_pruned",

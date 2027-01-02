@@ -1,12 +1,20 @@
 //! The application of a name to arguments, and the arguments an operator parameter takes
 
 use super::references::{Occurrence, Target, entry_for};
-use super::{Argument, LocalEntry, Resolver, mk, undefined, unqualified, unsupported};
+use super::{
+    Argument, DefScope, Home, LocalEntry, Resolver, mk, undefined, unqualified, unsupported,
+};
 use crate::binding::TableId;
 use crate::hir::{ConstId, Entry, Expr, ExprKind, Lambda, LocalSlot, Reference};
 use crate::overrides::StartupLiteral;
 use std::sync::Arc;
 use warpspec_syntax::lower::{Ast, Name};
+
+/// How many of the operands of a call the source did not write: those that lowering put before
+/// `args`, and those an ENABLED reads again past them
+fn unwritten_args(name: &Name, args: &[Ast], operands: &[Expr]) -> u32 {
+    name.synthetic_args() + (operands.len() - args.len()) as u32
+}
 
 impl<'a> Resolver<'a> {
     /// An argument for a parameter of arity `arity`: an operator when it is positive
@@ -49,7 +57,10 @@ impl<'a> Resolver<'a> {
                 {
                     self.expr(a)
                 }
-                _ => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
+                entry => match self.operator_slot(n, slot, &entry) {
+                    Ok(slot) => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
+                    Err(refused) => refused,
+                },
             };
         }
         let found = match self.found(n) {
@@ -131,6 +142,53 @@ impl<'a> Resolver<'a> {
         })))
     }
 
+    /// The arguments `args` for parameters of the arities `arities`, then again those at the
+    /// positions `branched`, as an ENABLED in the operator reads them
+    /// ([`Branched`](super::Branched))
+    fn operands(
+        &mut self,
+        name: &Name,
+        args: &[Ast],
+        arities: &[u32],
+        branched: &[u32],
+    ) -> Result<Vec<Expr>, Expr> {
+        let arity = |i: usize| arities.get(i).copied().unwrap_or(0);
+        let mut operands: Vec<Expr> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| self.arg(a, arity(i)))
+            .collect();
+        if branched.is_empty() {
+            return Ok(operands);
+        }
+        let stated = match &self.home {
+            Home::Definition(scope) => scope,
+            Home::Sites => (self.g.fresh.scope_of(name)).unwrap_or(&DefScope::Outside),
+        };
+        let home = match stated {
+            DefScope::Inside(f) => Some(f.clone()),
+            DefScope::Outside => None,
+            DefScope::Ambiguous => {
+                return Err(unsupported(format!(
+                    "an operator passed to {name}, which reads it under an ENABLED, stated alike \
+                     inside different instances, which one namespace cannot tell apart"
+                )));
+            }
+        };
+        for &i in branched {
+            let Some(a) = args.get(i as usize) else {
+                continue;
+            };
+            let (fresh, branch) = (self.fresh.clone(), self.branch);
+            self.fresh.clone_from(&home);
+            self.enter_branch();
+            operands.push(self.arg(a, arity(i as usize)));
+            self.fresh = fresh;
+            self.branch = branch;
+        }
+        Ok(operands)
+    }
+
     pub(super) fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
         let literal_body = StartupLiteral::of(body).is_some();
         let body = self.with_frame(
@@ -189,7 +247,7 @@ impl<'a> Resolver<'a> {
             if self.passes_undefined(name, &e) {
                 return mark_var(undefined(name));
             }
-            match e {
+            match e.clone() {
                 LocalEntry::LetNative {
                     bi,
                     arities,
@@ -203,22 +261,34 @@ impl<'a> Resolver<'a> {
                 LocalEntry::LetRefused(refusal) => {
                     return mark_var(mk(ExprKind::Unsupported(refusal)));
                 }
-                LocalEntry::LetDef { arities, wrapped } => {
-                    let args = args
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
-                        .collect();
+                LocalEntry::LetDef {
+                    arities,
+                    wrapped,
+                    branched,
+                    ..
+                } => {
+                    let slot = match self.operator_slot(name, slot, &e) {
+                        Ok(slot) => slot,
+                        Err(refused) => return refused,
+                    };
+                    let operands = match self.operands(name, args, &arities, &branched) {
+                        Ok(operands) => operands,
+                        Err(refused) => return refused,
+                    };
                     let reference = Reference {
                         entry: entry_for(wrapped, false, name.origin()),
-                        synthetic_args: name.synthetic_args(),
+                        synthetic_args: unwritten_args(name, args, &operands),
                     };
                     return mark_var(Expr::with_reference(
-                        ExprKind::CallLocal(slot, args),
+                        ExprKind::CallLocal(slot, operands),
                         reference,
                     ));
                 }
                 _ => {
+                    let slot = match self.operator_slot(name, slot, &e) {
+                        Ok(slot) => slot,
+                        Err(refused) => return refused,
+                    };
                     let args = args
                         .iter()
                         .map(|a| self.argument(a, Argument::Infer))
@@ -241,6 +311,9 @@ impl<'a> Resolver<'a> {
                     return applied;
                 }
             }
+        }
+        if let Some(fresh) = self.fresh_var(name, |r| r.apply(name, args)) {
+            return fresh;
         }
         let found = match self.found(name) {
             Ok(Occurrence::Undefined) => {
@@ -327,17 +400,19 @@ impl<'a> Resolver<'a> {
                     args.len()
                 )));
             }
-            let args = args
-                .iter()
-                .zip(arities)
-                .map(|(a, &k)| self.arg(a, k))
-                .collect();
+            let operands = match self.operands(name, args, arities, &self.branched.of_op(id)) {
+                Ok(operands) => operands,
+                Err(refused) => return refused,
+            };
             let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
             let reference = Reference {
                 entry: entry_for(self.op_wrapped(id), rebound, name.origin()),
-                synthetic_args: name.synthetic_args(),
+                synthetic_args: unwritten_args(name, args, &operands),
             };
-            return mark_var(Expr::with_reference(ExprKind::Call(here, args), reference));
+            return mark_var(Expr::with_reference(
+                ExprKind::Call(here, operands),
+                reference,
+            ));
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");

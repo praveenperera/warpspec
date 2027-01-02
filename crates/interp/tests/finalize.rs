@@ -1322,7 +1322,7 @@ mod compiled {
     use warpspec_abi::wire::claim::{
         Acceptance, Admission, BfsExit, Candidate, Check, ContinueExit, Edge, Emission, ExitClaim,
         Expansion, FinishedCounts, History, InitExit, InitFault, InitTail, InitialCheck, Lasso,
-        LassoExit, Node, Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
+        LassoExit, LassoStates, Node, Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
     };
     use warpspec_interp::{
         CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, CompilerInput,
@@ -1624,6 +1624,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                                 name: "Live".to_owned().try_into().unwrap(),
                             },
                             initial: 0,
+                            states: LassoStates::Found,
                             nodes,
                             close_to: 0,
                             acceptance: if check.accept.is_empty() {
@@ -1776,6 +1777,7 @@ Show == [n |-> x]"#,
                                 name: "Live".to_owned().try_into().unwrap(),
                             },
                             initial: 0,
+                            states: LassoStates::Found,
                             nodes: vec![Node {
                                 state: vec![0],
                                 tableau: if change == "tableau" {

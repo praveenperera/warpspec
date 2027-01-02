@@ -5,8 +5,9 @@ at run time and dispatches them on Apple silicon. `warpspec-gpu` decides what
 runs next; see its [README](../gpu/README.md) for the rules both GPU backends
 share.
 
-`Model::from_runnable` takes a lowered model, and `bfs::run`, `compact::run`,
-`live::run`, `sim::Simulator` and `trace::Tracer` run it. Everything but `Model`
+`Model::from_runnable` takes a lowered model and `Admitted::check` admits it to
+one mode. `bfs::run`, `compact::run`, `live::run`, `sim::Simulator` and
+`trace::Tracer` each take the `Admitted` of their mode. Everything but `Model`
 exists only on macOS.
 
 ## Modules

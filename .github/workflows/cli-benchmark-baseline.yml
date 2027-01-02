@@ -67,7 +67,7 @@ jobs:
           scripts/bench_baseline.sh verify "$COMMIT" "$RUNNER_TEMP/baseline"
 
       - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
-        if: steps.cached.outputs.cache-hit != 'true'
+        if: steps.cached.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
         with:
           path: ${{ runner.temp }}/baseline
           key: cli-benchmark-baseline-${{ steps.base.outputs.key }}

@@ -87,10 +87,25 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 self.canonicalize_rows(&mut rows, JoinMode::Standard);
                 Shape::Records(rows.into())
             }
-            (Shape::Fun { range: x, .. }, Shape::Fun { keys, range: y }) => Shape::Fun {
-                keys,
-                range: self.widen(x, y, steps),
-            },
+            (
+                Shape::Fun {
+                    keys: was,
+                    range: x,
+                    own: xs,
+                },
+                Shape::Fun {
+                    keys,
+                    range: y,
+                    own: ys,
+                },
+            ) => {
+                let range = self.widen(x, y, steps);
+                let own = match was == keys {
+                    true => self.paired((x, xs), (y, ys), |s, x, y| s.widen(x, y, steps)),
+                    false => None,
+                };
+                self.ranged(keys, range, own)
+            }
             (
                 Shape::Fun { range: x, .. } | Shape::Map { range: x, .. },
                 Shape::Map { keys, range: y },
@@ -115,6 +130,47 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 }
             }
             (_, shape) => shape,
+        };
+        self.add(shape)
+    }
+
+    /// `x` with no end to any integer in it. Two integers that grow by turns open one side for
+    /// each call of [`Self::widen`]
+    pub fn unending(&mut self, x: ShapeId<C>) -> ShapeId<C> {
+        let x = self.open(x);
+        let shape = match self.get(x).clone() {
+            Shape::Int(_) => Shape::Int(Span::OPEN),
+            Shape::Set { elem, card } => Shape::Set {
+                elem: self.unending(elem),
+                card,
+            },
+            Shape::Seq { elem, len } => Shape::Seq {
+                elem: self.unending(elem),
+                len,
+            },
+            Shape::Tuple(xs) => Shape::Tuple(xs.iter().map(|x| self.unending(*x)).collect()),
+            Shape::Records(rows) => {
+                let mut rows: Vec<Row<C>> = (rows.iter())
+                    .map(|row| {
+                        let fields = row.0.iter();
+                        Row(fields
+                            .map(|(n, x)| (n.clone(), self.unending(*x)))
+                            .collect())
+                    })
+                    .collect();
+                self.canonicalize_rows(&mut rows, JoinMode::Standard);
+                Shape::Records(rows.into())
+            }
+            Shape::Fun { keys, range, own } => {
+                let range = self.unending(range);
+                let own = own.map(|own| own.iter().map(|x| self.unending(*x)).collect());
+                self.ranged(keys, range, own)
+            }
+            Shape::Map { keys, range } => Shape::Map {
+                keys,
+                range: self.unending(range),
+            },
+            shape @ (Shape::Bottom | Shape::Dynamic | Shape::Value(_) | Shape::Atoms(_)) => shape,
         };
         self.add(shape)
     }

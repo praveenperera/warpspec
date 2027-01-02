@@ -1,0 +1,703 @@
+{
+  "case": {
+    "id": "RegisterBreaksInvariant",
+    "spec": "results/kept-answers/specs/registers/RegisterBreaksInvariant.tla",
+    "cfg": "RegisterBreaksInvariant"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RegisterBreaksInvariant.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "RegisterBreaksInvariant.tla": "900fde6e87715c7ed8cb0ad9f8e2c48000d7037b14b2e76069cbf7a3757466c0"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 5
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          },
+          {
+            "x": "4"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": [
+          {
+            "index": 1,
+            "value": "1"
+          },
+          {
+            "index": 1,
+            "value": "2"
+          },
+          {
+            "index": 1,
+            "value": "4"
+          },
+          {
+            "index": 1,
+            "value": "8"
+          },
+          {
+            "index": 1,
+            "value": "16"
+          }
+        ]
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 7,
+          "distinct": 6,
+          "depth": 6
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          },
+          {
+            "x": "4"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": [
+          {
+            "index": 1,
+            "value": "1"
+          },
+          {
+            "index": 1,
+            "value": "2"
+          },
+          {
+            "index": 1,
+            "value": "4"
+          },
+          {
+            "index": 1,
+            "value": "8"
+          },
+          {
+            "index": 1,
+            "value": "16"
+          },
+          {
+            "index": 1,
+            "value": "32"
+          }
+        ]
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          },
+          {
+            "x": "4"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": [
+          {
+            "index": 1,
+            "value": "1"
+          },
+          {
+            "index": 1,
+            "value": "2"
+          },
+          {
+            "index": 1,
+            "value": "4"
+          },
+          {
+            "index": 1,
+            "value": "8"
+          },
+          {
+            "index": 1,
+            "value": "16"
+          },
+          {
+            "index": 1,
+            "value": "32"
+          },
+          {
+            "index": 1,
+            "value": "64"
+          },
+          {
+            "index": 1,
+            "value": "128"
+          },
+          {
+            "index": 1,
+            "value": "256"
+          },
+          {
+            "index": 1,
+            "value": "512"
+          },
+          {
+            "index": 1,
+            "value": "1024"
+          },
+          {
+            "index": 1,
+            "value": "2048"
+          },
+          {
+            "index": 1,
+            "value": "4096"
+          },
+          {
+            "index": 1,
+            "value": "8192"
+          },
+          {
+            "index": 1,
+            "value": "16384"
+          },
+          {
+            "index": 1,
+            "value": "32768"
+          },
+          {
+            "index": 1,
+            "value": "65536"
+          },
+          {
+            "index": 1,
+            "value": "131072"
+          },
+          {
+            "index": 1,
+            "value": "262144"
+          },
+          {
+            "index": 1,
+            "value": "524288"
+          },
+          {
+            "index": 1,
+            "value": "1048576"
+          },
+          {
+            "index": 1,
+            "value": "2097152"
+          },
+          {
+            "index": 1,
+            "value": "4194304"
+          },
+          {
+            "index": 1,
+            "value": "8388608"
+          },
+          {
+            "index": 1,
+            "value": "16777216"
+          },
+          {
+            "index": 1,
+            "value": "33554432"
+          },
+          {
+            "index": 1,
+            "value": "67108864"
+          },
+          {
+            "index": 1,
+            "value": "134217728"
+          },
+          {
+            "index": 1,
+            "value": "268435456"
+          },
+          {
+            "index": 1,
+            "value": "536870912"
+          },
+          {
+            "index": 1,
+            "value": "1073741824"
+          }
+        ]
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          },
+          {
+            "x": "4"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": [
+          {
+            "index": 1,
+            "value": "1"
+          },
+          {
+            "index": 1,
+            "value": "2"
+          },
+          {
+            "index": 1,
+            "value": "4"
+          },
+          {
+            "index": 1,
+            "value": "8"
+          },
+          {
+            "index": 1,
+            "value": "16"
+          },
+          {
+            "index": 1,
+            "value": "32"
+          },
+          {
+            "index": 1,
+            "value": "64"
+          },
+          {
+            "index": 1,
+            "value": "128"
+          },
+          {
+            "index": 1,
+            "value": "256"
+          },
+          {
+            "index": 1,
+            "value": "512"
+          },
+          {
+            "index": 1,
+            "value": "1024"
+          },
+          {
+            "index": 1,
+            "value": "2048"
+          },
+          {
+            "index": 1,
+            "value": "4096"
+          },
+          {
+            "index": 1,
+            "value": "8192"
+          },
+          {
+            "index": 1,
+            "value": "16384"
+          },
+          {
+            "index": 1,
+            "value": "32768"
+          },
+          {
+            "index": 1,
+            "value": "65536"
+          },
+          {
+            "index": 1,
+            "value": "131072"
+          },
+          {
+            "index": 1,
+            "value": "262144"
+          },
+          {
+            "index": 1,
+            "value": "524288"
+          },
+          {
+            "index": 1,
+            "value": "1048576"
+          },
+          {
+            "index": 1,
+            "value": "2097152"
+          },
+          {
+            "index": 1,
+            "value": "4194304"
+          },
+          {
+            "index": 1,
+            "value": "8388608"
+          },
+          {
+            "index": 1,
+            "value": "16777216"
+          },
+          {
+            "index": 1,
+            "value": "33554432"
+          },
+          {
+            "index": 1,
+            "value": "67108864"
+          },
+          {
+            "index": 1,
+            "value": "134217728"
+          },
+          {
+            "index": 1,
+            "value": "268435456"
+          },
+          {
+            "index": 1,
+            "value": "536870912"
+          },
+          {
+            "index": 1,
+            "value": "1073741824"
+          }
+        ]
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --dfid checks once a state's successors are all found; run without --dfid"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --dfid checks once a state's successors are all found; run without --dfid"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            },
+            {
+              "x": "2"
+            },
+            {
+              "x": "3"
+            },
+            {
+              "x": "4"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [
+            {
+              "index": 1,
+              "value": "1"
+            },
+            {
+              "index": 1,
+              "value": "2"
+            },
+            {
+              "index": 1,
+              "value": "4"
+            },
+            {
+              "index": 1,
+              "value": "8"
+            },
+            {
+              "index": 1,
+              "value": "16"
+            }
+          ]
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            },
+            {
+              "x": "2"
+            },
+            {
+              "x": "3"
+            },
+            {
+              "x": "4"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [
+            {
+              "index": 1,
+              "value": "1"
+            },
+            {
+              "index": 1,
+              "value": "2"
+            },
+            {
+              "index": 1,
+              "value": "4"
+            },
+            {
+              "index": 1,
+              "value": "8"
+            },
+            {
+              "index": 1,
+              "value": "16"
+            }
+          ]
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    }
+  }
+}

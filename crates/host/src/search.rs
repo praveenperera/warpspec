@@ -9,7 +9,7 @@
 mod bitmap;
 mod claims;
 mod direct;
-mod evidence;
+pub(crate) mod evidence;
 mod frontier;
 mod init;
 mod lineage;

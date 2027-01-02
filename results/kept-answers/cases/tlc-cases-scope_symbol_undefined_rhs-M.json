@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "tlc-cases-scope_symbol_undefined_rhs-M",
+    "spec": "tests/specs/tlc/cases/scope_symbol_undefined_rhs/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "3169f71394cc377a5a3578001eb553a657ead0d373fa71e52cf54408b6042ccd",
+    "M.tla": "d57e2976cef5fc8234add9c73b17dd18a1b1895818daba062a522d455265b090"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg entry for ++, scoped to a module or at a point"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Missing, which the root module's scope does not define, for ++, and TLC refuses that (\"substitutes for ++ with the undefined identifier Missing\")"
+      }
+    }
+  }
+}

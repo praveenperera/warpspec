@@ -20,20 +20,18 @@ static const unsigned ws_init_pruned[] = {0};
 // the lowest of two invariant codes, 0 being none
 static unsigned first_failure(unsigned a, unsigned b) { return a == 0 ? b : (b == 0 ? a : (a < b ? a : b)); }
 
-// The state's key, or false when evaluating it trapped, which only MSL's entry point reports
+// The state's key, or false when evaluating it trapped
 #ifdef WS_MSL
+typedef ulong ws_key_word;
+#else
+typedef ws_u64 ws_key_word;
+#endif
 static bool key_of(const State& s, unsigned long long& key) {
-    ulong k = 0;
+    ws_key_word k = 0;
     bool keyed = fingerprint(s, k);
     key = k;
     return keyed;
 }
-#else
-static bool key_of(const State& s, unsigned long long& key) {
-    key = (unsigned long long)fingerprint(s);
-    return true;
-}
-#endif
 
 struct HostSink {
     std::vector<State>* out;

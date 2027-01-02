@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
+use super::words::Phrase;
 use crate::verify::release_record::Sha256Digest;
 
 /// A body as its statements and table rows. A nested block or table is its own rows, and `{..}`
@@ -93,6 +94,12 @@ impl Body {
             .any(|row| row.tokens.iter().any(|token| token == name))
     }
 
+    /// Whether its strings, in order, have `phrase`. Each element of a list may be its own row
+    pub fn says(&self, phrase: &Phrase) -> bool {
+        let strings = (self.rows.iter().flat_map(|row| &row.tokens)).filter(|t| is_string(t));
+        phrase.is_in(strings.map(|token| token.trim_start_matches(['b', 'c', 'r', '#'])))
+    }
+
     /// How `now` expects less than this body did, if it does
     pub fn weaker(&self, now: &Self) -> Option<Weaker> {
         let (all, all_now): (Vec<_>, Vec<_>) =
@@ -147,7 +154,7 @@ impl Body {
         }
         let new = left(&all_now, &all);
         let found =
-            (exits_now_stops(&gone, &new).into_iter()).chain(self.stops_also_accepted(&new));
+            (exits_now_stops(&gone, &new).into_iter()).chain(self.stops_also_accepted(&gone, &new));
         for found in found {
             let known = |now: &String| refused.iter().any(|r| r.now.contains(now));
             if !found.now.iter().all(known) {
@@ -158,14 +165,17 @@ impl Body {
     }
 
     /// The conditions of `new` that accept a stop of an input this body already had, whose answer
-    /// may still be accepted beside it
-    fn stops_also_accepted(&self, new: &[&Row]) -> Vec<Refused> {
+    /// may still be accepted beside it. One that edits a condition of `gone` and is no wider
+    /// accepts nothing more
+    fn stops_also_accepted(&self, gone: &[&Row], new: &[&Row]) -> Vec<Refused> {
         let had = self.literals();
-        (new.iter())
+        let accepts_stop = |row: &&&Row| row.expects == Expects::Refusal && row.tokens[0] == "if";
+        let mut before: Vec<_> = gone.iter().filter(accepts_stop).collect();
+        (new.iter().filter(accepts_stop))
+            .filter(|row| row.about.iter().all(|input| had.contains(input.as_str())))
             .filter(|row| {
-                row.expects == Expects::Refusal
-                    && row.tokens[0] == "if"
-                    && row.about.iter().all(|input| had.contains(input.as_str()))
+                let edited = before.iter().position(|was| was.is_narrowed_into(row));
+                edited.map(|at| before.swap_remove(at)).is_none()
             })
             .map(|row| Refused {
                 inputs: row.about.iter().cloned().collect(),
@@ -472,6 +482,13 @@ fn is_value(token: &str) -> bool {
 }
 
 impl Row {
+    /// Whether the condition `now` keeps every part of this one and adds no alternative
+    fn is_narrowed_into(&self, now: &Self) -> bool {
+        let count = |row: &Self, token: &str| row.tokens.iter().filter(|t| *t == token).count();
+        (self.tokens.iter()).all(|token| count(self, token) <= count(now, token))
+            && count(self, "|") == count(now, "|")
+    }
+
     fn text(&self) -> String {
         self.tokens.join(" ")
     }

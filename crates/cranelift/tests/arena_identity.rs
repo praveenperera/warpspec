@@ -1,11 +1,14 @@
 //! Native arena calls and the standalone runner must agree on the meaning of every id
 
+const ANY: u32 = warpspec_intern::Held::ANY.bits();
+
 use warpspec_cranelift::{Arena, CompiledModel, Hosts};
 use warpspec_intern::compiled::{CompiledArena, Seed};
 use warpspec_intern::gm::{FAILED, SeedOp, encode_seed, seed_op};
 use warpspec_intern::{
     ArenaConfig, Handle, InternArena, ResourceStop, RestoreError, RtError, Unanswered,
 };
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, Pass, Ty};
@@ -48,7 +51,7 @@ fn compile(i: Intern, config: ArenaConfig) -> CompiledModel {
         arena: Some(Arena::with_config(&i, config)),
         runtime: None,
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.set_init(1, vec![0], 1).set_intern(i);
     let word = Ty::Int(Int::U64);
     for (name, ret) in [
@@ -62,7 +65,10 @@ fn compile(i: Intern, config: ArenaConfig) -> CompiledModel {
             let x = state.get().index(V::u64(0))?.cast(Int::U32)?;
             match name {
                 "fingerprint" => {
-                    let result = b.let_val("same", V::arena(ArenaFn::Eq, vec![x.clone(), x])?)?;
+                    let result = b.let_val(
+                        "same",
+                        V::arena(ArenaFn::Eq, vec![x.clone(), x, V::u32(ANY)])?,
+                    )?;
                     let value = result.get().field(0)?.cast(Int::U64)?;
                     let ok = result.get().field(1)?.cast(Int::U64)?;
                     b.ret(value.bit_or(ok.wrapping_mul(V::u64(2))?)?)
@@ -73,7 +79,7 @@ fn compile(i: Intern, config: ArenaConfig) -> CompiledModel {
                     for item in [x.clone(), three.get().field(0)?, x] {
                         b.arena_stmt(ArenaFn::VecPush, vec![buf.get(), item])?;
                     }
-                    b.ret(V::arena(ArenaFn::SetOfVec, vec![buf.get()])?.field(0)?)
+                    b.ret(V::arena(ArenaFn::SetOfVec, vec![buf.get(), V::u32(ANY)])?.field(0)?)
                 }
                 _ => b.ret(V::u32(0)),
             }
@@ -99,14 +105,18 @@ fn native_calls_reuse_seed_ids_and_reject_unknown_operands() {
         } else {
             (false, false)
         };
-        assert_eq!(a.eq(id, id), expected);
+        assert_eq!(a.eq(id, id, ANY), expected);
         assert_eq!(
             model.fingerprint(&[u64::from(id)]),
             if expected.1 { 3 } else { 0 }
         );
         let arg = Value::int(Int::U32, i128::from(id));
         assert_eq!(
-            jit.eval(ArenaFn::Eq, &[arg.clone(), arg]).unwrap(),
+            jit.eval(
+                ArenaFn::Eq,
+                &[arg.clone(), arg, Value::int(Int::U32, i128::from(ANY))]
+            )
+            .unwrap(),
             Value::Tuple(vec![Value::Bool(expected.0), Value::Bool(expected.1)])
         );
     }
@@ -158,7 +168,7 @@ fn checkpoints_cross_engines_but_not_seeds() {
         .try_install(&std::fs::read(&path).unwrap())
         .unwrap();
     assert_eq!(restored.int(9), (nine.raw(), true));
-    assert_eq!(restored.apply(runtime, one), (set, true));
+    assert_eq!(restored.apply(runtime, one, ANY), (set, true));
     assert_eq!(
         restored.checkpoint().unwrap().to_bytes(),
         jit.checkpoint().unwrap().to_bytes()
@@ -179,7 +189,7 @@ fn native_literal_exhaustion_stops_without_reusing_an_id() {
     assert_eq!(jit.get().intern_int(3).unwrap().raw(), three);
     let buf = direct.vec_new();
     direct.vec_push(buf, three);
-    assert_eq!(direct.set_of_vec(buf), (FAILED, false));
+    assert_eq!(direct.set_of_vec(buf, ANY), (FAILED, false));
     assert_eq!(model.invariants_hold(&[u64::from(three)]), FAILED);
     assert_eq!(model.fingerprint(&[u64::from(FAILED)]), 0);
     assert_eq!(

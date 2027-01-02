@@ -10,6 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail, eyre};
+use warpspec_abi::wire::claim::{Edge, Node};
 use warpspec_abi::wire::{ArrayBytes, LivenessStats, ProductStats};
 use warpspec_tableau::product::ViewAgreement;
 
@@ -18,8 +19,9 @@ use super::store::{Column, Mem};
 use super::{LiveSpill, Rec, SafetyCheckers, observe_alias, pack, product, replay_view, view_error};
 use crate::check_order::{AtomOn, AtomRaised, NextStateOutcome, state_key, walk_next_state_solutions};
 use crate::generated::{AtomAt, FpKey, Spec, SpecMeta};
+use crate::search::evidence::first_successor;
 
-type ReplayCycleFn = fn(&super::Graph, usize, &[Pair], &[Pair], Generated) -> Result<()>;
+type ReplayCycleFn = fn(&super::Graph, usize, Vec<Pair>, Vec<Pair>, Generated) -> Result<Cycle>;
 
 /// Non-generic core of a claimed search's liveness graph
 struct RecorderCore {
@@ -267,12 +269,20 @@ pub(crate) enum Next<St> {
 pub(crate) struct Cycle {
     /// The check's index in `live.checks`
     pub check: usize,
-    /// Each node's discovery and tableau node, the stem followed by one turn of the cycle
-    pub nodes: Vec<(u32, u32)>,
+    /// The stem followed by one turn of the cycle
+    pub walk: CycleWalk,
     /// Where the cycle starts
     pub close: usize,
     /// For each acceptance set, a node of the cycle in it
     pub witnesses: Vec<usize>,
+}
+
+/// The nodes of a [`Cycle`]
+pub(crate) enum CycleWalk {
+    /// Each node's discovery and tableau node
+    Found(Vec<(u32, u32)>),
+    /// The concrete walk that replays a VIEW's cycle, from discovery `root`
+    Replayed { root: u32, nodes: Vec<Node> },
 }
 
 /// How many successors the search generated, for a VIEW whose counterexample TLC replays
@@ -403,10 +413,14 @@ impl RecorderCore {
             let outcome = outcome?;
             product_nodes = product_nodes.max(outcome.nodes as u64);
             if let Some((stem, cycle)) = outcome.lasso {
-                if meta.view {
-                    replay(&graph, check, &stem, &cycle, generated)?;
-                }
-                found = Some(witness(meta, check, stem, cycle)?);
+                found = Some(if meta.view {
+                    replay(&graph, check, stem, cycle, generated)?
+                } else {
+                    let close = stem.len();
+                    let witnesses = witnesses(meta, check, &cycle, close)?;
+                    let walk = stem.into_iter().chain(cycle).map(|p| (p.state, p.tableau)).collect();
+                    Cycle { check, walk: CycleWalk::Found(walk), close, witnesses }
+                });
                 break;
             }
         }
@@ -575,7 +589,7 @@ impl<P: Spec> Recorder<P> {
     /// Checks the finished graph on up to `threads` workers: the first check a fair accepting
     /// cycle violates, in cfg order
     pub(crate) fn finish(self, threads: usize, generated: Generated) -> Result<(Option<Cycle>, LivenessStats)> {
-        self.core.finish(threads, generated, replays::<P>)
+        self.core.finish(threads, generated, replayed::<P>)
     }
 }
 
@@ -602,45 +616,59 @@ fn stats(meta: &'static SpecMeta, mem: &Mem, states: usize, edges: usize, checke
     }
 }
 
-/// Requires TLC's replay of a VIEW's counterexample from the states its views stand for, and
-/// every step of the walk to reach such a state itself, as the claim names concrete states
-fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[Pair], generated: Generated) -> Result<()> {
+/// The cycle TLC replays from the first state of `stem`'s VIEW, by the first successor in each
+/// next view. A view stands for every state with it, so the replay may pass states the search
+/// merged into others, and may go round the views several times before it repeats a state
+fn replayed<P: Spec>(graph: &super::Graph, check: usize, stem: Vec<Pair>, cycle: Vec<Pair>, generated: Generated) -> Result<Cycle> {
     let property = P::meta().live.checks[check].0;
     // TLC's replay walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, so it may step
     // to a state they prune ahead of a kept one in its view
-    if generated.all > generated.kept {
-        return Err(crate::HostStop::unsupported(format!(
+    let pruned = || {
+        crate::HostStop::unsupported(format!(
             "liveness under the cfg's VIEW: {property} is violated, but TLC's replay of its counterexample walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, through states they prune that the compiled model does not generate (--cpu-backend interp replays them)"
         ))
-        .into());
+    };
+    if generated.all > generated.kept {
+        return Err(pruned().into());
     }
-    let states = |walk: &[Pair]| walk.iter().map(|p| p.state).collect();
-    replay_view::<P>(graph, states(stem), states(cycle))?;
-    let view = graph.view(P::meta());
-    let back = cycle.first().map(|p| p.state);
-    let walk: Vec<u32> = stem.iter().chain(cycle).map(|p| p.state).chain(back).collect();
-    for step in walk.windows(2) {
-        if step[0] != step[1] && !view.edges(step[0]).any(|e| view.dst[e] == step[1] && view.reaches_own(e, step[1])) {
-            return Err(crate::HostStop::unsupported(format!(
-                "liveness under VIEW: replay of the counterexample to {property} reaches a state other than the one its view stands for"
-            ))
-            .into());
+    let views = |walk: &[Pair]| walk.iter().map(|p| p.state).collect::<Vec<_>>();
+    let (stem_views, cycle_views) = (views(&stem), views(&cycle));
+    let level = std::cell::Cell::new(0);
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    let witness = replay_view::<P, _>(graph, stem_views.clone(), cycle_views.clone(), |from, to| {
+        level.set(level.get() + 1);
+        let view = P::fp(to);
+        let met = first_successor::<P>(from, level.get(), |s| P::fp(s) == view)?;
+        if met.past_pruned {
+            return Err(pruned().into());
         }
-    }
-    Ok(())
+        Ok(met.found)
+    });
+    crate::rt::mute(was);
+    let witness = witness?;
+    let (walk, close) = witness.along(&stem_views, &cycle_views);
+    let tableaux = stem.iter().chain(cycle.iter().cycle()).map(|p| p.tableau);
+    let nodes = walk
+        .into_iter()
+        .zip(tableaux)
+        .map(|((state, step), tableau)| Node {
+            state: state.as_ref()[..P::words()].to_vec(),
+            tableau,
+            edge: step.map_or(Edge::Stutter {}, |occurrence| Edge::Real { occurrence: occurrence.clone() }),
+        })
+        .collect();
+    let root = stem.first().or(cycle.first()).ok_or_else(|| eyre!("checker error: {property} has an empty counterexample"))?.state;
+    Ok(Cycle { check, witnesses: witnesses(P::meta(), check, &cycle, close)?, walk: CycleWalk::Replayed { root, nodes }, close })
 }
 
-/// The walk with a node of the cycle in each acceptance set of the check's tableau
-fn witness(meta: &'static SpecMeta, check: usize, stem: Vec<Pair>, cycle: Vec<Pair>) -> Result<Cycle> {
+/// A node of the turn of `cycle` from `close` in each acceptance set of the check's tableau
+fn witnesses(meta: &'static SpecMeta, check: usize, cycle: &[Pair], close: usize) -> Result<Vec<usize>> {
     let (property, _, accept) = meta.live.checks[check];
-    let close = stem.len();
-    let witnesses = accept
+    accept
         .iter()
         .map(|set| cycle.iter().position(|p| set.contains(&p.tableau)).map(|i| close + i))
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| eyre!("checker error: the cycle violating {property} misses an acceptance set"))?;
-    let nodes = stem.into_iter().chain(cycle).map(|p| (p.state, p.tableau)).collect();
-    Ok(Cycle { check, nodes, close, witnesses })
+        .ok_or_else(|| eyre!("checker error: the cycle violating {property} misses an acceptance set"))
 }
 
 #[cfg(test)]

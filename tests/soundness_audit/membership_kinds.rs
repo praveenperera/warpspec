@@ -5,8 +5,40 @@
 //! check passed where TLC and a cold check stopped, and it still did for a value it knew while
 //! compiling, as each state of `Init` is (`InitPredicateListed`)
 
-use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
-use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
+use crate::support::{Expect, Tlc, arg, assert_every_run, assert_promoted, check_fixture_with};
+
+/// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
+/// whole `answer`, on every engine, the compiled ones under exact, `--compact` and `--spill`
+/// storage
+pub(crate) fn assert_every_run_answers(
+    module: &str,
+    extra: &[&str],
+    want: Tlc,
+    answer: &Answer<'_>,
+) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in EVERY_BACKEND {
+        let spill = dir.path().join(format!("spill-{backend}"));
+        let storages: [&[&str]; 3] = [
+            &[],
+            &["--compact", "1024"],
+            &["--compact", "1024", "--spill", arg(&spill)],
+        ];
+        let stored = if forced(backend) { 3 } else { 1 };
+        for storage in &storages[..stored] {
+            let args: Vec<String> = [&["--cpu-backend", backend][..], storage, extra]
+                .concat()
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let (code, v) = check_fixture_with(module, &args);
+            let at = format!("{module} {extra:?} on {backend} {storage:?}");
+            answer.assert_on(backend, &at, code, &v);
+        }
+    }
+    assert_every_run(module, extra, &Expect::everywhere(want));
+}
 
 #[test]
 fn a_value_of_another_kind_is_tlcs_error_on_every_run() {
@@ -64,10 +96,9 @@ fn a_value_of_another_kind_is_tlcs_error_on_every_run() {
 #[test]
 fn a_set_tlc_cannot_sort_is_searched_as_written() {
     for module in ["NamedMixed", "LetMixed", "ArgMixed"] {
-        assert_every_run_declined(
+        assert_every_run_answers(
             module,
             &[],
-            Decline::MixedSet,
             Tlc::Passed((1, 2, 1)),
             &Answer::new(0, (1, 2, 1)),
         );
@@ -81,10 +112,9 @@ fn a_set_tlc_cannot_sort_is_searched_as_written() {
         assert_promoted(module, &want);
     }
     let want = Tlc::Successor(75, "next_evaluation", &first);
-    assert_every_run_declined(
+    assert_every_run_answers(
         "NamedMixedStop",
         &[],
-        Decline::MixedSet,
         want,
         &Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
     );
@@ -92,10 +122,9 @@ fn a_set_tlc_cannot_sort_is_searched_as_written() {
     // x \in {0, 1, "a"} holds for 0 and 1 and stops TLC at x = 2
     let trace = [0, 1, 2].map(|x| serde_json::json!({ "x": x }));
     let want = Tlc::Successor(75, "next_evaluation", &trace);
-    assert_every_run_declined(
+    assert_every_run_answers(
         "RuntimeMixedStop",
         &[],
-        Decline::MixedSet,
         want,
         &Answer::new(75, (3, 3, 3)).trace(&["x = 0", "x = 1", "x = 2"]),
     );

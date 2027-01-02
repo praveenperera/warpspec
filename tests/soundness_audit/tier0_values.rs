@@ -15,8 +15,9 @@
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
-use crate::gen_error_class::{self, Answer, assert_every_run_declined};
+use crate::gen_error_class::Answer;
 use crate::harness::AUTO_COLD;
+use crate::membership_kinds::assert_every_run_answers;
 use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
 };
@@ -123,13 +124,11 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
 
 #[test]
 fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
-    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv. A compiled search asked
-    // for by name declines ToString, whose text comes from a value's Java class
+    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv
     let init = [json!({ "x": 0 })];
-    assert_every_run_declined(
+    assert_every_run_answers(
         "ForceInterval",
         &[],
-        gen_error_class::Decline::ToString,
         Tlc::Violated("Inv", &init),
         &Answer::initial(12, &["x = 0"]),
     );
@@ -202,35 +201,35 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     assert_tier0_only("EnabledPrimedLevel", LEVEL, &Tlc::Violated("Inv", &init));
     assert_tier0_only("EnabledNestedLevel", LEVEL, &Tlc::Passed((1, 2, 1)));
     assert_tier0_only("NextPrimedLevel", LEVEL, &Tlc::Violated("Inv", &step));
-    // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts,
-    // though a compiled search holds no such set as a value
-    assert_tier0_only(
+    // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts
+    assert_every_run(
         "FiniteSingletonRange",
-        Decline::InfiniteSet,
-        &Tlc::Violated("Inv", &init),
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
     );
     assert_every_run(
         "FiniteSingletonRangeCard",
         &[],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
-    // TLC's default 1,000,000 set construction bound holds everywhere but in a compiled search,
-    // which stops at the first long interval it would list, and its mixed-kind union error in
-    // every one
-    assert_interval_too_large("UnionLimitOutput", 500_001, &Tlc::Evaluation);
-    assert_interval_too_large("UnionLeftLarge", 4_000_000, &Tlc::Evaluation);
+    // TLC's default 1,000,000 set construction bound and its mixed-kind union error hold
+    // everywhere
+    for module in ["UnionLimitOutput", "UnionLeftLarge"] {
+        let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
+        assert_every_run_answers(module, &[], Tlc::Evaluation, &answer);
+    }
     assert_every_run(
         "IntervalCardOverLimit",
         &[],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
     assert_every_run("UnionMixedHit", &[], &Expect::everywhere(Tlc::Evaluation));
-    // `[{} -> Nat \ Nat]` holds one function whatever its codomain, which tier 0 sees without
-    // asking whether `Nat \ Nat` is finite, as TLC does
-    assert_tier0_only(
+    // `[{} -> Nat \ Nat]` holds one function whatever its codomain, which every engine sees
+    // without asking whether `Nat \ Nat` is finite, as TLC does
+    assert_every_run(
         "FinitenessUnknownEmpty",
-        Decline::InfiniteSet,
-        &Tlc::Passed((1, 2, 1)),
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
     // TLC counts `{} \X 7` and `[a : {}, b : 7]` at their empty first part, as the generator
     // now does too
@@ -267,10 +266,15 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
 #[test]
 fn an_interval_past_the_set_bound_is_walked_never_a_false_error() {
     // TLC walks (1..1000001) and (0..2147483647) member by member with no ValueVec, so
-    // both pass with 1 distinct, 2 generated, depth 1. A compiled search would list them
-    for (module, size) in [("LargeSubset", 1_000_001), ("SubsetDeadline", 1 << 31)] {
-        assert_interval_too_large(module, size, &Tlc::Passed((1, 2, 1)));
-    }
+    // both pass with 1 distinct, 2 generated, depth 1. A compiled search would list the second
+    // and write a test for each member of the first
+    let passed = Tlc::Passed((1, 2, 1));
+    assert_tier0_only(
+        "LargeSubset",
+        Decline::Generation("expansion needs 250001 nodes, exceeding the limit of 250000"),
+        &passed,
+    );
+    assert_interval_too_large("SubsetDeadline", 1 << 31, &passed);
 }
 
 #[test]
@@ -583,7 +587,7 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
 
     // `~IsFiniteSet(UNION {Nat})` and unused `<<UNION {{}, Nat}>> # <<>>` pass in TLC (exit 0),
     // while `~IsFiniteSet(UNION {{}, Nat})` exits 75 when `UnionValue.isFinite()` normalizes
-    // `{{}, Nat}`. A compiled search holds no infinite set as a value, so it declines all three
+    // `{{}, Nat}`. A compiled search holds no infinite set as a value, so it declines the tuple
     for (name, inv_expr, want_exit, compiles) in [
         (
             "UnionOfEmptyAndMixedDomains",
@@ -595,13 +599,13 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
             "UnionFinSingletonNat",
             "x = 0 /\\ ~IsFiniteSet(UNION {Nat})",
             0,
-            false,
+            true,
         ),
         (
             "UnionFinMixedEmptyNat",
             "x = 0 /\\ ~IsFiniteSet(UNION {{}, Nat})",
             75,
-            false,
+            true,
         ),
         (
             "UnionUnusedMixedEmptyNat",
@@ -638,9 +642,8 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
     }
 
     // `UNION (IF x = 0 THEN {{1}, {"a"}} ELSE {{1}, {"a"}})` (and the different-sized variant
-    // `{{1}, {"a", "b"}}` where outer sets compare by length) have unknown static representation
-    // in compiled staging and exit 75 in TLC (mixed-kind equality during eager `UnionValue.union`);
-    // compiled backends must refuse cleanly (exit 1, kind "generation") rather than pass
+    // `{{1}, {"a", "b"}}` where outer sets compare by length) exit 75 in TLC (mixed-kind equality
+    // during eager `UnionValue.union`), whichever arm is taken
     for (name, inv_expr) in [
         (
             "UnionUnknownIfMixed",
@@ -665,14 +668,11 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
             ),
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        for b in [AUTO_COLD, "interp"] {
+        let answer = Answer::new(75, (1, 1, 1)).trace(&["x = 0"]);
+        for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let (code, v) = crate::support::check(&if_spec, &if_cfg, b, &[]);
-            assert_eq!(code, Some(75), "{name} on {b}: {v}");
-        }
-        for b in crate::harness::active_backends(&["jit", "rustc"]) {
-            let (code, v) = crate::support::check(&if_spec, &if_cfg, b, &[]);
-            assert_eq!(code, Some(1), "{name} on {b}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} on {b}: {v}");
+            answer.assert_on(b, &format!("{name} on {b}"), code, &v);
+            assert_eq!(v["error"]["kind"], "evaluation", "{name} on {b}: {v}");
         }
     }
 }

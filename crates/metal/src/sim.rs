@@ -8,10 +8,8 @@ use std::time::Instant;
 use eyre::{Result, bail, eyre};
 use warpspec_gpu::SearchError;
 use warpspec_gpu::abi::WALK_RUNNING;
-use warpspec_gpu::sim::{
-    SEG, SimDevice, StepResult, Walker, next_per_sync, run as run_sim, walkable,
-};
-use warpspec_lir::meta::ViewMode;
+use warpspec_gpu::sim::{SEG, SimDevice, StepResult, Walker, next_per_sync, run as run_sim};
+use warpspec_lir::admission::{Admitted, Simulate};
 
 pub use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 pub use warpspec_gpu::sim::{
@@ -67,23 +65,22 @@ impl From<Row> for Walk {
 }
 
 /// A lowered model's simulation kernels, compiled, with Init's states on the GPU
-pub struct Simulator {
+pub struct Simulator<'m> {
+    admitted: Admitted<'m, Simulate, Model>,
     gpu: Gpu,
     start: Kernel,
     walk: Kernel,
     replay: Kernel,
     init_codes: Kernel,
     init: Buffer,
-    n_init: u64,
-    words: usize,
     /// MSL compile and pipeline creation
     pub compile_s: f64,
     /// How the model's pipeline cache served the kernels
     pub archive: ArchiveUse,
 }
 
-struct MetalSim<'s> {
-    sim: &'s Simulator,
+struct MetalSim<'s, 'm> {
+    sim: &'s Simulator<'m>,
     group: NonZeroUsize,
 }
 
@@ -96,16 +93,12 @@ struct MetalSimState {
     args: SimArgs,
 }
 
-impl SimDevice for MetalSim<'_> {
+impl SimDevice for MetalSim<'_, '_> {
     type RunState = MetalSimState;
     type Error = eyre::Report;
 
     fn device_name(&self) -> String {
         self.sim.gpu.name()
-    }
-
-    fn n_init(&self) -> u64 {
-        self.sim.n_init
     }
 
     fn max_chunk(&self) -> u64 {
@@ -117,7 +110,7 @@ impl SimDevice for MetalSim<'_> {
     }
 
     fn alloc_run(&self, chunk: u64, max_per_sync: u32) -> Result<MetalSimState> {
-        let w = self.sim.words;
+        let w = self.sim.words();
         Ok(MetalSimState {
             cur: self
                 .sim
@@ -138,7 +131,7 @@ impl SimDevice for MetalSim<'_> {
                 base: 0,
                 n: 0,
                 depth: 0,
-                n_init: self.sim.n_init,
+                n_init: self.sim.n_init(),
                 seg: SEG,
                 deadlock: 0,
                 slot: 0,
@@ -162,7 +155,7 @@ impl SimDevice for MetalSim<'_> {
             base,
             n,
             depth,
-            n_init: self.sim.n_init,
+            n_init: self.sim.n_init(),
             seg,
             deadlock: u32::from(deadlock),
             slot: 0,
@@ -253,17 +246,13 @@ impl SimDevice for MetalSim<'_> {
     }
 }
 
-impl Simulator {
-    /// Compiles `model` with the simulation kernels, which take steps by `rule`
-    pub fn new(model: &Model, rule: StepRule) -> Result<Self> {
-        let meta = model.meta();
-        warpspec_gpu::checks_pruned(meta).map_err(|e| eyre!("{e}"))?;
-        meta.refuse_under_view(ViewMode::Simulate)
-            .map_err(|why| eyre!(why))?;
+impl<'m> Simulator<'m> {
+    /// Compiles the admitted model with the simulation kernels, which take steps by `rule`
+    pub fn new(admitted: Admitted<'m, Simulate, Model>, rule: StepRule) -> Result<Self> {
+        let meta = admitted.meta();
         let gpu = Gpu::new()?;
         let t = Instant::now();
-        let source = model.sim_source(rule).map_err(|b| eyre!("{b}"))?;
-        let lib = gpu.compile_cached(&source, model.pipeline_cache())?;
+        let lib = crate::load(&gpu, admitted, rule)?;
         let start = gpu.kernel(&lib, "ws_sim_start")?;
         let walk = gpu.kernel(&lib, "ws_sim_walk")?;
         let replay = gpu.kernel(&lib, "ws_sim_replay")?;
@@ -277,22 +266,32 @@ impl Simulator {
                 .copy_from_slice(&meta.init)
         };
         Ok(Self {
+            admitted,
             gpu,
             start,
             walk,
             replay,
             init_codes,
             init,
-            n_init: model.init_states() as u64,
-            words: meta.words,
             compile_s,
             archive,
         })
     }
 
     /// `new`, its failure typed as the device boundary settles it
-    pub fn open(model: &Model, rule: StepRule) -> Result<Self, SearchError> {
-        Self::new(model, rule).map_err(search_error)
+    pub fn open(
+        admitted: Admitted<'m, Simulate, Model>,
+        rule: StepRule,
+    ) -> Result<Self, SearchError> {
+        Self::new(admitted, rule).map_err(search_error)
+    }
+
+    fn n_init(&self) -> u64 {
+        self.admitted.tables().get()
+    }
+
+    fn words(&self) -> usize {
+        self.admitted.meta().words
     }
 
     /// The GPU's name
@@ -306,7 +305,7 @@ impl Simulator {
             base,
             n,
             depth: o.depth,
-            n_init: self.n_init,
+            n_init: self.n_init(),
             seg: SEG,
             deadlock: u32::from(o.deadlock),
             slot: 0,
@@ -316,33 +315,31 @@ impl Simulator {
 
     /// The invariant code of each of Init's states
     pub fn init_codes(&self) -> Result<Vec<u32>> {
-        let n = usize::try_from(self.n_init)?;
+        let n = usize::try_from(self.n_init())?;
         let codes = self.gpu.buffer(n * 4, "Init's invariant codes")?;
         let args = SimArgs {
             seed: 0,
             base: 0,
             n: 0,
             depth: 0,
-            n_init: self.n_init,
+            n_init: self.n_init(),
             seg: 0,
             deadlock: 0,
             slot: 0,
             pad: 0,
         };
-        if n > 0 {
-            let mut b = self.gpu.batch()?;
-            b.dispatch(
-                &self.init_codes,
-                &[
-                    Arg::Buf(&self.init),
-                    Arg::Buf(&codes),
-                    Arg::Bytes(bytes_of(&args)),
-                ],
-                self.n_init,
-                self.init_codes.max_threads().min(crate::DEFAULT_GROUP),
-            );
-            b.finish()?;
-        }
+        let mut b = self.gpu.batch()?;
+        b.dispatch(
+            &self.init_codes,
+            &[
+                Arg::Buf(&self.init),
+                Arg::Buf(&codes),
+                Arg::Bytes(bytes_of(&args)),
+            ],
+            self.n_init(),
+            self.init_codes.max_threads().min(crate::DEFAULT_GROUP),
+        );
+        b.finish()?;
         // SAFETY: the dispatch finished
         Ok(unsafe { codes.slice::<u32>(n) }.to_vec())
     }
@@ -353,15 +350,19 @@ impl Simulator {
         let group = crate::DEFAULT_GROUP
             .min(self.start.max_threads())
             .min(self.walk.max_threads());
-        run_sim(&MetalSim { sim: self, group }, o, self.compile_s)
+        run_sim(
+            &MetalSim { sim: self, group },
+            self.admitted.model(),
+            o,
+            self.compile_s,
+        )
     }
 
     /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one to
     /// the last it reached, and how it ended. The walk advances `SEG` steps a dispatch so a
     /// deep one never holds a command buffer long enough for macOS to stop it
     pub fn replay(&self, o: &Options, id: u64, depth: u64) -> Result<(Vec<Vec<u64>>, Walk)> {
-        walkable(self.n_init, |m| eyre!("{m}"))?;
-        let w = self.words;
+        let w = self.words();
         let max = depth
             .checked_add(1)
             .ok_or_else(|| eyre!("a replay of {depth} steps"))?;
@@ -431,7 +432,7 @@ impl Simulator {
 }
 
 /// The kernels as the host settles them, their failures typed as the search's are
-impl Walker for Simulator {
+impl Walker for Simulator<'_> {
     fn device_name(&self) -> String {
         self.device()
     }

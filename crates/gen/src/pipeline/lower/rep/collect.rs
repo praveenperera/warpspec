@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use warpspec_value::LIST_LIMIT;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::super::compare::Compared;
@@ -9,9 +10,7 @@ use super::super::mask::{Universe, UniverseId};
 use super::bounds::ValInfo;
 use super::capacity::{Rooms, Transfer};
 use super::flow::{collect_bounds, visit_program};
-use super::{
-    CompoundKeys, Compounds, Kind, MAX_UNIVERSE, Rep, Universes, canonical, check_universe, index,
-};
+use super::{Compounds, Kind, Rep, Universes, index};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::visit::{Seen, Use};
 use crate::pipeline::core_ir::{
@@ -20,7 +19,7 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::schema::{SetForm, Stored, StoredForm, StoredLayout};
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{DeclineReason, DeclineRule, LayoutPlan, LowerError};
+use crate::pipeline::types::{DeclineReason, DeclineRule, INT_SET, LayoutPlan, LowerError};
 
 impl Universes {
     /// The scalars a represented set or function can hold: every string, model value and
@@ -32,7 +31,6 @@ impl Universes {
         layout: &LayoutPlan,
         tree: &Tree,
         names: &[String],
-        compound: CompoundKeys,
         symmetry: Option<&Group>,
         registers: &Registers,
     ) -> Result<Self, LowerError> {
@@ -65,12 +63,20 @@ impl Universes {
                 }
             });
         }
+        let tested = tested_sets(program);
         let mut domain_seq_sorts: Vec<Sort> = Vec::new();
         let mut computes_whole = false;
         let mut static_sorts = Vec::new();
         let mut constant_functions = Vec::new();
         let mut constants = Vec::new();
+        let mut inserted: Vec<(Sort, HashSet<CanonValue>)> = Vec::new();
+        let mut tables: Vec<CanonValue> = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
+            Seen::Val(CoreVal::Static(c), Use::Domain | Use::MembershipSet) if is_table(c) => {
+                if !tables.contains(c) {
+                    tables.push(c.clone());
+                }
+            }
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
                     let sort = sorts::of_value(c);
@@ -95,7 +101,7 @@ impl Universes {
             }
             Seen::Producer(sort, n) => rooms.reserve_set(sort, n),
             Seen::Coerce(v, target) => rooms.coerce(v, target),
-            Seen::Let(_, sort, expr) => match expr {
+            Seen::Let(dst, sort, expr) => match expr {
                 CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => rooms.coerce(v, sort),
                 CoreExpr::Select {
                     then_val, else_val, ..
@@ -182,7 +188,26 @@ impl Universes {
                         rooms.flow(&sorts::of(value), t);
                     }
                 }
-                CoreExpr::Insert { base, value, .. } => {
+                CoreExpr::Put {
+                    base,
+                    key,
+                    value,
+                    domain,
+                } => {
+                    rooms.reserve_fun(sort, domain.most as usize);
+                    rooms.flow(&sorts::of(base), sort);
+                    if let Sort::Function { dom, range } = sort {
+                        rooms.flow(&sorts::of(key), dom);
+                        rooms.flow(&sorts::of(value), range);
+                    }
+                }
+                CoreExpr::Insert { base, key, value } => {
+                    match inserted.iter_mut().find(|(s, _)| s == sort) {
+                        Some((_, keys)) => {
+                            keys.insert(key.clone());
+                        }
+                        None => inserted.push((sort.clone(), HashSet::from([key.clone()]))),
+                    }
                     rooms.flow(&sorts::of(base), sort);
                     if let Sort::Function { range, .. } = sort {
                         rooms.flow(&sorts::of(value), range);
@@ -258,7 +283,11 @@ impl Universes {
                 }
                 CoreExpr::Unary(CoreUnOp::Domain, v) => {
                     let s = sorts::of(v);
-                    if matches!(s, Sort::Seq(_)) && !domain_seq_sorts.contains(&s) {
+                    // a key is compared with the length of a sequence, whose domain is not built
+                    if matches!(s, Sort::Seq(_))
+                        && !tested.contains(&dst)
+                        && !domain_seq_sorts.contains(&s)
+                    {
                         domain_seq_sorts.push(s);
                     }
                 }
@@ -270,25 +299,45 @@ impl Universes {
             },
             Seen::State(..) => {}
         });
+        // a function built a known key at a time has some of those its sort is given
+        for (sort, keys) in &inserted {
+            rooms.reserve_fun(sort, keys.len());
+        }
+        for table in &tables {
+            let sort = sorts::of_value(table);
+            static_sorts.push(sort.clone());
+            constant_functions.push(sort);
+            for row in rows(table) {
+                rooms.constant(row);
+                function_keys(row, &mut fun_keys);
+                row_parts(row, &mut seen, &mut fields, &mut constants);
+            }
+        }
         // DOMAIN lists every key a function of its sort may have in the form of that sort
+        let mut doms: Vec<&Sort> = Vec::new();
         for sort in &program.temps {
-            if let Sort::Function { dom, .. } = sort {
-                for key in &fun_keys {
-                    if sorts::join(dom, &sorts::of_value(key)) == **dom {
-                        rooms.constant_as(dom, key, Transfer::Both);
-                    }
+            if let Sort::Function { dom, .. } = sort
+                && !doms.contains(&&**dom)
+            {
+                doms.push(dom);
+            }
+        }
+        for dom in doms {
+            for key in &fun_keys {
+                if sorts::join(dom, &sorts::of_value(key)) == *dom {
+                    rooms.constant_as(dom, key, Transfer::Both);
                 }
             }
         }
         let bounds = collect_bounds(program, &stored, &mut rooms, registers.joined);
         rooms.propagate_sequences();
+        rooms.propagate_functions();
         let domain_seq_cap = domain_seq_sorts
             .iter()
             .map(|s| rooms.seq_cap(s))
             .max()
             .unwrap_or(0);
         if !domain_seq_sorts.is_empty() {
-            check_universe(domain_seq_cap as usize)?;
             seen.extend(
                 (1..=domain_seq_cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))),
             );
@@ -321,43 +370,42 @@ impl Universes {
                 }
             }
         }
+        // the values of one kind once each, in an order TLC agrees with on every two it orders. A
+        // comparison TLC stops at is the business of the operation that makes it
+        let of_kind = |xs: &[CanonValue], k| {
+            let xs: Vec<_> = (xs.iter())
+                .filter(|v| Kind::of_value(v) == Some(k))
+                .cloned()
+                .collect();
+            tree.listed(&xs)
+        };
         let mut u = Universes {
             compared: Compared::default(),
             seed: needs_arena
                 .then(|| std::cell::RefCell::new(super::super::arena::Seed::new(names))),
             bools: vec![tree.bool(false), tree.bool(true)],
             ints: Vec::new(),
-            int_keys: canonical(
-                fun_keys
-                    .iter()
-                    .filter(|v| Kind::of_value(v) == Some(Kind::Int))
-                    .cloned()
-                    .collect(),
-                tree,
-            )?,
+            int_keys: of_kind(&fun_keys, Kind::Int),
             strs: Vec::new(),
             models: Vec::new(),
             symbols: Vec::new(),
             compounds: Vec::new(),
             listed: Vec::new(),
+            key_tables: Vec::new(),
+            slot_tables: Default::default(),
+            tables: Vec::new(),
             rooms,
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),
             domain_seq_cap,
         };
-        // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
-            let xs = seen
-                .iter()
-                .filter(|v| Kind::of_value(v) == Some(k))
-                .cloned()
-                .collect();
-            *u.values_mut(k) = canonical(xs, tree)?;
+            *u.values_mut(k) = of_kind(&seen, k);
         }
         if (stored.vars().iter()).any(|v| sorts::contains(v.sort(), &Sort::Symbol)) {
             // the register conversion keeps model ranks and offsets string ranks
             let symbols: Vec<_> = u.models.iter().chain(&u.strs).cloned().collect();
-            if canonical(symbols.clone(), tree)? != symbols {
+            if tree.listed(&symbols) != symbols {
                 return Err(DeclineRule::IncompatibleRegisterForm
                     .with_detail("mixed symbols without a common order")
                     .into());
@@ -376,10 +424,6 @@ impl Universes {
         {
             compound_domains(sort, &mut domains);
         }
-        match compound {
-            CompoundKeys::Indexed => {}
-            CompoundKeys::Refused => domains.clear(),
-        }
         for sort in domains {
             if sorts::has_dynamic(&sort) {
                 return Err(DeclineReason::IdentitySensitive {
@@ -389,12 +433,12 @@ impl Universes {
                 }
                 .into());
             }
-            let keys = fun_keys
+            let keys: Vec<_> = fun_keys
                 .iter()
                 .filter(|v| sorts::join(&sort, &sorts::of_value(v)) == sort)
                 .cloned()
                 .collect();
-            let keys = canonical(keys, tree)?;
+            let keys = tree.listed(&keys);
             u.compounds.push(Compounds { sort, keys });
         }
         // DOMAIN of a function or a variant record yields its whole domain, which a temporary of
@@ -402,10 +446,8 @@ impl Universes {
         for sort in &program.temps {
             match sort {
                 Sort::Function { dom, .. } => {
-                    if let Some(k) = u.keys_of(dom)
-                        && u.keys(k).len() <= MAX_UNIVERSE
-                    {
-                        let n = u.keys(k).len() as u32;
+                    if let Some(k) = u.keys_of(dom) {
+                        let n = u.rooms.fun_cap(sort, u.keys(k).len());
                         u.rooms.reserve_set(&Sort::Set(dom.clone()), n);
                     }
                 }
@@ -435,15 +477,42 @@ impl Universes {
         u.build_seq_packs(program, &stored, &static_sorts, symmetry);
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
-        u.list_sets(
-            &stored,
-            constants,
-            &set_members,
-            registers.set_integers.as_ref(),
-            bounds,
-            tree,
-        )?;
+        u.list_sets(&stored, constants, &set_members, registers, bounds, tree)?;
+        u.index_keys().map_err(|e| {
+            DeclineRule::LoweringCapacityLimit.with_detail(format!("the keys of a function: {e}"))
+        })?;
+        tables.iter().try_for_each(|t| u.add_table(t))?;
         Ok(u)
+    }
+
+    /// The most members the sets of `elem` computed on the way may be drawn from for bits to hold
+    /// them. A set of more members than a list holds has bits instead, where those take no more
+    /// room than the list would
+    fn universe_room(&self, elem: &Sort) -> usize {
+        let listed = self.rooms.set_cap(&Sort::Set(Box::new(elem.clone()))) as usize;
+        if listed <= MAX_SET_BITS {
+            return INT_SET;
+        }
+        (listed.saturating_mul(super::super::mask::WORD)).min(LIST_LIMIT as usize)
+    }
+
+    /// Lays out the members of the known set `set` as constant tables
+    fn add_table(&mut self, set: &CanonValue) -> Result<(), DeclineReason> {
+        let sort = sorts::elem(&sorts::of_value(set));
+        let rep = Rep::of(&sort, self)?;
+        let at = u32::try_from(self.tables.len()).unwrap_or(u32::MAX);
+        let id = UniverseId(super::super::mask::TABLES.saturating_add(at));
+        let table = Universe::new(id, sort, rep, rows(set).to_vec(), self)
+            .map_err(|e| {
+                DeclineRule::LoweringCapacityLimit
+                    .with_detail(format!("a table of a known set: {e}"))
+            })?
+            .ok_or_else(|| {
+                DeclineRule::LoweringCapacityLimit
+                    .with_detail("a table of a known set whose members no column holds")
+            })?;
+        self.tables.push(table);
+        Ok(())
     }
 
     /// Build one ordered universe per member sort, including compatible constants and every
@@ -453,7 +522,7 @@ impl Universes {
         layout: &StoredLayout<'_>,
         constants: Vec<CanonValue>,
         held: &[(Sort, CanonValue)],
-        integers: Option<&BTreeSet<i32>>,
+        registers: &Registers,
         bounds: Vec<(Sort, ValInfo)>,
         tree: &Tree,
     ) -> Result<(), DeclineReason> {
@@ -481,26 +550,46 @@ impl Universes {
                 SetForm::Word | SetForm::Integers | SetForm::Unstored | SetForm::Members => {}
             }
         }
-        if let Some(ints) = integers {
+        if let Some(ints) = &registers.set_integers {
             match layout.set_form(&Sort::Int, atoms) {
                 SetForm::Integers | SetForm::Unstored => {
-                    let ints = ints.iter().map(|i| tree.int(*i));
-                    domains.push((Sort::Int, ints.collect(), Domain::Known));
+                    let run = usize::try_from(i64::from(ints.most) - i64::from(ints.least));
+                    if let Some(listed) = &ints.listed {
+                        let listed = listed.iter().map(|i| tree.int(*i));
+                        domains.push((Sort::Int, listed.collect(), Domain::Known));
+                    } else if run.is_ok_and(|run| run < self.universe_room(&Sort::Int)) {
+                        let run = (ints.least..=ints.most).map(|i| tree.int(i));
+                        domains.push((Sort::Int, run.collect(), Domain::Known));
+                    }
                 }
                 SetForm::Word | SetForm::Bits(_) | SetForm::Members => {}
             }
         }
-        for (elem, info) in bounds {
-            if domains.iter().any(|(s, ..)| s == &elem) {
+        for (elem, info) in &bounds {
+            if domains.iter().any(|(s, ..)| s == elem) {
                 continue;
             }
-            match layout.set_form(&elem, atoms) {
+            match layout.set_form(elem, atoms) {
                 SetForm::Unstored => {
-                    if let Some(values) = info.finite(&elem, self, tree) {
-                        domains.push((elem, values, Domain::Inferred));
+                    if let Some(values) = info.finite(elem, self, tree, self.universe_room(elem)) {
+                        domains.push((elem.clone(), values, Domain::Inferred));
                     }
                 }
                 SetForm::Word | SetForm::Bits(_) | SetForm::Integers | SetForm::Members => {}
+            }
+        }
+        // a constant of more members than a list holds is a universe of its own, where no set of its
+        // sort is computed, which could hold another value
+        for set in &constants {
+            let (Sort::Set(elem), Node::Set(xs)) = (sorts::of_value(set), set.node()) else {
+                continue;
+            };
+            if xs.len() > MAX_SET_BITS
+                && !domains.iter().any(|(s, ..)| *s == *elem)
+                && !bounds.iter().any(|(s, _)| *s == *elem)
+                && matches!(layout.set_form(&elem, atoms), SetForm::Unstored)
+            {
+                domains.push((*elem, xs.to_vec(), Domain::Inferred));
             }
         }
         if domains.is_empty() {
@@ -530,12 +619,11 @@ impl Universes {
                         ),
                 ),
             }
-            // An inferred product can contain incomparable values that never occur together.
-            let values = match (domain, canonical(values, tree)) {
-                (Domain::Inferred, Err(DeclineReason::IdentitySensitive { .. })) => continue,
-                (_, result) => result?,
+            let values = match domain {
+                Domain::Known => covering(&sort, &values, &registers.set_members, tree),
+                Domain::Inferred => tree.listed(&values),
             };
-            if values.is_empty() || values.len() > MAX_SET_BITS {
+            if values.is_empty() || values.len() > self.universe_room(&sort).max(MAX_SET_BITS) {
                 continue;
             }
             let rep = Rep::of(&sort, self)?;
@@ -549,6 +637,34 @@ impl Universes {
     }
 }
 
+/// The members `stored` some state variable's sets hold, with those a set computed on the way
+/// may hold besides where a set of bits has room for both. A member left out stops the run that
+/// computes it
+fn covering(
+    sort: &Sort,
+    stored: &[CanonValue],
+    computed: &[(Sort, Vec<CanonValue>)],
+    tree: &Tree,
+) -> Vec<CanonValue> {
+    let stored = tree.listed(stored);
+    let listed: HashSet<&CanonValue> = stored.iter().collect();
+    let besides: Vec<CanonValue> = (computed.iter())
+        .filter(|(s, _)| s == sort)
+        .flat_map(|(_, members)| members)
+        .filter(|v| !listed.contains(v) && sorts::join(sort, &sorts::of_value(v)) == *sort)
+        .cloned()
+        .collect();
+    if stored.len() + besides.len() > MAX_SET_BITS {
+        return stored;
+    }
+    tree.listed(&[&stored[..], &besides].concat())
+}
+
+/// Whether the integers `xs`, in order, leave none out between the first and the last
+pub(in crate::pipeline::lower) fn contiguous(xs: &[i64]) -> bool {
+    xs.windows(2).all(|w| w[1] == w[0] + 1)
+}
+
 /// The integers among `xs`, in order
 pub fn ints(xs: &[CanonValue]) -> Vec<i64> {
     xs.iter()
@@ -558,6 +674,7 @@ pub fn ints(xs: &[CanonValue]) -> Vec<i64> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -597,7 +714,9 @@ fn compound_domains(sort: &Sort, out: &mut Vec<Sort>) {
 fn function_keys(v: &CanonValue, out: &mut Vec<CanonValue>) {
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| function_keys(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| function_keys(x, out))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| function_keys(x, out)),
         Node::Fun(kv) => {
             for (k, x) in kv {
@@ -614,7 +733,9 @@ pub(super) fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
     out.push(v);
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| nested(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| nested(x, out))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| nested(x, out)),
         Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
             nested(k, out);
@@ -678,7 +799,7 @@ pub(super) fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &
             }
         }
         // a value of another shape than its sort is held whole, and its parts in their own forms
-        (_, Node::Set(xs) | Node::Seq(xs)) => {
+        (_, Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs)) => {
             (xs.iter()).for_each(|x| held_parts(&sorts::of_value(x), x, f));
         }
         (_, Node::Rec(fs)) => {
@@ -727,15 +848,63 @@ fn variant_names(sort: &Sort) -> Vec<&String> {
     }
 }
 
-/// Every scalar inside `v` and the field names needed to compare records
-pub(super) fn scalars(
+/// Whether the known set `set` has more members than a register holds
+fn is_table(set: &CanonValue) -> bool {
+    rows(set).len() > MAX_SET_BITS
+}
+
+/// The members of `set`
+fn rows(set: &CanonValue) -> &[CanonValue] {
+    match set.node() {
+        Node::Set(xs) => xs,
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Unsorted(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => &[],
+    }
+}
+
+/// The parts of the table row `v` its columns need a place for. A column holds an integer as it
+/// is, so only one inside a set or a function joins the integers sets are held over
+fn row_parts(
     v: &CanonValue,
-    out: &mut Vec<CanonValue>,
-    fields: &mut std::collections::BTreeSet<String>,
+    seen: &mut Vec<CanonValue>,
+    fields: &mut BTreeSet<String>,
+    sets: &mut Vec<CanonValue>,
 ) {
     match v.node() {
+        Node::Int(_) => {}
+        Node::Bool(_) | Node::Str(_) | Node::Model(_) => {
+            // rows repeat few atoms
+            if !seen.contains(v) {
+                seen.push(v.clone());
+            }
+        }
+        Node::Seq(xs) => xs.iter().for_each(|x| row_parts(x, seen, fields, sets)),
+        Node::Rec(fs) => fs.iter().for_each(|(key, x)| {
+            if !fields.contains(key.as_str()) {
+                fields.insert(key.as_str().to_owned());
+            }
+            row_parts(x, seen, fields, sets);
+        }),
+        Node::Set(_) | Node::Unsorted(_) | Node::Fun(_) => {
+            scalars(v, seen, fields);
+            sets.push(v.clone());
+        }
+    }
+}
+
+/// Every scalar inside `v` and the field names needed to compare records
+pub(super) fn scalars(v: &CanonValue, out: &mut Vec<CanonValue>, fields: &mut BTreeSet<String>) {
+    match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => out.push(v.clone()),
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| scalars(x, out, fields)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| scalars(x, out, fields))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(key, x)| {
             fields.insert(key.as_str().to_owned());
             scalars(x, out, fields)
@@ -755,7 +924,7 @@ pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
         if let Seen::Val(CoreVal::Dynamic(t, _), role) = seen {
             match role {
                 Use::MembershipSet => tests.insert(*t),
-                Use::Key | Use::Value => other.insert(*t),
+                Use::Key | Use::Value | Use::Domain => other.insert(*t),
             };
         }
     });

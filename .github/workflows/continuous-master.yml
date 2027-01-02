@@ -53,6 +53,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: continuous-master
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
           # an alert fails the job, and its dependencies are as good to the next run
           cache-on-failure: true
       - name: Identify the first parent and pinned examples
@@ -115,7 +116,7 @@ jobs:
             continuous.md
           if-no-files-found: error
       - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
-        if: always() && hashFiles('continuous.json') != ''
+        if: always() && hashFiles('continuous.json') != '' && github.ref == 'refs/heads/master'
         with:
           path: .continuous
           key: ${{ steps.restore.outputs.cache-primary-key }}

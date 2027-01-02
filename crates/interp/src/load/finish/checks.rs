@@ -243,7 +243,7 @@ impl<'a> Resolved<'a> {
 
     fn resolve(&self, a: &Ast) -> L<Expr> {
         let mut e = Resolver::new(&self.globals())
-            .top(a)
+            .top(a, self.loader.branched_in(a, &self.fresh_scopes))
             .map_err(refused_reference)?;
         refuse_effectful_let_inst_subs(&mut e, &self.effectful);
         Ok(e)
@@ -724,7 +724,9 @@ impl<'a> Resolved<'a> {
                     continue;
                 };
                 let id = selection.op();
-                let kept = match levels[id.index()] > max {
+                // TLC reads no level here; an ENABLED hides the action a LET around it defines
+                let exceeds = levels[id.index()] > max && loader.original_level(&n.name, id) > max;
+                let kept = match exceeds {
                     true => Err(unsupported(format!(
                         "the {} {n} exceeds {max} level",
                         field.keyword()

@@ -1173,15 +1173,28 @@ pub fn ends_as(at: &str, code: Option<i32>, v: &Value, want: Ends) {
 }
 
 /// Asserts every [`Run`] of module `M` ends as TLC's `want`. Where `refused` names an error
-/// kind, a forced compiled run stops by that kind with no part of an answer instead
+/// kind, a forced compiled run stops by that kind with no part of an answer instead, unless an
+/// initial state fails and the interpreter must find that failure
 pub fn every_run_ends(
     what: &str,
     (tla, cfg, extra): (&str, &str, &[&str]),
     want: Ends,
     refused: Option<&str>,
 ) {
+    let fails_initially = match want {
+        Ends::Violates => true,
+        Ends::Raises(_, _, depth) => depth <= 1,
+        Ends::Fails { kind, counts, .. } => {
+            matches!(kind, "evaluation" | "init_evaluation") && counts.2 <= 1
+        }
+        Ends::Passes(..) | Ends::Stops => false,
+    };
     for (run, code, v) in check_every_run(tla, cfg, &[], extra) {
         let at = format!("{what} {run:?}");
+        if fails_initially && crate::evaluation_order::leaves_initial_open(&v) {
+            ends_as(&at, code, &v, want);
+            continue;
+        }
         match (run, refused) {
             (Run::Interp | Run::AutoCold | Run::AutoWarm, _) | (_, None) => {
                 ends_as(&at, code, &v, want)

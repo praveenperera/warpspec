@@ -170,7 +170,11 @@ impl WireReplay {
                 id
             }));
         }
-        if !full_states {
+        let replayed = l.states == claim::LassoStates::Replayed;
+        check(replayed == s.prog.plan.view.is_some(), || {
+            WitnessMismatch::CycleStatesUnderView { replayed }
+        })?;
+        if !full_states && !replayed {
             check(expected.len() as u64 <= self.expected.distinct, || {
                 WitnessMismatch::CycleDistinctOverflow {
                     nodes: expected.len(),

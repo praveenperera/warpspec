@@ -206,7 +206,8 @@ Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
 
 /// An inline write runs after the checker starts. A numeric write fails to fold, so
 /// TLC retries its whole definition at each use, including preceding named writes. A compiled
-/// search declines an invariant that makes one
+/// search declines an invariant that makes one, and the interpreter finds a violation of it in
+/// the initial state
 #[test]
 fn a_register_write_at_use_reaches_the_checker() {
     for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -226,14 +227,12 @@ ASSUME TLCGetOrDefault(1, 0) = 0";
         let violating = r"Write == TLCSet(1, 3)
 Inv == Write /\ FALSE";
         if forced(backend) {
-            for body in [body, violating] {
-                let v = register_case(backend, body, INV_CFG, 1);
-                Decline::RegisterOutsideWalk.assert(&format!("{backend}: {body}"), Some(1), &v);
-            }
-            continue;
+            let v = register_case(backend, body, INV_CFG, 1);
+            Decline::RegisterOutsideWalk.assert(&format!("{backend}: {body}"), Some(1), &v);
+        } else {
+            let v = register_case(backend, body, INV_CFG, 0);
+            Answer::new(0, (1, 2, 1)).assert(backend, Some(0), &v);
         }
-        let v = register_case(backend, body, INV_CFG, 0);
-        Answer::new(0, (1, 2, 1)).assert(backend, Some(0), &v);
 
         let v = register_case(backend, violating, INV_CFG, 12);
         Answer::initial(12, &["x = 0"]).assert(backend, Some(12), &v);
@@ -1097,7 +1096,8 @@ Post == PrintT(<<TLCGet("diameter"), SetToSeq({"a" \o "1", "z" \o "1"})>>)
 /// an entry that needs no state pass (exit 0, 2 distinct, 3 generated, depth 2), and an entry
 /// reading `x` fails at every use (exit 75, 1 distinct, 1 generated), where evaluating the
 /// body in the state of the use once passed. The interpreter gives TLC's answers, which a
-/// default check falls back to, and the compiled backends decline with no answer. TLC keeps
+/// default check falls back to. The compiled backends decline, and answer only where the initial
+/// state fails, which the interpreter finds. TLC keeps
 /// nothing where the body reads `x` itself or never applies `f`, which every backend checks,
 /// and a kept function nothing uses stops no check (exit 0, 1 distinct, 2 generated)
 #[test]
@@ -1160,17 +1160,16 @@ fn a_recursive_function_kept_from_startup_never_reads_a_later_state() {
         ("PlainRead", &plain, "f[0] = x".into(), pass),
     ] {
         let tla = kept_function(body, flip, &inv);
-        for b in [AUTO_COLD, "interp"] {
-            let (code, v) = check_kept(b, &tla);
+        let answered = |b: &str, code: Option<i32>, v: &serde_json::Value| {
             assert_eq!(
-                (code, counts(&v)),
+                (code, counts(v)),
                 (Some(exit), totals),
                 "{name} on {b}: {v}"
             );
             assert!(v["violation"].is_null(), "{name} on {b}: {v}");
             if exit == 0 {
                 assert_eq!(v["result"], "ok", "{name} on {b}: {v}");
-                continue;
+                return;
             }
             assert_eq!(v["result"], "error", "{name} on {b}: {v}");
             assert_eq!(v["error"]["kind"], "evaluation", "{name} on {b}: {v}");
@@ -1180,9 +1179,17 @@ fn a_recursive_function_kept_from_startup_never_reads_a_later_state() {
                 message.contains("the identifier x is either undefined"),
                 "{name} on {b}: {v}"
             );
+        };
+        for b in [AUTO_COLD, "interp"] {
+            let (code, v) = check_kept(b, &tla);
+            answered(b, code, &v);
         }
         for b in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check_kept(b, &tla);
+            if exit != 0 {
+                answered(b, code, &v);
+                continue;
+            }
             if [
                 "DirectStateRead",
                 "PlainDomainOnly",

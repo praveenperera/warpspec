@@ -2,15 +2,16 @@
 //! Keep those facts with the evaluated value, including through local caches and joins.
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Name, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
+use warpspec_value::integer::Division;
 
-use super::env::{Callable, Env};
-use super::sets::SetVal;
+use super::env::{Bound, Callable, Env, Source, lookup};
+use super::sets::{Arm, Choice, SetVal};
 use super::value::{Demand, all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
-use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
+use crate::pipeline::analysis::{Basis, ExceptUpdate, FuncKind, MAX_REPEATS, ValueClass, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
@@ -55,13 +56,13 @@ pub(super) struct CardinalityCharge {
 
 impl CardinalityCharge {
     /// The one context, or the one tuple, of no sets
-    const EMPTY_PRODUCT: Self = Self {
+    pub(super) const EMPTY_PRODUCT: Self = Self {
         members: 1,
         entries: 1,
     };
 
     /// The entries of no set
-    const EMPTY_UNION: Self = Self {
+    pub(super) const EMPTY_UNION: Self = Self {
         members: 0,
         entries: 0,
     };
@@ -74,8 +75,16 @@ impl CardinalityCharge {
         Self { members, entries }
     }
 
+    /// A literal of `entries` that hold this many `members`
+    pub(super) fn listed(members: usize, entries: usize) -> Self {
+        Self {
+            members: members as u64,
+            entries: entries as u64,
+        }
+    }
+
     /// Every combination of the entries of both, none past 64 bits
-    fn product(self, other: Self) -> Option<Self> {
+    pub(super) fn product(self, other: Self) -> Option<Self> {
         Some(Self {
             members: self.members.checked_mul(other.members)?,
             entries: self.entries.checked_mul(other.entries)?,
@@ -88,7 +97,7 @@ impl CardinalityCharge {
     }
 
     /// The entries of both, one after the other, none past 64 bits
-    fn sum(self, other: Self) -> Option<Self> {
+    pub(super) fn sum(self, other: Self) -> Option<Self> {
         Some(Self {
             members: self.members.checked_add(other.members)?,
             entries: self.entries.checked_add(other.entries)?,
@@ -170,7 +179,7 @@ impl<S> Factor<S> {
         }
     }
 
-    fn charge(&self, members: u64) -> CardinalityCharge {
+    pub(super) fn charge(&self, members: u64) -> CardinalityCharge {
         CardinalityCharge::of(members, self.walk)
     }
 }
@@ -220,6 +229,13 @@ pub(super) enum RawEntries {
     /// An upper bound, not evidence that any particular entry survives.
     Bounded(u64),
     Unknown,
+}
+
+/// One step from a function to a value in it
+#[derive(Clone)]
+enum Selector<'a> {
+    Field(Name),
+    Key(&'a [Expr], Env<'a>),
 }
 
 /// What a conditional learns of the entries of the set one of its arms yields
@@ -315,10 +331,10 @@ impl Evaluated {
         match &self.raw {
             RawEntries::Distinct => spec.most(&self.value).map(u64::from),
             RawEntries::Listed(items) => Some(items.len() as u64),
-            RawEntries::Exact(v, _) => static_int(v).and_then(|n| u64::try_from(n).ok()),
-            RawEntries::FewRepeats(most) => spec
-                .most(&self.value)
-                .map(|n| u64::from(n) + u64::from(MAX_REPEATS))
+            RawEntries::Exact(v, repeats) => static_int(v)
+                .and_then(|n| u64::try_from(n).ok())
+                .or_else(|| repeats.upper(spec, &self.value)),
+            RawEntries::FewRepeats(most) => (Repeats::Few.upper(spec, &self.value))
                 .into_iter()
                 .chain(*most)
                 .min(),
@@ -391,6 +407,16 @@ pub(super) enum Repeats {
 }
 
 impl Repeats {
+    /// The most entries of the set `value` that repeats its members as this says
+    fn upper(self, spec: &mut Spec, value: &CoreVal) -> Option<u64> {
+        let more = match self {
+            Repeats::None => 0,
+            Repeats::Few => u64::from(MAX_REPEATS),
+            Repeats::Unknown => return None,
+        };
+        Some(u64::from(spec.most(value)?) + more)
+    }
+
     pub(super) fn of(self, value: CoreVal) -> Evaluated {
         let raw = match self {
             Self::None => RawEntries::Distinct,
@@ -401,7 +427,49 @@ impl Repeats {
     }
 }
 
-fn empty_set(v: &CoreVal) -> bool {
+/// What holds of how TLC keeps a value, whichever step of a loop gave it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldAs {
+    repeats: Repeats,
+    reduces: bool,
+    func: FuncKind,
+}
+
+impl HeldAs {
+    /// A step that always fails gives no value
+    pub(super) const FAILS: Self = Self {
+        repeats: Repeats::None,
+        reduces: true,
+        func: FuncKind::NotFunction,
+    };
+
+    pub(super) fn of(v: &Evaluated) -> Self {
+        Self {
+            repeats: v.repeats(),
+            reduces: v.reduces,
+            func: v.func,
+        }
+    }
+
+    /// What holds of a value that either step may have given
+    pub(super) fn join(self, other: Self) -> Self {
+        Self {
+            repeats: self.repeats.max(other.repeats),
+            reduces: self.reduces && other.reduces,
+            func: self.func.join(other.func),
+        }
+    }
+
+    /// `value` as a step reads it
+    pub(super) fn entries(self, value: CoreVal) -> Evaluated {
+        self.repeats
+            .of(value)
+            .reducible(self.reduces)
+            .held_as(self.func)
+    }
+}
+
+pub(super) fn empty_set(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
 }
 
@@ -457,6 +525,30 @@ fn copy_entries<T, E>(
         append,
     )?;
     Ok(Copies::Built)
+}
+
+/// A `\cap` or `\` that keeps the members of one set TLC tests in another
+#[derive(Clone, Copy)]
+struct Narrowing {
+    op: SetOp,
+    /// Whether TLC makes the set at once. It lists one it keeps lazily instead
+    at_once: bool,
+    /// Whether TLC tests every member, whatever the tests before it gave
+    every: bool,
+}
+
+impl Narrowing {
+    /// The set TLC makes at once, and the one it keeps, where it is asked for `d`.
+    /// `SetEnumValue.cap` and `diff` test every member, and so does listing a lazy set. Its
+    /// `isEmpty` ends at the first member left
+    fn eager_and_lazy(op: SetOp, d: Demand) -> (Self, Self) {
+        let narrowing = |at_once| Self {
+            op,
+            at_once,
+            every: at_once || d.lists_whole(),
+        };
+        (narrowing(true), narrowing(false))
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -571,11 +663,58 @@ impl<'a> Spec<'a> {
             CardinalityCharge::EMPTY_PRODUCT,
             |charge, (factor, members)| charge.product(factor.charge(members?)),
         );
+        self.charge_walk(charge, id)
+    }
+
+    /// Charges a walk of a set TLC may keep lazily, which costs `charge`. One that repeats a
+    /// member does so at every later walk too
+    pub(super) fn charge_walk(
+        &mut self,
+        charge: Option<CardinalityCharge>,
+        id: Option<ExprId>,
+    ) -> R<()> {
         let listed = match charge.is_some_and(CardinalityCharge::repeats) {
             true => Listed::EachWalk,
             false => Listed::Once,
         };
         self.charge_listing(charge, listed, id)
+    }
+
+    /// Charges the listing TLC makes of a product or a record set as a bound starts to walk it:
+    /// TLC's error where the members it has pass `-maxSetSize`
+    pub(super) fn charge_parts(&mut self, parts: &[Factor<CoreVal>], id: Option<ExprId>) -> R<()> {
+        let sizes: Vec<_> = (parts.iter())
+            .map(|part| self.most(part.set()).map(u64::from))
+            .collect();
+        let charge = (parts.iter().zip(&sizes))
+            .try_fold(CardinalityCharge::EMPTY_PRODUCT, |charge, (part, size)| {
+                charge.product(part.charge((*size)?))
+            });
+        let canonical = parts.iter().all(|part| match part.walk {
+            SetWalk::Canonical => true,
+            SetWalk::Lazy(_) => false,
+        });
+        let limit = self.vector_limit();
+        if charge.is_some_and(|charge| charge.entries <= limit) || !canonical {
+            return self.charge_product(parts.iter().zip(sizes), id);
+        }
+        let Ok(max) = i32::try_from(limit) else {
+            return self.lists(None, id);
+        };
+        // dividing the limit by each count in turn is exact and cannot pass the integers
+        let (zero, one) = (self.tree.int(0), self.tree.int(1));
+        let (zero, one) = (CoreVal::Static(zero), CoreVal::Static(one));
+        let mut room = CoreVal::Static(self.tree.int(max));
+        let mut empty = self.bool(false);
+        for part in parts {
+            let count = self.set_count(part.set(), id)?;
+            let none = self.eq(count.clone(), zero.clone(), id)?;
+            let by = self.cond(none.clone(), |_| Ok(one.clone()), |_| Ok(count))?;
+            room = self.divide(Division::Quotient, room, by, id)?;
+            empty = self.short(false, empty, |_| Ok(none))?;
+        }
+        let fits = self.short(false, empty, |s| s.compare(CoreBinOp::Le, one, room, id))?;
+        self.check_set_size(fits, id)
     }
 
     /// How a set built by walking contexts that cost `charge` stays within `-maxSetSize`, where
@@ -736,7 +875,17 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
-        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        self.operand_by(expr, env, st, Demand::Value)
+    }
+
+    pub(super) fn operand_by(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let v = self.evaluated(expr, env, st, d)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
             let bound = match &expr.kind {
@@ -746,8 +895,22 @@ impl<'a> Spec<'a> {
                 {
                     Some(self.vector_limit())
                 }
-                ExprKind::Field(..) if !self.facts.effects.at(expr.id()).any() => {
-                    match self.trial(|s| s.field_entries(expr, env, st)) {
+                ExprKind::Field(..) | ExprKind::App(..) | ExprKind::Local(_)
+                    if matches!(sorts::of(&v.value), Sort::Set(_) | Sort::Dynamic) =>
+                {
+                    let selected = self.trial(|s| {
+                        s.selected_entries(expr, env, &mut Vec::new(), st, super::MAX_UNFOLD)
+                    });
+                    match selected {
+                        Ok(n) => n,
+                        Err(h @ Halt::Halted(_)) => return Err(h),
+                        Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                    }
+                }
+                // a filter lists the entries of its set that pass
+                ExprKind::SetFilter(b, _) => {
+                    let most = self.trial(|s| Ok(s.operand(&b.set, env, st)?.upper(s)));
+                    match most {
                         Ok(n) => n,
                         Err(h @ Halt::Halted(_)) => return Err(h),
                         Err(Halt::Fails(_) | Halt::Decline(_)) => None,
@@ -762,46 +925,162 @@ impl<'a> Spec<'a> {
         Ok(v)
     }
 
-    /// Follow projections through pure record constructors. A trial can supply a static
-    /// bound, but none of the temporaries it emits can escape into the caller.
-    fn field_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<u64>> {
-        let mut fields = Vec::new();
-        let (mut current, mut scope) = (expr, env.clone());
-        for _ in 0..super::MAX_UNFOLD {
-            self.charge(1)?;
-            let Some(resolved) = self.unwrap_set_tracked(st, current, &scope) else {
-                return Ok(None);
-            };
-            (current, scope) = resolved;
-            match &current.kind {
-                ExprKind::Field(source, name) => {
-                    fields.push(*name);
-                    current = source;
-                }
-                ExprKind::Record(values) => {
-                    let Some((_, value)) = fields
-                        .pop()
-                        .and_then(|field| values.iter().find(|(name, _)| *name == field))
-                    else {
-                        return Ok(None);
-                    };
-                    current = value;
-                    if fields.is_empty() {
-                        let value = self.operand(current, &scope, st)?;
-                        return Ok(value.upper(self));
-                    }
-                }
-                ExprKind::Call(op, args) if !args.is_empty() => {
-                    let def = &self.input.program.ops[*op];
-                    if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
-                        return Ok(None);
-                    }
-                    (current, scope) = self.call_frame(&Callable::Global(*op), args, &scope)?;
-                }
-                _ => return Ok(None),
+    /// The most entries of the set a field, an application or `@` selects, from the constructor
+    /// and the updates that made it. A trial can supply the bound, but none of the temporaries
+    /// it emits can escape into the caller
+    fn selected_entries(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        path: &mut Vec<Selector<'a>>,
+        st: &St,
+        depth: u32,
+    ) -> R<Option<u64>> {
+        self.charge(1)?;
+        let Some(next) = depth.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some((current, scope)) = self.unwrap_set_tracked(st, expr, env) else {
+            return Ok(None);
+        };
+        if self.facts.effects.at(current.id()).any() {
+            return Ok(None);
+        }
+        match &current.kind {
+            ExprKind::Field(source, name) => {
+                path.push(Selector::Field(*name));
+                return self.selected_entries(source, &scope, path, st, next);
+            }
+            ExprKind::App(source, args) => {
+                path.push(Selector::Key(args, scope.clone()));
+                return self.selected_entries(source, &scope, path, st, next);
+            }
+            ExprKind::Local(slot) => {
+                let Some((Bound::Val(_), Some(frame))) = lookup(&scope, *slot) else {
+                    return Ok(None);
+                };
+                // `@` is what the clause's path selects before any clause changed it
+                let Source::PartOf(update, at) = &frame.from else {
+                    return Ok(None);
+                };
+                let (base, earlier) = update.before();
+                path.extend(update.path.iter().rev().map(|el| match el {
+                    PathEl::Field(name) => Selector::Field(*name),
+                    PathEl::Idx(key) => Selector::Key(key, at.clone()),
+                }));
+                return self.updated_entries((base, earlier), at, path, st, next);
+            }
+            ExprKind::Except(base, updates) => {
+                return self.updated_entries((base, updates), &scope, path, st, next);
+            }
+            ExprKind::If(_, yes, no) => {
+                let mut other = path.clone();
+                let yes = self.selected_entries(yes, &scope, path, st, next)?;
+                let no = self.selected_entries(no, &scope, &mut other, st, next)?;
+                return Ok(yes.zip(no).map(|(yes, no)| yes.max(no)));
+            }
+            _ => {}
+        }
+        let repeats = self.part_repeats(current, &scope, st);
+        if !path.is_empty() && repeats != Repeats::Unknown {
+            let mut part = self.value(current, &scope, st)?;
+            for step in path.iter().rev() {
+                let key = match step {
+                    Selector::Field(name) => CoreVal::Static(self.string(*name)?),
+                    Selector::Key(key, at) => self.key(key, at, st, None)?.value,
+                };
+                part = self.apply(part, key, None)?;
+            }
+            if let Some(n) = repeats.upper(self, &part) {
+                return Ok(Some(n));
             }
         }
-        Ok(None)
+        let (value, at) = match (&current.kind, path.pop()) {
+            (_, None) => return Ok(self.operand(current, &scope, st)?.upper(self)),
+            (ExprKind::Record(values), Some(Selector::Field(field))) => {
+                match values.iter().find(|(name, _)| *name == field) {
+                    Some((_, value)) => (value, scope),
+                    None => return Ok(None),
+                }
+            }
+            (ExprKind::FuncCons(binds, body), Some(Selector::Key(key, at))) => {
+                let [bind] = binds.as_slice() else {
+                    return Ok(None);
+                };
+                if bind.tuple || bind.n != 1 {
+                    return Ok(None);
+                }
+                let key = self.key(key, &at, st, Some(current.id()))?.value;
+                (&**body, self.push_env(&scope, vec![Bound::value(key)]))
+            }
+            (ExprKind::Call(op, args), Some(selector)) if !args.is_empty() => {
+                let def = &self.input.program.ops[*op];
+                if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
+                    return Ok(None);
+                }
+                path.push(selector);
+                self.call_frame(&Callable::Global(*op), args, &scope)?
+            }
+            _ => return Ok(None),
+        };
+        self.selected_entries(value, &at, path, st, next)
+    }
+
+    /// [`Self::selected_entries`] of `base` after `updates`: of the base itself or of any clause
+    /// that may have replaced what `path` selects
+    fn updated_entries(
+        &mut self,
+        (base, updates): (&'a Expr, &'a [(Vec<PathEl>, Expr)]),
+        env: &Env<'a>,
+        path: &[Selector<'a>],
+        st: &St,
+        depth: u32,
+    ) -> R<Option<u64>> {
+        let Some(mut most) = self.selected_entries(base, env, &mut path.to_vec(), st, depth)?
+        else {
+            return Ok(None);
+        };
+        for update in ExceptUpdate::walk(base, updates) {
+            let reaches = update
+                .path
+                .iter()
+                .zip(path.iter().rev())
+                .all(|pair| match pair {
+                    (PathEl::Field(own), Selector::Field(other)) => own == other,
+                    (PathEl::Field(_) | PathEl::Idx(_), _) => true,
+                });
+            if !reaches {
+                continue;
+            }
+            // a clause past the set changes what it holds
+            let Some(left) = path.len().checked_sub(update.path.len()) else {
+                return Ok(None);
+            };
+            // the clause selects from what the ones before it left
+            let (_, earlier) = update.before();
+            let mut at = match earlier {
+                [] => self.value(base, env, st)?,
+                _ => self.except(base, earlier, env, st, (Demand::Value, update.value))?,
+            };
+            for el in update.path {
+                let key = match el {
+                    PathEl::Field(name) => CoreVal::Static(self.string(*name)?),
+                    PathEl::Idx(key) => self.key(key, env, st, None)?.value,
+                };
+                at = self.apply(at, key, None)?;
+            }
+            let inner = self.push_env_from(
+                env,
+                vec![Bound::value(at)],
+                Source::PartOf(update, env.clone()),
+            );
+            let mut rest = path[..left].to_vec();
+            let Some(n) = self.selected_entries(update.value, &inner, &mut rest, st, depth)? else {
+                return Ok(None);
+            };
+            most = most.max(n);
+        }
+        Ok(Some(most))
     }
 
     /// The most entries of the set combination startup kept for the definition `expr` names
@@ -851,6 +1130,7 @@ impl<'a> Spec<'a> {
         [left, right]: [&'a Expr; 2],
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let op = match op {
@@ -859,46 +1139,425 @@ impl<'a> Spec<'a> {
             BuiltinId::SetMinus => SetOp::Difference,
             _ => unreachable!("not a set combination"),
         };
-        let ca = self.form(st, left, env).reduces();
-        let cb = self.form(st, right, env).reduces();
+        self.combine_sets_in(op, (left, env), (right, env), st, d, id)
+    }
+
+    fn combine_left_choice(
+        &mut self,
+        op: SetOp,
+        choice: &Choice<'a>,
+        right: (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.conditional_value(
+                    test,
+                    |s| s.combine_sets_in(op, (set, &choice.env), right, st, d, id),
+                    |s| s.combine_left_choice(op, &rest, right, st, d, id),
+                )
+            }
+            Arm::Other(set) => self.combine_sets_in(op, (set, &choice.env), right, st, d, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    fn combine_right_choice(
+        &mut self,
+        op: SetOp,
+        left: (&'a Expr, &Env<'a>),
+        choice: &Choice<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.conditional_value(
+                    test,
+                    |s| s.combine_sets_in(op, left, (set, &choice.env), st, d, id),
+                    |s| s.combine_right_choice(op, left, &rest, st, d, id),
+                )
+            }
+            Arm::Other(set) => self.combine_sets_in(op, left, (set, &choice.env), st, d, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    /// `left \cap right` where `left` is known not to be `Reducible` at run time. TLC's
+    /// `SetCapValue` runs `right.cap(left)` if `right` is `Reducible`; otherwise it stays lazy,
+    /// and when listed `SetCapValue$Enumerator` opens `left` if it implements `Enumerable`, else
+    /// `right`, else fails
+    fn intersect_lazy_left(
+        &mut self,
+        (left, left_env): (&'a Expr, &Env<'a>),
+        target_left: SetVal<'a>,
+        (right, right_env, right_form): (&'a Expr, &Env<'a>, ValueClass),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let (eager, lazy) = Narrowing::eager_and_lazy(SetOp::Intersect, d);
+        let enumerate_lazy = |s: &mut Self, target_right: SetVal<'a>| -> R<Evaluated> {
+            if d.is_evaluated() {
+                return s.discarded_set(id).map(Evaluated::from);
+            }
+            if !d.tests_empty() {
+                return s.not_at_once(d, id);
+            }
+            let left_enum = s.is_enumerable(&target_left, id)?;
+            s.conditional_value(
+                left_enum,
+                |s| {
+                    let a = s.operand_by(left, left_env, st, Demand::Listed)?;
+                    s.narrow_receiver(a, target_right.clone(), (left, left_env, st), lazy, id)
+                },
+                |s| {
+                    let b = s.operand_by(right, right_env, st, Demand::Listed)?;
+                    s.narrow_receiver(b, target_left.clone(), (right, right_env, st), lazy, id)
+                },
+            )
+        };
+        if self.may_stay_lazy(right, right_env, st)? {
+            let target_right = self.set_val(right, right_env, st)?;
+            let second = self.reducible(&target_right, id)?;
+            return self.conditional_value(
+                second,
+                |s| {
+                    let b = s.operand(right, right_env, st)?;
+                    s.narrow_receiver(b, target_left.clone(), (right, right_env, st), eager, id)
+                },
+                |s| enumerate_lazy(s, target_right),
+            );
+        }
+        if right_form.class.reduces() == Some(true) {
+            let b = self.operand(right, right_env, st)?;
+            let second = self.reduces(&b.value, right_form.basis, id)?;
+            return self.conditional_value(
+                second,
+                |s| {
+                    s.narrow_receiver(
+                        b.clone(),
+                        target_left.clone(),
+                        (right, right_env, st),
+                        eager,
+                        id,
+                    )
+                },
+                |s| {
+                    if d.is_evaluated() {
+                        return s.discarded_set(id).map(Evaluated::from);
+                    }
+                    if !d.tests_empty() {
+                        return s.not_at_once(d, id);
+                    }
+                    let left_enum = s.is_enumerable(&target_left, id)?;
+                    s.conditional_value(
+                        left_enum,
+                        |s| {
+                            let a = s.operand_by(left, left_env, st, Demand::Listed)?;
+                            s.narrow_receiver(
+                                a,
+                                SetVal::Value(b.value.clone()),
+                                (left, left_env, st),
+                                lazy,
+                                id,
+                            )
+                        },
+                        |s| s.not_at_once(d, id),
+                    )
+                },
+            );
+        }
+        if d.is_evaluated() {
+            self.value_by(right, right_env, st, Demand::Evaluated)?;
+            return self.discarded_set(id).map(Evaluated::from);
+        }
+        if !d.tests_empty() {
+            return self.not_at_once(d, id);
+        }
+        let left_enum = self.is_enumerable(&target_left, id)?;
+        self.conditional_value(
+            left_enum,
+            |s| {
+                let a = s.operand_by(left, left_env, st, Demand::Listed)?;
+                s.narrow_by_set(a, (right, right_env), (left, left_env, st), lazy, id)
+            },
+            |s| {
+                let b = s.operand_by(right, right_env, st, Demand::Listed)?;
+                s.narrow_receiver(b, target_left.clone(), (right, right_env, st), lazy, id)
+            },
+        )
+    }
+
+    fn combine_sets_in(
+        &mut self,
+        op: SetOp,
+        (left, left_env): (&'a Expr, &Env<'a>),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        if op == SetOp::Intersect
+            && !self.facts.effects.at(left.id()).any()
+            && let Some(choice) = self.unsettled_choice(left, left_env, st)?
+        {
+            return self.combine_left_choice(op, &choice, (right, right_env), st, d, id);
+        }
+        // the set a choice gives tells whether TLC keeps what it builds and never lists
+        if d.is_evaluated() {
+            if let Some(choice) = self.evaluated_choice(left, left_env, st)? {
+                return self.combine_left_choice(op, &choice, (right, right_env), st, d, id);
+            }
+            if let Some(choice) = self.evaluated_choice(right, right_env, st)? {
+                self.value_by(left, left_env, st, d)?;
+                return self.combine_right_choice(op, (left, left_env), &choice, st, d, id);
+            }
+        }
+        let held = [
+            self.held(st, left, left_env),
+            self.held(st, right, right_env),
+        ];
+        self.holding_all(held, |s| {
+            s.combine_settled(op, (left, left_env), (right, right_env), st, d, id)
+        })
+    }
+
+    /// `op` on two sets neither of which is left to choose
+    fn combine_settled(
+        &mut self,
+        op: SetOp,
+        (left, left_env): (&'a Expr, &Env<'a>),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let forms = [
+            self.value_class(st, left, left_env),
+            self.value_class(st, right, right_env),
+        ];
+        let [ca, cb] = forms.map(|f| f.class.reduces());
         let reduces = [ca, cb].map(|c| c == Some(true));
-        if op != SetOp::Union && reduces[0] && !reduces[1] {
-            let a = self.operand(left, env, st)?;
-            return self.narrow_by(a, right, (left, env, st), op, id);
+        if d.is_evaluated() && {
+            let a = self.stays_lazy(left, left_env, st)?;
+            match op {
+                SetOp::Union => a || self.stays_lazy(right, right_env, st)?,
+                SetOp::Intersect => a && self.stays_lazy(right, right_env, st)?,
+                SetOp::Difference => a,
+            }
+        } {
+            self.value_by(left, left_env, st, Demand::Evaluated)?;
+            self.value_by(right, right_env, st, Demand::Evaluated)?;
+            return self.discarded_set(id).map(Evaluated::from);
+        }
+        self.evaluated_first(&[(left, left_env), (right, right_env)], st, d)?;
+        let d = match op {
+            SetOp::Union => d,
+            SetOp::Intersect => d.of_tested(),
+            SetOp::Difference => self.opened((left, left_env), st, d, id)?,
+        };
+        let (eager, lazy) = Narrowing::eager_and_lazy(op, d);
+        if op == SetOp::Intersect
+            && (reduces[1] || d.tests_empty())
+            && (ca == Some(false) || self.may_stay_lazy(left, left_env, st)?)
+        {
+            let target = self.set_val(left, left_env, st)?;
+            let first = self.reducible(&target, id)?;
+            return self.conditional_value(
+                first,
+                |s| {
+                    let a = s.operand(left, left_env, st)?;
+                    s.narrow_by_set(a, (right, right_env), (left, left_env, st), eager, id)
+                },
+                |s| {
+                    s.intersect_lazy_left(
+                        (left, left_env),
+                        target,
+                        (right, right_env, forms[1]),
+                        st,
+                        d,
+                        id,
+                    )
+                },
+            );
+        }
+        if op == SetOp::Intersect && reduces[0] && self.may_stay_lazy(right, right_env, st)? {
+            let a = self.operand(left, left_env, st)?;
+            let first = self.reduces(&a.value, forms[0].basis, id)?;
+            return self.conditional_value(
+                first,
+                |s| {
+                    s.narrow_by_set(
+                        a.clone(),
+                        (right, right_env),
+                        (left, left_env, st),
+                        eager,
+                        id,
+                    )
+                },
+                |s| {
+                    let target_right = s.set_val(right, right_env, st)?;
+                    let second = s.reducible(&target_right, id)?;
+                    s.conditional_value(
+                        second,
+                        |s| {
+                            let b = s.operand(right, right_env, st)?;
+                            s.narrow_receiver(
+                                b,
+                                SetVal::Value(a.value.clone()),
+                                (right, right_env, st),
+                                eager,
+                                id,
+                            )
+                        },
+                        |s| {
+                            if d.is_evaluated() {
+                                return s.discarded_set(id).map(Evaluated::from);
+                            }
+                            if !d.tests_empty() {
+                                return s.not_at_once(d, id);
+                            }
+                            let b = s.operand_by(right, right_env, st, Demand::Listed)?;
+                            s.narrow_receiver(
+                                b,
+                                SetVal::Value(a.value.clone()),
+                                (right, right_env, st),
+                                lazy,
+                                id,
+                            )
+                        },
+                    )
+                },
+            );
+        }
+        // TLC lists a union's operands and a difference's left one to list the set, and takes
+        // the members of an intersection from either
+        let inner = match op {
+            SetOp::Union | SetOp::Difference if d.is_evaluated() => Demand::Value,
+            SetOp::Union => d.of_union(None),
+            SetOp::Difference => d.of_operand(),
+            SetOp::Intersect => Demand::Value,
+        };
+        if op != SetOp::Union
+            && reduces[0]
+            && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
+        {
+            let a = self.operand_by(left, left_env, st, inner)?;
+            if d.is_evaluated()
+                && static_bool(&self.reduces(&a.value, forms[0].basis, id)?) == Some(false)
+            {
+                self.value_by(right, right_env, st, Demand::Evaluated)?;
+                return self.discarded_set(id).map(Evaluated::from);
+            }
+            self.computed_at_once(op, [Some((&a.value, forms[0].basis)), None], d, id)?;
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), eager, id);
+        }
+        if op == SetOp::Difference
+            && !reduces[0]
+            && d.tests_empty()
+            && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
+        {
+            let a = self.operand_by(left, left_env, st, Demand::Listed)?;
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), lazy, id);
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
-            let target = self.set_val(left, env, st)?;
-            let b = self.operand(right, env, st)?;
+            let target = self.set_val(left, left_env, st)?;
+            let b = self.operand(right, right_env, st)?;
+            if d.is_evaluated()
+                && static_bool(&self.reduces(&b.value, forms[1].basis, id)?) == Some(false)
+            {
+                return self.discarded_set(id).map(Evaluated::from);
+            }
             if ca.is_none() {
                 // Either operand may supply the surviving copies.
-                self.require_distinct(left, env, st, id)?;
-                self.require_distinct(right, env, st, id)?;
+                self.require_distinct(left, left_env, st, id)?;
+                self.require_distinct(right, right_env, st, id)?;
             }
-            return self.narrow_receiver(b, target, (right, env, st), op, id);
+            self.computed_at_once(op, [None, Some((&b.value, forms[1].basis))], d, id)?;
+            return self.narrow_receiver(b, target, (right, right_env, st), eager, id);
         }
-        let a = self.operand(left, env, st)?;
-        let b = self.operand(right, env, st)?;
+        let a = self.operand_by(left, left_env, st, inner)?;
+        let b = match op {
+            SetOp::Union if d.is_evaluated() => self.operand_by(right, right_env, st, inner)?,
+            SetOp::Union => {
+                let right_d = d.of_union(Some(empty_set(&a.value)));
+                self.operand_by(right, right_env, st, right_d)?
+            }
+            SetOp::Intersect | SetOp::Difference => self.operand(right, right_env, st)?,
+        };
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
         let reduces = [ca, cb].map(|c| c == Some(true));
-        let known = self.computed_val(st, left, env, &a.value)
-            && self.computed_val(st, right, env, &b.value);
+        if d.is_evaluated() {
+            let a_not_set = static_bool(&self.is_set(&a.value, id)?) == Some(false);
+            let b_not_set = static_bool(&self.is_set(&b.value, id)?) == Some(false);
+            let lazy = match op {
+                SetOp::Union => a_not_set || b_not_set,
+                SetOp::Intersect => a_not_set && b_not_set,
+                SetOp::Difference => a_not_set,
+            };
+            if lazy {
+                return self.discarded_set(id).map(Evaluated::from);
+            }
+        }
+        let known = self.computed_val(st, left, left_env, &a.value)
+            && self.computed_val(st, right, right_env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
+        let claimed = match op {
+            SetOp::Union => reduces == [true, true],
+            SetOp::Intersect => reduces != [false, false],
+            SetOp::Difference => reduces[0],
+        };
+        // a set TLC makes at once, or lists as soon as it has it, tests every member
+        let every = claimed
+            || d.lists_whole()
+            || d.tests_empty() && self.each_of_another_kind(op, &a.value, &b.value);
+        if claimed {
+            let [x, y] = forms.map(|f| f.basis);
+            let operands = [
+                reduces[0].then_some((&a.value, x)),
+                reduces[1].then_some((&b.value, y)),
+            ];
+            self.computed_at_once(op, operands, d, id)?;
+        }
+        if op == SetOp::Union
+            && d.sorts()
+            && let (CoreVal::Static(x), CoreVal::Static(y)) = (&a.value, &b.value)
+            && let (Some(x), Some(y)) = (super::members(x), super::members(y))
+        {
+            self.sorted_together(&[x, y].concat(), id)?;
+        }
         self.compared(&sa, &sb, id, |_| !known)?;
         if op == SetOp::Union && reduces[0] && empty_set(&a.value) {
             return Ok(b);
         }
         if op == SetOp::Intersect && ca != Some(true) && cb.is_none() {
-            self.require_distinct(right, env, st, id)?;
+            self.require_distinct(right, right_env, st, id)?;
             let bound = self.most(&b.value).map(u64::from);
             if bound.is_none_or(|n| n > self.vector_limit()) {
                 self.lists(bound, id)?;
             }
         }
+        // TLC compares no members to list a union it kept, and sorts the list only where asked
+        let apart = op == SetOp::Union
+            && d == Demand::Converted
+            && !claimed
+            && !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types);
+        let every = every && !apart;
+        let ordered =
+            !apart && (known || (self.one_at_most(&a.value) && self.one_at_most(&b.value)));
         let possible = ca != Some(false) && (op != SetOp::Union || cb != Some(false));
         if !possible || !matches!(sa, Sort::Set(_) | Sort::Dynamic) {
             return self
-                .order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))
+                .walked(ordered, every, id, |s| {
+                    s.set_op(op, a.value.clone(), b.value.clone(), reduces, id)
+                })
                 .map(Evaluated::from);
         }
 
@@ -915,7 +1574,9 @@ impl<'a> Spec<'a> {
             && needs_count
             && op == SetOp::Union
             && reduces[0]
-            && self.form_scope(st).empty_reduces(self.input, right, env)
+            && self
+                .form_scope(st)
+                .empty_reduces(self.input, right, right_env)
         {
             let empty = self.is_empty_set(&b.value, id)?;
             self.trap_unless(
@@ -932,7 +1593,9 @@ impl<'a> Spec<'a> {
                 a.raw,
                 RawEntries::FewRepeats(_) | RawEntries::Bounded(_) | RawEntries::Unknown
             )
-            && !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_))
+            // a bound settles a union that cannot pass the limit. Any other is counted
+            && (needs_count
+                || !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_)))
             && matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
             && (empty_set(&b.value)
                 || comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types));
@@ -958,8 +1621,9 @@ impl<'a> Spec<'a> {
                     Ok(s.bool(true))
                 })?;
             }
-            let value =
-                self.order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))?;
+            let value = self.walked(ordered, every, id, |s| {
+                s.set_op(op, a.value.clone(), b.value.clone(), reduces, id)
+            })?;
             if needs_count && !counted {
                 self.lists(most, id)?;
             }
@@ -984,7 +1648,7 @@ impl<'a> Spec<'a> {
                 self.input.config.max_set_size,
                 |x, target| {
                     ops::mem::<_, OpError>(
-                        self.tree,
+                        &self.told(),
                         x,
                         match target {
                             Target::Receiver => left,
@@ -1026,6 +1690,74 @@ impl<'a> Spec<'a> {
             SetOp::Intersect | SetOp::Difference => self.survivors(a, result, id),
         }?;
         Ok(built.reducible(true))
+    }
+
+    /// Checks that TLC computes `op` at once, which it does not where an operand whose class
+    /// says so is no set. Only the operands a class says it computes are given
+    fn computed_at_once(
+        &mut self,
+        op: SetOp,
+        operands: [Option<(&CoreVal, Basis)>; 2],
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let [a, b] = operands;
+        let mut reducible = |x: Option<(&CoreVal, Basis)>| match x {
+            Some((v, basis)) => self.reduces(v, basis, id),
+            None => Ok(self.bool(false)),
+        };
+        let [x, y] = [reducible(a)?, reducible(b)?];
+        let mut at_once = self.at_once(op, [x.clone(), y.clone()])?;
+        // an empty enumeration gives the other operand of a union back as it is
+        if op == SetOp::Union {
+            for (set, v) in [(x, a), (y, b)] {
+                let Some((v, _)) = v else { continue };
+                at_once = self.short(false, at_once, |s| {
+                    s.short(true, set, |s| s.is_empty_set(v, id))
+                })?;
+            }
+        }
+        self.kept_at_once(at_once, d, id)
+    }
+
+    /// Whether `v`, whose class says TLC holds it reduced, is so
+    pub(super) fn reduces(&mut self, v: &CoreVal, basis: Basis, id: Option<ExprId>) -> R<CoreVal> {
+        match basis {
+            Basis::Set => Ok(self.bool(true)),
+            Basis::IfSet => self.is_set(v, id),
+        }
+    }
+
+    /// Goes on only where TLC computes a set `at_once`, having otherwise kept it lazily for an
+    /// operand that is no set. Listing that set fails, and a compiled value is listed, so a run
+    /// stops without an answer where nothing says that TLC lists it here
+    pub(super) fn kept_at_once(
+        &mut self,
+        at_once: CoreVal,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        match d.tests_empty() {
+            true => self.check(
+                at_once,
+                FaultCause::EvalError,
+                "Attempted to enumerate a set operation on an operand that is no set".into(),
+                id,
+            ),
+            false => self.trap_unless(
+                at_once,
+                TrapReason::Unsupported,
+                "a set operation on an operand that is no set, which TLC keeps lazily",
+                id,
+            ),
+        }
+    }
+
+    /// Terminates a branch where TLC kept a set lazily because an operand is no set: faults
+    /// where `d` says TLC lists the set, and traps otherwise
+    pub(super) fn not_at_once<T>(&mut self, d: Demand, id: Option<ExprId>) -> R<T> {
+        self.kept_at_once(self.bool(false), d, id)?;
+        unreachable!("kept_at_once(false) always halts")
     }
 
     /// Stops the run where listing `receiver` and the operand added to it might pass
@@ -1103,42 +1835,99 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The members of `base` that `op` keeps against the set `other` denotes. Each branch of an
-    /// `IF` between sets TLC holds in different forms is tested in its own
-    fn narrow_by(
+    /// The members of `base` that `op` keeps against the set `other` denotes, in `other`'s own
+    /// frames. Each branch of an `IF` between sets TLC
+    /// holds in different forms is tested in its own
+    fn narrow_by_set(
         &mut self,
         base: Evaluated,
-        other: &'a Expr,
+        (other, env): (&'a Expr, &Env<'a>),
         at: (&'a Expr, &Env<'a>, &St),
-        op: SetOp,
+        op: Narrowing,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let (_, env, st) = at;
-        if let Some([c, yes, no]) = self.unsettled_choice(other, env, st) {
-            let c = self.truth(c, env, st, "an IF condition")?;
-            let kept = base.clone();
+        let (_, _, st) = at;
+        if let Some(choice) = self.unsettled_choice(other, env, st)? {
+            return self.narrow_by_choice(base, &choice, at, op, id);
+        }
+        if self.sorts_when_tested(st, other, env) {
+            self.value_by(other, env, st, Demand::Evaluated)?;
+            let empty = self.is_empty_set(&base.value, id)?;
+            let none = base.clone().reducible(true);
             return self.conditional_value(
-                c,
-                |s| s.narrow_by(kept, yes, at, op, id),
-                |s| s.narrow_by(base, no, at, op, id),
+                empty,
+                |_| Ok(none),
+                |s| {
+                    let target = s.set_val(other, env, st)?;
+                    s.narrow_receiver(base, target, at, op, id)
+                },
             );
         }
         let target = self.set_val(other, env, st)?;
         self.narrow_receiver(base, target, at, op, id)
     }
 
-    fn narrow_receiver(
+    fn narrow_by_choice(
         &mut self,
         base: Evaluated,
-        target: SetVal<'a>,
-        (expr, env, st): (&'a Expr, &Env<'a>, &St),
-        op: SetOp,
+        choice: &Choice<'a>,
+        at: (&'a Expr, &Env<'a>, &St),
+        op: Narrowing,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, at.2, choice.what())?;
+                let kept = base.clone();
+                self.conditional_value(
+                    test,
+                    |s| s.narrow_by_set(kept, (set, &choice.env), at, op, id),
+                    |s| s.narrow_by_choice(base, &rest, at, op, id),
+                )
+            }
+            Arm::Other(set) => self.narrow_by_set(base, (set, &choice.env), at, op, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    fn narrow_receiver(
+        &mut self,
+        mut base: Evaluated,
+        target: SetVal<'a>,
+        (expr, env, st): (&'a Expr, &Env<'a>, &St),
+        Narrowing { op, at_once, every }: Narrowing,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        // TLC lists a set it keeps to narrow it, with the entries of every set that one lists
+        if matches!(base.raw, RawEntries::Unknown)
+            && self.value_class(st, expr, env).class.reduces() == Some(false)
+        {
+            let members = self.listed_most(&base.value, id)?;
+            self.charge_operands(op, [(members, false), (None, false)], id)?;
+            base.raw = self.entries.bound();
+        }
         let known = self.computed_val(st, expr, env, &base.value);
         let kind = self.member_func_kind(st, expr, env);
+        let pure_op = id.is_none_or(|eid| !self.facts.effects.at(eid).any());
+        // A set with at most one member has only one enumeration order
+        let single_or_empty = matches!(
+            &base.value,
+            CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.len() <= 1)
+        );
+        let order_known = known || (single_or_empty && pure_op);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let result = self.order_free(known, id, |s| {
+        // a walk that ends early still fails where every member does
+        let every = every
+            || match &base.value {
+                CoreVal::Static(xs) if !order_known => {
+                    let xs = self.set_members(xs, id)?;
+                    self.each_raises(xs.len(), |s, i| {
+                        s.member_of_operand(CoreVal::Static(xs[i].clone()), &target, kind, st, id)
+                    })?
+                }
+                CoreVal::Static(_) | CoreVal::Dynamic(..) => false,
+            };
+        let result = self.walked(order_known, every && pure_op, id, |s| {
             s.filter_by_set_val(
                 base.value.clone(),
                 &target,
@@ -1149,7 +1938,7 @@ impl<'a> Spec<'a> {
             )
         });
         self.unlisted = outer;
-        Ok(self.survivors(base, result?, id)?.reducible(true))
+        Ok(self.survivors(base, result?, id)?.reducible(at_once))
     }
 
     fn survivors(&mut self, base: Evaluated, value: CoreVal, id: Option<ExprId>) -> R<Evaluated> {
@@ -1269,7 +2058,16 @@ impl<'a> Spec<'a> {
         } else if let Some(other) = b.exact(self, id)? {
             RawEntries::Exact(self.select(empty, other, count)?, repeats)
         } else {
-            RawEntries::Unknown
+            // a receiver with a member gave no more than the count allowed
+            let most = match needs_count {
+                true => b.upper(self).map(|n| n.max(self.vector_limit())),
+                false => None,
+            };
+            match (repeats, most) {
+                (Repeats::None | Repeats::Few, most) => RawEntries::FewRepeats(most),
+                (Repeats::Unknown, Some(n)) => RawEntries::Bounded(n),
+                (Repeats::Unknown, None) => RawEntries::Unknown,
+            }
         };
         Ok(Evaluated::new(value, raw))
     }

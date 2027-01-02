@@ -107,8 +107,7 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
 pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> Env<'p> {
     push(
         env,
-        g.defs
-            .iter()
+        g.bound(!from.in_tlc_context())
             .map(|d| Binding::Let(d, from, Memo::definition(from, d)))
             .collect(),
     )

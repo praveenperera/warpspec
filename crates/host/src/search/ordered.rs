@@ -488,9 +488,7 @@ impl<P: Spec> Search<'_, P> {
             self.seen.liveness = Some(stats);
             if let Some(cycle) = cycle {
                 if self.rows.listed {
-                    let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                    let lasso = lasso_claim(&self.history, meta.live.checks[cycle.check].0, &cycle, &states)
-                        .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+                    let lasso = lasso_claim::<P>(&self.history, &self.seen.states, meta.live.checks[cycle.check].0, cycle)?;
                     return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
                         history: self.history,
                         lasso,
@@ -508,7 +506,7 @@ impl<P: Spec> Search<'_, P> {
                     last: Expansion { intermediates, parent: last_row, visit: Visit::Dequeue, emissions },
                     before,
                 };
-                let lasso = lasso_from_lineage::<P>(&self.lineage, self.table, meta.live.checks[cycle.check].0, &cycle)?;
+                let lasso = lasso_from_lineage::<P>(&self.lineage, self.table, meta.live.checks[cycle.check].0, cycle)?;
                 return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
                     stop,
                     lasso,
@@ -844,7 +842,7 @@ mod tests {
 
     #[test]
     fn rows_built_ahead_keep_the_family_cursor_of_each_build() {
-        assert_eq!(Models::NAMES, &["family", "pruned"]);
+        assert_eq!(Models::NAMES, &["div", "family", "pruned"]);
         let storage = Storage::default();
         let quiet = Quiet::of::<Params>().expect("a model with no runtime");
         let state = Params::init()[0];

@@ -13,8 +13,10 @@
 //! on the state graph they record
 //!
 //! The PTX is generated as an instruction list ([`isa`]) and printed, with large or recursive
-//! value helpers emitted as device functions ([`lower`]). Integers keep Rust's release semantics, and what a
-//! release build panics on traps; a 128-bit integer is a pair of 64-bit registers ([`wide`]).
+//! value helpers emitted as device functions ([`lower`]). Integers keep Rust's release semantics. Where a
+//! release build panics, the code branches to the end of its kernel helper, which reports the
+//! state as one it cannot encode, so no launch ends in a trap. A 128-bit integer is a pair of
+//! 64-bit registers ([`wide`]).
 //! What the translation does not cover fails with a [`Blocker`] before anything runs
 
 #![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
@@ -36,7 +38,6 @@ mod tests;
 
 use std::fmt;
 
-pub use kernels::abi;
 use warpspec_abi::walk::StepRule;
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::{GpuModule, Probe, Purpose, VerdictReady};

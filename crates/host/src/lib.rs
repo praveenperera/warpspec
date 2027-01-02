@@ -17,6 +17,10 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
+use warpspec_abi::kernel::{
+    ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
+    MAX_PROBE,
+};
 use warpspec_store::cset;
 // the arena the generated models whose states hold handles name, compiled into each runner
 use warpspec_intern as _;
@@ -29,6 +33,8 @@ use ewd998::{Params, Sink};
 mod bfs;
 pub mod check_order;
 mod checkpoint;
+#[cfg(feature = "dynamic")]
+pub mod compiled;
 pub mod conform;
 mod dfid;
 mod fair;
@@ -42,7 +48,7 @@ pub mod rt;
 mod search;
 mod simulate;
 #[cfg(feature = "dynamic")]
-pub mod model_abi;
+mod model_abi;
 mod spill;
 mod storage;
 pub use storage::{BucketCount, Storage, Table as StorageTable, default_ram};
@@ -200,7 +206,7 @@ impl Cmd {
     }
 }
 
-/// A generated model's name, when the run names one compiled in
+/// Refuses a run that names a generated model this runner was not built with
 fn check_model<M: Registry>(model: &generated::GenArgs) -> Result<()> {
     if let generated::Source::Compiled(name) = model.source()
         && !M::NAMES.contains(&name)
@@ -215,15 +221,10 @@ fn check_model<M: Registry>(model: &generated::GenArgs) -> Result<()> {
     Ok(())
 }
 
-const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
-const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
-const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
-const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
-const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
-/// The compact visited set had no free entry for a new state
-const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 const TAG: u64 = 1 << 63;
-const MAX_PROBE: u32 = 1 << 16;
+
+/// What follows the fact a model library leaves out, where an answer hangs on it
+const CHECK_THE_SPEC: &str = ". Check the spec itself with this version of WarpSpec (`warpspec check`), which needs no library, for the full answer";
 
 /// Typed runner stop error carrying a [`warpspec_abi::StopReason`] alongside its exact human
 /// message (so stderr remains unchanged while `run_cli` emits structured JSON on stdout).
@@ -231,6 +232,8 @@ const MAX_PROBE: u32 = 1 << 16;
 pub(crate) struct HostStop {
     pub reason: warpspec_abi::StopReason,
     recovery: Option<warpspec_abi::UnresolvedRecoveryReason>,
+    /// Whether the model leaves out a fact TLC's answer hangs on, which a run from the spec has
+    pub untold: bool,
     pub message: String,
     pub hint: Option<&'static str>,
     pub atom: Option<String>,
@@ -243,6 +246,7 @@ impl HostStop {
     pub(crate) fn checker_bits(err: u64, inv: &str, message: String) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::CheckerBits,
             message,
             hint: None,
@@ -256,6 +260,7 @@ impl HostStop {
     pub(crate) fn capacity(kind: warpspec_abi::CapacityKind, message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::Capacity(kind),
             message: message.into(),
             hint: None,
@@ -269,6 +274,7 @@ impl HostStop {
     pub(crate) fn liveness_atom_error(atom: impl Into<String>, initial: bool, message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::LivenessAtomError,
             message: message.into(),
             hint: None,
@@ -282,6 +288,7 @@ impl HostStop {
     pub(crate) fn liveness_atom_overflow(atom: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::LivenessAtomOverflow,
             message: message.into(),
             hint: None,
@@ -295,6 +302,7 @@ impl HostStop {
     pub(crate) fn init_eval_error(raw: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::InitEvalError,
             message: message.into(),
             hint: None,
@@ -308,6 +316,7 @@ impl HostStop {
     pub(crate) fn usage(message: impl Into<String>, hint: Option<&'static str>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::Usage,
             message: message.into(),
             hint,
@@ -323,6 +332,7 @@ impl HostStop {
     pub(crate) fn unsettled(message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: true,
             reason: warpspec_abi::StopReason::Unsettled,
             message: message.into(),
             hint: None,
@@ -337,13 +347,25 @@ impl HostStop {
         Self { reason: warpspec_abi::StopReason::Unsupported, ..Self::usage(message, None) }
     }
 
+    /// The model leaves out a fact TLC's answer hangs on, which `message` names
+    pub(crate) fn untold(message: impl Into<String>) -> Self {
+        Self { untold: true, ..Self::unsupported(message) }
+    }
+
     pub(crate) fn unresolved_recovery(reason: warpspec_abi::UnresolvedRecoveryReason) -> Self {
-        Self { recovery: Some(reason), ..Self::trace_recovery(format!("cannot verify TLC’s trace recovery ({reason:?})")) }
+        let untold = reason == warpspec_abi::UnresolvedRecoveryReason::EffectsNotReplayed;
+        let message = if untold {
+            "TLC runs Init and Next again to rebuild the trace, and the model does not say what that prints and writes".into()
+        } else {
+            format!("cannot verify TLC’s trace recovery ({reason:?})")
+        };
+        Self { recovery: Some(reason), untold, ..Self::trace_recovery(message) }
     }
 
     pub(crate) fn trace_recovery(message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::TraceRecovery,
             message: message.into(),
             hint: None,
@@ -357,6 +379,7 @@ impl HostStop {
     pub(crate) fn need_skip_liveness(message: impl Into<String>) -> Self {
         Self {
             recovery: None,
+            untold: false,
             reason: warpspec_abi::StopReason::NeedSkipLiveness,
             message: message.into(),
             hint: None,
@@ -1179,4 +1202,39 @@ pub fn generated_claim<M: Registry>(
         color_eyre::eyre::bail!("request does not identify the installed model");
     }
     M::with(model, generated::ClaimSearch { model, request, storage })??.encode()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_past_the_replay_limit_is_a_recount_limit_stop() {
+        let msg = "the run failed in a level past the 4194304-state replay limit, so warpspec cannot recount TLC's totals at the failure; rerun with --threads 1 and without --compact or --spill";
+        let stop = HostStop {
+            reason: warpspec_abi::StopReason::RecountLimit,
+            ..HostStop::usage(msg, None)
+        };
+        let report = color_eyre::Report::new(stop);
+        let wire = runner_stop(&report);
+        assert_eq!(wire.kind, warpspec_abi::StopReason::RecountLimit);
+        assert_eq!(wire.message.as_deref(), Some(msg));
+        assert_eq!(wire.hint, None);
+
+        let summary = warpspec_abi::wire::RunnerSummary::try_from(json!({
+            "runner_stop": wire,
+        }))
+        .expect("recount_limit runner summary");
+        assert!(
+            matches!(summary.status, warpspec_abi::wire::RunnerStatus::RecountLimit),
+            "{:?}",
+            summary.status
+        );
+        assert_eq!(summary.exit_code(), 1);
+        assert!(summary.cutoff.is_none());
+        assert!(summary.totals.is_none());
+        let decoded_stop = summary.stop.as_ref().expect("runner_stop preserved");
+        assert_eq!(decoded_stop.kind, warpspec_abi::StopReason::RecountLimit);
+        assert_eq!(decoded_stop.message.as_deref(), Some(msg));
+    }
 }

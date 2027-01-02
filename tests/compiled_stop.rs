@@ -22,7 +22,8 @@ fn check(dir: &Path, name: &str, backend: &str) -> (Option<i32>, Value) {
 
 #[test]
 fn a_compiled_stop_has_no_totals_and_the_default_backend_still_answers() {
-    // a trap in Next, a trap in an invariant and a store past an integer set's members
+    // a trap in Next, a trap in an invariant and a store past the members the
+    // widest integer set holds
     let cases = [
         (
             "Depth",
@@ -41,8 +42,8 @@ fn a_compiled_stop_has_no_totals_and_the_default_backend_still_answers() {
         (
             "Members",
             "EXTENDS Integers\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\n\
-             Next == x < 40 /\\ x' = x + 1 /\\ s' = s \\cup {x * x * x}\nInv == x < 90",
-            41,
+             Next == x < 70 /\\ x' = x + 1 /\\ s' = s \\cup {x * x * x}\nInv == x < 90",
+            71,
         ),
     ];
     let dir = tempfile::tempdir().expect("a spec directory");
