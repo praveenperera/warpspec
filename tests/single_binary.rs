@@ -122,8 +122,8 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(doc_out.status.code(), Some(0), "{doc_out:?}");
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
-    assert_eq!(doc["jit"]["available"], true, "{doc}");
-    assert_eq!(doc["runtime"]["available"], true, "{doc}");
+    assert_eq!(doc["cpu"]["cranelift"]["ok"], true, "{doc}");
+    assert_eq!(doc["runtime"]["embedded"], true, "{doc}");
     assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
     assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
     assert_eq!(doc["rust"]["available"], false, "{doc}");

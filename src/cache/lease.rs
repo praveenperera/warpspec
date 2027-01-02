@@ -25,6 +25,8 @@ pub(crate) const LAYOUT: &str = "v1";
 const LAYOUT_LOCK: &str = "cache.lock";
 const PUBLISH_LOCK: &str = "publish.lock";
 const TARGETS_LOCK: &str = "targets.lock";
+/// The locks a check of this release takes in [`LAYOUT`]
+pub(super) const CHECK_LOCKS: [&str; 3] = [LAYOUT_LOCK, PUBLISH_LOCK, TARGETS_LOCK];
 /// The file in an entry's own directory whose shared lock is the lease
 const LEASE: &str = ".warpspec-lease";
 

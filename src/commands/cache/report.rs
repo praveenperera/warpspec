@@ -4,7 +4,7 @@ use super::{Removed, Root, Scope, limits};
 use crate::{
     cache::{
         self,
-        eviction::{Area, Entry, OLD_GRACE, total_bytes},
+        eviction::{Area, Entry, Limit, OLD_GRACE, total_bytes},
         lease::LAYOUT,
         survey::{Found, Part, survey},
     },
@@ -407,21 +407,26 @@ pub(super) struct Cleanup {
     cache_dir: String,
     exists: bool,
     dry_run: bool,
+    /// The areas the command was about, and whether only entries outside the layout were
+    areas: Vec<&'static str>,
+    legacy_only: bool,
+    max_age_days: Option<u64>,
+    max_bytes: Option<u64>,
     /// Why nothing, or not all that was selected, was removed
     refused: Option<&'static str>,
     removed: Vec<Gone>,
-    removed_entries: u64,
-    removed_bytes: u64,
+    removed_count: u64,
+    freed_bytes: u64,
     failed: Vec<Failed>,
     /// Entries a running check holds, which stay until it ends
-    leased_entries: u64,
+    leased_count: u64,
     /// What is left of the entries the command was about
-    remaining_entries: u64,
+    remaining_count: u64,
     remaining_bytes: u64,
 }
 
 impl Cleanup {
-    pub(super) fn of(root: &Root, scope: &Scope, removed: Removed) -> Self {
+    pub(super) fn of(root: &Root, scope: &Scope, limit: Limit, removed: Removed) -> Self {
         let (trimmed, refused) = match removed {
             Removed::InUse => (
                 Default::default(),
@@ -445,9 +450,23 @@ impl Cleanup {
             cache_dir: shown(root.path()),
             exists: root.exists(),
             dry_run: scope.dry_run,
+            areas: Area::ALL
+                .into_iter()
+                .filter(|area| scope.selects(*area))
+                .map(area_name)
+                .collect(),
+            legacy_only: scope.old,
+            max_age_days: match limit {
+                Limit::Age(age) => Some(age.as_secs() / 86_400),
+                Limit::Bytes(_) | Limit::Clean => None,
+            },
+            max_bytes: match limit {
+                Limit::Bytes(bytes) => Some(bytes),
+                Limit::Age(_) | Limit::Clean => None,
+            },
             refused,
-            removed_entries: trimmed.removed.len() as u64,
-            removed_bytes: trimmed.bytes(),
+            removed_count: trimmed.removed.len() as u64,
+            freed_bytes: trimmed.bytes(),
             removed: trimmed.removed.iter().map(gone).collect(),
             failed: trimmed
                 .failed
@@ -457,8 +476,8 @@ impl Cleanup {
                     error: error.to_string(),
                 })
                 .collect(),
-            leased_entries: trimmed.leased as u64,
-            remaining_entries: trimmed.kept.len() as u64,
+            leased_count: trimmed.leased as u64,
+            remaining_count: trimmed.kept.len() as u64,
             remaining_bytes: total_bytes(&trimmed.kept),
         }
     }
@@ -491,12 +510,12 @@ impl Cleanup {
         };
         println!(
             "{action} {} entries ({}) from {}",
-            self.removed_entries,
-            human_bytes(self.removed_bytes),
+            self.removed_count,
+            human_bytes(self.freed_bytes),
             self.cache_dir
         );
-        if self.leased_entries > 0 {
-            println!("Kept {} entries in use", self.leased_entries);
+        if self.leased_count > 0 {
+            println!("Kept {} entries in use", self.leased_count);
         }
     }
 }

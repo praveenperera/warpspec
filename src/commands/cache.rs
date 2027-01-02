@@ -9,7 +9,8 @@ use crate::cache::{
 use crate::request::{CacheLimit, env_cache_limit, parse_bytes as bytes};
 use clap::{Args, Subcommand};
 use color_eyre::eyre::{Result, bail, eyre};
-use report::{Cleanup, Status};
+use report::Cleanup;
+pub(crate) use report::{Status, human_bytes};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -73,7 +74,15 @@ impl Scope {
         if self.old && !entry.old || entry.old && !clean && !self.old {
             return false;
         }
-        match entry.area {
+        self.selects(entry.area)
+    }
+
+    /// Whether the area flags name `area`, or none is given and it is not one to ask for
+    fn selects(&self, area: Area) -> bool {
+        if self.all {
+            return true;
+        }
+        match area {
             Area::Nvrtc => self.nvrtc,
             _ if !(self.models || self.code || self.target || self.nvrtc) => true,
             Area::Models => self.models,
@@ -192,7 +201,7 @@ impl Root {
 
 /// Removes what `scope` and `limit` select and reports it. Whether all of it went
 fn clean(root: &Root, scope: Scope, limit: Limit, json: bool) -> Result<bool> {
-    let cleanup = Cleanup::of(root, &scope, remove(root, &scope, limit)?);
+    let cleanup = Cleanup::of(root, &scope, limit, remove(root, &scope, limit)?);
     if json {
         print_json(&cleanup)?;
     } else {

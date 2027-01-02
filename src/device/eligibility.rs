@@ -16,6 +16,7 @@ use std::{ops::ControlFlow, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
+use warpspec_cuda::driver::{DeviceInfo, Driver, DriverError};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
     control::{ControlledError, Halt},
@@ -650,7 +651,7 @@ pub(super) fn compile_error(error: DeclineReason) -> Blocker {
     cpu_blocker(kind, error)
 }
 
-pub(super) fn no_gpu_env() -> Option<Blocker> {
+pub(crate) fn no_gpu_env() -> Option<Blocker> {
     std::env::var_os("WARPSPEC_NO_GPU")
         .is_some_and(|v| !v.is_empty())
         .then(|| {
@@ -663,8 +664,22 @@ pub(super) fn no_gpu_env() -> Option<Blocker> {
         })
 }
 
+/// The CUDA driver and the device a check would run on
+pub(crate) fn cuda_device() -> Result<(Driver, DeviceInfo), DriverError> {
+    let driver = Driver::load()?;
+    let first = driver
+        .devices()?
+        .into_iter()
+        .next()
+        .ok_or(DriverError::NoDevice {
+            ordinal: 0,
+            count: 0,
+        })?;
+    Ok((driver, first))
+}
+
 /// The name of the device a check would run on, or why `platform` has none here
-pub(super) fn probe_device(platform: Platform) -> Result<String, Blocker> {
+pub(crate) fn probe_device(platform: Platform) -> Result<String, Blocker> {
     if let Some(b) = no_gpu_env() {
         return Err(b);
     }
@@ -681,15 +696,12 @@ pub(super) fn probe_device(platform: Platform) -> Result<String, Blocker> {
                 Err(cpu_blocker(Kind::Device, crate::device::metal::UNAVAILABLE))
             }
         }
-        Platform::Cuda => {
-            let devices = warpspec_cuda::driver::Driver::load()
-                .and_then(|driver| driver.devices())
-                .map_err(|e| cpu_blocker(Kind::Device, e))?;
-            match devices.into_iter().next() {
-                Some(first) => Ok(first.name),
-                None => Err(cpu_blocker(Kind::Device, "no CUDA device found")),
-            }
-        }
+        Platform::Cuda => cuda_device()
+            .map(|(_, device)| device.name)
+            .map_err(|e| match e {
+                DriverError::NoDevice { .. } => cpu_blocker(Kind::Device, "no CUDA device found"),
+                e => cpu_blocker(Kind::Device, e),
+            }),
     }
 }
 

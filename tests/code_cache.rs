@@ -173,8 +173,8 @@ fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
     assert_eq!(entries[0]["area"], "target", "{status}");
     assert_eq!(entries[0]["old"], false, "{status}");
     assert!(!root.join("selected/v1/models").exists());
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_count"], 0);
+    assert_eq!(run(&["cache", "clean", "--target"])["removed_count"], 1);
     assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
 }
 

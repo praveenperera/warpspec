@@ -237,8 +237,8 @@ fn a_leased_runner_outlives_cleanup_and_its_unleased_neighbor_does_not() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = serde_json::from_slice::<Value>(&output.stdout).unwrap();
         (
-            report["removed_entries"].as_u64().unwrap(),
-            report["leased_entries"].as_u64().unwrap(),
+            report["removed_count"].as_u64().unwrap(),
+            report["leased_count"].as_u64().unwrap(),
         )
     };
     let leased = entry("a");
@@ -388,12 +388,12 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
             .set_modified(SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
     }
-    assert_eq!(run(&["clean", "--nvrtc"], bytes)["removed_entries"], 0);
-    assert_eq!(run(&["clean", "--dry-run"], bytes)["removed_entries"], 4);
-    assert_eq!(run(&["prune"], bytes)["removed_bytes"], bytes);
+    assert_eq!(run(&["clean", "--nvrtc"], bytes)["removed_count"], 0);
+    assert_eq!(run(&["clean", "--dry-run"], bytes)["removed_count"], 4);
+    assert_eq!(run(&["prune"], bytes)["freed_bytes"], bytes);
     assert!(owned[..2].iter().all(|p| !p.exists()));
     assert!(owned[2..].iter().all(|p| p.exists()));
-    assert_eq!(run(&["clean", "--code"], bytes)["removed_entries"], 2);
+    assert_eq!(run(&["clean", "--code"], bytes)["removed_count"], 2);
     assert_eq!(run(&["status"], bytes)["managed_bytes"], 0);
     assert!(owned.iter().all(|p| !p.exists()));
     assert!(foreign.iter().all(|p| p.exists()));
@@ -426,7 +426,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
             && e["bytes"] == fs::metadata(file).unwrap().len()
             && e["old"] == *old));
     }
-    assert_eq!(run(&["clean", "--old"], u64::MAX)["removed_entries"], 4);
+    assert_eq!(run(&["clean", "--old"], u64::MAX)["removed_count"], 4);
     assert!(
         legacy_owned
             .iter()
@@ -439,7 +439,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
             .filter(|(_, old)| !*old)
             .all(|(p, _)| p.exists())
     );
-    assert_eq!(run(&["clean", "--code"], u64::MAX)["removed_entries"], 4);
+    assert_eq!(run(&["clean", "--code"], u64::MAX)["removed_count"], 4);
     assert!(legacy_owned.iter().all(|(p, _)| !p.exists()));
     assert!(foreign.iter().all(|p| p.exists()));
 }
@@ -463,17 +463,17 @@ fn age_size_and_scope_preserve_unmanaged_files() {
     assert_eq!(run(&["status"])["managed_bytes"], 2 * size);
     assert_eq!(run(&["status"])["total_bytes"], 2 * size + 8);
     assert_eq!(
-        run(&["prune", "--max-age", "1", "--dry-run"])["removed_entries"],
+        run(&["prune", "--max-age", "1", "--dry-run"])["removed_count"],
         1
     );
     assert!(old.exists());
     assert_eq!(
-        run(&["prune", "--max-bytes", &size.to_string()])["removed_bytes"],
+        run(&["prune", "--max-bytes", &size.to_string()])["freed_bytes"],
         size
     );
     assert!(!old.exists() && new.exists());
-    assert_eq!(run(&["clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["clean", "--code"])["removed_entries"], 1);
+    assert_eq!(run(&["clean", "--models"])["removed_count"], 0);
+    assert_eq!(run(&["clean", "--code"])["removed_count"], 1);
     assert!(!new.exists());
     for file in foreign {
         assert_eq!(fs::read(file).unwrap(), b"1234");
@@ -573,7 +573,7 @@ fn prune_all_includes_old_and_nvrtc_and_obeys_shared_locks() {
     let count = |args: &[&str]| {
         let output = run(args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["removed_entries"]
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["removed_count"]
             .as_u64()
             .unwrap()
     };
@@ -617,7 +617,7 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
             report[if args[0] == "status" {
                 "managed_bytes"
             } else {
-                "removed_entries"
+                "removed_count"
             }],
             0
         );
@@ -667,7 +667,7 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
             .any(|e| e["area"] == "build" && e["bytes"] == bytes && e["old"] == false)
     );
     assert_eq!(
-        cache(&["prune", "--target", "--max-bytes", "0"])["removed_bytes"],
+        cache(&["prune", "--target", "--max-bytes", "0"])["freed_bytes"],
         bytes
     );
     assert!(!target.exists());

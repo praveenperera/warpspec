@@ -5,6 +5,7 @@ use std::fmt;
 use crate::driver::api::CuResult;
 
 const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
+const CUDA_ERROR_NO_DEVICE: CuResult = 100;
 
 /// Why the CUDA driver could not be loaded or a call to it failed
 #[derive(Clone, Debug)]
@@ -83,6 +84,16 @@ impl fmt::Display for DriverError {
 impl std::error::Error for DriverError {}
 
 impl DriverError {
+    /// Whether the machine has no CUDA driver or one that sees no GPU, rather than a driver
+    /// that fails
+    pub fn is_no_device(&self) -> bool {
+        match self {
+            Self::Missing(_) | Self::NoDevice { .. } => true,
+            Self::Call { code, .. } => *code == CUDA_ERROR_NO_DEVICE,
+            Self::Symbol { .. } | Self::Invalid { .. } => false,
+        }
+    }
+
     /// Whether the driver ran out of device memory, which a caller can answer with a
     /// smaller search rather than a failure
     pub fn is_out_of_memory(&self) -> bool {
@@ -93,5 +104,35 @@ impl DriverError {
                 ..
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_machine_without_a_gpu_has_no_device() {
+        let call = |code| DriverError::Call {
+            call: "cuInit",
+            code,
+            name: String::new(),
+            text: String::new(),
+        };
+        let missing = DriverError::NoDevice {
+            ordinal: 0,
+            count: 0,
+        };
+        for none in [DriverError::Missing(vec![]), missing, call(100)] {
+            assert!(none.is_no_device(), "{none}");
+        }
+        // 803 is a library that does not match the kernel module
+        let symbol = DriverError::Symbol {
+            name: "cuInit",
+            path: String::new(),
+        };
+        for broken in [call(803), symbol] {
+            assert!(!broken.is_no_device(), "{broken}");
+        }
     }
 }

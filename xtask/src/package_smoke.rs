@@ -229,7 +229,7 @@ fn doctor(bin: &Path, cache: &Path) -> Result<String> {
     println!("doctor: runtime {}", v["runtime"]);
     ensure!(v["ok"] == true, "doctor reported not ok: {v}");
     ensure!(
-        v["runtime"]["available"] == true,
+        v["runtime"]["embedded"] == true,
         "runtime not embedded: {v}"
     );
     v["runtime"]["hash"]

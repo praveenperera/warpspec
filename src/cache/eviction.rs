@@ -41,6 +41,18 @@ pub(crate) enum Area {
     Nvrtc,
 }
 
+impl Area {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Models,
+        Self::Code,
+        Self::Build,
+        Self::Runtime,
+        Self::Kernels,
+        Self::Digests,
+        Self::Nvrtc,
+    ];
+}
+
 /// What an entry is to the others around it, which decides when it goes
 #[derive(Clone, Debug)]
 pub(super) enum Role {
@@ -177,6 +189,23 @@ const PLACES: [(&str, Holds, Layout); 21] = {
         ("cuda", Kernels, Old),
     ]
 };
+
+/// The directories under the cache root that a check of this release may write in
+pub(super) fn written_places() -> impl Iterator<Item = &'static str> {
+    use EntryTree::{Bundled, Nvrtc, Runner, Runtime, Target};
+    PLACES
+        .iter()
+        .filter(|(_, holds, layout)| {
+            *layout == Layout::Current
+                && match holds {
+                    Holds::Trees(Runner | Target) | Holds::Files(_) | Holds::Kernels => true,
+                    Holds::Trees(Nvrtc | Runtime | Bundled)
+                    | Holds::Records(_)
+                    | Holds::SharedBuild => false,
+                }
+        })
+        .map(|(place, ..)| *place)
+}
 
 /// Which entries a scan looks for
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

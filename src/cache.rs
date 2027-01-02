@@ -39,12 +39,14 @@
 //! - `lookup` finds entries by key, `model` rebuilds a checkable model from a pair of them
 //! - `image`, `meta` and `startup` own `.wscode`, `.wsmeta` and `.wswarm` entries, `frame` their
 //!   checksummed encoding
+//! - `health` finds what would keep a check from using the cache directory
 //! - `survey` lists everything under the cache directory for `warpspec cache status`
 //! - `runner` owns rustc runners and the directory they are built in, `kernel` the CUDA kernels
 
 mod entry;
 pub(crate) mod eviction;
 mod frame;
+pub(crate) mod health;
 mod image;
 mod inventory;
 mod kernel;

@@ -68,7 +68,7 @@ mod lower;
 mod traced;
 pub mod wscode;
 
-pub use image::target_id;
+pub use image::{host_target, target_id};
 pub use intern::Arena;
 pub use live::{
     LiveAtomFaultFn, LiveImage, LiveInitFn, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn,
