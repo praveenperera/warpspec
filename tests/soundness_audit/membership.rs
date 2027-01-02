@@ -1002,6 +1002,7 @@ pub(crate) fn declined_step(dir: &Path, case: Step, why: Stop, trace: &[Value]) 
 
 #[test]
 fn a_lazy_interval_misses_an_untyped_model_key_before_application() {
+    panic!("planted");
     let dir = tempfile::tempdir().unwrap();
     steps_follow_tlc(
         dir.path(),
