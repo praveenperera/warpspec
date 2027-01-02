@@ -79,7 +79,7 @@ pub(super) struct RowTotals {
 }
 
 impl RowTotals {
-    pub(super) fn of<'a>(rows: impl Iterator<Item = (Visit, &'a [Emission])>) -> R<Self> {
+    pub(super) fn of<'a>(rows: impl Iterator<Item = (&'a Visit, &'a [Emission])>) -> R<Self> {
         let mut totals = Self {
             generated: 0,
             distinct: 0,
@@ -118,7 +118,7 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
                 .history
                 .rows
                 .iter()
-                .map(|row| (row.visit, &row.emissions[..]));
+                .map(|row| (&row.visit, &row.emissions[..]));
             let deepest = RowTotals::of(rows)?.deepest;
             (roots.len() as u64, distinct, deepest)
         }

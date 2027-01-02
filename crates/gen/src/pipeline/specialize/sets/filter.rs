@@ -13,7 +13,7 @@ use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_boo
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::structure::ranked_fields;
-use crate::pipeline::analysis::{FuncKind, UnionForm};
+use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
     Sort, Stmt,

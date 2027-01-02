@@ -31,6 +31,7 @@ mod masks;
 mod members;
 mod stream;
 mod structure;
+mod union;
 mod walk;
 
 use crate::pipeline::DeclineRule;
@@ -679,7 +680,7 @@ impl<'a> Spec<'a> {
                 for p in parts {
                     out.push(self.form_val(p, st)?);
                 }
-                self.union_val(held, out)
+                self.union_val(held, out, None)
             }
             SetForm::Intersect(a, b) => {
                 let a = self.form_val(*a, st)?;

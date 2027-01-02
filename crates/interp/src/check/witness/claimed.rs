@@ -139,8 +139,8 @@ impl WireReplay {
         })?;
         let (emitted, before) = (row.emissions.len(), row.emissions.len() - action.len());
         let rows = history.rows.split_last().ok_or_else(mismatch)?.1;
-        let whole = rows.iter().map(|row| (row.visit, &row.emissions[..]));
-        let totals = RowTotals::of(whole.chain([(row.visit, &row.emissions[..before])]))?;
+        let whole = rows.iter().map(|row| (&row.visit, &row.emissions[..]));
+        let totals = RowTotals::of(whole.chain([(&row.visit, &row.emissions[..before])]))?;
         let init = (self.expected.init)
             .ok_or_else(|| WitnessMismatch::MissingInitialTotals.into_fault())?;
         self.expected.generated = init.generated + totals.generated;
