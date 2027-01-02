@@ -229,12 +229,16 @@ fn compare_nodes<'s, S: Store + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>
         Some(Clash::Unequal) => return cmp_nodes(s, a, b).into(),
         None => {}
     }
-    // TLC may compare the sets one is made of, without listing it
-    if matches!(a, Node::Unlisted(_)) || matches!(b, Node::Unlisted(_)) {
-        return Compared::Unfixed;
-    }
     if matches!(a, Node::Unsorted(_)) || matches!(b, Node::Unsorted(_)) {
         return Compared::Fails;
+    }
+    if matches!(a, Node::Unlisted(_)) || matches!(b, Node::Unlisted(_)) {
+        // TLC may compare the sets two of them are made of, and lists one to compare it with a
+        // set of any other form
+        return match s.held().unlisted {
+            true => Compared::Unfixed,
+            false => Compared::Fails,
+        };
     }
     if let (Node::Set(xs), Node::Set(ys)) = (a, b) {
         return compare_sets(s, xs, ys);

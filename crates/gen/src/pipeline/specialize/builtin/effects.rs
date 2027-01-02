@@ -159,6 +159,23 @@ impl<'a> Spec<'a> {
         if static_bool(&ok) == Some(true) {
             return Ok(self.bool(true));
         }
+        if matches!(ok, CoreVal::Static(_) | CoreVal::Dynamic(_, Sort::Bool))
+            && !self.always_sorted(msg)
+        {
+            // TLC sorts the message to write it, before it raises the assertion
+            return self.cond(
+                ok,
+                |s| Ok(s.bool(true)),
+                |s| {
+                    let sorted = s.sorts(msg)?;
+                    s.cond(
+                        sorted,
+                        |_| unsupported("an Assert whose message is known only at run time"),
+                        |s| Ok(s.bool(true)),
+                    )
+                },
+            );
+        }
         self.printable(msg)?;
         let text = match msg {
             CoreVal::Static(c) => static_str(c).unwrap_or_else(|| to_tlc_string(&Reader, c)),

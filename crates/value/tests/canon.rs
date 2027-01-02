@@ -977,6 +977,11 @@ fn a_set_made_of_one_tlc_cannot_sort_fails_once_listed() {
     assert_eq!(compare(&t, &held, &one), Compared::Fails);
     assert_eq!(compare(&t, &held, &empty), Compared::Unfixed);
     assert_eq!(compare(&t, &empty, &held), Compared::Unfixed);
+    // it is listed to compare it with a set TLC holds listed
+    assert_eq!(compare(&t, &part, &held), Compared::Fails);
+    let told = Told::new(&t, LISTED);
+    assert_eq!(compare(&told, &held, &empty), Compared::Fails);
+    assert_eq!(compare(&told, &empty, &held), Compared::Fails);
 
     // one made of it is such a set too, and one made of a set TLC sorts is not
     let outer = ops::unlisted::<_, OpError>(&t, &held).unwrap().unwrap();

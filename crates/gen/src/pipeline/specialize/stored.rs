@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, VarId};
-use warpspec_value::canon::{self, CanonValue, Node, OpError, Told, Tree, ops};
+use warpspec_value::canon::{self, CanonValue, Held, Node, OpError, Told, Tree, ops};
 
 use super::value::comparable;
 use super::{Mode, Spec, sorts};
@@ -688,12 +688,22 @@ impl Spec<'_> {
         if self.always_sorted(v) {
             return Ok(());
         }
+        self.sorts(v).map(drop)
+    }
+
+    /// TRUE, once every set in `v` is sorted as TLC does, or its error for one it cannot sort
+    pub(super) fn sorts(&mut self, v: &CoreVal) -> super::R<CoreVal> {
         let shape = self.shape(v);
         if never_sorts(&self.shapes, shape) {
             let why = "a set of members TLC cannot compare".into();
             return self.fail(FaultCause::EvalError, why, None);
         }
-        self.whole_eq([v.clone(), v.clone()], None).map(drop)
+        // sorting a value lists the sets TLC kept as written
+        let listed = Held {
+            unlisted: false,
+            ..Held::ANY
+        };
+        self.holding_all([listed], |s| s.whole_eq([v.clone(), v.clone()], None))
     }
 
     /// Whether `v` is a set, of whatever members

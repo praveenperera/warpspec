@@ -81,13 +81,14 @@ impl<'a> Spec<'a> {
         if comparable(&member, &member, self.types) {
             return self.flattened(v, sets, env, st, id);
         }
-        // TLC lists a union at once only where it lists each of the sets
+        // TLC lists a union at once only where it lists each of the sets, and keeps any other as
+        // written, whatever its sets hold
+        let listed = self.union_walk(sets, env, st).reducible();
         let held = Held {
-            intervals: !self.union_walk(sets, env, st).reducible(),
+            intervals: !listed,
             ..self.held(st, sets, env)
         };
-        // and keeps one it does not list as written, whatever its sets hold
-        let raising = match self.always_sorted(&v) {
+        let raising = match listed || self.always_sorted(&v) {
             true => self.raising,
             false => self.described_raising(),
         };
