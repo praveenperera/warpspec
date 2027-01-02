@@ -17,6 +17,7 @@ use super::super::core_ir::{
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
 use super::sites::Raising;
+use super::value::Demand;
 use super::{Mode, R, Spec, St, env, static_bool};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
@@ -325,7 +326,7 @@ impl<'a> Spec<'a> {
         };
         let block = self
             .raising(Raising::Fingerprint, |s| {
-                s.block(|s| s.value(e, &None, &st))
+                s.block(|s| s.value_by(e, &None, &st, Demand::Fingerprint))
             })
             .map_err(refused)?;
         if super::super::core_ir::block_needs_runtime(&block) {

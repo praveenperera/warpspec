@@ -51,6 +51,8 @@ enum Made {
 pub(super) enum Demand {
     /// The value as it is
     Value,
+    /// The value TLC fingerprints once it is whole, which lists and sorts every set in it
+    Fingerprint,
     /// A set whose canonical members must preserve the assignment stream
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
@@ -71,11 +73,27 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            (
+                Self::Value | Self::Fingerprint | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Fingerprint,
+            ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
+            (
+                Self::Value | Self::Fingerprint | Self::Truth(_) | Self::Invariant,
+                Self::Truth(_) | Self::Invariant,
+            ) => self == needed || sorts::of(val) == Sort::Bool,
+        }
+    }
+
+    /// The demand on a member of a set, tuple or record literal under `self`
+    fn part(self) -> Self {
+        match self {
+            Self::Fingerprint => Self::Fingerprint,
+            Self::Value
+            | Self::Assignment
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => Self::Value,
         }
     }
 }
@@ -211,9 +229,9 @@ impl<'a> Spec<'a> {
             ExprKind::Choose(b, body) => self.choose(b, body, env, st, e),
             ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e),
             ExprKind::Tuple(xs) => self
-                .each_value(xs, env, st)
+                .each_part(xs, env, st, d)
                 .and_then(|vs| self.make_seq(vs, id)),
-            ExprKind::Record(fs) => self.record(fs, env, st, id),
+            ExprKind::Record(fs) => self.record(fs, env, st, d, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
             ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
@@ -265,12 +283,24 @@ impl<'a> Spec<'a> {
     ) -> R<Evaluated> {
         let id = Some(e.id());
         let made = match (b, args) {
+            (
+                BuiltinId::Nat
+                | BuiltinId::IntSet
+                | BuiltinId::Real
+                | BuiltinId::Strings
+                | BuiltinId::Seq,
+                _,
+            ) if d == Demand::Fingerprint => self.fail(
+                FaultCause::EvalError,
+                "Attempted to fingerprint a set TLC cannot enumerate".into(),
+                id,
+            ),
             (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
                 self.combine_sets(b, [x, y], env, st, id)
             }
             (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, id),
             _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
-            (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
+            (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st, d.part()),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
             _ if b.facts().replay() == Replay::ReadRegister => self
                 .raising(self.raising.caught().source_demoted(), |s| {
@@ -283,7 +313,14 @@ impl<'a> Spec<'a> {
     }
 
     fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
-        xs.iter().map(|x| self.value(x, env, st)).collect()
+        self.each_part(xs, env, st, Demand::Value)
+    }
+
+    /// The members `xs` of a literal wanted as `d`
+    fn each_part(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St, d: Demand) -> R<Vec<CoreVal>> {
+        xs.iter()
+            .map(|x| self.value_by(x, env, st, d.part()))
+            .collect()
     }
 
     fn tuple_injective(
@@ -328,7 +365,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Assignment => Ok(v),
+            Demand::Value | Demand::Fingerprint | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),

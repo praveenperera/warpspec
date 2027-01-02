@@ -3,7 +3,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name};
 use warpspec_value::canon::ops::FunctionParts;
-use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree, ops};
+use warpspec_value::canon::{CanonValue, Decline, Kind, Node, OpError, Tree, ops};
 
 use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
@@ -14,7 +14,7 @@ use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
 use super::access::SEQ_ROOM;
-use super::compare::{comparable, mixed};
+use super::compare::{comparable, mixed, value_kind};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
@@ -31,7 +31,14 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let vs = self.each_value(xs, env, st)?;
+        let vs = self.each_part(xs, env, st, d)?;
+        if d == Demand::Fingerprint && self.never_sorts(&vs) {
+            return self.fail(
+                FaultCause::EvalError,
+                "Attempted to sort a set of members TLC cannot compare".into(),
+                id,
+            );
+        }
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
         let set = self.make_set(vs, id)?;
@@ -43,13 +50,38 @@ impl<'a> Spec<'a> {
         fs: &'a [(Name, Expr)],
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let vs = fs
             .iter()
-            .map(|(n, x)| Ok((*n, self.value(x, env, st)?)))
+            .map(|(n, x)| Ok((*n, self.value_by(x, env, st, d.part())?)))
             .collect::<R<Vec<_>>>()?;
         self.make_record(vs, id)
+    }
+
+    /// Whether TLC fails to sort a set of `vs` in every order it may list them
+    fn never_sorts(&self, vs: &[CoreVal]) -> bool {
+        let Some(kinds) = vs
+            .iter()
+            .map(|v| match v {
+                CoreVal::Static(v) => self.tree.kind(v),
+                CoreVal::Dynamic(_, sort) => value_kind(sort),
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return all_static(vs).is_some_and(|vs| self.tree.never_sorts(&vs));
+        };
+        // a member of a third kind never lies between two whose kinds never compare, but an
+        // untyped model value may lie between a typed one and another value
+        let untyped = kinds.contains(&Kind::UntypedModel);
+        let apart = |a: Kind, b: Kind| {
+            let typed = matches!(a, Kind::TypedModel(_)) || matches!(b, Kind::TypedModel(_));
+            a.never_ordered(b) && !(untyped && typed)
+        };
+        let clash =
+            (kinds.iter().enumerate()).any(|(i, &a)| kinds[..i].iter().any(|&b| apart(a, b)));
+        clash || all_static(vs).is_some_and(|vs| self.tree.never_sorts(&vs))
     }
 
     // construction

@@ -736,7 +736,18 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
-        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        self.operand_by(expr, env, st, Demand::Value)
+    }
+
+    /// [`Self::operand`] wanted as `d`
+    pub(super) fn operand_by(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let v = self.evaluated(expr, env, st, d)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
             let bound = match &expr.kind {

@@ -89,6 +89,35 @@ pub enum Sort {
     Fcn(FcnSort),
 }
 
+/// What TLC's class of a value tells of the values it compares with
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    Int,
+    Str,
+    /// An untyped model value, which TLC puts before every value that is no model value
+    UntypedModel,
+    /// A model value typed by this letter
+    TypedModel(char),
+    Set,
+    Function,
+}
+
+impl Kind {
+    /// Whether TLC's `compareTo` fails on a value of each kind whichever is the receiver. A
+    /// set and a function stay open, as each tries to convert the other
+    pub fn never_ordered(self, other: Self) -> bool {
+        self != other
+            && !matches!(
+                (self, other),
+                (Self::UntypedModel, _)
+                    | (_, Self::UntypedModel)
+                    | (Self::Set, Self::Function)
+                    | (Self::Function, Self::Set)
+            )
+    }
+}
+
 /// The sort of a collection of functions
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FcnSort {
@@ -328,21 +357,24 @@ impl Sorts {
     /// so `1 = "a"`, `"a" = 1`, `{} = 0` and `<<>> = 0` all fail. A model value keeps the
     /// pair open, as a typed one's comparison depends on its letter
     pub fn clash(&self, a: SortId, b: SortId) -> bool {
-        /// The kind TLC's class of a value of this sort has, none for a model value
-        fn kind(s: &Sort) -> Option<u8> {
-            match s {
-                Sort::Never | Sort::UntypedModel | Sort::IntOrModel | Sort::Model(_) => None,
-                Sort::Bool => Some(0),
-                Sort::Int => Some(1),
-                Sort::Str => Some(2),
-                Sort::Set(_) => Some(3),
-                Sort::Fcn(_) => Some(4),
-            }
+        match (self.kind(a), self.kind(b)) {
+            (Some(Kind::TypedModel(_)), _) | (_, Some(Kind::TypedModel(_))) => false,
+            (Some(a), Some(b)) => a.never_ordered(b),
+            (None, _) | (_, None) => false,
         }
-        let t = self.read();
-        match (kind(&t.sorts[a.0 as usize]), kind(&t.sorts[b.0 as usize])) {
-            (Some(x), Some(y)) => x != y && x.min(y) <= 2,
-            _ => false,
+    }
+
+    /// The kind every value of sort `s` has, none where they may have more than one
+    pub fn kind(&self, s: SortId) -> Option<Kind> {
+        match &self.read().sorts[s.0 as usize] {
+            Sort::Never | Sort::IntOrModel => None,
+            Sort::UntypedModel => Some(Kind::UntypedModel),
+            Sort::Bool => Some(Kind::Bool),
+            Sort::Int => Some(Kind::Int),
+            Sort::Str => Some(Kind::Str),
+            Sort::Model(letter) => Some(Kind::TypedModel(*letter)),
+            Sort::Set(_) => Some(Kind::Set),
+            Sort::Fcn(_) => Some(Kind::Function),
         }
     }
 

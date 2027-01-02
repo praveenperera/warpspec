@@ -10,8 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    Build, CheckError, ComparablePair, Decline, Name, NameTable, Node, OpError, Read, ResourceStop,
-    Sealed, SortId, Sorts, Store, TableId, ops, write_tlc,
+    Build, CheckError, ComparablePair, Decline, Kind, Name, NameTable, Node, OpError, Read,
+    ResourceStop, Sealed, SortId, Sorts, Store, TableId, never_sorts, ops, write_tlc,
 };
 
 /// An immutable canonical value that owns its parts: the form the compiler sees a constant in
@@ -249,6 +249,16 @@ impl Tree {
     /// are otherwise not proven comparable
     pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, CheckError> {
         Ok(ComparablePair::new(self, "compare", a, b)?.cmp())
+    }
+
+    /// Whether TLC fails to sort `members` in every order they may be listed
+    pub fn never_sorts(&self, members: &[CanonValue]) -> bool {
+        never_sorts(self, &members.iter().collect::<Vec<_>>())
+    }
+
+    /// The kind `v` has
+    pub fn kind(&self, v: &CanonValue) -> Option<Kind> {
+        self.sorts().kind(self.sort(v))
     }
 
     /// TLC's equality on `a` and `b`: TLC's error where their kinds clash, declined where

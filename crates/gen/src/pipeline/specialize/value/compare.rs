@@ -3,7 +3,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Kind, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
@@ -330,7 +330,7 @@ impl<'a> Spec<'a> {
             }
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
-                if let (Some(ca), Some(cb)) = (disjoint_value_class(&sa), disjoint_value_class(&sb))
+                if let (Some(ca), Some(cb)) = (value_kind(&sa), value_kind(&sb))
                     && ca != cb
                 {
                     return self.fail(
@@ -649,19 +649,19 @@ pub(in crate::pipeline::specialize) fn mixed<T>(expr: Option<ExprId>, why: Strin
     )))
 }
 
-/// Disjoint TLC value classes whose equality always raises `EvalError` regardless of receiver
-/// order (excluding `Model`, `Dynamic`, and `Bottom`)
-fn disjoint_value_class(s: &Sort) -> Option<u8> {
+/// The kind of the values of sort `s`, which TLC never finds equal to another kind's: it
+/// raises `EvalError` whichever is the receiver. None for a model value or an unknown shape
+pub(super) fn value_kind(s: &Sort) -> Option<Kind> {
     match s {
-        Sort::Bool => Some(0),
-        Sort::Int => Some(1),
-        Sort::Str => Some(2),
-        Sort::Set(_) => Some(3),
+        Sort::Bool => Some(Kind::Bool),
+        Sort::Int => Some(Kind::Int),
+        Sort::Str => Some(Kind::Str),
+        Sort::Set(_) => Some(Kind::Set),
         Sort::Seq(_)
         | Sort::Tuple(_)
         | Sort::Record(_)
         | Sort::Variants(_)
-        | Sort::Function { .. } => Some(4),
+        | Sort::Function { .. } => Some(Kind::Function),
         Sort::Bottom | Sort::Symbol | Sort::Model | Sort::Dynamic => None,
     }
 }

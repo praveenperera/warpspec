@@ -2,8 +2,9 @@
 //! TLC display flag prints the states by it, or stops where TLC's text depends on Java's hash
 //! order. It never prints a guessed projection or falls back to the raw state
 
+use crate::evaluation_order::{Decline, assert_declined};
 use crate::harness::{AUTO_COLD, counts};
-use crate::support::{BACKENDS, between, check, tlc, write_module};
+use crate::support::{BACKENDS, between, check, check_modes, stop_totals, tlc, write_module};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -97,4 +98,115 @@ fn a_view_prints_as_tlc_or_stops() {
         Err("VIEW V reads the constants C, D, E, F"),
         [json!({"a":0,"b":0}), json!({"a":1,"b":1})],
     );
+}
+
+/// A module whose VIEW is `V`, over `x` from 0, 1 and 2 up to 3
+fn fingerprinted(view: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS T, U, M\nVARIABLE x\n\
+         Init == x \\in 0..2\nNext == x < 3 /\\ x' = x + 1\n\
+         V == {view}\n====\n"
+    )
+}
+
+const FINGERPRINTED: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW V\n\
+                             CONSTANTS T = a_1 U = b_1 M = m\n";
+
+/// TLC sorts and lists every set in the value of a VIEW, so a set no order of comparisons sorts
+/// and a set it cannot list are its errors, at the state whose view holds them
+#[test]
+fn a_view_tlc_cannot_fingerprint_is_its_error_on_every_backend() {
+    let initial = [
+        "{TRUE, x}",
+        "{x, {}}",
+        "{1..2, x}",
+        "{{x}, 1, <<x>>}",
+        "{{TRUE, x}}",
+        "{T, x}",
+        "{T, U, x}",
+        "<<x, {T, U}>>",
+        "<<x, {T, \"s\"}>>",
+        "{<<x>>, T}",
+        // the untyped model value comes first, so it is never between the others
+        "{M, TRUE, x}",
+        "<<x, {<<0, TRUE>>, <<1, 1>>, <<1, TRUE>>}>>",
+        "<<x, {[a |-> 1, b |-> 0], [a |-> TRUE, b |-> 1]}>>",
+        "<<x, {<<1>>, <<TRUE>>}>>",
+        "<<x, Nat>>",
+        "[a |-> x, b |-> [c |-> STRING]]",
+        "<<x, Seq({1})>>",
+        "LET s == {TRUE, x} IN s",
+        "TLCEval({TRUE, x})",
+        "<<{TRUE, x}, 1 \\div x>>",
+    ];
+    let later = [
+        (
+            "IF x = 1 THEN {TRUE, x} ELSE {x}",
+            (2, 1),
+            "init_evaluation",
+        ),
+        (
+            "CASE x = 2 -> {\"a\", x} [] OTHER -> {x}",
+            (3, 2),
+            "init_evaluation",
+        ),
+        (
+            "IF x = 3 THEN {TRUE, x} ELSE {x}",
+            (6, 3),
+            "next_evaluation",
+        ),
+    ];
+    let cases = (initial.iter().map(|&v| (v, (1, 0), "init_evaluation"))).chain(later);
+    for (at, (v, totals, kind)) in cases.enumerate() {
+        let rustc = (at % 8 == 0).then_some("rustc");
+        for b in ["jit", "interp", AUTO_COLD].into_iter().chain(rustc) {
+            for (run, (code, report)) in check_modes(&fingerprinted(v), FINGERPRINTED, &[], b) {
+                let at = format!("{v} on {run}: {report}");
+                assert_eq!(code, Some(75), "{at}");
+                assert_eq!(report["error"]["kind"], kind, "{at}");
+                let stopped = stop_totals(&report);
+                assert_eq!(
+                    (stopped["generated"].as_u64(), stopped["distinct"].as_u64()),
+                    (Some(totals.0), Some(totals.1)),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// A clashing pair TLC never compares leaves the view whole, which the compiled backends
+/// answer or leave to the interpreter
+#[test]
+fn a_view_with_a_clash_tlc_may_not_meet_keeps_tlcs_answer() {
+    for (v, declined) in [
+        // a tuple is compared by its first elements first
+        (
+            "<<x, {<<0, 1>>, <<1, TRUE>>}>>",
+            Some(Decline::Incomparable),
+        ),
+        ("<<x, {{1}, {TRUE, FALSE}}>>", Some(Decline::Incomparable)),
+        // in this order TLC places x after M and never compares it with T
+        (
+            "{T, M, x}",
+            Some(Decline::Identity(
+                "a set of members TLC may compare by receiver",
+            )),
+        ),
+        // no set is sorted
+        ("<<x, TRUE \\in {TRUE, x}>>", None),
+        ("<<x, {T, M}>>", None),
+    ] {
+        for b in ["jit", "interp", AUTO_COLD] {
+            for (run, (code, report)) in check_modes(&fingerprinted(v), FINGERPRINTED, &[], b) {
+                let at = format!("{v} on {run}");
+                if let (Some(why), "jit") = (declined, b) {
+                    assert_declined(&at, code, &report, why);
+                    continue;
+                }
+                assert_eq!(code, Some(0), "{at}: {report}");
+                assert_eq!(counts(&report), (6, 4, 2), "{at}: {report}");
+            }
+        }
+    }
 }

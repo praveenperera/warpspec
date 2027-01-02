@@ -181,30 +181,55 @@ fn unjoined<'s, S: Store + ?Sized>(
     }
 }
 
-/// Whether both TLC's `compareTo` and `equals` fail on `(a, b)` in either receiver order:
-/// at top level via [`super::Sorts::clash`], or at the first non-identical element, key, or
+/// What TLC's `compareTo` does on two values, whichever is the receiver
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relation {
+    Ordered(Ordering),
+    Fails(Clash),
+    /// The pair tells nothing of TLC's answer, which its classes may decide
+    Unknown,
+}
+
+/// Why no receiver compares a pair
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clash {
+    Kinds,
+    /// One is a typed model value and the other is not of its type
+    ModelType,
+}
+
+/// Whether both TLC's `compareTo` and `equals` fail on `(a, b)` in either receiver order
+fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> bool {
+    relation(store, a, b) == Relation::Fails(Clash::Kinds)
+}
+
+/// The relation of `a` and `b`: their kinds' at top level via [`super::Sorts::clash`], their
+/// order where their sorts join, or else that of the first non-identical element, key, or
 /// value of two same-class collections of equal length (matching `SetEnumValue`, `TupleValue`,
 /// `RecordValue`, and listed `FcnRcdValue` walk order)
-fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> bool {
-    if store.sorts().clash(store.sort(a), store.sort(b)) {
-        return true;
+fn relation<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> Relation {
+    let sorts = store.sorts();
+    let (sa, sb) = (store.sort(a), store.sort(b));
+    if sorts.clash(sa, sb) {
+        return Relation::Fails(Clash::Kinds);
     }
-    let child_clash = |x: &S::Child, y: &S::Child| -> Option<bool> {
-        let (rx, ry) = (store.child(x), store.child(y));
-        if store.identical(rx, ry) {
-            None
-        } else {
-            Some(structural_clash(store, rx, ry))
-        }
+    if let (Some(x), Some(y)) = (sorts.kind(sa), sorts.kind(sb))
+        && x.never_ordered(y)
+    {
+        return Relation::Fails(Clash::ModelType);
+    }
+    if sorts.join(sa, sb).is_some() {
+        return Relation::Ordered(cmp_proven(store, a, b));
+    }
+    let first = |pairs: &mut dyn Iterator<Item = (&'s S::Child, &'s S::Child)>| {
+        pairs
+            .map(|(x, y)| (store.child(x), store.child(y)))
+            .find(|&(x, y)| !store.identical(x, y))
+            .map_or(Relation::Unknown, |(x, y)| relation(store, x, y))
     };
     match (store.node(a), store.node(b)) {
         (Node::Set(xs), Node::Set(ys)) | (Node::Seq(xs), Node::Seq(ys)) if xs.len() == ys.len() => {
-            for (x, y) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(x, y) {
-                    return hit;
-                }
-            }
-            false
+            first(&mut xs.iter().zip(ys))
         }
         (Node::Rec(xs), Node::Rec(ys))
             if xs.len() == ys.len()
@@ -213,28 +238,55 @@ fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Re
                     .zip(ys)
                     .all(|((kx, _), (ky, _))| store.str_cmp(kx, ky).is_eq()) =>
         {
-            for ((_, vx), (_, vy)) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(vx, vy) {
-                    return hit;
-                }
-            }
-            false
+            first(&mut xs.iter().zip(ys).map(|((_, x), (_, y))| (x, y)))
         }
         (Node::Fun(xs), Node::Fun(ys)) if xs.len() == ys.len() => {
-            for ((kx, _), (ky, _)) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(kx, ky) {
-                    return hit;
-                }
-            }
-            for ((_, vx), (_, vy)) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(vx, vy) {
-                    return hit;
-                }
-            }
-            false
+            let keys = xs.iter().zip(ys).map(|((x, _), (y, _))| (x, y));
+            let values = xs.iter().zip(ys).map(|((_, x), (_, y))| (x, y));
+            first(&mut keys.chain(values))
         }
-        _ => false,
+        _ => Relation::Unknown,
     }
+}
+
+/// Whether TLC fails to sort `members` in every order they may be listed: a sort that ends
+/// has compared each value with its neighbors, so a pair that never compares needs others
+/// that order it
+pub fn never_sorts<'s, S: Store + ?Sized>(store: &'s S, members: &[S::Ref<'s>]) -> bool {
+    let n = members.len();
+    let mut below = vec![vec![false; n]; n];
+    let mut clashes = Vec::new();
+    for j in 1..n {
+        for i in 0..j {
+            let (up, down) = match relation(store, members[i], members[j]) {
+                Relation::Ordered(Ordering::Less) => (true, false),
+                Relation::Ordered(Ordering::Greater) => (false, true),
+                Relation::Ordered(Ordering::Equal) | Relation::Unknown => (true, true),
+                Relation::Fails(Clash::Kinds | Clash::ModelType) => {
+                    clashes.push((i, j));
+                    (false, false)
+                }
+            };
+            below[i][j] = up;
+            below[j][i] = down;
+        }
+    }
+    if clashes.is_empty() {
+        return false;
+    }
+    for k in 0..n {
+        let through = below[k].clone();
+        for row in &mut below {
+            if row[k] {
+                for (to, &reached) in row.iter_mut().zip(&through) {
+                    *to |= reached;
+                }
+            }
+        }
+    }
+    clashes
+        .into_iter()
+        .any(|(i, j)| !below[i][j] && !below[j][i])
 }
 
 /// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`; TLC's

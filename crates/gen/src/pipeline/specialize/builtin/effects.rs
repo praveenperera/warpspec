@@ -8,6 +8,7 @@ use warpspec_value::canon::{Reader, to_tlc_string};
 use super::super::entries::{Evaluated, RawEntries};
 use super::super::env::{Bound, Env};
 use super::super::lexical::StateRead;
+use super::super::value::Demand;
 use super::super::{
     Fails, Halt, Mode, R, Raising, Spec, St, sorts, static_bool, static_int, static_str,
     unsupported,
@@ -24,6 +25,7 @@ impl<'a> Spec<'a> {
         operand: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
     ) -> R<Evaluated> {
         // TLCEval evaluates a lexical constant in an empty context without a state.
         // a bound name gives TLC a real context even when its actual value is constant
@@ -37,7 +39,7 @@ impl<'a> Spec<'a> {
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.caught(), |s| s.operand(operand, env, st));
+        let result = self.raising(self.raising.caught(), |s| s.operand_by(operand, env, st, d));
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {
