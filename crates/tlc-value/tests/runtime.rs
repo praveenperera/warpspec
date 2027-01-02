@@ -379,6 +379,10 @@ fn java_finiteness_and_enumerability_are_separate() {
     ] {
         assert!(stdlib::is_finite_set(&f, B).unwrap());
         assert!(matches!(stdlib::cardinality(&f, B), Err(Fault::Module(_))));
+        // a set built on the function asks it too, and then fails where it lists it
+        let subsets = lazy(Lazy::Subset(f.clone()));
+        assert!(stdlib::is_finite_set(&subsets, B).unwrap());
+        assert!(stdlib::is_finite_set(&lazy(Lazy::Seq(f)), B).is_err());
     }
     let set = lazy(Lazy::Interval(1, 3));
     assert_eq!(stdlib::cardinality(&set, B).unwrap(), Int(3));
