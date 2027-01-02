@@ -143,3 +143,136 @@ fn check_view((expr, want): (&str, ViewResult)) {
         }
     }
 }
+
+/// `A` and `B` share TLC's 64-bit fingerprint under `-fp 0`, which the dump names nodes by
+const COLLIDING: &str = r#"---- MODULE Collide ----
+EXTENDS Naturals
+VARIABLE x
+A == <<100000, 100000, 100000, 100000>>
+B == <<12687265, 11152018, 72803, 100000>>
+S == <<0, 0, 0, 0>>
+E == <<1, 1, 1, 1>>
+Init == x = S
+Left == x = S /\ x' = A
+Right == x = S /\ x' = B
+Join == (x = A \/ x = B) /\ x' = E
+Back == x = E /\ x' \in {A, B}
+Next == Left \/ Right \/ Join \/ Back
+Init2 == x \in {A, B}
+Alias == [first |-> x[1]]
+====
+"#;
+
+/// The body of a DOT graph with its nodes numbered in the order it writes them, since TLC
+/// and warpspec fingerprint a state differently
+fn numbered(text: &str) -> String {
+    let (_, body) = text.split_once("color=\"white\";\n").expect(text);
+    let body = body.trim_end().strip_suffix("\n}\n}").expect(text);
+    let mut nodes: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        if let Some((id, _)) = line.split_once(" [label=\"")
+            && !id.contains(" -> ")
+            && !nodes.contains(&id)
+        {
+            nodes.push(id);
+        }
+    }
+    let node = |id: &str| format!("#{}", nodes.iter().position(|n| *n == id).expect(text));
+    let lines = body.lines().map(|line| {
+        if let Some(group) = line.strip_prefix("{rank = same; ") {
+            let group = group.strip_suffix(";}").expect(text);
+            let group: Vec<String> = group.split(';').map(node).collect();
+            return format!("{{rank = same; {};}}", group.join(";"));
+        }
+        let (head, rest) = line.split_once(" [label=\"").expect(text);
+        let head: Vec<String> = head.split(" -> ").map(node).collect();
+        format!("{} [label=\"{rest}", head.join(" -> "))
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The graph `--fp128 --dump-dot` writes of [`COLLIDING`] is TLC's on every backend
+fn assert_wide_graph(cfg: &str, counts: (u64, u64, u64), tlc: &str) {
+    use crate::support::{BACKENDS, arg, check, write_spec};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (tla, cfg) = write_spec(dir.path(), "Collide", COLLIDING, cfg);
+    let dot = dir.path().join("graph.dot");
+    let extra = ["--fp128", "--dump-dot", arg(&dot)].map(String::from);
+    let nodes = tlc
+        .lines()
+        .filter(|l| l.starts_with('#') && !l.contains(" -> "))
+        .count();
+    let edges = tlc.lines().filter(|l| l.contains(" -> ")).count();
+    for backend in BACKENDS.iter().chain(["interp"]) {
+        let (code, v) = check(&tla, &cfg, backend, &extra);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(crate::harness::counts(&v), counts, "{backend}: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], nodes, "{backend}: {v}");
+        assert_eq!(v["dump_dot"]["edges"], edges, "{backend}: {v}");
+        let text = std::fs::read_to_string(&dot).expect("the graph");
+        assert_eq!(numbered(&text), tlc, "{backend}: {text}");
+    }
+}
+
+/// TLC with `-fp 1`, whose fingerprints keep `A` and `B` apart
+#[test]
+fn a_wide_dump_names_each_state_it_keeps_apart() {
+    assert_wide_graph(
+        "INIT Init\nNEXT Next\n",
+        (4, 7, 3),
+        r#"#0 [label="x = <<0, 0, 0, 0>>",style = filled]
+#0 -> #1 [label="Left",color="black",fontcolor="black"];
+#1 [label="x = <<100000, 100000, 100000, 100000>>",tooltip="x = <<100000, 100000, 100000, 100000>>"];
+#0 -> #2 [label="Right",color="black",fontcolor="black"];
+#2 [label="x = <<12687265, 11152018, 72803, 100000>>",tooltip="x = <<12687265, 11152018, 72803, 100000>>"];
+#1 -> #3 [label="Join",color="black",fontcolor="black"];
+#3 [label="x = <<1, 1, 1, 1>>",tooltip="x = <<1, 1, 1, 1>>"];
+#2 -> #3 [label="Join",color="black",fontcolor="black"];
+#3 -> #1 [label="Back",color="black",fontcolor="black"];
+#3 -> #2 [label="Back",color="black",fontcolor="black"];
+{rank = same; #0;}
+{rank = same; #1;#2;}
+{rank = same; #3;}"#,
+    );
+}
+
+/// TLC with `-fp 1`, whose fingerprints keep `A` and `B` apart
+#[test]
+fn a_wide_dump_names_each_initial_state_it_keeps_apart() {
+    assert_wide_graph(
+        "INIT Init2\nNEXT Next\n",
+        (3, 6, 2),
+        r#"#0 [label="x = <<100000, 100000, 100000, 100000>>",style = filled]
+#1 [label="x = <<12687265, 11152018, 72803, 100000>>",style = filled]
+#0 -> #2 [label="Join",color="black",fontcolor="black"];
+#2 [label="x = <<1, 1, 1, 1>>",tooltip="x = <<1, 1, 1, 1>>"];
+#1 -> #2 [label="Join",color="black",fontcolor="black"];
+#2 -> #0 [label="Back",color="black",fontcolor="black"];
+#2 -> #1 [label="Back",color="black",fontcolor="black"];
+{rank = same; #0;#1;}
+{rank = same; #2;}"#,
+    );
+}
+
+/// TLC with `-fp 1`, whose fingerprints keep `A` and `B` apart
+#[test]
+fn a_wide_dump_under_an_alias_names_each_state_it_keeps_apart() {
+    assert_wide_graph(
+        "INIT Init\nNEXT Next\nALIAS Alias\n",
+        (4, 7, 3),
+        r#"#0 [label="first = 0",style = filled]
+#0 -> #1 [label="Left",color="black",fontcolor="black"];
+#1 [label="first = 100000",tooltip="x = <<100000, 100000, 100000, 100000>>"];
+#0 -> #2 [label="Right",color="black",fontcolor="black"];
+#2 [label="first = 12687265",tooltip="x = <<12687265, 11152018, 72803, 100000>>"];
+#1 -> #3 [label="Join",color="black",fontcolor="black"];
+#3 [label="first = 1",tooltip="x = <<1, 1, 1, 1>>"];
+#2 -> #3 [label="Join",color="black",fontcolor="black"];
+#3 -> #1 [label="Back",color="black",fontcolor="black"];
+#3 -> #2 [label="Back",color="black",fontcolor="black"];
+{rank = same; #0;}
+{rank = same; #1;#2;}
+{rank = same; #3;}"#,
+    );
+}
