@@ -10,6 +10,7 @@ use super::closure::LazyFilterId;
 use super::items::Items;
 use super::lazy::{Lazy, LazySet, Origin};
 use super::member::union_finite;
+use super::report::contains_failed_filter;
 use super::size::{tlc_is_empty, tlc_size};
 
 /// Whether TLC holds `v` as a `Reducible` set (`SetEnumValue` or `IntervalValue`)
@@ -100,6 +101,23 @@ pub fn is_unlisted(l: &Lazy) -> bool {
         Lazy::Diff(a, _) => !a.is_set() || unlisted(a),
         Lazy::Filter(_) => true,
         Lazy::Unreduced(..) | Lazy::Held(..) | Lazy::FailedFilter(..) => false,
+    }
+}
+
+/// Whether listing `set` tests members one at a time where a test may raise after the walk
+/// gave others: it reaches a filter, or an intersection or difference the evaluator could not
+/// list as it built it
+pub fn walks_on_demand(set: &Value) -> bool {
+    let Value::Lazy(l) = set else { return false };
+    match &**l {
+        Lazy::Cap(a, b) | Lazy::Diff(a, b)
+            if !contains_failed_filter(a) && !contains_failed_filter(b) =>
+        {
+            true
+        }
+        Lazy::Cup(_, _, listed) if listed.known() => false,
+        Lazy::Cup(a, b, _) => walks_on_demand(a) || walks_on_demand(b),
+        _ => any_lazy_filter(set, &mut |_| true),
     }
 }
 

@@ -63,6 +63,6 @@ pub use val::{
     materialize, member, model_type, same, search_set, set_enum_items, set_len, sort_dedup_with,
     strictly_sorted, subset_at, subseteq, tlc_enumerable, tlc_is_empty, tlc_prints, tlc_size,
     to_set_enum, try_sort_by, union_finite, union_walk_refused, unprintable_initial, unsorted_enum,
-    unsorted_error, walkable,
+    unsorted_error, walkable, walks_on_demand,
 };
 pub use warpspec_sema::{Atom, Interner};

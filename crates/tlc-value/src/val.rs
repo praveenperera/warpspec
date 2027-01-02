@@ -60,7 +60,7 @@ pub use budget::{Budget, Cancel, Cutoff, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Valu
 pub use classify::{
     any_lazy_filter, definitely_non_enumerable, finite, finite_val, is_empty_reducible,
     is_reducible, is_set_enum, is_unlisted, set_enum_items, tlc_enumerable, union_walk_refused,
-    unsorted_enum,
+    unsorted_enum, walks_on_demand,
 };
 pub use closure::{FilterFailure, LazyEval, LazyFilterId, LazyFunId};
 pub use compare::{cmp, eq, model_type, same};

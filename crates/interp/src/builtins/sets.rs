@@ -245,14 +245,6 @@ impl<'p> Machine<'p> {
 
     fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [Built; 2]) -> R<Value> {
         let reducible = is_reducible(&a) || is_reducible(&b);
-        if !reducible
-            && (listed_when_asked(&a)
-                || listed_when_asked(&b)
-                || self.holds_filter_effect(&a)
-                || self.holds_filter_effect(&b))
-        {
-            return unlisted(Lazy::Cap(a, b));
-        }
         // the side listed is the receiver of TLC's `cap`, which tests the other for each member
         let (walked, other) = if is_reducible(&a)
             || !is_reducible(&b) && (tlc_enumerable(&a) || !tlc_enumerable(&b))
@@ -261,6 +253,14 @@ impl<'p> Machine<'p> {
         } else {
             ((&b, sb), (&a, sa))
         };
+        if !reducible
+            && (listed_when_asked(walked.0)
+                || value::filter_failure(other.0).is_some()
+                || self.holds_filter_effect(&a)
+                || self.holds_filter_effect(&b))
+        {
+            return unlisted(Lazy::Cap(a, b));
+        }
         let narrowed = self.narrow(walked, other, Keeps::Inside, reducible)?;
         narrowed.finish((!reducible).then(|| Origin::Cap(a, b)), self.budget())
     }
