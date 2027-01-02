@@ -2221,22 +2221,40 @@ fn a_declined_walk_past_the_memory_it_may_hold_is_no_refusal() {
 }
 
 /// Checks `name`, whose one state passes as TLC's does with 1 distinct state, 2 generated and
-/// depth 1, under address-space limits on tier 0 alone and the default backend: with room
-/// for the interpreter's stack and the value it passes, with less (an unoptimized binary holds
-/// more) it stops with a report and no totals, and it never aborts
+/// depth 1, under address-space limits on tier 0 alone and the default backend: with room for
+/// the value it passes, with too little it stops with a report and no totals, and it never
+/// aborts. The limits start from what this binary needs for the same model with one entry,
+/// which `one_entry` rewrites it to, as an unoptimized binary maps far more than an optimized
+/// one
 #[cfg(target_os = "linux")]
-fn passes_or_stops_under_a_memory_limit(name: &str) {
+fn passes_or_stops_under_a_memory_limit(name: &str, one_entry: &[(&str, &str)]) {
     use std::os::unix::process::ExitStatusExt;
     let out = cold(name, &[]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{name}: {v}");
     assert_eq!(v["result"], "ok", "{name}: {v}");
     assert_eq!(counts(&v), (1, 2, 1), "{name}: {v}");
-    let s = spec(name);
-    let check = |backend: &str, mib: u64| {
+
+    let large = spec(name);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let small = dir.path().join(format!("{name}.tla"));
+    let mut text = std::fs::read_to_string(&large).expect("read the spec");
+    for (entries, one) in one_entry {
+        assert!(text.contains(entries), "{name} has no {entries}");
+        text = text.replace(entries, one);
+    }
+    std::fs::write(&small, text).expect("write the spec");
+    std::fs::copy(
+        Path::new(&large).with_extension("cfg"),
+        small.with_extension("cfg"),
+    )
+    .expect("copy the cfg");
+    let small = small.to_str().expect("utf-8 temp dir");
+
+    let run = |spec: &str, backend: &str, mib: u64| {
         let mut cmd = tier0(&[
             "check",
-            &s,
+            spec,
             "--cpu",
             "--no-cache",
             "--json",
@@ -2244,7 +2262,10 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
             backend,
         ]);
         harness::limit_address_space(&mut cmd, mib << 20);
-        let out = cmd.output().expect("run warpspec");
+        cmd.output().expect("run warpspec")
+    };
+    let check = |backend: &str, mib: u64| {
+        let out = run(&large, backend, mib);
         let at = format!("{name} on {backend} under {mib} MiB");
         // building the value once aborted the process (exit 134, no JSON) before the search
         // measured what it held, with the interpreter's 256 MiB stack taking most of the limit
@@ -2252,8 +2273,31 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
         (at, out.status.code(), json(&out))
     };
     for backend in ["interp", "auto"] {
-        for mib in [320, 350] {
-            match check(backend, mib) {
+        // a tighter limit stops the loader, or leaves no room for the threads
+        let least = (32..1024)
+            .step_by(16)
+            .find(|&mib| run(small, backend, mib).status.code() == Some(0))
+            .unwrap_or_else(|| panic!("{name} of one entry does not pass on {backend}"));
+
+        // the value takes over 96 MiB, so it does not fit and the check stops short of the limit
+        let mib = least + 48;
+        let (at, code, v) = check(backend, mib);
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
+        let tier0 = match backend {
+            "interp" => {
+                assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
+                v["error"]["message"].as_str()
+            }
+            _ => v["tier0"]["reason"].as_str(),
+        };
+        let limit = format!("near its limit of {mib} MiB");
+        assert!(tier0.is_some_and(|m| m.contains(&limit)), "{at}: {v}");
+
+        // near what the value needs, either end is right
+        for more in [96, 144, 192] {
+            match check(backend, least + more) {
                 (at, Some(0), v) => assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}"),
                 (at, Some(1), v) => {
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
@@ -2262,25 +2306,10 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
                 (at, code, v) => panic!("{at}: exit {code:?}: {v}"),
             }
         }
-        // with no room for the value, it stops short of the limit (the unoptimized binary's
-        // own mappings and debug code take ~195+ MiB, so a tighter limit stops its loader
-        // before `main`)
-        {
-            let mib = 256;
-            let (at, code, v) = check(backend, mib);
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            assert!(v["stopped_bfs"].is_null(), "{at}: {v}");
-            let tier0 = match backend {
-                "interp" => {
-                    assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
-                    v["error"]["message"].as_str()
-                }
-                _ => v["tier0"]["reason"].as_str(),
-            };
-            let limit = format!("near its limit of {mib} MiB");
-            assert!(tier0.is_some_and(|m| m.contains(&limit)), "{at}: {v}");
-        }
+
+        let (at, code, v) = check(backend, least + 512);
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
     }
 }
 
@@ -2289,7 +2318,7 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
-    passes_or_stops_under_a_memory_limit("OneBig");
+    passes_or_stops_under_a_memory_limit("OneBig", &[("2500000", "1")]);
 }
 
 // TLC 2026.11.28: ConcatBig, whose `\o` doubles a sequence to 4194304 entries, passes with
@@ -2298,7 +2327,10 @@ fn a_value_past_the_memory_it_may_hold_stops_with_a_report() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sequence_doubled_past_the_memory_it_may_hold_stops_with_a_report() {
-    passes_or_stops_under_a_memory_limit("ConcatBig");
+    passes_or_stops_under_a_memory_limit(
+        "ConcatBig",
+        &[("<<1>>, 22", "<<1>>, 0"), ("4194304", "1")],
+    );
 }
 
 /// Tier 0 raises an interval TLC cannot size, an unset or negative `TLCGet` register, a
