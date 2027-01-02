@@ -762,6 +762,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Finalizers::has_user_finalizers(self.prog)
     }
 
+    /// Whether the coverage this run reports counts what TLC's liveness steps expand again,
+    /// which takes the whole graph of a compiled search
+    pub fn counts_revisits(&self) -> bool {
+        let plan = self.phase.started.plan.as_ref();
+        self.prog.coverage && plan.is_some_and(|p| p.steps() == LiveSteps::Revisit)
+    }
+
     /// Whether startup selected a temporal graph
     pub fn has_liveness(&self) -> bool {
         self.phase.started.plan.is_some()
@@ -1227,11 +1234,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             Ok(row)
         };
         let words = usize::try_from(model.words()).map_err(|_| self.rejected())?;
-        let follows = match &self.phase.started.plan {
-            Some(plan) => plan.steps(),
-            None => LiveSteps::None,
-        };
-        match exit.graph.write(&self.m, follows, log, words, decode) {
+        let started = &self.phase.started;
+        match exit.graph.write(&self.m, started, log, words, decode) {
             Ok(()) => Ok(GraphWritten::Yes),
             Err(_) if described.get() => Ok(GraphWritten::SetNotation),
             Err(f) => Err(undecoded

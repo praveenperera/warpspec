@@ -5,6 +5,7 @@ pub(super) mod claim;
 pub(super) mod claimed;
 pub(super) mod cursor;
 pub(super) mod path;
+mod steps;
 pub(super) mod words;
 
 use std::fmt;

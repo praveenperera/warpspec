@@ -11,6 +11,7 @@ use warpspec_tlc_value::memory::admit_hashmap_insert;
 use crate::check::{CheckMessages, InitDiagnostic};
 use crate::check::{PrintPhase, Printing};
 use crate::error::R;
+use crate::eval::Deferral;
 use crate::eval::Machine;
 use crate::eval::closures::Closures;
 use crate::eval::env::Frame;
@@ -269,6 +270,31 @@ impl<'p> Machine<'p> {
             self.output.prints.enter(PrintPhase::Initial);
         }
         cell.now.set(stage);
+    }
+
+    /// Runs `f` at `stage`, then goes back to the stage before it
+    pub(crate) fn in_stage<T>(&self, stage: Stage, f: impl FnOnce() -> T) -> T {
+        let was = self.stage.now.get();
+        self.enter_stage(stage);
+        let out = f();
+        self.enter_stage(was);
+        out
+    }
+
+    /// Runs `f` for what it counts alone: what it prints, the registers it writes and the
+    /// random numbers it draws are as they were before it
+    pub(crate) fn unobserved<T>(&self, f: impl FnOnce() -> T) -> T {
+        let prints = self.output.prints.len();
+        let registers = self.registers.values.borrow().clone();
+        let rng = self.rng_state();
+        let out = {
+            let _deferred = self.defer_as(Deferral::Liveness);
+            f()
+        };
+        self.set_rng_state(rng);
+        self.output.prints.truncate(prints);
+        *self.registers.values.borrow_mut() = registers;
+        out
     }
 
     /// Runs `f` in `context`, then puts back the context it replaced

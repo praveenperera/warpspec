@@ -51,8 +51,8 @@ pub(crate) struct Regenerated {
     pub(crate) raised: bool,
 }
 
-/// Makes a stopped expansion again, whose successors went where the slice says until it stopped
-pub(crate) type Regenerate<'a> = &'a dyn Fn(&[Option<u32>]) -> R<Regenerated>;
+/// Makes a stopped expansion again
+pub(crate) type Regenerate<'a> = &'a dyn Fn() -> R<Regenerated>;
 
 /// The values of states by their numbers
 pub(crate) type ReadStates<'a> = &'a dyn Fn(&[u32]) -> R<Vec<List<Value>>>;
@@ -201,7 +201,7 @@ impl NumberedWalk {
                     starts: self.starts.as_slice(),
                 },
                 counts: Some(counts),
-                stopped: end.stopped.map(|make| (from, make, &row[..], &mut again)),
+                stopped: end.stopped.map(|make| (from, make, &mut again)),
                 pairs: &mut self.pairs,
             };
             match self.graphs[si].add_next(&mut steps, from, &pairs, consistent) {
@@ -308,14 +308,8 @@ enum End {
     Fault(Fault),
 }
 
-/// The state whose expansion stopped, how to make it again in full, where its successors went
-/// until then, and that expansion once made
-type StoppedRow<'a> = (
-    u32,
-    Regenerate<'a>,
-    &'a [Option<u32>],
-    &'a mut Option<Regenerated>,
-);
+/// The state whose expansion stopped, how to make it again in full and that expansion once made
+type StoppedRow<'a> = (u32, Regenerate<'a>, &'a mut Option<Regenerated>);
 
 /// What TLC's graph asks of states known by number, each its own representative
 struct Steps<'a, 'p> {
@@ -359,29 +353,34 @@ impl Expand for Steps<'_, '_> {
         Ok(())
     }
 
-    // a state's successors are known together
+    // a state's successors are known together, and after them comes the action that raises
     fn actions(&mut self) -> Result<usize, End> {
-        Ok(1)
+        Ok(if self.stopped.is_some() { 2 } else { 1 })
     }
 
-    fn next_states(&mut self, _: usize, s: &u32) -> Result<Vec<u32>, End> {
+    fn next_states(&mut self, action: usize, s: &u32) -> Result<Vec<u32>, End> {
         self.m.budget().tick().map_err(End::Fault)?;
-        if let Some((from, make, row, made)) = &mut self.stopped
+        if action > 0 {
+            return match &self.stopped {
+                Some((from, _, made)) if from == s && made.as_ref().is_some_and(|a| a.raised) => {
+                    Err(End::Raised)
+                }
+                _ => Ok(Vec::new()),
+            };
+        }
+        if let Some((from, make, made)) = &mut self.stopped
             && from == s
         {
             let again = match &mut **made {
                 Some(again) => again,
-                none => none.insert(make(row).map_err(End::Fault)?),
+                none => none.insert(make().map_err(End::Fault)?),
             };
             let actions = self.m.actions.get().map_or(&[][..], |a| a);
             for &(action, n) in &again.counts {
                 let name = &actions[action].act.name;
                 self.m.output.regenerated.successors(name, n);
             }
-            return match again.raised {
-                true => Err(End::Raised),
-                false => Ok(again.targets.clone()),
-            };
+            return Ok(again.targets.clone());
         }
         if let Some(counts) = self.counts {
             counts.again(self.m, *s);

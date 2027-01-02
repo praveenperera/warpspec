@@ -19,6 +19,7 @@ use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
@@ -264,6 +265,9 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let mut storage = options.storage.clone();
         if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
             storage.slots = None;
+        }
+        if storage.graph.is_some() && self.ready.counts_revisits() {
+            storage.graph = Some(GraphDetail::Edges);
         }
         let tier0 = &mut *self.engines.tier0;
         let output = &mut *self.output;

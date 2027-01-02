@@ -11,7 +11,7 @@ use crate::check::search::Search;
 use crate::check::witness::Evidence;
 use crate::early::Known;
 use crate::error::R;
-use crate::eval::{Deferral, Machine};
+use crate::eval::Machine;
 use crate::finalize::LassoStates;
 use crate::fingerprint::kept_tuple;
 use crate::list::List;
@@ -64,18 +64,7 @@ pub(in crate::check) fn regenerate<'p>(
     if !m.prog.coverage {
         return Ok(());
     }
-    let (prints, regs, rng) = (
-        m.output.prints.len(),
-        m.registers.values.borrow().clone(),
-        m.rng_state(),
-    );
-    let walked = {
-        let _deferred = m.defer_as(Deferral::Liveness);
-        m.with_levels(0, None, || walk(m, init, trace, view))
-    };
-    m.set_rng_state(rng);
-    m.output.prints.truncate(prints);
-    *m.registers.values.borrow_mut() = regs;
+    let walked = m.unobserved(|| m.with_levels(0, None, || walk(m, init, trace, view)));
     *m.search.trace_prefix.borrow_mut() = None;
     walked
 }
