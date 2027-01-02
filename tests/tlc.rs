@@ -1,14 +1,12 @@
 //! `warpspec tlc` end to end: TLC's options, its `-tool` frames and plain messages, and TLC's
 //! exit codes, shared with `warpspec check`, on the small models in `tests/specs/tlc`
 //!
-//! The exit codes in `CASES` are TLC's (2026.12.01, rev faafd17). `the_codes_are_tlcs`
-//! runs TLC on every case and checks them
+//! The exit codes in `CASES` are TLC's (2026.12.01, rev faafd17). With TLC's jar at hand
+//! (`TLA2TOOLS_JAR`, or `tools/tla2tools.jar`) and `java` on the PATH,
+//! `the_codes_are_tlcs` runs TLC on every case and checks them; TLC is a dev-time oracle only
 
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
-use harness::SelectCpu;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2256,7 +2254,7 @@ fn trace_module_changes_the_operator_a_cfg_replacement_binds() {
             "{text}"
         );
     }
-    if let Some(jar) = live_tlc::jar() {
+    if let Some(jar) = tlc_jar() {
         let dir = tempfile::tempdir().unwrap();
         for ext in ["tla", "cfg"] {
             std::fs::copy(
@@ -2411,7 +2409,7 @@ fn possible_reads_as_tlcs() {
 fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let run_check = |backend: &str, threads: &str, tla: &Path, cfg: &Path| {
-        let out = Command::new(harness::program(backend))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
                 "check",
                 "--cpu",
@@ -2564,7 +2562,7 @@ fn domain_of_tuple_prints_as_interval() {
         |row| row.0,
     );
     for &(backend, tier0_off, must_answer) in &backends {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2610,7 +2608,7 @@ fn domain_of_tuple_prints_as_interval() {
     let plain_expected =
         serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
     for &(backend, tier0_off, must_answer) in &backends {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2658,7 +2656,7 @@ fn domain_of_tuple_prints_as_interval() {
     std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\n").expect("write LocalTlcEvalShadow.cfg");
     let shadow_expected = serde_json::json!(["1..2", "1..2"]);
     for (backend, tier0_off, must_answer) in backends {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2737,7 +2735,7 @@ fn random_element_function_domain_is_listed() {
         ],
         |row| row.0,
     ) {
-        let mut cmd = Command::new(harness::program(backend));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.args([
             "check",
             "--cpu",
@@ -2830,6 +2828,48 @@ fn tool_frames_possible_as_tlc_does() {
     }
 }
 
+/// A search other than the CPU's breadth-first one is refused, naming the option that asked for it
+#[test]
+fn possible_refuses_what_it_cannot_count() {
+    for (option, args) in [
+        ("--simulate", &["-simulate", "num=2"][..]),
+        ("--generate", &["-generate", "num=2"]),
+        ("--continue", &["-continue"]),
+        ("--dfid", &["-dfid", "3"]),
+    ] {
+        let spec = ["-config", "PossibleMixed.cfg", "tests/specs/tlc/Possible"];
+        let args = [args, &spec].concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        let why = format!("does not combine with {option}\n");
+        assert!(text.contains(&why), "{args:?}: {text}");
+    }
+    for (option, args) in [
+        ("--simulate", &["--simulate", "--traces", "2"][..]),
+        ("--generate", &["--generate", "--traces", "2"]),
+        ("--continue", &["--continue"]),
+        ("--dfid", &["--dfid", "3"]),
+    ] {
+        let spec = [
+            "check",
+            "tests/specs/tlc/Possible.tla",
+            "tests/specs/tlc/PossibleMixed.cfg",
+            "--json",
+        ];
+        let args = [&spec, args].concat();
+        let out = harness::run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
+        assert_eq!(
+            v["error"]["hint"],
+            format!("drop {option}, or the cfg's _POSSIBLE section"),
+            "{args:?}: {v}"
+        );
+    }
+}
+
 /// Only breadth-first search counts these predicates. An action constraint can
 /// prune a step without preventing the state predicate from being witnessed
 #[test]
@@ -2844,7 +2884,7 @@ fn possible_counts_states_with_action_constraints_but_not_on_other_searches() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
         assert!(
-            text.lines().any(|l| l == "Error: the cfg's _POSSIBLE"),
+            text.contains("Error: the cfg's _POSSIBLE predicates are counted by the CPU's"),
             "{args:?}: {text}"
         );
         assert!(
@@ -3495,11 +3535,16 @@ fn an_undefined_operator_argument_fails_only_where_it_is_applied() {
             );
             assert!(!text.contains("\"argument\""), "{backend} {check}: {text}");
         }
-        for check in ["Substitutes!Selected", "Reduces!Undefined"] {
+        for (check, name) in [
+            ("Substitutes!Selected", "Selected"),
+            ("Reduces!Undefined", "Undefined"),
+        ] {
             let (code, text) = run(check);
             assert_eq!(code, Some(1), "{backend} {check}: {text}");
             assert!(
-                text.contains("Error: a constant with no value passed as an operator to one TLC computes in Java"),
+                text.contains(&format!(
+                    "Error: POSTCONDITION {name}: a constant with no value passed as an operator to one TLC computes in Java, which fails on it by a Java cast\n"
+                )),
                 "{backend} {check}: {text}"
             );
             assert!(
@@ -3750,29 +3795,479 @@ fn dumps_follow_the_postconditions_before_them() {
     }
 }
 
-/// TLC's -continue writes a -dumpTrace file where it stops, which warpspec does not write, so
-/// it refuses the pair before checking anything, as `check` refuses `--continue` with a trace
-/// dump, and leaves no file
+/// The lines a `-noTE` run prints for its trace, without the places TLC writes in the headers
+fn trace_lines(text: &str) -> Vec<String> {
+    let of = |l: &str| match l.split_once(" line ") {
+        Some((header, _)) if header.starts_with("State ") || header.starts_with("Back to") => {
+            format!("{header}>")
+        }
+        _ => l.to_owned(),
+    };
+    text.lines()
+        .skip_while(|l| !l.starts_with("State 1: "))
+        .take_while(|l| !l.starts_with("The number of states") && !l.contains("states generated"))
+        .filter(|l| !l.is_empty())
+        .map(of)
+        .collect()
+}
+
+/// A walk's failure reaches -dumpTrace and -difftrace as a search's does. TLC's simulator
+/// diffs the last state too, where its breadth-first search prints it whole, and both show a
+/// record's fields sorted. The exits, lines and JSON are those of TLC 2026.11.28 under
+/// `-simulate num=1 -depth 6`, and `-generate` gives the same
 #[test]
-fn a_continued_check_refuses_a_trace_dump() {
+fn a_walk_dumps_and_diffs_its_trace_as_tlc() {
     let work = tempfile::tempdir().expect("a temporary directory");
-    let json = work.path().join("t.json");
-    let json_s = json.to_str().expect("UTF-8");
-    let out = tlc(&[
-        "-continue",
+    let spec = r#"---- MODULE W ----
+EXTENDS Integers, TLC
+CONSTANT M
+VARIABLES a, f, w
+vars == <<a, f, w>>
+Interned == [za |-> 0, zb |-> 0]
+Init == a = 0 /\ f = ("zb" :> 1 @@ "za" :> 2) /\ w = [zb |-> <<M, {}>>, za |-> 1]
+Step == a < 3 /\ a' = a + 1 /\ UNCHANGED <<f, w>>
+Back == a = 3 /\ a' = 1 /\ UNCHANGED <<f, w>>
+Next == Step \/ Back
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Small == a < 2
+Live == <>[](a = 1)
+Show == [twice |-> a * 2, f |-> f]
+====
+"#;
+    std::fs::write(work.path().join("W.tla"), spec).expect("write the spec");
+    let whole = |a: u32| {
+        let rows = [
+            &format!("/\\ a = {a}"),
+            r"/\ f = [za |-> 2, zb |-> 1]",
+            r"/\ w = [za |-> 1, zb |-> <<M, {}>>]",
+        ];
+        rows.map(str::to_owned).to_vec()
+    };
+    let shown = |a: u32| {
+        vec![
+            format!("/\\ twice = {}", a * 2),
+            r"/\ f = [za |-> 2, zb |-> 1]".to_owned(),
+        ]
+    };
+    let record = |a: u32| serde_json::json!({"a": a, "f": {"zb": 1, "za": 2}, "w": {"zb": ["M", []], "za": 1}});
+    let aliased = |a: u32| serde_json::json!({"twice": a * 2, "f": {"zb": 1, "za": 2}});
+    // what fails, its exit, the values of `a` along the trace and where a lasso goes back to
+    for (config, exit, walked, back) in [
+        ("INVARIANT Small", 12, &[0, 1, 2][..], None),
+        ("CONSTRAINT Small", 11, &[0, 1], None),
+        ("INVARIANT Small\nALIAS Show", 12, &[0, 1, 2], None),
+        ("PROPERTY Live", 13, &[0, 1, 2, 3], Some(2)),
+    ] {
+        let alias = config.contains("ALIAS");
+        let cfg = format!("SPECIFICATION Spec\nCONSTANT M = M\n{config}\n");
+        std::fs::write(work.path().join("W.cfg"), cfg).expect("write the config");
+        for backend in ["interp", "jit", "auto"] {
+            // compiled walks check no temporal property, which another test covers
+            if backend == "jit" && back.is_some() {
+                continue;
+            }
+            for (walk, diff) in [
+                ("-simulate", false),
+                ("-simulate", true),
+                ("-generate", true),
+            ] {
+                let what = format!("{config} {backend} {walk} {diff}");
+                let (json, tla) = (work.path().join("t.json"), work.path().join("t.tla"));
+                let _ = (std::fs::remove_file(&json), std::fs::remove_file(&tla));
+                let dumps = ["-dumpTrace", "json", "t.json", "-dumpTrace", "tla", "t.tla"];
+                let mut args = vec![
+                    "-noTE",
+                    "--cpu-backend",
+                    backend,
+                    walk,
+                    "num=1",
+                    "-depth",
+                    "6",
+                ];
+                args.extend(dumps);
+                args.extend(diff.then_some("-difftrace"));
+                args.push("W");
+                let out = tlc_in(work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(exit), "{what}: {text}");
+
+                let mut want = Vec::new();
+                for (i, &a) in walked.iter().enumerate() {
+                    let action = if i == 0 { "Init" } else { "Step" };
+                    want.push(format!("State {}: <{action}>", i + 1));
+                    let rows = if alias { shown(a) } else { whole(a) };
+                    let kept = if diff && i > 0 { 1 } else { rows.len() };
+                    want.extend(rows.into_iter().take(kept));
+                }
+                want.extend(back.map(|to| format!("Back to state {to}: <Back>")));
+                let mut lines = trace_lines(&text);
+                lines.iter_mut().for_each(|l| {
+                    if l == "State 1: <Initial predicate>" {
+                        *l = "State 1: <Init>".into();
+                    }
+                });
+                lines.truncate(want.len());
+                assert_eq!(lines, want, "{what}: {text}");
+
+                let read = std::fs::read_to_string(&json).expect("the JSON dump");
+                let read: serde_json::Value = serde_json::from_str(&read).expect("JSON");
+                let states: Vec<_> = (walked.iter().enumerate())
+                    .map(|(i, &a)| {
+                        let fields = if alias { aliased(a) } else { record(a) };
+                        serde_json::json!([i + 1, fields])
+                    })
+                    .collect();
+                let dumped = &read["counterexample"];
+                assert_eq!(dumped["state"], serde_json::json!(states), "{what}");
+                let actions = dumped["action"].as_array().expect("the steps");
+                let steps = walked.len() - 1 + usize::from(back.is_some());
+                assert_eq!(actions.len(), steps, "{what}: {read}");
+                if let Some(to) = back {
+                    let last = &actions[steps - 1];
+                    assert_eq!(last[1]["name"], "Back", "{what}");
+                    assert_eq!(last[2], states[to - 1], "{what}");
+                }
+                let module = std::fs::read_to_string(&tla).expect("the TLA+ dump");
+                assert!(
+                    module.starts_with("---- MODULE t ----\n"),
+                    "{what}: {module}"
+                );
+            }
+        }
+    }
+    // no failure, no file
+    let cfg = "SPECIFICATION Spec\nCONSTANT M = M\n";
+    std::fs::write(work.path().join("W.cfg"), cfg).expect("write the config");
+    let _ = std::fs::remove_file(work.path().join("t.json"));
+    let args = [
+        "-simulate",
+        "num=1",
+        "-depth",
+        "3",
         "-dumpTrace",
         "json",
-        json_s,
-        "tests/specs/tlc/PostDump",
-    ]);
-    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
-        "{text}"
-    );
-    assert!(!text.contains("states generated"), "{text}");
-    assert!(!json.exists());
+        "t.json",
+        "W",
+    ];
+    let out = tlc_in(work.path(), &args);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(!work.path().join("t.json").exists());
+}
+
+/// A breadth-first search exits with the error's own code, where a walk and `-dfid` raise any
+/// error computing a successor as the general one and file an action property's error with
+/// liveness. Each exit is TLC 2026.11.28's
+#[test]
+fn error_exits_follow_the_search_mode() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = r#"---- MODULE E ----
+EXTENDS Integers, Sequences, TLC
+CONSTANT M
+VARIABLE x
+Init == x = 0
+Go == x < 2 /\ x' = x + 1
+Eval == <<1>>[x + 1] = 1 /\ Go
+Apply == Go /\ (x = 1 => M[1] = 2)
+Fails == x < 2 /\ Assert(x # 1, "no") /\ x' = x + 1
+Divides == x < 2 /\ (x = 1 => 1 \div (x - 1) = 1) /\ x' = x + 1
+InitEval == x = 0 /\ <<1>>[3] = 1
+StepEval == [][<<1>>[x'] = 1]_x
+StepDivides == [][1 \div (2 - x') > 0]_x
+StepFails == [][Assert(x' # 2, "no")]_x
+PrunedEval == x < 2 \/ <<1>>[3] = 1
+Pruned == x < 2
+====
+"#;
+    std::fs::write(work.path().join("E.tla"), spec).expect("write the spec");
+    for (init, next, rest, exits) in [
+        ("Init", "Eval", "", [75, 255, 255]),
+        ("Init", "Apply", "", [75, 255, 255]),
+        ("Init", "Fails", "", [14, 255, 255]),
+        ("Init", "Divides", "", [255, 255, 255]),
+        ("InitEval", "Go", "", [75, 255, 75]),
+        ("Init", "Go", "PROPERTY StepEval", [75, 13, 13]),
+        ("Init", "Go", "PROPERTY StepDivides", [255, 13, 13]),
+        ("Init", "Go", "PROPERTY StepFails", [14, 13, 13]),
+        (
+            "Init",
+            "Go",
+            "INVARIANT PrunedEval\nCONSTRAINT Pruned",
+            [75, 76, 76],
+        ),
+    ] {
+        let cfg =
+            format!("INIT {init}\nNEXT {next}\nCONSTANT M = M\nCHECK_DEADLOCK FALSE\n{rest}\n");
+        std::fs::write(work.path().join("E.cfg"), cfg).expect("write the config");
+        let modes = [&[][..], &["-simulate", "num=3"], &["-dfid", "5"]];
+        for (mode, exit) in modes.into_iter().zip(exits) {
+            for backend in ["interp", "auto"] {
+                let args = [&["-noTE", "--cpu-backend", backend], mode, &["E"]].concat();
+                let out = tlc_in(work.path(), &args);
+                let what = format!("{init} {next} {rest} {mode:?} {backend}");
+                assert_eq!(out.status.code(), Some(exit), "{what}: {}", stdout(&out));
+            }
+        }
+    }
+}
+
+/// TLC's `_JsonTrace` of each kind of value a state can hold, and `-difftrace` of a lasso,
+/// which diffs its last state too. All of it is TLC 2026.11.28's
+#[test]
+fn a_trace_dump_holds_every_value_as_tlcs_json() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = r#"---- MODULE V ----
+EXTENDS Integers, TLC
+CONSTANTS M, B
+VARIABLES a, e, f, k, m, n, q, r, s, t
+rest == <<e, f, k, m, n, q, r, s, t>>
+vars == <<a, rest>>
+Init ==
+    /\ a = 0
+    /\ e = <<{}, <<>>>>
+    /\ f = (1 :> 1 @@ 3 :> 3)
+    /\ k = {B, 12}
+    /\ m = ("a" :> 1 @@ M :> 2)
+    /\ n = -3
+    /\ q = "x\"y"
+    /\ r = [p |-> 1, q |-> <<TRUE, "a", M>>]
+    /\ s = {{}, 1..3}
+    /\ t = (<<1, 2>> :> -1)
+Step == a < 3 /\ a' = a + 1 /\ UNCHANGED rest
+Back == a = 3 /\ a' = 1 /\ UNCHANGED rest
+Next == Step \/ Back
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Live == <>[](a = 1)
+====
+"#;
+    std::fs::write(work.path().join("V.tla"), spec).expect("write the spec");
+    let cfg = "SPECIFICATION Spec\nCONSTANTS M = M B = 4B\nPROPERTY Live\n";
+    std::fs::write(work.path().join("V.cfg"), cfg).expect("write the config");
+    let state = |a: u32| {
+        serde_json::json!([a + 1, {
+            "a": a,
+            "e": [[], []],
+            "f": {"1": 1, "3": 3},
+            "k": ["4B", 12],
+            "m": {"a": 1, "M": 2},
+            "n": -3,
+            "q": "x\"y",
+            "r": {"p": 1, "q": [true, "a", "M"]},
+            "s": [[], [1, 2, 3]],
+            "t": {"<<1, 2>>": -1},
+        }])
+    };
+    for backend in ["interp", "auto"] {
+        let dump = ["-dumpTrace", "json", "t.json", "--cpu-backend", backend];
+        let args = [&["-noTE", "-difftrace"], &dump[..], &["V"]].concat();
+        let out = tlc_in(work.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+        let lines = trace_lines(&text);
+        let want = [
+            "State 1: <Initial predicate>",
+            "/\\ a = 0",
+            "/\\ e = <<{}, <<>>>>",
+            "/\\ f = (1 :> 1 @@ 3 :> 3)",
+            "/\\ k = {4B, 12}",
+            r#"/\ m = (M :> 2 @@ "a" :> 1)"#,
+            "/\\ n = -3",
+            r#"/\ q = "x\"y""#,
+            r#"/\ r = [q |-> <<TRUE, "a", M>>, p |-> 1]"#,
+            "/\\ s = {{}, 1..3}",
+            "/\\ t = (<<1, 2>> :> -1)",
+            "State 2: <Step>",
+            "/\\ a = 1",
+            "State 3: <Step>",
+            "/\\ a = 2",
+            "State 4: <Step>",
+            "/\\ a = 3",
+            "Back to state 2: <Back>",
+        ];
+        assert_eq!(lines[..want.len()], want, "{backend}: {text}");
+        let read = std::fs::read_to_string(work.path().join("t.json")).expect("the JSON dump");
+        let read: serde_json::Value = serde_json::from_str(&read).expect("JSON");
+        assert_eq!(
+            read["counterexample"]["state"],
+            serde_json::json!([state(0), state(1), state(2), state(3)]),
+            "{backend}"
+        );
+        std::fs::remove_file(work.path().join("t.json")).expect("remove the dump");
+    }
+}
+
+/// -difftrace under -continue diffs the trace of every violation and keeps its last state
+/// whole, as TLC 2026.11.28 does, and `check --continue --diff-trace` does the same with the
+/// one it shows
+#[test]
+fn a_continued_check_diffs_every_trace_as_tlc() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = "---- MODULE C ----
+EXTENDS Naturals
+VARIABLES a, b
+Init == a = 0 /\\ b = 7
+Step == a < 3 /\\ a' = a + 1 /\\ UNCHANGED b
+Small == a < 2
+====
+";
+    std::fs::write(work.path().join("C.tla"), spec).expect("write the spec");
+    let cfg = "INIT Init\nNEXT Step\nINVARIANT Small\nCHECK_DEADLOCK FALSE\n";
+    std::fs::write(work.path().join("C.cfg"), cfg).expect("write the config");
+    let to = |last: u32, diff: bool| {
+        let mut lines = vec!["State 1: <Initial predicate>".to_owned()];
+        lines.extend(["/\\ a = 0".to_owned(), "/\\ b = 7".to_owned()]);
+        for a in 1..=last {
+            lines.extend([format!("State {}: <Step>", a + 1), format!("/\\ a = {a}")]);
+            if a == last || !diff {
+                lines.push("/\\ b = 7".to_owned());
+            }
+        }
+        lines
+    };
+    for backend in ["interp", "jit", "auto"] {
+        for diff in [false, true] {
+            let mut args = vec!["-noTE", "-continue", "--cpu-backend", backend];
+            args.extend(diff.then_some("-difftrace"));
+            args.push("C");
+            let out = tlc_in(work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {diff}: {text}");
+            let traces: Vec<Vec<String>> = text
+                .split("Error: Invariant Small is violated.\n")
+                .skip(1)
+                .map(|t| t.split("Model checking completed").next().unwrap_or(t))
+                .map(trace_lines)
+                .collect();
+            assert_eq!(
+                traces,
+                [to(2, diff), to(3, diff)],
+                "{backend} {diff}: {text}"
+            );
+
+            let mut command = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+            command
+                .args([
+                    "check",
+                    "C.tla",
+                    "--cpu",
+                    "--continue",
+                    "--cpu-backend",
+                    backend,
+                ])
+                .args(diff.then_some("--diff-trace"))
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .current_dir(work.path());
+            let out = command.output().expect("run warpspec check");
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {diff}: {text}");
+            assert!(
+                text.contains("Error: Invariant Small is violated.\nError: The behavior up to this point is:\nState 1: "),
+                "{backend} {diff}: {text}"
+            );
+            assert_eq!(trace_lines(&text), to(2, diff), "{backend} {diff}: {text}");
+        }
+    }
+}
+
+/// Under -continue, -dumpTrace writes its files where a deadlock ends the search, whether an
+/// invariant failed before it or not, and none where the search ran to its end. The exits, the
+/// printed lines and the JSON are those of TLC 2026.11.28 (`-workers 1`), as is its choice to
+/// exit 0 after the violations of a finished -continue
+#[test]
+fn a_continued_check_writes_a_trace_dump_at_a_deadlock() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = "---- MODULE D ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1
+Hit == x # 1
+Kept == x # 9
+====
+";
+    std::fs::write(work.path().join("D.tla"), spec).expect("write the spec");
+    let location = serde_json::json!({
+        "beginLine": 5, "beginColumn": 9, "endLine": 5, "endColumn": 27, "module": "D",
+    });
+    let state = |x: u32| serde_json::json!([x + 1, {"x": x}]);
+    let step = |x: u32| {
+        let action = serde_json::json!({"name": "Next", "location": location});
+        serde_json::json!([state(x), action, state(x + 1)])
+    };
+    let dumped = serde_json::json!({
+        "counterexample": {"action": [step(0), step(1), step(2)], "state": ([0, 1, 2, 3].map(state))},
+        "vars": ["x"],
+    });
+    for (invariant, hits) in [("Hit", 1), ("Kept", 0)] {
+        for deadlock in [true, false] {
+            let cfg = format!(
+                "INIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK {}\n",
+                if deadlock { "TRUE" } else { "FALSE" }
+            );
+            std::fs::write(work.path().join("D.cfg"), cfg).expect("write the config");
+            for backend in ["interp", "jit", "auto"] {
+                let what = format!("{invariant} {deadlock} {backend}");
+                let (json, tla) = (work.path().join("t.json"), work.path().join("t.tla"));
+                let _ = (std::fs::remove_file(&json), std::fs::remove_file(&tla));
+                let out = tlc_in(
+                    work.path(),
+                    &[
+                        "-continue",
+                        "--cpu-backend",
+                        backend,
+                        "-dumpTrace",
+                        "json",
+                        "t.json",
+                        "-dumpTrace",
+                        "tla",
+                        "t.tla",
+                        "D",
+                    ],
+                );
+                let text = stdout(&out);
+                assert_eq!(
+                    out.status.code(),
+                    Some(if deadlock { 11 } else { 0 }),
+                    "{what}: {text}"
+                );
+                let lines = |start: &str| text.lines().filter(|l| l.starts_with(start)).count();
+                assert_eq!(
+                    lines("Error: Invariant Hit is violated."),
+                    hits,
+                    "{what}: {text}"
+                );
+                assert_eq!(
+                    lines("Error: Deadlock reached."),
+                    usize::from(deadlock),
+                    "{what}"
+                );
+                assert_eq!(
+                    lines("\"CounterExample written: "),
+                    2 * usize::from(deadlock),
+                    "{what}"
+                );
+                assert!(
+                    text.contains("4 states generated, 4 distinct states found"),
+                    "{what}"
+                );
+                assert_eq!(
+                    (json.exists(), tla.exists()),
+                    (deadlock, deadlock),
+                    "{what}: {text}"
+                );
+                if deadlock {
+                    let read = std::fs::read_to_string(&json).expect("the JSON dump");
+                    let read: serde_json::Value = serde_json::from_str(&read).expect("JSON");
+                    assert_eq!(read, dumped, "{what}");
+                    let module = std::fs::read_to_string(&tla).expect("the TLA+ dump");
+                    assert!(
+                        module.starts_with("---- MODULE t ----\n"),
+                        "{what}: {module}"
+                    );
+                    assert!(module.contains("<<4, [x |-> 3]>>}]"), "{what}: {module}");
+                }
+            }
+        }
+    }
 }
 
 /// The CPU backends the regressions against TLC run on
@@ -3788,7 +4283,7 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .cpu_backend_env(backend)
+        .env("WARPSPEC_CPU_BACKEND", backend)
         .current_dir(dir)
         .output()
         .expect("run warpspec tlc")
@@ -3800,6 +4295,7 @@ fn assert_walk_declined(out: &Output, args: &[&str]) {
     let text = stdout(out);
     let reason =
         "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    let hint = format!("hint: {}", warpspec_abi::GENERATION_STOP_HINT);
     assert_eq!(out.status.code(), Some(1), "{text}");
     if args.contains(&"-tool") {
         let f = frames(&text);
@@ -3808,12 +4304,17 @@ fn assert_walk_declined(out: &Output, args: &[&str]) {
             [2262, 2188, 2220, 2219, 2185, 1000, 2186],
             "{text}"
         );
-        assert_eq!((f[5].1, f[5].2.as_str()), (1, reason), "{text}");
+        let reason = format!("{reason}\n{hint}");
+        assert_eq!((f[5].1, f[5].2.as_str()), (1, &*reason), "{text}");
     } else {
         assert!(
             text.lines()
                 .filter_map(|l| l.strip_prefix("Error: "))
                 .eq([reason]),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Error: {reason}\n{hint}\n")),
             "{text}"
         );
         assert!(
@@ -3985,10 +4486,10 @@ fn the_assumes_replay_reads_the_runs_seed() {
     }
 }
 
-/// TLC reports `Inv`, then the false postcondition, and exits 10. The stream of a continued
-/// search cannot show that yet, so the check stops with no answer
+/// TLC's -continue searches past a violated invariant to the end, where a false
+/// POSTCONDITION exits 10 (TLC 2026.11.28)
 #[test]
-fn continue_refuses_a_postcondition_that_does_not_hold() {
+fn continue_exits_as_its_postconditions() {
     for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let args = [
             "-workers",
@@ -4000,13 +4501,23 @@ fn continue_refuses_a_postcondition_that_does_not_hold() {
         ];
         let out = tlc_on(backend, &repo(), &args);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
         assert!(
-            text.contains("the postcondition Fail, which does not hold after the violations"),
+            text.contains(
+                "x = 1\n\nError: Postcondition Fail at line 2, col 9 to line 2, col 13 of module ContinueOps is false.\n\
+                 3 states generated, 2 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 2.\n"
+            ),
             "{backend}: {text}"
         );
-        assert!(!text.contains("Inv is violated"), "{backend}: {text}");
-        assert!(!text.contains("states generated"), "{backend}: {text}");
+        assert!(
+            text.contains("Invariant Inv is violated."),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("No error has been found"),
+            "{backend}: {text}"
+        );
     }
 }
 
@@ -4283,26 +4794,34 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
     }
 }
 
-/// TLC stops a trace under -view at the first state whose VIEW fails to evaluate, with that
-/// error under the violation's exit code (TLC 2026.11.28 prints state 1 as `1`, then
-/// `The second argument of \div is 0.`, exit 12). The check stops with no answer rather than
-/// print part of a trace as a whole one
+/// -view stops printing the trace at the first state whose VIEW fails to evaluate, with that
+/// error, and the violation's exit code stands (TLC 2026.11.28 prints state 1 as `1`, then
+/// `The second argument of \div is 0.`, exit 12)
 #[test]
-fn view_printing_refuses_a_state_whose_view_fails() {
-    for backend in crate::harness::active_rows([None, Some("rustc")], |b| b.unwrap_or_default()) {
+fn view_printing_stops_at_a_state_whose_view_fails() {
+    for backend in [None, Some("interp"), Some("jit")] {
         let spec = format!("{DIR}/BadView");
-        let args = ["-workers", "1", "-view", spec.as_str()];
-        let out = match backend {
-            Some(b) => tlc_on(b, &repo(), &args),
-            None => tlc(&args),
-        };
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend:?}: {text}");
-        assert!(
-            text.contains("Error: -view with the VIEW V failing on a state it prints: The second argument of \\div is 0.\n"),
-            "{backend:?}: {text}"
-        );
-        assert!(!text.contains("State 1:"), "{backend:?}: {text}");
+        for options in [&["-view"][..], &["-view", "-difftrace"]] {
+            let args = [&["-workers", "1"][..], options, &[spec.as_str()]].concat();
+            let out = match backend {
+                Some(b) => tlc_on(b, &repo(), &args),
+                None => tlc(&args),
+            };
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
+            assert!(
+                text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0.\n"),
+                "{backend:?}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue.\n"
+                ),
+                "{backend:?}: {text}"
+            );
+            assert!(!text.contains("State 2:"), "{backend:?}: {text}");
+            assert!(!text.contains("x = 0"), "{backend:?}: {text}");
+        }
     }
 }
 
@@ -4732,7 +5251,7 @@ Next == UNCHANGED x
             assert_eq!(std::fs::read(&first).unwrap(), b"");
             assert_eq!(std::fs::read(&last).unwrap(), expected.as_bytes());
         };
-        if let Some(cp) = live_tlc::with_community() {
+        if let Some(cp) = tlc_with_community_modules() {
             seed();
             verify(tlc_from(&cp, dir, &dir.join("meta"), &args));
         }
@@ -5191,9 +5710,19 @@ fn a_view_checks_in_one_workers_order() {
     }
 }
 
+/// TLC's jar, when it is at hand
+fn tlc_jar() -> Option<PathBuf> {
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
+    let java = Command::new("java").arg("-version").output();
+    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
+}
+
 #[test]
 fn the_codes_are_tlcs() {
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
+        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -5204,7 +5733,7 @@ fn the_codes_are_tlcs() {
         .chain(TABLEAU_PRINT_CASES)
         .collect();
     for batch in cases.chunks(AT_ONCE) {
-        codes_are_tlcs(jar, meta.path(), batch);
+        codes_are_tlcs(&jar, meta.path(), batch);
     }
 }
 
@@ -5273,7 +5802,10 @@ fn a_failed_simulation_closes_with_tlcs_totals() {
         Some("Simulation using seed 1 and aril 0")
     );
 
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java"
+        );
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -6279,6 +6811,17 @@ fn tool_shows_the_variables_without_warning_for_a_non_record_alias() {
     );
 }
 
+/// TLC's jar with the CommunityModules jar beside it (`CommunityModules-deps.jar`), which
+/// `-dumpTrace` needs, as a classpath, when both are at hand
+fn tlc_with_community_modules() -> Option<std::ffi::OsString> {
+    let jar = tlc_jar()?;
+    let modules = jar.with_file_name("CommunityModules-deps.jar");
+    if !modules.is_file() {
+        return None;
+    }
+    std::env::join_paths([jar, modules]).ok()
+}
+
 /// TLC from the classpath `cp` with `args`, run in `dir` with its metadata under `meta`
 fn tlc_from(cp: &std::ffi::OsStr, dir: &Path, meta: &Path, args: &[&str]) -> Output {
     Command::new("java")
@@ -6435,6 +6978,22 @@ state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
 <<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, \
 <<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>}]\n\n====";
 
+const DUMPS_CYCLE_TLA: &str = "---- MODULE t ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t\
+[action |-> {<<<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
+[name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>>>, \
+<<<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>>>, \
+<<<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>, [name |-> \"Back\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 72, module |-> \"Dumps\"]], \
+<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>>>, \
+<<<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>>>, \
+<<<<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>>>, \
+<<<<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>, [name |-> \"Back\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 72, module |-> \"Dumps\"]], \
+<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>>>}, \
+state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, <<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, <<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>, <<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>, <<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>, <<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>}]\n\n====";
+
 #[test]
 fn dumps_states_traces_and_coverage_as_tlc_does() {
     let spec = repo().join(DIR).join("Dumps");
@@ -6542,7 +7101,10 @@ fn dumps_states_traces_and_coverage_as_tlc_does() {
         "{dot}"
     );
 
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/), no CommunityModules-deps.jar beside it, or no java"
+        );
         return;
     };
     let theirs: Vec<PathBuf> = (0..5)
@@ -6617,7 +7179,7 @@ fn malformed_cfgs_get_tlcs_codes() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let spec = repo().join(DIR).join("Counter");
     let spec = spec.to_str().expect("a UTF-8 path");
-    let jar = live_tlc::jar().map(std::ffi::OsString::from);
+    let jar = tlc_jar().map(std::ffi::OsString::from);
     for (i, (text, code)) in cases.into_iter().enumerate() {
         let cfg = work.path().join(format!("c{i}.cfg"));
         std::fs::write(&cfg, text).expect("write the cfg");
@@ -6697,6 +7259,67 @@ fn more_dump_runs(repo: &Path) -> [Vec<String>; 5] {
     ]
 }
 
+/// A trace dump holds values TLC's printed text makes ambiguous, a step called with values whose
+/// text holds commas, a cycle that stutters on the state a step reached, and a whole cycle as
+/// TLA+ text. Every expected text is TLC faafd17's, which writes a state's variables by name
+#[test]
+fn values_calls_and_cycles_dump_as_tlc_does() {
+    let dumped = |name: &str, exit: i32, args: &[&str]| -> (Value, String) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let spec = repo().join(DIR).join(name);
+        let args = [
+            args,
+            &["-dumpTrace", "json", "t.json", "-dumpTrace", "tla", "t.tla"],
+            &[spec.to_str().expect("a UTF-8 path")],
+        ]
+        .concat();
+        let out = tlc_in(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(exit), "{name}: {}", stdout(&out));
+        let read = |file| std::fs::read_to_string(dir.path().join(file)).expect("the dump");
+        let json = serde_json::from_str(&read("t.json")).expect("json");
+        (json, read("t.tla"))
+    };
+
+    let (values, _) = dumped("DumpValues", 12, &[]);
+    assert_eq!(
+        values["counterexample"]["state"][0][1]["v"],
+        serde_json::json!({
+            "neg": -3, "quote": "x\"y", "mv": "M", "set": [], "seq": [],
+            "nested": [[], [1, 2, 3]], "pair": {"p": 1, "q": [true, "a"]},
+            "ints": {"1": 1, "3": 3}, "tuples": {"<<1, 2>>": -1},
+            "mixed": {"a": 1, "b": 2}, "models": {"M": 2}, "named": ["M", "4B"],
+        }),
+        "{values}"
+    );
+
+    let (calls, _) = dumped("DumpCalls", 12, &[]);
+    let sent = &calls["counterexample"]["action"][0][1];
+    assert_eq!(sent["name"], "Send", "{calls}");
+    assert_eq!(sent["parameters"], serde_json::json!(["p", "t", "r", "f"]));
+    assert_eq!(
+        sent["context"],
+        serde_json::json!({
+            "p": "p1", "t": [0, "a,b"], "r": {"k": [1, 2]}, "f": {"1": 2, "3": 4},
+        }),
+        "{calls}"
+    );
+
+    let (stutter, _) = dumped("DumpStutter", 13, &[]);
+    let actions = stutter["counterexample"]["action"]
+        .as_array()
+        .expect("actions");
+    assert_eq!(actions.len(), 2, "{stutter}");
+    let [from, step, to] = &actions[1].as_array().expect("a step")[..] else {
+        panic!("{stutter}");
+    };
+    assert_eq!((&from[0], &to[0]), (&2.into(), &2.into()), "{stutter}");
+    assert_eq!(step["name"], "Step", "{stutter}");
+    assert_eq!(step["context"], serde_json::json!({"i": 1}), "{stutter}");
+
+    let (_, cycle) = dumped("Dumps", 13, &["-config", "DumpsLiveness.cfg"]);
+    assert_eq!(cycle, DUMPS_CYCLE_TLA);
+}
+
 #[test]
 fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
     let runs = more_dump_runs(&repo());
@@ -6762,7 +7385,7 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
         coverage(&framed(&outs[3]))[2],
         (
             2772,
-            "<Step line 6, col 1 to line 6, col 7 of module Params>: 5:8".to_string()
+            "<Step line 6, col 1 to line 6, col 7 of module Params>: 5:16".to_string()
         )
     );
     assert_eq!(
@@ -6775,7 +7398,10 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
         read(&ours[4], "p.tla")
     );
 
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/), no CommunityModules-deps.jar beside it, or no java"
+        );
         return;
     };
     let theirs = dirs("t");
@@ -6806,14 +7432,12 @@ fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
     let tinit = framed(&touts[1]);
     let message = |f: &[(u16, u8, String)]| f.iter().find(|(c, ..)| *c == 2108).cloned();
     assert_eq!(message(&init), message(&tinit), "{}", touts[1]);
-    // TLC counts the states of an action behind `\E` its own way, so only the places compare
-    let places = |out: &str| -> Vec<String> {
-        coverage(&framed(out))
-            .into_iter()
-            .map(|(_, t)| t.split(">: ").next().unwrap_or_default().to_string())
-            .collect()
-    };
-    assert_eq!(places(&outs[3]), places(&touts[3]), "{}", touts[3]);
+    assert_eq!(
+        coverage(&framed(&outs[3])),
+        coverage(&framed(&touts[3])),
+        "{}",
+        touts[3]
+    );
 }
 
 /// A successor a CONSTRAINT or an ACTION_CONSTRAINT prunes counts under the action that
@@ -6860,7 +7484,7 @@ Step == ~(x = 2 /\ x' = 3)
             let ours = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(args)
-                .cpu_backend_env(backend)
+                .env("WARPSPEC_CPU_BACKEND", backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(dir)
@@ -6884,7 +7508,8 @@ Step == ~(x = 2 /\ x' = 3)
                 "{cfg} {backend}: {text}"
             );
         }
-        let Some(jar) = live_tlc::jar() else {
+        let Some(jar) = tlc_jar() else {
+            eprintln!("skipped TLC's side: no TLC or no java");
             continue;
         };
         let theirs = stdout(&tlc_from(
@@ -6939,6 +7564,116 @@ fn refuses_two_dumps_into_one_file() {
     );
 }
 
+/// TLCEval and ToString under -maxSetSize 11: TLC keeps an interval or an enumeration of 12
+/// members as it is written, and lists a filter or an image, which is one member too many
+#[test]
+fn tlc_eval_and_to_string_refuse_sets_past_the_configured_bound() {
+    let written = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}";
+    let filter = r"{n \in 1..12 : n > 0}";
+    let image = r"{n * 2 : n \in 1..12}";
+    let mut cases = vec![
+        ("TLCEval(1..12) = 1..12".to_owned(), true),
+        (r#"ToString(1..12) = "1..12""#.to_owned(), true),
+        ("TLCEval(<<1..12>>) = <<1..12>>".to_owned(), true),
+        (r#"ToString(<<1..12>>) = "<<1..12>>""#.to_owned(), true),
+        (format!("TLCEval({written}) = 1..12"), true),
+        (format!("TLCEval(<<{written}>>) = <<1..12>>"), true),
+    ];
+    for set in [filter, image] {
+        for op in ["TLCEval", "ToString"] {
+            cases.push((format!("{op}({set}) = {op}({set})"), false));
+            cases.push((format!("{op}(<<{set}>>) = {op}(<<{set}>>)"), false));
+        }
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for (i, (assume, passes)) in cases.iter().enumerate() {
+        let name = format!("Bound{i}");
+        std::fs::write(
+            dir.path().join(format!("{name}.tla")),
+            format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\nASSUME {assume}\n====\n"),
+        )
+        .expect("write the spec");
+        std::fs::write(dir.path().join(format!("{name}.cfg")), "").expect("write the cfg");
+        for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &["-workers", "1", "-maxSetSize", "11", &name],
+            );
+            let text = stdout(&out);
+            let want = if *passes { 0 } else { 10 };
+            assert_eq!(
+                out.status.code(),
+                Some(want),
+                "{assume} ({backend}): {text}"
+            );
+            assert_eq!(
+                text.contains("Attempted to construct a set with too many elements (>11)."),
+                !passes,
+                "{assume} ({backend}): {text}"
+            );
+        }
+    }
+}
+
+/// The JIT decodes sets of integers, records, records of unlike fields and sets from the keys
+/// it packs, so the states it dumps are the ones the interpreter holds as values. TLC dumps
+/// the same states
+#[test]
+fn sparse_states_dump_alike_on_every_cpu_backend() {
+    for (spec, states) in [
+        ("SparseSet", 18_810),
+        ("SparseInts", 11_396),
+        ("SparseNested", 350),
+        ("SparseMem", 2_292),
+    ] {
+        let dumped = |backend: &str| {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let file = dir.path().join("states");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[
+                    "-workers",
+                    "1",
+                    "-dump",
+                    file.to_str().expect("a UTF-8 path"),
+                    &format!("specs/regress/{spec}"),
+                ],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{spec} {backend}: {}",
+                stdout(&out)
+            );
+            let text = std::fs::read_to_string(file.with_extension("dump")).expect("the dump");
+            let mut bodies: Vec<String> = text
+                .split("\n\n")
+                .filter_map(|state| state.trim().split_once('\n'))
+                .map(|(header, body)| {
+                    assert!(header.starts_with("State "), "{spec} {backend}: {header}");
+                    body.to_owned()
+                })
+                .collect();
+            bodies.sort_unstable();
+            bodies
+        };
+        let held = dumped("interp");
+        assert_eq!(held.len(), states, "{spec}");
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            assert!(dumped(backend) == held, "{spec} {backend}");
+        }
+        if spec == "SparseMem" {
+            assert!(
+                held.iter()
+                    .any(|s| s.contains("/\\ ss = {{1}}\n/\\ cur = {2}\n/\\ msgs = {[a |-> 1]}")),
+                "{held:?}"
+            );
+        }
+    }
+}
+
 /// TLC's warning for a SYMMETRY with temporal PROPERTIES, word for word
 const SYMMETRY_WARNING: &str = "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.";
 
@@ -6973,12 +7708,39 @@ fn symmetry_liveness_is_checked_over_every_state() {
         .map(str::to_string)
         .collect();
     assert_eq!(said, Vec::<String>::new());
-    // the option that asked for the sound check is gone, as the check is always sound
-    let removed = tlc(&["--sound-symmetry-liveness", "specs/regress/SymEdges"]);
-    assert_eq!(removed.status.code(), Some(1), "{}", stdout(&removed));
+    // the option that asked for the sound check changes nothing, as the check is always sound
+    let sound = "--sound-symmetry-liveness";
+    for (spec, exit) in [
+        ("specs/regress/SymFairExit", 0),
+        ("specs/regress/SymEdges", 13),
+    ] {
+        let untimed = |o: &std::process::Output| {
+            frames(&stdout(o))
+                .into_iter()
+                .map(|(code, class, text)| match text.contains(" at ") {
+                    // a clock time or a rate
+                    true => (code, class, String::new()),
+                    false => (code, class, text),
+                })
+                .filter(|(c, ..)| ![2185, 2186].contains(c))
+                .collect::<Vec<_>>()
+        };
+        let (asked, plain) = (tlc(&["-tool", sound, spec]), tlc(&["-tool", spec]));
+        assert_eq!(
+            asked.status.code(),
+            Some(exit),
+            "{spec}: {}",
+            stdout(&asked)
+        );
+        assert_eq!(untimed(&asked), untimed(&plain), "{spec}");
+        assert_eq!(asked.stderr, plain.stderr, "{spec}");
+    }
 
-    // TLC's own verdict over the orbits, with its warning
-    let Some(jar) = live_tlc::jar() else {
+    // TLC's own verdict over the orbits, with its warning, when TLC is at hand
+    let Some(jar) = tlc_jar() else {
+        eprintln!(
+            "skipped TLC's frame: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java"
+        );
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -7010,7 +7772,7 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
                 .arg("tlc")
                 .args(flags)
                 .arg(spec)
-                .cpu_backend_env(backend)
+                .env("WARPSPEC_CPU_BACKEND", backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -7026,7 +7788,7 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
             );
         }
     }
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
         return;
     };
     let work = tempfile::tempdir().expect("a work directory");
@@ -7232,23 +7994,20 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
     // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
     // 4-element unions pass. Init itself lists the 11-element comprehension, so the original
     // Init walk settles it with TLC's error under the JIT as well
-    for (spec_path, want_code, decline, want_stats) in [
+    for (spec_path, want_code, want_stats) in [
         (
             "crates/interp/tests/specs/WideSetsMap8",
             0,
-            None,
             "16 states generated, 8 distinct states found, 0 states left on queue.",
         ),
         (
             "crates/interp/tests/specs/WideSetsCup4",
             0,
-            None,
             "2 states generated, 1 distinct states found, 0 states left on queue.",
         ),
         (
             "crates/interp/tests/specs/WideSetsMap11",
             75,
-            None,
             "0 states generated, 0 distinct states found, 0 states left on queue.",
         ),
     ] {
@@ -7258,12 +8017,6 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
                 &repo(),
                 &["-tool", "-workers", "1", "-maxSetSize", "2", spec_path],
             );
-            if BACKENDS.all.contains(&backend)
-                && let Some(reason) = decline
-            {
-                assert_tool_decline(&out, reason);
-                continue;
-            }
             let text = stdout(&out);
             assert_eq!(
                 out.status.code(),
@@ -7294,7 +8047,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(["-tool", "-workers", "1", spec_path])
-                .cpu_backend_env(backend)
+                .env("WARPSPEC_CPU_BACKEND", backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -7323,6 +8076,13 @@ fn assert_tool_decline(out: &Output, reason: &str) {
     assert_eq!((f[1].1, f[1].2.as_str()), (1, reason), "{f:#?}");
 }
 
+/// A compiled backend's refusal carries a fixed hint, which tells it apart from a runner failure
+/// and from an error of TLC's for a caller that reads only TLC's format
+fn assert_generation_decline(out: &Output, reason: &str) {
+    let hint = warpspec_abi::GENERATION_STOP_HINT;
+    assert_tool_decline(out, &format!("{reason}\nhint: {hint}"));
+}
+
 #[test]
 fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // Under -maxSetSize 11 TLC 2026.11.28 lists (1..4) \X (1..4) for TLCEval and ToString
@@ -7343,7 +8103,10 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StringProductBound",
             75,
-            Some("unsupported feature: the operator ToString"),
+            Some(format!(
+                "unsupported feature: the operator ToString\nhint: {}",
+                warpspec_abi::GENERATION_STOP_HINT
+            )),
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state
@@ -7357,7 +8120,8 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/LargeSubset",
             0,
-            Some("an interval of 1000001 is too large"),
+            // the model compiled, so its runner's stop has no hint
+            Some("an interval of 1000001 is too large".to_owned()),
             ok,
         ),
     ] {
@@ -7368,7 +8132,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 &["-tool", "-workers", "1", "-maxSetSize", "11", spec_path],
             );
             if BACKENDS.all.contains(&backend)
-                && let Some(reason) = decline
+                && let Some(reason) = &decline
             {
                 assert_tool_decline(&out, reason);
                 continue;
@@ -7425,7 +8189,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
             &["-tool", "-workers", "1", "-maxSetSize", "11", "M"],
         );
         if BACKENDS.all.contains(&backend) {
-            assert_tool_decline(
+            assert_generation_decline(
                 &out,
                 "set size: building 16 entries may pass TLC's limit of 11",
             );
@@ -7455,7 +8219,7 @@ fn a_quantifier_lists_its_set_under_max_set_size() {
                 "10",
                 "crates/interp/tests/specs/QuantSetCapSmall",
             ])
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -7490,7 +8254,7 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
                 "crates/interp/tests/specs/InitUnassigned.cfg",
                 "crates/interp/tests/specs/InitUnassigned.tla",
             ])
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -7566,7 +8330,7 @@ fn the_install_path_is_not_known() {
         let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"),
+            text.contains("Error: TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know\n"),
             "{backend}: {text}"
         );
     }
@@ -7857,7 +8621,7 @@ fn a_simulation_reports_tlcs_trace_count() {
             "{text}"
         );
     };
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         verify(tlc_from(&cp, work.path(), &work.path().join("meta"), &args));
     }
     runtime_walk(work.path(), &args, verify);
@@ -8318,10 +9082,11 @@ fn answers_where_it_once_differed_as_tlc_does() {
     }
 }
 
-/// The answers above are TLC's own
+/// The answers above are TLC's own, where TLC and the CommunityModules jar are at hand
 #[test]
 fn the_agreed_answers_are_tlcs() {
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
         return;
     };
     std::thread::scope(|s| {
@@ -8455,10 +9220,11 @@ fn a_simulation_s_walk_counts_are_not_tlcs() {
     }
 }
 
-/// TLC answers [`WALK_READS`] as they say
+/// TLC answers [`WALK_READS`] as they say, where TLC is at hand
 #[test]
 fn the_walk_counts_tlc_reads_are_its_own() {
-    let Some(cp) = live_tlc::with_community() else {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
         return;
     };
     for c in &WALK_READS {
@@ -8886,7 +9652,7 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
     );
 }
 
-/// Checks the same observable result on TLC and on every backend
+/// Check the same observable result against the local oracle when available
 fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl Fn(&str)) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("M.tla"), module).unwrap();
@@ -8896,7 +9662,7 @@ fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl F
         assert_eq!(out.status.code(), Some(code), "{text}");
         check(&text);
     };
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), args));
     }
     let args = [&["-workers", "1"], args].concat();
@@ -9029,7 +9795,7 @@ Inv == x = 410
     )
     .unwrap();
     let args = ["-seed", "1", "M"];
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
         assert!(stdout(&out).contains("\n410\n"));
@@ -9213,7 +9979,7 @@ fn startup_instance_copies_draw_at_their_declaration() {
             assert_eq!(out.status.code(), Some(12), "{text}");
             assert!(text.contains(&format!("x = {expected}")), "{text}");
         };
-        if let Some(cp) = live_tlc::with_community() {
+        if let Some(cp) = tlc_with_community_modules() {
             verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args));
         }
         for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
@@ -9228,7 +9994,7 @@ fn startup_mixed_set_is_not_a_seeded_choice() {
     std::fs::write(dir.path().join("M.tla"),"---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nB == RandomElement({1, TRUE})\nInit == x = B\nNext == x' = x\n====\n").unwrap();
     std::fs::write(dir.path().join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
     let args = ["-seed", "1", "M"];
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
         assert!(
@@ -9497,7 +10263,7 @@ fn startup_simulation_does_not_report_only_one_of_two_violations() {
         "1",
         "M",
     ];
-    if let Some(cp) = live_tlc::with_community() {
+    if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(13), "{text}");

@@ -125,6 +125,9 @@ mod liveness_after_stop;
 #[path = "soundness_audit/liveness_atoms.rs"]
 mod liveness_atoms;
 
+#[path = "soundness_audit/init_error_totals.rs"]
+mod init_error_totals;
+
 #[path = "soundness_audit/init_effects.rs"]
 mod init_effects;
 
@@ -235,6 +238,15 @@ mod init_order;
 
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
+
+#[path = "soundness_audit/unlistable_successor.rs"]
+mod unlistable_successor;
+
+#[path = "soundness_audit/trace_end.rs"]
+mod trace_end;
+
+#[path = "soundness_audit/simulated_trace_end.rs"]
+mod simulated_trace_end;
 
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;

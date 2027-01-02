@@ -332,57 +332,75 @@ fn dynamic_singletons_match_both_states() {
     );
 }
 
+/// A violation at the log's last line, which `kind` and `name` describe
+fn violation(v: &Value, name: &str, kind: &str, states: &[u64]) {
+    let line = states.len() as u64;
+    assert_eq!(v["verdict"], "violation", "{v}");
+    assert_eq!(v["matched"], line, "{v}");
+    assert_eq!(v["explored"], line - 1, "{v}");
+    assert_eq!(v["violation"]["line"], line, "{v}");
+    assert_eq!(v["violation"]["name"], name, "{v}");
+    assert_eq!(v["violation"]["kind"], kind, "{v}");
+    assert_eq!(path(&v["violation"]["trace"]), states, "{v}");
+}
+
 #[test]
-fn only_an_evaluated_false_invariant_can_give_a_violation() {
-    // TLC exits 75 on Init, 76 on the invariant after Next, and 255 in Next
-    for (initial, next, inv, log) in [
-        (0, "1", r"1 \div x = 1", json!([{}])),
-        (1, "0", r"1 \div x = 1", json!([{}, {}])),
-        (0, r"1 \div x", "TRUE", json!([{}, {}])),
+fn a_failed_invariant_on_a_matched_state_is_a_violation() {
+    // TLC exits 75 on Init and 76 on the invariant after Next
+    for (initial, next, log, states) in [
+        (0, 1, json!([{}]), &[0][..]),
+        (1, 0, json!([{}, {}]), &[1, 0]),
     ] {
-        let body = format!("VARIABLE x\nInit == x = {initial}\nNext == x' = {next}\nInv == {inv}");
+        let body =
+            format!("VARIABLE x\nInit == x = {initial}\nNext == x' = {next}\nInv == 1 \\div x = 1");
         check(
             &body,
             "INVARIANT Inv",
             log,
-            Compilation::Incomplete,
-            1,
-            |_| unreachable!(),
+            Compilation::Complete,
+            22,
+            |v| violation(v, "Inv", "invariant evaluation error", states),
         );
     }
+    // where Next raises, the step it did not finish could be the log's
+    check(
+        "VARIABLE x\nInit == x = 0\nNext == x' = 1 \\div x",
+        "",
+        json!([{}, {}]),
+        Compilation::Incomplete,
+        1,
+        |_| unreachable!(),
+    );
     check(
         "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x = 0",
         "INVARIANT Inv",
         json!([{}, {}]),
         Compilation::Complete,
         22,
-        |v| {
-            assert_eq!(v["verdict"], "violation");
-            assert_eq!(v["matched"], 2);
-            assert_eq!(v["explored"], 1);
-            assert_eq!(v["violation"]["line"], 2);
-            assert_eq!(v["violation"]["name"], "Inv");
-            assert_eq!(v["violation"]["kind"], "invariant");
-            assert_eq!(path(&v["violation"]["trace"]), [0, 1]);
-        },
+        |v| violation(v, "Inv", "invariant", &[0, 1]),
     );
 }
 
 #[test]
-fn errors_in_properties_stop_matching() {
-    for (prop, log) in [
-        (r"1 \div x = 1", json!([{}])),
-        (r"<>(1 \div x = 1)", json!([{}])),
-        (r"[][1 \div x = 1]_x", json!([{}, {}])),
+fn an_error_in_a_property_on_a_matched_state_is_a_violation() {
+    for (prop, name, log, states) in [
+        (r"1 \div x = 1", "Prop", json!([{}]), &[0][..]),
+        (
+            r"<>(1 \div x = 1)",
+            "temporal property Prop",
+            json!([{}]),
+            &[0],
+        ),
+        (r"[][1 \div x = 1]_x", "Prop", json!([{}, {}]), &[0, 1]),
     ] {
         let body = format!("VARIABLE x\nInit == x = 0\nNext == x' = 1\nProp == {prop}");
         check(
             &body,
             "PROPERTY Prop",
             log,
-            Compilation::Incomplete,
-            1,
-            |_| unreachable!(),
+            Compilation::Complete,
+            22,
+            |v| violation(v, name, "property evaluation error", states),
         );
     }
 }
@@ -412,21 +430,23 @@ Inv == y \in 0..1"
 }
 
 #[test]
-fn pruned_checks_can_stop_but_cannot_violate_the_log() {
+fn checks_on_pruned_states_do_not_count() {
     let config = "CONSTRAINT Keep\nINVARIANT Inv";
-    // keep one initial state so both compilers can build the pruned Init checks
-    for (init, log) in [(r"\in 0..1", json!([{}])), ("= 1", json!([{}, {}]))] {
+    // the log cannot pass x = 0, which the CONSTRAINT prunes, so an error there says nothing of it
+    for (init, log, exit) in [(r"\in 0..1", json!([{}]), 0), ("= 1", json!([{}, {}]), 21)] {
         let body = format!(
             "VARIABLE x\nInit == x {init}\nNext == x' = 0\nKeep == x = 1\nInv == 1 \\div x = 1"
         );
-        check(
-            &body,
-            config,
-            log,
-            Compilation::Incomplete,
-            1,
-            |_| unreachable!(),
-        );
+        check(&body, config, log, Compilation::Complete, exit, |v| {
+            assert_eq!(v["matched"], 1, "{v}");
+            if exit == 0 {
+                assert_eq!(v["verdict"], "conforms", "{v}");
+                assert_eq!(path(&v["behavior"]), [1], "{v}");
+            } else {
+                assert_eq!(v["verdict"], "transition_mismatch", "{v}");
+                assert_eq!(path(&v["mismatch"]["trace"]), [1], "{v}");
+            }
+        });
     }
     let body = "VARIABLE x\nInit == x \\in 0..1\nNext == x' \\in 0..1\nKeep == x = 1\nInv == x = 1";
     for (x, exit) in [(1, 0), (0, 21)] {

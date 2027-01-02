@@ -55,7 +55,7 @@ pub struct ClaimSearch<'a> {
     /// The model and search to run
     pub request: &'a warpspec_abi::wire::claim::Request,
     /// Limits and key representation for this run
-    pub storage: &'a crate::ResolvedStorage,
+    pub storage: &'a crate::Storage,
 }
 impl WithModel for ClaimSearch<'_> {
     type Out = Result<crate::HostExit>;
@@ -104,7 +104,7 @@ impl WithModel for ClaimSearch<'_> {
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
-        let mut claim = ExitClaim::new(request.clone(), outcome)?;
+        let mut claim = ExitClaim::new(request.clone(), outcome)?.with_elapsed(seen.elapsed);
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
@@ -113,7 +113,7 @@ impl WithModel for ClaimSearch<'_> {
                 .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
         // the search records the index it ended with wherever it opened a checkpoint
-        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
+        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index, seen.elapsed));
         if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, checkpoint));
@@ -127,6 +127,11 @@ impl WithModel for ClaimSearch<'_> {
         };
         let index = seen.index;
         let liveness = seen.liveness.take();
+        // the interpreter repeats Init to confirm a failure there, and records it itself
+        let graph = match claim.outcome() {
+            SearchExit::Bfs(BfsExit::InitFailure(_)) => None,
+            _ => seen.graph.take().map(warpspec_abi::wire::graph::GraphWriter::finish),
+        };
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else if request.seen_states {
@@ -137,6 +142,7 @@ impl WithModel for ClaimSearch<'_> {
         Ok(HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)
-            .with_liveness(liveness))
+            .with_liveness(liveness)
+            .with_graph(graph))
     }
 }

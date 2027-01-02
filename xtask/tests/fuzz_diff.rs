@@ -692,7 +692,8 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     | (_, Template::InfiniteCompare | Template::StoredFunction, 0)
                     | (
                         _,
-                        Template::Multiplicity
+                        Template::ModuleOverrides
+                        | Template::Multiplicity
                         | Template::TlcgetKey
                         | Template::SetQuantifier
                         | Template::Subseq,
@@ -1129,8 +1130,6 @@ fn with_report(dir: &Path, code: i32) -> Oracles {
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    // it stands in for the reference too, which the rustc checks run
-    oracles.warpspec.reference = script.clone();
     oracles.warpspec.bin = WarpspecBin::resolve(&script).unwrap();
     oracles
 }

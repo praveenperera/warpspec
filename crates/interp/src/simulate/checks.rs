@@ -1,18 +1,24 @@
 //! The checks of a simulated state or step in TLC's simulator order, and the verdict and trace
 //! of the one that failed
 
+use std::iter;
+
 use serde_json::json;
 
+use super::WalkTrace;
 use crate::action::Label;
 use crate::check::{
-    Breach, CheckError, InvariantErrorAt, NextCause, PropertyKind, Pruner, Replay, Trace, Verdict,
+    Breach, CheckError, InvariantErrorAt, NextCause, Permutations, PropertyKind, Pruner, Replay,
+    Trace, Verdict,
 };
 use crate::constraints::Asked;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
+use crate::fingerprint::{normalize, state_error};
+use crate::list::List;
 use crate::render::show_state;
 use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks};
-use crate::value::Value;
+use crate::value::{self, Value};
 use warpspec_abi::check_order::{InitChecks, KeepCallStack, SuccChecks};
 
 pub(super) enum SimBreach {
@@ -143,7 +149,7 @@ pub(super) fn step_failure(
     act: &crate::action::Act,
     fail: SimFail,
     path: &[(Vec<Value>, Option<Label>)],
-) -> R<(Verdict, Trace)> {
+) -> R<(Verdict, WalkTrace)> {
     Ok(match fail {
         SimFail::Constraint(by, f) => {
             let cause = match f {
@@ -233,6 +239,106 @@ pub(super) fn step_failure(
     })
 }
 
+/// The error TLC raises building the trace from the last state of `path` to its successor `next`,
+/// which replaces the failure of `next`. `SimulationWorker.getTrace` drops stuttering steps, so it
+/// compares each state with the one before it, and two values of different kinds do not compare.
+/// Where an earlier step raises too, TLC raises again as it reports the first error, its worker
+/// ends and TLC waits for it without end, so the failure of `next` stays
+pub(super) fn untraceable_step(
+    m: &Machine<'_>,
+    path: &[(Vec<Value>, Option<Label>)],
+    next: &[Value],
+) -> R<Option<Fault>> {
+    let states = || path.iter().map(|(state, _)| state.as_slice());
+    let Some(last) = states().last() else {
+        return Ok(None);
+    };
+    let last = compare_step(m, last, next)?;
+    if matches!(last, Compared::Settled) {
+        return Ok(None);
+    }
+    let mut unsettled = false;
+    for (before, after) in states().zip(states().skip(1)) {
+        match compare_step(m, before, after)? {
+            Compared::Settled => {}
+            Compared::Unsettled => unsettled = true,
+            Compared::Raised(_) => return Ok(None),
+        }
+    }
+    match last {
+        Compared::Raised(f) if !unsettled => Ok(Some(f)),
+        Compared::Settled | Compared::Raised(_) | Compared::Unsettled => Err(Fault::unsupported(
+            "the trace of a simulated failure past a step that changes one variable to another \
+             kind of value and another variable too, which TLC prints or fails on by SANY's \
+             internal variable order",
+        )),
+    }
+}
+
+/// What TLC finds comparing the two states of a step
+enum Compared {
+    /// Whether they are equal
+    Settled,
+    /// Two values that do not compare, with every other variable equal
+    Raised(Fault),
+    /// Two values that do not compare beside two that differ. The first of them in SANY's
+    /// `Hashtable` order of the variables ends the comparison
+    Unsettled,
+}
+
+fn compare_step(m: &Machine<'_>, before: &[Value], after: &[Value]) -> R<Compared> {
+    let (mut raised, mut differs) = (None, false);
+    for (after, before) in after.iter().zip(before) {
+        match value::eq(after, before, m.budget()) {
+            Ok(equal) => differs |= !equal,
+            Err(f) if f.is_tlc_error() => raised = raised.or(Some(f)),
+            Err(f) => return Err(f),
+        }
+    }
+    Ok(match raised {
+        None => Compared::Settled,
+        Some(_) if differs => Compared::Unsettled,
+        Some(f) => Compared::Raised(f),
+    })
+}
+
+/// The first error TLC raises fingerprinting the states of a finished behavior, which its
+/// liveness check does to each
+pub(super) fn unlisted_state(
+    m: &Machine<'_>,
+    path: &[(Vec<Value>, Option<Label>)],
+) -> R<Option<Fault>> {
+    for (k, (state, _)) in path.iter().enumerate() {
+        let state = List::from(state.as_slice());
+        let met = state_error(m, m.prog, &Permutations::default(), &state, k as u64 + 1)?;
+        if met.is_some() {
+            return Ok(met);
+        }
+    }
+    Ok(None)
+}
+
+/// The verdict and trace where TLC raised `f` outside any check, which its worker reports with
+/// the behavior `path` it had walked
+pub(super) fn untraceable_failure(
+    m: &Machine<'_>,
+    action: Option<&str>,
+    f: Fault,
+    path: &[(Vec<Value>, Option<Label>)],
+) -> R<(Verdict, WalkTrace)> {
+    let heading = format!("Error: {}", f.message());
+    let (message, cause) = CheckError::generation(f, false, false)?;
+    let verdict = Verdict::NextError {
+        action: action.map(str::to_owned),
+        message,
+        cause,
+        keep_call_stack: KeepCallStack::Kept,
+        then_deadlocked: false,
+    };
+    let trace = render_sim_trace(m, path, "next evaluation", action, &heading)?;
+    Ok((verdict, trace))
+}
+
 /// The verdict and trace of a `[][A]_v` conjunct `name` whose evaluation raised `message`
 /// on the last step of `path`
 fn action_property_error(
@@ -241,7 +347,7 @@ fn action_property_error(
     name: String,
     message: CheckError,
     assert: bool,
-) -> R<(Verdict, Trace)> {
+) -> R<(Verdict, WalkTrace)> {
     let trace = render_sim_trace(
         m,
         path,
@@ -365,13 +471,27 @@ fn check_action_props<'a>(
     Ok(None)
 }
 
+/// Sorts the fields of every record and function in `st`, as the breadth-first search's trace
+/// shows them. TLC's simulator normalizes its initial states and, comparing each state with the
+/// one before it, the variables it reads until two differ. Where it stops, a value nested in a
+/// later variable keeps the order it was built in, which this does not follow. An ALIAS can
+/// read that order, so its states keep theirs
+fn sort_fields(m: &Machine<'_>, st: &[Value]) -> R<()> {
+    st.iter()
+        .try_for_each(|v| match normalize(iter::once(v), m.budget()) {
+            // the value prints as it was built
+            Err(f) if f.is_tlc_error() => Ok(()),
+            sorted => sorted,
+        })
+}
+
 pub(super) fn render_sim_trace(
     m: &Machine<'_>,
     path: &[(Vec<Value>, Option<Label>)],
     kind: &str,
     name: Option<&str>,
     heading: &str,
-) -> R<Trace> {
+) -> R<WalkTrace> {
     let mut text = String::from(heading);
     text.push('\n');
     // TLC prints a lone initial state that fails a check as that state alone, but traces a
@@ -381,13 +501,19 @@ pub(super) fn render_sim_trace(
         text.push_str("Error: The behavior up to this point is:\n");
     }
     let mut steps = Vec::with_capacity(path.len());
+    let mut row_ends = Vec::with_capacity(path.len() + 1);
+    row_ends.push(text.trim_end().len());
     for (i, (st, label)) in path.iter().enumerate() {
         let action = label.as_ref().map_or("Initial predicate", |l| &*l.name);
         if behavior {
             text.push_str(&format!("State {}: <{action}>\n", i + 1));
         }
+        if behavior && m.prog.plan.alias.is_none() {
+            sort_fields(m, st)?;
+        }
         let (shown, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
         text.push_str(&shown);
+        row_ends.push(text.trim_end().len());
         text.push_str("\n\n");
         let mut step = json!({
             "action": action,
@@ -400,12 +526,14 @@ pub(super) fn render_sim_trace(
         }
         steps.push(step);
     }
-    Ok(Trace {
+    let trace = Trace {
         recovery: None,
+        held_unshown: None,
         text: text.trim_end().to_string(),
         json: json!({
             "trace": steps,
             "violation": {"kind": kind, "name": name},
         }),
-    })
+    };
+    Ok(WalkTrace { trace, row_ends })
 }

@@ -3,13 +3,9 @@
 //! A [`Policy`] joins the CPU engine asked for with what the options admit. Once an attempt
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
-use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Path, TrapStage, tier0};
-use crate::{
-    engine, progress, report,
-    request::Cpu,
-    trap::{Places, UnknownSite},
-};
-use report::{Completion, Decline, EncodingCause, Fallback, FallbackKind};
+use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
+use crate::{progress, report, request::Cpu, runner::storage::Storage};
+use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
 use warpspec_abi::{TrapClass, TrapReason};
 use warpspec_gen::pipeline::{DeclineReason, lower::LowerError, types::GenerationLimit};
@@ -57,19 +53,19 @@ impl Fallback {
     }
 
     pub(super) fn into_forced(self) -> Outcome {
-        let Self { kind, why, misfit } = self;
+        let Self { kind, why } = self;
         match kind {
             FallbackKind::Routed(_) | FallbackKind::Declined(_) => Ok(Completion::declined(why)),
             FallbackKind::Unsupported => Err(Stop::Unsupported(why)),
             FallbackKind::Unsettled => Err(Stop::MaybeEval(why)),
             FallbackKind::Encoding(_) => Ok(Completion::RunnerEncoding {
                 message: why,
-                cause: misfit.map_or(EncodingCause::Unnamed, EncodingCause::Misfit),
+                reason: None,
             }),
             FallbackKind::Trapped(reason, _) => match reason.class() {
                 TrapClass::Encoding => Ok(Completion::RunnerEncoding {
                     message: why,
-                    cause: EncodingCause::Trap(reason),
+                    reason: Some(reason),
                 }),
                 TrapClass::Unsupported => Err(Stop::Unsupported(why)),
                 TrapClass::Unsettled => Err(Stop::MaybeEval(why)),
@@ -106,7 +102,10 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         Stop::Startup { .. }
         | Stop::Limit(_)
         | Stop::MaybeEval(_)
+        | Stop::NoBehavior
+        | Stop::UncountedPossible(_)
         | Stop::Fault(_)
+        | Stop::Output(_)
         | Stop::InvariantLevel { .. }
         | Stop::Tautology
         | Stop::Spec(_)
@@ -128,8 +127,8 @@ pub(super) enum Policy {
     PreferJit(MayInterpret),
     /// The JIT, whose place the interpreter would take if an option did not bar it
     CompiledOnly(NeedsCompiled),
-    /// The JIT or no answer
-    Require,
+    /// This engine or no answer
+    Require(Engine),
 }
 
 /// Who answers a check whose compiled attempt gave no answer
@@ -153,7 +152,7 @@ pub(super) enum AfterDecline {
 }
 
 impl Policy {
-    /// What `cpu` asks of the compiled engine under options that leave `interpreter`, none
+    /// What `cpu` asks of the compiled engines under options that leave `interpreter`, none
     /// where the interpreter alone searches. When `forbid_fallback` is true (cross-engine
     /// comparison mode), `Cpu::Auto` requires the compiled JIT directly so a compiled decline or
     /// failure is never silently masked by interpreter takeover
@@ -164,12 +163,20 @@ impl Policy {
     ) -> Option<Self> {
         match cpu {
             Cpu::Interp => None,
-            Cpu::Auto if forbid_fallback => Some(Self::Require),
+            Cpu::Auto if forbid_fallback => Some(Self::Require(Engine::Jit)),
             Cpu::Auto => Some(match interpreter {
                 Ok(may) => Self::PreferJit(may),
                 Err(barred) => Self::CompiledOnly(barred),
             }),
-            Cpu::Jit => Some(Self::Require),
+            Cpu::Jit => Some(Self::Require(Engine::Jit)),
+            Cpu::Rustc => Some(Self::Require(Engine::Rustc)),
+        }
+    }
+
+    pub(super) fn engine(self) -> Engine {
+        match self {
+            Self::PreferJit(_) | Self::CompiledOnly(_) => Engine::Jit,
+            Self::Require(engine) => engine,
         }
     }
 
@@ -178,7 +185,7 @@ impl Policy {
     pub(super) fn may_interpret(self) -> Option<MayInterpret> {
         match self {
             Self::PreferJit(may) => Some(may),
-            Self::CompiledOnly(_) | Self::Require => None,
+            Self::CompiledOnly(_) | Self::Require(_) => None,
         }
     }
 
@@ -200,7 +207,7 @@ impl Policy {
                 | FallbackKind::Budget
                 | FallbackKind::Limit => fallback.into_forced(),
             }),
-            Self::Require => FallbackDecision::Stop(fallback.into_forced()),
+            Self::Require(_) => FallbackDecision::Stop(fallback.into_forced()),
         }
     }
 
@@ -222,7 +229,7 @@ impl Policy {
                 // Init itself fails, so nothing is left for the compiler to have answered
                 Self::PreferJit(may) => return AfterDecline::FallBack(may, None),
                 Self::CompiledOnly(barred) => Some(barred.why().into()),
-                Self::Require => Some(fallback.why.clone()),
+                Self::Require(_) => Some(fallback.why.clone()),
             },
             DeclineReason::UnsupportedEffect { .. } | DeclineReason::UnsupportedFeature { .. } => {
                 reads_registers.then(|| fallback.why.clone())
@@ -232,19 +239,19 @@ impl Policy {
             }
             DeclineReason::ResourceLimit { stop, .. } => match self {
                 Self::PreferJit(_) => None,
-                Self::CompiledOnly(_) | Self::Require => {
+                Self::CompiledOnly(_) | Self::Require(_) => {
                     return AfterDecline::Stop(Err(Stop::Limit(stop.to_string())));
                 }
             },
             DeclineReason::Budget { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         };
@@ -272,12 +279,12 @@ impl Policy {
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         }
@@ -324,16 +331,14 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 }
 
 pub(super) fn claim_decline(
+    engine: Engine,
     reason: &ClaimStop,
-    places: Places<'_>,
+    storage: &Storage,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
-    let place = |trap: Option<TrapReason>, stage: Option<TrapStage>| {
-        trap.map_or_else(String::new, |r| places.trap(r, stage).place().to_string())
-    };
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
+        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit, storage)),
         ClaimStop::Refusal {
             reason,
             trap,
@@ -342,12 +347,7 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsupported, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            format!(
-                "the {} runner stopped: {}{}",
-                engine::RUNNER,
-                reason.as_str(),
-                place(*trap, *stage)
-            ),
+            format!("the {} runner stopped: {}", engine.name(), reason.as_str()),
         ),
         ClaimStop::Unsettled {
             reason,
@@ -357,40 +357,21 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsettled, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            format!("{}{}", reason.as_str(), place(*trap, *stage)),
+            reason.as_str().into(),
         ),
         ClaimStop::Fork { .. } => (
             FallbackKind::Encoding(Some(TrapStage::Next)),
             "Successor multiplicity exceeds the compiled encoding".into(),
         ),
-        ClaimStop::Encoding {
-            site,
-            reason: None,
-            stage,
-        } => {
-            let misfit = places.misfit(*site).map_err(|UnknownSite(number)| {
-                Stop::Fault(format!(
-                    "compiler defect: the {} runner stopped on value {number}, which its model does not have",
-                    engine::RUNNER
-                ))
-            })?;
-            let why = format!(
-                "a value left the {} runner's encoding{misfit}",
-                engine::RUNNER
-            );
-            return Ok(Fallback::misfit(*stage, why, misfit.known().cloned()));
-        }
-        ClaimStop::Encoding {
-            reason: Some(trap),
-            stage,
-            ..
-        } => (
-            FallbackKind::encoding(Some(*trap), *stage),
-            format!(
-                "a value left the {} runner's encoding ({})",
-                engine::RUNNER,
-                places.trap(*trap, *stage)
-            ),
+        ClaimStop::Encoding { reason, stage, .. } => (
+            FallbackKind::encoding(*reason, *stage),
+            match reason {
+                Some(trap) => format!(
+                    "a value left the {} runner's encoding ({trap})",
+                    engine.name()
+                ),
+                None => format!("a value left the {} runner's encoding", engine.name()),
+            },
         ),
     };
     Ok(Fallback::new(kind, why))

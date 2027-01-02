@@ -143,7 +143,7 @@ impl<'a> Budget<'a> {
     }
 
     /// Track insertion order changes in the current evaluation
-    pub(crate) fn with_order_log(mut self, log: &'a OrderLog) -> Self {
+    pub fn with_order_log(mut self, log: &'a OrderLog) -> Self {
         self.order_log = Some(log);
         self
     }
@@ -496,6 +496,14 @@ impl<'a> Budget<'a> {
         self
     }
 
+    /// This budget counting sizes as TLC's 32-bit integers do
+    pub(super) fn tlc_sizes(self) -> Self {
+        Budget {
+            integers: warpspec_sema::IntegerPolicy::Tlc32,
+            ..self
+        }
+    }
+
     #[inline]
     pub fn check_set_size(&self, n: u64) -> R<()> {
         // a growing ValueVec holds max(10, max_set_size) before failing with (>max_set_size)
@@ -507,10 +515,7 @@ impl<'a> Budget<'a> {
                     self.max_set_size
                 )));
             }
-            return Err(Fault::eval(format!(
-                "Attempted to construct a set with too many elements (>{}).",
-                self.max_set_size
-            )));
+            return Err(Fault::too_many_elements(self.max_set_size));
         }
         Ok(())
     }

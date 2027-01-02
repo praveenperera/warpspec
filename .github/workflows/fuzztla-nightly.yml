@@ -118,13 +118,13 @@ jobs:
 
       - name: Build warpspec, xtask and the TLC-backed fuzz tests
         run: |
-          cargo build --locked --release -p warpspec -p warpspec-reference
+          cargo build --locked --release -p warpspec
           cargo build --locked --release --manifest-path xtask/Cargo.toml
           fuzz_diff=$(cargo test --locked --profile ci-test --manifest-path xtask/Cargo.toml \
             --test fuzz_diff --no-run --message-format=json-render-diagnostics |
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "fuzz_diff") | .executable')
           cp "$fuzz_diff" "$RUNNER_TEMP/tools/fuzz_diff"
-          cp target/release/warpspec target/release/warpspec-reference xtask/target/release/xtask "$RUNNER_TEMP/tools/"
+          cp target/release/warpspec xtask/target/release/xtask "$RUNNER_TEMP/tools/"
 
       - name: Split the random campaign into index ranges
         id: plan

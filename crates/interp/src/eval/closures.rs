@@ -347,7 +347,7 @@ impl Reachable<'_> {
     /// Whether `xs` holds entries not walked yet. Empty entries are shared by every empty
     /// value and hold nothing to walk
     fn first_items<T>(&mut self, xs: &Items<T>) -> R<bool> {
-        Ok(!xs.is_empty() && self.first_visit(xs.as_ptr())?)
+        Ok(!xs.is_empty() && self.first_visit(xs.stored().as_ptr())?)
     }
 
     fn value(&mut self, v: &Value) -> R<()> {
@@ -355,25 +355,26 @@ impl Reachable<'_> {
         self.walked += 1;
         match v {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+            Value::Misread(m) => self.values(m.both()),
             Value::LazyFun(id) => {
                 self.mark(Handle::Function(*id));
                 Ok(())
             }
             Value::Seq(xs, _) | Value::Set(xs) => {
                 if self.first_items(xs)? {
-                    self.values(xs.iter())?;
+                    self.values(xs.stored().iter())?;
                 }
                 Ok(())
             }
             Value::Rec(fs, _) => {
                 if self.first_items(fs)? {
-                    self.values(fs.iter().map(|(_, v)| v))?;
+                    self.values(fs.stored().iter().map(|(_, v)| v))?;
                 }
                 Ok(())
             }
             Value::Fun(kv, _) => {
                 if self.first_items(kv)? {
-                    for (k, v) in kv.iter() {
+                    for (k, v) in kv.stored() {
                         self.value(k)?;
                         self.value(v)?;
                     }
@@ -1051,6 +1052,7 @@ mod tests {
                 env: captured.clone(),
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
                 excepts: Vec::new(),
+                keeps: false,
             }))?;
             m.alloc_lazy_filter(LazyFilterEntry {
                 bind: &bind,

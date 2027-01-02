@@ -3,7 +3,6 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
 use warpspec_gpu::abi::{ERR_TABLE_FULL, inv_code};
 use warpspec_gpu::bfs::{
     BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, PlainOutcome, SymCommitResult,
@@ -15,7 +14,7 @@ use warpspec_ptx::abi::{CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL
 
 use crate::driver::Buffer;
 use crate::search::kernels::{Commit, Gpu, Level, Ranked, SymTable, Visited};
-use crate::search::{Options, R, Searched, drv_err};
+use crate::search::{Options, R, drv_err};
 use crate::{Model, ModelMeta};
 
 /// Staging buffers allocated only when `meta.needs_ordered_representatives()` is true for
@@ -357,27 +356,4 @@ pub(super) fn plain(
     };
     let out = run_plain(&CudaBfs(gpu, visited), model.meta(), &cfg, t_setup)?;
     Ok((out, dense))
-}
-
-pub(super) fn summarize(
-    out: PlainOutcome,
-    dense: Option<warpspec_gpu::dense::DenseKey>,
-) -> Searched {
-    let mut extra = json!({
-        "slots": out.slots,
-        "dense": dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
-        "frontier": out.frontier,
-        "table_grows": out.table_grows,
-        "frontier_grows": out.frontier_grows,
-        "frontier_restarts": out.frontier_restarts,
-    });
-    extra["levels"] = json!(out.per_level);
-    Searched {
-        totals: out.totals,
-        stop: out.stop,
-        device: out.device,
-        setup_s: out.setup_s,
-        seconds: out.seconds,
-        extra,
-    }
 }

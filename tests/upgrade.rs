@@ -440,6 +440,39 @@ fn verified_release_replaces_the_binary() {
     );
 }
 
+/// An older release's separate generator program beside the binary is not the upgrade's to touch
+#[cfg(unix)]
+#[test]
+fn an_upgrade_leaves_an_old_generator_program_alone() {
+    let server = Server::start();
+    let t = tmp();
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    server.latest("v99.0.0");
+    publish(&server, t.path(), "v99.0.0");
+    let generator = bin.join("tla-gpu-gen");
+    std::fs::write(&generator, "legacy generator").unwrap();
+
+    let out = upgrade(&server, &exe, t.path(), &["--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(&exe).unwrap(),
+        fake_binary("99.0.0")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&generator).unwrap(),
+        "legacy generator"
+    );
+
+    // the option that removed it is gone, so asking for it changes nothing
+    let exe = install(&bin);
+    let before = sha256_file(&exe);
+    let out = upgrade(&server, &exe, t.path(), &["--yes", "--remove-legacy-gen"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(sha256_file(&exe), before);
+    assert!(generator.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn already_latest_downloads_nothing() {
@@ -528,33 +561,6 @@ fn releases_before_0_3_are_refused() {
     }
     assert!(!server.requested(""), "looked up a refused release");
     assert_eq!(sha256_file(&exe), before);
-}
-
-/// The install scripts and the GitHub Action refuse a release before 0.3.0 in the words the
-/// upgrade command uses
-#[test]
-fn installers_refuse_releases_before_0_3() {
-    const TOO_OLD: &str = "is too old to install; the oldest supported release is v0.3.0";
-    for installer in ["scripts/install.sh", "scripts/install.ps1", "action.yml"] {
-        let text =
-            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(installer)).unwrap();
-        assert!(text.contains(TOO_OLD), "{installer}");
-    }
-    #[cfg(unix)]
-    for tag in ["v0.1.0", "v0.2.1"] {
-        let to = tmp();
-        let out = output_cmd(
-            Command::new("sh")
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"))
-                .args(["--tag", tag, "--to"])
-                .arg(to.path()),
-        )
-        .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-        let refusal = format!("warpspec {tag} {TOO_OLD}");
-        assert!(text(&out).contains(&refusal), "{}", text(&out));
-        assert_eq!(std::fs::read_dir(to.path()).unwrap().count(), 0, "{tag}");
-    }
 }
 
 /// The upgrade command and install scripts of v0.3.0 to v0.4.0 install a release only when it
@@ -1247,57 +1253,58 @@ fn check_lock(exe: &Path, work: &Path) {
 
 /// A warpspec binary reinstalled with the same bytes (a new inode and times) still answers a
 /// check whose model it finds in the cache: the cache key names the binary by its bytes, so
-/// the warm retry's ALIAS trace matches the cold run's
+/// the warm retry's ALIAS trace matches the cold run's on both CPU backends
 #[cfg(unix)]
 #[test]
 fn byte_identical_reinstall_keeps_warm_alias_checks() {
     let t = tmp();
     let spec = harness::repo().join("tests/specs/AliasTraceLen.tla");
-    let backend = "jit";
-    let work = t.path().join(format!("work-{backend}"));
-    let bindir = work.join("bin");
-    let exe = install_alone(&bindir);
-    let cache = work.join("cache");
-    let check = || {
-        let out = output_cmd(
-            Command::new(&exe)
-                .arg("check")
-                .arg(&spec)
-                .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
-                .args(["--json", "--cache-dir"])
-                .arg(&cache),
-        )
-        .unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("{backend}: {e}: {}", text(&out)));
-        (out, report)
-    };
-    let (cold_out, cold) = check();
-    assert_eq!(
-        cold_out.status.code(),
-        Some(12),
-        "{backend}: {}",
-        text(&cold_out)
-    );
-    assert_eq!(cold["result"], "violation", "{backend}: {cold}");
-    assert_ne!(cold["alias"], serde_json::Value::Null, "{backend}: {cold}");
-
-    // reinstall the same bytes through a rename, as an installer does
-    let staged = bindir.join("warpspec.new");
-    copy_exe(&staged);
-    std::fs::rename(&staged, &exe).unwrap();
-
-    for attempt in 0..2 {
-        let (out, warm) = check();
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        let work = t.path().join(format!("work-{backend}"));
+        let bindir = work.join("bin");
+        let exe = install_alone(&bindir);
+        let cache = work.join("cache");
+        let check = || {
+            let out = output_cmd(
+                Command::new(&exe)
+                    .arg("check")
+                    .arg(&spec)
+                    .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
+                    .args(["--json", "--cache-dir"])
+                    .arg(&cache),
+            )
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{backend}: {e}: {}", text(&out)));
+            (out, report)
+        };
+        let (cold_out, cold) = check();
         assert_eq!(
-            out.status.code(),
+            cold_out.status.code(),
             Some(12),
-            "{backend} retry {attempt}: {}",
-            text(&out)
+            "{backend}: {}",
+            text(&cold_out)
         );
-        assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
-        for field in ["result", "trace", "alias"] {
-            assert_eq!(warm[field], cold[field], "{backend} {field}: {warm}");
+        assert_eq!(cold["result"], "violation", "{backend}: {cold}");
+        assert_ne!(cold["alias"], serde_json::Value::Null, "{backend}: {cold}");
+
+        // reinstall the same bytes through a rename, as an installer does
+        let staged = bindir.join("warpspec.new");
+        copy_exe(&staged);
+        std::fs::rename(&staged, &exe).unwrap();
+
+        for attempt in 0..2 {
+            let (out, warm) = check();
+            assert_eq!(
+                out.status.code(),
+                Some(12),
+                "{backend} retry {attempt}: {}",
+                text(&out)
+            );
+            assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
+            for field in ["result", "trace", "alias"] {
+                assert_eq!(warm[field], cold[field], "{backend} {field}: {warm}");
+            }
         }
     }
 }

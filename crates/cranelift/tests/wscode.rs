@@ -238,10 +238,9 @@ fn matching_preserves_expression_sharing_across_parses() {
             .enumerate()
             .map(|(i, id)| FaultSite {
                 id: i as u32,
-                fault: FaultKind::EvalError,
+                fault: FaultKind::EncodingLimit,
                 label: format!("check {i}"),
                 expr: NonZeroU64::new(id),
-                misfit: None,
             })
             .collect();
         warpspec_lir::verify(m.finish().unwrap()).unwrap()

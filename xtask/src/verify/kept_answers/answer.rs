@@ -103,6 +103,23 @@ pub(super) enum Failure {
     },
 }
 
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invariant(name) => write!(f, "invariant {name}"),
+            Self::Properties(names) if names.is_empty() => f.write_str("a property"),
+            Self::Properties(names) => write!(f, "properties {}", names.join(", ")),
+            Self::Deadlock => f.write_str("deadlock"),
+            Self::Postcondition(name) => write!(f, "postcondition {name}"),
+            Self::Possible(name) => write!(f, "possible {name}"),
+            Self::Error { invariant: None } => f.write_str("error"),
+            Self::Error {
+                invariant: Some(name),
+            } => write!(f, "error in invariant {name}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Register {
@@ -116,6 +133,16 @@ pub(super) struct Register {
 pub(super) struct Verdict {
     pub exit: VerdictExit,
     pub failure: Option<Failure>,
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exit {}", self.exit.0)?;
+        match &self.failure {
+            Some(failure) => write!(f, ", {failure}"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Verdict {
@@ -245,6 +272,23 @@ impl fmt::Display for Limit {
             Self::Time => "time",
             Self::Memory => "memory",
         })
+    }
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.verdict().fmt(f)?;
+        match &self.counts {
+            Some(Counts {
+                generated,
+                distinct,
+                depth,
+            }) => write!(
+                f,
+                ", {generated} generated, {distinct} distinct, depth {depth}"
+            ),
+            None => Ok(()),
+        }
     }
 }
 

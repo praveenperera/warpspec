@@ -9,17 +9,17 @@
 //! - a defect of the compiler is [`LowerError::Internal`].
 //!
 //! [`Admission`] is the one place a fact is proven, guarded by a run-time check or declined.
-//! A decline covers one path or the whole check, which [`DeclineReason::scope`] decides for
-//! every reason ([`DeclineScope`]): `Spec::closed` turns the first into a trap where a run takes
-//! the path only under a condition, and nothing but the specializer's retry on another unroll
-//! limit recovers from the second
+//! A decline covers one path or the whole check ([`Scope`]): `Spec::closed` turns the first
+//! into a trap where a run takes the path only under a condition, and nothing but the
+//! specializer's retry on another unroll limit recovers from the second
 
 use std::fmt;
 
-use warpspec_abi::check_order::MergedTwice;
+use warpspec_abi::MAX_WORDS;
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_sema::startup::Definition;
 use warpspec_value::canon::AdmissionError;
 use warpspec_value::error::ResourceStop;
 
@@ -56,8 +56,6 @@ pub enum DeclineReason {
     InitialEvaluation,
     /// A mathematical integer exceeds the canonical representation
     IntegerWidth,
-    /// A state check needs an arithmetic diagnostic absent from the invariant code
-    StateArithmetic,
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
     /// caching (Class C)
     IdentitySensitive {
@@ -72,11 +70,16 @@ pub enum DeclineReason {
     /// compiled runtime
     UnsupportedEffect { op: Option<OpId>, why: String },
     /// A recursive operator cycle cannot be compiled cleanly within static or loop bounds
-    UnboundedRecursion { scc: Vec<OpId>, why: String },
+    UnboundedRecursion {
+        operator: Option<Definition>,
+        why: String,
+    },
     /// The device cannot resolve a handle held by this state variable or temporary
     InternedHandle { variable: Option<(VarId, String)> },
     /// State or field encoding exceeds checked bit-width or word limits
     LayoutLimit { var: Option<VarId>, why: String },
+    /// The packed state takes more words than a search holds
+    StateWidth { words: u64 },
     /// A limit of the engine, not of TLC, stopped evaluation at compile time, such as a value
     /// larger than the canonical store builds: the stop's own cause, never a TLC error
     ResourceLimit {
@@ -94,7 +97,7 @@ pub enum DeclineReason {
     UnsupportedFeature { rule: DeclineRule, why: String },
     /// A GPU's liveness pass cannot make the temporal checks of a module the CPU searches run
     DeviceLiveness(ChecksRefusal),
-    /// A temporal PROPERTY no graph answers ([`MergedTwice`]), which no compiled search checks,
+    /// A temporal PROPERTY under both a VIEW and a SYMMETRY, which no compiled search checks,
     /// so a verdict without it could differ from TLC's. The name is the PROPERTY as TLC
     /// reports it
     UncompiledTemporal { name: String },
@@ -110,13 +113,13 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-            | Self::StateArithmetic
             | Self::IdentitySensitive { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::ResourceLimit { .. }
             | Self::UnboundedSet { .. }
             | Self::DeviceLiveness(_)
@@ -134,12 +137,12 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-            | Self::StateArithmetic
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::UnsupportedFeature { .. }
             | Self::DeviceLiveness(_)
             | Self::UncompiledTemporal { .. } => None,
@@ -169,9 +172,6 @@ impl fmt::Display for DeclineReason {
                 write!(f, "{what}: {size} exceeds the limit of {}", limit.ceiling())
             }
             Self::InitialEvaluation => f.write_str("Init fails before the first state"),
-            Self::StateArithmetic => {
-                f.write_str("an arithmetic fault in a state check needs interpreter evidence")
-            }
             Self::IntegerWidth => {
                 f.write_str("integer outside the compiled signed 32-bit representation")
             }
@@ -180,7 +180,14 @@ impl fmt::Display for DeclineReason {
                 write!(f, "startup {slot} is not canonical: {err}")
             }
             Self::UnsupportedEffect { why, .. } => write!(f, "unsupported effect: {why}"),
-            Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
+            Self::UnboundedRecursion {
+                operator: Some(operator),
+                why,
+            } => write!(f, "unbounded recursion in {operator}: {why}"),
+            Self::UnboundedRecursion {
+                operator: None,
+                why,
+            } => write!(f, "unbounded recursion: {why}"),
             Self::InternedHandle { variable } => match variable {
                 Some((_, name)) => write!(
                     f,
@@ -189,6 +196,10 @@ impl fmt::Display for DeclineReason {
                 None => f.write_str("a temporary needs the CPU's interned-value arena"),
             },
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
+            Self::StateWidth { words } => write!(
+                f,
+                "layout limit: a state of {words} words, past the {MAX_WORDS} a search holds"
+            ),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnboundedSet {
                 entries: Some(n),
@@ -208,7 +219,7 @@ impl fmt::Display for DeclineReason {
             Self::DeviceLiveness(refusal) => write!(f, "{refusal}"),
             Self::UncompiledTemporal { name } => write!(
                 f,
-                "the compiled search does not check the temporal property {name}: {MergedTwice}"
+                "the compiled search does not check the temporal property {name} under both a VIEW and a SYMMETRY"
             ),
         }
     }
@@ -244,40 +255,28 @@ impl From<DeclineReason> for LowerError {
 }
 
 impl DeclineReason {
-    /// What a decline for `self` leaves without an answer, wherever the compiler meets it
-    pub fn scope(&self) -> DeclineScope {
-        match self {
-            DeclineReason::IdentitySensitive { .. } => DeclineScope::Path(TrapReason::SetOrder),
-            DeclineReason::UnboundedSet { .. } => DeclineScope::Path(TrapReason::SetCharge),
-            DeclineReason::UnsupportedFeature { .. } => DeclineScope::Path(TrapReason::Unsupported),
+    /// The reason a path the compiler declines for `self` stops a run that takes it, none
+    /// for a decline that is about the whole check
+    pub fn trap_reason(&self) -> Option<TrapReason> {
+        Some(match self {
+            DeclineReason::IdentitySensitive { .. } => TrapReason::SetOrder,
+            DeclineReason::UnboundedSet { .. } => TrapReason::SetCharge,
+            DeclineReason::UnsupportedFeature { .. } => TrapReason::Unsupported,
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
-            | DeclineReason::IntegerWidth => DeclineScope::Path(TrapReason::Capacity),
-            DeclineReason::UnboundedRecursion { .. } => {
-                DeclineScope::Path(TrapReason::RecursionDepth)
-            }
+            | DeclineReason::StateWidth { .. }
+            | DeclineReason::IntegerWidth => TrapReason::Capacity,
+            DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
-            | DeclineReason::StateArithmetic
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::DeviceLiveness(_)
-            | DeclineReason::UncompiledTemporal { .. } => DeclineScope::WholeCheck,
-        }
+            | DeclineReason::UncompiledTemporal { .. } => return None,
+        })
     }
-}
-
-/// How much of a check a [`DeclineReason`] stops the compiler from answering
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeclineScope {
-    /// No model is compiled, so the check declines before any search
-    WholeCheck,
-    /// Where runs take the path only under a condition, the model still compiles: a trap for
-    /// this reason stands for the path, and a run that reaches it stops without an answer.
-    /// A path every run takes declines the check
-    Path(TrapReason),
 }
 
 /// What a [`Decline`] leaves without an answer
@@ -381,11 +380,11 @@ impl Decline {
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::DeviceLiveness(_)
@@ -411,9 +410,9 @@ impl Decline {
 
 impl From<DeclineReason> for Decline {
     fn from(reason: DeclineReason) -> Self {
-        match reason.scope() {
-            DeclineScope::Path(trap) => Self::path(trap, reason),
-            DeclineScope::WholeCheck => Self::check(reason),
+        match reason.trap_reason() {
+            Some(trap) => Self::path(trap, reason),
+            None => Self::check(reason),
         }
     }
 }
@@ -556,49 +555,6 @@ mod tests {
                     expr: at
                 }
             );
-        }
-    }
-
-    /// Only a reason about a path lets a model compile with a trap in its place
-    #[test]
-    fn a_reason_decides_between_a_trap_and_a_whole_decline() {
-        let why = || String::from("why");
-        for (reason, scope) in [
-            (
-                DeclineReason::UnsupportedFeature {
-                    rule: DeclineRule::UnsupportedSyntax,
-                    why: why(),
-                },
-                DeclineScope::Path(TrapReason::Unsupported),
-            ),
-            (
-                DeclineReason::UnboundedSet {
-                    expr: None,
-                    entries: None,
-                    limit: 10,
-                },
-                DeclineScope::Path(TrapReason::SetCharge),
-            ),
-            (
-                DeclineReason::IntegerWidth,
-                DeclineScope::Path(TrapReason::Capacity),
-            ),
-            (DeclineReason::StateArithmetic, DeclineScope::WholeCheck),
-            (
-                DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: why(),
-                },
-                DeclineScope::WholeCheck,
-            ),
-        ] {
-            assert_eq!(reason.scope(), scope, "{reason}");
-            let trap = Decline::from(reason).into_trap().ok().map(|t| t.reason);
-            let expected = match scope {
-                DeclineScope::WholeCheck => None,
-                DeclineScope::Path(trap) => Some(trap),
-            };
-            assert_eq!(trap, expected);
         }
     }
 

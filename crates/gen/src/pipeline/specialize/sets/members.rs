@@ -272,7 +272,7 @@ impl<'a> Spec<'a> {
         } else {
             x
         };
-        if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Opaque(_)) {
+        if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Opaque) {
             return self.member_inner(x, s, x_kind, st, id);
         }
         if matches!(x, CoreVal::Dynamic(_, Sort::Dynamic))
@@ -346,10 +346,11 @@ impl<'a> Spec<'a> {
                 }
                 self.contains(x, set.clone(), id)
             }
-            SetVal::Opaque(_) => mixed(
+            SetVal::Opaque => mixed(
                 id,
                 "membership in a set whose lazy TLC form the syntax does not tell".into(),
             ),
+            SetVal::Unsettled(set) => self.unsettled(|s| s.member(x, set, x_kind, st, id)),
             SetVal::Doubtful(set) => {
                 let outer = std::mem::replace(&mut self.unlisted, true);
                 let r = self.order_free(false, id, |s| s.member(x, set, x_kind, st, id));
@@ -418,8 +419,9 @@ impl<'a> Spec<'a> {
                     | SetVal::Strings
                     | SetVal::Interval(..)
                     | SetVal::Value(_)
-                    | SetVal::Opaque(_)
+                    | SetVal::Opaque
                     | SetVal::Doubtful(_)
+                    | SetVal::Unsettled(_)
                     | SetVal::Listed(_)
                     | SetVal::Sequences(_)
                     | SetVal::Subset(_)
@@ -530,8 +532,9 @@ impl<'a> Spec<'a> {
                     // an interval equals the enumeration of its members
                     SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
                     SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
-                    SetVal::Opaque(_)
+                    SetVal::Opaque
                     | SetVal::Doubtful(_)
+                    | SetVal::Unsettled(_)
                     | SetVal::Listed(_)
                     | SetVal::Nat
                     | SetVal::Int

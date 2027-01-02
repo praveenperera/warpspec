@@ -251,6 +251,11 @@ impl Row {
         depth.read = self.units[depth.unit].level_reads != depth.before;
     }
 
+    /// The row's revisits start again in another order, which numbers their pairs anew
+    pub(super) fn reorder(&mut self) {
+        self.depths.clear();
+    }
+
     pub(super) fn reached(&self, pair: u32, level: u64, root: bool) -> R<()> {
         if let Some(d) = self.depths.get(&pair)
             && (root || Some(d.unit) != self.current)

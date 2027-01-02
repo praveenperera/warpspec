@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use warpspec_value::canon::CanonValue;
 
-use super::super::state::Room;
 use super::bounds::ValInfo;
 use super::packed::{PackedElem, SeqPack};
 use super::{Kind, PackId, Universes};
@@ -454,15 +453,6 @@ impl Universes {
     /// Descriptor of the bit-packed sequence representation `id`
     pub fn seq_pack(&self, id: PackId) -> &SeqPack {
         &self.packed_seqs[id.0 as usize]
-    }
-
-    /// The sequences a register of `spec` has room for. An unpacked one holds its elements apart,
-    /// so no word of it is ever full
-    pub fn seq_room(&self, spec: SeqSpec) -> Room {
-        match spec.pack {
-            Some(id) => self.seq_pack(id).room(),
-            None => Room::elements(spec.cap, 0),
-        }
     }
 
     /// Capacity and storage form for a sequence of sort `sort`

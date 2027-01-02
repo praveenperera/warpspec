@@ -637,6 +637,7 @@ struct Loaded {
     live_init: Option<LiveInitFn>,
     /// One liveness atom's checks told apart, from a model compiled in this process
     live_atom_fault: Option<LiveAtomFaultFn>,
+    compiled_on_demand: Option<CompiledFn>,
     overflow_slot: Option<OverflowSlotFn>,
     overflow_fault: Option<OverflowFault>,
     action_fault: Option<ActionFaultFn>,
@@ -836,6 +837,9 @@ pub enum SuccessorChunk<'a> {
     Pruned(u32),
 }
 
+/// `compiled_on_demand(ctx)`: how long the model has compiled code since it was loaded
+pub type CompiledFn = unsafe fn(*mut c_void) -> std::time::Duration;
+
 /// In-process successor walk that permits the host to call the model during delivery
 pub type StreamFn = unsafe fn(*mut c_void, *const u64, &mut dyn FnMut(SuccessorChunk<'_>));
 
@@ -865,6 +869,9 @@ pub struct Extras {
     /// The model's `live_atom_fault`, which tells a false Assert in a liveness atom from
     /// another error, as TLC reports them apart
     pub live_atom_fault: Option<LiveAtomFaultFn>,
+    /// How long the model has compiled code on demand since it was loaded, for a model that
+    /// compiles any
+    pub compiled_on_demand: Option<CompiledFn>,
 }
 
 /// [`install`] with what the table leaves out
@@ -984,7 +991,7 @@ fn fresh_runtime() {
 /// # Safety
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
 /// callbacks run must stay valid until this returns, and are never called after
-pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::ResolvedStorage) -> Result<crate::HostExit> {
+pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> Result<crate::HostExit> {
     // SAFETY: the caller keeps the table alive for this call
     unsafe { run_alone(vt, width, code, extras, crate::generated::ClaimSearch { model: request.model.as_str(), request, storage }) }
 }
@@ -1315,6 +1322,7 @@ unsafe fn parse_checked(
         live: live_fns,
         live_init: extras.live_init,
         live_atom_fault: extras.live_atom_fault,
+        compiled_on_demand: extras.compiled_on_demand,
         overflow_slot,
         overflow_fault,
         action_fault,
@@ -2138,6 +2146,12 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let l = model::<W>();
         // SAFETY: `install_with`'s contract
         l.live_atom_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr(), t.as_ptr(), k) })
+    }
+
+    fn compiled_on_demand() -> std::time::Duration {
+        let l = model::<W>();
+        // SAFETY: `install_with`'s contract
+        l.compiled_on_demand.map_or(std::time::Duration::ZERO, |f| unsafe { f(l.ctx) })
     }
 
     fn live_step(s: &[u64; W], t: &[u64; W], real: bool, out: &mut [u64]) -> u32 {
@@ -3092,7 +3106,7 @@ mod tests {
                     unsafe { install(vt, None, P::meta().code) }.unwrap();
                     let got = outcome(search(&wide, 4, None));
                     assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
-                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() }.resolve().unwrap();
+                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() };
                     let refusal = with_dynamic!(D, crate::search::Visited::new::<D>(&policy, crate::search::Numbering::KeysAlone)).err().expect("no wide key");
                     assert_eq!(format!("error: {refusal}"), got);
                     unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
@@ -3255,7 +3269,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         for decode in [true, false] {
-            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::standalone(None).unwrap()).unwrap_err();
+            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap()).unwrap_err();
             assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
         }
     }
@@ -3295,7 +3309,7 @@ mod tests {
                 install(vt, None, P::meta().code).unwrap();
             }
             for decode in [true, false] {
-                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::standalone(None).unwrap());
+                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap());
                 if mismatch {
                     let err = result.unwrap_err();
                     assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
@@ -3347,7 +3361,7 @@ mod tests {
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
         unsafe { install(vt, None, P::meta().code) }.unwrap();
         let got = run(&args(None, true));
-        assert!(got.contains(&warpspec_abi::check_order::MergedTwice.to_string()), "{got}");
+        assert!(got.contains("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported"), "{got}");
     }
 
     /// Failures are settled on the ordered walk, which a table before version 21 has none of, so
@@ -3641,7 +3655,7 @@ mod tests {
             seen_states: false,
             search: Search::Bfs,
         };
-        let storage = crate::Storage::default().resolve().unwrap();
+        let storage = crate::Storage::default();
         let run = |unanswered| {
             let arena = ModelIntern {
                 export: Some(noop_export),
@@ -3997,7 +4011,7 @@ mod tests {
                 ModelCode::Library(0),
                 Extras::default(),
                 &req,
-                &crate::Storage::default().resolve().unwrap(),
+                &crate::Storage::default(),
             )
         }
         .expect_err("claim_alone must refuse while another model is installed");

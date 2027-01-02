@@ -17,7 +17,6 @@
 mod coding;
 mod plan;
 mod read;
-mod room;
 mod runs;
 mod write;
 
@@ -39,7 +38,6 @@ use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
 pub use coding::{Entry, expand_mask};
 pub use plan::scalar_rep;
-pub use room::{Diagnoses, Limits, Room};
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]

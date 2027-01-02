@@ -1802,14 +1802,17 @@ fn membership_guards_declines_on_gpu_target() {
     );
 }
 
-/// A snapshot cannot carry the lazy function's original domain.
+/// The function over `0..v` needs CPU interned handles, whatever TLC built of the constant ones
 #[test]
 fn normalized_fn_declines_on_gpu_target() {
     let err = packed::recorded("normalized_fn").expect_err("GPU declines normalized_fn");
-    assert!(matches!(
-        err,
-        packed::Refusal::Snapshot(warpspec_interp::CompileDecline::OpaqueValue(_))
-    ));
+    assert!(
+        matches!(
+            err,
+            packed::Refusal::Compiler(DeclineReason::UnsupportedFeature { .. })
+        ),
+        "expected GPU UnsupportedFeature decline, got {err}"
+    );
 }
 
 /// A runtime-varying domain needs CPU interned handles even without EXCEPT

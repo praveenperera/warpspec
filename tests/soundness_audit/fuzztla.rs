@@ -127,8 +127,7 @@ fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
         Decline::PrintedText => (
             "runner",
             "unsettled",
-            "result depends on TLC's Java set enumeration order: a print of a value holding a \
-             set, which TLC prints in its Java form",
+            "result depends on TLC's Java set enumeration order",
         ),
     };
     assert_eq!(code, Some(1), "{at}: {v}");

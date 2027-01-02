@@ -17,7 +17,7 @@ use crate::check::failure::{FailedPart, Failure};
 use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
-use crate::check::liveness_step::Unrecorded;
+use crate::check::liveness_step::{SecondError, Unrecorded};
 use crate::check::report::{InitCount, Stats};
 use crate::check::search::{Explored, Search};
 use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
@@ -212,28 +212,30 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
                 WitnessMismatch::ContinuedCycleHasEarlierEvents { count }
             })?;
         }
-        let full_states =
-            self.live.is_none() && matches!(self.unrecorded, Some(Unrecorded::Symmetry(_)));
-        if full_states {
+        let full_states = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => g.orbits(),
+            (None, Some(Unrecorded::Symmetry { .. })) => true,
+            (None, Some(Unrecorded::Claimed(_)) | None) => {
+                return Err(WitnessMismatch::MissingLivenessPlan.into_fault());
+            }
+        };
+        if full_states || lasso.views.is_some() {
             // an unreduced SYMMETRY lasso walks concrete states that were not orbit
-            // representatives, so safety checks do not run on them during replay
+            // representatives, and a walk of views goes through states the search saw as another
+            // of their view, on neither of which TLC checks an invariant or action property
             self.checks = Checks::Temporal;
         }
-        let (verdict, states) = match (&self.live, &self.unrecorded) {
-            (Some(g), _) => {
-                let plan = &g.plan;
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, false)?
+        let plan = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => &g.plan,
+            (None, Some(Unrecorded::Symmetry { plan, .. })) => plan,
+            (None, Some(Unrecorded::Claimed(_)) | None) => {
+                return Err(WitnessMismatch::MissingLivenessPlan.into_fault());
             }
-            (None, Some(Unrecorded::Symmetry(plan))) => {
-                let plan = plan.as_ref();
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, true)?
-            }
-            _ => return Err(WitnessMismatch::MissingLivenessPlan.into_fault()),
         };
+        let (verdict, states) =
+            self.evidence
+                .0
+                .cycle(self, plan, source, lasso, status, full_states)?;
         self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
     }
@@ -307,6 +309,12 @@ impl Evidence for Claimed {
         self.0.failed_view(b, state, split, error)
     }
 
+    fn failed_fingerprint(&mut self, error: &Fault) -> R<()> {
+        let raised = CheckRaised::of(error).and_then(CheckRaised::claimed);
+        self.0.admission_fault = raised.map(AdmissionFault::Fingerprint);
+        Ok(())
+    }
+
     fn failed_constraint(
         &mut self,
         m: &Machine<'_>,
@@ -359,23 +367,24 @@ impl Evidence for Claimed {
         }))
     }
 
-    // the claim's own search refuses a safety-temporal violation there, and no compiled
-    // temporal PROPERTY prints or writes
-    fn stopped_step<'p>(
-        &self,
-        m: &Machine<'p>,
-        plan: &Plan<'p>,
-        from: &List<Value>,
-    ) -> R<Expansion> {
-        let Terminal::Expansion { step, .. } = self.0.terminal()? else {
+    // no compiled temporal PROPERTY prints or writes
+    fn stopped_step<'p>(s: &Search<'_, 'p, Self>, plan: &Plan<'p>, from: u32) -> R<SecondError> {
+        let w = &s.evidence.0;
+        let Terminal::Expansion { step, .. } = w.terminal()? else {
             return Err(WitnessMismatch::StoppedStepWithoutExpansion.into_fault());
         };
         Ok(match step {
-            Some(claim::StoppedStep::Passed) => Expansion::Complete,
-            Some(claim::StoppedStep::Raised(raised)) => Expansion::AtomFault {
-                atom: raised.atom.name.as_str().to_owned(),
-                fault: self.0.atom_fault(m, plan, from, raised)?,
-            },
+            Some(claim::StoppedStep::Passed) => SecondError::None,
+            Some(claim::StoppedStep::Raised(raised)) => {
+                let from = &s.nodes[from as usize].state;
+                SecondError::Atom(
+                    raised.atom.name.as_str().to_owned(),
+                    w.atom_fault(s.m, plan, from, raised)?,
+                )
+            }
+            Some(claim::StoppedStep::Violated { property, path }) => {
+                SecondError::Violation(s.second_violation(plan, property, path)?)
+            }
             None => {
                 return Err(Fault::unsupported(
                     "the liveness step after a stop, which the compiled search did not make",
@@ -726,8 +735,14 @@ impl WireReplay {
                     })
             }
             (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {
+                // only the depth-first worker traces the successor, here and below
                 self.admission_fault == Some(AdmissionFault::View(fault.raised))
-                    && b.successor.is_none()
+                    && b.generated() == s.deepens()
+                    && b.raised() == fault.raised
+            }
+            (Failure::Next(b), _, Some(X::Fingerprint { fault, .. })) => {
+                self.admission_fault == Some(AdmissionFault::Fingerprint(fault.raised))
+                    && b.generated() == s.deepens()
                     && b.raised() == fault.raised
             }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
@@ -913,6 +928,9 @@ fn describe_claimed_failure(
             format!("successor view (raised {:?})", fault.raised)
         }
         (_, Some(X::SuccessorUnassigned { .. })) => "successor unassigned".into(),
+        (_, Some(X::Fingerprint { fault, .. })) => {
+            format!("successor fingerprint (raised {:?})", fault.raised)
+        }
         (_, Some(X::Next { fault, .. })) => {
             format!(
                 "next error (raised {:?} at site {})",

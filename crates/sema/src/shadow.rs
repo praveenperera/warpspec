@@ -3,7 +3,7 @@
 //! The loader (`warpspec-syntax`) and every engine must agree on each module, which
 //! [`ModuleResolutions`] decides once from the loaded files: a local copy of a standard or proof module is either the
 //! built-in text (per [`warpspec_syntax::same_module_text`], where only comments and layout
-//! that moves no token may differ) or refused — never silently replaced by the built-in.
+//! that changes no junction list may differ) or refused — never silently replaced by the built-in.
 
 mod resolution;
 
@@ -225,6 +225,25 @@ fn holds_built_in_text(
         .any(|text| same_module_text(text, &file.text))
 }
 
+/// The operators `file` defines beside a text built in under its module's name that it holds
+/// whole, or none where it holds no such text, or where TLC's Java may compute one of them or an
+/// engine knows an operator of its name
+fn definitions_beside_built_in_text(
+    file: &SourceFile,
+    bundled_source: impl Fn(&str) -> Option<&'static str>,
+) -> Option<Vec<Rc<str>>> {
+    built_in_texts(&file.name, bundled_source)
+        .into_iter()
+        .flatten()
+        .find_map(|text| warpspec_syntax::definitions_added(text, &file.text, &file.module))
+        .filter(|names| {
+            !names.iter().any(|name| {
+                may_be_java_method(&file.name, name)
+                    || crate::overrides::JavaOverride::lookup(&file.name, name).is_some()
+            })
+        })
+}
+
 /// Whether TLC's Java class for `file`'s module has nothing to override in it: the module
 /// defines none of the class's methods and imports only standard definitions
 fn defines_no_java_method(file: &SourceFile) -> bool {
@@ -336,7 +355,7 @@ pub enum Loaded {
     /// A module outside [`STANDARD`], lowered from its source.
     Lowered,
     /// A [`STANDARD`] module with its built-in text, read from the built-in module or from a
-    /// copy on disk that differs from it only in comments and layout that moves no token
+    /// copy on disk that differs from it only in comments and layout that changes no junction list
     /// ([`same_module_text`]), which the evaluator stands in for.
     BuiltIn,
     /// A local proof module whose text differs from the built-in one but holds only

@@ -140,7 +140,7 @@ PLATFORM_SHARDS = {"macos": 2, "windows": 2}
 UNIT_TESTS = "warpspec unit tests"
 # the suites those systems compared with the rustc backend when that left pull requests.
 # nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
-PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress")
+PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress", UNIT_TESTS)
 PLATFORM_RUSTC = {"macos": (*PLATFORM_COMPARED, "tlc"), "windows": PLATFORM_COMPARED}
 
 
@@ -154,7 +154,7 @@ class LinuxOnly:
 
 
 LINUX_ONLY_RUSTC = (
-    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors"), ("macos", "windows"),
+    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
               "only Linux compared them when the comparison left pull requests"),
 )
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator", "rustc")}
@@ -194,12 +194,9 @@ KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "spe
 # what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
 INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
 
-# the workflows that hold a build to the previous release, and how strictly: a release accepts no open loss
-KEPT_SCOPES = {"nightly-soundness.yml": "full", "release.yml": "release"}
-
-# the jobs that do it, and the line each has
+# the jobs that hold a build to the previous release, and the line each has
 KEPT_JOBS = {
-    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: SCOPE$",
+    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: full$",
     "kept-answers-history": r'^ +xtask/target/ci-test/xtask verify kept-answers history --base "\$base"$',
     "kept-tests": r"^ +run: cargo run .*-- verify kept-tests check --release$",
 }
@@ -769,7 +766,7 @@ def command_target(suite: str) -> Target:
 
 
 def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
-    """The suites outside the sharded ones that compare with the rustc backend"""
+    """The suites outside the sharded ones, and the unit tests, that compare with the rustc backend"""
     suites = sorted(target.suite or UNIT_TESTS for target in workspace.gated_by(TEST_RUSTC)
                     if target.package == CLI
                     and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
@@ -863,9 +860,8 @@ def validate_caches(workflows: dict[str, str]) -> None:
 
 def validate_kept(workflows: dict[str, str]) -> None:
     """The checks against the previous release run nightly, and a release needs each to succeed"""
-    for name, scope in KEPT_SCOPES.items():
-        for job, line in KEPT_JOBS.items():
-            command = line.replace("SCOPE", scope)
+    for name in ("nightly-soundness.yml", "release.yml"):
+        for job, command in KEPT_JOBS.items():
             text = workflow_job(workflows[name], job)
             if not re.search(command, text, re.M) or "continue-on-error" in text:
                 fail(f"{name} needs a job {job} that can fail and has {command}")
@@ -1462,7 +1458,7 @@ def left_out(suites: Iterable[str]) -> list[str]:
 def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
-        return [name for name in names if "metal" not in name]
+        return [name for name in names if "metal" not in name and "real_rustc" not in name]
     if part == "rustc-cross_product":
         return [name for name in names if not name.endswith(OTHER_CELLS)]
     return names if part in RUSTC_SHARDS else compared(names)
@@ -1614,8 +1610,9 @@ def platform_shards(system: str) -> list[list[str]]:
 
 def platform_commands(system: str, part: str, shard: str | None) -> Iterator[PlatformCommand]:
     """What one macOS or Windows job runs"""
-    # no hosted Mac has a GPU that the Metal tests accept
-    skips = ("--skip", "metal") if system == "macos" else ()
+    # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
+    # these runners, and Linux runs them. No hosted Mac has a GPU that the Metal tests accept
+    skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
     if part == "rustc":
         yield PlatformCommand((CLI,), suite_flags(PLATFORM_RUSTC[system]), skips)
         return
@@ -2096,9 +2093,7 @@ def smallest_suite(path: str) -> Target | None:
                key=lambda t: (seconds.get(t.suite or "", float("inf")), target_owner(t)), default=None)
 
 
-def xtask_command(*args: str, binary: Path | None = None) -> tuple[str, ...]:
-    if binary is not None:
-        return (str(binary), *args)
+def xtask_command(*args: str) -> tuple[str, ...]:
     if prof := profile_args():
         return ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--", *args)
     return ("cargo", "xtask", *args)
@@ -2278,31 +2273,15 @@ exit 1
 """
 
 
-def xtask_is_built() -> Path | None:
-    """The built xtask binary when cargo finds it current, without compiling or downloading anything"""
+def xtask_is_built() -> bool:
+    """Whether cargo finds the built xtask current, without compiling or downloading anything"""
     with tempfile.TemporaryDirectory() as folder:
         wrapper = Path(folder) / "no-compiler"
         wrapper.write_text(NO_COMPILER)
         wrapper.chmod(0o755)
-        ran = subprocess.run(
-            ("cargo", "build", "--locked", "--offline", *profile_args(),
-             "--manifest-path", "xtask/Cargo.toml", "--message-format=json"),
-            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)),
-            capture_output=True, text=True,
-        )
-    if ran.returncode != 0:
-        return None
-    for line in ran.stdout.splitlines():
-        if not line.startswith("{"):
-            continue
-        msg = json.loads(line)
-        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
-            continue
-        target = msg["target"]
-        if target["name"] == "xtask" and "bin" in target["kind"]:
-            exe = Path(msg["executable"])
-            return exe if exe.is_file() else None
-    return None
+        return subprocess.run(
+            ("cargo", "build", "--locked", "--offline", *profile_args(), "--manifest-path", "xtask/Cargo.toml"),
+            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)), capture_output=True).returncode == 0
 
 
 def format_checks() -> Iterator[Check]:
@@ -2311,7 +2290,7 @@ def format_checks() -> Iterator[Check]:
         yield Check("fmt", folder, ("cargo", "fmt", "--manifest-path", f"{folder}/Cargo.toml", "--check"))
 
 
-def repository_checks(base: str, xtask: Path | None = None) -> Iterator[Check]:
+def repository_checks(base: str) -> Iterator[Check]:
     """The checks of the quick gate that xtask makes of a pull request, the longest first"""
     titled = ("--check-env", "PR title", "PR_TITLE") if "PR_TITLE" in os.environ else ()
     for name, *command in (
@@ -2322,7 +2301,7 @@ def repository_checks(base: str, xtask: Path | None = None) -> Iterator[Check]:
         ("release-inventory", "verify", "release-inventory"),
         ("check-arch", "check-arch"),
     ):
-        yield Check(name, "the repository", xtask_command(*command, binary=xtask))
+        yield Check(name, "the repository", xtask_command(*command))
 
 
 # The longest first, so that two at a time end soonest
@@ -2354,8 +2333,8 @@ def run_static(base: str, paths: set[str]) -> bool:
     """The checks that read the sources alone, each to its end. Without a current xtask, those
     that need it are left to the quick gate of ci.yml"""
     checks = []
-    if xtask := xtask_is_built():
-        checks += repository_checks(base, xtask)
+    if xtask_is_built():
+        checks += repository_checks(base)
     else:
         print("slice: left to quick-gate in ci.yml, because xtask has to be compiled: "
               "the checks of the repository", file=sys.stderr, flush=True)

@@ -6,9 +6,10 @@
 //! at the stop: 255 for an error computing a successor or in a CONSTRAINT (14 for a false
 //! Assert), 76 for an invariant's error, kept or pruned, with the totals at the stop, and 13
 //! for a `[][A]_v` conjunct's. A `WF_vars(A)` whose `ENABLED A` raises on the stopped state
-//! once gave the replay's exit (75) or its totals. Only an error TLC's retry of the step under
-//! `CallStackTool` finds a call stack for clears it: a predicate whose value is not a Boolean,
-//! rejected once evaluation returns, leaves the replay. Under a VIEW the tableau atoms are read
+//! once gave the replay's exit (75) or its totals. Only an error TLC catches twice clears it, in
+//! the step and in its retry under `CallStackTool`: a predicate whose value is not a Boolean,
+//! rejected once evaluation returns, leaves the replay, and so does an error that leaves through
+//! a value the retry built, or a set past `-maxSetSize`. Under a VIEW the tableau atoms are read
 //! on every successor Next generated. TLC's answers are from TLC 2026.11.28
 
 use serde_json::Value;
@@ -153,6 +154,28 @@ const CASES: &[Case] = &[
         counts: (2, 3, 1),
     },
     Case {
+        name: "an invariant's error on a kept successor, where the liveness error passes TLC",
+        defs: "Next == x < 3 /\\ x' \\in {1, 2}\n\
+               C == <<1>>[x] = 1 /\\ x' = 0\n\
+               Inv == CASE x # 1 -> TRUE\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 2)",
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\n",
+        exits: exits(76, 76, 76, 76),
+        counts: (2, 3, 1),
+    },
+    Case {
+        name: "an Assert the replay meets, where the liveness error passes TLC",
+        defs: "Next == x < 3 /\\ x' \\in {1, 2}\n\
+               C == <<1>>[x] = 1 /\\ x' = 0\n\
+               Inv == CASE x = 0 -> TRUE [] x = 2 -> Assert(FALSE, \"no\")\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 2)",
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\n",
+        exits: exits(14, 14, 14, 14),
+        counts: (2, 3, 0),
+    },
+    Case {
         name: "an error in a [][A]_v conjunct",
         defs: "A == x < 1 /\\ x' = x + 1\n\
                C == CASE x = 1 -> x' = 0\n\
@@ -223,6 +246,237 @@ fn an_error_in_the_liveness_step_after_a_stop_skips_tlc_s_replay() {
                 .unwrap_or_default();
             assert_eq!(xs, [&Value::from(0), &Value::from(1)], "{at}: {v}");
         }
+    }
+}
+
+/// An error both Next, or a check of its step, and the fairness of the same state raise
+struct Twice {
+    /// Raises for `k = 1`
+    raises: &'static str,
+    /// Whether the error passes the handler of TLC's liveness step, so TLC replays the state
+    passes: bool,
+    /// The reason the JIT stops at it, none where it answers
+    declined: Option<&'static str>,
+}
+
+const fn twice(raises: &'static str, passes: bool, declined: Option<&'static str>) -> Twice {
+    Twice {
+        raises,
+        passes,
+        declined,
+    }
+}
+
+const TWICE: &[Twice] = &[
+    // a value the retry built raises, or the error leaves through it
+    twice("<<3>>[k + 1] > 0", true, None),
+    twice("<<3>>[\"a\"] > 0", true, None),
+    twice("{1, \"a\", k} = {2}", true, Some("unsettled")),
+    twice("k \\in <<1, 2>>", true, Some("unsupported")),
+    // the exception is none the handler names
+    twice("Cardinality({y \\in 1..11 : y > 0}) > 0", true, None),
+    // the evaluator or a module raises, with no value's handler between
+    twice("[a |-> 1].b > 0", false, None),
+    twice("[i \\in {7} |-> i][k] > 0", false, None),
+    twice("CASE k = 0 -> TRUE", false, None),
+    twice("k = \"a\"", false, None),
+    twice("Head(<<>>) > 0", false, None),
+];
+
+/// Where the error stops the search, as `Chk` or in Next, and what TLC answers
+struct Site {
+    next: &'static str,
+    check: &'static str,
+    cfg: &'static str,
+    /// TLC's exit where the liveness step's error clears `keepCallStack`, for the code the stop
+    /// recorded. Every replay exits 75
+    recorded: i32,
+    counts: (u64, u64, u64),
+    trace: usize,
+}
+
+const STEP: &str = "x' = x + 1";
+
+const SITES: &[Site] = &[
+    Site {
+        next: "x' = x + 1 /\\ (x = 1 => Err(x))",
+        check: "TRUE",
+        cfg: "",
+        recorded: 255,
+        counts: (2, 2, 0),
+        trace: 2,
+    },
+    Site {
+        next: STEP,
+        check: "x = 2 => Err(x - 1)",
+        cfg: "CONSTRAINT Chk\n",
+        recorded: 255,
+        counts: (3, 2, 0),
+        trace: 3,
+    },
+    Site {
+        next: STEP,
+        check: "x = 1 => Err(x)",
+        cfg: "ACTION_CONSTRAINT Chk\n",
+        recorded: 255,
+        counts: (3, 2, 0),
+        trace: 3,
+    },
+    Site {
+        next: STEP,
+        check: "x = 2 => Err(x - 1)",
+        cfg: "INVARIANT Chk\nCONSTRAINT Cut\n",
+        recorded: 76,
+        counts: (3, 2, 0),
+        trace: 3,
+    },
+    Site {
+        next: STEP,
+        check: "[][x = 1 => Err(x)]_vars",
+        cfg: "PROPERTY Chk\n",
+        recorded: 13,
+        counts: (3, 3, 0),
+        trace: 3,
+    },
+];
+
+#[test]
+fn an_error_that_passes_the_handler_of_the_liveness_step_leaves_tlc_s_replay() {
+    for site in SITES {
+        for error in TWICE {
+            let tla = format!(
+                "---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Err(k) == {}
+Next == {}
+Chk == {}
+Cut == x < 2
+F == x' = x + 1 /\\ (x = 1 => Err(x))
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(F)
+Live == <>(x = 9)
+====
+",
+                error.raises, site.next, site.check
+            );
+            let cfg = format!("SPECIFICATION Spec\nPROPERTY Live\n{}", site.cfg);
+            let exit = if error.passes { 75 } else { site.recorded };
+            let jit = if error.declined.is_none() { exit } else { 1 };
+            for (backend, want) in exits_by_backend(exits(exit, exit, jit, jit)) {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let (p, c) = write_spec(dir.path(), "M", &tla, &cfg);
+                let args = ["--no-cache", "--max-set-size", "10"].map(String::from);
+                let (code, v) = check(&p, &c, backend, &args);
+                let at = format!(
+                    "{} at {} {} on {backend}",
+                    error.raises, site.next, site.cfg
+                );
+                assert_eq!(code, Some(want), "{at}: {v}");
+                if want == 1 {
+                    assert_eq!(v["error"]["reason"].as_str(), error.declined, "{at}: {v}");
+                    continue;
+                }
+                let bfs = totals(&v);
+                let (generated, distinct, queue) = site.counts;
+                assert_eq!(
+                    (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
+                    (&generated.into(), &distinct.into(), &queue.into()),
+                    "{at}: {v}"
+                );
+                let trace = v["trace"].as_array().expect("a trace");
+                let xs: Vec<_> = trace.iter().map(|s| s["vars"]["x"].as_u64()).collect();
+                let path: Vec<_> = (0..site.trace as u64).map(Some).collect();
+                assert_eq!(xs, path, "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// A value of the state holds no source, so an error of its own operation is caught. In the
+/// retry `{} \cup v` gives that value back with a source, which an error of the same or a later
+/// predicate leaves through (TLC exits 75). The check refuses both, as it does not follow which
+/// values share that source. One in a later predicate changes nothing
+#[test]
+fn a_value_of_the_state_takes_a_source_from_the_retry_s_own_predicates() {
+    const SELF: &str = "E == n = 1 /\\ ({} \\cup v) # {7} /\\ v = 5 /\\ n' = 0 /\\ v' = v";
+    const OTHER: &str = "E == n = 1 /\\ ({} \\cup v) = {7} /\\ n' = 0 /\\ v' = v";
+    const COPY: &str = "E == n = 1 /\\ (v \\cup {}) = {7} /\\ n' = 0 /\\ v' = v";
+    const NEVER: &str = "<>(n = 9)";
+    const LATER: &str = "<>(n = 9) \\/ <>[][({} \\cup v) # {7}]_vars";
+    for (other, fairness, live, want) in [
+        (OTHER, "WF_vars(B)", NEVER, 255),
+        (SELF, "WF_vars(E)", NEVER, 1),
+        (COPY, "WF_vars(E) /\\ WF_vars(B)", NEVER, 255),
+        (OTHER, "WF_vars(E) /\\ WF_vars(B)", NEVER, 1),
+        (OTHER, "WF_vars(B) /\\ WF_vars(E)", NEVER, 255),
+        (OTHER, "WF_vars(B)", LATER, 255),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----
+EXTENDS Naturals
+VARIABLES n, v
+vars == <<n, v>>
+Init == n = 0 /\\ v = {{1}}
+A == n = 0 /\\ n' = 1 /\\ v' = {{1, 2}}
+B == n = 1 /\\ v = 5 /\\ n' = 0 /\\ v' = v
+{other}
+Next == A \\/ B
+Spec == Init /\\ [][Next]_vars /\\ {fairness}
+Live == {live}
+====
+"
+        );
+        ends_or_declines(&tla, want, 2);
+    }
+}
+
+/// Checks `tla` on every backend, which ends with exit `want`, `states` states generated and
+/// kept and two in the trace, or stops as unsupported where `want` is 1
+fn ends_or_declines(tla: &str, want: i32, states: u64) {
+    for (backend, want) in exits_by_backend(exits(want, want, want, want)) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, c) = write_spec(dir.path(), "M", tla, LIVE);
+        let (code, v) = check(&p, &c, backend, &["--no-cache".to_string()]);
+        let at = format!("{tla} on {backend}");
+        assert_eq!(code, Some(want), "{at}: {v}");
+        if want == 1 {
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            continue;
+        }
+        let bfs = totals(&v);
+        let states = states.into();
+        assert_eq!(
+            (&bfs["generated"], &bfs["distinct"]),
+            (&states, &states),
+            "{at}: {v}"
+        );
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{at}: {v}");
+    }
+}
+
+/// The same where the predicate raises on a successor alone. TLC exits 75 where another gave
+/// that state's value a source first, and 255 where none does
+#[test]
+fn a_predicate_that_raises_on_a_successor_meets_the_sources_given_there() {
+    for (given, want) in [("v = {8}", 255), ("({} \\cup v) = {7}", 1)] {
+        let tla = format!(
+            "---- MODULE M ----
+EXTENDS Naturals
+VARIABLES n, v
+vars == <<n, v>>
+Init == n = 0 /\\ v = {{1}}
+Next == \\/ n' = n + 1 /\\ v' = {{n + 1, 7}}
+        \\/ n = 1 /\\ v = 5 /\\ n' = 0 /\\ v' = v
+Given == {given}
+Raises == n = 2 /\\ v = 5
+Spec == Init /\\ [][Next]_vars
+Live == <>Given \\/ <>Raises
+====
+"
+        );
+        ends_or_declines(&tla, want, 3);
     }
 }
 
@@ -311,6 +565,46 @@ Live == <>[][A]_x
         counts: (2, 2, 0),
         trace: 2,
     },
+    // `[A]_v` compares them as UNCHANGED v does, inside the evaluator. A value of the state
+    // holds no source, and a tuple v builds holds one, which the error leaves through
+    Whole {
+        name: "a [A]_v whose v, a variable, cannot be compared across a kept step",
+        tla: "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Next == \\/ x = 0 /\\ x' = \"a\"
+        \\/ x = 0 /\\ x' = CHOOSE v \\in {} : TRUE
+Spec == Init /\\ [][Next]_vars
+Live == <>[][FALSE]_x
+====
+",
+        cfg: "SPECIFICATION Spec\nPROPERTY Live\n",
+        args: &[],
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 2, 1),
+        trace: 1,
+    },
+    Whole {
+        name: "a [A]_v whose v, a tuple, cannot be compared across a kept step",
+        tla: "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Next == \\/ x = 0 /\\ x' = \"a\"
+        \\/ x = 0 /\\ x' = CHOOSE v \\in {} : TRUE
+Spec == Init /\\ [][Next]_vars
+Live == <>[][FALSE]_vars
+====
+",
+        cfg: "SPECIFICATION Spec\nPROPERTY Live\n",
+        args: &[],
+        exits: exits(75, 75, 75, 75),
+        counts: (2, 2, 1),
+        trace: 1,
+    },
     // `<<A>>_v` compares v's two values once both evaluations return (`LNAction.eval`), so
     // values that cannot be compared leave no call stack, and TLC replays: 75
     Whole {
@@ -360,8 +654,7 @@ Live == <>((y = 1) => (1 \\div (y - 1) = 0))
         trace: 1,
     },
     // under a SYMMETRY TLC still runs its liveness step on the stopped state, where WF's
-    // ENABLED raises. Tier 0 checks the temporal PROPERTIES by a second search over every
-    // state, so it records no graph to run that step on, and every engine refuses
+    // ENABLED raises: TLC prints the call stack after the trace and keeps the exit
     Whole {
         name: "WF raising after an error computing a successor, under a SYMMETRY",
         tla: "---- MODULE M ----
@@ -380,15 +673,13 @@ Live == <>(y = 1)
 ",
         cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nPROPERTY Live\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
         trace: 2,
     },
     // under a SYMMETRY a false invariant stops the search, and TLC's liveness step on the
     // stopped state raises the property's \div by zero on the violating successor with no
-    // runtime operator in the spec: TLC prints the call stack after the trace and exits 12.
-    // Tier 0's reduced search records no graph to run that step on, and the compiled
-    // searches check no temporal property here, so every engine refuses
+    // runtime operator in the spec: TLC prints the call stack after the trace and exits 12
     Whole {
         name: "a liveness atom raising after a false invariant, under a SYMMETRY",
         tla: "---- MODULE M ----
@@ -406,7 +697,7 @@ Live == <>(1 \\div (1 - y) = 5)
 ",
         cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\nSYMMETRY Sym\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(12, 12, 12, 12),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -429,7 +720,7 @@ Live == <>(y = 1)
 ",
         cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nPROPERTY Live\nSYMMETRY Sym\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(11, 11, 11, 11),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -773,10 +1064,9 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
 }
 
 /// TLC's liveness step runs every solution before it reports the safety-temporal violation
-/// one of them met. Where the rest print or raise, or the step follows another stop, TLC
-/// prints more than one error, so every engine refuses; with nothing more to evaluate the
-/// violation stands, under an ALIAS too. TLC's answers are from TLC 2026.11.28, one worker,
-/// `-fp 0`
+/// one of them met. Where the rest print, every engine refuses; where they raise, or have
+/// nothing more to evaluate, the violation stands, under an ALIAS too. TLC's answers are from
+/// TLC 2026.11.28, one worker, `-fp 0`
 #[test]
 fn a_safety_temporal_violation_waits_for_the_rest_of_the_liveness_step() {
     const BFS: &str = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
@@ -793,16 +1083,17 @@ fn a_safety_temporal_violation_waits_for_the_rest_of_the_liveness_step() {
             "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS Al\n",
             serde_json::json!({"y": 10}),
         ),
+        // TLC reports the \div error before the violation, whose exit and trace it keeps
+        (
+            "Next == x' = 1\nProp == (~<>(x = 0)) /\\ (<>[](1 \\div (x - x) = 0))",
+            BFS,
+            serde_json::json!({"x": 0}),
+        ),
     ];
     let refused = [
         // TLC prints <<"LIVE", 0>> before the violation
         (
             "Next == x' = 1\nProp == (~<>(x = 0)) /\\ (<>[](PrintT(<<\"LIVE\", x>>)))",
-            BFS,
-        ),
-        // TLC reports the \div error, then the violation
-        (
-            "Next == x' = 1\nProp == (~<>(x = 0)) /\\ (<>[](1 \\div (x - x) = 0))",
             BFS,
         ),
         // TLC reports the false invariant, prints <<"LIVE", 0>>, then reports P1 violated

@@ -1,6 +1,6 @@
 //! Counterexample traces for any warpspec backend, with no code compiled per spec
 //!
-//! - [`gen_meta`]: what a `warpspec-gen` run tells warpspec, as typed JSON
+//! - [`gen_meta`]: what the compiler tells warpspec about a model, as typed data
 //! - [`layout`]: the self-describing state layout the generator writes beside a lowered
 //!   model, which decodes a state's words into TLA+ values
 //! - [`value`]: those values, printed as TLC prints them and as the runner's JSON
@@ -44,9 +44,9 @@ pub use search::{
 };
 pub use value::Val;
 
-/// The version of what `warpspec-gen` writes for warpspec to read: the generated model's
+/// The version of what the compiler writes for warpspec to read: the generated model's
 /// source and action walk, overflow sites, liveness order, the layout beside a lowering, the
-/// LIR and the `--meta-out` record ([`gen_meta::GenMeta`]), which names it first. warpspec
+/// LIR and the typed record ([`gen_meta::GenMeta`]), which names it first. warpspec
 /// refuses a generator whose record names another or that writes none, which would write what
 /// warpspec misreads, such as a first state word that is no overflow site. Bump it with any
 /// change that either side reads differently. It moves apart from the model ABI

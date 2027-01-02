@@ -15,8 +15,12 @@ mod walk;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use serde_json::json;
+use warpspec_sema::plan::Uncounted;
+
 use crate::action::Label;
-use crate::check::{Limits, PrintLog, Stop, Trace, Verdict};
+use crate::check::{Limits, PrintLog, Stop, Trace, Unshown, Verdict};
+use crate::error::{Fault, R};
 use crate::eval::{Draws, Machine};
 use crate::list::List;
 use crate::load::Program;
@@ -83,6 +87,16 @@ pub enum WalkKind {
     Generate,
 }
 
+impl WalkKind {
+    /// The walk as what leaves the cfg's `_POSSIBLE` predicates uncounted
+    pub(crate) fn uncounted(self) -> Uncounted {
+        match self {
+            Self::Simulate => Uncounted::Simulate,
+            Self::Generate => Uncounted::Generate,
+        }
+    }
+}
+
 /// Options for a single startup, search and finalization
 #[derive(Debug)]
 pub struct WalkPlan {
@@ -102,7 +116,10 @@ pub(crate) struct WalkContext {
     pub kind: WalkKind,
     pub traces: i64,
     pub depth: u64,
+    /// Behaviors walked, where every one of them was
     pub completed: Option<u64>,
+    /// Whole seconds the walks took, once they ended
+    pub seconds: Option<u64>,
 }
 
 /// The walk counts and replay settings of a finalized simulation
@@ -120,13 +137,72 @@ pub struct Simulation {
     pub stats: SimStats,
     /// Completed behavior files awaiting publication
     pub files: Vec<crate::HeldWrite>,
+    /// The failure the walk met, where TLC raised the reported error building its trace
+    pub untraceable: Option<Verdict>,
 }
 
 pub(crate) struct WalkResult {
     pub verdict: Verdict,
     pub stats: SimStats,
-    pub trace: Option<Trace>,
+    pub trace: Option<WalkTrace>,
     pub walked: Walked,
+}
+
+impl WalkResult {
+    /// Ends the walk as TLC reports it, where building the trace of its failure raised an error
+    /// instead. Gives that failure, which a compiled walk claims
+    pub(crate) fn replace_untraceable(&mut self) -> Option<Verdict> {
+        let Walked::Finite { replaced, .. } = &mut self.walked else {
+            return None;
+        };
+        let Replacement {
+            verdict,
+            trace,
+            walked,
+        } = *replaced.take()?;
+        self.trace = Some(trace);
+        self.walked = walked;
+        Some(std::mem::replace(&mut self.verdict, verdict))
+    }
+}
+
+/// How a walk ends where TLC raises an error building the trace of its failure
+pub(crate) struct Replacement {
+    verdict: Verdict,
+    trace: WalkTrace,
+    walked: Walked,
+}
+
+/// The trace of a failed behavior. TLC can still fail on a row as it prints them
+#[derive(Debug)]
+pub(crate) struct WalkTrace {
+    trace: Trace,
+    /// Where the text ends before the first row, and after each
+    row_ends: Vec<usize>,
+}
+
+impl WalkTrace {
+    /// The trace through its first `rows` states, where `met` kept TLC from printing the next
+    pub(crate) fn end_before(&mut self, rows: usize, met: Unshown) -> R<()> {
+        let end = self.row_ends.get(rows);
+        let steps = self.trace.json["trace"].as_array_mut();
+        let (Some(&end), Some(steps)) = (end, steps) else {
+            return Err(Fault::Internal("a simulated row past its trace".into()));
+        };
+        steps.truncate(rows);
+        self.trace.text.truncate(end);
+        self.trace.held_unshown = Some(met);
+        Ok(())
+    }
+
+    /// Marks the state at `k` as one a constraint pruned
+    fn prune(&mut self, k: usize) {
+        self.trace.json["trace"][k]["pruned"] = json!(true);
+    }
+
+    pub(crate) fn into_trace(self) -> Trace {
+        self.trace
+    }
 }
 
 /// The states a simulation ended with, which TLC prints and gives its POSTCONDITIONs
@@ -140,6 +216,7 @@ pub(crate) enum Walked {
         states: Vec<List<Value>>,
         /// The action into each state after the first
         actions: Vec<Option<Label>>,
+        replaced: Option<Box<Replacement>>,
     },
     /// A behavior that violates a temporal property
     Lasso(crate::finalize::LassoStates),
@@ -147,9 +224,14 @@ pub(crate) enum Walked {
 
 impl Walked {
     fn finite(path: &[(Vec<Value>, Option<Label>)]) -> Self {
+        Self::replaced(path, None)
+    }
+
+    fn replaced(path: &[(Vec<Value>, Option<Label>)], replaced: Option<Replacement>) -> Self {
         Self::Finite {
             states: (path.iter().map(|(state, _)| state.as_slice().into())).collect(),
             actions: path.iter().skip(1).map(|(_, by)| by.clone()).collect(),
+            replaced: replaced.map(Box::new),
         }
     }
 
@@ -171,13 +253,12 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<SimReport, Stop> {
-    let start = Instant::now();
     let cutoff = crate::value::Cutoff {
-        deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
+        deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
-    let r = run_inner(&m, prog, sim, start);
+    let r = run_inner(&m, prog, sim);
     let found = crate::check::settle_result(&m, &limits, r)?;
     Ok(SimReport {
         verdict: found.verdict,
@@ -199,18 +280,14 @@ struct SimResult {
     notes: Vec<String>,
 }
 
-fn run_inner<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    sim: &SimOptions,
-    start: Instant,
-) -> Result<SimResult, Stop> {
+fn run_inner<'a>(m: &Machine<'a>, prog: &'a Program, sim: &SimOptions) -> Result<SimResult, Stop> {
     let mut notes = prog.notes.clone();
     let (verdict, stats, trace) = match run_startup(m, StartupMode::RandomWalk, &mut notes)? {
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
         Begun::Searching(started) => {
             let mut files = Vec::new();
-            let found = search(m, *started, sim, WalkKind::Simulate, start, &mut files)?;
+            let mut found = search(m, *started, sim, WalkKind::Simulate, &mut files)?;
+            found.replace_untraceable();
             for file in files {
                 m.authority
                     .output_file(&file.path)
@@ -223,7 +300,8 @@ fn run_inner<'a>(
                         ))
                     })?;
             }
-            (found.verdict, found.stats, found.trace)
+            let trace = found.trace.map(WalkTrace::into_trace);
+            (found.verdict, found.stats, trace)
         }
     };
     Ok(SimResult {
@@ -239,10 +317,9 @@ pub(crate) fn search<'a>(
     started: Started<'a>,
     sim: &SimOptions,
     kind: WalkKind,
-    start: Instant,
     files: &mut Vec<crate::HeldWrite>,
 ) -> Result<WalkResult, Stop> {
-    walk::walk(m, started, sim, kind, start, files, None)
+    walk::walk(m, started, sim, kind, files, None)
 }
 
 fn rate(n: u64, secs: f64) -> f64 {
@@ -291,7 +368,7 @@ mod tests {
             workers: 1,
             per_worker: None,
         };
-        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        let report = run_inner(&m, &prog, &sim).unwrap();
         assert_eq!(report.verdict, Verdict::Passed);
         assert_eq!(report.stats.traces_completed, 512);
         assert_eq!(report.stats.states_generated, 2049);
@@ -333,7 +410,7 @@ mod tests {
             workers: 1,
             per_worker: None,
         };
-        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        let report = run_inner(&m, &prog, &sim).unwrap();
         assert_eq!(report.verdict, Verdict::Passed);
         assert_eq!(report.stats.traces_completed, 64);
         // one initial state, then three steps in each behavior

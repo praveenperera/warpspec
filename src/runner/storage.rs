@@ -10,3 +10,9 @@ use warpspec_host::HostExit;
 pub fn search(run: &JitRun, storage: &Storage) -> Result<HostExit, JitError> {
     run.search_with(storage)
 }
+
+pub use warpspec_store::memory::Memory;
+
+pub fn policy(storage: Storage, memory: Memory) -> color_eyre::Result<Storage> {
+    storage.with_memory(memory)
+}

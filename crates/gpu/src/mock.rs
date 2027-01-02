@@ -72,6 +72,7 @@ pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         invariant_failed: false,
         pruned: Pruned::None,
         init_at: Vec::new(),
+        unkeyed_init: Vec::new(),
         tlc_action_ids: Vec::new(),
         cursor_words: 1,
         symmetry: false,

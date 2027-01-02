@@ -1,5 +1,4 @@
 //! CLI verdicts and state counts from one-worker TLC on wide integer intervals.
-
 #[path = "support/harness.rs"]
 mod harness;
 #[path = "support/pipeline.rs"]
@@ -23,7 +22,7 @@ fn module(name: &str, action: &str) -> String {
 }
 
 fn run(spec: &Path, backend: &str) -> Command {
-    let mut cmd = Command::new(harness::program(backend));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.arg("check").arg(spec).args([
         "--cpu",
         "--cpu-backend",

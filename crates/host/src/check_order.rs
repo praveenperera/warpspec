@@ -3110,9 +3110,13 @@ mod tests {
                 0
             }
 
-            // x = 9 violates Inv
+            // x = 9 violates Inv, whose value at x = 8 leaves its encoding
             fn invariants_hold(s: &Self::St) -> u32 {
-                u32::from(s[0] == 9)
+                match s[0] {
+                    9 => 1,
+                    8 => 1 | INV_OVF,
+                    _ => 0,
+                }
             }
 
             fn invariant_failures(s: &Self::St, f: &mut dyn FnMut(u32)) {
@@ -3247,8 +3251,7 @@ mod tests {
                 seen_states: false,
                 search,
             };
-            let storage = crate::Storage::default().resolve().unwrap();
-            search::run::<P>(&mut Discoveries::new(&storage).unwrap(), &request, &storage).unwrap()
+            search::run::<P>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
         }
 
         fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
@@ -3317,7 +3320,7 @@ mod tests {
         #[test]
         fn conform_refuses_unfinished_walks() {
             use crate::conform::test_support::expansion;
-            use warpspec_abi::{INV_EVAL_ERROR, MULT_MAX, PRUNED_TRUNCATED};
+            use warpspec_abi::{FAULT_OVERFLOW, MULT_MAX};
 
             for (copies, outcome, count, malformed) in [
                 (1, KEPT, Count::Exact, true),
@@ -3326,39 +3329,68 @@ mod tests {
                 (0, KEPT, Count::Exact, false),
                 (MULT_MAX + 1, KEPT, Count::Exact, false),
                 (1, BuildOutcome::Fork, Count::Exact, false),
-                (1, BuildOutcome::Failed { fault: FAULT_EVAL, site: 0 }, Count::Exact, false),
-                (1, BuildOutcome::Pruned { code: PRUNED_TRUNCATED }, Count::Exact, false),
-                (1, BuildOutcome::Pruned { code: INV_EVAL_ERROR | 1 }, Count::Exact, false),
+                (1, BuildOutcome::Failed { fault: FAULT_OVERFLOW, site: 0 }, Count::Exact, false),
+                (1, BuildOutcome::Pruned { code: u32::MAX }, Count::Exact, false),
             ] {
                 SCRIPT.with_borrow_mut(|s| *s = Script { builds: vec![(0, copies, outcome, 1)], count, malformed });
                 assert!(expansion::<Scripted>().is_err(), "{copies} {outcome:?}");
             }
         }
 
-        /// A pruned successor its slot cut short holds no value to check, which stops matching
-        /// only while a check is on, as the interpreter checks a pruned state only then
+        /// No behavior a log follows passes through a pruned successor, so matching goes past one
+        /// its slot cut short or whose check raised, whether or not it checks anything itself
         #[test]
-        fn conform_stops_on_a_cut_pruned_successor_only_while_checking() {
+        fn conform_passes_over_the_checks_of_pruned_successors() {
             use crate::conform::{Match, MatchOptions, observe::RawLog, reply};
             use crate::generated::WithModel;
-            use warpspec_abi::PRUNED_TRUNCATED;
+            use warpspec_abi::{INV_EVAL_ERROR, PRUNED_TRUNCATED};
 
             let log = RawLog::parse("[{},{}]").unwrap();
-            for no_invariants in [true, false] {
+            for (code, no_invariants) in [
+                (PRUNED_TRUNCATED, true),
+                (PRUNED_TRUNCATED, false),
+                (INV_EVAL_ERROR | 1, true),
+                (INV_EVAL_ERROR | 1, false),
+            ] {
                 SCRIPT.with_borrow_mut(|s| *s = Script {
-                    builds: vec![(0, 1, BuildOutcome::Pruned { code: PRUNED_TRUNCATED }, 2), (0, 1, KEPT, 1)],
+                    builds: vec![(0, 1, BuildOutcome::Pruned { code }, 2), (0, 1, KEPT, 1)],
                     count: Count::Exact,
                     malformed: false,
                 });
                 let options = MatchOptions { hidden: 0, no_stutter: true, no_invariants, max_frontier: 1, nearest: 1, behavior: false };
                 let report = reply(Match { log: &log, options: &options, skip_liveness: false }.run::<Scripted>()).unwrap();
-                if no_invariants {
+                assert_eq!(report["status"], "ok", "{report}");
+                let answer = &report["conform"];
+                assert_eq!(answer["verdict"], "conforms");
+                assert_eq!(answer["explored"], 2);
+                assert_eq!(answer["matched"], 2);
+                assert_eq!(answer["frontier"], 1);
+            }
+        }
+
+        /// A successor Next raises on leaves the others, which can show that a log conforms. A
+        /// mismatch might only be the missing step, so it is no answer
+        #[test]
+        fn conform_answers_past_a_raised_successor_only_where_the_log_conforms() {
+            use crate::conform::{Match, MatchOptions, observe::RawLog, reply};
+            use crate::generated::WithModel;
+
+            let log = RawLog::parse("[{},{}]").unwrap();
+            let raised = BuildOutcome::Failed { fault: FAULT_EVAL, site: 0 };
+            for (builds, conforms) in [
+                (vec![(0, 1, raised, 2), (0, 1, KEPT, 1)], true),
+                (vec![(0, 1, KEPT, 1), (0, 1, raised, 2)], true),
+                (vec![(0, 1, raised, 2)], false),
+            ] {
+                SCRIPT.with_borrow_mut(|s| *s = Script { builds, count: Count::Exact, malformed: false });
+                let options = MatchOptions { hidden: 0, no_stutter: true, no_invariants: false, max_frontier: 1, nearest: 1, behavior: false };
+                let report = reply(Match { log: &log, options: &options, skip_liveness: false }.run::<Scripted>()).unwrap();
+                if conforms {
                     assert_eq!(report["status"], "ok", "{report}");
                     let answer = &report["conform"];
                     assert_eq!(answer["verdict"], "conforms");
-                    assert_eq!(answer["explored"], 2);
-                    assert_eq!(answer["matched"], 2);
-                    assert_eq!(answer["frontier"], 1);
+                    assert_eq!(answer["explored"], 1);
+                    assert!(answer["notes"][0].as_str().unwrap().contains("the log conforms without"), "{report}");
                 } else {
                     assert_eq!(report["status"], "incomplete", "{report}");
                     assert!(report.get("conform").is_none(), "{report}");
@@ -3403,7 +3435,7 @@ mod tests {
             assert_eq!(damage(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
         }
 
-        fn indexed_claim(storage: &crate::ResolvedStorage, word: u64) -> SearchExit {
+        fn indexed_claim(storage: &crate::Storage, word: u64) -> SearchExit {
             SCRIPT.with_borrow_mut(|s| *s = Script {
                 builds: vec![(0, 2, KEPT, word), (1, 1, KEPT, 9)], count: Count::Exact, malformed: false,
             });
@@ -3424,7 +3456,7 @@ mod tests {
         #[test]
         fn bitmap_returns_the_original_discovery() {
             let _runtime = crate::rt::test_support::runtime_alone();
-            let exit = indexed_claim(&crate::Storage::default().resolve().unwrap(), 255);
+            let exit = indexed_claim(&Default::default(), 255);
             let row = &expansion(&exit).path.last;
             assert_eq!(row.emissions[0].candidate.admission, Admission::New);
             assert_eq!(row.emissions[1].candidate.admission, Admission::Visited);
@@ -3434,11 +3466,11 @@ mod tests {
         #[test]
         fn wide_claims_keep_colliding_low_words_after_the_index_moves_to_disk() {
             let _runtime = crate::rt::test_support::runtime_alone();
-            use crate::{Memory, Storage, StorageTable};
+            use crate::{Storage, StorageTable};
             let dir = std::env::temp_dir().join(format!("warpspec-wide-{}", std::process::id()));
             // x = 256 has the same low hash as the root but a different high word
-            for memory in [Memory::Automatic, Memory::Spill { dir: dir.clone(), ram: Some(32) }] {
-                let storage = Storage { table: StorageTable::Wide, memory, ..Default::default() }.resolve().unwrap();
+            for spill in [None, Some((dir.clone(), 32))] {
+                let storage = Storage { table: StorageTable::Wide, spill, ..Default::default() };
                 let exit = indexed_claim(&storage, 256);
                 let row = &expansion(&exit).path.last;
                 assert_eq!(row.emissions[0].candidate.admission, Admission::New);
@@ -3532,6 +3564,26 @@ mod tests {
             ]));
         }
 
+        /// An invariant whose value leaves its encoding is no violation a continued search can
+        /// list and go on from: the search stops there with no answer, whether TLC keeps the
+        /// successor or prunes it and whatever violations came before
+        #[test]
+        fn a_continued_search_stops_where_an_invariant_leaves_its_encoding() {
+            let _runtime = crate::rt::test_support::runtime_alone();
+            let continued = |overflow| settle_with(vec![(0, 1, KEPT, 9), overflow], Count::Exact, Search::Continue, false);
+            assert_eq!(
+                refusal(&continued((0, 1, BuildOutcome::Pruned { code: 1 | INV_OVF }, 5))),
+                "missing continued pruned invariant evidence"
+            );
+            assert_eq!(refusal(&continued((0, 1, KEPT, 8))), "missing successor invariant evidence");
+            // without the overflow the same search ends with the violation alone
+            use warpspec_abi::wire::claim::ContinueExit;
+            let SearchExit::Continue(ContinueExit::Finished { violations, .. }) = continued((0, 1, KEPT, 1)) else {
+                panic!("the search finishes")
+            };
+            assert_eq!(violations.len(), 1);
+        }
+
         #[test]
         fn a_failed_build_settles_as_the_gpu_records_do() {
             let _runtime = crate::rt::test_support::runtime_alone();
@@ -3551,7 +3603,14 @@ mod tests {
             for site in [0, warpspec_abi::COMPOSED_SITE, warpspec_abi::GENERATED_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_OVERFLOW, site)), "invalid encoding limit site");
             }
-            for site in [warpspec_abi::GENERATED_SITE, warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
+            // a state TLC counted and failed to fingerprint, which no emission lists
+            let site = warpspec_abi::GENERATED_SITE;
+            let exit = failed(FAULT_EVAL, site);
+            let e = expansion(&exit);
+            let fault = ClaimFault { site, raised: RaisedKind::Core };
+            assert_eq!(e.failure, ExpansionFault::Fingerprint { occurrence: at(0, 1), fault });
+            assert_eq!(e.path.last.emissions.len(), 1);
+            for site in [warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_EVAL, site)), "invalid raised fault site");
             }
             assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
@@ -3677,8 +3736,7 @@ mod tests {
                 seen_states: false,
                 search: Search::Bfs,
             };
-            let storage = crate::Storage::default().resolve().unwrap();
-            let exit = search::run::<Scripted>(&mut Discoveries::new(&storage).unwrap(), &request, &storage).unwrap();
+            let exit = search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
             assert_eq!(damage(&exit), "malformed original build evidence");
         }
 

@@ -251,7 +251,9 @@ impl<'a> Spec<'a> {
     ) -> R<(CoreVal, CoreVal)> {
         let sets = self.bind_sets(c.binds, &c.env, st, id)?;
         let y = self.value(b, env, st)?;
-        if !sorts::of(&y).is_function() {
+        let ys = sorts::of(&y);
+        let untyped = ys == Sort::Model && model_member(&y, self.types.typed()) == Some(false);
+        if !ys.is_function() && !untyped {
             return unsupported(
                 DeclineRule::LazyValue,
                 "a lazy function compared to a possible non-function",
@@ -645,7 +647,9 @@ impl<'a> Spec<'a> {
         let Sort::Function { dom, .. } = sorts::of(f) else {
             return None;
         };
-        (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+        // an empty part of the domain tests its keys too, and the graph does not show its kind
+        (kind == FuncKind::LazyAlike
+            && !sorts::contains(&dom, &Sort::Bottom)
             && matches!(ks, Sort::Set(_) | Sort::Model | Sort::Bool)
             && self.keyed_alike(k, &dom))
         .then_some(GraphKeys::Mixed)

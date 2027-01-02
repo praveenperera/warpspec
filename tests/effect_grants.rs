@@ -1,9 +1,9 @@
 //! A runner may select only its own complete, effect-free evaluation
 
-#[path = "../src/runner/probe.rs"]
-pub mod probe;
+#[path = "../src/runner/runtime.rs"]
+pub mod runtime;
 
-use probe::Probe;
+use runtime::Probe;
 use std::fs;
 use tempfile::TempDir;
 use warpspec_abi::effect_gate::{LiveOwner, Observation, SpeculativeRun};

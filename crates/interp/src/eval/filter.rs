@@ -10,7 +10,7 @@ use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::effects::Deferral;
-use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push};
+use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push, push_members};
 use crate::eval::members::{Members, Walked};
 use crate::eval::op_cache::Fold;
 use crate::eval::startup::Folding;
@@ -118,8 +118,10 @@ impl<'p> FilterSite<'_, 'p> {
         let reducible = value::is_reducible(&set);
         // TLC keeps these predicates unevaluated until a later operation needs
         // their members. In particular, a discarded successor does not run them.
+        // A value that is no set is refused there too.
         if !reducible
-            && (matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
+            && (!set.is_set()
+                || matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
                 || expr_has_effects(self.body))
         {
             return self.keep_lazy(m, set);
@@ -259,6 +261,7 @@ impl<'p> FilterSite<'_, 'p> {
         out: &mut Vec<Value>,
     ) -> R<()> {
         let budget = m.budget();
+        let made = m.bound_made(self.bind, self.env, self.cx);
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
@@ -269,7 +272,7 @@ impl<'p> FilterSite<'_, 'p> {
             } else {
                 m.converted_slots(self.bind, &x)?
             };
-            let env2 = push(self.env, slots);
+            let env2 = push_members(self.env, slots, &made);
             if m.bool(self.body, &env2, self.cx)? {
                 budget.push(out, x)?;
                 if reducible {
@@ -567,7 +570,7 @@ impl<'p> Machine<'p> {
     }
 
     /// The set the lazy filter `id` filters
-    pub(super) fn filter_set(&self, id: value::LazyFilterId) -> Value {
+    pub(crate) fn filter_set(&self, id: value::LazyFilterId) -> Value {
         self.lazy.filters.borrow()[id.0 as usize].set.clone()
     }
 

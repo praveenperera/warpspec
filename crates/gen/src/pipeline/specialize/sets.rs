@@ -26,9 +26,9 @@ mod masks;
 mod members;
 mod stream;
 mod structure;
-mod union;
 
 use crate::pipeline::DeclineRule;
+use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
@@ -42,7 +42,7 @@ use super::env::{
 use super::varying::varies;
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
-    ExceptUpdate, FuncKind, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, computed,
+    ExceptUpdate, FuncKind, Held, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, computed,
     enumerates_distinct, func_kind, func_kind_at, inspect_set, member_func_kind, set_form,
     unwrap_set,
 };
@@ -178,9 +178,11 @@ pub(super) enum SetVal<'a> {
     Value(CoreVal),
     /// A set TLC may hold lazily without a syntactic structure this pass decomposes: testing
     /// any member against it declines or traps instead of guessing canonical membership
-    Opaque(CoreVal),
+    Opaque,
     /// A set TLC may test in another order, or compute where this tests it by its parts
     Doubtful(Box<SetVal<'a>>),
+    /// A set an earlier operation may have listed, where an error in its test stops the run
+    Unsettled(Box<SetVal<'a>>),
     Listed(Vec<CoreVal>),
     Nat,
     Int,
@@ -379,6 +381,23 @@ impl<'a> Spec<'a> {
         Ok(v)
     }
 
+    /// Runs `f`, a test TLC makes only of a function it has not built, where the syntax does not
+    /// tell whether it has. An error in the test stops the run
+    pub(super) fn unsettled<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.open();
+        let r = self.raising(Raising::Unsettled, f);
+        let stmts = self.close();
+        let v = r?;
+        if stmts_need_runtime(&stmts) {
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a runtime test of the key of a possibly unconverted lazy function",
+            );
+        }
+        stmts.into_iter().for_each(|s| self.b.push(s));
+        Ok(v)
+    }
+
     /// Bind a bounded producer independently of any state variable that uses it
     pub(super) fn produce(
         &mut self,
@@ -548,6 +567,16 @@ impl<'a> Spec<'a> {
                 DeclineRule::LazyValue,
                 "membership in the domain of a shared lazy function",
             ),
+            SetForm::KeptDomain {
+                op,
+                expr,
+                frames,
+                source,
+            } => match self.facts.held_functions.at(op, Some(expr.id())) {
+                Held::Built => Ok(SetVal::Value(self.value(expr, &frames, st)?)),
+                Held::Unbuilt => self.form_val(*source, st),
+                Held::Either => Ok(SetVal::Unsettled(Box::new(self.form_val(*source, st)?))),
+            },
             SetForm::Nat => Ok(SetVal::Nat),
             SetForm::Int => Ok(SetVal::Int),
             SetForm::Strings => Ok(SetVal::Strings),
@@ -621,12 +650,12 @@ impl<'a> Spec<'a> {
                 }
                 Ok(SetVal::Product(out))
             }
-            SetForm::Union { held, parts } => {
+            SetForm::Union { order, parts } => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
                     out.push(self.form_val(p, st)?);
                 }
-                self.union_val(held, out, None)
+                Ok(union(order, out))
             }
             SetForm::Intersect(a, b) => {
                 let a = self.form_val(*a, st)?;
@@ -667,7 +696,7 @@ impl<'a> Spec<'a> {
                     if !matches!(sorts::of(&val), Sort::Set(_) | Sort::Dynamic | Sort::Bottom) {
                         return Ok(SetVal::Value(val));
                     }
-                    return Ok(SetVal::Opaque(val));
+                    return Ok(SetVal::Opaque);
                 }
                 let known = self.computed_val(st, expr, &env, &val);
                 let set = SetVal::Value(val);

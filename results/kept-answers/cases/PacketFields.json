@@ -63,26 +63,12 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1), (\"id\" :> 0)}"
-          },
-          {
-            "packets": "{(\"id\" :> 0)}"
-          },
-          {
-            "packets": "{}"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
     },
     "simulate": {
       "walks": [

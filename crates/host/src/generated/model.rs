@@ -3,11 +3,14 @@
 
 use super::*;
 
-/// Refuses liveness PROPERTIES no graph answers ([`SpecMeta::temporal_graph`]), and those of a
-/// library too old to list the atoms TLC tests under a VIEW
+/// Refuses liveness PROPERTIES under both a VIEW and a SYMMETRY. Under a VIEW the graph's
+/// nodes are views, each the first state found with it, as TLC's are; under SYMMETRY too the
+/// temporal pass walks single states, whose fingerprints are not their views
 pub(crate) fn view_liveness_ok<P: Spec>() -> Result<()> {
-    if let Err(why) = P::meta().temporal_graph() {
-        return Err(Report::new(crate::HostStop::need_skip_liveness(why.to_string())));
+    if P::meta().view && P::meta().symmetry {
+        return Err(Report::new(crate::HostStop::need_skip_liveness(
+            "liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)",
+        )));
     }
     if P::meta().view && P::meta().live.tableau.is_none() {
         return Err(Report::new(crate::HostStop::need_skip_liveness(
@@ -158,6 +161,11 @@ pub trait Spec: 'static {
     /// `s`, a step atom on `s -> t`. `live_state` and `live_step` report only that an atom
     /// raised; 0 when none of its checks fails or the model cannot tell
     fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32;
+    /// How long the model has compiled code on demand since it was loaded, which is no part of
+    /// a search that waited for it. Only a model the JIT compiled in this process does so
+    fn compiled_on_demand() -> core::time::Duration {
+        core::time::Duration::ZERO
+    }
     /// Variable `i` of `s` as a TLA+ value
     fn decode_var(s: &Self::St, i: usize) -> Result<trace::Val>;
     /// Variable `i` of `s` as TLA+ text
@@ -276,12 +284,6 @@ pub(crate) enum ActionKey {
 }
 
 impl SpecMeta {
-    /// The graph that answers the model's temporal PROPERTIES, if any does
-    pub(crate) fn temporal_graph(&self) -> Result<warpspec_abi::check_order::TemporalGraph, warpspec_abi::check_order::MergedTwice> {
-        use warpspec_abi::check_order::{Reductions, TemporalGraph};
-        TemporalGraph::select(Reductions { view: self.view, permutes: self.symmetry })
-    }
-
     pub(crate) fn action_key(&self, slot: u32) -> ActionKey {
         let i = slot as usize;
         match self.tlc_action_ids.get(i) {

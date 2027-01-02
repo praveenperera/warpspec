@@ -9,6 +9,16 @@ use super::super::effects::EffectFacts;
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
 
+/// What the members of a set show of the kinds its parts test
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Without a member there is no key to test
+    Alone,
+    /// A member of another part can hide that this one is empty, and it still tests every key, as
+    /// a product does. A powerset is never empty, and a listed set without a member tests nothing
+    Joined,
+}
+
 /// How TLC holds a set
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SetClass {
@@ -53,26 +63,6 @@ impl UnionOrder {
     }
 }
 
-/// How TLC holds a union it may not compute at once
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnionForm {
-    /// Unbuilt, its operands tested in this order where the syntax tells it
-    Lazy(Option<UnionOrder>),
-    /// Unbuilt or as one enumeration, which compares the members of the operands and so may
-    /// raise before any member is tested
-    MayBuild,
-}
-
-impl UnionForm {
-    /// The form for operands TLC computes at once or not as `left` and `right` say
-    pub(crate) fn of(left: Option<bool>, right: Option<bool>) -> UnionForm {
-        match (left, right) {
-            (Some(false), _) | (_, Some(false)) => UnionForm::Lazy(UnionOrder::of(left, right)),
-            (Some(true) | None, Some(true) | None) => UnionForm::MayBuild,
-        }
-    }
-}
-
 impl SetClass {
     /// Whether TLC computes with the set at once, keeps it lazily, or may do either
     pub fn reduces(self) -> Option<bool> {
@@ -99,6 +89,15 @@ impl SetClass {
                 | LazyForm::Infinite,
             )
             | SetClass::Unknown => false,
+        }
+    }
+
+    /// The class of the domain TLC lists as it builds a function over a set of this class
+    pub(in crate::pipeline::analysis) fn listed(self) -> SetClass {
+        match self {
+            SetClass::Enumerated | SetClass::Lazy(_) => SetClass::Enumerated,
+            SetClass::Interval => SetClass::Interval,
+            SetClass::Reduced | SetClass::Unknown => SetClass::Reduced,
         }
     }
 
@@ -390,7 +389,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             return SetClass::Unknown;
         };
         if let Some((body, inner)) = self.follow(f, frames) {
-            return self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
+            let written =
+                self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
+            return self.vars.kept.domain_class(f, written);
         }
         if let ExprKind::FuncCons(binds, _) = &f.kind {
             return match binds.as_slice() {
@@ -403,7 +404,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             FuncKind::Tuple | FuncKind::Interval | FuncKind::LazyInterval => SetClass::Interval,
             FuncKind::Built | FuncKind::BuiltNonInterval => SetClass::Reduced,
             FuncKind::Record | FuncKind::Listed | FuncKind::LazyListed => SetClass::Enumerated,
-            FuncKind::Lazy | FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {
+            FuncKind::Lazy
+            | FuncKind::LazyAlike
+            | FuncKind::NonInterval
+            | FuncKind::NotFunction
+            | FuncKind::Unknown => {
                 if self.settled_as(Asked::Listed, f, frames, next) {
                     SetClass::Enumerated
                 } else if self.settled_as(Asked::Keyed, f, frames, next) {
@@ -467,6 +472,46 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.enumerates_distinct(&b.set, effects, &env, next);
         }
         false
+    }
+
+    /// Whether testing a key of the kind of the members of `e` fails nowhere that listing `e` does
+    /// not. A filter or a difference tests no more of a key than it did to list it
+    pub(super) fn of_one_kind<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        self.one_kind(e, frames, Shown::Alone, depth)
+    }
+
+    fn one_kind<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        shown: Shown,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        if let Some((e, frames)) = self.follow(e, frames) {
+            return self.one_kind(e, &frames, shown, next);
+        }
+        let part = |x: &'a Expr| self.one_kind(x, frames, shown, next);
+        let alone = shown == Shown::Alone;
+        match &e.kind {
+            ExprKind::Builtin(BuiltinId::Subset, args) => args.iter().all(part),
+            ExprKind::Builtin(BuiltinId::Union | BuiltinId::Intersect, args) => args
+                .iter()
+                .all(|x| self.one_kind(x, frames, Shown::Joined, next)),
+            ExprKind::FuncSet(from, to) => alone && part(from) && part(to),
+            ExprKind::RecordSet(fields) => alone && fields.iter().all(|(_, x)| part(x)),
+            ExprKind::Product(sets) => alone && sets.iter().all(part),
+            ExprKind::SetFilter(b, _) => alone && !b.tuple && part(&b.set),
+            ExprKind::Builtin(BuiltinId::SetMinus, args) => alone && args.first().is_some_and(part),
+            _ => self.class(e, frames, next).reduces() == Some(true),
+        }
     }
 
     pub(super) fn domain_source<F: ShapeFrames<'a>>(

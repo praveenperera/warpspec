@@ -35,7 +35,7 @@ pub mod text;
 
 pub use error::{
     ArithmeticFault, Failure, Fault, FaultClass, MessageProvenance, NoAnswer, R, Refusal,
-    ResourceStop, TlcError, TlcException, undefined_identifier,
+    ResourceStop, TlcError, TlcException, too_many_elements, undefined_identifier,
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,

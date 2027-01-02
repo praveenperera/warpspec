@@ -19,6 +19,17 @@ pub fn undefined_identifier(m: &str) -> Option<&str> {
         .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
 }
 
+/// TLC's message for a set of more elements than `-maxSetSize` allows, up to that bound
+const SET_BOUND: &str = "Attempted to construct a set with too many elements (>";
+
+/// The rest of TLC's message for a set past its bound, after the bound
+const SET_BOUND_END: &str = ").";
+
+/// TLC's message for listing a set of more elements than `bound`, its `-maxSetSize`
+pub fn too_many_elements(bound: u64) -> String {
+    format!("{SET_BOUND}{bound}{SET_BOUND_END}")
+}
+
 /// The start of TLC's message for an integer result past its 32 bits
 /// (`EC.TLC_MODULE_OVERFLOW`, code 2178), before the operation written out.
 const OVERFLOW_PREFIX: &str = "Overflow when computing ";
@@ -234,8 +245,11 @@ impl TlcError {
         Some(match self {
             Self::Assert(_) => 2132,
             Self::Arithmetic(ArithmeticFault::DivisionByZero, _) => 2179,
-            Self::Arithmetic(ArithmeticFault::InvalidModulo, _) => 2169,
-            Self::Arithmetic(ArithmeticFault::InvalidPower, _) => 2180,
+            Self::Arithmetic(
+                ArithmeticFault::InvalidModulo | ArithmeticFault::NegativeExponent,
+                _,
+            ) => 2169,
+            Self::Arithmetic(ArithmeticFault::ZeroPower, _) => 2180,
             Self::EmptySequence(_) => 2184,
             Self::Overflow(_) => 2178,
             Self::Undefined(_) => 2280,
@@ -350,6 +364,21 @@ impl Fault {
     /// An error TLC's core evaluator raises, such as a function applied outside its domain.
     pub fn eval(m: impl Into<String>) -> Self {
         Fault::Eval(m.into())
+    }
+
+    /// TLC's error for listing a set of more elements than `bound`, its `-maxSetSize`
+    pub fn too_many_elements(bound: u64) -> Self {
+        Self::eval(too_many_elements(bound))
+    }
+
+    /// Whether TLC raises this listing a set past its bound (`ValueVec.ensureCapacity`), with a
+    /// `util.WrongInvocationException`, which a handler of its own two evaluation exceptions
+    /// lets pass
+    pub fn is_too_many_elements(&self) -> bool {
+        matches!(self, Self::Eval(m) if m
+            .strip_prefix(SET_BOUND)
+            .and_then(|m| m.strip_suffix(SET_BOUND_END))
+            .is_some_and(|bound| bound.parse::<u64>().is_ok()))
     }
 
     /// An identifier evaluation reaches with no value, with the message `m`.
@@ -469,7 +498,7 @@ impl Fault {
             Self::Arithmetic(ArithmeticFault::DivisionByZero, m) if m == DIVISION_BY_ZERO => {
                 Exact(DIVISION_BY_ZERO)
             }
-            Self::Arithmetic(ArithmeticFault::InvalidPower, m) if m == ZERO_POWER_ZERO => {
+            Self::Arithmetic(ArithmeticFault::ZeroPower, m) if m == ZERO_POWER_ZERO => {
                 Exact(ZERO_POWER_ZERO)
             }
             _ => Diagnostic,
@@ -568,8 +597,10 @@ pub enum ArithmeticFault {
     DivisionByZero,
     /// Nonpositive modulo divisor
     InvalidModulo,
-    /// Negative exponent or zero raised to zero
-    InvalidPower,
+    /// Negative exponent
+    NegativeExponent,
+    /// Zero raised to zero
+    ZeroPower,
 }
 
 impl fmt::Display for TlcError {

@@ -197,9 +197,12 @@ impl<'t> Admitted<'t> {
 
     /// Search with this run's explicit storage policy
     pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, NativeError> {
-        super::in_process(&self.request, |request| {
+        // only the claim needs the child's strict decoder. The steps of a state graph are as
+        // many as the search took, and their reader checks them
+        let mut graph = None;
+        let settled = super::in_process(&self.request, |request| {
             let storage = storage.clone().resolve()?;
-            let exit = catch_unwind(AssertUnwindSafe(|| {
+            let mut exit = catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: `new`'s contract keeps the table valid for `'t`, which this borrow
                 // is within, and the session calls none of it after it returns
                 unsafe {
@@ -214,9 +217,12 @@ impl<'t> Admitted<'t> {
                 }
             }))
             .map_err(|p| eyre!("the model stopped the host: {}", panic_text(p.as_ref())))??;
+            graph = exit.take_graph();
             exit.encode()
-        })
-        .map_err(NativeError::Host)
+        });
+        settled
+            .map(|exit| exit.with_graph(graph))
+            .map_err(NativeError::Host)
     }
 }
 

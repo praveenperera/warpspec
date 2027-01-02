@@ -31,7 +31,7 @@ fn cache_dir() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(harness::program_for(args))
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .env("WARPSPEC_TIER0", "off")
         .args(args)
         .arg("--cache-dir")
@@ -469,7 +469,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
 #[test]
 fn tlc_dfid_reports_the_deadlocked_path_and_whole_initial_batch() {
     for cpu in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
-        let out = Command::new(harness::program(cpu))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(repo())
             .args([
                 "tlc",
@@ -523,6 +523,12 @@ fn dfid_refuses_what_it_cannot_run() {
     };
     usage(&["--dfid", "0"], "2 or more");
     usage(&["--dfid", "3", "--compact", "1024"], "--compact");
+    let (out, v) = dfid(&["tests/specs/Jugs.tla", "--gpu"], 3);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["mode"], "dfid", "{v}");
+    assert_eq!(v["error"]["message"], "--dfid requires a CPU search");
+    assert_eq!(v["error"]["reason"], "unsupported");
+    assert!(v["stats"].is_null(), "{v}");
     usage(&["--dfid=3", "--compact", "1024"], "--compact");
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");
     usage(&["--dfid", "3", "--trace-limit", "100"], "--trace-limit");
@@ -751,7 +757,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
         },
     };
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
-    use warpspec_host::{Memory, SeenStates};
+    use warpspec_host::SeenStates;
 
     for (name, depth, generated, distinct, path, deadlock) in [
         ("Countdown", 4, 7, 4, &[][..], true),
@@ -795,18 +801,11 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             Table::Compact(16.try_into().unwrap()),
             Table::Wide,
         ] {
-            for memory in [
-                Memory::Automatic,
-                Memory::Spill {
-                    dir: dir.path().to_owned(),
-                    ram: Some(0),
-                },
-            ] {
+            for spill in [None, Some((dir.path().to_owned(), 0))] {
                 let storage = Storage {
                     table,
                     slots: matches!(table, Table::Compact(_)).then(|| width.try_into().unwrap()),
-                    frontier: Some(width.try_into().unwrap()),
-                    memory,
+                    spill,
                     ..Default::default()
                 };
                 let (claim, _, states) = run.search_with(&storage).unwrap().into_parts();
@@ -867,26 +866,19 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             }
         }
         if width == 2 {
-            let one = Some(std::num::NonZeroU64::MIN);
-            for (slots, frontier, limit) in [
-                (one, None, CapacityKind::TableFull),
-                (None, one, CapacityKind::FrontierFull),
-            ] {
-                let storage = Storage {
-                    table: Table::Compact(16.try_into().unwrap()),
-                    slots,
-                    frontier,
-                    ..Default::default()
-                };
-                let stopped = run.search_with(&storage).unwrap();
-                assert!(
-                    matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit })
-                );
-                assert_eq!(
-                    stopped.claim().unverified_totals(),
-                    ClosingTotals::Unavailable
-                );
-            }
+            let storage = Storage {
+                table: Table::Compact(16.try_into().unwrap()),
+                slots: Some(std::num::NonZeroU64::MIN),
+                ..Default::default()
+            };
+            let stopped = run.search_with(&storage).unwrap();
+            assert!(
+                matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit: CapacityKind::TableFull })
+            );
+            assert_eq!(
+                stopped.claim().unverified_totals(),
+                ClosingTotals::Unavailable
+            );
         }
     }
 }

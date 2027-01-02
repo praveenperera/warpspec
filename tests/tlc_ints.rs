@@ -2,14 +2,15 @@
 //! code by `warpspec check --tlc-ints` on the Cranelift JIT and the rustc runner, and by
 //! `warpspec tlc`, on the models in `tests/specs/tlc_ints`
 //!
-//! The exit codes and messages in `CASES` are TLC's (2026.12.01, rev faafd17). `the_errors_are_tlcs`
-//! runs TLC on every case and checks them
+//! The exit codes and messages in `CASES` are TLC's (2026.12.01, rev faafd17). With TLC's jar
+//! at hand (`TLA2TOOLS_JAR`, or `tools/tla2tools.jar`) and `java` on the PATH,
+//! `the_errors_are_tlcs` runs TLC on every case and checks them; TLC is a dev-time oracle
+//! only
 
 #[path = "support/harness.rs"]
 mod harness;
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
 
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use harness::{AUTO_COLD, counts, json, repo, run, stdout};
@@ -29,7 +30,7 @@ struct Case {
 struct Error {
     /// The JSON report's `error.kind`
     kind: &'static str,
-    /// What an overflow was computing
+    /// What an overflow was computing, the JSON report's `error.computing`
     computing: Option<&'static str>,
     /// TLC's message, which TLC and `warpspec tlc` print
     message: &'static str,
@@ -241,13 +242,15 @@ fn assert_check(c: &Case, backend: &str, extra: &[&str]) {
         }
     }
     if let Some(e) = &c.error {
-        let kind = match c.cfg {
-            "InitOver" => "init_evaluation",
-            "InvInit" | "PropInit" | "InvLater" | "PropLater" => "evaluation",
-            _ => e.kind,
+        let site = match c.cfg {
+            "InitOver" => "init",
+            "InvInit" | "PropInit" | "InvLater" | "PropLater" => "invariant",
+            _ => "next",
         };
         assert_eq!(v["result"], "error", "{at}");
-        assert_eq!(v["error"]["kind"], kind, "{at}");
+        assert_eq!(v["error"]["kind"], e.kind, "{at}");
+        assert_eq!(v["error"]["site"], site, "{at}");
+        assert_eq!(v["error"]["computing"].as_str(), e.computing, "{at}");
         let message = e
             .computing
             .map(|x| format!("Overflow when computing {x}"))
@@ -279,10 +282,8 @@ fn arithmetic_errors_are_not_layout_failures() {
         for backend in [AUTO_COLD, "interp"] {
             assert_check(c, backend, &[]);
         }
-        if !matches!(
-            c.cfg,
-            "Cdot" | "Level" | "InvInit" | "InvLater" | "PropInit" | "PropLater"
-        ) {
+        // the compiler keeps no level of a step for `TLCGet`
+        if c.cfg != "Level" {
             for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 assert_check(c, backend, &[]);
             }
@@ -394,9 +395,98 @@ fn warpspec_tlc_uses_tlcs_integers() {
     }
 }
 
+/// `warpspec tlc` on `cfg` of Overflow, and what it prints
+fn tlc(cfg: &str, flags: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(flags)
+        .args(["-config", &format!("{cfg}.cfg"), "Overflow"])
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(repo().join(DIR))
+        .output()
+        .unwrap();
+    (out.status.code(), stdout(&out))
+}
+
+/// TLC overflows in the ACTION_CONSTRAINT `x' + 1 > 0` on the successor x = 2147483647, traces
+/// it as Stay's error and counts that successor
+#[test]
+fn an_overflow_in_an_action_constraint_is_tlcs_error() {
+    let (code, text) = tlc("Constr", &[]);
+    assert_eq!(code, Some(255), "{text}");
+    let stay = "<Stay line 23, col 9 to line 23, col 19 of module Overflow>";
+    assert!(
+        text.contains(&format!(
+            "Error: Overflow when computing 2147483647+1\n\
+             Error: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 2147483647\n\n\
+             State 2: {stay}\nx = 2147483647\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 states generated, 1 distinct states found"),
+        "{text}"
+    );
+    // a compiled search, which keeps no trace here, gives the same error and counts
+    let constr = case(
+        "Constr",
+        255,
+        overflow("2147483647+1", "Overflow when computing 2147483647+1"),
+    );
+    assert_check(&constr, "jit", &["--no-trace"]);
+}
+
+/// The frames TLC (2026.11.28) prints for each error under `-tool`: its general error holds an
+/// overflow computing the initial states, the invariant's error holds it on a later state, and
+/// in an action it stands alone
+#[test]
+fn tool_frames_the_overflow_as_tlc_does() {
+    let frame = |code: u16, class: u8, text: &str| {
+        format!("@!@!@STARTMSG {code}:{class} @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
+    };
+    let says = "Overflow when computing 2147483647+1";
+    let nested = frame(2178, 0, says);
+    let nested = nested.trim_end();
+    let initial = frame(1000, 1, nested);
+    let later = |name: &str| {
+        frame(
+            2111,
+            1,
+            &format!("Evaluating invariant {name} failed.\n{nested}"),
+        )
+    };
+    let exponent = "The second argument of ^ should be a natural number, but instead it is:\n-1";
+    for (cfg, exit, want) in [
+        ("InitOver", 75, initial.clone()),
+        ("InvInit", 75, initial.clone()),
+        ("PropInit", 75, initial),
+        ("InvLater", 76, later("Inv")),
+        ("PropLater", 76, later("Prop")),
+        ("Add", 255, frame(2178, 1, says)),
+        ("Constr", 255, frame(2178, 1, says)),
+        ("ZeroPow", 255, frame(2180, 1, "0^0 is undefined.")),
+        ("NegExp", 255, frame(2169, 1, exponent)),
+    ] {
+        let (code, text) = tlc(cfg, &["-tool"]);
+        assert_eq!(code, Some(exit), "{cfg}: {text}");
+        assert!(text.contains(&want), "{cfg}: want\n{want}\nin\n{text}");
+    }
+}
+
+/// TLC's jar, when it is at hand
+fn tlc_jar() -> Option<PathBuf> {
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
+    let java = Command::new("java").arg("-version").output();
+    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
+}
+
 #[test]
 fn the_errors_are_tlcs() {
-    let Some(jar) = live_tlc::jar() else {
+    let Some(jar) = tlc_jar() else {
+        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -404,7 +494,7 @@ fn the_errors_are_tlcs() {
         let runs: Vec<_> = CASES
             .iter()
             .map(|c| {
-                let (jar, meta) = (jar, meta.path());
+                let (jar, meta) = (&jar, meta.path());
                 s.spawn(move || {
                     // TLC composes actions under the property its own tests set
                     let out = Command::new("java")
@@ -495,7 +585,8 @@ Next == UNCHANGED x
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation");
+        assert_eq!(v["error"]["kind"], "int_overflow");
+        assert_eq!(v["error"]["site"], "init");
         assert_eq!(
             v["error"]["message"],
             "Overflow when computing 2147483647+1"

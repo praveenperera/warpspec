@@ -717,6 +717,12 @@ fn make_host_isa() -> Result<Arc<dyn TargetIsa>, Error> {
     Ok(isa)
 }
 
+/// The host target Cranelift compiles models for, such as `aarch64-apple-darwin`, or why it
+/// cannot compile for this host
+pub fn host_target() -> Result<String, Error> {
+    host_isa().map(|isa| isa.triple().to_string())
+}
+
 /// The code generation target an image is compiled for: the triple, the CPU features the ISA
 /// uses and every Cranelift setting, so an image is only ever loaded where it was built for
 pub fn target_id() -> Result<String, Error> {

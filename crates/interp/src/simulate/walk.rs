@@ -5,23 +5,25 @@
 
 use std::time::Instant;
 
-use serde_json::json;
-
-use super::checks::{SimBreach, SimFail, SimInit, SimStep, render_sim_trace, step_failure};
+use super::checks::{
+    SimBreach, SimFail, SimInit, SimStep, render_sim_trace, step_failure, unlisted_state,
+    untraceable_failure, untraceable_step,
+};
 use super::choice::{Draw, generate_one, generation_effects};
 use super::evidence::{Claimed, Position, Witness, invalid};
-use super::{SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
+use super::{Replacement, SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
 use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init, enumerate_named};
 use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, NextCause, PrintPhase,
-    PropertyKind, Stop, Verdict, mismatch, replay_matches, stop_without_verdict,
+    PropertyKind, StateCheck, Stop, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
-use crate::live::{self, Recorder};
+use crate::fingerprint::normalize;
+use crate::live::{self, Nodes, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
 use crate::value::Value;
@@ -29,16 +31,17 @@ use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
 };
 use warpspec_abi::walk::Rng;
+use warpspec_value::TlcError;
 
 pub(super) fn walk<'a>(
     m: &Machine<'a>,
     started: Started<'a>,
     sim: &SimOptions,
     kind: WalkKind,
-    start: Instant,
     files: &mut Vec<crate::HeldWrite>,
     witness: Option<&Witness>,
 ) -> Result<WalkResult, Stop> {
+    let searching = Instant::now();
     let prog = m.prog;
     let Started {
         init: init_expr,
@@ -88,7 +91,7 @@ pub(super) fn walk<'a>(
     }
 
     let initial_stats = |states_generated| {
-        let seconds = start.elapsed().as_secs_f64();
+        let seconds = searching.elapsed().as_secs_f64();
         SimStats {
             temporal_checks,
             states_generated,
@@ -148,7 +151,7 @@ pub(super) fn walk<'a>(
                     SimFail::Constraint(_, f) => (
                         Verdict::InitError {
                             message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
-                            at: InitStep::State(InitTotals::SoFar),
+                            at: InitStep::State(StateCheck::Constraint, InitTotals::SoFar),
                         },
                         render_sim_trace(
                             m,
@@ -201,7 +204,7 @@ pub(super) fn walk<'a>(
                     }
                 };
                 if pruned {
-                    trace.json["trace"][0]["pruned"] = json!(true);
+                    trace.prune(0);
                 }
                 return Ok(WalkResult {
                     verdict,
@@ -319,6 +322,24 @@ pub(super) fn walk<'a>(
         ));
     }
 
+    // the simulator normalizes the initial states once, so every behavior starts from sorted
+    // values, and a set whose members do not compare ends the run here
+    let sorted = normalize(init_states.as_slice().iter().flatten(), m.budget());
+    match sorted.map_err(|f| (TlcError::of(&f), f)) {
+        Ok(()) => {}
+        Err((Some(error), _)) => {
+            return Ok(WalkResult {
+                verdict: Verdict::SpecError {
+                    message: error.to_string(),
+                },
+                stats: initial_stats(states_generated),
+                trace: None,
+                walked: Walked::Nothing,
+            });
+        }
+        Err((None, f)) => return Err(stop_without_verdict(f)),
+    }
+
     if sim.refuse_draws && init_states.len() > 1 {
         return Err(Stop::Unsupported(
             "warpspec does not reproduce the draws of TLC's simulator for -seed: multiple initial states".into(),
@@ -383,7 +404,7 @@ pub(super) fn walk<'a>(
         let mut retries = Rng::retries(sim.seed, trace_id);
         let init_idx = if let Some(w) = witness {
             // only the selected initial occurrence was retained for replay
-            if rng.below(w.initial_count) != w.ordinal {
+            if !w.draws(rng.below(w.kept)) {
                 return Err(invalid());
             }
             0
@@ -491,13 +512,30 @@ pub(super) fn walk<'a>(
                                 }),
                                 Ok(false)
                             );
+                        let untraceable = match successor {
+                            true => untraceable_step(m, &fail_path, &next_vals)?,
+                            false => None,
+                        };
+                        let replaced = match untraceable {
+                            Some(f) => {
+                                let (verdict, trace) =
+                                    untraceable_failure(m, Some(&act.name), f, &fail_path)?;
+                                let walked = Walked::finite(&fail_path);
+                                Some(Replacement {
+                                    verdict,
+                                    trace,
+                                    walked,
+                                })
+                            }
+                            None => None,
+                        };
                         if successor {
                             fail_path.push((next_vals, Some(label)));
                         }
-                        let walked = Walked::finite(&fail_path);
+                        let walked = Walked::replaced(&fail_path, replaced);
                         let (verdict, mut trace) = step_failure(m, &props, act, fail, &fail_path)?;
                         if pruned {
-                            trace.json["trace"][fail_path.len() - 1]["pruned"] = json!(true);
+                            trace.prune(fail_path.len() - 1);
                         }
                         step_fail = Some((verdict, trace, walked));
                     }
@@ -617,7 +655,7 @@ pub(super) fn walk<'a>(
                             &format!("Error: Evaluating Next failed: {}", f.message()),
                         )
                         .map_err(stop_without_verdict)?;
-                        let secs = start.elapsed().as_secs_f64();
+                        let secs = searching.elapsed().as_secs_f64();
                         Ok(WalkResult {
                             verdict: Verdict::NextError {
                                 action: e.action.map(|a| a.to_string()),
@@ -656,7 +694,7 @@ pub(super) fn walk<'a>(
             }
 
             if let Some((verdict, trace, walked)) = step_fail {
-                let secs = start.elapsed().as_secs_f64();
+                let secs = searching.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict,
                     stats: SimStats {
@@ -685,7 +723,7 @@ pub(super) fn walk<'a>(
                     let trace =
                         render_sim_trace(m, &path, "deadlock", None, "Error: Deadlock reached.")
                             .map_err(stop_without_verdict)?;
-                    let secs = start.elapsed().as_secs_f64();
+                    let secs = searching.elapsed().as_secs_f64();
                     return Ok(WalkResult {
                         verdict: Verdict::Deadlock,
                         stats: SimStats {
@@ -725,10 +763,31 @@ pub(super) fn walk<'a>(
         }
 
         if let Some(plan) = temporal.take() {
-            let mut graph = Recorder::new(plan, false, &exec);
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
             }
+            if let Some(f) = unlisted_state(m, &path).map_err(stop_without_verdict)? {
+                let (verdict, trace) =
+                    untraceable_failure(m, None, f, &path).map_err(stop_without_verdict)?;
+                let seconds = searching.elapsed().as_secs_f64();
+                return Ok(WalkResult {
+                    verdict,
+                    stats: SimStats {
+                        temporal_checks,
+                        initial,
+                        traces_completed,
+                        states_generated,
+                        max_depth_reached: max_depth_reached.max(steps_taken),
+                        mean_depth: mean(total_depth, traces_completed),
+                        failing_trace: Some(trace_id),
+                        seconds,
+                        states_per_s: rate(states_generated, seconds),
+                    },
+                    trace: Some(trace),
+                    walked: Walked::finite(&path),
+                });
+            }
+            let mut graph = Recorder::new(plan, Nodes::States, &exec);
             if let Some(live::Violation {
                 property,
                 lasso,
@@ -736,7 +795,7 @@ pub(super) fn walk<'a>(
                 ..
             }) = check_behavior(m, &mut graph, &path).map_err(stop_without_verdict)?
             {
-                let seconds = start.elapsed().as_secs_f64();
+                let seconds = searching.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict: Verdict::LivenessViolated { property, lasso },
                     stats: SimStats {
@@ -784,7 +843,7 @@ pub(super) fn walk<'a>(
         total_depth += u128::from(steps_taken);
     }
 
-    let secs = start.elapsed().as_secs_f64();
+    let secs = searching.elapsed().as_secs_f64();
     Ok(WalkResult {
         verdict: Verdict::Passed,
         stats: SimStats {

@@ -45,19 +45,16 @@ mod view;
 mod walk;
 mod weight;
 
-use std::cell::RefCell;
-
 use entry::{batch_fits, fingerprints, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
 use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
 };
 use runtime::{RuntimePlan, rt_start, runtime_plan};
-use warpspec_abi::FaultKind;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
-use warpspec_lir::ir::{InitReplay, Int, Pass, TrapPlaces, Ty};
+use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
 use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
@@ -65,7 +62,7 @@ use self::compare::Compared;
 use self::parts::{Parts, Vars};
 use self::regions::Regions;
 use self::rep::{CompoundKeys, Rep, Universes};
-use self::state::{Diagnoses, Field};
+use self::state::Field;
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
 use super::analysis::{temporal_plan, uncompiled_checks};
@@ -110,20 +107,28 @@ pub(super) fn lower_under(
     if let Some(limit) = opts.max_temps {
         stop::budget(Budget::Temporaries, core.program().temps.len(), limit)?;
     }
+    let (_, made) = chosen(core, control)?;
+    packaged(core, made)
+}
+
+/// [`lower_under`] with the module it optimized
+pub(super) fn lower_both(
+    core: &VerifiedCore<'_, '_>,
+    control: Polling<'_>,
+) -> Result<((CompiledPackage, Raw), Weight), ControlledError> {
+    let (repeats, made) = chosen(core, control)?;
+    let raw = raw_under(core, repeats, control)?;
+    let (package, weight) = packaged(core, made)?;
+    Ok(((package, raw), weight))
+}
+
+/// The package of an optimized module, once the target and the limits admit it
+fn packaged(
+    core: &VerifiedCore<'_, '_>,
+    (optimized, decoder, weight): finish::Optimized,
+) -> Result<(CompiledPackage, Weight), ControlledError> {
+    let opts = core.layout().program().options();
     let request = core.layout().input().request;
-    let (optimized, decoder, weight) = match optimized(core, Repeats::InPlace, control) {
-        Ok(made @ (_, _, weight)) if !weight.light() => {
-            match optimized(core, Repeats::Called, control) {
-                Ok(other) if other.2.under(weight) => other,
-                Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => made,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
-            optimized(core, Repeats::Called, control)?
-        }
-        other => other?,
-    };
     let artifact = verified(optimized, request.purpose())?;
     if let Some(limit) = opts.max_code_bytes {
         use warpspec_lir::rust_emit::emit_rust;
@@ -166,6 +171,26 @@ pub(super) fn lower_under(
         core.program().temps.len(),
     )?;
     Ok((package, weight))
+}
+
+/// The optimized module of `core` with its repeated statements in place, or called where that
+/// module is too large and calls make it lighter, and which of the two it is
+fn chosen(
+    core: &VerifiedCore<'_, '_>,
+    control: Polling<'_>,
+) -> Result<(Repeats, finish::Optimized), ControlledError> {
+    let called = || optimized(core, Repeats::Called, control).map(|made| (Repeats::Called, made));
+    match optimized(core, Repeats::InPlace, control) {
+        Ok(made) if !made.2.light() => match called() {
+            Ok(other) if other.1.2.under(made.2) => Ok(other),
+            Ok(_) | Err(ControlledError::Lower(LowerError::Declined(_))) => {
+                Ok((Repeats::InPlace, made))
+            }
+            Err(e) => Err(e),
+        },
+        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => called(),
+        made => made.map(|made| (Repeats::InPlace, made)),
+    }
 }
 
 /// What lowering reads of a check besides its program: the universes its values range over,
@@ -289,19 +314,26 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
         .map_err(ControlledError::unbounded)
 }
 
-/// Lower without optimization for differential execution of the verified entries
-pub fn lower_raw(
-    core: &VerifiedCore<'_, '_>,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), LowerError> {
-    let mut budget = core.budget;
+/// The module [`lower`] optimizes for `core`, before it is optimized, for differential
+/// execution of the verified entries
+pub fn lower_raw(core: &VerifiedCore<'_, '_>) -> Result<Raw, LowerError> {
     let state = PollState::default();
-    build_raw(
-        core,
-        Repeats::InPlace,
-        &mut budget,
-        Polling::new(&Unbounded, &state),
-    )
-    .map_err(ControlledError::unbounded)
+    let control = Polling::new(&Unbounded, &state);
+    chosen(core, control)
+        .and_then(|(repeats, _)| raw_under(core, repeats, control))
+        .map_err(ControlledError::unbounded)
+}
+
+/// A module before it is optimized, and how its states decode
+pub type Raw = (CompiledArtifact, warpspec_trace::Layout);
+
+fn raw_under(
+    core: &VerifiedCore<'_, '_>,
+    repeats: Repeats,
+    control: Polling<'_>,
+) -> Result<Raw, ControlledError> {
+    let mut budget = core.budget;
+    build_raw(core, repeats, &mut budget, control)
 }
 
 fn build_raw(
@@ -309,7 +341,7 @@ fn build_raw(
     repeats: Repeats,
     budget: &mut NodeBudget,
     control: Polling<'_>,
-) -> Result<(CompiledArtifact, warpspec_trace::Layout), ControlledError> {
+) -> Result<Raw, ControlledError> {
     let input = core.layout().input();
     let request = input.request;
     let layout = core.layout().plan();
@@ -349,20 +381,11 @@ fn build_raw(
         Repeats::InPlace => Regions::default(),
         Repeats::Called => Regions::of(program, &u, &parts, &tested),
     };
-    let made = walk::Made::by(program, &fields);
-    let keyed = view.as_ref().and_then(|view| view.shape.as_ref());
-    let stored = (fields.iter().zip(&var_reps)).chain(keyed.map(|k| (&k.field, &k.rep)));
-    let diagnoses = Diagnoses::of(stored, &u)?;
     let l = Lowering {
         u: &u,
         fields: &fields,
         var_reps: &var_reps,
         sites: &program.sites,
-        unsited: RefCell::default(),
-        misfits: RefCell::default(),
-        diagnoses: &diagnoses,
-        names: &input.program.vars,
-        made: &made,
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
@@ -410,11 +433,9 @@ fn build_raw(
         &decoder,
         m.intern.as_ref(),
     ));
-    m.meta.trap_places = TrapPlaces::of(&m.meta.sites, &l.unsited.take());
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
-    if !request.target().is_gpu()
-        && !m.meta.view
+    if !m.meta.view
         && !plan.has_symmetry
         && words == 1
         && plan.schema.total_bits.bits() < 64
@@ -578,7 +599,6 @@ fn module(
                 fault: s.fault(),
                 label: s.label.clone(),
                 expr: s.expr.and_then(|e| std::num::NonZeroU64::new(e.get())),
-                misfit: None,
             })
             .collect();
         meta.pruned_checks = pruned_checks;
@@ -624,7 +644,7 @@ fn module(
     }
     out.add_abi_model_consts()?;
     l.declare(&mut out)?;
-    l.diagnoses.declare(&mut out, l.u)?;
+    out.add_runner_metadata()?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;
@@ -724,24 +744,6 @@ fn module(
     if let Some(spec) = intern_spec(l)? {
         out.set_intern(spec);
     }
-    // the functions above number the values that may not fit after Core's own sites
-    let sites = &mut out.meta_mut().sites;
-    for misfit in l.misfits.take() {
-        let Ok(id) = u32::try_from(sites.len()) else {
-            return l.no(
-                DeclineRule::LoweringCapacityLimit,
-                "more checks than a site number counts",
-            );
-        };
-        sites.push(warpspec_lir::ir::FaultSite {
-            id,
-            fault: FaultKind::EncodingLimit,
-            label: misfit.to_string(),
-            expr: None,
-            misfit: Some(misfit),
-        });
-    }
-    out.add_runner_metadata()?;
     *budget = out.budget();
     Ok((out.finish()?, decoder))
 }
@@ -752,7 +754,6 @@ mod tests {
     use std::fs;
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
     use warpspec_lir::interp::{Interp, Value};
-    use warpspec_lir::ir::MisfitKind;
     use warpspec_lir::verify;
 
     use crate::pipeline::control::{PollState, Unbounded};
@@ -1103,169 +1104,5 @@ Next == LET sm == Small(x) IN
                     .collect::<Vec<_>>()
             );
         });
-    }
-
-    /// The values a build of `tla` can stop on, each with the variable whose place was too small
-    fn misfits(name: &str, tla: &str) -> Vec<(MisfitKind, String, Option<u32>)> {
-        let mut found = Vec::new();
-        with_core(name, tla, |core, control| {
-            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
-            let misfits = m.meta.sites.iter().filter_map(|s| s.misfit.as_ref());
-            found.extend(misfits.map(|v| (v.kind, v.at.clone(), v.stored)));
-        });
-        found
-    }
-
-    #[test]
-    fn each_limit_of_one_place_is_a_misfit_of_its_own() {
-        // a record that does not fit says which of its parts was past which limit
-        let found = misfits(
-            "ManyLimits",
-            r"---- MODULE ManyLimits ----
-EXTENDS Integers, Sequences
-VARIABLE r
-Init == r = [n |-> 0, log |-> <<>>, s |-> {}]
-Next == r' = [n |-> r.n + 1, log |-> Append(r.log, r.n), s |-> r.s \cup {r.n * 1000}]
-====",
-        );
-        let stored: Vec<_> = (found.iter())
-            .filter(|(_, _, stored)| *stored == Some(0))
-            .map(|(kind, at, _)| (*kind, at.as_str()))
-            .collect();
-        assert_eq!(
-            stored,
-            [
-                (MisfitKind::SeqLen, "Append"),
-                // one for the elements of the log and one for the counter
-                (MisfitKind::Int, "r"),
-                (MisfitKind::Int, "r"),
-                (MisfitKind::SetCap, "r"),
-                (MisfitKind::Value, "r"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_value_is_named_by_the_one_place_it_goes_to() {
-        let named = |name: &str, next: &str| {
-            let tla = format!(
-                "---- MODULE {name} ----\n\
-                 EXTENDS Integers, Sequences\n\
-                 VARIABLES p, q\n\
-                 Init == p = <<>> /\\ q = <<>>\n\
-                 Next == {next}\n\
-                 ===="
-            );
-            misfits(name, &tla)
-        };
-        // where q's own words have no bits for one more element, no wider store would hold the
-        // result either, and the operator is named. One value for two variables names neither
-        for (name, next, operator, store) in [
-            ("OneHome", r"q' = Append(q, 1) /\ p' = p", "q", &["q"][..]),
-            (
-                "TwoHomes",
-                r"LET x == Append(q, 1) IN q' = x /\ p' = x",
-                "Append",
-                &["p", "q"],
-            ),
-            (
-                "FullHome",
-                r"q' = Append(q, Len(q)) /\ p' = p",
-                "Append",
-                &["Append"],
-            ),
-            (
-                "Chosen",
-                r"q' = (IF Len(q) = 3 THEN Append(q, Len(q)) ELSE Append(q, 0)) /\ p' = p",
-                "Append",
-                &["Append"],
-            ),
-            (
-                "Mixed",
-                r"q' = (IF Len(q) = 3 THEN Append(q, Len(q)) ELSE q \o <<0>>) /\ p' = p",
-                "Append",
-                &["q"],
-            ),
-            ("Joined", r"q' = q \o <<Len(q)>> /\ p' = p", r"\o", &[r"\o"]),
-        ] {
-            let found = named(name, next);
-            let long = |stored: bool| {
-                (found.iter())
-                    .filter(move |(kind, _, at)| {
-                        *kind == MisfitKind::SeqLen && at.is_some() == stored
-                    })
-                    .map(|(_, at, _)| at.as_str())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(long(false)[0], operator, "{name}");
-            assert_eq!(long(true), store, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_shared_statement_leaves_no_number_for_a_value_that_does_not_fit() {
-        let shared = |name: &str, next: &str| {
-            format!(
-                "---- MODULE {name} ----\n\
-                 EXTENDS Naturals, Sequences, SequencesExt\n\
-                 VARIABLES n, q\n\
-                 Init == n = 0 /\\ q = <<>>\n\
-                 Next == \\/ n = 0 /\\ n' = 1 /\\ q' = {next}\n\
-                 \x20       \\/ n = 1 /\\ n' = 0 /\\ q' = {next}\n\
-                 ===="
-            )
-        };
-        let word = |n: u64| Value::int(Int::U64, n.into());
-        // one Append is too small for a function of its own, so its place has a number however
-        // repeats are lowered. The function of a fold answers only the code of its stop
-        let append = ("SharedAppend", "Append(q, Len(q))");
-        let folded = (
-            "SharedFold",
-            "FoldLeft(LAMBDA a, x : Append(a, x + 1), q, <<1, 2, 3, 4>>)",
-        );
-        for ((name, next), repeats, named) in [
-            (append, Repeats::InPlace, Some(MisfitKind::SeqLen)),
-            (append, Repeats::Called, Some(MisfitKind::SeqLen)),
-            (folded, Repeats::InPlace, Some(MisfitKind::SeqLen)),
-            (folded, Repeats::Called, None),
-        ] {
-            with_core(name, &shared(name, next), |core, control| {
-                let called = matches!(repeats, Repeats::Called);
-                let (m, _, _) = optimized(core, repeats, control).unwrap();
-                let shared = m.funcs.iter().any(|f| f.name.starts_with("part_"));
-                assert_eq!(shared, called && name == folded.0, "{name}");
-                let mut arena = m.intern.as_ref().map(arena::ArenaSink::new);
-                let interp = Interp::new(&m).unwrap();
-                let mut state = Value::Array(m.meta.init.iter().copied().map(word).collect());
-                let site = (0..4096u32)
-                    .find_map(|step| {
-                        let mut args = [
-                            state.clone(),
-                            state.clone(),
-                            Value::int(Int::U32, (step % 2).into()),
-                            Value::Array(vec![word(0)]),
-                        ];
-                        let sink = arena
-                            .as_mut()
-                            .map(|a| a as &mut dyn warpspec_lir::interp::Sink);
-                        let ended = interp.call("build", &mut args, sink).unwrap().bits();
-                        if ended == Some(walk::one(warpspec_abi::BUILT).into()) {
-                            state = args[1].clone();
-                            return None;
-                        }
-                        assert_eq!(ended, Some(walk::one(warpspec_abi::OVERFLOW).into()));
-                        let Value::Array(t) = &args[1] else {
-                            panic!("a state is an array");
-                        };
-                        Some(u64::try_from(t[0].bits().unwrap()).unwrap())
-                    })
-                    .expect("the sequence outgrows its room");
-                let site = warpspec_abi::classify_site(site);
-                let found = m.meta.misfit(site).map(|v| v.kind);
-                assert_eq!(found, named, "{name} {site:?}");
-                // the report lists this one as possible
-                assert!(m.meta.sites.iter().any(|s| s.misfit.is_some()));
-            });
-        }
     }
 }

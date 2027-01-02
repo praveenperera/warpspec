@@ -116,6 +116,7 @@ impl Admit<'_, '_> {
             }
         }
         match v {
+            Value::Misread(m) => self.value(m.look()),
             Value::Bool(x) => Ok(self.tree.bool(*x)),
             Value::Int(i) => match i32::try_from(*i) {
                 Ok(i) => Ok(self.tree.int(i)),

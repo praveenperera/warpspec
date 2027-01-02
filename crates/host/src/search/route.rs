@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_abi::{AfterSearch, EffectGate, SpeculativeRun};
 
-use crate::ResolvedStorage;
+use crate::Storage;
 use crate::generated::{InitReplay, Spec};
 
 /// Proof that evaluating rows early, or rows a stop discards, has no effect
@@ -42,7 +42,7 @@ pub(crate) enum OrderedBecause {
     DepthFirst { max_set_size: NonZeroU64 },
     /// The claim lists every row, as each event of a continued search names its own
     Continue,
-    /// The request asks for the whole state graph
+    /// The request asks for the state graph, whose steps are logged as one worker takes them
     Graph,
     /// Next writes registers, so its rows have one order and no second expansion
     RegisterWrites,
@@ -69,7 +69,7 @@ impl RouteRefusal {
 
 impl Route {
     /// None for random walks, which keep no states
-    pub(crate) fn of<P: Spec>(request: &Request, storage: &ResolvedStorage) -> Option<Self> {
+    pub(crate) fn of<P: Spec>(request: &Request, storage: &Storage) -> Option<Self> {
         let quiet = Quiet::of::<P>();
         let runtime = P::meta().runtime;
         let because = match request.search {
@@ -79,15 +79,18 @@ impl Route {
                 return Some(Self::Ordered { because: OrderedBecause::DepthFirst { max_set_size }, ahead: None });
             }
             Search::Continue => OrderedBecause::Continue,
-            Search::Bfs if storage.graph => OrderedBecause::Graph,
             Search::Bfs => match (quiet, runtime) {
+                (Some(_), _) if storage.graph.is_some() => OrderedBecause::Graph,
                 (Some(quiet), _) => return Some(Self::Parallel(quiet)),
                 (None, Some(rt)) if rt.one_worker => OrderedBecause::RegisterWrites,
                 (None, Some(rt)) if rt.prints => OrderedBecause::Prints,
                 (None, _) => OrderedBecause::RuntimeReads,
             },
         };
-        Some(Self::Ordered { because, ahead: quiet })
+        // an operation an arena declines leaves the whole run without an answer, so a row past
+        // the one the search ends at must not be built
+        let ahead = quiet.filter(|_| P::meta().intern.is_none());
+        Some(Self::Ordered { because, ahead })
     }
 
     /// Whether the claim lists every row the search expands. Another search makes the rows its
@@ -98,10 +101,9 @@ impl Route {
             Self::Ordered { because, .. } => match because {
                 OrderedBecause::DepthFirst { .. }
                 | OrderedBecause::Continue
-                | OrderedBecause::Graph
                 | OrderedBecause::RegisterWrites
                 | OrderedBecause::Prints => true,
-                OrderedBecause::RuntimeReads => false,
+                OrderedBecause::Graph | OrderedBecause::RuntimeReads => false,
             },
         }
     }

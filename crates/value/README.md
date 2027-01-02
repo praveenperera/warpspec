@@ -2,7 +2,8 @@
 
 The canonical value core: immutable TLA+ values in their one normalized form, TLC's order
 and equality where they are proven to be TLC's, printing, and TLC's operators. It has no
-dependencies, so the search drivers link this crate and nothing else of warpspec's values. `warpspec-intern` builds its arena on it; the TLC
+dependencies, so every runner a check compiles embeds this crate's own sources and manifest,
+and nothing else of warpspec's values. `warpspec-intern` builds its arena on it; the TLC
 object model (`warpspec-tlc-value`) builds on it too and reaches it through
 `Value::to_canon`.
 

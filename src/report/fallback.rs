@@ -5,7 +5,6 @@ use std::time::Duration;
 use warpspec_abi::{TrapClass, TrapReason, wire::claim::TrapStage};
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_interp::CompileDecline;
-use warpspec_lir::ir::Misfit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +23,7 @@ pub(crate) enum Decline {
     InternOrder,
     OpaqueValue,
     SharedUnionInRegister,
+    SharedNames,
     CacheFilled,
     DetachedEval,
     QueueStopped,
@@ -34,7 +34,6 @@ pub(crate) enum Decline {
     Expansion,
     InitialEvaluation,
     IntegerWidth,
-    StateArithmetic,
     IdentitySensitive,
     StartupAdmission,
     UnsupportedEffect,
@@ -54,8 +53,9 @@ impl From<&CompileDecline> for Decline {
     fn from(reason: &CompileDecline) -> Self {
         match reason {
             CompileDecline::InternOrder => Self::InternOrder,
-            CompileDecline::OpaqueValue(_) => Self::OpaqueValue,
+            CompileDecline::OpaqueValue => Self::OpaqueValue,
             CompileDecline::SharedUnionInRegister => Self::SharedUnionInRegister,
+            CompileDecline::SharedNames => Self::SharedNames,
             CompileDecline::CacheFilled => Self::CacheFilled,
             CompileDecline::DetachedEval => Self::DetachedEval,
             CompileDecline::QueueStopped => Self::QueueStopped,
@@ -74,13 +74,14 @@ impl From<&DeclineReason> for FallbackKind {
             DeclineReason::Budget { .. } => return Self::Budget,
             DeclineReason::InitialEvaluation => Decline::InitialEvaluation,
             DeclineReason::IntegerWidth => Decline::IntegerWidth,
-            DeclineReason::StateArithmetic => Decline::StateArithmetic,
             DeclineReason::IdentitySensitive { .. } => Decline::IdentitySensitive,
             DeclineReason::StartupAdmission { .. } => Decline::StartupAdmission,
             DeclineReason::UnsupportedEffect { .. } => Decline::UnsupportedEffect,
             DeclineReason::UnboundedRecursion { .. } => Decline::UnboundedRecursion,
             DeclineReason::InternedHandle { .. } => Decline::InternedHandle,
-            DeclineReason::LayoutLimit { .. } => Decline::LayoutLimit,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => {
+                Decline::LayoutLimit
+            }
             DeclineReason::ResourceLimit { .. } => Decline::ResourceLimit,
             DeclineReason::UnboundedSet { .. } => Decline::UnboundedSet,
             DeclineReason::UnsupportedFeature { .. } => Decline::UnsupportedFeature,
@@ -147,8 +148,6 @@ impl FallbackKind {
 pub(crate) struct Fallback {
     pub(crate) kind: FallbackKind,
     pub(crate) why: String,
-    /// The value that did not fit, where an encoding stop names it
-    pub(crate) misfit: Option<Misfit>,
 }
 
 impl Fallback {
@@ -157,20 +156,7 @@ impl Fallback {
     }
 
     pub(crate) fn new(kind: FallbackKind, why: String) -> Self {
-        Self {
-            kind,
-            why,
-            misfit: None,
-        }
-    }
-
-    /// The fallback of a run that stopped at `stage` on a value that did not fit, `misfit`
-    /// where the run named it
-    pub(crate) fn misfit(stage: Option<TrapStage>, why: String, misfit: Option<Misfit>) -> Self {
-        Self {
-            misfit,
-            ..Self::new(FallbackKind::Encoding(stage), why)
-        }
+        Self { kind, why }
     }
 
     pub(super) fn describe(&self, tier0: &mut Value) {
@@ -226,6 +212,7 @@ pub(crate) enum CompiledCompareOutcome {
     Declined,
     EncodingOverflow,
     Fault,
+    NoCargo,
     Paused,
     Stopped,
 }

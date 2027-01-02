@@ -9,7 +9,6 @@
 
 #[path = "support/harness.rs"]
 mod harness;
-use harness::SelectCpu;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -310,6 +309,11 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
     assert_eq!(outcome(&v), "promoted", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (64, 193, 7));
+    assert_eq!(v["tier0"]["reason"], "more than 5 distinct states", "{v}");
+    assert!(
+        v["tier0"]["seconds"].as_f64().is_some_and(|s| s > 0.0),
+        "{v}"
+    );
 }
 
 #[test]
@@ -518,8 +522,7 @@ fn a_constant_invariant_that_is_no_boolean_refuses_the_cfg() {
             let out = tier0(&["check"])
                 .arg(&tla)
                 .arg(&cfg)
-                .args(["--cpu", "--no-cache", "--json"])
-                .cpu_backend_arg(backend)
+                .args(["--cpu", "--cpu-backend", backend, "--no-cache", "--json"])
                 .output()
                 .expect("run warpspec");
             let v = json(&out);
@@ -1731,7 +1734,7 @@ fn a_module_exception_in_next_keeps_tlcs_exit_code_on_every_auto_path() {
     let check = |extra: &[&str], env: &[(&str, &str)], dir: &std::path::Path| {
         let mut args = vec!["check", spec, "--cpu", "--json"];
         args.extend_from_slice(extra);
-        let out = Command::new(harness::program_for(&args))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(&args)
             .arg("--cache-dir")
             .arg(dir)
@@ -1816,7 +1819,7 @@ fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
     let run = |spec: &str, extra: &[&str], env: &[(&str, &str)]| {
         let mut args = vec!["check", spec, "--cpu", "--json"];
         args.extend_from_slice(extra);
-        let out = Command::new(harness::program_for(&args))
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(&args)
             .arg("--cache-dir")
             .arg(&dir)
@@ -1982,9 +1985,8 @@ fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
     let dir = tempfile::tempdir().expect("a cache directory");
     let check_in = |dir: &Path, spec: &str, backend: &str, env: &[(&str, &str)]| {
         let spec = format!("crates/interp/tests/specs/{spec}.tla");
-        let out = Command::new(harness::program(backend))
-            .args(["check", &spec, "--cpu", "--json"])
-            .cpu_backend_arg(backend)
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check", &spec, "--cpu", "--json", "--cpu-backend", backend])
             .arg("--cache-dir")
             .arg(dir)
             .env_remove("WARPSPEC_TIER0")
@@ -2200,8 +2202,14 @@ fn a_declined_walk_past_the_memory_it_may_hold_is_no_refusal() {
         std::fs::write(&s, read("tla").replace("2500000", entries)).expect("write the spec");
         let path = s.to_str().expect("utf-8 temp dir");
         let mut cmd = tier0(&["check", path, "--simulate", "--cpu", "--no-cache", "--json"]);
-        cmd.args(["--num-traces", "1", "--depth", "1"])
-            .cpu_backend_arg(backend);
+        cmd.args([
+            "--num-traces",
+            "1",
+            "--depth",
+            "1",
+            "--cpu-backend",
+            backend,
+        ]);
         // a walk maps the interpreter's whole 256 MiB stack, which must fit for it to start
         harness::limit_address_space(&mut cmd, 1024 << 20);
         let out = cmd.output().expect("run warpspec");
@@ -2683,7 +2691,7 @@ Inv == x = 0
             .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
             .current_dir(dir.path())
             .env("WARPSPEC_NO_GPU", "1")
-            .cpu_backend_env(backend)
+            .env("WARPSPEC_CPU_BACKEND", backend)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);

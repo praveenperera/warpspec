@@ -6,12 +6,10 @@
 mod pipeline;
 
 use pipeline::{CompileError, Fixture};
-use warpspec_abi::FaultKind;
 use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant, ProbePlatform,
 };
-use warpspec_lir::ir::{Misfit, MisfitKind};
 use warpspec_lir::meta::{ChecksRefusal, InitEmission, Pruned, check_model_checks};
 use warpspec_lir::{Dialect, RunnableGpu};
 
@@ -138,21 +136,8 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
     assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
     assert!(!m.meta.dropped_checks && !m.meta.runtime);
     // `(x + 1) % 3` on `x \in 0..2` cannot overflow 64-bit arithmetic and divides by a
-    // positive literal, so neither partial operation needs a dead fault site. The one site is
-    // the check that the next value fits the two bits of `x`
-    let [site] = m.meta.sites.as_slice() else {
-        panic!("{:?}", m.meta.sites);
-    };
-    assert_eq!(site.fault, FaultKind::EncodingLimit);
-    assert_eq!(
-        site.misfit,
-        Some(Misfit {
-            kind: MisfitKind::Int,
-            at: "x".into(),
-            detail: "0 to 2".into(),
-            stored: Some(0),
-        })
-    );
+    // positive literal, so neither partial operation needs a dead fault site
+    assert!(m.meta.sites.is_empty(), "{:?}", m.meta.sites);
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let run = emitted(&pkg, "Cut", dialect);
         // the successor the CONSTRAINT discards is rebuilt and checked, never dropped
@@ -286,5 +271,97 @@ Whole == <<seen, leader, order>>
         for sm in [80, 89, 120] {
             ptx(&pkg, sm);
         }
+    }
+}
+
+/// Sets kept as the keys of their members reach both shader languages and PTX: records, sets
+/// of records that hold sets, strings startup makes, and a natural number Init puts past the
+/// range an open bound starts from
+#[test]
+fn sparse_sets_lower_to_every_dialect() {
+    let made = include_str!("../specs/regress/SparseMemberOrder.tla")
+        .replace(
+            "EXTENDS Naturals, FiniteSets",
+            "EXTENDS Naturals, FiniteSets, Sequences",
+        )
+        .replace(
+            "VARIABLES phase, x, s",
+            "ZZ == \"z\" \\o \"z\"\nAA == \"a\" \\o \"a\"\nVARIABLES phase, x, s",
+        )
+        .replace("\"zz\"", "ZZ")
+        .replace("\"aa\"", "AA");
+    assert!(made.contains("{<<ZZ, 0>>, <<AA, 0>>}"), "{made}");
+    for (name, tla, cfg) in [
+        (
+            "SparseSet",
+            include_str!("../specs/regress/SparseSet.tla"),
+            include_str!("../specs/regress/SparseSet.cfg"),
+        ),
+        (
+            "SparseNested",
+            include_str!("../specs/regress/SparseNested.tla"),
+            include_str!("../specs/regress/SparseNested.cfg"),
+        ),
+        (
+            "SparseMemberOrder",
+            &made,
+            include_str!("../specs/regress/SparseMemberOrderNoView.cfg"),
+        ),
+        (
+            "SparseInitFit",
+            "---- MODULE SparseInitFit ----
+EXTENDS Naturals
+VARIABLE s
+TypeOK == s \\in SUBSET [k : {1, 2}, v : Nat]
+Init == s = {[k |-> 1, v |-> 40]}
+Next == s' = s
+====
+",
+            "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        ),
+    ] {
+        let pkg = package(name, tla, cfg, GPU);
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            emitted(&pkg, name, dialect);
+        }
+        ptx(&pkg, 89);
+    }
+}
+
+/// A step of more branches than a packed count holds reaches every dialect with its invariant,
+/// whether the count is known when compiling, only at run time, or past 2^31
+#[test]
+fn wide_branch_counts_lower_to_every_dialect() {
+    let fork = |n: u32, body: &str| {
+        (0..3)
+            .map(|i| {
+                format!(
+                    "/\\ \\E a{i} \\in 1..{n} : {}",
+                    body.replace('@', &format!("a{i}"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n    ")
+    };
+    for (name, forks) in [
+        ("ForkWide", fork(1024, "TRUE")),
+        ("ForkFits", fork(1023, "TRUE")),
+        ("ForkRuntime", fork(1024, "@ > x")),
+        (
+            "ForkNested",
+            "/\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)".to_owned(),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    {forks}\n    /\\ x' = 1\nInv == x = 0\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let pkg = package(name, &tla, cfg, GPU);
+        let m = pkg.lir().unwrap();
+        assert_eq!((m.meta.words, m.meta.init_generated), (1, 2), "{name}");
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            emitted(&pkg, name, dialect);
+        }
+        ptx(&pkg, 89);
     }
 }

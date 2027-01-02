@@ -1,9 +1,18 @@
 //! Walk reports have no exhaustive search totals
 use serde_json::{Value, json};
-use warpspec_interp::{InvariantErrorAt, Simulation, Verdict};
+use warpspec_interp::{InvariantErrorAt, NextCause, Simulation, Trace, Verdict};
 
-pub(super) fn exit(verdict: &Verdict, default: u8) -> u8 {
+/// The exit of a simulation that ended with `verdict`. An error met printing the trace replaces
+/// it, since it leaves the simulator
+pub(super) fn exit(verdict: &Verdict, trace: Option<&Trace>, default: u8) -> u8 {
+    if trace.and_then(Trace::unshown).is_some() {
+        return 255;
+    }
     match verdict {
+        Verdict::NextError {
+            cause: NextCause::Incomplete,
+            ..
+        } => default,
         Verdict::NextError { .. }
         | Verdict::InitError { .. }
         | Verdict::InvariantError {

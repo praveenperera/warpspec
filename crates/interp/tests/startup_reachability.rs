@@ -7,9 +7,10 @@ mod effects;
 use std::path::{Path, PathBuf};
 
 use warpspec_interp::{
-    CompileDecline, Limits, OpaqueHolder, Options, Recorded, Report, RunConfig, StartupOutcome,
-    Stop, Verdict, WholeReader, check_with, startup,
+    CompileRequest, Limits, Options, ProbePlatform, Recorded, Report, RunConfig, StartupOutcome,
+    Stop, Verdict, check_with, startup,
 };
+use warpspec_value::canon::{AdmissionError, Decline, LazyState};
 
 /// A directory of its own for one spec, removed when the test ends
 struct Dir(PathBuf);
@@ -49,9 +50,9 @@ impl Dir {
         )
     }
 
-    /// Why the run's snapshot was declined, once the interpreter passed the check with
-    /// `distinct` states
-    fn decline(&self, distinct: u64) -> Option<CompileDecline> {
+    /// The definitions whose functions a compiler finds as startup's machine held them, once the
+    /// interpreter passed the check with `distinct` states
+    fn held(&self, distinct: u64) -> Vec<(String, LazyState)> {
         startup(
             &self.0.join("M.tla"),
             &self.0.join("M.cfg"),
@@ -64,12 +65,24 @@ impl Dir {
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("startup settled the check");
                 };
-                let declined = ready.snapshot().err().cloned();
+                let snapshot = ready.snapshot().expect("a snapshot");
+                let input = snapshot
+                    .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+                    .expect("a compiler input");
+                let held = (input.program.ops.iter())
+                    .filter_map(|(id, op)| match input.startup.memos.get(id.index())? {
+                        Some(Err(AdmissionError::Decline(Decline::Lazy(state)))) => {
+                            Some((op.name.clone(), *state))
+                        }
+                        Some(Ok(_) | Err(_)) | None => None,
+                    })
+                    .collect();
+                drop(input);
                 let (searched, exit) = ready.search()?;
                 let report = searched.finish(exit)?.report;
                 assert_eq!(report.verdict, Verdict::Passed);
                 assert_eq!(report.stats.distinct, distinct);
-                Ok(declined)
+                Ok(held)
             },
         )
         .expect("a run")
@@ -104,29 +117,30 @@ fn refusal(report: Result<Report, Stop>) -> String {
     }
 }
 
-/// Startup computes only definitions without parameters at constant level, so any other counts
-/// as a reader of a function just where something that runs uses it
+/// A compiler learns from startup whether TLC has built a function yet, whatever definitions
+/// read it later. Startup keeps none that is only applied to keys, which each use reads from its
+/// text
 #[test]
-fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
-    for (name, by, reader, shared) in [
-        ("none", None, "", "G[0, 0, 0] = 1 + 0 * n"),
+fn a_compiler_is_told_what_startup_built_of_a_function() {
+    for (name, reader, shared, unbuilt) in [
+        ("none", "", "G[0, 0, 0] = 1 + 0 * n", None),
         (
             "parameters",
-            Some("K"),
             "K(y) == [G EXCEPT ![<<0, 0, 0>>] = y]",
             "K(1)[0, 0, 0] = 1 + 0 * n",
+            Some(LazyState::Unbuilt),
         ),
         (
             "recursive",
-            Some("R"),
             "RECURSIVE R(_)\nR(y) == IF y = 0 THEN G ELSE R(y - 1)",
             "R(1)[0, 0, 0] = 1 + 0 * n",
+            Some(LazyState::Unbuilt),
         ),
         (
             "function",
-            Some("F"),
             "F[y \\in 0..n] == IF y = 0 THEN G ELSE F[y - 1]",
             "F[0][0, 0, 0] = 1 + 0 * n",
+            Some(LazyState::Unbuilt),
         ),
     ] {
         let text = format!(
@@ -134,18 +148,40 @@ fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
              G == [k \\in D |-> k[1] + 1]\n{reader}\nInit == n = 0\nNext == n' = (n + 1) % 2\n\
              Applied == G[n % 2, 1, 1] = n + 1\nShared == {shared}"
         );
-        let declined = |tag: &str, more: &str| {
-            let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied {more}\n");
-            Dir::new(&format!("{name}_{tag}"), &[("M", &text)], &cfg).decline(2)
+        let held = |tag: &str, assume: &str| {
+            let text = format!("{text}\n{assume}");
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Applied Shared\n";
+            Dir::new(&format!("{name}_{tag}"), &[("M", &text)], cfg).held(2)
         };
-        assert_eq!(declined("unread", ""), None, "{name}");
-        let want = by.map(|by| {
-            CompileDecline::OpaqueValue(OpaqueHolder::Definition {
-                name: "G".into(),
-                reader: Some(WholeReader::Definition(by.into())),
-            })
-        });
-        assert_eq!(declined("read", "Shared"), want, "{name}");
+        let g = |state: Option<LazyState>| Vec::from_iter(state.map(|s| ("G".to_string(), s)));
+        assert_eq!(held("unbuilt", ""), g(unbuilt), "{name}");
+        assert_eq!(
+            held("built", "ASSUME G = G"),
+            g(Some(LazyState::Built)),
+            "{name}"
+        );
+    }
+}
+
+/// A function nothing reads is not built, and a check answers as TLC does whether it reads one
+/// or not
+#[test]
+fn an_unread_function_changes_no_answer() {
+    let text = r"EXTENDS Naturals, Bags, TLC
+VARIABLE n
+K == {2, 1}
+Kept == [k \in DOMAIN SetToBag(K) |-> k]
+Unread == {[k \in DOMAIN f |-> k] : f \in {<<3>>, <<4>>}}
+ReadsKept == {[k \in DOMAIN f |-> k] : f \in {Kept}}
+ReadsUnread == {[k \in DOMAIN f |-> 1] : f \in Unread}
+Init == n = 0
+Next == n' = (n + 1) % 3
+Inv == Kept[1] = 1 /\ n < 3
+Uses == Unread = {<<1>>}";
+    for (tag, invariants) in [("apart", "Inv"), ("used", "Inv Uses")] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+        let dir = Dir::new(&format!("unread_{tag}"), &[("M", text)], &cfg);
+        assert_eq!(counts(dir.check()), (3, 4), "{tag}");
     }
 }
 
