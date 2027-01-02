@@ -203,6 +203,9 @@ impl<E: Evidence> Search<'_, '_, E> {
                 Ok(0) => {}
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
+                    for (_, act) in batch.states() {
+                        self.evidence.dropped(act.split())?;
+                    }
                     self.evidence.generated(f.split)?;
                     // a generation fault's claim already counts the earlier vectors twice
                     let counts = match self.evidence.row_plan() {

@@ -306,6 +306,10 @@ impl Evidence for Claimed {
         self.0.candidate(b, state, split, admission)
     }
 
+    fn dropped(&mut self, split: u64) -> R<()> {
+        self.0.cursor.advance(split).map(drop)
+    }
+
     fn generated(&mut self, split: Option<u64>) -> R<()> {
         // the VIEW's error already agreed with the claim, on the state it was computed for
         if matches!(self.0.admission_fault, Some(AdmissionFault::View(_))) {

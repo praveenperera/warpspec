@@ -923,6 +923,9 @@ pub(super) trait Evidence: Sized {
         admission: Admission,
     ) -> R<()>;
 
+    /// Passes a successor of the action `split` which a later error of Next left unchecked
+    fn dropped(&mut self, split: u64) -> R<()>;
+
     /// Checks that an error generating a successor, or a constraint's error on one, was met in
     /// the action `split`
     fn generated(&mut self, split: Option<u64>) -> R<()>;
@@ -1032,6 +1035,11 @@ impl Evidence for Live {
         _: Option<u64>,
         _: Admission,
     ) -> R<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn dropped(&mut self, _: u64) -> R<()> {
         Ok(())
     }
 

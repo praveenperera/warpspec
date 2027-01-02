@@ -427,10 +427,6 @@ impl Panel {
         if compatible {
             cmd.env("WARPSPEC_CPU_BACKEND", mode.backend());
             cmd.args(["tlc", "-tool", "-workers", "1", "-noGenerateSpecTE"]);
-            // a random walk saves no state, so `warpspec tlc` refuses the option on one
-            if !matches!(mode, Mode::Simulate | Mode::Generate) {
-                cmd.args(["-metadir", "states"]);
-            }
             cmd.arg("-config")
                 .arg(format!("{}.cfg", model.cfg))
                 .args(mode.reference().flags())
