@@ -469,6 +469,14 @@ K(n, r) == IF n <= 0 THEN r ELSE K(n - 1, [r EXCEPT !.a = (@ + r.b) % 9, !.b = (
             "K(300 + x, [a |-> 0, b |-> x]).a",
         )
         .compiles(End::Pass, (7, 7, 7));
+        // both calls pass the variable on by the name of the argument that holds it
+        stepped(
+            "PassesOn",
+            r"RECURSIVE R(_, _)
+R(n, v) == IF n <= 0 THEN v ELSE CASE n > 70 -> R(n - 1, v) [] OTHER -> R(n - 2, v)",
+            "R(40 * x + 3, y)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
         // the test on its length ends its growth
         stepped(
             "Refilled",

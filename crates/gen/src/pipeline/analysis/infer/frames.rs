@@ -213,10 +213,7 @@ impl<'a> Infer<'a, '_> {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
             } else if named(self, a) || reads_next(a, cx.init) {
-                Slot::Lazy(Scoped {
-                    expr: a,
-                    env: cx.env,
-                })
+                self.read_again(a, cx.env)
             } else {
                 let mut shape = self.eval(a, cx);
                 shape = self.deep_argument(around.as_deref(), at, shape);
@@ -228,6 +225,22 @@ impl<'a> Infer<'a, '_> {
             false => self.push(outer, site, slots),
         };
         Some((body, Cx { env, ..cx }))
+    }
+
+    /// The argument `a`, read again at each use. One that is the name of such an argument is that
+    /// argument, and a variable is the same in every frame, so the calls of a recursion that pass
+    /// one on read equal frames
+    fn read_again(&self, a: &'a Expr, env: EnvId) -> Slot<'a> {
+        if let ExprKind::Local(slot) = &a.kind
+            && let Some((passed @ Slot::Lazy(_), _)) = self.lookup(env, *slot)
+        {
+            return passed;
+        }
+        let env = match a.kind {
+            ExprKind::Var(_) => ROOT,
+            _ => env,
+        };
+        Slot::Lazy(Scoped { expr: a, env })
     }
 
     /// The arguments of the innermost call of `body` being read
@@ -397,6 +410,7 @@ mod tests {
     use warpspec_sema::startup::CompilerInput;
 
     use super::*;
+    use crate::pipeline::analysis::infer::Next;
     use crate::pipeline::analysis::infer::rounds::steps;
     use crate::pipeline::analysis::shape::Span;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
@@ -509,6 +523,46 @@ Inv == \A p \in 1..2, q \in 1..2 : Helper(p) \/ f[p][q] = 0"#,
             run.frames[call_narrow.0 as usize].site,
             BinderSite::Call(op_id)
         );
+    }
+
+    /// The calls that two paths lead to read equal frames where they pass a variable on, whether
+    /// by its name or by that of an argument, so their number does not double at each level
+    #[test]
+    fn calls_that_pass_a_variable_on_share_their_frames() {
+        for passed in ["k", "y"] {
+            let snap = load_input(
+                "PassesOn",
+                &format!(
+                    r#"VARIABLES x, y
+RECURSIVE K(_, _)
+K(n, k) == IF n = 0 THEN k ELSE IF y = n THEN K(n - 1, {passed}) ELSE K(n - 1, {passed})
+Value == K(12, y)
+Init == x = 0 /\ y = 1
+Next == x < 3 /\ x' = x + 1 /\ y' = Value"#
+                ),
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            );
+            let req = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+            let input = snap.compiler_input(req).unwrap();
+            let state = PollState::default();
+            let mut run = new_infer(&input, Polling::new(&Unbounded, &state));
+            let (x, y) = (run.s.int(Span::new(0, 3)), run.s.int(Span::new(0, 20)));
+            let now = run.state(vec![x, y]);
+            let next = Next {
+                state: now,
+                partly: now,
+            };
+            let cx = Cx {
+                env: ROOT,
+                now,
+                next,
+                init: false,
+            };
+            let ops = &input.program.ops;
+            let value = ops.iter().find(|(_, op)| op.name == "Value").unwrap().1;
+            run.eval(&value.body, cx);
+            assert!(run.frames.len() < 64, "{passed}: {}", run.frames.len());
+        }
     }
 
     #[test]
