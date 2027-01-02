@@ -96,8 +96,8 @@ Branch `cloud/cli-losses`, from `7e32ce302`. TLC is tlaplus `faafd1753` with Com
 | `e20fe111` | Restored tests of TLC's option parsing |
 | `5dfeaaf8`, `6203e728` | `-dumpTrace` and `-difftrace` with `-continue`, `-simulate` and `-generate` |
 | `b10b4859`, `5e7762be` | Moves the sorting of walked states to its owner, and removes blank lines |
-| `3dd23834` (WIP) | `check`: a check that is no Boolean is placed in TLC's replay, instead of stopping |
-| `9b8426f2` (WIP) | The compiler lowers an invariant that is no Boolean to TLC's evaluation error, for `conform` and `check` |
+| `3dd23834` | `check`: a check that is no Boolean is placed in TLC's replay, instead of stopping |
+| `9b8426f2` | The compiler lowers an invariant that is no Boolean to TLC's evaluation error, for `conform` and `check` |
 
 ## Comparison with TLC and 0.4.0
 
@@ -121,8 +121,7 @@ Exit codes that differ from TLC, as in 0.4.0: where TLC's printer throws, items 
 ## Decisions and reasons
 
 - **Items 2 and 3.** The violation is established before the printer fails, so the verdict and its exit stand. The failure goes to `alias.error` or to TLC's text. A `VIEW` that fails on a violating *initial* state still stops, as in 0.4.0. `_format` widths over 1,048,576 print the variables with a warning.
-- **Item 4.** Taken whole, a result record prints in the order Java built it until TLC sorts it. WarpSpec refuses only when a record is sorted while another, unsorted one is still held, or when an operator runs after the sort. 0.4.0 answered those cases wrongly. `IOExec(TLCEval(<<..>>))` is one: TLC exits 10 and 0.4.0 exited 0.
-- **What item 4 shares with the `CSVRead` rule.** In both, TLC gives several records one array of field names, and sorting one record sorts the names of all of them while the other values stay put. `IOExec` shares the array between calls, and `CSVRead` shares it between the rows of one read. `SharedNames` and `Order::written_sharing` in `crates/tlc-value/src/order.rs` could serve both. I did not edit `csv.rs`.
+- **Item 4.** A whole result record prints in the order Java built it until TLC sorts it. What happens when several are held is in "Message 6" above, which replaces the first version of this rule.
 - **Item 5.** The variable never bars the interpreter, whose graph stays in memory. `--spill-ram` and `--spill` behave as in 0.4.0. An unreadable value stops a temporal check that needs the limit, and is a note elsewhere.
 - **Settings.** An unreadable `WARPSPEC_TIER0*`, `WARPSPEC_COMPILE_MAX_MS`, `WARPSPEC_PROGRESS_INTERVAL` or cache size (`5Q`) gives a note with the name and the value, then the default. `cache prune` and `doctor` stay strict, since they act on the limit itself.
 - **conform.** An error on a state the `CONSTRAINT` prunes says nothing of the log, so matching goes on. An error on a matched state is exit 22.
