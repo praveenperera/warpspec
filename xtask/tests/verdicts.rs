@@ -2,8 +2,8 @@
 
 use std::fs;
 
-use xtask::bench::host::py_round;
 use serde_json::json;
+use xtask::bench::host::py_round;
 
 use xtask::util::{Catalog, Counts, ManifestModel, load_manifest, py_splitlines, slug, tail_lines};
 use xtask::verify::checked::{Answer, Checked};
