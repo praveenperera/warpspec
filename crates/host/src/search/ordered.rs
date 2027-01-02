@@ -21,7 +21,8 @@ use super::evidence::{
 };
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
-use super::orbits::{self, OrbitSteps};
+use super::orbits::finite::{Finite, LastStep, ends_badly, finite};
+use super::orbits::{self, Before, OrbitSteps};
 use super::pool::Pool;
 use super::route::{Quiet, Route};
 use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
@@ -410,6 +411,7 @@ impl<P: Spec> Search<'_, P> {
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
             let orbits = self.orbits;
+            let last = LastStep { index, state: &state, initial, kept: &row.kept };
             let step = |live: Option<&mut Recorder<P>>| match (live, orbits) {
                 (Some(recorder), _) => liveness_step(recorder, &row.found, index, &state, initial, &row.kept).map(Some),
                 (None, Some(OrbitSteps::Made)) => orbits::step::<P>(&state, initial, &row.kept).map(Some),
@@ -427,7 +429,7 @@ impl<P: Spec> Search<'_, P> {
                 return match stop {
                     RowStop::Storage(_) => unreachable!("handled above"),
                     RowStop::Fault(failure) => {
-                        self.fail(failure, index, row.log.emitted, &state, row_emissions, row_before, keep_all, step)
+                        self.fail(failure, &last, row.log.emitted, row_emissions, row_before, keep_all, step)
                     }
                     // a new state is not queued before its invariants pass
                     RowStop::Unchecked => Ok(refusal(
@@ -455,8 +457,10 @@ impl<P: Spec> Search<'_, P> {
                         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
                         // a later solution's error comes after the earlier ones stepped from here
                         let stepped = usize::from(meta.live.solutions.len() > 1);
-                        if let Some(exit) = self.unsettled_revisit(index + stepped)? {
-                            return Ok(exit);
+                        match self.orbit_violation(&last, index + stepped) {
+                            Ok(None) => {}
+                            Ok(Some(_)) => return refused(orbits::unsettled(&Before::Violated)),
+                            Err(e) => return refused(e),
                         }
                         if self.rows.listed {
                             let raised = match raised_step::<P>(&self.history, index, &state, &raised) {
@@ -624,14 +628,14 @@ impl<P: Spec> Search<'_, P> {
     fn fail(
         mut self,
         mut failure: ExpansionFault,
-        index: usize,
+        last: &LastStep<'_, P>,
         emitted: u64,
-        state: &P::St,
         row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
         keep_all: bool,
         step: impl FnOnce(Option<&mut Recorder<P>>) -> Result<Option<Next<P::St>>>,
     ) -> Result<SearchExit> {
+        let (index, state) = (last.index, last.state);
         if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
             *later = later_successors(&self.seen.states, self.table, state, emitted, keep_all && self.rows.listed)?;
         }
@@ -647,7 +651,7 @@ impl<P: Spec> Search<'_, P> {
             true => None,
             false => Some(stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?),
         };
-        let step = match self.stopped_step(path.as_ref(), index, state, step)? {
+        let step = match self.stopped_step(path.as_ref(), last, step)? {
             ControlFlow::Continue(step) => step,
             ControlFlow::Break(exit) => return Ok(exit),
         };
@@ -671,19 +675,21 @@ impl<P: Spec> Search<'_, P> {
     fn stopped_step(
         &mut self,
         path: Option<&StopPath>,
-        index: usize,
-        state: &P::St,
+        last: &LastStep<'_, P>,
         step: impl FnOnce(Option<&mut Recorder<P>>) -> Result<Option<Next<P::St>>>,
     ) -> Result<ControlFlow<SearchExit, Option<StoppedStep>>> {
+        let (index, state) = (last.index, last.state);
         let next = match step(self.live.as_mut()) {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(ControlFlow::Continue(None)),
             Err(e) => return refused(e).map(ControlFlow::Break),
         };
         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
-        if let Some(exit) = self.unsettled_revisit(index + 1)? {
-            return Ok(ControlFlow::Break(exit));
-        }
+        let next = match self.orbit_violation(last, index + 1) {
+            Ok(Some((check, path))) if ends_badly::<P>(&self.seen.states, &self.lineage, check, &path)? => Next::Safety { check, path },
+            Ok(_) => next,
+            Err(e) => return refused(e).map(ControlFlow::Break),
+        };
         let step = match next {
             Next::Passed => StoppedStep::Passed,
             Next::Atom(raised) => {
@@ -711,15 +717,24 @@ impl<P: Spec> Search<'_, P> {
         Ok(ControlFlow::Continue(Some(step)))
     }
 
-    /// The exit of a search by orbits where TLC's liveness step may have met another error
-    /// before the one it met, as it expanded one of the first `rows` discoveries again
-    fn unsettled_revisit(&self, rows: usize) -> Result<Option<SearchExit>> {
+    /// The check and path of the finite counterexample through orbits that TLC's liveness step
+    /// on `last` met first, where the search is one by orbits. Refuses what TLC may have met
+    /// before, as it expanded one of the first `rows` discoveries again
+    fn orbit_violation(&self, last: &LastStep<'_, P>, rows: usize) -> Result<Option<(usize, Vec<u32>)>> {
         if !self.orbits.is_some_and(OrbitSteps::revisits::<P>) {
             return Ok(None);
         }
+        if let Some(before) = orbits::before::<P>(&self.seen.states, self.table, rows)? {
+            return Err(orbits::unsettled(&before));
+        }
         let roots = usize::try_from(self.prefix.inserted)?;
-        let before = orbits::before::<P>(&self.seen.states, self.table, roots, rows)?;
-        before.map(|b| refused(crate::HostStop::unsupported(b.why()).into())).transpose()
+        match finite::<P>(&self.seen.states, self.table, roots, last)? {
+            Finite::Never => Ok(None),
+            Finite::Earlier => Err(orbits::unsettled(&Before::Violated)),
+            // a depth-first search keeps no lineage to tell a behavior by
+            Finite::Last { .. } if self.rows.mode == CheckMode::Dfid => Err(orbits::unsettled(&Before::Violated)),
+            Finite::Last { check, path } => Ok(Some((check, path))),
+        }
     }
 
     /// The finite counterexample through discoveries `path` to temporal check `check`, as a claim

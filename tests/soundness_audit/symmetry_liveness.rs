@@ -247,14 +247,15 @@ Perms == Permutations(P)
 /// What a check of [`sets_of`] gives: its exit, `counts` and the states of its trace
 type Stopped = (i32, (u64, u64, u64), usize);
 
-fn stopped_under_symmetry(name: &str, text: &str, cfg: &str, want: Stopped) {
+/// Checks that every engine and storage mode stops as `want`, and gives each one's report
+fn stopped_under_symmetry(name: &str, text: &str, cfg: &str, want: Stopped) -> Vec<Value> {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, conf) = write_spec(dir.path(), name, text, cfg);
     let spill = dir.path().join("spill");
     let spilling = ["--spill", arg(&spill), "--spill-ram", "1M"];
     let runs = (BACKENDS.into_iter().chain(["interp"]).map(|b| (b, &[][..])))
         .chain([("jit", &spilling[..]), ("auto", &spilling[..])]);
-    for (backend, storage) in runs {
+    runs.map(|(backend, storage)| {
         let mut args = vec![
             "check",
             arg(&tla),
@@ -273,7 +274,9 @@ fn stopped_under_symmetry(name: &str, text: &str, cfg: &str, want: Stopped) {
         let trace = v["trace"].as_array().map_or(0, Vec::len);
         let got = (out.status.code().unwrap_or(-1), counts(&v), trace);
         assert_eq!(got, want, "{at}");
-    }
+        v
+    })
+    .collect()
 }
 
 /// TLC (2026.11.28, `-workers 1 -fp 0`) makes its liveness step on the states a SYMMETRY keeps,
@@ -450,41 +453,78 @@ fn every_stop_beside_a_temporal_property_under_symmetry_is_the_answer() {
 }
 
 /// TLC's liveness step on the state it stopped at can complete a finite counterexample through
-/// orbits, its second error. The report names it where the states the search kept violate it: in
-/// `Other` and `Merged` TLC prints a trace of kept states that satisfies the PROPERTY it names.
-/// A compiled search has no graph of orbits to tell, so it stops
+/// orbits, its second error, after every kind of stop (2026.11.28, `-workers 1 -fp 0`). The
+/// report names it where the states the search kept violate it: in `Other` TLC prints a trace of
+/// kept states that satisfies the PROPERTY it names
 #[test]
 fn a_violation_through_orbits_after_a_stop_is_named_only_where_it_is_a_behavior() {
     let seven = "n = 2 /\\ n' = 7 /\\ UNCHANGED x";
     let raises = "n = 2 /\\ 1 \\div (n - 2) = 1 /\\ UNCHANGED vars";
+    let asserts = "n = 2 /\\ Assert(FALSE, \"stop\") /\\ UNCHANGED vars";
+    let seven_raises = "n = 7 => 1 \\div (n - 7) = 1";
     let inv = ["n < 9", seven, "TRUE", "n # 7"];
-    let (low, high) = ((12, (5, 8, 4), 4), (255, (4, 7, 4), 3));
+    let never_two = "[][](n # 2)";
     for (name, spec, live, want, also) in [
-        ("TwoInv", inv, "[][](n # 2)", low, Some("Live")),
-        ("TwoImp", inv, "[](n = 0 => [](n # 2))", low, Some("Live")),
-        ("TwoOther", inv, "[][](n = 2 => x = a)", low, None),
-        ("TwoMerged", inv, "[][](n = 2 => x = b)", low, Some("Live")),
+        ("TwoInv", inv, never_two, (12, (5, 8, 4), 4), Some("Live")),
+        (
+            "TwoImp",
+            inv,
+            "[](n = 0 => [](n # 2))",
+            (12, (5, 8, 4), 4),
+            Some("Live"),
+        ),
+        (
+            "TwoOther",
+            inv,
+            "[][](n = 2 => x = a)",
+            (12, (5, 8, 4), 4),
+            None,
+        ),
+        (
+            "TwoMerged",
+            inv,
+            "[][](n = 2 => x = b)",
+            (12, (5, 8, 4), 4),
+            Some("Live"),
+        ),
+        (
+            "TwoAct",
+            ["n < 9", seven, "n' # 7", "TRUE"],
+            never_two,
+            (13, (5, 8, 4), 4),
+            Some("Live"),
+        ),
+        (
+            "TwoErr",
+            ["n < 9", seven, "TRUE", seven_raises],
+            never_two,
+            (76, (5, 8, 4), 4),
+            Some("Live"),
+        ),
+        (
+            "TwoDead",
+            ["n < 2", "FALSE", "TRUE", "TRUE"],
+            never_two,
+            (11, (3, 5, 3), 3),
+            Some("Live"),
+        ),
         (
             "TwoNext",
             ["n < 9", raises, "TRUE", "TRUE"],
-            "[][](n # 2)",
-            high,
+            never_two,
+            (255, (4, 7, 4), 3),
+            Some("Live"),
+        ),
+        (
+            "TwoAssert",
+            ["n < 9", asserts, "TRUE", "TRUE"],
+            never_two,
+            (14, (4, 7, 4), 3),
             Some("Live"),
         ),
     ] {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let (tla, cfg) = write_spec(dir.path(), name, &two_values(name, spec, live), TWO_VALUES);
-        for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let (code, v) = support::check(&tla, &cfg, backend, &[]);
-            let at = format!("{name} ({backend}): {v}");
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                continue;
-            }
-            let trace = v["trace"].as_array().map_or(0, Vec::len);
-            assert_eq!((code.unwrap_or(-1), counts(&v), trace), want, "{at}");
-            assert_eq!(v["also_violated"].as_str(), also, "{at}");
+        for v in stopped_under_symmetry(name, &two_values(name, spec, live), TWO_VALUES, want) {
+            assert_eq!(v["also_violated"].as_str(), also, "{name}: {v}");
         }
     }
 }
