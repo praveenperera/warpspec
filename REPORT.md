@@ -39,7 +39,7 @@ None of the four was answered correctly by v0.4.0's forced `jit`.
 
 - v0.4.0's forced `jit` gets past compiling. A model of the same shape (N = 2, counters and channels bounded) gives 2206 generated, 540 distinct, depth 13 there and in TLC.
 - It stopped for two reasons, both fixed: a second update in one `EXCEPT` of a record whose fields are known only at run time, and `SelectSeq` over a sequence with no known bound, which got a register with no room.
-- Now forced `jit` and the default give 2206/540. With N = 3 forced `jit` gives TLC's 155390/23596, also with `--compact 4096`. v0.4.0 does not finish N = 3 in the time allowed (600 s is enough for TLC, `jit` needs about 12 s).
+- Now forced `jit` and the default give 2206/540. With N = 3 forced `jit` gives TLC's 155390/23596, also with `--compact 4096`. v0.4.0 had not finished N = 3 after 110 s; the current debug build takes about 12 s.
 
 ## TLC's answer changes with a meaningless edit
 
