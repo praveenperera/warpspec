@@ -934,6 +934,52 @@ mod tests {
         res
     }
 
+    /// Startup builds a function before its first reader only where something that runs can tell
+    /// when it was built
+    #[test]
+    fn startup_builds_no_function_that_nothing_reads() {
+        let text = r"---- MODULE M ----
+EXTENDS Naturals, Bags, TLC
+VARIABLE n
+K == {2, 1}
+Kept == [k \in DOMAIN SetToBag(K) |-> k]
+Unread == {[k \in DOMAIN f |-> k] : f \in {<<3>>, <<4>>}}
+Huge == SubBag(SetToBag((1..18) \X (1..20)))
+ReadsKept == {[k \in DOMAIN f |-> k] : f \in {Kept}}
+ReadsUnread == {[k \in DOMAIN f |-> 1] : f \in Unread}
+Named == ToString([k \in DOMAIN <<5, 6>> |-> k])
+Init == n = 0
+Next == n' = (n + 1) % 3
+Inv == Kept[1] = 1 /\ n < 3
+Uses == Unread = {<<1>>}
+====
+";
+        let built = |tag: &str, invariants: &str| -> Vec<String> {
+            let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+            let prog = load_case(tag, &[("M", text)], "M", &cfg).expect("loads");
+            let storage = &prog.plan.startup.storage;
+            [
+                "Kept",
+                "Unread",
+                "Huge",
+                "ReadsKept",
+                "ReadsUnread",
+                "Named",
+            ]
+            .into_iter()
+            .filter(|name| {
+                (prog.hir.ops.iter()).any(|(id, op)| op.name == *name && storage.is_eager(id))
+            })
+            .map(str::to_string)
+            .collect()
+        };
+        assert_eq!(built("build_unread", "Inv"), ["Kept", "ReadsKept", "Named"]);
+        assert_eq!(
+            built("build_read", "Inv Uses"),
+            ["Kept", "Unread", "ReadsKept", "ReadsUnread", "Named"]
+        );
+    }
+
     #[test]
     fn extended_constant_sub_with_unseeded_random_and_to_string_is_refused() {
         let base =
