@@ -237,6 +237,13 @@ pub enum VerifyCmd {
     /// base or in the previous release (see `xtask/src/verify/kept_tests.rs`)
     #[command(subcommand)]
     KeptTests(crate::verify::kept_tests::Command),
+    /// Compare results/release-inventory.json with the release audits' tests in the sources,
+    /// for Linux and macOS, without building them
+    ReleaseInventory {
+        /// Write the file instead
+        #[arg(long)]
+        write: bool,
+    },
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
@@ -983,6 +990,11 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             }
             VerifyCmd::KeptTests(command) => {
                 return Ok(code(crate::verify::kept_tests::run(&root, &command)?));
+            }
+            VerifyCmd::ReleaseInventory { write } => {
+                return Ok(code(release_record::collect::check_inventory(
+                    &root, write,
+                )?));
             }
             VerifyCmd::Traces(a) => {
                 let file = if a.warpspec.is_some() {

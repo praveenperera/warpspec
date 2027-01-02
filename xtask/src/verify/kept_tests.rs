@@ -10,6 +10,7 @@ mod body;
 mod compare;
 mod expand;
 mod inventory;
+pub(crate) mod listing;
 mod renames;
 mod replaced;
 mod tables;

@@ -19,8 +19,9 @@ use syn::{Attribute, ImplItem, Item, Meta, Token};
 use super::body::Body;
 use super::expand::{Macro, has_test};
 use crate::arch::scan::{child_dir_of, mod_file};
+use crate::verify::release_record::collect::git;
 
-/// The Rust sources and manifests of one commit, in a directory of its own
+/// The Rust sources and manifests of one commit or of the checkout, in a directory of its own
 pub(super) struct Tree {
     dir: tempfile::TempDir,
 }
@@ -51,7 +52,37 @@ impl Tree {
         Ok(Self { dir })
     }
 
-    fn root(&self) -> Result<PathBuf> {
+    /// The checkout as it is on disk, with what git does not track yet and does not ignore
+    pub fn checkout(root: &Path) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let files = git(
+            root,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "*.rs",
+                "*Cargo.toml",
+            ],
+        )?;
+        for file in files.split_terminator('\0') {
+            let from = root.join(file);
+            // a deleted file is tracked until the deletion is staged
+            if from.is_file() {
+                let to = dir.path().join(file);
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(from, to)?;
+            }
+        }
+        Ok(Self { dir })
+    }
+
+    pub(super) fn root(&self) -> Result<PathBuf> {
         Ok(self.dir.path().canonicalize()?)
     }
 }
@@ -97,6 +128,8 @@ pub(super) struct Entry {
 pub(super) struct Runs {
     /// The `cfg` conditions around it, other than `test`
     conditions: BTreeSet<String>,
+    /// The conditions under which no `cfg_attr` ignores it
+    unignored: BTreeSet<String>,
     ignored: bool,
 }
 
@@ -109,7 +142,8 @@ impl Runs {
         let (mut conditions, mut platforms) = (BTreeSet::new(), BTreeSet::new());
         for platform in Platform::ALL {
             if self.may_run_on(platform) {
-                let unmet: Vec<_> = (now.conditions.difference(&self.conditions))
+                let unmet: Vec<_> = (now.required())
+                    .filter(|c| !self.required().any(|known| known == *c))
                     .filter(|c| holds(c, platform) != Some(true))
                     .collect();
                 if !unmet.is_empty() {
@@ -133,8 +167,27 @@ impl Runs {
         !self.ignored && self.may_run_on(Platform::Linux)
     }
 
+    fn required(&self) -> impl Iterator<Item = &String> {
+        self.conditions.iter().chain(&self.unignored)
+    }
+
     fn may_run_on(&self, platform: Platform) -> bool {
-        (self.conditions.iter()).all(|c| holds(c, platform) != Some(false))
+        self.required().all(|c| holds(c, platform) != Some(false))
+    }
+
+    /// Whether a build for `platform` holds it, where libtest lists it even if it is ignored
+    pub fn is_built_on(&self, platform: Platform) -> Result<bool> {
+        let mut unsettled = None;
+        for condition in &self.conditions {
+            match holds(condition, platform) {
+                Some(true) => {}
+                Some(false) => return Ok(false),
+                None => unsettled = Some(condition),
+            }
+        }
+        unsettled.map_or(Ok(true), |condition| {
+            Err(eyre!("the source does not settle #[cfg({condition})]"))
+        })
     }
 
     fn with(&self, attrs: &[Attribute]) -> Self {
@@ -152,7 +205,7 @@ impl Runs {
                 && parts.iter().skip(1).any(|m| m.path().is_ident("ignore"))
             {
                 let when = when.to_token_stream();
-                runs.conditions.insert(format!("not ({when})"));
+                runs.unignored.insert(format!("not ({when})"));
             }
             runs.ignored |= attr.path().is_ident("ignore");
         }
@@ -185,7 +238,7 @@ impl Runs {
 /// A system CI runs tests on
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum_macros::Display)]
 #[strum(serialize_all = "lowercase")]
-enum Platform {
+pub(super) enum Platform {
     Linux,
     Macos,
     Windows,
@@ -269,10 +322,19 @@ pub(super) struct Inventory {
 
 impl Inventory {
     pub fn of(tree: &Tree) -> Result<Self> {
+        Self::of_targets(tree, |_| true)
+    }
+
+    /// The tests of the targets whose id, `package/target`, is `wanted`
+    pub fn of_targets(tree: &Tree, wanted: impl Fn(&str) -> bool) -> Result<Self> {
         let root = tree.root()?;
         let sources = Sources::read(&root)?;
         let mut inventory = Self::default();
         for target in targets(&root)? {
+            let id = format!("{}/{}", target.package, target.name);
+            if !wanted(&id) {
+                continue;
+            }
             let mut walk = Walk {
                 sources: &sources,
                 inventory: &mut inventory,
@@ -281,10 +343,10 @@ impl Inventory {
                 &target.root,
                 true,
                 &Scope {
-                    id: TestId(format!("{}/{}", target.package, target.name)),
+                    id: TestId(id),
                     runs: Runs {
                         conditions: target.features.clone(),
-                        ignored: false,
+                        ..Runs::default()
                     },
                     in_tests: target.is_test,
                 },
@@ -357,13 +419,10 @@ impl Inventory {
             .entry(id)
             .and_modify(|known| {
                 known.body.append(entry.body.clone());
-                known.runs.conditions = known
-                    .runs
-                    .conditions
-                    .intersection(&entry.runs.conditions)
-                    .cloned()
-                    .collect();
-                known.runs.ignored &= entry.runs.ignored;
+                let (was, also) = (&mut known.runs, &entry.runs);
+                was.conditions = &was.conditions & &also.conditions;
+                was.unignored = &was.unignored & &also.unignored;
+                was.ignored &= also.ignored;
             })
             .or_insert(entry);
     }
