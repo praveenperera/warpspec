@@ -150,6 +150,8 @@ impl<'p> FilterSite<'_, 'p> {
             _ => match Members::walk_in(&set, budget, false, Some(m)) {
                 Err(WalkFault::UnionOrder(f)) if union.is_some() => return Err(f),
                 r => match r.map_err(WalkFault::into_fault) {
+                    // TLC looks at the kind of the base only as it lists or asks the filter
+                    Err(f) if !set.is_set() && f.is_tlc_error() => return self.keep_lazy(m, set),
                     Err(f)
                         if !reducible
                             && set.is_set()

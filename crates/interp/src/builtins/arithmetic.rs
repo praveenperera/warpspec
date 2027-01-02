@@ -16,12 +16,15 @@ impl Machine<'_> {
         operands: (Value, Value),
         compute: impl FnOnce(IntegerPolicy, i64, i64) -> R<i64>,
     ) -> R<Value> {
-        let (a, b) = cast_both("IntValue", method, &operands)?;
+        // TLC's `MethodValue` refuses the cast before any value's method runs
+        let (a, b) =
+            cast_both("IntValue", method, &operands).inspect_err(|f| self.raised_here(f))?;
         compute(self.prog.integers, a, b).map(Value::Int)
     }
 
     pub(super) fn negated(&self, v: &Value) -> R<Value> {
-        let n = cast_int(v, || int_method("IntValue", "Neg", 1))?;
+        let n = cast_int(v, || int_method("IntValue", "Neg", 1))
+            .inspect_err(|f| self.raised_here(f))?;
         self.prog.integers.negate(n).map(Value::Int)
     }
 }

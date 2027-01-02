@@ -4,9 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
-use warpspec_tlc_value::SetSource;
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, Literal, PathEl};
 use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::{RecordForm, SetSource};
 
 use crate::diagnostic::{ValueSource, is_scalar, members_hold_no_source};
 use crate::error::{Fault, R};
@@ -217,7 +217,12 @@ impl<'p> Machine<'p> {
                 }
             }
             Callable::Val(v, _) => {
-                let domain = v.domain(self.budget())?;
+                let domain = v.domain(self.budget()).inspect_err(|f| {
+                    // `Tool` refuses a value that is no function
+                    if !v.is_fcn() {
+                        self.raised_here(f);
+                    }
+                })?;
                 // TLC hands out the interval or the bound a function was built on itself
                 let shared = v.unbuilt()
                     || matches!(
@@ -349,7 +354,11 @@ impl<'p> Machine<'p> {
             }
             _ => {
                 let v = self.eval_node(e, env, cx)?;
-                Ok(Callable::Val(v, self.built_by(e, env, cx)))
+                let source = match self.in_diagnostic() && self.updates_part(e, &v) {
+                    true => ValueSource::Parts,
+                    false => self.built_by(e, env, cx),
+                };
+                Ok(Callable::Val(v, source))
             }
         }
     }
@@ -381,6 +390,7 @@ impl<'p> Machine<'p> {
             ExprKind::Const(_)
             | ExprKind::Builtin(
                 BuiltinId::Range
+                | BuiltinId::Boolean
                 | BuiltinId::Nat
                 | BuiltinId::IntSet
                 | BuiltinId::Strings
@@ -705,6 +715,12 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> ValueSource {
         match (self.source_of(v), self.built_by(e, env, cx)) {
+            // updating a field or component the value has makes a new one, which holds none
+            (ValueSource::Unknown, ValueSource::Unknown)
+                if self.in_diagnostic() && self.updates_part(e, v) =>
+            {
+                ValueSource::Parts
+            }
             // `\cup` with an empty set gives the operand it returns its own source
             (
                 ValueSource::Unsourced | ValueSource::Parts | ValueSource::Unknown,
@@ -719,6 +735,30 @@ impl<'p> Machine<'p> {
             (ValueSource::Parts, built @ (ValueSource::Unsourced | ValueSource::Decoded)) => built,
             (known, _) => known,
         }
+    }
+
+    /// Whether `e` is an `EXCEPT` whose value `v` shows that it changed the record or tuple it
+    /// was given, as a key that one does not hold leaves it as it was
+    fn updates_part(&self, e: &Expr, v: &Value) -> bool {
+        let ExprKind::Except(_, updates) = &e.kind else {
+            return false;
+        };
+        updates.iter().any(|(path, _)| match (path.first(), v) {
+            (Some(PathEl::Field(name)), Value::Rec(fields, RecordForm::Record)) => {
+                let name = self.prog.atom(*name);
+                fields.iter().any(|(field, _)| field == name)
+            }
+            (Some(PathEl::Idx(key)), Value::Rec(fields, RecordForm::Record)) => {
+                matches!(key.as_slice(), [key] if matches!(&key.kind, ExprKind::Lit(Literal::Str(name))
+                    if fields.iter().any(|(field, _)| field == self.prog.atom(*name))))
+            }
+            (Some(PathEl::Idx(key)), Value::Seq(items, Dom::Tuple)) => match key.as_slice() {
+                [key] => matches!(key.kind, ExprKind::Lit(Literal::Int(i))
+                    if usize::try_from(i).is_ok_and(|i| (1..=items.len()).contains(&i))),
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// Whether TLC's call-stack tool gives `x`, the left operand `a` of a comparison, a source.

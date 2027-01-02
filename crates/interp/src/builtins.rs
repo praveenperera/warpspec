@@ -97,7 +97,9 @@ impl<'p> Machine<'p> {
             BuiltinId::Gt => arithmetic::compare(both()?, i64::gt),
             BuiltinId::Le => arithmetic::compare(both()?, i64::le),
             BuiltinId::Ge => arithmetic::compare(both()?, i64::ge),
-            BuiltinId::Range => arithmetic::range(both()?),
+            BuiltinId::Range => {
+                arithmetic::range(both()?).inspect_err(|fault| self.raised_here(fault))
+            }
 
             BuiltinId::Nat => unlisted(Lazy::Nat),
             BuiltinId::IntSet => unlisted(Lazy::Int),
