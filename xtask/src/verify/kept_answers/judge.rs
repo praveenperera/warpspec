@@ -302,10 +302,7 @@ fn holds(ground: Ground, row: &Row, runs: &Runs, mode: Mode) -> bool {
         Ground::InitErrorTotals { .. } => match row.was.get(mode) {
             Was::Answered { answer, .. } => (tlc.differences(answer, mode))
                 .is_some_and(|differs| differs.contains(&Aspect::Counts)),
-            Was::MatchedTlc(_)
-            | Was::Stopped { .. }
-            | Was::NotCaptured(_)
-            | Was::NoReport { .. } => false,
+            Was::MatchedTlc(_) | Was::Stopped { .. } | Was::NotCaptured(_) => false,
         },
         Ground::TlcBug { bug, .. } => row.case.tlc_bug(mode.search()) == Some(bug),
     }
@@ -358,7 +355,7 @@ fn finding(row: &Row, mode: Mode, run: &Run) -> Finding {
         Run::NoReport { detail } => Finding::Lost(Loss::NoReport(detail.clone())),
         Run::Stopped { kind, message } => {
             let baseline_right = match (row.was.get(mode), &reference) {
-                (Was::Stopped { .. } | Was::NoReport { .. }, _) => return Finding::Kept,
+                (Was::Stopped { .. }, _) => return Finding::Kept,
                 (Was::NotCaptured(limit), _) => {
                     return Finding::Excused(Excuse::NotCaptured(*limit));
                 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::answer::{self, By, Limit, Run};
@@ -181,7 +181,7 @@ impl List {
 
     fn read(&self, exit: Option<i32>, stdout: &str, stderr: &str) -> Result<Run> {
         let Some(exit) = exit else {
-            color_eyre::eyre::bail!("ended by a signal");
+            bail!("ended by a signal");
         };
         if let Ask::Check { .. } = self.ask
             && let Ok(run) = answer::of_report(exit, stdout, self.search())
@@ -207,10 +207,10 @@ impl List {
                     by: By::default(),
                 }),
                 Tlc::NoAnswer { exit, message } => {
-                    color_eyre::eyre::bail!("exit {exit}: {message}")
+                    bail!("exit {exit}: {message}")
                 }
                 Tlc::NotCaptured(limit) => Ok(Run::CutOff(limit)),
-                Tlc::Walks(_) => color_eyre::eyre::bail!("one run gives one answer"),
+                Tlc::Walks(_) => bail!("one run gives one answer"),
             },
         }
     }
@@ -225,6 +225,9 @@ impl Row {
             self.tlc.is_some() == list.tlc_args().is_some(),
             "TLC's answer is missing or was not asked for"
         );
+        if let Run::NoReport { detail } = &self.was.run {
+            bail!("no readable report: {detail}");
+        }
         Ok(())
     }
 
@@ -237,10 +240,7 @@ impl Row {
         });
         match &now.run {
             Run::CutOff(limit) => return Some(Loss::CutOff(*limit)),
-            Run::NoReport { detail } => {
-                let was_too = matches!(self.was.run, Run::NoReport { .. });
-                return (!was_too).then(|| Loss::NoReport(detail.clone()));
-            }
+            Run::NoReport { detail } => return Some(Loss::NoReport(detail.clone())),
             Run::Stopped { kind, message } => {
                 let Run::Answered { answer: was, .. } = &self.was.run else {
                     return None;
@@ -275,7 +275,6 @@ impl Row {
     pub fn baseline_drift(&self, now: &Ran) -> Option<String> {
         let same = match (&self.was.run, &now.run) {
             (Run::Stopped { kind: a, .. }, Run::Stopped { kind: b, .. }) => a == b,
-            (Run::NoReport { .. }, Run::NoReport { .. }) => true,
             (Run::Answered { answer: a, .. }, Run::Answered { answer: b, .. }) => a == b,
             (was, now) => was == now,
         };

@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -293,7 +293,7 @@ impl Scope {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Tlc {
     Answered(Answer),
-    /// Random walks whose answer depends on the seed: each verdict TLC reached
+    /// An answer that depends on the seed: each verdict TLC reached
     Walks(Vec<Verdict>),
     /// TLC crashed or does not support the search, so it decides nothing
     NoAnswer {
@@ -385,8 +385,6 @@ pub(super) enum Was {
     Stopped { kind: String, message: String },
     /// The release ran out of time or memory, so what it gives is not known
     NotCaptured(Limit),
-    /// No answer: the release crashed or wrote no report
-    NoReport { detail: String },
 }
 
 impl Was {
@@ -394,7 +392,7 @@ impl Was {
     pub fn by(&self) -> Option<&By> {
         match self {
             Self::MatchedTlc(by) | Self::Answered { by, .. } => Some(by),
-            Self::Stopped { .. } | Self::NotCaptured(_) | Self::NoReport { .. } => None,
+            Self::Stopped { .. } | Self::NotCaptured(_) => None,
         }
     }
 }
@@ -427,7 +425,7 @@ impl Row {
                     tlc.differences(answer, mode).is_none_or(|d| !d.is_empty()),
                     "{mode}: recorded apart from TLC's answer without differing from it"
                 ),
-                Was::Stopped { .. } | Was::NotCaptured(_) | Was::NoReport { .. } => {}
+                Was::Stopped { .. } | Was::NotCaptured(_) => {}
             }
         }
         Ok(())
@@ -435,12 +433,14 @@ impl Row {
 
     /// Where a run of the baseline release departs from what the row says it did
     pub fn baseline_drift(&self, mode: Mode, run: &Run) -> Option<String> {
-        let now = classify(self.tlc.get(mode.search()), mode, run.clone());
+        let now = match classify(self.tlc.get(mode.search()), mode, run.clone()) {
+            Ok(now) => now,
+            Err(unread) => return Some(format!("{unread:#}")),
+        };
         let was = self.was.get(mode);
         let same_engine = |a: &By, b: &By| mode.engine().is_race() || a.engine == b.engine;
         let same = match (was, &now) {
             (Was::Stopped { kind: a, .. }, Was::Stopped { kind: b, .. }) => a == b,
-            (Was::NoReport { .. }, Was::NoReport { .. }) => true,
             (Was::MatchedTlc(a), Was::MatchedTlc(b)) => same_engine(a, b),
             (Was::Answered { answer, by }, Was::Answered { answer: now, by: b }) => {
                 answer == now && same_engine(by, b)
@@ -449,8 +449,7 @@ impl Row {
                 Was::MatchedTlc(_)
                 | Was::Answered { .. }
                 | Was::Stopped { .. }
-                | Was::NotCaptured(_)
-                | Was::NoReport { .. },
+                | Was::NotCaptured(_),
                 _,
             ) => *was == now,
         };
@@ -458,17 +457,18 @@ impl Row {
     }
 }
 
-/// The record's word for a run of the baseline
-pub(super) fn classify(tlc: &Tlc, mode: Mode, run: Run) -> Was {
-    match run {
+/// The record's word for a run of the baseline. It has none for a report nobody can read, which
+/// would pass for a mode without an answer
+pub(super) fn classify(tlc: &Tlc, mode: Mode, run: Run) -> Result<Was> {
+    Ok(match run {
         Run::Answered { answer, by } => match tlc.differences(&answer, mode) {
             Some(differs) if differs.is_empty() => Was::MatchedTlc(by),
             Some(_) | None => Was::Answered { answer, by },
         },
         Run::Stopped { kind, message } => Was::Stopped { kind, message },
         Run::CutOff(limit) => Was::NotCaptured(limit),
-        Run::NoReport { detail } => Was::NoReport { detail },
-    }
+        Run::NoReport { detail } => bail!("{mode}: no readable report: {detail}"),
+    })
 }
 
 /// The whole record, with one row for every case of the panel and no other
@@ -683,6 +683,12 @@ impl Inputs {
 
     pub fn holds(&self, name: &str) -> bool {
         self.0.contains_key(name)
+    }
+
+    /// Whether the model may draw values at random, with an operator of `TLC` or `Randomization`
+    pub fn draw_values(&self) -> bool {
+        const DRAWS: &[u8] = b"Random";
+        (self.0.values()).any(|text| text.windows(DRAWS.len()).any(|word| word == DRAWS))
     }
 
     /// Writes a private copy, since runs leave files beside the spec

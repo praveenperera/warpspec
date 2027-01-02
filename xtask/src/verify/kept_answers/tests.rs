@@ -4,13 +4,14 @@ use std::path::Path;
 
 use super::allowed::{ENTRIES, Entry, Flip, Ground};
 use super::answer::{
-    Answer, Answering, Aspect, By, Fallback, Limit, Run, of_report, of_tlc, of_tool_run,
+    self, Answer, Answering, Aspect, By, Fallback, Limit, Run, of_report, of_tlc, of_tool_run,
 };
 use super::history::{self, Change, Rows};
 use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Shards, judge};
 use super::options::{self, Ran};
 use super::record::{
-    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, sha256,
+    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
+    sha256,
 };
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
@@ -884,9 +885,6 @@ fn a_row_changed_from_an_answer_to_a_stop_needs_its_own_entry() {
 
 #[test]
 fn tlcs_output_is_read_into_every_part_of_an_answer() {
-    let message = |code: u32, severity: u8, text: &str| {
-        format!("@!@!@STARTMSG {code}:{severity} @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
-    };
     let output = [
         message(2219, 0, "SANY finished."),
         "\"a\"\n<<\"register\", 1, 10>>\n".to_owned(),
@@ -937,6 +935,130 @@ fn tlcs_output_is_read_into_every_part_of_an_answer() {
             message: "no message".to_owned(),
         }
     );
+}
+
+fn message(code: u32, severity: u8, text: &str) -> String {
+    format!("@!@!@STARTMSG {code}:{severity} @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
+}
+
+fn started() -> String {
+    message(2219, 0, "SANY finished.")
+}
+
+/// TLC's message for an exception of `class`
+fn unexpected(class: &str) -> String {
+    let text = format!("TLC threw an unexpected exception.\nThe exception was a {class}\n: 1 / 0");
+    message(1000, 1, &text)
+}
+
+#[test]
+fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
+    let read = |output: &str, search| of_tlc(255, &(started() + output), search).unwrap();
+    let failure = |answer| match answer {
+        Tlc::Answered(answer) => answer.verdict().failure,
+        other => panic!("no answer: {other:?}"),
+    };
+    let error = |invariant: Option<&str>| {
+        Some(answer::Failure::Error {
+            invariant: invariant.map(str::to_owned),
+        })
+    };
+    let raised = unexpected("tlc2.tool.EvalException");
+    assert_eq!(failure(read(&raised, Search::Simulate)), error(None));
+    assert_eq!(
+        failure(read(
+            &message(2111, 1, "Evaluating invariant Inv failed."),
+            Search::Continue
+        )),
+        error(Some("Inv"))
+    );
+    let violated = message(2110, 1, "Invariant Inv is violated.") + &raised;
+    assert_eq!(
+        failure(read(&violated, Search::Continue)),
+        Some(answer::Failure::Invariant("Inv".to_owned()))
+    );
+    let crash = unexpected("java.lang.NullPointerException");
+    for (output, search, said) in [
+        (
+            &crash,
+            Search::Breadth,
+            "The exception was a java.lang.NullPointerException",
+        ),
+        (&violated, Search::Simulate, "Invariant Inv is violated."),
+        (
+            &message(
+                2283,
+                1,
+                "Depth-First Iterative Deepening mode does not support checking",
+            ),
+            Search::Deepening,
+            "Depth-First Iterative Deepening mode does not support checking",
+        ),
+    ] {
+        assert_eq!(
+            read(output, search),
+            Tlc::NoAnswer {
+                exit: 255,
+                message: said.to_owned(),
+            }
+        );
+    }
+}
+
+#[test]
+fn both_tools_name_a_failed_postcondition_alike() {
+    for (text, kind, want) in [
+        (
+            "Postcondition Post at line 1, col 1 to line 1, col 2 of module M is false.",
+            "postcondition",
+            answer::Failure::Postcondition("Post".to_owned()),
+        ),
+        (
+            "Evaluating postcondition Post at line 1, col 1 to line 1, col 2 of module M failed.",
+            "postcondition",
+            answer::Failure::Postcondition("Post".to_owned()),
+        ),
+        (
+            "The _POSSIBLE predicate Post at line 1, col 1 to line 1, col 2 of module M was never",
+            "possible",
+            answer::Failure::Possible("Post".to_owned()),
+        ),
+    ] {
+        let Tlc::Answered(tlc) = of_tlc(
+            10,
+            &(started() + &message(2404, 1, text)),
+            Search::Deepening,
+        )
+        .unwrap() else {
+            panic!("no answer")
+        };
+        let report = serde_json::json!({
+            "tool": "warpspec", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
+            "violation": {"kind": kind, "property": "Post"}, "prints": [], "trace": [],
+        });
+        let Run::Answered { answer, .. } =
+            of_report(10, &report.to_string(), Search::Deepening).unwrap()
+        else {
+            panic!("no answer")
+        };
+        assert_eq!(answer, tlc);
+        assert_eq!(answer.verdict().failure, Some(want));
+    }
+}
+
+#[test]
+fn a_report_nobody_can_read_is_no_row() {
+    let unread = Run::NoReport {
+        detail: "no JSON report".to_owned(),
+    };
+    let record = record();
+    let row = &record.rows[&id("Case")];
+    let refused = classify(row.tlc.get(Search::Breadth), Mode::Interp, unread.clone());
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "interp: no readable report: no JSON report"
+    );
+    assert!(row.baseline_drift(Mode::Interp, &unread).is_some());
 }
 
 #[test]

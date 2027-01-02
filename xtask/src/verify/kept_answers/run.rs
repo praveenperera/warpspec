@@ -25,8 +25,8 @@ const OOM_KILL: i32 = 9;
 const DFID_DEPTH: &str = "8";
 const WALKS: &str = "30";
 const WALK_DEPTH: &str = "8";
-/// The seeds of TLC's walks. WarpSpec, which draws its walks otherwise, runs the first
-const WALK_SEEDS: [&str; 3] = ["7", "8", "9"];
+/// The seeds of what TLC draws at random. WarpSpec, which draws otherwise, runs the first
+const SEEDS: [&str; 3] = ["7", "8", "9"];
 
 /// TLC's answers to the case, which `inputs` holds
 pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
@@ -47,18 +47,28 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         }
         answer::of_tool_run(ran, search)
     };
-    let walks = |search: Search, flag: &str| -> Result<Tlc> {
-        let num = format!("num={WALKS}");
-        let answers = WALK_SEEDS
+    let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
+        let answers = SEEDS
             .iter()
-            .map(|seed| run(search, &["-seed", seed, "-depth", WALK_DEPTH, flag, &num]))
+            .map(|seed| run(search, &[&["-seed", seed], flags].concat()))
             .collect::<Result<Vec<_>>>()?;
         Ok(Tlc::of_walks(answers))
     };
+    let walks = |search: Search, flag: &str| {
+        let num = format!("num={WALKS}");
+        seeded(search, &["-depth", WALK_DEPTH, flag, &num])
+    };
+    let searched = |search: Search, flags: &[&str]| {
+        if inputs.draw_values() {
+            seeded(search, flags)
+        } else {
+            run(search, &[&["-seed", "0"], flags].concat())
+        }
+    };
     Ok(PerSearch {
-        breadth: run(Search::Breadth, &["-seed", "0"])?,
-        r#continue: run(Search::Continue, &["-seed", "0", "-continue"])?,
-        deepening: run(Search::Deepening, &["-seed", "0", "-dfid", DFID_DEPTH])?,
+        breadth: searched(Search::Breadth, &[])?,
+        r#continue: searched(Search::Continue, &["-continue"])?,
+        deepening: searched(Search::Deepening, &["-dfid", DFID_DEPTH])?,
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
     })
@@ -172,12 +182,7 @@ fn engine_flag(engine: Engine) -> &'static str {
 fn way_flags(way: Way) -> Vec<&'static str> {
     let walks = |flag| {
         let depth = ["--num-traces", WALKS, "--depth", WALK_DEPTH];
-        [
-            &[flag][..],
-            &depth,
-            &["--seed", WALK_SEEDS[0], "--aril", "0"],
-        ]
-        .concat()
+        [&[flag][..], &depth, &["--seed", SEEDS[0], "--aril", "0"]].concat()
     };
     match way {
         Way::Plain => vec![],

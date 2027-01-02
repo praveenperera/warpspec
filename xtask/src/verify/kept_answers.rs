@@ -363,7 +363,7 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
         let tlc = run::tlc(&oracle, case, &inputs)?;
         let was = PerMode::try_from_fn(|mode| {
             let run = warpspec.run(case, &inputs, mode)?;
-            Ok::<_, Report>(record::classify(tlc.get(mode.search()), mode, run))
+            record::classify(tlc.get(mode.search()), mode, run)
         })?;
         let row = Row {
             case: case.clone(),
@@ -385,6 +385,7 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             baseline: panel.baseline.version.clone(),
             was: list.run(&warpspec.bin, &inputs)?,
         };
+        row.check(list, &panel.tlc, &panel.baseline.version)?;
         write_row(&options_dir, &list.id, &row)
     };
     let failures: Vec<_> = pool(args.jobs)?.install(|| {

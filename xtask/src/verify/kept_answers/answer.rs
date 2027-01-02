@@ -39,7 +39,7 @@ pub(super) struct Answer {
 
 pub(super) type State = BTreeMap<String, String>;
 
-/// An exit code TLC gives a verdict with
+/// An exit code that says what a check found
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "i32")]
 pub(super) struct VerdictExit(i32);
@@ -48,13 +48,16 @@ impl VerdictExit {
     const PASSED: Self = Self(0);
     const POSTCONDITION: Self = Self(10);
     const INVARIANT: Self = Self(12);
+    /// An error TLC has no class for. TLC also crashes with this code, and both tools report a
+    /// model's errors with it (`docs/architecture.md`)
+    const GENERAL_ERROR: Self = Self(255);
 }
 
 impl TryFrom<i32> for VerdictExit {
     type Error = String;
 
     fn try_from(code: i32) -> Result<Self, String> {
-        if is_verdict_exit_code(code) {
+        if is_verdict_exit_code(code) || code == Self::GENERAL_ERROR.0 {
             Ok(Self(code))
         } else {
             Err(format!("exit {code} is no verdict"))
@@ -78,6 +81,10 @@ pub(super) enum Failure {
     /// sometimes names none
     Properties(Vec<String>),
     Deadlock,
+    /// A POSTCONDITION that is false or fails to evaluate
+    Postcondition(String),
+    /// A `_POSSIBLE` predicate that nothing witnessed
+    Possible(String),
     /// An evaluation or startup error, naming the invariant whose evaluation failed
     Error {
         invariant: Option<String>,
@@ -311,7 +318,9 @@ static FAILED: LazyLock<Regex> = LazyLock::new(|| {
         | (?:Action\sproperty|Temporal\sproperty|Property)\s(?P<p>\S+)\s(?:is|was)\sviolated
         | (?P<plural>Temporal\sproperties)(?:\s(?P<many>.+))?\swere\sviolated
         | (?P<dead>Deadlock\sreached)
-        | Evaluating\sinvariant\s(?P<e>\S+)\sfailed )",
+        | Evaluating\sinvariant\s(?P<e>\S+)\sfailed
+        | (?:Evaluating\spostcondition|Postcondition)\s(?P<post>\S+)\sat\s
+        | The\s_POSSIBLE\spredicate\s(?P<possible>\S+)\sat\s )",
     )
     .expect("static regex")
 });
@@ -324,9 +333,22 @@ const STUTTERING: &str = "2218";
 const BACK_TO_STATE: &str = "2122";
 const TOTALS: &str = "2199";
 const DEPTH: &str = "2194";
+const UNEXPECTED_EXCEPTION: &str = "1000";
+const STACK_OVERFLOW: &str = "1005";
+/// What TLC says of a search that does not take the model's properties
+const UNSUPPORTED: &str = " mode does not support ";
 const OUT_OF_MEMORY: [&str; 3] = ["1001", "1002", "1003"];
 /// What an error holds that TLC wrote inside another message
 const JAVA_OUT_OF_MEMORY: &str = "java.lang.OutOfMemoryError";
+
+/// The exceptions TLC raises for an error in the model. Any other is a crash of its own
+const MODEL_EXCEPTIONS: [&str; 3] = [
+    "tlc2.tool.EvalException",
+    "java.lang.RuntimeException",
+    "util.Assert$TLCRuntimeException",
+];
+static EXCEPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^The exception was an? (\S+)").expect("static regex"));
 
 /// Reads TLC's answer to `search` from a run
 pub(super) fn of_tool_run(run: ToolRun, search: Search) -> Result<Tlc> {
@@ -341,17 +363,22 @@ pub(super) fn of_tool_run(run: ToolRun, search: Search) -> Result<Tlc> {
 pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     let output = tool_output(stdout)?;
     let error = output.messages.iter().find(|m| m.severity == 1);
-    let Ok(exit) = VerdictExit::try_from(exit) else {
-        if out_of_memory(&output.messages) {
-            return Ok(Tlc::NotCaptured(Limit::Memory));
+    let exit = match VerdictExit::try_from(exit) {
+        Ok(exit) if exit != VerdictExit::GENERAL_ERROR => exit,
+        _ if out_of_memory(&output.messages) => return Ok(Tlc::NotCaptured(Limit::Memory)),
+        Ok(exit) if models_error(&output.messages, search) => exit,
+        Ok(_) | Err(_) => {
+            return Ok(Tlc::NoAnswer {
+                exit,
+                message: error
+                    .and_then(|m| {
+                        let exception = EXCEPTION.find(&m.text).map(|found| found.as_str());
+                        exception.or_else(|| m.text.lines().find(|l| !l.is_empty()))
+                    })
+                    .unwrap_or("no message")
+                    .to_owned(),
+            });
         }
-        return Ok(Tlc::NoAnswer {
-            exit,
-            message: error
-                .and_then(|m| m.text.lines().find(|l| !l.is_empty()))
-                .unwrap_or("no message")
-                .to_owned(),
-        });
     };
     let failure = output
         .messages
@@ -407,6 +434,26 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     }))
 }
 
+/// Whether TLC's general error is one in the model, and no crash of TLC's or refused search
+fn models_error(messages: &[ToolMessage], search: Search) -> bool {
+    let errors = || messages.iter().filter(|m| m.severity == 1);
+    let Some(first) = errors().next() else {
+        return false;
+    };
+    // after a violation, an error comes from rebuilding its trace, unless the search goes on
+    let after_violation = named_failure(&first.text)
+        .is_some_and(|found| !matches!(found, Failure::Error { .. }))
+        && search != Search::Continue;
+    let crashed = errors().any(|m| {
+        m.code == STACK_OVERFLOW
+            || m.code == UNEXPECTED_EXCEPTION
+                && !EXCEPTION
+                    .captures(&m.text)
+                    .is_some_and(|found| MODEL_EXCEPTIONS.contains(&&found[1]))
+    });
+    !after_violation && !crashed && !first.text.contains(UNSUPPORTED)
+}
+
 fn out_of_memory(messages: &[ToolMessage]) -> bool {
     messages
         .iter()
@@ -427,6 +474,8 @@ fn named_failure(text: &str) -> Option<Failure> {
             })
         })
         .or_else(|| name("dead").map(|_| Failure::Deadlock))
+        .or_else(|| name("post").map(Failure::Postcondition))
+        .or_else(|| name("possible").map(Failure::Possible))
         .or_else(|| {
             name("e").map(|invariant| Failure::Error {
                 invariant: Some(invariant),
@@ -532,7 +581,11 @@ pub(super) fn of_report(exit: i32, stdout: &str, search: Search) -> Result<Run> 
             let name = text(&violation["property"]).ok_or_else(|| eyre!("an unnamed violation"))?;
             Some(match violation["kind"].as_str() {
                 None | Some("invariant") => Failure::Invariant(name),
-                Some("temporal" | "action" | "initial") => Failure::Properties(vec![name]),
+                Some("temporal" | "safety_temporal" | "action" | "initial") => {
+                    Failure::Properties(vec![name])
+                }
+                Some("postcondition") => Failure::Postcondition(name),
+                Some("possible") => Failure::Possible(name),
                 Some(other) => color_eyre::eyre::bail!("unknown violation kind {other:?}"),
             })
         }
