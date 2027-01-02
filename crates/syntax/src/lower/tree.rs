@@ -180,10 +180,12 @@ pub struct CopyOrigin {
     /// own, innermost first, which a cfg override scoped `<-[M]` to such a module sets apart
     /// from the body it wraps. A bare INSTANCE without substitutions shares the body it copies
     pub wrapped_by: Vec<String>,
-    /// Whether a named INSTANCE (`I == INSTANCE M`) made it, `I!Op`, a declaration of its own:
-    /// a cfg override scoped `<-[M]` replaces the body it shares with M's `Op`, and so reaches
-    /// it, while an unscoped one, set on the root's declaration, does not
-    pub named: bool,
+    /// The module that declares it, where a named INSTANCE (`I == INSTANCE M`) made it, `I!Op`,
+    /// or a bare one copied such an `I!Op` in turn: the module holding that INSTANCE, or the one
+    /// whose bare INSTANCE made the copy a declaration of its own. A cfg override scoped
+    /// `<-[M]` replaces the body it shares with M's `Op`, and so reaches it, while an unscoped
+    /// one, set on the root's declaration, does not
+    pub named_in: Option<String>,
     /// Each name its body reads that stands for the declaration of the module that wrote the
     /// body, not for the copy of it the INSTANCE made: SANY points a copied body at the
     /// declarations its own module sees, so a cfg override set on the root's declaration
@@ -200,7 +202,7 @@ impl CopyOrigin {
             name: name.into(),
             copied_by: None,
             wrapped_by: Vec::new(),
-            named: false,
+            named_in: None,
             reads: Vec::new(),
         }
     }

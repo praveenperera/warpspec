@@ -443,7 +443,8 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             let copy = rw.def(d, &mut Vec::new(), name.clone(), None, role);
             let mut origin = match &d.origin {
                 Some(copied) => CopyOrigin {
-                    named: false,
+                    // a bare INSTANCE may share the declaration, by the name it had
+                    named_in: copied.named_in.clone().filter(|_| prefix.is_empty()),
                     reads: Vec::new(),
                     ..(**copied).clone()
                 },
@@ -492,9 +493,11 @@ fn declaration_read(group: &[Module], m: &Module, n: &str) -> Option<InternalRef
         .or_else(|| group.iter().find(defines))?;
     let read = home.defs.iter().find(|x| x.name == n)?;
     let (module, name, copied_by) = match &read.origin {
-        Some(copied) if !copied.named => (&copied.module, &copied.name, copied.copied_by.clone()),
-        // the copy a named INSTANCE made is a declaration of the module that holds it
-        Some(_) | None => (&home.name, &read.name, None),
+        Some(copied) => match &copied.named_in {
+            Some(holder) => (holder, &read.name, None),
+            None => (&copied.module, &copied.name, copied.copied_by.clone()),
+        },
+        None => (&home.name, &read.name, None),
     };
     Some(InternalRef {
         names: n.to_owned(),

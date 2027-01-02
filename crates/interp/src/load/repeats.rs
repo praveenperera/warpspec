@@ -175,8 +175,9 @@ impl<'m> Declaration<'m> {
                 _ => (om, on),
             },
             place: Place::First,
-            redeclared: (def.origin.as_ref())
-                .is_some_and(|from| from.named || from.copied_by.is_some()),
+            redeclared: (def.origin.as_ref()).is_some_and(|from| {
+                from.named_in.as_deref() == Some(module.name.as_str()) || from.copied_by.is_some()
+            }),
             text: Text::of(def, helpers),
         }
     }

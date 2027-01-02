@@ -38,6 +38,7 @@ mod apart;
 mod bindings;
 mod effects;
 mod finish;
+mod instantiated;
 mod let_instances;
 mod levels;
 mod locals;
@@ -55,6 +56,7 @@ mod spec_walk;
 pub(crate) mod view;
 
 pub(crate) use effects::diagnostic_has_effects;
+use instantiated::Instantiated;
 use modules::Scoping;
 pub(crate) use modules::{load, load_under};
 pub use options::{
@@ -201,6 +203,11 @@ struct Loader<'a> {
     turns: Vec<Option<StartupTurn>>,
     /// The declarations TLC's startup reaches
     startup_order: StartupOrder,
+    /// The constants of the modules the spec only instantiates that no cfg value reaches, which
+    /// those modules' own texts read
+    unassigned: HashSet<DeclKey>,
+    /// The definitions startup computes and keeps no value of, as they read one of those
+    valueless: HashSet<DeclKey>,
     /// The names whose evaluation prints, sets a register, draws or reaches the world outside
     /// the check
     effectful_names: HashSet<String>,
@@ -283,6 +290,12 @@ impl<'a> Loader<'a> {
             renamed,
             option_only,
             startup_order,
+            instantiated:
+                Instantiated {
+                    modules: instantiated,
+                    unassigned,
+                    valueless,
+                },
             ..
         } = scoping;
         let cfg_overrides = bindings.let_overrides();
@@ -305,6 +318,8 @@ impl<'a> Loader<'a> {
             declarations: Vec::new(),
             turns: Vec::new(),
             startup_order,
+            unassigned,
+            valueless,
             effectful_names: HashSet::new(),
             at_use: HashMap::new(),
             shared: HashMap::new(),
@@ -353,11 +368,23 @@ impl<'a> Loader<'a> {
                 d.name
             )));
         }
-        for (mi, (m, declarations)) in modules.iter().zip(names.into_declarations()).enumerate() {
+        let mut declarations: Vec<_> = (modules.iter().zip(names.into_declarations()))
+            .enumerate()
+            .collect();
+        // the definitions the spec's own modules hold stand for their declarations first
+        declarations.rotate_left(instantiated.len());
+        for (mi, (m, declarations)) in declarations {
+            let only_instantiated = mi < instantiated.len();
             for declaration in declarations {
                 let is_copy = declaration.is_copy();
                 let (d, origin) = (declaration.def, declaration.origin);
                 let declared = l.declaration(m, d, &origin);
+                if only_instantiated
+                    && declared.key.is_none()
+                    && (l.plan.symbol(&declared.module, &declared.name)).is_some()
+                {
+                    continue;
+                }
                 let (op, as_first) = match &declaration.place {
                     Place::Again(Repeat::SameMeaning) => (Some(l.index[&d.name]), true),
                     // each module reads its own, which the name alone does not tell apart
@@ -687,20 +714,23 @@ impl<'a> Loader<'a> {
         false
     }
 
-    /// Whether startup computes the constant `id` for the module whose INSTANCE copied it, and
-    /// not for the texts copied with it, which each compute it again and show it
+    /// Whether startup computes the constant `id` for the module whose INSTANCE copied it, which
+    /// the texts copied with it may each compute again, and show it
     fn read_past_startup(&self, id: OpId) -> bool {
         let d = &self.defs[id.index()];
         let constant = self.declarations[id.index()]
             .and_then(|key| self.plan.declaration(key).level())
             == Some(warpspec_syntax::resolved::Level::Constant);
-        let source =
-            (d.origin.as_ref()).and_then(|from| self.plan.symbol(&from.module, &from.name));
         constant
             && d.params.is_empty()
+            && d.origin.is_some()
             && self.turns[id.index()].is_some()
             && self.effectful_names.contains(&d.name)
-            && source.is_some_and(|s| self.startup_order.turn(s.key()).is_none())
+    }
+
+    /// Whether a use of the declaration `key` reads the value startup computed
+    fn kept_at_startup(&self, key: DeclKey) -> bool {
+        self.startup_order.turn(key).is_some() && !self.valueless.contains(&key)
     }
 
     /// Pushes the uncached invocation of the definition `of`, a copy of its tree under its

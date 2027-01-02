@@ -194,6 +194,9 @@ mod property_setup;
 #[path = "soundness_audit/startup.rs"]
 mod startup;
 
+#[path = "soundness_audit/instance_constants.rs"]
+mod instance_constants;
+
 #[path = "soundness_audit/instance_refs.rs"]
 mod instance_refs;
 

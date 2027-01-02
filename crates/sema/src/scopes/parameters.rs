@@ -114,6 +114,22 @@ impl StartupOrder {
         }
     }
 
+    /// The modules of `table`, and those nested in them, that startup reaches a definition of
+    pub fn modules<'a>(
+        &self,
+        table: impl IntoIterator<Item = ModuleRef<'a>>,
+    ) -> Vec<ModuleRef<'a>> {
+        let mut modules: Vec<ModuleRef<'a>> = table.into_iter().collect();
+        let mut at = 0;
+        while let Some(m) = modules.get(at) {
+            let inner: Vec<_> = m.inner_modules().collect();
+            modules.splice(at + 1..at + 1, inner);
+            at += 1;
+        }
+        modules.retain(|m| m.definitions().any(|d| self.turn(d.key()).is_some()));
+        modules
+    }
+
     /// Where startup reaches the declaration `key`, none where it leaves each use to compute it
     pub fn turn(&self, key: DeclKey) -> Option<StartupTurn> {
         self.turns.get(&key).copied()

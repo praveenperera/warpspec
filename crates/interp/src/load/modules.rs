@@ -8,19 +8,22 @@ use std::sync::Arc;
 
 use warpspec_sema::binding::{Binding, DeclSource};
 use warpspec_sema::cfg::cfg_names;
+use warpspec_sema::hir::BuiltinId;
 use warpspec_sema::scopes::{Scopes, StartupOrder, local_names, parameterized_with, sany_levels};
 use warpspec_sema::shadow::{JAVA_STANDARD, ModuleResolutions, PROOF_OR_REALS as PROOF, STANDARD};
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor, TLC_TRACE_MODULE};
 use warpspec_syntax::cfg;
 use warpspec_syntax::lower::{self, Ast, Def, Module};
+use warpspec_syntax::resolved::ModuleRef;
 use warpspec_syntax::{Checked, Diagnostic, Library, ReadPolicy, SearchDir, Snapshot};
 
 use super::apart::{Apart, record_apart};
+use super::instantiated::{Instantiated, names_showing, read_originals};
 use super::let_instances::expand_let_instances;
 use super::possible::POSSIBLE_MODULE;
 use super::{
-    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, locals,
-    unsupported,
+    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, effects,
+    locals, unsupported,
 };
 use crate::bundled;
 use crate::check::{SpecError, Stop};
@@ -412,21 +415,10 @@ pub(crate) fn load_under(
             )));
         }
     }
-    scope.let_overrides.install(&mut out, checked.root());
-    let mut scoping = scope.scoping;
-    let apart = scope.apart;
-    let substitutions = scope.substitutions;
-    let locals = local_names(&sources, checked.root());
-
     let interner = Interner::with_order(
         cfg_names(cfg)
             .into_iter()
             .chain(inputs.interned_names(opts)?),
-    );
-    scoping.startup_order = StartupOrder::of(
-        loaded
-            .iter()
-            .filter_map(|name| resolved.modules().find(|m| m.name() == name)),
     );
     let standard = StandardScope {
         library: resolutions
@@ -435,6 +427,45 @@ pub(crate) fn load_under(
             .map(|module| module.name().to_string())
             .collect(),
     };
+    let in_turn: Vec<ModuleRef<'_>> = loaded
+        .iter()
+        .filter_map(|name| resolved.modules().find(|m| m.name() == name))
+        .collect();
+    let startup_order = StartupOrder::of(in_turn.iter().copied());
+    let shows = |bi: &BuiltinId| {
+        effects::is_effect_bi(bi)
+            || effects::is_draw_bi(bi)
+            || effects::makes_strings_bi(bi, &interner)
+    };
+    // TLC adds its own module for writing traces to every check, where startup shows nothing
+    let only_named =
+        (startup_order.modules(in_turn).into_iter()).filter(|m| m.name() != TLC_TRACE_MODULE);
+    let instantiated = Instantiated::load(
+        &mut scope,
+        only_named,
+        &startup_order,
+        &out,
+        &standard.library,
+        shows,
+    )?;
+    out.splice(0..0, instantiated.modules.iter().cloned());
+    let shown = names_showing(&out, &bindings, &standard.library, shows);
+    read_originals(
+        &mut out,
+        &plan,
+        &startup_order,
+        &instantiated.valueless,
+        &shown,
+        &mut scope.scoping.renamed,
+    );
+    scope.let_overrides.install(&mut out, checked.root());
+    let mut scoping = scope.scoping;
+    let apart = scope.apart;
+    let substitutions = scope.substitutions;
+    let locals = local_names(&sources, checked.root());
+
+    scoping.startup_order = startup_order;
+    scoping.instantiated = instantiated;
     let mut loader = Loader::new(
         &out,
         &bindings,
@@ -530,6 +561,8 @@ pub(super) struct Scoping {
     pub(super) option_only: HashSet<String>,
     /// The definitions startup computes, by what SANY declares for each name
     pub(super) startup_order: StartupOrder,
+    /// Those of them in the modules the spec only instantiates, which load first
+    pub(super) instantiated: Instantiated,
 }
 
 /// Loads module `name` and those it extends into `out`, expanding its instances; one that
@@ -638,15 +671,18 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                     };
                     let mut origin = (**copied).clone();
                     if prefix.is_empty() {
-                        let owner = origin.wrapped_by.last().unwrap_or(&origin.module);
-                        let wraps = substitutes
-                            && parameterized_with(
-                                |name| match (scope.sources.get(name), scope.standard.get(name)) {
-                                    (Some(Ok(m)), _) | (_, Some((m, _))) => Some(m),
-                                    _ => None,
-                                },
-                                owner,
-                            );
+                        let substituted = |owner: &str| {
+                            substitutes
+                                && parameterized_with(
+                                    |name| match (scope.sources.get(name), scope.standard.get(name))
+                                    {
+                                        (Some(Ok(m)), _) | (_, Some((m, _))) => Some(m),
+                                        _ => None,
+                                    },
+                                    owner,
+                                )
+                        };
+                        let wraps = substituted(origin.wrapped_by.last().unwrap_or(&origin.module));
                         // expansion also carries private helpers for the copied bodies;
                         // only exports become local declarations of the importing module
                         let local = inst.local
@@ -667,8 +703,15 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                         if wraps {
                             origin.wrapped_by.push(m.name.clone());
                         }
+                        if origin
+                            .named_in
+                            .as_deref()
+                            .is_some_and(|by| local || substituted(by))
+                        {
+                            origin.named_in = Some(m.name.clone());
+                        }
                     } else {
-                        origin.named = true;
+                        origin.named_in = Some(m.name.clone());
                     }
                     *d = Arc::new(d.copied_from(origin));
                 }

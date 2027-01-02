@@ -329,14 +329,16 @@ impl<'a> Sites<'a> {
         let Bindings {
             plan, undefined, ..
         } = self.bindings;
-        if undefined.is_empty() {
+        let unassigned = &self.loader.unassigned;
+        if undefined.is_empty() && unassigned.is_empty() {
             return false;
         }
         let (module, original) = self.writer(owner, name);
-        if plan
-            .symbol(module, original)
-            .is_some_and(|s| undefined.contains_key(&s.key()))
-        {
+        if plan.symbol(module, original).is_some_and(|s| {
+            undefined.contains_key(&s.key())
+                // what an INSTANCE copied reads what it substitutes for the constant
+                || (self.copied_into.is_none() && unassigned.contains(&s.key()))
+        }) {
             return true;
         }
         if let Some((_, undefined)) = self.lets.iter().rev().find(|(n, _)| n == name) {
@@ -475,7 +477,10 @@ impl<'a> Sites<'a> {
                 let (bi, k) = builtin(n).ok_or_else(missing)?;
                 Target::Native(bi, k)
             }
-            Some(_) if self.written.contains_key(name.as_str()) => {
+            Some(_)
+                if self.written.contains_key(name.as_str())
+                    || self.loader.declared.contains_key(&symbol.key()) =>
+            {
                 let Some(id) = self.reading(name, symbol.key()) else {
                     self.unloaded = Some(name.to_string());
                     return Ok(());
@@ -493,15 +498,23 @@ impl<'a> Sites<'a> {
     }
 
     /// What computes the declaration `key` for the occurrence `name`: the definition loaded for
-    /// it, or that one's [uncached invocation](Loader::at_use) where startup reaches only the
-    /// copy the loaded one is
+    /// it, whose value startup keeps, or a copy's [uncached invocation](Loader::at_use) where
+    /// startup keeps the value of that copy alone
     fn reading(&self, name: &str, key: DeclKey) -> Option<OpId> {
-        let id = self.loader.implementation(name, key, self.copied_into)?;
-        let uncached = self.loader.at_use.get(&id).copied();
-        Some(match self.loader.startup_order.turn(key) {
-            None => uncached.unwrap_or(id),
-            Some(_) => id,
-        })
+        let loader = self.loader;
+        let kept = loader.kept_at_startup(key);
+        let shown = |id: &OpId| {
+            let d = &loader.defs[id.index()];
+            d.params.is_empty() && loader.effectful_names.contains(&d.name)
+        };
+        if let Some(&id) = loader.declared.get(&key).filter(|id| kept && shown(id)) {
+            return Some(id);
+        }
+        let id = loader
+            .implementation(name, key, self.copied_into)
+            .or_else(|| loader.declared.get(&key).copied())?;
+        let uncached = loader.at_use.get(&id).copied().filter(|_| !kept);
+        Some(uncached.unwrap_or(id))
     }
 
     /// What the occurrence `name` reads as its module wrote it, where the name alone does not
@@ -512,8 +525,10 @@ impl<'a> Sites<'a> {
             return None;
         };
         let id = self.reading(name, key)?;
-        (self.loader.ambiguous.contains_key(name) || self.loader.replaced_defs.contains_key(&id))
-            .then_some(id)
+        let by_name = self.loader.defs[id.index()].name == name
+            && !self.loader.ambiguous.contains_key(name)
+            && !self.loader.replaced_defs.contains_key(&id);
+        (!by_name).then_some(id)
     }
 
     /// Binds the occurrence `name` of the application lowering made for the recursive function

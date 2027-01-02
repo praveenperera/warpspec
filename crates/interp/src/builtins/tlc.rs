@@ -129,12 +129,16 @@ impl<'p> Machine<'p> {
 
     /// `RandomElement(S)`. TLC draws anew each time it evaluates the call: once for what it
     /// computes at startup, which any draw stands for as TLC seeds at random, and for each
-    /// state during the search, whose draws would make other states than TLC's
+    /// state during the search, whose draws would make other states than TLC's unless the set
+    /// has one member
     pub(super) fn random_element(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if self.stage.get() != Stage::Startup {
-            return Err(nondeterministic(BuiltinId::RandomElement));
-        }
         let s = self.eval(&args[0], env, cx)?;
+        if self.stage.get() != Stage::Startup {
+            return match &s {
+                Value::Set(members) if let [only] = &members[..] => Ok(only.clone()),
+                _ => Err(nondeterministic(BuiltinId::RandomElement)),
+            };
+        }
         let mut stream = self.random.enumerable.get();
         if self.prog.seed.is_some() {
             match &s {
