@@ -191,7 +191,7 @@ fn execute(
                 Err(e) => {
                     let reason = super::lower_decline(e)?;
                     let kind = FallbackKind::from(&reason);
-                    output.record_fallback(kind);
+                    output.record_decline(&reason);
                     if let Some(stop) = policy.limited(&reason) {
                         return stop;
                     }
@@ -308,7 +308,7 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(engine, &stop.reason, output)?;
+        let reason = super::claim_decline(engine, &stop.reason, &storage, output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }

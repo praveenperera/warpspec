@@ -81,7 +81,9 @@ impl From<&DeclineReason> for FallbackKind {
             DeclineReason::UnsupportedEffect { .. } => Decline::UnsupportedEffect,
             DeclineReason::UnboundedRecursion { .. } => Decline::UnboundedRecursion,
             DeclineReason::InternedHandle { .. } => Decline::InternedHandle,
-            DeclineReason::LayoutLimit { .. } => Decline::LayoutLimit,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => {
+                Decline::LayoutLimit
+            }
             DeclineReason::ResourceLimit { .. } => Decline::ResourceLimit,
             DeclineReason::UnboundedSet { .. } => Decline::UnboundedSet,
             DeclineReason::UnsupportedFeature { .. } => Decline::UnsupportedFeature,

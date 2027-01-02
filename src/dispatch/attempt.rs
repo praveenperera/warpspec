@@ -14,7 +14,10 @@ use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
     report,
     request::Cpu,
-    runner::{dfid, storage::Table as Keys},
+    runner::{
+        dfid,
+        storage::{Storage, Table as Keys},
+    },
 };
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
@@ -48,7 +51,7 @@ struct Search<'run, 's> {
     warm_code_key: Option<Key>,
     model: ExecModel,
     traces: TraceWalks,
-    fixed_slots: bool,
+    storage: Storage,
 }
 
 pub(super) fn execute<'a>(
@@ -210,7 +213,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             output,
             ..
         } = self;
-        output.record_fallback(FallbackKind::from(reason));
+        output.record_decline(reason);
         match policy.after_decline(reason, ready.checks_initial_registers()) {
             AfterDecline::FallBack(may, Some(fallback)) => {
                 take_over(ready, may, fallback, tier0, output)
@@ -330,7 +333,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 warm_code_key,
                 model,
                 traces,
-                fixed_slots: storage.slots.is_some(),
+                storage,
             },
             exit,
         )
@@ -385,10 +388,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 };
             }
         }
-        if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
-            self.output.hint = Some("Increase --slots or use a growing table");
-        }
-        let reason = claim_decline(self.engine(), reason, self.output)?;
+        let reason = claim_decline(self.engine(), reason, &search.storage, self.output)?;
         let reason = name_symmetry(&self.ready, reason);
         self.decline(reason)
     }

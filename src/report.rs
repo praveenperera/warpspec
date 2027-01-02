@@ -6,6 +6,7 @@ mod diagnostics;
 mod draft;
 mod dump;
 mod fallback;
+mod hint;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
@@ -14,6 +15,7 @@ pub(crate) use fallback::{
     CompiledCompareSide, Decline, Fallback, FallbackKind, Route, Tier0CompareOutcome,
     Tier0CompareSide,
 };
+pub(crate) use hint::Hint;
 mod ran;
 mod render;
 mod simulate;
@@ -24,6 +26,7 @@ use crate::dispatch::{CheckEffects, Path};
 
 use crate::progress::{self, Deepening, Human, Reporter};
 use crate::request::{Backend, Cpu, Mode, Request};
+use crate::runner::storage::Storage;
 pub(crate) use answer::Answer;
 use answer::ResolveStop;
 use diagnostics::Diagnostics;
@@ -41,7 +44,7 @@ use warpspec_abi::{
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
-use warpspec_gen::pipeline::CompiledPackage;
+use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
 use warpspec_interp::{IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stop};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
@@ -214,7 +217,8 @@ pub(crate) struct Output {
     pub(crate) dfid: Option<Dfid>,
     /// The levels a depth-first search started, once its live reports ended
     deepened: Vec<Deepening>,
-    pub(crate) hint: Option<&'static str>,
+    /// What the user can change where the check stops
+    pub(crate) hint: Option<Hint>,
     /// The state dump the search writes beside its destination
     state_dump: Option<Staged>,
     /// Held from the first file the check writes for its own output until its report is done,
@@ -473,12 +477,28 @@ impl Output {
         self.progress.take();
     }
 
+    fn hint(&self) -> Option<String> {
+        self.hint.as_ref().map(|hint| hint.to_string())
+    }
+
     pub(crate) fn record_fallback(&mut self, kind: FallbackKind) {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    /// Records why the compiler declined the spec, and what would let its model compile
+    pub(crate) fn record_decline(&mut self, reason: &DeclineReason) {
+        self.record_fallback(reason.into());
+        self.hint = Hint::of_decline(reason);
+    }
+
+    /// The stop of a CPU search that filled `limit` of `storage`
+    pub(crate) fn capacity_stop(
+        &mut self,
+        limit: warpspec_abi::CapacityKind,
+        storage: &Storage,
+    ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
+        self.hint = Hint::of_capacity(limit, storage);
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 

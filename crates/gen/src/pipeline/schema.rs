@@ -141,12 +141,8 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     }
     let schema = StateSchema::pack(&vars)?;
     if schema.state_words > MAX_WORDS as u64 {
-        return Err(DeclineReason::LayoutLimit {
-            var: None,
-            why: format!(
-                "a state of {} words, past the {MAX_WORDS} a search holds",
-                schema.state_words
-            ),
+        return Err(DeclineReason::StateWidth {
+            words: schema.state_words,
         });
     }
     if let (Some(group), Some(view)) = (program.symmetry(), &input.plan.view) {

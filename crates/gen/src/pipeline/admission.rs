@@ -15,6 +15,7 @@
 
 use std::fmt;
 
+use warpspec_abi::MAX_WORDS;
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
@@ -132,6 +133,8 @@ pub enum DeclineReason {
     InternedHandle { variable: Option<(VarId, String)> },
     /// State or field encoding exceeds checked bit-width or word limits
     LayoutLimit { var: Option<VarId>, why: String },
+    /// The packed state takes more words than a search holds
+    StateWidth { words: u64 },
     /// A limit of the engine, not of TLC, stopped evaluation at compile time, such as a value
     /// larger than the canonical store builds: the stop's own cause, never a TLC error
     ResourceLimit {
@@ -173,6 +176,7 @@ impl DeclineReason {
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::ResourceLimit { .. }
             | Self::UnboundedSet { .. }
             | Self::DeviceLiveness(_)
@@ -197,6 +201,7 @@ impl DeclineReason {
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::UnsupportedFeature { .. }
             | Self::DeviceLiveness(_)
             | Self::UncompiledTemporal { .. } => None,
@@ -254,6 +259,10 @@ impl fmt::Display for DeclineReason {
                 None => f.write_str("a temporary needs the CPU's interned-value arena"),
             },
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
+            Self::StateWidth { words } => write!(
+                f,
+                "layout limit: a state of {words} words, past the {MAX_WORDS} a search holds"
+            ),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnboundedSet {
                 entries: Some(n),
@@ -318,6 +327,7 @@ impl DeclineReason {
             DeclineReason::UnsupportedFeature { .. } => TrapReason::Unsupported,
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::IntegerWidth => TrapReason::Capacity,
             DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
             DeclineReason::Expansion(_)
@@ -441,6 +451,7 @@ impl Decline {
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::DeviceLiveness(_)

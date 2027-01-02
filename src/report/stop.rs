@@ -4,7 +4,7 @@
 //! a verdict, totals or an answer's trace
 use super::render::{Unread, text::heading};
 use super::transcript::StopTranscript;
-use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use super::{Declined, Hint, Output, Stage, TraceDisplay, Unanswered};
 use crate::runner::rustc::NoCargo;
 use std::process::ExitCode;
 use warpspec_abi::{
@@ -141,12 +141,12 @@ pub(super) fn fault(
 /// A rustc runner that cannot be compiled for want of cargo
 pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
     let tag = StopTag::Kind(StopKind::Build);
-    let hint = Some(NoCargo::HINT);
+    let (message, hint) = (NoCargo.to_string(), Hint::InstallCargo.to_string());
     publish(
         output,
         tag,
-        &NoCargo.to_string(),
-        hint,
+        &message,
+        Some(&hint),
         startup,
         StopCause::Other,
     )
@@ -167,7 +167,8 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
         None => (why, StopCause::Other),
     };
     let tag = StopTag::Declined;
-    publish(output, tag, &message, output.hint, startup, cause)
+    let hint = output.hint();
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 pub(super) fn encoding(
@@ -178,8 +179,9 @@ pub(super) fn encoding(
 ) -> ExitCode {
     let tag = StopTag::Kind(StopKind::EncodingOverflow);
     let message = format!("Encoding overflow: {name} {limit}");
+    let hint = Hint::of_encoding(&limit).map(|hint| hint.to_string());
     let cause = StopCause::Encoding { name, limit };
-    publish(output, tag, &message, None, startup, cause)
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 pub(super) fn runner_encoding(
@@ -214,19 +216,19 @@ pub(super) fn checks(
     let stop = Stop::Unsupported(why);
     let message = stop.message();
     let cause = StopCause::Checks(checks);
-    publish(output, tag, &message, hint, startup, cause)
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 /// How a refusal is tagged and hinted at, by how far the check got and whether the GPU it was
 /// asked to run on refused it
-fn unsupported(output: &Output) -> (StopTag, Option<&str>) {
+fn unsupported(output: &Output) -> (StopTag, Option<String>) {
     match output.stage {
         // no engine was asked yet, so the refusal is of the spec, as a compiler's is
-        Stage::Startup => (StopTag::Declined, output.hint),
+        Stage::Startup => (StopTag::Declined, output.hint()),
         Stage::Options | Stage::Search => {
             match output.decline.as_ref().filter(|d| d.is_refused()) {
-                Some(decline) => (decline.stop_tag(), decline.hint()),
-                None => (StopTag::Reason(StopDisposition::Unsupported), output.hint),
+                Some(decline) => (decline.stop_tag(), decline.hint().map(Into::into)),
+                None => (StopTag::Reason(StopDisposition::Unsupported), output.hint()),
             }
         }
     }
@@ -242,7 +244,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopCause::Config { fault, warned },
         )
     };
-    let mut hint = output.hint;
+    let mut hint = output.hint();
     let (tag, cause) = match stop {
         Stop::Startup {
             stop,
@@ -251,7 +253,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
         } => return shown(output, stop, prints, warned),
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
-            hint = Some("Check temporal formulas with PROPERTY.");
+            hint = Some(Hint::TemporalProperty.to_string());
             (
                 StopTag::Kind(StopKind::InvariantLevel),
                 StopCause::InvariantLevel(name),
@@ -294,7 +296,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
         ),
         Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), StopCause::Other),
     };
-    publish(output, tag, &message, hint, startup, cause)
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 pub(crate) struct Overflow {

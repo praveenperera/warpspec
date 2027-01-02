@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
 use warpspec_gen::pipeline::survey::{JavaOverride, OpId, OverrideEffect};
-use warpspec_gen::pipeline::types::{Budget, EncodingLimit};
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
 };
@@ -400,7 +399,6 @@ impl Report<'_> {
             }
             GpuRefusal::Declined(reason) => reason,
         };
-        let hint = hint(&reason);
         let at = match &reason {
             DeclineReason::UncompiledTemporal { name } => {
                 return eligibility::compile_error(reason.clone()).at(places.definition(name));
@@ -414,11 +412,9 @@ impl Report<'_> {
             DeclineReason::IdentitySensitive { op: Some(op), .. }
             | DeclineReason::UnsupportedEffect { op: Some(op), .. } => {
                 let name = op_name(input, *op);
-                let mut blocker = eligibility::compile_error(reason.clone())
+                return eligibility::compile_error(reason.clone())
                     .about(SubjectKind::Operator, name)
                     .at(places.definition(name));
-                blocker.hint = hint;
-                return blocker;
             }
             DeclineReason::InternedHandle { variable: None }
             | DeclineReason::IdentitySensitive { op: None, .. }
@@ -431,13 +427,12 @@ impl Report<'_> {
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::UnsupportedFeature { .. } => None,
         };
-        let mut blocker = eligibility::compile_error(reason).at(at);
-        blocker.hint = hint;
-        blocker
+        eligibility::compile_error(reason).at(at)
     }
 
     /// The TLC runtime operator `operator`, applied in the definitions `within`
@@ -528,46 +523,6 @@ fn flag(option: CpuOnly) -> Blocker {
         format!("drop {flag} {instead}"),
     )
     .about(SubjectKind::Flag, flag)
-}
-
-/// What to change so the model packs or compiles for the GPU, empty where only the CPU checks it
-fn hint(reason: &DeclineReason) -> String {
-    match reason {
-        DeclineReason::InternedHandle {
-            variable: Some((_, name)),
-        } => format!(
-            "bound `{name}`'s shape: give it values of one kind in every state, with the same \
-             fields in each record and the same domain in each function, so it packs into the state"
-        ),
-        DeclineReason::Budget { what, size, .. } => match what {
-            Budget::CodeBytes => format!("raise --max-code-mb to {}", size.div_ceil(1 << 20)),
-            Budget::Temporaries => format!("raise --max-temps to {size}"),
-        },
-        DeclineReason::Encoding { limit, .. } => match limit {
-            EncodingLimit::Integer { bits, .. } if *bits <= 32 => {
-                format!("raise --int-bits to {bits}")
-            }
-            EncodingLimit::Sequence { .. } => "raise --seq-words".into(),
-            EncodingLimit::Set { len, .. } if *len <= 64 => format!("raise --set-cap to {len}"),
-            // past the widest room the flags give
-            EncodingLimit::Integer { .. } | EncodingLimit::Set { .. } => String::new(),
-        },
-        DeclineReason::InternedHandle { variable: None }
-        | DeclineReason::Expansion(_)
-        | DeclineReason::InitialEvaluation
-        | DeclineReason::IntegerWidth
-        | DeclineReason::StateArithmetic
-        | DeclineReason::IdentitySensitive { .. }
-        | DeclineReason::StartupAdmission { .. }
-        | DeclineReason::UnsupportedEffect { .. }
-        | DeclineReason::UnboundedRecursion { .. }
-        | DeclineReason::LayoutLimit { .. }
-        | DeclineReason::ResourceLimit { .. }
-        | DeclineReason::UnboundedSet { .. }
-        | DeclineReason::UnsupportedFeature { .. }
-        | DeclineReason::DeviceLiveness(_)
-        | DeclineReason::UncompiledTemporal { .. } => String::new(),
-    }
 }
 
 /// Where the spec's own modules declare, define and use names, read from their syntax
@@ -687,52 +642,5 @@ fn at(path: &Path, ident: &Ident) -> Location {
         file: shown(path),
         line: ident.range.begin_line,
         column: ident.range.begin_col,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::num::NonZeroU64;
-    use warpspec_gen::pipeline::types::GenerationLimit;
-
-    /// `--max-code-mb` takes whole MiB, so the hint rounds the size the model needs up to one
-    /// that admits it
-    #[test]
-    fn a_code_limit_hint_admits_the_measured_size() {
-        let needs = |size| {
-            hint(&DeclineReason::Budget {
-                what: Budget::CodeBytes,
-                size,
-                limit: GenerationLimit::Requested(NonZeroU64::MIN),
-            })
-        };
-        assert_eq!(needs(3 << 20), "raise --max-code-mb to 3");
-        assert_eq!(needs((3 << 20) + 1), "raise --max-code-mb to 4");
-    }
-
-    /// A flag's room ends at its widest value, past which no hint can name one that works
-    #[test]
-    fn an_encoding_hint_stays_within_its_flag() {
-        let needs = |limit| {
-            hint(&DeclineReason::Encoding {
-                name: "x".into(),
-                limit,
-            })
-        };
-        let int = |bits| EncodingLimit::Integer {
-            source: warpspec_gen::pipeline::types::LimitSource::Requested,
-            bits,
-            available: 8,
-        };
-        assert_eq!(needs(int(32)), "raise --int-bits to 32");
-        assert_eq!(needs(int(33)), "");
-        let set = |len| EncodingLimit::Set {
-            source: warpspec_gen::pipeline::types::LimitSource::Requested,
-            len,
-            available: 4,
-        };
-        assert_eq!(needs(set(64)), "raise --set-cap to 64");
-        assert_eq!(needs(set(65)), "");
     }
 }

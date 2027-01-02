@@ -215,7 +215,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));
                 if !matches!(r.backend, Backend::Gpu { .. }) && depth.is_some() {
                     if ready.has_liveness() {
-                        output.hint = Some("Use --skip-liveness to check only safety properties");
+                        output.hint = Some(report::Hint::SafetyOnly);
                     }
                     ready.admit_dfid()?;
                 }
