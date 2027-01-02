@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use warpspec_sema::hir::{self, ExprId};
 use warpspec_sema::startup::{
     ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
-    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, Permutation,
-    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
+    CapturedOperator, CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding,
+    Permutation, StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest,
+    UnderSymmetry,
 };
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
@@ -360,6 +361,41 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
                             Some(expr) => {
                                 self.tag(1);
                                 self.expr(expr);
+                            }
+                        }
+                        self.scope(inner);
+                    }
+                    CapturedBinding::Operator(op, inner) => {
+                        self.tag(6);
+                        // the scope holds a LET definition, in the group its frame encodes
+                        match op {
+                            CapturedOperator::Global(id) => {
+                                self.tag(0);
+                                self.num(id.index() as u64);
+                            }
+                            CapturedOperator::Lambda(body) => {
+                                self.tag(1);
+                                match self.exprs.get(body).copied() {
+                                    None => self.tag(0),
+                                    Some(body) => {
+                                        self.tag(1);
+                                        self.expr(body);
+                                    }
+                                }
+                            }
+                            CapturedOperator::Definition(body) => {
+                                self.tag(2);
+                                let at = inner.frames.first().and_then(|slots| {
+                                    slots.iter().position(|b| {
+                                        matches!(
+                                            b,
+                                            CapturedBinding::Deferred(
+                                                DeferredBinding::Definition(id)
+                                            ) if id == body
+                                        )
+                                    })
+                                });
+                                self.num(at.map_or(0, |i| i as u64 + 1));
                             }
                         }
                         self.scope(inner);

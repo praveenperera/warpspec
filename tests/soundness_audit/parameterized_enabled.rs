@@ -391,8 +391,7 @@ Inv == {p}!Passed /\\ {p}!Early /\\ {p}!With(Mine) /\\ {p}!Apart(Mine)"
         assert_answer(what, &main, &cfg, &others, JIT, Want::Passes(3, 3, 3));
         for spec in ["Spec", "SpecLet"] {
             let cfg = format!("SPECIFICATION {spec}\nPROPERTY End\nCHECK_DEADLOCK FALSE\n");
-            let on = INTERPRETED;
-            assert_answer(what, &main, &cfg, &others, on, Want::Live("End", 3, 3));
+            assert_answer(what, &main, &cfg, &others, JIT, Want::Live("End", 3, 3));
         }
         let main = format!("{COUNT}{instance}Inv == {p}!Lets");
         let cfg = format!("{STEPS}INVARIANT Inv\n");
@@ -617,7 +616,7 @@ Plain == Init /\\ [][Next]_x\nSpec == Plain /\\ {name}!{fair}"
                 let cfg =
                     format!("SPECIFICATION {spec}\nPROPERTY {property}\nCHECK_DEADLOCK FALSE\n");
                 let want = Want::Live(property, 3, 3);
-                assert_answer(&what, &main, &cfg, &[("D", d)], INTERPRETED, want);
+                assert_answer(&what, &main, &cfg, &[("D", d)], JIT, want);
             }
         }
     }
@@ -1111,7 +1110,9 @@ Q == c = 7
 Uses == []Q
 Passes == Box
 Takes(a) == [](c = a)
-Literal == []FALSE";
+Literal == []FALSE
+Seven(v) == v = 7
+Given == [](Seven(c))";
     for (instance, name, outer) in [
         ("I == INSTANCE D WITH c <- x, d <- x", "I", "I"),
         (PARAM.trim_end(), "P(x)", "P"),
@@ -1123,6 +1124,7 @@ Literal == []FALSE";
             ("Uses", "Q".to_owned()),
             ("Passes", "Box".to_owned()),
             ("Literal", "FALSE".to_owned()),
+            ("Given", format!("{outer}!Given")),
         ] {
             let main = format!("{COUNT}{instance}\nProp == {name}!{used}");
             let dir = tempfile::tempdir().expect("temp dir");

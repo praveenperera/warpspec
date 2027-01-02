@@ -8,7 +8,7 @@ use warpspec_sema::hir::{
 };
 
 use super::super::callgraph::kept;
-use super::super::search::{Capture, CaptureSlot};
+use super::super::search::{Capture, CaptureSlot, PassedOperator};
 use super::super::shape::{ShapeId, Shapes};
 use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
 
@@ -158,6 +158,23 @@ impl<'a> Infer<'a, '_> {
                                         expr,
                                         env: inner_env,
                                     })
+                                }
+                                CaptureSlot::Operator(op, inner) => {
+                                    let at = match op {
+                                        PassedOperator::Written(e) => e.id(),
+                                        PassedOperator::Definition(d) => d.body.id(),
+                                    };
+                                    let inner_env = self.captured_with(inner, &|idx| {
+                                        BinderSite::CaptureArg(at, idx)
+                                    });
+                                    match op {
+                                        PassedOperator::Written(e) => self
+                                            .callee(e, inner_env)
+                                            .map_or(Slot::Shape(Shapes::DYNAMIC), Slot::Op),
+                                        PassedOperator::Definition(d) => {
+                                            Slot::Op(Callee::Let(d, inner_env))
+                                        }
+                                    }
                                 }
                             })
                             .collect();

@@ -71,7 +71,9 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree
 
 use super::admission::order_sensitive;
 use super::analysis;
-use super::analysis::{Capture, CaptureSlot, FrozenVars, ProgramFacts, ShapeId, Shapes};
+use super::analysis::{
+    Capture, CaptureSlot, FrozenVars, PassedOperator, ProgramFacts, ShapeId, Shapes,
+};
 use super::control::{ControlledError, Polling};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreProgram, EffectPhase, End, SiteCause, Stmt, TempId,
@@ -676,6 +678,20 @@ impl<'a> Spec<'a> {
                                 bound.push(env::Bound::Lazy(env::LazyArgument::new(
                                     expr, &inner_env, self.loops,
                                 )));
+                            }
+                            CaptureSlot::Operator(op, inner) => {
+                                all_values = false;
+                                let inner_env = self.captured(inner, origin)?;
+                                let op = match op {
+                                    PassedOperator::Written(e) => value::operator(e, &inner_env),
+                                    PassedOperator::Definition(d) => {
+                                        Some(env::Callable::Let(d, inner_env))
+                                    }
+                                };
+                                let Some(op) = op else {
+                                    return unsupported("a captured operator nothing defines");
+                                };
+                                bound.push(env::Bound::Op(op));
                             }
                         }
                     }

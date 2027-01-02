@@ -19,7 +19,8 @@ use warpspec_interp::{
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
 use warpspec_sema::startup::{
-    ActionArgs, CAPTURED_ARGUMENTS, CapturedBinding, CapturedScope, DeferredBinding,
+    ActionArgs, CAPTURED_ARGUMENTS, CapturedBinding, CapturedOperator, CapturedScope,
+    DeferredBinding,
 };
 
 const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -282,17 +283,22 @@ Next == Step(1) \/ Step(Nat)",
             }
         );
     }
+    // one more operator argument than a scope may capture
+    let names = |f: &dyn Fn(usize) -> String| {
+        let all: Vec<String> = (0..=CAPTURED_ARGUMENTS).map(f).collect();
+        all.join(", ")
+    };
+    let (params, args) = (names(&|i| format!("F{i}(_)")), names(&|_| "Inc".to_owned()));
     let snap = frozen(
-        r"Init == x = TLCGet(1)
-Inc(n) == n + 1
-Use(F(_)) == x' = F(0)
-Next == Use(Inc)",
+        &format!(
+            "Init == x = TLCGet(1)\nInc(n) == n + 1\nUse({params}) == x' = F0(0)\nNext == Use({args})"
+        ),
         "",
     );
     let input = snap.compiler_input(VERDICT).unwrap();
     assert_eq!(
-        input.actions[0].scope.frames,
-        [vec![CapturedBinding::Deferred(DeferredBinding::Operator)]]
+        input.actions[0].scope.frames[0].last(),
+        Some(&CapturedBinding::Deferred(DeferredBinding::Operator))
     );
     assert!(matches!(
         analyze(&input, CompileOptions::default()),
@@ -354,11 +360,63 @@ L == Scaled(2)",
     assert_eq!((check(0), check(2), check(3)), (0, 0, 1));
 }
 
+/// A definition, a LAMBDA and a LET definition reach a split action and a property as the
+/// operators they are, each in the scope it was written in
+#[test]
+fn an_operator_argument_compiles_in_the_scope_it_was_written_in() {
+    for (passed, captured) in [
+        ("Use(Inc)", "global"),
+        (r"\A k \in {2} : Use(LAMBDA v : v + k - 1)", "lambda"),
+        ("LET k == 1 S(v) == v + k IN Use(S)", "definition"),
+    ] {
+        let snap = frozen(
+            &format!(
+                "Init == x = 0
+Inc(n) == n + 1
+Use(F(_)) == [](F(x) <= 3)
+Step(F(_)) == x' = F(x)
+Next == {}
+L == {passed}",
+                passed.replace("Use", "Step").replace(r"\A", r"\E")
+            ),
+            "PROPERTY L",
+        );
+        let input = snap.compiler_input(VERDICT).unwrap();
+        for scope in [&input.actions[0].scope, &input.checks.invariants[0].scope] {
+            let [CapturedBinding::Operator(op, _)] = scope.frames[0].as_slice() else {
+                panic!("{passed}: {scope:?}");
+            };
+            let kind = match op {
+                CapturedOperator::Global(_) => "global",
+                CapturedOperator::Lambda(_) => "lambda",
+                CapturedOperator::Definition(_) => "definition",
+            };
+            assert_eq!(kind, captured, "{passed}");
+        }
+        let package = lower(core(&input)).unwrap();
+        let it = Interp::new(package.lir().unwrap()).unwrap();
+        let check = |x| {
+            it.call(
+                "invariants_hold",
+                &mut [Value::Array(vec![Value::int(Int::U64, x)])],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap()
+        };
+        // x + 1 <= 3
+        assert_eq!((check(0), check(2), check(3)), (0, 0, 1), "{passed}");
+    }
+}
+
 #[test]
 fn a_recursion_over_lazy_arguments_captures_a_bounded_scope() {
     fn arguments(scope: &CapturedScope) -> usize {
         let inner = scope.frames.iter().flatten().map(|b| match b {
-            CapturedBinding::Argument(_, scope) => 1 + arguments(scope),
+            CapturedBinding::Argument(_, scope) | CapturedBinding::Operator(_, scope) => {
+                1 + arguments(scope)
+            }
             CapturedBinding::Value(_) | CapturedBinding::Deferred(_) => 0,
         });
         inner.sum()

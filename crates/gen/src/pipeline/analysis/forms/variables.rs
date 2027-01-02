@@ -12,7 +12,7 @@ use warpspec_sema::startup::CompilerInput;
 
 use super::super::callgraph::kept;
 use super::super::recursion::RecursionPlans;
-use super::super::{Capture, CaptureSlot, SearchPlan};
+use super::super::{Capture, CaptureSlot, PassedOperator, SearchPlan};
 use super::class::{bound, keyed};
 use super::frozen::{ConstProps, collect_top_init_eqs};
 use super::scope::{CapturedSlot, FormScope, Holders, Layer, Scope};
@@ -396,10 +396,15 @@ impl<'a> Scan<'a, '_> {
                     .iter()
                     .map(|slot| match slot {
                         CaptureSlot::Value(v) => CapturedSlot::Constant(ConstProps::of_value(v)),
-                        CaptureSlot::Argument(expr, inner) => {
+                        CaptureSlot::Argument(expr, inner)
+                        | CaptureSlot::Operator(PassedOperator::Written(expr), inner) => {
                             let inner_scope = self.capture_scope(inner);
                             self.visit(expr, &inner_scope);
                             CapturedSlot::Argument(expr, inner_scope)
+                        }
+                        CaptureSlot::Operator(PassedOperator::Definition(d), inner) => {
+                            self.hides(d.body.id(), d.params.len());
+                            CapturedSlot::Definition(d, self.capture_scope(inner))
                         }
                     })
                     .collect();

@@ -221,6 +221,8 @@ pub(super) struct Scope<'a>(Option<Rc<(Layer<'a>, Scope<'a>)>>);
 pub(super) enum CapturedSlot<'a> {
     Constant(ConstProps),
     Argument(&'a Expr, Scope<'a>),
+    /// A LET definition passed as an operator, with the scope of its LET
+    Definition(&'a LetDef, Scope<'a>),
 }
 
 #[derive(Clone)]
@@ -295,7 +297,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Layer::Arguments(args, caller) => Some((args.get(slot.idx as usize)?, caller.clone())),
             Layer::Captured(slots) => match slots.get(slot.idx as usize)? {
                 CapturedSlot::Argument(expr, scope) => Some((*expr, scope.clone())),
-                CapturedSlot::Constant(_) => None,
+                CapturedSlot::Constant(_) | CapturedSlot::Definition(..) => None,
             },
             Layer::Members(..) | Layer::Updated(..) | Layer::Parameters(_) | Layer::Values => None,
         }
@@ -319,6 +321,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
                 .map_or(Local::Value, |a| Local::Alias(a, caller.clone())),
             Layer::Captured(slots) => match slots.get(slot.idx as usize) {
                 Some(CapturedSlot::Argument(expr, scope)) => Local::Alias(expr, scope.clone()),
+                Some(CapturedSlot::Definition(d, scope)) => Local::Let(d, scope.clone()),
                 Some(CapturedSlot::Constant(_)) | None => Local::Value,
             },
             Layer::Parameters(_) => Local::Argument,
@@ -333,7 +336,9 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
             Some((Layer::Captured(slots), _)) => match slots.get(slot.idx as usize) {
                 Some(CapturedSlot::Constant(props)) => Origin::Constant(*props),
-                Some(CapturedSlot::Argument(..)) | None => Origin::Unknown,
+                Some(CapturedSlot::Argument(..) | CapturedSlot::Definition(..)) | None => {
+                    Origin::Unknown
+                }
             },
             Some((Layer::Let(..) | Layer::Arguments(..) | Layer::Values, _)) | None => {
                 Origin::Unknown

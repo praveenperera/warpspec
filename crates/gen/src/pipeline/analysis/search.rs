@@ -1,10 +1,10 @@
 //! The executable part of startup: Init, Next's actions and every check with the frames it
 //! reads its names in, all of them admitted as canonical values
 
-use warpspec_sema::hir::{Expr, LetGroup};
+use warpspec_sema::hir::{Expr, ExprKind, LetDef, LetGroup};
 use warpspec_sema::startup::{
-    ActiveCheck, CapturedBinding, CapturedScope, CompilerInput, DeferredBinding, StartupAction,
-    TemporalAtom, TemporalTest,
+    ActiveCheck, CapturedBinding, CapturedOperator, CapturedScope, CompilerInput, DeferredBinding,
+    StartupAction, TemporalAtom, TemporalTest,
 };
 use warpspec_value::canon::CanonValue;
 
@@ -15,6 +15,17 @@ use crate::pipeline::types::DeclineReason;
 pub(in crate::pipeline) enum CaptureSlot<'a> {
     Value(&'a CanonValue),
     Argument(&'a Expr, Vec<Capture<'a>>),
+    /// An operator argument with the frames it reads
+    Operator(PassedOperator<'a>, Vec<Capture<'a>>),
+}
+
+/// An operator argument a captured scope binds, read in the frames beside it
+#[derive(Clone, Copy)]
+pub(in crate::pipeline) enum PassedOperator<'a> {
+    /// A reference to a module definition, or a LAMBDA
+    Written(&'a Expr),
+    /// A definition of the LET whose frame is the innermost
+    Definition(&'a LetDef),
 }
 
 /// One lexical frame, with no unrepresentable deferred binding or failed admission left
@@ -64,6 +75,33 @@ pub(super) fn tested<'a>(test: &TemporalTest<&'a Expr>) -> Vec<&'a Expr> {
 enum PreparedSlot<'a> {
     Value(&'a Result<CanonValue, warpspec_value::canon::AdmissionError>),
     Argument(&'a Expr, Vec<PreparedFrame<'a>>),
+    Operator(PassedOperator<'a>, Vec<PreparedFrame<'a>>),
+}
+
+/// The captured operator `op`, whose scope `frames` resolves, innermost last
+fn passed_operator<'a>(
+    input: &'a CompilerInput<'_>,
+    op: CapturedOperator,
+    frames: &[PreparedFrame<'a>],
+) -> Option<PassedOperator<'a>> {
+    let written = |names: &dyn Fn(&ExprKind) -> bool| {
+        let exprs = input.exprs.values().copied();
+        (exprs.filter(|e| names(&e.kind)).min_by_key(|e| e.id())).map(PassedOperator::Written)
+    };
+    match op {
+        CapturedOperator::Global(id) => {
+            written(&|kind| matches!(kind, ExprKind::OpRef(at) if *at == id))
+        }
+        CapturedOperator::Lambda(body) => {
+            written(&|kind| matches!(kind, ExprKind::Lambda(l) if l.body.id() == body))
+        }
+        CapturedOperator::Definition(body) => match frames.last()? {
+            PreparedFrame::Definitions { group, walked } => (group.bound(*walked))
+                .find(|d| d.body.id() == body)
+                .map(PassedOperator::Definition),
+            PreparedFrame::Slots { .. } => None,
+        },
+    }
 }
 
 /// A frame whose deferred LET definitions are resolved, before value admission runs
@@ -102,9 +140,17 @@ fn framed<'a>(mut exprs: Vec<&'a Expr>, frames: &[PreparedFrame<'a>]) -> Vec<&'a
                 }
                 PreparedFrame::Slots { bindings, .. } => {
                     for binding in bindings {
-                        if let PreparedSlot::Argument(expr, inner) = binding {
-                            out.push(*expr);
-                            collect(inner, out);
+                        match binding {
+                            PreparedSlot::Argument(expr, inner)
+                            | PreparedSlot::Operator(PassedOperator::Written(expr), inner) => {
+                                out.push(*expr);
+                                collect(inner, out);
+                            }
+                            // its LET's frame holds its body
+                            PreparedSlot::Operator(PassedOperator::Definition(_), inner) => {
+                                collect(inner, out);
+                            }
+                            PreparedSlot::Value(_) => {}
                         }
                     }
                 }
@@ -276,6 +322,18 @@ fn resolve_deferred<'a>(
                     let inner = resolve_deferred(input, inner, label)?;
                     slots.push(PreparedSlot::Argument(expr, inner));
                 }
+                CapturedBinding::Operator(op, inner) => {
+                    let inner = resolve_deferred(input, inner, label)?;
+                    let Some(op) = passed_operator(input, *op, &inner) else {
+                        return Err(DeclineReason::UnsupportedFeature {
+                            why: format!(
+                                "{} capture {depth}:{index} names an unresolved operator",
+                                label()
+                            ),
+                        });
+                    };
+                    slots.push(PreparedSlot::Operator(op, inner));
+                }
                 CapturedBinding::Deferred(kind) => {
                     return Err(DeclineReason::UnsupportedFeature {
                         why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
@@ -315,6 +373,9 @@ fn admit_frames<'a>(
                         }
                         PreparedSlot::Argument(expr, inner) => {
                             slots.push(CaptureSlot::Argument(expr, admit_frames(inner, label)?));
+                        }
+                        PreparedSlot::Operator(op, inner) => {
+                            slots.push(CaptureSlot::Operator(op, admit_frames(inner, label)?));
                         }
                     }
                 }

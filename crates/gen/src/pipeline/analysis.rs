@@ -47,7 +47,7 @@ pub(crate) use self::forms::{
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
-pub(super) use self::search::{Capture, CaptureSlot, Scoped, SearchPlan};
+pub(super) use self::search::{Capture, CaptureSlot, PassedOperator, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{

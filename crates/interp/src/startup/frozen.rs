@@ -15,9 +15,9 @@ use std::sync::Arc;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, OpId};
 use warpspec_sema::startup::{
     ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CAPTURED_ARGUMENTS, CapturedBinding,
-    CapturedScope, CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom,
-    TemporalCheck, TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
-    TemporalSolution, TemporalTest,
+    CapturedOperator, CapturedScope, CheckSource, Compound, DeferredBinding, Fairness,
+    StartupAction, TemporalAtom, TemporalCheck, TemporalFormula, TemporalNode, TemporalPlan,
+    TemporalReplay, TemporalSchedule, TemporalSolution, TemporalTest,
 };
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{self, AtomKind};
@@ -456,8 +456,31 @@ impl FrozenChecks {
                                     let inner = project_scope(run, value, *env, arguments);
                                     CapturedBinding::Argument(*id, Box::new(inner))
                                 }
-                                FrozenBinding::Operator(_) => {
-                                    CapturedBinding::Deferred(DeferredBinding::Operator)
+                                FrozenBinding::Operator(op) => {
+                                    let (op, env) = match op {
+                                        FrozenOperator::Global(id) => {
+                                            (CapturedOperator::Global(*id), None)
+                                        }
+                                        FrozenOperator::Lambda(body, env) => {
+                                            (CapturedOperator::Lambda(*body), *env)
+                                        }
+                                        FrozenOperator::Let(body, frame) => {
+                                            (CapturedOperator::Definition(*body), Some(*frame))
+                                        }
+                                        FrozenOperator::Undefined => {
+                                            return CapturedBinding::Deferred(
+                                                DeferredBinding::Operator,
+                                            );
+                                        }
+                                    };
+                                    if arguments.get() == 0 {
+                                        return CapturedBinding::Deferred(
+                                            DeferredBinding::Operator,
+                                        );
+                                    }
+                                    arguments.set(arguments.get() - 1);
+                                    let inner = project_scope(run, value, env, arguments);
+                                    CapturedBinding::Operator(op, Box::new(inner))
                                 }
                                 FrozenBinding::Definition(body, _) => {
                                     CapturedBinding::Deferred(DeferredBinding::Definition(*body))
