@@ -4289,3 +4289,225 @@ test = "warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_
 change = { weakened = "735b1b4e2b682a880d21068e1abe151c41836d674984a1c8fc96c0a775313977" }
 protected_by = ["warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_graph_for_selection"]
 reason = "The compiled searches stopped on DomainAfterExcept before too, for another reason"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::built_in_modules_load_and_the_spec_directory_wins"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::bundled_modules_load_without_lib_and_local_module_wins",
+]
+reason = "Bundled modules load without a library path, a module beside the spec wins over a bundled one, and an unknown module stops with TLC's exit 150"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::hidden_definitions_and_bad_domains_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::hidden_local_definitions_and_non_set_function_domains_match_tlc",
+]
+reason = "The same three specs now give TLC's answers, where version 0.4.0 could only refuse them"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::local_clashes_that_cannot_be_renamed_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc",
+]
+reason = "One Step defined twice still stops with TLC's exit 150, and the two other specs now pass as in TLC, where version 0.4.0 refused them"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::local_definitions_are_renamed_within_their_scope"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc",
+    "warpspec/soundness_audit::startup_scope::local_signs_and_standard_names_stay_in_their_module",
+    "warpspec/soundness_audit::startup_scope::a_local_or_locally_instantiated_definition_stays_in_its_module",
+    "warpspec/soundness_audit::shadowing::a_local_definition_stays_in_its_module",
+    "warpspec/instance::instances_check_as_tlc_does",
+]
+reason = "The first two check a WITH expression, a bound name, Bags, operator signs, a standard name and named instances, the others a module the root extends or instantiates"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::local_standard_and_proof_module_copies_are_refused_unless_skippable"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::local_standard_and_proof_copy_refusals_and_layout_copies",
+    "warpspec/soundness_audit::shadowing::modified_local_standard_modules_are_refused",
+    "warpspec/soundness_audit::shadowing::local_proof_modules_with_assumptions_or_standard_operators_are_refused",
+    "warpspec/soundness_audit::shadowing::unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules",
+    "warpspec/soundness_audit::shadowing::comment_only_local_copies_check_as_the_built_in_modules",
+]
+reason = "The first three refuse the same changed copies, the others accept copies that differ in layout, comments or theorems only"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::nested_names_stay_apart"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::nested_module_parameters_locals_and_standard_name_stay_apart",
+    "warpspec-sema/binding_lookup::two_nested_modules_of_one_name_are_refused",
+    "warpspec-interp/review::a_nested_module_reads_the_local_definition_around_it",
+]
+reason = "The first checks the parameters, the LOCAL constant and a nested Naturals, the second refuses two nested modules of one name, the third reads a LOCAL around a nested module"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unsound_instances_and_assumes_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::parameterized_instance_false_assumes_match_tlc",
+    "warpspec-syntax/sema::rejected_fixtures_report_sany_errors",
+    "warpspec-sema/binding::tlc_reports_each_misbinding_with_its_own_message",
+    "warpspec/check::false_assumption_exits_10",
+]
+reason = "The first checks the three false assumptions over an instance, the others the number of arguments, a missing substitution, a constant without a value and a plain false assumption"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::draws_registers_and_paths_follow_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::draws_registers_and_paths_match_tlc",
+    "warpspec/soundness_audit::startup_scope::startup_reads_and_writes_a_file_in_definition_order",
+]
+reason = "The first checks the draws, the sort that reads a register, the paths and the file that is no text, the second the order of a read and a write"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::java_overrides_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::random_subset_false_assume_matches_tlc",
+    "warpspec-gen/pipeline_parity::java_operators_that_read_the_run",
+    "warpspec-interp/community::a_process_for_each_state_is_refused",
+    "warpspec-interp/parity::unseeded_random_subset_in_next_explores_and_recovers_trace",
+]
+reason = "The first checks the false assumption over a draw, the second Trace and the cache operator, the third a process for each state, the last draws in a state"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::jvm_properties_enforce_typed_property_policy"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::jvm_properties::typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot",
+    "warpspec/soundness_audit::jvm_properties::warpspec_java_reads_system_properties_as_the_jvm_does",
+    "warpspec/soundness_audit::jvm_properties::warpspec_java_refuses_jvm_owned_properties_even_with_cli_override",
+]
+reason = "The first refuses the same keys when they are not set and reads the native one, the others read given properties and refuse the keys the JVM owns"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::startup_registers_and_failed_assumptions_follow_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::failed_startup_assumptions_and_preceding_writes_match_tlc",
+    "warpspec/soundness_audit::startup_scope::closed_node_memoization_preserves_assume_tlcset_and_print",
+    "warpspec/tier0_io::formatting_must_succeed_before_writing_or_starting_a_process",
+]
+reason = "The first checks each failed assumption and the file written before one, the second the registers and prints of startup, the third formats that fail"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::tlcfp_is_tlcs"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::tlcfp_eval_errors_and_unreproducible_values_match_tlc",
+    "warpspec-interp/parity::standard_and_community_native_overrides_match_tlc",
+    "warpspec/integer_policy::java_formats_refuse_wide_integers",
+]
+reason = "The first checks the errors and the value that is refused, the second TLC's fingerprints, the third integers past 32 bits"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::unseeded_random_element_records_read_effect_and_prints_bump_uncached"
+change = "deleted"
+protected_by = [
+    "warpspec/check::startup_prints_and_unseeded_random_element_bypass_warm_cache",
+    "warpspec/check::only_a_pass_without_effects_leaves_a_warm_startup_entry",
+]
+reason = "Both check through the command line what the counters stood for: a startup that prints or draws is run again, and not read from the cache"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::an_interval_past_the_bound_is_walked_and_never_a_false_error"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::interval_past_max_set_size_is_walked_and_listing_matches_tlc",
+    "warpspec-interp/review::the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable",
+]
+reason = "The same inclusions hold past the limit, and the same two lists stop with TLC's error"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::choose_follows_tlc_value_order"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::choose_and_set_equality_follow_tlc_value_order",
+    "warpspec-intern/semantics::values_order_as_tlc_orders_them",
+]
+reason = "The first picks the same values and now answers the two cases version 0.4.0 refused, the second compares values directly"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::formats_as_java_does_or_refuses"
+change = "deleted"
+protected_by = [
+    "warpspec-tlc-value/lib::formats::tests::java_format_handles_alias_specifiers_and_refuses_bad_ones",
+    "warpspec/alias::shaped_aliases_match_tlc",
+    "warpspec/alias::a_format_java_rejects_prints_the_variables",
+]
+reason = "The first checks the same valid and bad formats, the others an ALIAS that uses them"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::records_print_as_tlc_prints_an_aliased_state"
+change = "deleted"
+protected_by = [
+    "warpspec/alias::alias_non_string_format_stops_cleanly_without_partial_answer",
+    "warpspec/alias::aliased_traces_match_tlc_on_every_cpu_backend",
+    "warpspec/alias::fallbacks_print_the_state_as_tlc_does",
+    "warpspec/alias::shaped_aliases_match_tlc",
+    "warpspec-interp/finalize::an_alias_that_fails_shows_its_error_beside_the_state",
+]
+reason = "The first checks a format that is no string, the next three the printed states, the last an ALIAS that fails"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::powersets_take_one_form"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::powersets_take_one_form_across_representations",
+]
+reason = "The same equal and different sets of subsets"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::runtime_funcset_explosion_stops_within_staging_budget"
+change = { weakened = "46ba341fb3a5151b941b87cdea066c7a3c17889b0eac01493c7f01cde6883de0" }
+protected_by = ["warpspec/codegen_budget::runtime_funcset_explosion_stops_within_staging_budget"]
+reason = "The compiled engine still stops within a time and memory limit, and the default check now gives TLC's deadlock"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::sort_seq_is_tlc_insertion_sort"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::sort_seq_follows_tlc_insertion_sort_order",
+]
+reason = "The same two orders, strict and not, give TLC's sequences"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unions_type_records_as_variants_and_others_from_init"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/maps::union_with_infinite_set_infers_variable_from_init",
+    "warpspec-gen/maps::records_of_varying_fields",
+]
+reason = "The first compiles and checks the union with Int, the second the union of records"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::liveness_setup_evaluates_the_constant_parts_tlc_does"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::property_setup::liveness_setup_evaluates_constant_parts_as_tlc_does",
+]
+reason = "The same six properties stop or pass as in TLC"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unbounded_recursion_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::unbounded_recursion_is_refused_without_overflow",
+    "warpspec-interp/review::a_recursive_specification_or_property_is_refused_without_overflow",
+]
+reason = "The same four recursions stop without a stack overflow"
+
+[[replaced]]
+test = "xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"
+change = { weakened = "6beab7492242bcd89a6281aaa540f0baf51f9a72f25036c6fdd0f73157ed43ae" }
+protected_by = ["xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"]
+reason = "A changed and an extra file are each named, and the command exits 1"
