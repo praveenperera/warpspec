@@ -2,7 +2,7 @@
 use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
-    take_over,
+    name_symmetry, take_over,
 };
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
@@ -389,6 +389,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             self.output.hint = Some("Increase --slots or use a growing table");
         }
         let reason = claim_decline(self.engine(), reason, self.output)?;
+        let reason = name_symmetry(&self.ready, reason);
         self.decline(reason)
     }
 

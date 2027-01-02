@@ -357,11 +357,16 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/pipeline/symmetry",
         &[
+            "symmetry_factors",
             "symmetry_liveness",
             "symmetry_sets",
             "symmetry_storage",
             "view_symmetry_cmp",
         ],
+    ),
+    (
+        "crates/gen/src/pipeline/lower/symmetry",
+        &["symmetry_factors", "symmetry_sets", "symmetry_storage"],
     ),
     ("crates/gen/src/lib", &["let_effects"]),
     (
@@ -723,6 +728,14 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/sema/src/overrides",
         &["overrides", "local_instance"],
+    ),
+    (
+        "crates/sema/src/symmetry",
+        &["symmetry_factors", "symmetry_sets"],
+    ),
+    (
+        "crates/interp/src/check/symmetry",
+        &["symmetry_factors", "symmetry_sets", "view_symmetry_cmp"],
     ),
     (
         "crates/sema/src/binding",
@@ -1324,7 +1337,16 @@ mod tests {
             ),
             (
                 "crates/gen/src/pipeline/symmetry.rs",
-                &["symmetry_sets", "view_symmetry_cmp"],
+                &["symmetry_factors", "symmetry_sets", "view_symmetry_cmp"],
+            ),
+            (
+                "crates/gen/src/pipeline/lower/symmetry/guard.rs",
+                &["symmetry_factors", "symmetry_storage"],
+            ),
+            ("crates/sema/src/symmetry.rs", &["symmetry_factors"]),
+            (
+                "crates/interp/src/check/symmetry.rs",
+                &["symmetry_factors", "view_symmetry_cmp"],
             ),
             (
                 "src/dispatch/policy.rs",

@@ -350,12 +350,13 @@ mod tests {
             (7, "interval_room"),
             (8, "recursion_depth"),
             (9, "unsupported_builtin"),
+            (10, "coupled_symmetry"),
         ] {
             let trap = TrapReason::from_code(code).unwrap();
             assert_eq!(trap.to_code(), code);
             check_tag(trap, tag);
         }
-        for code in [0, 10, 11, 12, 13, 14, 15, u32::MAX] {
+        for code in [0, 11, 12, 13, 14, 15, u32::MAX] {
             assert_eq!(TrapReason::from_code(code), None);
         }
     }

@@ -309,6 +309,7 @@ fn execute(
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
         let reason = super::claim_decline(engine, &stop.reason, output)?;
+        let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
     if !matches!(
