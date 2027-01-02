@@ -750,13 +750,14 @@ else:
         tests = binary("soundness_audit", ["sample::a", "other::b"])
         with patch.object(ci, "cargo", return_value="sample\n"), \
                 patch.object(ci, "listed", return_value=tests) as listed, \
-                patch.object(subprocess, "run") as checks, \
+                patch.object(subprocess, "run") as checks, patch.object(ci, "touched_crates") as units, \
                 patch.object(ci, "head_commit", return_value="abc123"), \
                 patch.object(ci, "run_exact") as run, redirect_stdout(io.StringIO()) as out, \
                 redirect_stderr(io.StringIO()):
             ci.main(["pre-push", "origin/master"])
             listed.assert_called_once()
             checks.assert_called_once()
+            units.assert_called_once_with("origin/master")
             run.assert_called_once_with(tests, ["sample::a"], ["--test-threads=2"])
             self.assertIn("Passed at abc123", out.getvalue())
             run.side_effect = SystemExit(1)
@@ -767,11 +768,48 @@ else:
     def test_no_modules_does_not_build_and_changed_head_cannot_pass(self) -> None:
         with patch.object(ci, "cargo", return_value=""), patch.object(ci, "listed") as listed, \
                 patch.object(ci, "head_commit", side_effect=["before", "after"]), \
-                patch.object(subprocess, "run"), redirect_stdout(io.StringIO()) as out, \
+                patch.object(subprocess, "run"), patch.object(ci, "touched_crates"), \
+                redirect_stdout(io.StringIO()) as out, \
                 redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             ci.main(["pre-push", "origin/master"])
         listed.assert_not_called()
         self.assertEqual(out.getvalue(), "")
+
+    def test_touched_crates_tests_each_changed_package(self) -> None:
+        workspace = ci.workspace_at(ci.ROOT)
+        host = ("test", "--locked", "--manifest-path", "crates/host/Cargo.toml", "--features", "dynamic,lean", "--lib")
+        members = ("test", "--locked", "-p", "warpspec-abi", "-p", "warpspec-modules", "--lib")
+        program = ("test", "--locked", "-p", "warpspec", "--bins")
+        tools = ("test", "--locked", "--manifest-path", "xtask/Cargo.toml", "--lib")
+        for changed, commands in (
+            ({"crates/modules/lib.rs", "crates/abi/src/lib.rs", "crates/abi/Cargo.toml"}, [members]),
+            ({"crates/host/src/lib.rs"}, [host]),
+            ({"src/main.rs"}, [program]),
+            ({"xtask/src/lib.rs"}, [tools]),
+            ({"crates/abi/x", "crates/modules/x", "crates/host/x", "src/x", "xtask/x"}, [host, members, program, tools]),
+            ({"docs/cli.md", "tests/check.rs", "crates/removed/src/lib.rs"}, []),
+        ):
+            self.assertEqual(list(ci.unit_tests(workspace, changed)), commands, changed)
+
+    def test_touched_crates_reuses_one_target_and_never_shares_it(self) -> None:
+        targets = []
+
+        def build(*args: str) -> str:
+            target = Path(os.environ["CARGO_TARGET_DIR"])
+            self.assertEqual(os.environ["CARGO_BUILD_BUILD_DIR"], str(target))
+            targets.append((target, (target / "built").exists()))
+            (target / "built").touch()
+            return ""
+
+        with patch.object(ci, "cargo", side_effect=build), \
+                patch.object(ci, "snapshot", return_value=({"xtask/src/lib.rs"}, "")):
+            ci.main(["touched-crates", "origin/master"])
+            ci.main(["touched-crates", "origin/master"])
+            with ci.private_target() as held:
+                ci.main(["touched-crates", "origin/master"])
+        (first, cold), (second, warm), (beside, apart) = targets
+        self.assertEqual((first, second, cold, warm), (held, held, False, True))
+        self.assertEqual((beside == held, apart, beside.exists()), (False, False, False))
 
 
 class AuditReceipts(unittest.TestCase):

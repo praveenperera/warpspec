@@ -58,6 +58,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
   ci_tests.py audit-modules NAME ... [K/N]  runs just the named audit modules
   ci_tests.py audit BASE                    selects and runs affected modules
+  ci_tests.py touched-crates BASE           runs the unit tests of the packages changed since BASE
   ci_tests.py pre-push BASE                 checks the selection before running local checks
   ci_tests.py plan SUITE                    lists SUITE's shards and checks that they cover it
 
@@ -1806,6 +1807,25 @@ MAX_PR_TEST_SECONDS = 600
 AUDIT_COMMANDS = {"pre-push", "audit", "audit-modules", "affected-audit", "fast-audit"}
 
 
+def unit_tests(workspace: Workspace, changed: set[str]) -> Iterator[tuple[str, ...]]:
+    """The cargo commands that run the unit tests of the packages with a changed file"""
+    touched = [package for package in workspace.packages.values()
+               if package.root.startswith("crates/") and any(path.startswith(package.root) for path in changed)]
+    if any(package.name == "warpspec-host" for package in touched):
+        yield ("test", "--locked", "--manifest-path", "crates/host/Cargo.toml", "--features", "dynamic,lean", "--lib")
+    if members := sorted(package.name for package in touched if package.name != "warpspec-host"):
+        yield ("test", "--locked", *(arg for name in members for arg in ("-p", name)), "--lib")
+    if any(path.startswith("src/") for path in changed):
+        yield ("test", "--locked", "-p", CLI, "--bins")
+    if any(path.startswith("xtask/") for path in changed):
+        yield ("test", "--locked", "--manifest-path", "xtask/Cargo.toml", "--lib")
+
+
+def touched_crates(base: str) -> None:
+    for command in unit_tests(workspace_at(ROOT), snapshot(base)[0]):
+        cargo(*command)
+
+
 def preview_audit(selected: list[str], full: bool) -> None:
     timings = load_timings("soundness_audit")
     fallback = statistics.median(timings.values()) if timings else 5.0
@@ -1860,9 +1880,8 @@ def audit(requested: set[str], shard: str | None, full: bool, *,
     selected = select_audit(binary.names if binary else [], requested, shard)
     preview_audit(selected, full)
     if pre_push_base is not None:
-        subprocess.run(["just", "fmt-check", "clippy", "gates", pre_push_base,
-                        "touched-crates", pre_push_base], cwd=ROOT, check=True,
-                       env=dict(os.environ, WARPSPEC_PRE_PUSH_TARGET="1"))
+        subprocess.run(["just", "fmt-check", "clippy", "gates", pre_push_base], cwd=ROOT, check=True)
+        touched_crates(pre_push_base)
     if binary and selected:
         run_exact(binary, selected, [f"--test-threads={SHARD_THREADS['soundness_audit']}"])
     return len(selected)
@@ -2383,6 +2402,10 @@ def main(argv: list[str]) -> None:
     if command == "fast-local":
         fast_local(argv[1:])
         return
+    if command == "touched-crates":
+        with local_build(local=True):
+            dispatch(argv)
+        return
     if command in AUDIT_COMMANDS or command in {"run", "plan"}:
         validate_audit(ROOT / "tests")
         with local_build():
@@ -2411,6 +2434,8 @@ def dispatch(argv: list[str]) -> None:
             audit_matrix(modules)
         case ["fast-audit"] if not extra:
             run_fixed("soundness_audit", FAST_AUDIT, [], full)
+        case ["touched-crates", base] if not extra:
+            touched_crates(base)
         case ["pre-push" | "audit", base] if not extra:
             local_audit(base, full, args[0] == "pre-push")
         case ["audit-modules", *requested] if requested and not extra:
