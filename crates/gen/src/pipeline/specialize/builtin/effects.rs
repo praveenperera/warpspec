@@ -49,7 +49,7 @@ impl RegisterOp {
 
 /// Declines a call of the checker's runtime in an expression the search evaluates as often as
 /// it likes
-fn outside_the_search() -> Halt {
+pub(in crate::pipeline::specialize) fn outside_the_search() -> Halt {
     Halt::from(DeclineReason::UnsupportedEffect {
         op: None,
         why:

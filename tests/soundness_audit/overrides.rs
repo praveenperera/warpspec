@@ -713,10 +713,7 @@ fn a_java_method_of_another_arity_fails_where_it_is_applied() {
         &printing,
         &cfg("+ <- [Z] TRUE"),
         &[("Z", z)],
-        Answer::ForcedDecline(
-            "unsupported effect: an argument with effects, which TLC evaluates at each use",
-            &Answer::Ok(1, 2),
-        ),
+        Answer::Ok(1, 2),
         Shown::default(),
     );
 }

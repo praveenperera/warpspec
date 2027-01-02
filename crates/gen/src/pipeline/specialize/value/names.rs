@@ -5,6 +5,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, LocalSlot, VarId};
 
+use super::super::builtin::effects::outside_the_search;
 use super::super::entries::Evaluated;
 use super::super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
@@ -148,7 +149,10 @@ impl<'a> Spec<'a> {
         let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
             EnabledState::Stored => return self.enabled(a, None, env),
             EnabledState::ActionSource => {
-                if self.intermediate.is_none() && !self.effects_of(a, env).any() {
+                if self.effects_of(a, env).any() {
+                    return Err(outside_the_search());
+                }
+                if self.intermediate.is_none() {
                     return self.enabled(a, None, env);
                 }
                 "an ENABLED outside a predicate over a stored state"

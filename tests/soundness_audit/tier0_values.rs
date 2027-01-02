@@ -21,12 +21,10 @@ use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
 };
 
-/// No compiled search evaluates an argument that prints again at each use
-const PRINTING_ARGUMENT: Decline = Decline::Generation(
-    "unsupported effect: an argument with effects, which TLC evaluates at each use",
+/// No compiled search makes an effect or reads the level in an ENABLED
+const IN_ENABLED: Decline = Decline::Generation(
+    "unsupported effect: an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED",
 );
-/// No compiled search reads the level
-const LEVEL: Decline = Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
 
 /// Checks the fixture `module` on tier 0 and the default backend, cold and after a compiled
 /// run, asserting each gives `want`, and on every compiled search asked for by name, whose exit
@@ -106,11 +104,7 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Deadlock(&deadlock)));
     }
     // an argument the ENABLED reads twice is evaluated once there, printing once
-    assert_tier0_only(
-        "NestedEnabledReuse",
-        PRINTING_ARGUMENT,
-        &Tlc::Passed((1, 2, 1)),
-    );
+    assert_tier0_only("NestedEnabledReuse", IN_ENABLED, &Tlc::Passed((1, 2, 1)));
     for backend in ["interp", "auto"] {
         let v = assert_tlc("NestedEnabledReuse", backend, &Tlc::Passed((1, 2, 1)));
         assert_eq!(v["prints"], json!(["<<\"p\", 1>>"]), "{backend}: {v}");
@@ -195,9 +189,17 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     let init = [json!({ "x": 0 })];
     let step = [json!({ "x": 0 }), json!({ "x": 1 })];
     // ENABLED primed level reads the current state's level; ordinary Next reads level + 1
-    assert_tier0_only("EnabledPrimedLevel", LEVEL, &Tlc::Violated("Inv", &init));
-    assert_tier0_only("EnabledNestedLevel", LEVEL, &Tlc::Passed((1, 2, 1)));
-    assert_tier0_only("NextPrimedLevel", LEVEL, &Tlc::Violated("Inv", &step));
+    assert_tier0_only(
+        "EnabledPrimedLevel",
+        IN_ENABLED,
+        &Tlc::Violated("Inv", &init),
+    );
+    assert_tier0_only("EnabledNestedLevel", IN_ENABLED, &Tlc::Passed((1, 2, 1)));
+    assert_every_run(
+        "NextPrimedLevel",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &step)),
+    );
     // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts,
     // though a compiled search holds no such set as a value
     assert_tier0_only(

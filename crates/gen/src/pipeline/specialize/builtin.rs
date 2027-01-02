@@ -10,7 +10,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod arithmetic;
-mod effects;
+pub(super) mod effects;
 mod fold;
 mod injective;
 mod sequence;
