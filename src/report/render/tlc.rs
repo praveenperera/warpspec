@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use warpspec_abi::finalization::CheckKind;
-use warpspec_abi::stop::StopKind;
+use warpspec_abi::stop::{GENERATION_STOP_HINT, StopKind};
 use warpspec_abi::wire::{StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
@@ -981,10 +981,12 @@ impl Tlc<'_> {
         let StopNotice {
             tag,
             message,
+            hint,
             ref cause,
-            ..
         } = *stop;
         let kind = tag.kind();
+        // TLC generates no model, so this tells the stop from one of TLC's own errors
+        let generation = (kind == StopKind::Generation).then_some(GENERATION_STOP_HINT);
         let live = self.0.live().started();
         if !live {
             self.preamble();
@@ -1013,7 +1015,10 @@ impl Tlc<'_> {
                 format_args!("Parsing or semantic analysis failed.{sep}{message}"),
             );
         } else {
-            self.stream().emit(1000, 1, message);
+            let hints = hint.into_iter().chain(generation);
+            let hints: String = hints.map(|hint| format!("\nhint: {hint}")).collect();
+            self.stream()
+                .emit(1000, 1, format_args!("{message}{hints}"));
         }
         self.finish_stop(tag, message)
     }

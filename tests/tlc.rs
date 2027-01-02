@@ -7283,7 +7283,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
             if BACKENDS.contains(&backend)
                 && let Some(reason) = decline
             {
-                assert_tool_decline(&out, reason);
+                assert_generation_decline(&out, reason);
                 continue;
             }
             let text = stdout(&out);
@@ -7345,6 +7345,13 @@ fn assert_tool_decline(out: &Output, reason: &str) {
     assert_eq!((f[1].1, f[1].2.as_str()), (1, reason), "{f:#?}");
 }
 
+/// A compiled backend's refusal carries a fixed hint, which tells it apart from a runner failure
+/// and from an error of TLC's for a caller that reads only TLC's format
+fn assert_generation_decline(out: &Output, reason: &str) {
+    let hint = warpspec_abi::GENERATION_STOP_HINT;
+    assert_tool_decline(out, &format!("{reason}\nhint: {hint}"));
+}
+
 #[test]
 fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // Under -maxSetSize 11 TLC 2026.11.28 lists (1..4) \X (1..4) for TLCEval and ToString
@@ -7365,7 +7372,10 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StringProductBound",
             75,
-            Some("unsupported feature: the operator ToString"),
+            Some(format!(
+                "unsupported feature: the operator ToString\nhint: {}",
+                warpspec_abi::GENERATION_STOP_HINT
+            )),
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state
@@ -7379,7 +7389,8 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/LargeSubset",
             0,
-            Some("an interval of 1000001 is too large"),
+            // the model compiled, so its runner's stop has no hint
+            Some("an interval of 1000001 is too large".to_owned()),
             ok,
         ),
     ] {
@@ -7390,7 +7401,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 &["-tool", "-workers", "1", "-maxSetSize", "11", spec_path],
             );
             if BACKENDS.contains(&backend)
-                && let Some(reason) = decline
+                && let Some(reason) = &decline
             {
                 assert_tool_decline(&out, reason);
                 continue;
@@ -7447,7 +7458,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
             &["-tool", "-workers", "1", "-maxSetSize", "11", "M"],
         );
         if BACKENDS.contains(&backend) {
-            assert_tool_decline(
+            assert_generation_decline(
                 &out,
                 "set size: building 16 entries may pass TLC's limit of 11",
             );
