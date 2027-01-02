@@ -54,13 +54,19 @@ An independent read of the whole diff found no wrong verdict, count or trace. It
 ## Checks (so far)
 | Check | Result |
 |---|---|
-| `soundness_audit symmetry_factors` | 16 passed |
+| `soundness_audit symmetry_factors` | 15 passed; the two failures were mistakes in new test models, fixed, rerun queued |
 | `soundness_audit symmetry_s` (storage, sets, simulation) | 16 passed |
 | `soundness_audit view_symmetry` | 17 passed |
 | `tests/check.rs symmetr` | 5 passed |
 | `tests/symmetry.rs`, `tests/symmetry_generated.rs`, `tests/schema.rs` | 38 passed |
-| `warpspec` unit tests | 193 passed |
+| `warpspec-abi`, `warpspec-sema`, `warpspec-tlc-value`, all targets | 528 passed |
+| `warpspec-lir`, `warpspec-cranelift` unit tests | 53 passed |
+| GPU crates (`gpu`, `ptx`, `metal`, `cuda`) unit tests | 183 passed |
+| `warpspec-host` unit tests | 247 passed |
+| `warpspec-gen`, all targets | 551 passed, rerun after the last change queued |
 | `warpspec-interp`, all targets | 633 passed, 8 failed: each reads a file of `corpus/`, which this clone does not have |
-| `warpspec-gen`, all targets | running |
+| `xtask` clippy and tests | pass with a one-line patch that is not on the branch, see "Open problems" |
 | `xtask fuzz diff`, new symmetry shapes only | 596 comparisons match TLC, 0 mismatch |
-| clippy, `abi`, `sema`, `tlc-value`, GPU crates, `check-arch`, `check-internal-ids` | running |
+
+## Open problems
+- The `xtask` tests do not compile with Rust 1.100.1, the stable version here: `xtask/src/sentinel.rs:518` needs `|probe, pass: bool|`. The file is the same as before this branch, so it was left alone. All `xtask` checks here ran on a copy with that patch.
