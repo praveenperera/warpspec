@@ -16,7 +16,7 @@ use crate::finalize::{
     recover_liveness,
 };
 use crate::list::List;
-use crate::live::{self, AtomFault, Expansion, Plan, Recorder, WalkReplay};
+use crate::live::{self, AtomFault, Expansion, Nodes, Plan, Recorder, WalkReplay};
 use crate::memory::BudgetedVec;
 use crate::startup::ResolvedChecks;
 use crate::value::Value;
@@ -38,9 +38,9 @@ use crate::check::witness::{Evidence, Live};
 
 /// Who makes TLC's liveness step where the search records no graph for it
 pub(super) enum Unrecorded<'p> {
-    /// A second search over every state checks the temporal PROPERTIES (a SYMMETRY without
-    /// VIEW)
-    Symmetry(Box<Plan<'p>>),
+    /// The graph of orbits cannot tell what TLC's step meets from here on, as `why` says. A
+    /// second search over every state checks the temporal PROPERTIES
+    Symmetry { plan: Box<Plan<'p>>, why: String },
     /// The compiled search a witness replays made it, over the graph only it recorded
     Claimed(Box<Plan<'p>>),
 }
@@ -76,7 +76,7 @@ pub(super) fn unreduced_liveness<'p>(
         full: false,
         past_slots: false,
         since_measured: 0,
-        live: Some(Recorder::new(plan, false, &exec)),
+        live: Some(Recorder::new(plan, Nodes::States, &exec)),
         unrecorded: None,
         exec,
         checks: Checks::Temporal,
@@ -121,8 +121,7 @@ pub(super) fn unreduced_liveness<'p>(
     if let Some(met) = met {
         return Err(Stop::Unsupported(format!(
             "under the SYMMETRY, the search over every state for the temporal PROPERTIES met \
-             an error on a state the search by orbits did not stand for, which TLC never \
-             reaches: {met}"
+             an error on a state the search by orbits did not stand for: {met}"
         )));
     }
     let g = s.live.take().expect("the search records the graph");
@@ -164,13 +163,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // the trace is the search's own path, so Init and Next run again along it whatever
         // order the graph evaluated its atoms in; a graph of views recovers its concrete
         // states without repeating what they print
-        let replayed = !g.view;
+        let replayed = !g.view();
         if !replayed {
             self.exec
                 .unwalked_recovery()
                 .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
-        let steps = if g.view {
+        let steps = if g.view() {
             ViewReplay::new(self).safety_path(path)?
         } else {
             let mut steps = Vec::with_capacity(path.len());
@@ -244,8 +243,54 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         let level = self.nodes[from as usize].level;
         let result = g.expanded_schedule(self.m, from, level, finished, &mut Revisit::new(self));
-        self.live = Some(g);
-        result
+        if finished
+            && g.orbits()
+            && let Ok(Expansion::SafetyHit { property, .. }) = &result
+        {
+            let why = format!("a finite counterexample to {property} through orbits");
+            self.leave_undecided(g, why)?;
+            return Ok(Expansion::Complete);
+        }
+        self.recorded(g, result, Expansion::Complete)
+    }
+
+    /// TLC's `addInitState` of its liveness checker on kept initial state `id`: the temporal
+    /// predicate that raised and its error, if one did
+    pub(super) fn liveness_init(&mut self, id: u32) -> R<Option<(String, AtomFault)>> {
+        let Some(mut g) = self.live.take() else {
+            return Ok(None);
+        };
+        let result = {
+            let _level = self.m.at_level(1);
+            g.init_state(self.m, id, &self.nodes[id as usize].state)
+        };
+        self.recorded(g, result, None)
+    }
+
+    /// What recording into `g` gave. A graph of orbits that cannot answer leaves the check to
+    /// the second search, which decides it over every state, so the search goes on as `passed`
+    fn recorded<T>(&mut self, g: Recorder<'p>, result: R<T>, passed: T) -> R<T> {
+        match result {
+            Err(Fault::Unsupported(why)) if g.orbits() && !self.stopped_short() => {
+                self.leave_undecided(g, why)?;
+                Ok(passed)
+            }
+            result => {
+                self.live = Some(g);
+                result
+            }
+        }
+    }
+
+    /// Gives up the graph of orbits, for `why`. A step it does not make can neither print nor
+    /// write, or the answer would lack that
+    fn leave_undecided(&mut self, g: Recorder<'p>, why: String) -> R<()> {
+        if self.exec.temporal.observable() {
+            return Err(undecided_step(&why));
+        }
+        let plan = Box::new(g.plan);
+        self.unrecorded = Some(Unrecorded::Symmetry { plan, why });
+        Ok(())
     }
 
     /// The error the claimed search met in TLC's liveness step on `from`, whose expansion the
@@ -272,60 +317,99 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             _ if self.cont.is_some() => return Ok(Replay::Quiet),
             f => f.keeps_call_stack(),
         };
-        let expanded = match &self.unrecorded {
-            // the second search over every state evaluates no liveness step on this one, so
-            // whether TLC's step there raises, prints or writes is unknown after any stop
-            Some(Unrecorded::Symmetry(_)) => {
-                return Err(Fault::unsupported(
-                    "the liveness step after a stop under SYMMETRY needs the reduced graph",
-                ));
-            }
-            Some(Unrecorded::Claimed(plan)) => {
-                let state = &self.nodes[from as usize].state;
-                self.evidence.stopped_step(self.m, plan, state)?
-            }
+        let second = match &self.unrecorded {
+            Some(Unrecorded::Symmetry { why, .. }) => return Err(undecided_step(why)),
+            Some(Unrecorded::Claimed(plan)) => E::stopped_step(self, plan, from)?,
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
                 let step = || self.liveness_step(from, false);
-                m.output.prints.within(PrintPhase::Liveness, step)?
+                let met = m.output.prints.within(PrintPhase::Liveness, step)?;
+                if let Some(Unrecorded::Symmetry { why, .. }) = &self.unrecorded {
+                    return Err(undecided_step(why));
+                }
+                match met {
+                    Expansion::Complete => SecondError::None,
+                    Expansion::SafetyHit { property, trace }
+                        if self.ends_badly(&property, &trace)? =>
+                    {
+                        SecondError::Violation(property)
+                    }
+                    Expansion::SafetyHit { .. } => SecondError::None,
+                    Expansion::AtomFault { fault, .. } => SecondError::Atom(fault),
+                }
             }
         };
-        Ok(match expanded {
-            Expansion::AtomFault {
-                fault: AtomFault::Raised(_),
-                ..
-            } if keeps => Replay::Skipped,
+        Ok(match second {
+            SecondError::None | SecondError::Atom(AtomFault::AfterEval(_)) => Replay::Quiet,
+            SecondError::Atom(AtomFault::Raised(_)) if keeps => Replay::Skipped,
             // TLC prints the call stack of a retry of the step after the trace, which words a
             // diagnostic only, and keeps the first failure's exit; the retry evaluates the
             // temporal PROPERTIES again, which changes nothing where they do nothing observable
-            Expansion::AtomFault {
-                fault: AtomFault::Raised(_),
-                ..
-            } if !self.exec.temporal.observable() => Replay::Quiet,
-            Expansion::AtomFault {
-                fault: AtomFault::Raised(_),
-                ..
-            } => {
+            SecondError::Atom(AtomFault::Raised(_)) if !self.exec.temporal.observable() => {
+                Replay::Quiet
+            }
+            SecondError::Atom(AtomFault::Raised(_)) => {
                 return Err(Fault::unsupported(
                     "a liveness atom raising after the search stopped, where TLC's retry of \
                      the step evaluates temporal PROPERTIES that print or write again",
                 ));
             }
-            // TLC reports the violation as a second error after the first one's trace
-            Expansion::SafetyHit { .. } => {
-                return Err(Fault::unsupported(
-                    "a safety-temporal violation the liveness step met after the search \
-                     stopped, which TLC reports as a second error",
-                ));
+            // TLC reports the violation after the first error's trace, and keeps the first
+            // error's exit and call stack
+            SecondError::Violation(property) => {
+                self.exec
+                    .second_report()
+                    .map_err(|r| Fault::unsupported(r.to_string()))?;
+                self.m.output.messages.borrow_mut().also_violated = Some(property);
+                Replay::Quiet
             }
-            Expansion::Complete
-            | Expansion::AtomFault {
-                fault: AtomFault::AfterEval(_),
-                ..
-            } => Replay::Quiet,
         })
     }
+
+    /// Whether the finite counterexample to `property` that TLC's liveness step met along the
+    /// kept states `path` is a behavior that violates it. A step through orbits that did not
+    /// find the state kept for its orbit may belong to none
+    fn ends_badly(&self, property: &str, path: &[u32]) -> R<bool> {
+        let Some(g) = self.live.as_ref().filter(|g| g.orbits()) else {
+            return Ok(true);
+        };
+        let found = |w: &[u32]| w[0] == w[1] || self.nodes[w[1] as usize].parent == Some(w[0]);
+        if !path.windows(2).all(found) {
+            return Ok(false);
+        }
+        self.exec
+            .second_report()
+            .map_err(|r| Fault::unsupported(r.to_string()))?;
+        let _effects = self.m.defer(self.exec.verification());
+        let states: Vec<&[Value]> = (path.iter())
+            .map(|&id| &*self.nodes[id as usize].state)
+            .collect();
+        let named = |checks: &[usize]| {
+            (checks.first()).is_some_and(|&first| g.plan.checks[first].property == property)
+        };
+        Ok((g.plan.schedule.solutions.iter())
+            .filter(|s| named(&s.safety_checks))
+            .flat_map(|s| &s.safety_checks)
+            .any(|&check| g.plan.ends_badly(self.m, check, &states)))
+    }
+}
+
+/// The refusal where the answer needs a liveness step on a graph of orbits that `why` left
+/// undecided
+fn undecided_step(why: &str) -> Fault {
+    Fault::unsupported(format!(
+        "what TLC's liveness step meets on the states a SYMMETRY keeps: {why}"
+    ))
+}
+
+/// What TLC's liveness step met on a state whose expansion a failure had stopped
+pub(super) enum SecondError {
+    None,
+    /// The finite violation of this temporal property
+    Violation(String),
+    /// A temporal predicate raised
+    Atom(AtomFault),
 }
 
 /// What TLC's liveness revisit of an expanded state runs again through the search: Next,

@@ -107,6 +107,9 @@ fn traced_answer(finished: &Finished<'_>) {
             Item::Message(Message::Unresolved(unresolved)) => {
                 println!("Error: {}", unresolved.message)
             }
+            Item::Message(Message::AlsoViolated(property)) => {
+                plain.failure(&Failure::TemporalProperty(property));
+            }
             Item::Behavior(behavior) => plain.behavior(*behavior),
             Item::Row(row) if row.in_header && !unnamed => {}
             Item::Row(row) => plain.row(&TraceRow {
@@ -184,6 +187,9 @@ impl Text<'_> {
                 println!("{}", resolved.message);
             }
             Item::Message(Message::Unresolved(unresolved)) => println!("{}", unresolved.message),
+            Item::Message(Message::AlsoViolated(property)) => {
+                tlc::PLAIN.failure(&Failure::TemporalProperty(property));
+            }
             Item::Check(check) => brief_check(check),
             Item::Summary(stats) => self.totals(resolved, stats),
             Item::InitDone(_)

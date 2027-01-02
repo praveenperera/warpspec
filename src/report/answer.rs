@@ -121,6 +121,14 @@ impl Answer {
         }
     }
 
+    /// The temporal property TLC reports as violated after the failure that stopped the search
+    pub(super) fn also_violated(&self) -> Option<&str> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => r.report.messages.also_violated.as_deref(),
+        }
+    }
+
     /// Everything the check printed
     pub(super) fn prints(&self) -> &PrintLog {
         match self {

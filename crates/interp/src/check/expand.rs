@@ -716,8 +716,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             // equal values can expose different representations through DOMAIN and ToString
             let kept = &self.nodes[to as usize].state;
-            let reached = match (&went, g.view) {
-                // the graph of views reads the state its step reached, this one
+            let reached = match (&went, g.merges()) {
+                // a graph whose nodes merge reads the state its step reached, this one
                 (Went::Kept(_), true) => Some(kept.clone()),
                 (Went::Seen(_), true) => Some(kept_state(&eff_list(), self.m.budget())?),
                 (Went::Seen(_), false) => {

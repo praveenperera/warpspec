@@ -9,7 +9,7 @@ use warpspec_sema::startup::UnderSymmetry;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
 use crate::finalize::LassoStates;
-use crate::live::{self, Recorder};
+use crate::live::{self, Nodes, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::par;
@@ -224,18 +224,18 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     } = started;
     m.scope_predicate_closures(&props);
     use warpspec_abi::check_order::TemporalGraph;
-    let (live, unreduced) = match plan {
-        None => (None, None),
+    let live = match plan {
+        None => None,
         Some(p) => {
-            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
+            let view = prog.plan.view.is_some();
+            let nodes = match TemporalGraph::select(!perms.is_empty(), view)
                 .map_err(|why| Stop::Unsupported(why.into()))?
             {
-                TemporalGraph::Direct => (
-                    Some(Recorder::new(p, prog.plan.view.is_some(), &exec)),
-                    None,
-                ),
-                TemporalGraph::FullStates => (None, Some(p)),
-            }
+                TemporalGraph::Direct if view => Nodes::Views,
+                TemporalGraph::Direct => Nodes::States,
+                TemporalGraph::FullStates => Nodes::Orbits,
+            };
+            Some(Recorder::new(p, nodes, &exec))
         }
     };
     let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
@@ -264,7 +264,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         past_slots: false,
         since_measured: 0,
         live,
-        unrecorded: unreduced.map(|p| Unrecorded::Symmetry(Box::new(p))),
+        unrecorded: None,
         exec: exec.clone(),
         checks: Checks::All,
         graph,
@@ -330,7 +330,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             .insert(action.name.clone(), Some(action.loc.location()));
     }
     if m.search.queue.get() == crate::eval::Queue::Finished
-        && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry(_))))
+        && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry { .. })))
     {
         return Err(Stop::Unsupported(
             "liveness on a graph stopped by TLCSet before the next dequeue".into(),
@@ -351,7 +351,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
                 initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
             },
         });
-    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live) {
+    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
+        && !g.orbits()
+    {
         let rp = ViewReplay::new(&s);
         if let Some(found) =
             live::check(m, g, Some(&rp), live::Recovery::Rerun(&s.exec)).map_err(stop)?
@@ -371,8 +373,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     }
     E::finish(&s, &verdict).map_err(stop)?;
     let unreduced = match s.unrecorded.take() {
-        Some(Unrecorded::Symmetry(plan)) => Some(*plan),
-        Some(Unrecorded::Claimed(_)) | None => None,
+        Some(Unrecorded::Symmetry { plan, .. }) => Some(*plan),
+        Some(Unrecorded::Claimed(_)) => None,
+        None => s.live.take().filter(Recorder::orbits).map(|g| g.plan),
     };
     let stats = std::mem::take(&mut s.stats);
     drop(s);

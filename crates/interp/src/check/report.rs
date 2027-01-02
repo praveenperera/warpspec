@@ -155,6 +155,9 @@ pub struct CheckMessages {
     pub initial_action: Option<InitialAction>,
     /// The exception caught while replaying the failing action or successor check
     pub evaluation: Option<Box<EvaluationDiagnostic>>,
+    /// The temporal property TLC reports as violated after the failure that stopped the
+    /// search, a second error its liveness step on the same state met
+    pub also_violated: Option<String>,
     /// The selected liveness solution requires a warning on a stuttering loop
     pub warn_stuttering: bool,
     /// TLC's samples from expanded parents, absent for runners without this measurement

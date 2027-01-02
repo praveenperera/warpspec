@@ -170,7 +170,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let temporal = match (&self.live, &self.unrecorded) {
             (Some(recorder), _) => TemporalRoots::Plan(&recorder.plan),
-            (None, Some(Unrecorded::Symmetry(plan) | Unrecorded::Claimed(plan))) => {
+            (None, Some(Unrecorded::Symmetry { plan, .. } | Unrecorded::Claimed(plan))) => {
                 TemporalRoots::Plan(plan)
             }
             (None, None) => TemporalRoots::Unread,

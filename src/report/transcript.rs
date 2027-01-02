@@ -121,6 +121,8 @@ pub(crate) enum Message<'a> {
     Unrecovered(Interruption<'a>),
     /// A POSTCONDITION that could not be called
     Unresolved(&'a Unresolved),
+    /// The temporal property TLC reports as violated after the failure that stopped the search
+    AlsoViolated(&'a str),
     Walked(Walked<'a>),
     Completed,
     /// Where the spec raised the error
@@ -663,6 +665,9 @@ impl<'a> Builder<'a> {
             }
         }
         self.phase(PrintPhase::Liveness)?;
+        if let Some(property) = &messages.also_violated {
+            self.message(Message::AlsoViolated(property));
+        }
         if let Some(unresolved) = resolved.unresolved() {
             self.message(Message::Unresolved(unresolved));
         }

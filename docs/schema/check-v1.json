@@ -66,6 +66,10 @@
       "enum": ["assert", "error", "module", "undefined", "unknown", "too_many_next_states", "null_successor", "recovered_null"],
       "description": "What TLC encountered rebuilding the final trace step, omitted on success"
     },
+    "also_violated": {
+      "type": "string",
+      "description": "A temporal PROPERTY that the states up to the failure already violate, which TLC reports after the failure that stopped the search and which keeps its exit code; omitted where there is none"
+    },
     "lasso_trace": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/lasso_trace" }],
       "description": "A liveness counterexample: a stem, a cycle, and the step that closes it"
@@ -356,6 +360,7 @@
         "cache": { "type": "null" },
         "runner": { "type": "null" },
         "trace_rebuild": false,
+        "also_violated": false,
         "failures_before_stop": false,
         "error_before_stop": false,
         "speculative": false,

@@ -619,21 +619,31 @@ fn each_context(
     Ok(ControlFlow::Continue(()))
 }
 
-/// Whether the walk of Init ends with an error before it generates a state
-pub(super) fn init_only_fails(
+/// What the walk of Init meets first, past its effects
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitStart {
+    /// It ends with neither a state nor an error
+    Nothing,
+    /// A state, which a CONSTRAINT may prune
+    State,
+    /// An error
+    Error,
+}
+
+pub(super) fn init_start(
     init: &Action,
     control: Polling<'_>,
-) -> Result<bool, ControlledError> {
+) -> Result<InitStart, ControlledError> {
     let mut first = None;
     init_events(init, control, |event| {
         match event {
             InitEvent::Effect(_) => {}
-            InitEvent::Generated { .. } => first = first.or(Some(false)),
-            InitEvent::Raise(_) => first = first.or(Some(true)),
+            InitEvent::Generated { .. } => first = first.or(Some(InitStart::State)),
+            InitEvent::Raise(_) => first = first.or(Some(InitStart::Error)),
         }
         Ok(())
     })?;
-    Ok(first == Some(true))
+    Ok(first.unwrap_or(InitStart::Nothing))
 }
 
 /// The value every generated initial state gives each of `vars`, none where two differ

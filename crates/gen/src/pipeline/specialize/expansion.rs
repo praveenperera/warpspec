@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::super::control::{ControlledError, Polling};
-use super::super::core_ir::{Action, CoreParts, needs_runtime};
+use super::super::core_ir::{Action, CoreParts, InitStart, init_start, needs_runtime};
 use super::super::schema::Layout;
 use super::super::types::{DeclineReason, LowerError};
 use super::outcome::Halt;
@@ -102,7 +102,8 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     .map_err(ControlledError::unbounded)
 }
 
-/// Init under `layout`, unless no state gives a variable a value
+/// Init under `layout`. Where no state gives a variable a value, a CPU search still runs an Init
+/// that ends without a state or an error
 fn initialize<'a>(
     layout: &'a Layout<'_, '_>,
     expansion: &mut InitExpansion,
@@ -113,13 +114,19 @@ fn initialize<'a>(
     let Some(no_state) = layout.no_state() else {
         return made;
     };
-    Err(match made {
-        Ok((_, init)) if super::super::core_ir::init_only_fails(&init, control)? => {
-            DeclineReason::InitialEvaluation.into()
+    let (mut s, init) = match made {
+        Ok(made) => made,
+        Err(e @ ControlledError::Halted(_)) => return Err(e),
+        Err(ControlledError::Lower(_)) => return Err(no_state.into()),
+    };
+    match init_start(&init, control)? {
+        InitStart::Error => Err(DeclineReason::InitialEvaluation.into()),
+        InitStart::Nothing if !layout.input().request.target().is_gpu() => {
+            s.reaches_states = false;
+            Ok((s, init))
         }
-        Err(e @ ControlledError::Halted(_)) => e,
-        Ok(_) | Err(ControlledError::Lower(_)) => no_state.into(),
-    })
+        InitStart::Nothing | InitStart::State => Err(no_state.into()),
+    }
 }
 
 fn expand_init<'a>(
@@ -188,7 +195,7 @@ fn specialize_search<'i, 's>(
     s.unrolled = 0;
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
-    let can_expand = input.plan.view.is_none() || plan.view.is_some();
+    let can_expand = s.reaches_states && (input.plan.view.is_none() || plan.view.is_some());
     s.fold_spent = 0;
     let next = s.next(search, can_expand)?;
     s.fold_spent = 0;

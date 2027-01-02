@@ -201,13 +201,16 @@ fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
             decline(init),
             "the specification states no initial predicate"
         );
-        let init = evidence(&EMPTY_INIT, target);
+    }
+    let pkg = package(&EMPTY_INIT, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    assert_eq!(meta(&pkg).init_emission(), Ok(InitEmission::Empty));
+    assert_eq!(fingerprints(&pkg), [0u64; 0]);
+    for c in [
+        evidence(&EMPTY_INIT, CompileTarget::Gpu).map(drop),
+        package(&EMPTY_INIT, CompileTarget::Gpu).map(drop),
+    ] {
         assert_eq!(
-            decline(init),
-            "no state the search generates gives variable x a value"
-        );
-        assert_eq!(
-            decline(package(&EMPTY_INIT, target)),
+            decline(c),
             "no state the search generates gives variable x a value"
         );
     }

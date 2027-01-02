@@ -744,14 +744,12 @@ fn a_recursive_specification_or_property_is_refused_without_overflow() {
 
 #[test]
 fn a_boxed_property_is_an_invariant_only_one_box_deep() {
-    // TLC prints both a deadlock and a temporal counterexample (exit 11).
-    // the report cannot carry two traces, but without the deadlock it gives the second
-    assert_eq!(
-        run("BoxBox").unwrap_err(),
-        Stop::Unsupported(
-            "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error".into()
-        )
-    );
+    // TLC reports the deadlock, then the temporal violation, and keeps the deadlock's exit 11
+    let r = run("BoxBox").expect("BoxBox");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!(r.messages.also_violated.as_deref(), Some("Prop"));
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 2));
+    assert_eq!(trace_xs(&r), vec![json!(0), json!(1)]);
     let opts = Options {
         no_deadlock: true,
         ..Options::default()

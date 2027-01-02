@@ -134,11 +134,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             for index in 0..actions.len() {
                 let mut states = Vec::new();
                 let mut collect = |vars: &[Option<Value>], act: &crate::action::Act| {
-                    if self.prog.dfid.is_some() {
-                        Batch::check_size(states.len(), self.prog.max_set_size)?;
-                    } else if states.len() as u64 >= self.prog.max_set_size {
-                        return Err(recovery("a diagnostic action larger than TLC's StateVec"));
-                    }
+                    Batch::check_size(states.len(), self.prog.max_set_size)?;
                     if states.len() == states.capacity() {
                         let growth = states.len().max(4);
                         m.limits

@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::frontier::Discovered;
 use super::lineage::Lineage;
+use super::orbits::{raises, scratch};
 use super::pool::Pool;
 use super::span::{Checks, Counts, End, Settled};
 use super::visited::{Entered, Entry, IndexStop, Visited};
@@ -24,7 +25,7 @@ pub(super) struct Direct<P: Spec> {
 
 impl<P: Spec> Direct<P> {
     pub(super) fn new() -> Self {
-        let bits = vec![0; P::meta().live.step_atoms.div_ceil(64).max(1)];
+        let bits = scratch::<P>();
         Self { parents: Vec::new(), row: Vec::new(), entries: Vec::new(), bits }
     }
 
@@ -55,6 +56,7 @@ impl<P: Spec> Direct<P> {
                     }
                     self.row.clear();
                     self.entries.clear();
+                    let raised = checks.orbits && raises::<P>(parent, parent, &mut self.bits);
                     let mut sink = Sink::<P> {
                         visited,
                         parent,
@@ -64,7 +66,7 @@ impl<P: Spec> Direct<P> {
                         checks,
                         generated: 0,
                         kept: 0,
-                        suspect: false,
+                        suspect: raised,
                         no_room: false,
                     };
                     let n = P::successors(parent, false, &mut sink);
@@ -146,6 +148,9 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
             Entered::NoRoom => self.no_room = true,
         }
         if self.checks.actions && eval_action_props::<P>(self.parent, s, self.bits).is_some() {
+            self.suspect = true;
+        }
+        if self.checks.orbits && raises::<P>(self.parent, s, self.bits) {
             self.suspect = true;
         }
     }

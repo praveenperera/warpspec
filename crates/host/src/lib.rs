@@ -45,7 +45,7 @@ mod simulate;
 pub mod model_abi;
 mod spill;
 mod storage;
-pub use storage::{BucketCount, Storage, Table as StorageTable, default_ram};
+pub use storage::{BucketCount, GraphReader, Storage, Table as StorageTable, default_ram};
 pub mod trace;
 
 pub use color_eyre::eyre::Result as ModelResult;

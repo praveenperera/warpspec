@@ -238,6 +238,16 @@ struct StandardScope {
     /// operators in Java, past a replacement of a standard operator their definitions read,
     /// where the interpreter may evaluate the definition
     library: HashSet<String>,
+    /// The module and name of each operator a local copy of a library module defines beside its
+    /// built-in text, which is the spec's own
+    own: HashSet<(String, String)>,
+}
+
+impl StandardScope {
+    /// Whether the definition `name` of `module` is a library module's
+    fn is_library(&self, module: &str, name: &str) -> bool {
+        self.library.contains(module) && !self.own.iter().any(|(m, own)| m == module && own == name)
+    }
 }
 
 impl<'a> Loader<'a> {
@@ -512,7 +522,8 @@ impl<'a> Loader<'a> {
     /// Whether definition `id` was written in a standard or library module warpspec bundles,
     /// some of whose operators TLC computes in Java rather than by their definitions
     fn library_def(&self, id: OpId) -> bool {
-        self.standard.library.contains(&self.origins[id.index()].0)
+        let (module, name) = &self.origins[id.index()];
+        self.standard.is_library(module, name)
     }
 
     /// Whether TLC computes definition `id` in Java, so its lookup of the name finds a method
@@ -786,6 +797,7 @@ mod tests {
             &HashSet::new(),
             StandardScope {
                 library: HashSet::new(),
+                own: HashSet::new(),
             },
             Interner::default(),
             crate::IntegerPolicy::Math,
@@ -846,6 +858,7 @@ mod tests {
             &HashSet::new(),
             StandardScope {
                 library: HashSet::from(["PJ".to_string()]),
+                own: HashSet::new(),
             },
             Interner::default(),
             crate::IntegerPolicy::Math,

@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -1550,8 +1550,7 @@ pub struct ExpansionExit {
 }
 
 /// The liveness step TLC still makes after a failure stopped an expansion, which decides
-/// whether it recovers the failure's call stack. A finite counterexample there would be a
-/// second error, so no claim carries one
+/// whether it recovers the failure's call stack and reports a second error
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     deny_unknown_fields,
@@ -1564,6 +1563,15 @@ pub enum StoppedStep {
     Passed,
     /// A temporal predicate raised
     Raised(RaisedStep),
+    /// The step met a finite counterexample
+    Violated {
+        /// Temporal predicate
+        #[serde(deserialize_with = "object")]
+        property: Check,
+        /// Finite counterexample
+        #[serde(deserialize_with = "object")]
+        path: Path,
+    },
 }
 
 /// Where a temporal predicate raised in the liveness step on an expanded parent
