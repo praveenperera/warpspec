@@ -1266,15 +1266,6 @@ Inv == x # 1
         .unwrap();
         for backend in ["auto", "jit", "rustc"] {
             let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", backend], 2);
-            if exit == 255 && backend != "auto" {
-                assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-                for key in ["stats", "violation", "trace"] {
-                    assert!(v[key].is_null(), "{v}");
-                }
-                continue;
-            }
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
             assert_eq!(v["stats"]["generated"], generated, "{v}");
             assert_eq!(v["stats"]["distinct"], 1, "{v}");
@@ -1463,9 +1454,9 @@ fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
 }
 
 /// An invariant's error is placed by the next iteration's replay of the parent, which counts
-/// the parent's successors again. A CONSTRAINT's error hides what else its action generates
-/// from a compiled walk, so a forced engine stops with no answer and the default runs the
-/// interpreter. TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`
+/// the parent's successors again. A CONSTRAINT's error ends the action in a compiled walk, so
+/// replaying the claim counts what else the action generates.
+/// TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`
 #[test]
 fn dfid_places_a_raised_check_alike_on_every_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -1516,13 +1507,6 @@ fn dfid_places_a_raised_check_alike_on_every_engine() {
                     bound,
                 );
                 let at = format!("{name} --dfid {bound} on {engine}: {v}");
-                if !constraint.is_empty() && matches!(engine, "jit" | "rustc") {
-                    assert_eq!(out.status.code(), Some(1), "{at}");
-                    assert_eq!(v["result"], "stopped", "{at}");
-                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                    assert!(v["trace"].is_null() && v["stats"].is_null(), "{at}");
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(exit), "{at}");
                 assert_eq!(v["stats"]["generated"], generated, "{at}");
                 assert_eq!(v["stats"]["distinct"], distinct, "{at}");

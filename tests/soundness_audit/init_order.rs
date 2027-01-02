@@ -14,7 +14,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND};
+use crate::evaluation_order::assert_declined;
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{
     AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
 };
@@ -97,7 +98,7 @@ fn an_initial_invariant_error_stops_init_prints() {
             .prints(&[r#"<<"init", 0>>"#, r#"<<"init", 1>>"#])
             .assert(b, code, &v);
         assert!(v["trace"].is_null(), "{b}: {v}");
-        assert_eq!(v["stopped_bfs"]["queue"], 2, "{b}: {v}");
+        assert_eq!(crate::harness::closing(&v)["queue"], 2, "{b}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
         assert_eq!(v["error"]["invariant"], "Bad", "{b}: {v}");
     }
@@ -878,8 +879,17 @@ B == x # 3
         assert_eq!(totals["distinct"], 3, "{v}");
         assert_eq!(totals["queue"], 1, "{v}");
 
-        // fixed --slots 2 stops on capacity instead of printing "three" or reporting B (exit 12)
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
+        // with --slots 2 a compiled search checks A on x = 2 before its table takes the state. The
+        // interpreter stops there, before it prints "three" or reports B (exit 12)
+        let (code, fixed) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
+        if b != "interp" {
+            assert_eq!(code, Some(76), "fixed {b}: {fixed}");
+            for part in ["error", "trace", "prints"] {
+                assert_eq!(fixed[part], v[part], "fixed {b}: {fixed}");
+            }
+            continue;
+        }
+        let v = fixed;
         assert_eq!(code, Some(1), "fixed {b}: {v}");
         assert_eq!(v["result"], "stopped", "fixed {b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "fixed {b}: {v}");
@@ -912,6 +922,10 @@ Safe == x # 2
         // the CONSTRAINT reads x = 1 after the invariants of x = 0 wrote the register: TLC
         // 2026.11.28 (-workers 1) prunes x = 1 and passes, 1 distinct of 3 generated, 2 of
         // them initial
+        if forced(b) {
+            Decline::InitReadsCheck.assert(b, code, &v);
+            continue;
+        }
         Answer::new(0, (1, 3, 1)).assert(b, code, &v);
         assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
     }
@@ -1667,9 +1681,8 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
 /// `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and Init's second branch
 /// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
 /// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
-/// first, prints `"late-init"` on both passes and reports the Assert (exit 75). Init's print is an effect no
-/// compiled search is granted. Compact storage requires a compiled search, so it reaches
-/// the same division only in the control without the print
+/// first, prints `"late-init"` on both passes and reports the Assert (exit 75). A compiled
+/// depth-first search asked for by name takes no Init that raises
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1691,15 +1704,20 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
         let answer = Answer::new(75, (0, 0, 0))
             .prints(&["\"late-init\"", "\"late-init\""])
             .depth_first();
-        answer.assert(&format!("dfid {b}"), code, &v);
-        assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("Assert")),
-            "dfid {b}: {v}"
-        );
-        assert!(v["trace"].is_null(), "dfid {b}: {v}");
+        if forced(b) {
+            let why = crate::evaluation_order::Decline::Runner("incomplete Init batch");
+            assert_declined(&format!("dfid {b}"), code, &v, why);
+        } else {
+            answer.assert(&format!("dfid {b}"), code, &v);
+            assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Assert")),
+                "dfid {b}: {v}"
+            );
+            assert!(v["trace"].is_null(), "dfid {b}: {v}");
+        }
 
         for extra in [&[][..], &["--slots", "16"][..]] {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);

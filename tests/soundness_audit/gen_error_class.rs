@@ -173,13 +173,12 @@ impl<'a> Answer<'a> {
 
     /// The part of the report `v` that holds its counts: the final statistics of a search that
     /// ran to its end (exit 0, or 10 for a POSTCONDITION false after it) or of a `--dfid` run,
-    /// else `stopped_bfs`, the totals where a failure stopped the breadth-first search. The
-    /// runner's own record of them is no substitute
+    /// else the totals where a failure stopped the breadth-first search
     fn totals<'v>(&self, v: &'v Value) -> &'v Value {
         if self.depth_first || matches!(self.exit, 0 | 10) {
             &v["stats"]
         } else {
-            &v["stopped_bfs"]
+            crate::harness::closing(v)
         }
     }
 

@@ -1580,23 +1580,18 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "SolePrint",
             ],
         );
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(sole.status.code(), Some(1), "{}", stdout(&sole));
-            assert!(stdout(&sole).contains("requires the interpreter"));
-        } else {
-            assert_eq!(
-                sole.status.code(),
-                Some(0),
-                "{backend}: {}\n{}",
-                stdout(&sole),
-                stderr(&sole)
-            );
-            assert!(
-                stdout(&sole).contains("The number of states generated: 4\n"),
-                "{backend}: {}",
-                stdout(&sole)
-            );
-        }
+        assert_eq!(
+            sole.status.code(),
+            Some(0),
+            "{backend}: {}\n{}",
+            stdout(&sole),
+            stderr(&sole)
+        );
+        assert!(
+            stdout(&sole).contains("The number of states generated: 4\n"),
+            "{backend}: {}",
+            stdout(&sole)
+        );
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
         let mut env = vec![
             ("WARPSPEC_SIMULATE_GENERATE", "1"),

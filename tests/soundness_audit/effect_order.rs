@@ -280,7 +280,7 @@ fn each_successor_prints_in_order() {
     assert_eq!(generated.status.code(), Some(0), "{generated:?}");
     let source = std::fs::read_to_string(&model).expect("the generated model");
     assert!(source.contains("rt::pr_begin("), "{source}");
-    for artifact in [lir, dir.path().join("model.json")] {
+    for artifact in [lir, dir.path().join("model.manifest.json")] {
         assert!(artifact.try_exists().unwrap(), "{}", artifact.display());
     }
 }

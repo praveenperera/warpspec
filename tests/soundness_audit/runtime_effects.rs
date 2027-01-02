@@ -906,9 +906,9 @@ Next == x < 3 /\ TLCSet(1, x) /\ x' = x + 1
 }
 
 /// Every CPU backend gives TLC's verdict, counts, trace and prints for a search that prints or
-/// reads registers without writing one, or stops with no part of an answer
+/// reads registers without writing one
 #[test]
-fn prints_and_reads_answer_as_tlc_or_stop() {
+fn prints_and_reads_answer_as_tlc() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let xs = |v: &serde_json::Value| -> Vec<serde_json::Value> {
@@ -928,26 +928,15 @@ fn prints_and_reads_answer_as_tlc_or_stop() {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
         for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
             let (code, v) = check(&tla, &cfg, backend, &["--threads".into(), "1".into()]);
-            if matches!(backend, AUTO_COLD | "interp") {
-                assert_eq!(code, Some(12), "{name} {backend}: {v}");
-                assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
-                assert_eq!(counts(&v), (3, 3, 3), "{name} {backend}: {v}");
-                assert_eq!(xs(&v), [0, 1, 2], "{name} {backend}: {v}");
-                assert_eq!(
-                    v["prints"],
-                    serde_json::json!(prints),
-                    "{name} {backend}: {v}"
-                );
-            } else {
-                // the compiled backends do not run these effects yet
-                assert_eq!(code, Some(1), "{name} {backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
-                assert!(
-                    v["stats"].is_null() && v["trace"].is_null(),
-                    "{name} {backend}: {v}"
-                );
-                assert_eq!(v["prints"], serde_json::json!([]), "{name} {backend}: {v}");
-            }
+            assert_eq!(code, Some(12), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{name} {backend}: {v}");
+            assert_eq!(xs(&v), [0, 1, 2], "{name} {backend}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(prints),
+                "{name} {backend}: {v}"
+            );
         }
     }
 }

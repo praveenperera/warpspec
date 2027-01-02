@@ -647,7 +647,7 @@ fn the_alias_replays_the_startup_draw() {
             ]),
             "{at}"
         );
-        let stopped = &v["stopped_bfs"];
+        let stopped = crate::harness::closing(&v);
         let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
         assert_eq!(given, [Some(3); 3], "{at}");
     }

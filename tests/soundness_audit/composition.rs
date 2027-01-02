@@ -8,7 +8,6 @@
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, check_modes, write_spec};
@@ -18,8 +17,6 @@ use crate::support::{BACKENDS, arg, check_modes, write_spec};
 /// depth) and the trace's (x, y), y null where the successor left it unassigned
 struct Case {
     name: &'static str,
-    /// Why the compiled backends decline, where they do
-    decline: Option<Decline>,
     defs: &'static str,
     exit: i32,
     kind: &'static str,
@@ -32,7 +29,6 @@ const CASES: [Case; 5] = [
     // with A's x = 1 never counted
     Case {
         name: "CdotEarlyFail",
-        decline: None,
         defs: r"A == (x' = 1 /\ y' = 0) \/ (x = 0 /\ x' = 1 \div y /\ y' = 0)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B",
@@ -44,7 +40,6 @@ Next == A \cdot B",
     // A's third branch raises after the first two built their successors
     Case {
         name: "CdotLateFail",
-        decline: None,
         defs: r"A == (x' = 1 /\ y' = 0) \/ (x' = 2 /\ y' = 0) \/ (x' = 3 /\ y' = 1 \div y)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B",
@@ -56,7 +51,6 @@ Next == A \cdot B",
     // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected
     Case {
         name: "CdotPartialB",
-        decline: Some(Decline::Runner("missing unassigned successor evidence")),
         defs: r"A == x' = 1 /\ y' = 0
 B == x' = 0
 Next == A \cdot B",
@@ -68,7 +62,6 @@ Next == A \cdot B",
     // the second branch leaves y unassigned from x = 1, after the first found it
     Case {
         name: "PartialNext",
-        decline: Some(Decline::Runner("missing unassigned successor evidence")),
         defs: r"Next == (x = 0 /\ x' = 1 /\ y' = 0) \/ (x = 1 /\ x' = 2)",
         exit: 75,
         kind: "incomplete_successor",
@@ -78,7 +71,6 @@ Next == A \cdot B",
     // a false Assert in A is TLC's Assert error, in a composition too
     Case {
         name: "CdotAssert",
-        decline: None,
         defs: r#"A == (x' = 1 /\ y' = 0) \/ (x' = 2 /\ Assert(FALSE, "no") /\ y' = 0)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B"#,
@@ -167,13 +159,6 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                     let out = run(&args);
                     let v = json(&out);
                     let at = format!("{name} {b} {extra:?}: {v}");
-                    if (forces_compiled(b) || storage)
-                        && let Some(why) = c.decline
-                    {
-                        assert_declined(&at, out.status.code(), &v, why);
-                        assert!(v["compiled_bfs"].is_null(), "{at}");
-                        continue;
-                    }
                     assert_eq!(out.status.code(), Some(c.exit), "{at}");
                     assert_eq!(v["result"], "error", "{at}");
                     assert_eq!(v["error"]["kind"], c.kind, "{at}");
@@ -610,7 +595,8 @@ Walked == x < 3 /\ (A \cdot B)
 Stepped == x < 2 /\ x' = x + 1
 Test == A \cdot B
 "#;
-    let cases: [(&str, &str, (u64, u64, u64), &[&str]); 2] = [
+    type Walk<'a> = (&'a str, &'a str, (u64, u64, u64), &'a [&'a str]);
+    let cases: [Walk<'_>; 2] = [
         (
             "CdotWalkedLevels",
             "INIT Init\nNEXT Walked\nCHECK_DEADLOCK FALSE\n",

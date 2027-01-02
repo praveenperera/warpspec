@@ -50,14 +50,11 @@ fn tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression() {
             }
             if backend == "interp" {
                 assert_eq!(v["tier0"]["outcome"], "checked", "{module}: {v}");
-            } else if *module == "LetAssume" {
+            } else {
                 assert_eq!(v["cpu_backend"], "jit", "{module}: {v}");
                 if backend == AUTO_COLD {
                     assert_eq!(v["tier0"]["outcome"], "declined", "{module}: {v}");
                 }
-            } else {
-                assert_eq!(v["cpu_backend"], "interp", "{module}: {v}");
-                assert_eq!(v["tier0"]["outcome"], "fallback", "{module}: {v}");
             }
         }
         for backend in ["jit", "rustc"] {

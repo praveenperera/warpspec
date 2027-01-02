@@ -559,7 +559,7 @@ fn an_alias_shows_only_the_states_tlc_could_rebuild() {
             assert_eq!(report["violation"]["property"], "Inv", "{report}");
             assert_eq!(report["trace_rebuild"], rebuild, "{report}");
             assert_eq!(report["trace"], trace, "{rebuild} {flags:?}: {report}");
-            assert_eq!(report["stopped_bfs"]["distinct"], 2, "{report}");
+            assert_eq!(harness::closing(&report)["distinct"], 2, "{report}");
             assert_eq!(listed(&report["prints"]), case.prints(), "{report}");
         }
         let out = run(&args);

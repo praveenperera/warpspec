@@ -5,8 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{self, assert_declined_after};
-use crate::gen_error_class::{Answer, EVERY_BACKEND};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 
@@ -53,13 +52,6 @@ fn trace(v: &Value) -> Vec<Value> {
         .iter()
         .map(|s| s["vars"].clone())
         .collect()
-}
-
-/// Asserts automatic selection declined a storage mode only a compiled search has, on a model
-/// whose effects no compiled search may run
-fn assert_storage_declined(at: &str, code: Option<i32>, v: &Value) {
-    let why = evaluation_order::Decline::Generation("require a compiled CPU search");
-    assert_declined_after(at, code, v, why, &[]);
 }
 
 /// The liveness cfgs, then the same checks with the safety search alone
@@ -132,10 +124,6 @@ fn init_prints_nothing_after_a_failed_invariant() {
                 let cfg = format!("INIT Init\nNEXT Next\n{keep}INVARIANT Check\n{live}");
                 let (code, v) = check(dir.path(), "InitAfterInv", INIT_AFTER, &cfg, b, extra);
                 let at = format!("{keep:?} {live:?} {b} {extra:?}: {v}");
-                if !extra.is_empty() {
-                    assert_storage_declined(&at, code, &v);
-                    continue;
-                }
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Check", "{at}");
                 assert_eq!(prints(&v), ["100"], "{at}");
@@ -194,6 +182,10 @@ fn a_printing_action_under_enabled_is_refused() {
             let cfg = format!("INIT Init\nNEXT Next\nPROPERTY {property}\n");
             let (code, v) = check(dir.path(), "PrintInEnabled", PRINT_ENABLED, &cfg, b, &[]);
             let at = format!("{property} {b}: {v}");
+            if forced(b) {
+                Decline::EffectInCheck.assert(&at, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(13), "{at}");
             assert_eq!(v["result"], "violation", "{at}");
             assert_eq!(v["violation"]["property"], property, "{at}");
@@ -227,6 +219,10 @@ fn a_printing_state_predicate_replays_on_the_lasso() {
     for b in BACKENDS {
         let (code, v) = check(dir.path(), "SourceAtomOrder", PRINT_ATOM, cfg, b, &[]);
         let at = format!("{b}: {v}");
+        if forced(b) {
+            Decline::EffectInCheck.assert(&at, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(13), "{at}");
         assert_eq!(v["result"], "violation", "{at}");
         assert_eq!(v["violation"]["property"], "Goal", "{at}");
@@ -294,11 +290,6 @@ fn init_effects_with_a_failing_initial_tableau_atom_print_both_passes() {
                     extra,
                 );
                 let at = format!("{inv:?} {b} {extra:?}: {v}");
-                // a spill budget needs a compiled search, which grants no effects
-                if !extra.is_empty() {
-                    assert_report(&at, code, v, &Tlc::Unsupported);
-                    continue;
-                }
                 assert_eq!(code, Some(255), "{at}");
                 assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
                 assert_eq!(
@@ -306,7 +297,7 @@ fn init_effects_with_a_failing_initial_tableau_atom_print_both_passes() {
                     "{at}"
                 );
                 assert_eq!(v["violation"], violated, "{at}");
-                let stopped = &v["stopped_bfs"];
+                let stopped = crate::harness::closing(&v);
                 assert_eq!(stopped["generated"], states, "{at}");
                 assert_eq!(stopped["distinct"], states, "{at}");
                 assert_eq!(stopped["depth"], 1, "{at}");
@@ -843,6 +834,10 @@ Next == UNCHANGED x
                 b,
                 &[],
             );
+            if forced(b) && fault == "A[1] = 1" {
+                assert_report(&format!("{b} {fault}: {v}"), code, v, &Tlc::Unsupported);
+                continue;
+            }
             assert_eq!(code, Some(75), "{b} {fault}: {v}");
             assert_eq!(v["error"]["kind"], "init_evaluation");
             assert_eq!(
@@ -851,7 +846,7 @@ Next == UNCHANGED x
                 "{b} {fault}: {v}"
             );
             assert!(v["trace"].is_null());
-            assert_eq!(v["stopped_bfs"]["generated"], 0, "{v}");
+            assert_eq!(crate::harness::closing(&v)["generated"], 0, "{v}");
         }
     }
     let tla = r#"---- MODULE Register ----
@@ -875,7 +870,7 @@ Next == UNCHANGED x
         );
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(prints(&v), ["0  TRUE", "1  TRUE"], "{b}: {v}");
-        assert_eq!(v["stopped_bfs"]["generated"], 0);
+        assert_eq!(crate::harness::closing(&v)["generated"], 0);
         assert!(v["trace"].is_null());
     }
 }

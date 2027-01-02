@@ -13,7 +13,6 @@ use serde_json::Value;
 
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, json, run};
-use crate::startup_checks::assert_unsupported;
 use crate::support::{BACKENDS, arg, tlc, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, one
@@ -41,8 +40,8 @@ fn assert_witness_error_in_init(at: &str, code: Option<i32>, v: &Value, message:
     assert_eq!(v["result"], "error", "{at}: {v}");
     assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
     assert_eq!(v["error"]["message"], message, "{at}: {v}");
-    assert_eq!(v["stopped_bfs"]["generated"], 1, "{at}: {v}");
-    assert_eq!(v["stopped_bfs"]["distinct"], 0, "{at}: {v}");
+    assert_eq!(crate::harness::closing(v)["generated"], 1, "{at}: {v}");
+    assert_eq!(crate::harness::closing(v)["distinct"], 0, "{at}: {v}");
     assert!(v["violation"].is_null(), "{at}: {v}");
     assert!(v["trace"].is_null(), "{at}: {v}");
 }
@@ -140,7 +139,7 @@ fn assert_witness_error_on_x1(at: &str, code: Option<i32>, v: &Value, text: &str
     assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
     assert_eq!(v["error"]["message"], assert_message(text), "{at}: {v}");
     assert!(v["violation"].is_null(), "{at}: {v}");
-    let totals = &v["stopped_bfs"];
+    let totals = crate::harness::closing(v);
     assert_eq!(
         (&totals["generated"], &totals["distinct"]),
         (&2.into(), &1.into()),
@@ -354,8 +353,7 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
 
 /// TLC (2026.11.28): `-workers 2 -simulate num=1` walks one behavior on each worker and
 /// reports 2 traces, so Init is x = 2 and fails Inv, exit 12; `warpspec check` walking 2
-/// behaviors on 2 threads is that run. A compiled walk asked for by name leaves a TLCGet to
-/// the interpreter
+/// behaviors on 2 threads is that run
 const SIM_WORKERS: &str = "---- MODULE SimWorkers ----
 EXTENDS TLC
 VARIABLE x
@@ -365,7 +363,7 @@ Inv == x = 1
 ====
 ";
 
-/// Why a compiled walk asked for by name leaves TLC's runtime and its `-seed` draws alone
+/// Why a compiled walk asked for by name leaves TLC's `-seed` draws alone
 const WALK_LEFT_TO_INTERPRETER: &str =
     "this walk requires the interpreter for random or host values, properties or seeded draws";
 
@@ -398,10 +396,6 @@ fn a_simulation_reports_its_traces_times_the_workers() {
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_unsupported(out.status.code(), &v, WALK_LEFT_TO_INTERPRETER, &[]);
-            continue;
-        }
         assert_eq!(out.status.code(), Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 2, "{b}: {v}");
@@ -735,8 +729,7 @@ fn constant_possible_refusal_preserves_startup_prints() {
 }
 
 /// TLC (2026.11.28): `-dfid` classifies a CONSTRAINT `Assert(FALSE, ...)` as an unexpected
-/// exception (exit 255) with trace `x = 0, 1` and 1 distinct state, not a Next exit 14. A
-/// compiled search asked for by name has no ordered step for it and gives no answer
+/// exception (exit 255) with trace `x = 0, 1` and 1 distinct state, not a Next exit 14
 #[test]
 fn dfid_constraint_fault_exits_255_and_names_constraint() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -753,24 +746,6 @@ fn dfid_constraint_fault_exits_255_and_names_constraint() {
     .unwrap();
     for b in EVERY_BACKEND {
         let (code, text) = crate::support::tlc(d, b, &["-dfid", "4", "DfidError"]);
-        if forced(b) {
-            assert_eq!(code, Some(1), "{b}: {text}");
-            assert!(
-                text.contains("incomplete depth-first action vector"),
-                "{b}: {text}"
-            );
-            for answer in ["TLC threw", "constraint fault", "State 1:", "states found"] {
-                assert!(!text.contains(answer), "{b} {answer}: {text}");
-            }
-            let (spec, conf) = (d.join("DfidError.tla"), d.join("DfidError.cfg"));
-            let (code, v) = crate::support::check(&spec, &conf, b, &["--dfid".into(), "4".into()]);
-            // the runner names itself
-            let runner = if b == "rustc" { "rustc" } else { "JIT" };
-            let stop = format!("the {runner} runner stopped: incomplete depth-first action vector");
-            assert_unsupported(code, &v, &stop, &[]);
-            assert_eq!(v["error"]["kind"], "runner", "{b}: {v}");
-            continue;
-        }
         assert_eq!(code, Some(255), "{b}: {text}");
         // the source range is the CONSTRAINT's
         for part in [
