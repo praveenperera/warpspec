@@ -1797,3 +1797,98 @@ Next == \E i \in DOMAIN d : d' = i"#,
         want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"d":"0"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// Whether a record of a form the run decides is in a record set. TLC tests no field of a record with\nmore or fewer, and stops at the first name or field that differs
+    varying_records_in_record_sets, agrees;
+    with_more_fields => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [k |-> "a", to |-> 1, n |-> 1, h |-> 1]
+V(h) == CASE n = 0 -> [k |-> "a", to |-> 1, n |-> 1, h |-> h] [] n = 1 -> [k |-> "b", to |-> 1, h |-> h]
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == s \in [k : {"b"}, to : {1}, h : {<<0>>, <<1>>}] \/ s.k = "a""#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (5, 5, 3), &[r#"{"n":"0","s":"[n |-> 1, k |-> \"a\", to |-> 1, h |-> 1]"}"#, r#"{"n":"1","s":"[n |-> 1, k |-> \"a\", to |-> 1, h |-> <<0>>]"}"#, r#"{"n":"2","s":"[k |-> \"b\", to |-> 1, h |-> 1]"}"#]),
+    },
+    never_in => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [k |-> "a", to |-> 1, n |-> 1, h |-> 1]
+V(h) == CASE n = 0 -> [k |-> "a", to |-> 1, n |-> 1, h |-> h] [] n = 1 -> [k |-> "b", to |-> 1, h |-> h]
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == s.k = "a" => s \notin [k : {"b"}, to : {1}, h : {<<0>>, <<1>>}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    of_the_same_count => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [a |-> 1, b |-> 1]
+V(h) == CASE n = 0 -> [a |-> 1, b |-> h] [] n = 1 -> [a |-> 1, c |-> h]
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == s \in [a : {1}, b : {0, 1}] \/ s.a = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 2, 2), &[r#"{"n":"0","s":"[a |-> 1, b |-> 1]"}"#, r#"{"n":"1","s":"[a |-> 1, b |-> <<0>>]"}"#]),
+    },
+    after_a_field_that_differs => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [a |-> 1, b |-> 1]
+V(h) == CASE n = 0 -> [a |-> 1, b |-> h] [] n = 1 -> [a |-> 1, c |-> h]
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == s \in [a : {2}, b : {0, 1}] \/ s.a = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    with_fewer_fields => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [h |-> 1, k |-> "a"]
+V(h) == CASE n = 0 -> [h |-> h, k |-> "a"] [] n = 1 -> [h |-> h, m |-> 2, k |-> 1]
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == (n = 2 /\ s \in [h : {<<0>>}, k : {"a"}]) \/ "h" \in DOMAIN s"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    a_sequence => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [h |-> 1, k |-> "a"]
+V(h) == CASE n = 0 -> [h |-> h, k |-> "a"] [] n = 1 -> <<h, 2>>
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == 1 \in DOMAIN s \/ s \notin [m : {<<0>>, <<7>>}, k : {"a"}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"s":"[h |-> 1, k |-> \"a\"]","n":"0"}"#]),
+    },
+    before_the_name_that_differs => Case {
+        body: r#"VARIABLES s, n
+Init == n = 0 /\ s = [a |-> 1, b |-> 1]
+V(h) == CASE n = 0 -> [a |-> 1, b |-> h] [] n = 1 -> [a |-> 1, c |-> h]
+Next == n < 2 /\ n' = n + 1 /\ (s' = V(<<n>>) \/ s' = V(n))
+Inv == n = 0 \/ s \in [a : {1}, d : {<<1>>}] \/ s.a = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// The same where a set of such records is built a step at a time
+    varying_records_in_a_union, agrees;
+    included => Case {
+        body: r#"VARIABLES hist, sent, on
+Nodes == {1, 2}
+Init == hist = << >> /\ sent = {} /\ on = FALSE
+Next == \/ \E x \in Nodes : Len(hist) = 0 /\ hist' = Append(hist, x) /\ UNCHANGED <<sent, on>>
+        \/ on' = ~on /\ UNCHANGED <<hist, sent>>
+        \/ sent' = sent \cup ({[k |-> "a", to |-> b, n |-> n, h |-> hist[n]] : b \in Nodes, n \in 1..Len(hist)} \cup (IF on THEN {[k |-> "b", to |-> b, h |-> hist] : b \in Nodes} ELSE {})) /\ UNCHANGED <<hist, on>>
+Inv == sent \subseteq [k : {"a"}, to : Nodes, n : 1..1, h : 1..2] \cup [k : {"b"}, to : Nodes, h : {<<>>, <<1>>, <<2>>}]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((28, 65, 7)),
+    },
+    each_member => Case {
+        body: r#"VARIABLES hist, sent, on
+Nodes == {1, 2}
+Init == hist = << >> /\ sent = {} /\ on = FALSE
+Next == \/ \E x \in Nodes : Len(hist) = 0 /\ hist' = Append(hist, x) /\ UNCHANGED <<sent, on>>
+        \/ on' = ~on /\ UNCHANGED <<hist, sent>>
+        \/ sent' = sent \cup ({[k |-> "a", to |-> b, n |-> n, h |-> hist[n]] : b \in Nodes, n \in 1..Len(hist)} \cup (IF on THEN {[k |-> "b", to |-> b, h |-> hist] : b \in Nodes} ELSE {})) /\ UNCHANGED <<hist, on>>
+Inv == \A r \in sent : r \in [k : {"b"}, to : Nodes, h : {<<>>, <<1>>, <<2>>}] \/ r.n = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((28, 65, 7)),
+    },
+}

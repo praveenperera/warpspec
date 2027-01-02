@@ -232,9 +232,10 @@ impl<'a> Spec<'a> {
         Ok(keys)
     }
 
-    /// Whether the value `x` held whole is in the record set `product`. TLC walks the fields in
-    /// order until the names part, so a record of other names fails no test of a field both
-    /// have, whose errors stop the run
+    /// Whether the value `x` held whole is in the record set `product`. TLC tests no field of a
+    /// record with more or fewer, and walks those of another in order until the names part. A
+    /// name both lack may part them sooner than is known here, so the error of a field before
+    /// the first one missing stops the run
     pub(super) fn whole_record(
         &mut self,
         x: &CoreVal,
@@ -278,14 +279,20 @@ impl<'a> Spec<'a> {
                 Ok(acc)
             },
             |s| {
+                let count = s.on_arena_or_trap(ArenaOp::SetSize, [have.clone()], id)?;
+                let want = s.int(fields.len())?;
+                let alike = s.eq(count, want, id)?;
                 s.raising(s.raising.entry(), |s| {
+                    let mut acc = alike;
                     for (key, (_, want)) in keys.iter().zip(&fields) {
                         let key = CoreVal::Static(key.clone());
                         let pair = [key.clone(), have.clone()];
-                        let held = s.on_arena(ArenaOp::In, pair, id)?;
-                        s.short(true, held, |s| {
-                            let v = s.apply(x.clone(), key, id)?;
-                            s.member(v, want, FuncKind::Unknown, st, id)
+                        acc = s.short(true, acc, |s| {
+                            let held = s.on_arena(ArenaOp::In, pair, id)?;
+                            s.short(true, held, |s| {
+                                let v = s.apply(x.clone(), key, id)?;
+                                s.member(v, want, FuncKind::Unknown, st, id)
+                            })
                         })?;
                     }
                     Ok(s.bool(false))
