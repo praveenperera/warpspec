@@ -129,22 +129,66 @@ pub(super) struct Scan<'a, 'r> {
     hidden: HashSet<(ExprId, u32)>,
     /// Bodies of definitions no alias follows
     bodies: Vec<(&'a Expr, Scope<'a>)>,
-    /// Variables passed by name, whose assignments the scan cannot all see
+    /// Variables whose assignments the scan cannot all see
     escaped: Vec<bool>,
-    /// Variables passed by name to be read, unless a parameter is primed
-    named: Vec<VarId>,
-    /// Whether an action assigns through a primed parameter, whose argument the scan does not
-    /// follow
-    indirect: bool,
+    /// Variables passed by name, and how the argument names each
+    named: Vec<(VarId, Naming)>,
+    /// Assignments to a parameter whose arguments the scan does not all follow, so that any
+    /// variable passed by such a name may be the one assigned
+    unfollowed: HashSet<Naming>,
     changed: Vec<bool>,
     seen: Vec<bool>,
 }
 
+/// An assignment to a parameter, which assigns each variable passed to it
 struct FormalWrite<'a> {
     parameter: (ExprId, u32),
+    /// How the argument has to name a variable for this to assign it
+    naming: Naming,
     given: Given,
     value: &'a Expr,
     scope: Scope<'a>,
+}
+
+/// How an argument names a variable
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Naming {
+    Plain,
+    Primed,
+}
+
+impl Naming {
+    /// What an assignment has to name on its left to assign a variable
+    fn of(assignment: Assignment) -> Self {
+        match assignment {
+            Assignment::Init => Self::Plain,
+            Assignment::Next { .. } => Self::Primed,
+        }
+    }
+
+    /// An assignment that assigns a variable named so
+    fn assignment(self) -> Assignment {
+        match self {
+            Self::Plain => Assignment::Init,
+            Self::Primed => Assignment::Next { slots: 0 },
+        }
+    }
+}
+
+/// The parameter that `e` names, and how its argument has to name a variable for `e` to name
+/// it as `naming`
+fn formal<'a>(e: &'a Expr, naming: Naming, scope: &Scope<'a>) -> Option<((ExprId, u32), Naming)> {
+    let (slot, naming) = match (&e.kind, naming) {
+        (ExprKind::Local(slot), _) => (*slot, naming),
+        (ExprKind::Prime(x), Naming::Primed) if let ExprKind::Local(slot) = x.kind => {
+            (slot, Naming::Plain)
+        }
+        _ => return None,
+    };
+    match scope.origin(slot) {
+        Origin::Parameter(body, index) => Some(((body, index), naming)),
+        _ => None,
+    }
 }
 
 /// What the assignments of the search say of each variable
@@ -165,11 +209,12 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
         bodies: Vec::new(),
         escaped: vec![false; vars],
         named: Vec::new(),
-        indirect: false,
+        unfollowed: HashSet::new(),
         changed: vec![false; vars],
         seen: vec![false; input.program.ops.len()],
     };
     scan.visit(search.init, &Scope::global());
+    scan.resolve_writes();
     let init_site_counts: Vec<usize> = {
         let mut counts = vec![0usize; vars];
         for (v, ..) in &scan.sites {
@@ -187,9 +232,6 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
         scan.visit(a.root.expr, &scope);
     }
     scan.resolve_writes();
-    if scan.indirect {
-        (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
-    }
     let forms = scan.settle();
     let holds: Vec<bool> = (scan.changed.iter().zip(&scan.escaped))
         .map(|(changed, escaped)| !changed && !escaped)
@@ -318,12 +360,12 @@ impl<'a> Scan<'a, '_> {
         let v = match scan_target(self.input, lhs, self.assignment, scope) {
             AliasTarget::Variable(v) => v,
             AliasTarget::Argument
-                if let ExprKind::Prime(arg) = &lhs.kind
-                    && let ExprKind::Local(slot) = arg.kind
-                    && let Origin::Parameter(body, index) = scope.origin(slot) =>
+                if let Some((parameter, naming)) =
+                    formal(lhs, Naming::of(self.assignment), scope) =>
             {
                 self.writes.push(FormalWrite {
-                    parameter: (body, index),
+                    parameter,
+                    naming,
                     given,
                     value: x,
                     scope: scope.clone(),
@@ -331,7 +373,7 @@ impl<'a> Scan<'a, '_> {
                 return;
             }
             AliasTarget::Argument | AliasTarget::Unresolved(_) => {
-                self.indirect = true;
+                self.unfollowed.extend([Naming::Plain, Naming::Primed]);
                 return;
             }
             AliasTarget::Apart(..) | AliasTarget::NotAVariable => return,
@@ -343,28 +385,44 @@ impl<'a> Scan<'a, '_> {
         self.sites.push((v, given, x, scope.clone()));
     }
 
-    /// A primed formal assigns each variable passed to that parameter. Keep the
-    /// right-hand side in the callee's scope, where facts hold for every caller.
+    /// A parameter assigned here assigns each variable passed to it, through any parameters in
+    /// between. Keep the right-hand side in the callee's scope, where facts hold for every caller
     fn resolve_writes(&mut self) {
-        for write in self.writes.drain(..) {
-            let mut found = false;
-            for (_, arg, scope) in self.passed.iter().filter(|(p, ..)| *p == write.parameter) {
-                let AliasTarget::Variable(v) =
-                    scan_target(self.input, arg, Assignment::Init, scope)
-                else {
-                    self.indirect = true;
-                    return;
-                };
-                found = true;
-                self.changed[v.index()] = true;
-                self.sites
-                    .push((v, write.given, write.value, write.scope.clone()));
-            }
-            if !found || self.hidden.contains(&write.parameter) {
-                self.indirect = true;
-                return;
+        for write in std::mem::take(&mut self.writes) {
+            let mut reached = vec![(write.parameter, write.naming)];
+            let mut at = 0;
+            while let Some(&(parameter, naming)) = reached.get(at) {
+                at += 1;
+                let mut passed = false;
+                for (_, arg, scope) in self.passed.iter().filter(|(p, ..)| *p == parameter) {
+                    passed = true;
+                    match scan_target(self.input, arg, naming.assignment(), scope) {
+                        AliasTarget::Variable(v) => {
+                            self.changed[v.index()] |=
+                                matches!(self.assignment, Assignment::Next { .. });
+                            self.sites
+                                .push((v, write.given, write.value, write.scope.clone()));
+                        }
+                        AliasTarget::Argument => match formal(arg, naming, scope) {
+                            Some(outer) if !reached.contains(&outer) => reached.push(outer),
+                            Some(_) => {}
+                            None => self.unfollowed.extend([Naming::Plain, Naming::Primed]),
+                        },
+                        AliasTarget::Unresolved(_) => {
+                            self.unfollowed.extend([Naming::Plain, Naming::Primed]);
+                        }
+                        AliasTarget::Apart(..) | AliasTarget::NotAVariable => {}
+                    }
+                }
+                if !passed || self.hidden.contains(&parameter) {
+                    self.unfollowed.insert(naming);
+                }
             }
         }
+        for (v, naming) in self.named.drain(..) {
+            self.escaped[v.index()] |= self.unfollowed.contains(&naming);
+        }
+        self.unfollowed.clear();
     }
 
     /// Notes what a call gives the parameters of the definition with body `body`
@@ -425,15 +483,11 @@ impl<'a> Scan<'a, '_> {
             }
             ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) => {
                 for a in args {
-                    match scan_target(self.input, a, self.assignment, scope) {
-                        AliasTarget::Variable(v) => self.escaped[v.index()] = true,
-                        AliasTarget::Argument | AliasTarget::Unresolved(_) => self.indirect = true,
-                        AliasTarget::Apart(..) | AliasTarget::NotAVariable => {}
-                    }
-                    if let AliasTarget::Variable(v) =
-                        scan_target(self.input, a, Assignment::Init, scope)
-                    {
-                        self.named.push(v);
+                    for naming in [Naming::Plain, Naming::Primed] {
+                        let named = naming.assignment();
+                        if let AliasTarget::Variable(v) = scan_target(self.input, a, named, scope) {
+                            self.named.push((v, naming));
+                        }
                     }
                 }
             }

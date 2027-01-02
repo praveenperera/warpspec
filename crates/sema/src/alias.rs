@@ -29,7 +29,8 @@ pub enum Target<'a, F> {
     Variable(VarId),
     /// A variable an enclosing `ENABLED` primes apart, with the frames for its substitution
     Apart(FreshRef<'a>, F),
-    /// A primed operator parameter whose actual argument is unavailable to this pass
+    /// An operator parameter, primed or not, whose actual argument is unavailable to this pass.
+    /// It assigns whatever variable the argument names
     Argument,
     /// Not a variable (general expression, folded constant, etc.)
     NotAVariable,
@@ -352,13 +353,7 @@ pub fn target<'a, H: Host<'a>>(
                         expr = x;
                         frames = x_frames;
                     }
-                    Local::Argument => {
-                        return Ok(if primed {
-                            Target::Argument
-                        } else {
-                            Target::NotAVariable
-                        });
-                    }
+                    Local::Argument => return Ok(Target::Argument),
                     Local::Let(..) | Local::Alias(..) | Local::Value => {
                         return Ok(Target::NotAVariable);
                     }
@@ -381,13 +376,7 @@ pub fn target<'a, H: Host<'a>>(
                     expr = &def.body;
                     frames = host.global();
                 }
-                Local::Argument => {
-                    return Ok(if primed {
-                        Target::Argument
-                    } else {
-                        Target::NotAVariable
-                    });
-                }
+                Local::Argument => return Ok(Target::Argument),
                 Local::Let(..) | Local::Value => return Ok(Target::NotAVariable),
             },
             _ => return Ok(Target::NotAVariable),
