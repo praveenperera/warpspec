@@ -16,6 +16,7 @@ pub(super) struct Changes {
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
     pub(super) branches: Vec<ExprId>,
+    pub(super) unjoined: Vec<ExprId>,
 }
 
 #[must_use]
@@ -26,6 +27,7 @@ pub(super) struct SpecMark {
     held: usize,
     narrowed: usize,
     branches: usize,
+    unjoined: usize,
     joined: u32,
     init_reads: bool,
     init_expansion: InitExpansion,
@@ -116,6 +118,7 @@ impl<'a> Spec<'a> {
             held: log.held.len(),
             narrowed: log.narrowed.len(),
             branches: log.branches.len(),
+            unjoined: log.unjoined.len(),
             joined: self.joined,
             init_reads: self.init_reads,
             init_expansion: self.init_expansion,
@@ -156,6 +159,9 @@ impl<'a> Spec<'a> {
         }
         for id in log.branches.drain(mark.branches..) {
             self.branching.remove(&id);
+        }
+        for id in log.unjoined.drain(mark.unjoined..) {
+            self.unjoined.remove(&id);
         }
         self.keep(mark);
     }

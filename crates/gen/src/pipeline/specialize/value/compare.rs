@@ -154,7 +154,7 @@ impl<'a> Spec<'a> {
         if c.recursive || target == FunctionTarget::KeepLazy {
             return Ok(false);
         }
-        let reduces = |b: &Bind| self.form(st, &b.set, &c.env).reduces();
+        let reduces = |b: &'a Bind| self.form(st, &b.set, &c.env).reduces();
         if c.binds.iter().any(|b| reduces(b) == Some(false)) {
             return Ok(false);
         }

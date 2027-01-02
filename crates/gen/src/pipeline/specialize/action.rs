@@ -38,6 +38,7 @@ use warpspec_value::canon::CanonValue;
 use super::env::{
     Bound, Callable, Env, FrameAlloc, LazyArgument, NameId, Scoped, let_frame, lookup, push,
 };
+use super::join::Arrivals;
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
@@ -98,6 +99,8 @@ pub(super) enum Cont<'a> {
     Found,
     /// The end of the body of a universal action, which found this many variables assigned
     Passed(usize),
+    /// The end of a branch of a conditional whose branches are being joined
+    Arrive(Rc<Arrivals<'a>>),
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The rest of a wide interval after the first member
     ForallTail {
@@ -132,6 +135,10 @@ impl<'a> Cont<'a> {
             Self::Then(e, env, tail) => Ok(Rc::new(Self::Then(e, env.clone(), tail.ending(end)?))),
             Self::Done | Self::From(..) | Self::Compose(..) | Self::Count | Self::Collect => {
                 Ok(end)
+            }
+            Self::Arrive(ends) => {
+                ends.needs_rest();
+                unsupported("action composition in a branch that joins another")
             }
             Self::Changed(..)
             | Self::Unchanged(..)
@@ -174,6 +181,25 @@ impl<'a> Cont<'a> {
         Ok(false)
     }
 
+    /// Whether a path that goes on with it has nothing left to walk but its end, which is as
+    /// short as a test of whether it got there
+    pub(super) fn short(&self) -> bool {
+        match self {
+            Self::Done
+            | Self::Collect
+            | Self::Count
+            | Self::Found
+            | Self::Passed(_)
+            | Self::Arrive(_) => true,
+            Self::Compose(..)
+            | Self::From(_)
+            | Self::Then(..)
+            | Self::ForallTail { .. }
+            | Self::Changed(..)
+            | Self::Unchanged(..) => false,
+        }
+    }
+
     /// Guard trials and quantified tests end in Found even within Next
     fn generates(&self) -> bool {
         let mut at = self;
@@ -183,6 +209,7 @@ impl<'a> Cont<'a> {
                     return true;
                 }
                 Self::Found | Self::Passed(_) => return false,
+                Self::Arrive(ends) => at = &ends.rest,
                 Self::Then(_, _, rest)
                 | Self::ForallTail { next: rest, .. }
                 | Self::Changed(_, _, rest)
@@ -316,11 +343,11 @@ impl<'a> Spec<'a> {
     }
 
     /// [`Self::region`] for a path a run takes only where a condition known at run time holds
-    fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+    pub(super) fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         self.conditional(|s| s.region(f))
     }
 
-    fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+    pub(super) fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Collect => Ok(Action::Disabled),
@@ -341,6 +368,7 @@ impl<'a> Spec<'a> {
             }
             Cont::From(rest) => self.next_conj(rest.clone(), st),
             Cont::Found => Ok(Action::Found),
+            Cont::Arrive(ends) => Ok(ends.arrive(st)),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
                 false => unsupported("a new assignment inside a universal action loop"),
@@ -646,15 +674,14 @@ impl<'a> Spec<'a> {
         match static_bool(&c) {
             Some(true) => self.act(then, env, k, st),
             Some(false) => otherwise(self, k, st),
-            None => {
-                let then = self.branch(|s| s.act(then, env, k.clone(), st.clone()))?;
-                let els = self.branch(|s| otherwise(s, k, st))?;
-                Ok(Action::If {
-                    cond: c,
-                    then: Box::new(then),
-                    els: Box::new(els),
-                })
-            }
+            None => self.branches(
+                c,
+                then.id(),
+                &k,
+                &st,
+                |s, k, st| s.act(then, env, k, st),
+                otherwise,
+            ),
         }
     }
 
@@ -826,25 +853,29 @@ impl<'a> Spec<'a> {
         match static_bool(&c) {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
-            None => {
-                let then = self.branch(|s| s.act(x, env, k.clone(), st.clone()))?;
-                let els = self.branch(|s| s.act_case(rest, other, env, k, st, e))?;
-                Ok(Action::If {
-                    cond: c,
-                    then: Box::new(then),
-                    els: Box::new(els),
-                })
-            }
+            None => self.branches(
+                c,
+                x.id(),
+                &k,
+                &st,
+                |s, k, st| s.act(x, env, k, st),
+                |s, k, st| s.act_case(rest, other, env, k, st, e),
+            ),
         }
     }
 
     /// The rest of the path, run only where `ok` holds
     fn guarded(&mut self, ok: CoreVal, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+        self.guarded_by(ok, |s| s.next_conj(k, st))
+    }
+
+    /// `rest`, run only where `ok` holds
+    pub(super) fn guarded_by(&mut self, ok: CoreVal, rest: impl FnOnce(&mut Self) -> A) -> A {
         match static_bool(&ok) {
-            Some(true) => self.next_conj(k, st),
+            Some(true) => rest(self),
             Some(false) => Ok(Action::Disabled),
             None => {
-                let then = self.branch(|s| s.next_conj(k, st))?;
+                let then = self.branch(rest)?;
                 Ok(Action::If {
                     cond: ok,
                     then: Box::new(then),

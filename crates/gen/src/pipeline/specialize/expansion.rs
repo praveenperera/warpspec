@@ -7,14 +7,49 @@ use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::{Action, CoreParts, needs_runtime};
 use super::super::schema::Layout;
 use super::super::types::{DeclineReason, LowerError};
+use super::join::Branches;
 use super::outcome::Halt;
 use super::{InitExpansion, MAX_UNROLL, Spec, Specialized, UNROLLS};
 
-/// Expand Init with its own unroll limit before trying smaller search expansions.
+/// Specializes the check with the rest of an action's path copied into the branches of its
+/// conditionals, and with joined branches only where no limit gives a copied program the
+/// compiler has room for
 pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
-    limits: impl IntoIterator<Item = usize>,
+    limits: impl IntoIterator<Item = usize> + Clone,
+    mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
+    fits: impl Fn(&T) -> bool,
+    under: impl Fn(&T, &T) -> bool,
+) -> Result<T, ControlledError> {
+    let mut with = |limits, branches, more: &mut bool| {
+        let layout = layout.clone();
+        under_limits(
+            layout,
+            control,
+            limits,
+            (branches, more),
+            &mut finish,
+            &fits,
+            &under,
+        )
+    };
+    let mut more = false;
+    match with(limits.clone().into_iter(), Branches::Copied, &mut more) {
+        Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) if more => {
+            with(limits.into_iter(), Branches::Joined, &mut more)
+        }
+        made => made,
+    }
+}
+
+/// Expand Init with its own unroll limit before trying smaller search expansions. `more` is set
+/// where joined branches would write less than `branches` does
+fn under_limits<'i, 's, T>(
+    layout: Rc<Layout<'i, 's>>,
+    control: Polling<'_>,
+    limits: impl Iterator<Item = usize>,
+    (branches, more): (Branches, &mut bool),
     mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
@@ -38,7 +73,7 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
         if used <= unroll {
             continue;
         }
-        let (s, init) = loop {
+        let (mut s, init) = loop {
             match initialize(&layout, &mut expansion, control, init_unroll) {
                 Ok(initialized) => break initialized,
                 Err(
@@ -52,7 +87,17 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
                 Err(e) => return Err(e),
             }
         };
-        let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
+        s.join = branches;
+        let parts = searched(&layout, &mut s, init, unroll);
+        *more |= s.copies;
+        if let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) =
+            &parts
+        {
+            // a limit that unrolls all that was unrolled so far runs out at the same place
+            used = s.unrolled;
+        }
+        let made = parts.and_then(|parts| specialized(layout.clone(), s, parts));
+        let attempt = made.and_then(|made| {
             // Even if lowering overflows, a higher limit would emit the same code.
             used = made.unrolled;
             finish(made)
@@ -174,12 +219,13 @@ fn expand_init<'a>(
     }
 }
 
-fn specialize_search<'i, 's>(
-    layout: Rc<Layout<'i, 's>>,
-    mut s: Spec<'_>,
+/// The parts of the program `s` specializes after the Init it already walked
+fn searched(
+    layout: &Layout<'_, '_>,
+    s: &mut Spec<'_>,
     init: Action,
     unroll: usize,
-) -> Result<Specialized<'i, 's>, ControlledError> {
+) -> Result<CoreParts, ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
     let vars = input.program.vars.len();
@@ -200,18 +246,26 @@ fn specialize_search<'i, 's>(
     };
     s.fold_spent = 0;
     let live = s.live(search)?;
-    let init_reads = s.init_reads;
-    let budget = s.budget;
-    let unrolled = s.unrolled;
-    let (builder, stored) = s.into_stored(&input.startup.tree);
-    let program = builder.finish(CoreParts {
+    Ok(CoreParts {
         vars,
         init,
         next,
         invariants,
         view,
         live,
-    });
+    })
+}
+
+fn specialized<'i, 's>(
+    layout: Rc<Layout<'i, 's>>,
+    s: Spec<'_>,
+    parts: CoreParts,
+) -> Result<Specialized<'i, 's>, ControlledError> {
+    let init_reads = s.init_reads;
+    let budget = s.budget;
+    let unrolled = s.unrolled;
+    let (builder, stored) = s.into_stored(&layout.input().startup.tree);
+    let program = builder.finish(parts);
     // an otherwise valid guard may have a continuation that needs ordinary
     // enumeration. Decline it before handing the program to the verifier
     super::super::core_ir::emission::check_guards(&program).map_err(DeclineReason::from)?;

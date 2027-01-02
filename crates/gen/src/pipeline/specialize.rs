@@ -39,6 +39,7 @@ mod env;
 mod expansion;
 mod folds;
 mod guard;
+mod join;
 mod kinds;
 mod lexical;
 mod outcome;
@@ -242,6 +243,21 @@ impl<'a> St<'a> {
     }
 }
 
+impl Binding<'_> {
+    /// Whether a value TLC holds in this way is held in the other way too
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Binding::Stored, Binding::Stored) => true,
+            (Binding::Witness(x), Binding::Witness(y)) => {
+                x.form == y.form && x.union.is_none() && y.union.is_none()
+            }
+            (Binding::Stored, Binding::Witness(_)) | (Binding::Witness(_), Binding::Stored) => {
+                false
+            }
+        }
+    }
+}
+
 struct WitnessValue<'a> {
     form: analysis::ValueForm,
     union: Option<WitnessUnion<'a>>,
@@ -342,6 +358,12 @@ pub(crate) struct Spec<'a> {
     phase: EffectPhase,
     /// The guards whose branches the walk has to go on from one by one
     branching: HashSet<ExprId>,
+    /// How the rest of a path follows the branches of a conditional action
+    join: join::Branches,
+    /// Whether a conditional copied the rest of a path that joined branches might write once
+    copies: bool,
+    /// The conditionals whose branches do not join
+    unjoined: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
     /// names a variable A left unassigned with an error of its own
     changing: bool,
@@ -433,6 +455,9 @@ impl<'a> Spec<'a> {
             raising: Raising::Own,
             phase: EffectPhase::Init,
             branching: HashSet::new(),
+            join: join::Branches::Copied,
+            copies: false,
+            unjoined: HashSet::new(),
             changing: false,
             in_method: false,
             loops: 0,

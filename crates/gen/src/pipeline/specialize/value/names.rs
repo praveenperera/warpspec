@@ -384,7 +384,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The one value every state gives `v`, where no step changes it
-    pub(super) fn fixed(&self, v: VarId) -> Option<CoreVal> {
+    pub(in crate::pipeline::specialize) fn fixed(&self, v: VarId) -> Option<CoreVal> {
         self.fixed.get(&v).cloned().map(CoreVal::Static)
     }
 

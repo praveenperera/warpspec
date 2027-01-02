@@ -85,7 +85,7 @@ impl<'a> Spec<'a> {
                 | ExprKind::Quant(..)
         );
         // the end of a search is as short as the test of its witness
-        let short = matches!(k, Cont::Found | Cont::Passed(_));
+        let short = matches!(k, Cont::Found | Cont::Passed(_) | Cont::Arrive(_));
         if !branches
             || short
             || !st.mode.action()

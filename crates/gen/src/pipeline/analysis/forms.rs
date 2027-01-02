@@ -316,7 +316,7 @@ enum Asked {
 }
 
 /// What the assignments of the search say of each variable, or of a single witness value
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VarForms<T = Holders> {
     unique: T,
     few_repeats: T,
