@@ -45,7 +45,8 @@ mod simulate;
 pub mod model_abi;
 mod spill;
 mod storage;
-pub use storage::{BucketCount, Storage, Table as StorageTable, default_ram};
+pub use storage::{BucketCount, ResolvedStorage, Storage, Table as StorageTable};
+pub use warpspec_store::memory::Memory;
 pub mod trace;
 
 pub use color_eyre::eyre::Result as ModelResult;
@@ -1173,7 +1174,7 @@ impl HostExit {
 pub fn generated_claim<M: Registry>(
     model: &str,
     request: &warpspec_abi::wire::claim::Request,
-    storage: &Storage,
+    storage: &ResolvedStorage,
 ) -> Result<Vec<u8>> {
     if model != request.installed_model() {
         color_eyre::eyre::bail!("request does not identify the installed model");

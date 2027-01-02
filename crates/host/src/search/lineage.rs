@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn replay_recovers_deep_chain_and_rejects_key_mismatch() {
-        let storage = Storage { table: Table::Exact, ..Default::default() };
+        let storage = Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap();
         let mut visited = Visited::new::<DeepChain>(&storage, Numbering::KeysAlone).unwrap();
         let mut log = Lineage::new(None).unwrap();
         visited.admit::<DeepChain>(0, &[0]).unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
         use crate::liveness::claim::Cycle;
 
         const N: u32 = 600;
-        let storage = Storage { table: Table::Exact, ..Default::default() };
+        let storage = Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap();
         let mut visited = Visited::new::<DeepChain>(&storage, Numbering::Numbered).unwrap();
         let mut log = Lineage::new(None).unwrap();
         visited.admit::<DeepChain>(0, &[0]).unwrap();

@@ -48,6 +48,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Checks and TLC parity
 
 - A cfg set with more entries than `-maxSetSize` allows, or a declared constant's cfg set whose members TLC cannot compare, exits 255 at startup, as in TLC. Repeats written in a cfg set or an `INSTANCE ... WITH` count toward the limit wherever TLC keeps them. The size error comes before any later cfg error and every error in the spec, including a syntax error.
+- A temporal check with `VIEW` and a `SYMMETRY` that moves nothing, such as `Permutations({a})`, runs on the compiled backends. They refused it.
 - With `VIEW`, a pass requires merged states that remain in a temporal check to agree on its predicates. If only the view of a reported cycle repeats, and not the state, the check stops without a verdict.
 - `UNCHANGED` across substitutions, such as `UNCHANGED I!vars` with `I == INSTANCE L WITH v <- x`, follows TLC's evaluation order, inside `ENABLED` too.
 - `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state.
@@ -80,6 +81,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused.
 - Long searches show progress with several threads and with redirected output. On Unix, SIGTERM reports partial counts when possible and exits without a verdict.
 - On Unix, an interrupted check tries to remove its temporary spill directories before it exits.
+- `--compact` checks temporal properties, where it needed `--skip-liveness`. With `--spill DIR` the state graph goes under `DIR` too. `--spill DIR` also works on a safety check without `--compact`.
 - A spec, cfg or imported module can be a named pipe or another input that can be read only once. `check`, `check --gpu-report`, `gen` and `warpspec tlc` read each file once, where they waited forever for a second copy.
 - A source edited during a check, or a `_TLCTrace.tla`, `_Possible.tla` or Java override class added, no longer leaves tier 0 or the code cache with an answer for other files, even if the change is undone before the check ends.
 - `warpspec tlc -tool -simulate` prints the messages about the initial states before the first progress message on every backend.

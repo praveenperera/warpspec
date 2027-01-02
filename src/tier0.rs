@@ -1362,6 +1362,7 @@ mod tests {
                     table: crate::request::Table::Growing,
                     spill: None,
                     live_spill_ram: None,
+                    cache_dir: None,
                 },
                 compile: &warpspec_gen::pipeline::CompileOptions::default(),
                 features: &crate::request::Features::default(),
