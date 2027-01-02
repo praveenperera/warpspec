@@ -39,13 +39,15 @@ Measured on a loaded shared VM, so times are rough.
 The base already lost this for rustc: the limit is now in `crates/gen/src/pipeline/schema.rs`, before any backend. Against v0.4.0 the explicit compiled route is gone and `auto` answers on the interpreter, about 4 to 5 times slower in search time on WideBits and much faster overall, as no build runs.
 
 ### 3. `specs/regress` in seven modes
-Running: 913 configs by plain, compact, spill, checkpoint and recovery, dfid, continue, simulate. About 2,700 of 6,390 rows done, no case so far where only rustc gives TLC's answer.
+Running: 913 configs by plain, compact, spill, checkpoint and recovery, dfid, continue, simulate. 3,940 of about 6,390 rows done, no case so far where only rustc gives TLC's answer.
 
 ## Findings checked
 - The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
 - The unpacked runtime tree is only used by the rustc runners, so it and its lost repair leave the product together.
 
 ## Progress
-- Pushed: `crates/reference` (the unpublished rustc checker), the tests moved onto it, the product removal (`src/engine.rs` is the one engine seam, no cargo or rustc code and no embedded runtime tree left in `src/`), and the tests of the removal.
-- `warpspec` unit tests: 187 passed. `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `backend_contract` 19, `runner_wire` 17: all passed.
-- Next: `xtask` tools, docs, schemas, changelog, workflows, then the full check list.
+- **Done and pushed**: `crates/reference` (the unpublished rustc checker), the tests moved onto it, the product removal, the tests of the removal, `xtask`'s fuzzer, conformance, TLC suite and package smoke test moved onto the reference or the JIT, and the workflow and install script edits in the files that are mine.
+- **Now**: docs, schemas, changelog, hints, `cargo xtask check-arch` rules. The `specs/regress` run goes on in the background.
+- **Left**: speed ratios, the 8 v0.4.0 tests on my list, binary size, the full check list, and the list of changes the five files of the other branch need.
+- **What slowed this down**: the container restarted twice (the last time at about 11:00 UTC) and sat idle before each restart, so two hours passed without work. Nothing was lost; the background runs were restarted from their last finished row. No command hangs, and memory and disk are fine.
+- `xtask --lib`: 522 passed, 3 failed in `tlc_cache` (being checked against the base).
