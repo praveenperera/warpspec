@@ -31,11 +31,14 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
+- Set operations on a constant the cfg binds to a model value, such as `V \cup S`, `S \ V` and `{e \in V : P}`, compile. They stay unlisted as in TLC, so `a \in S \cup V` is TRUE, and listing one or asking it for a member exits 75.
+- A forced backend that stops on an operation it cannot follow before expanding a state has the interpreter check the initial states first, and reports a failure there.
 
 ### Interpreter
 
 - Models with temporal properties share their search among the interpreter's workers, including the second search under `SYMMETRY`. Counts, errors, effects and traces are those of one worker.
 - Members of a lazy filter are tested one at a time as TLC's walk reaches them, so `Print`, `TLCSet` and errors in a predicate come in TLC's order. The check stops if a filter whose predicate has an effect is read again after it was listed.
+- `{e \in V : P}`, `\cup`, `\cap`, `\` and `UNION` over an operand that is no set stay unlisted until TLC lists them or asks for a member, and then exit 75.
 - `x \in {p \in S : P}` where `S` is itself a filter, `\`, `\cap` or `UNION` of listed sets runs `P` on every member, as TLC does. An error on another member no longer goes unreported.
 - The interpreter checks a parameterized `INSTANCE` of a module that declares variables, such as `I(y) == INSTANCE M WITH x <- y`, and computes `Any`.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
