@@ -151,25 +151,52 @@ impl<'a> Spec<'a> {
                 ..shared
             });
         }
+        if let ExprKind::CallLocal(slot, args) = &f.kind {
+            let callee = match lookup(env, *slot)? {
+                (Bound::Let(def), at) if !def.params.is_empty() => Callable::Let(def, at),
+                (Bound::Op(callee), _) => callee,
+                (Bound::Let(_) | Bound::Lazy(_) | Bound::Val(_), _) => return None,
+            };
+            return self.returned(&callee, args, env, next);
+        }
         if let ExprKind::Call(op, args) = &f.kind
             && (!args.is_empty()
                 || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
-            && !self.facts.effects.op(*op).any()
         {
             let def = &self.input.program.ops[*op];
-            let plan = self.facts.recursion.op(*op);
-            // a nonrecursive wrapper can build the entire function in eager
-            // mode. Only follow its result when the caller keeps it lazy
-            if !def.params.is_empty() && !def.rec_fn && self.target != FunctionTarget::KeepLazy {
-                return None;
-            }
-            let (body, outer) = self.call_frame(&Callable::Global(*op), args, env).ok()?;
-            let c = self.constructor_at(body, &outer, plan, next)?;
+            let c = self.returned(&Callable::Global(*op), args, env, next)?;
             // TLC evaluates a constant once, at startup
             let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
             return Some(Constructor { anew, ..c });
         }
         None
+    }
+
+    /// The constructor that calling `callee` returns unbuilt
+    fn returned(
+        &mut self,
+        callee: &Callable<'a>,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        depth: u32,
+    ) -> Option<Constructor<'a>> {
+        let (effects, wraps) = match callee {
+            Callable::Global(op) => {
+                let def = &self.input.program.ops[*op];
+                let wraps = !def.params.is_empty() && !def.rec_fn;
+                (self.facts.effects.op(*op).any(), wraps)
+            }
+            Callable::Let(def, _) => (self.facts.effects.at(def.body.id()).any(), true),
+            Callable::Lambda(l, _) => (self.facts.effects.at(l.body.id()).any(), true),
+        };
+        // a nonrecursive wrapper can build the entire function in eager mode. Only follow its
+        // result when the caller keeps it lazy
+        if effects || (wraps && self.target != FunctionTarget::KeepLazy) {
+            return None;
+        }
+        let plan = self.recursion_plan(callee);
+        let (body, outer) = self.call_frame(callee, args, env).ok()?;
+        self.constructor_at(body, &outer, plan, depth)
     }
 
     /// The entry of `c` at `args`, written in `env`: TLC's domains first, then the key, then

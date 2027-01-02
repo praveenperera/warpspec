@@ -67,9 +67,10 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        match self.selected_constructor(f, env, st)? {
+        let target = Entry::Value.function_target();
+        match self.with_target(target, |s| s.selected_constructor(f, env, st))? {
             Some(c) => {
-                let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
+                let entry = self.entry(c, target, args, env, st, id)?;
                 self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
             }
             None => {
