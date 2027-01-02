@@ -1,0 +1,229 @@
+{
+  "case": {
+    "id": "LazyUnionBound",
+    "spec": "tests/specs/tlc/LazyUnionBound.tla",
+    "cfg": "LazyUnionBound"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "LazyUnionBound.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "LazyUnionBound.tla": "9cda982a12472ef48e03e8fb494cc2ece96665ffdaf672fdf4e19e5af0793478"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

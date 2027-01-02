@@ -284,7 +284,7 @@ fn arithmetic_errors_are_not_layout_failures() {
             c.cfg,
             "Cdot" | "Level" | "InvInit" | "InvLater" | "PropInit" | "PropLater"
         ) {
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 assert_check(c, backend, &[]);
             }
         }
@@ -302,7 +302,7 @@ fn no_trace_keeps_the_error_and_counts() {
         assert_check(&constraint, backend, &[]);
         assert_check(&constraint, backend, &["--no-trace"]);
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         assert_check(&CASES[0], backend, &["--no-trace", "--no-auto-widen"]);
     }
 }
@@ -312,7 +312,7 @@ fn an_oversized_numeral_is_a_startup_error_before_layout() {
     let schema = serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     for c in CASES.iter().filter(|c| c.spec != "Overflow") {
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = check(c, backend, &[]);
             let v = json(&out);
             validator.validate(&v).unwrap();
@@ -343,7 +343,7 @@ fn full_width_sequence_values_keep_tlc_counts() {
         ("Log", (4, 4, 4), &[AUTO_COLD, "interp", "jit", "rustc"][..]),
         ("WideFallback", (1, 2, 1), &[AUTO_COLD, "interp"][..]),
     ] {
-        for backend in backends {
+        for backend in crate::harness::active_backends(backends) {
             let out = run(&[
                 "check",
                 &format!("{DIR}/{name}.tla"),
@@ -494,7 +494,7 @@ Next == UNCHANGED x
         "INIT Init\nNEXT Next\n",
     )
     .unwrap();
-    for backend in [AUTO_COLD, "jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
         let out = run(&[
             "check",
             spec.to_str().unwrap(),
@@ -514,5 +514,46 @@ Next == UNCHANGED x
         assert_eq!(v["prints"], serde_json::json!([r#""startup""#]));
         assert_eq!(counts(&v), (0, 0, 0));
         assert!(v["trace"].is_null());
+    }
+}
+
+#[test]
+fn wide_fallback_keeps_tlc_counts_on_jit() {
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            &format!("{DIR}/WideFallback.tla"),
+            &format!("{DIR}/WideFallback.cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--tlc-ints",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["exit_code"], 0, "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        assert!(
+            v["error"].is_null() && v["trace"].is_null(),
+            "{backend}: {v}"
+        );
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{backend}: {v}");
+        }
+    }
+}
+
+#[test]
+fn no_trace_keeps_add_and_inv_later_verdicts_on_jit() {
+    for name in ["Add", "InvLater"] {
+        let c = CASES.iter().find(|c| c.cfg == name).unwrap();
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            assert_check(c, backend, &["--no-trace"]);
+            if backend == "jit" {
+                let v = json(&check(c, backend, &["--no-trace"]));
+                assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+            }
+        }
     }
 }

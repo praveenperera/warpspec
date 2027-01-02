@@ -3,17 +3,21 @@
 //! end with TLC's counts and verdicts; a recovered run that fails must print the full trace
 //! from Init; and `--recover` must refuse another model's checkpoint or a damaged one
 
+#[path = "support/runner.rs"]
+mod runner;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use runner::warpspec_host;
 use serde_json::Value;
 
 /// A checkpoint at this depth or deeper pauses the run, as SIGINT would
 const PAUSE_AT: &str = "TLAGPU_PAUSE_AT_DEPTH";
 
 fn host(args: &[&str], pause_at: Option<u64>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec-host"));
+    let mut cmd = warpspec_host();
     cmd.args(args).env_remove(PAUSE_AT);
     if let Some(d) = pause_at {
         cmd.env(PAUSE_AT, d.to_string());
@@ -393,7 +397,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
     // a run killed at any moment, mid-save included, leaves a checkpoint that resumes exactly
     for wait_ms in [40, 150, 400] {
         let dir = fresh(&format!("killed-{wait_ms}"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        let mut child = warpspec_host()
             .args(["gen-cpu-bfs", "--model", "pc_r2", "--threads", "2", "--skip-liveness", "--compact", "262144", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
             .env_remove(PAUSE_AT)
             .stdout(Stdio::null())
@@ -417,7 +421,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
 #[test]
 fn sigterm_pauses_at_the_next_level() {
     let dir = fresh("sigterm");
-    let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+    let child = warpspec_host()
         .args(["gen-cpu-bfs", "--model", "pc_r2", "--threads", "1", "--skip-liveness", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
         .env_remove(PAUSE_AT)
         .stdout(Stdio::piped())

@@ -107,6 +107,13 @@ impl Answer {
         }
     }
 
+    pub(crate) fn stats(&self) -> Option<&Stats> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => Some(&r.report.stats),
+        }
+    }
+
     pub(crate) fn events(&self) -> &[OutputEvent<PrintAt>] {
         match self {
             Self::Settled(_) => &[],

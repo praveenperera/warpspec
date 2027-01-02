@@ -193,6 +193,7 @@ Next == UNCHANGED edges",
         );
         let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::UnsupportedFeature {
             why,
+            ..
         }))) = case.compile_under(&Unbounded)
         else {
             panic!("expected the filter's work to stop the compiler")

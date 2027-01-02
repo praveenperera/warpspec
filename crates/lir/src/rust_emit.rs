@@ -21,6 +21,7 @@ mod module;
 mod place;
 mod pruned;
 mod scope;
+mod sink;
 
 #[cfg(feature = "runner")]
 mod decode;
@@ -36,7 +37,7 @@ pub(crate) use borrow::check_call_arg_borrows;
 use std::collections::BTreeSet;
 
 use crate::gpu::Blocker;
-use crate::ir::{ArenaFn, HostFn};
+use crate::ir::{ArenaFn, HostFn, SinkProtocol};
 use crate::verify::{Purpose, Verified};
 use module::emit_module;
 
@@ -122,9 +123,8 @@ impl RustOptions {
 /// Typed summary of every feature used by an emitted module (recorded during AST emission).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmittedFeatures {
-    pub uses_sink: bool,
-    /// Whether a function takes a trace walk's sink, the emitted `TraceSink`
-    pub uses_trace_sink: bool,
+    /// The sinks the emitted functions take
+    pub sinks: BTreeSet<SinkProtocol>,
     pub uses_live: bool,
     pub uses_pruned_trace: bool,
     pub host_fns: BTreeSet<HostFn>,

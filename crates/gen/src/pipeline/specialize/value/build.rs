@@ -1,5 +1,6 @@
 //! Building sets, sequences, records and functions, and the sets of them
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name};
 use warpspec_value::canon::ops::FunctionParts;
@@ -19,7 +20,7 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -232,7 +233,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
-            return unsupported("a function constructor mixing a tuple bound with others");
+            return unsupported(
+                DeclineRule::UnsupportedSyntax,
+                "a function constructor mixing a tuple bound with others",
+            );
         }
         let constructor = self.construction(
             self.facts.recursion.recursive_function(e.id()),
@@ -259,10 +263,13 @@ impl<'a> Spec<'a> {
             let upper = self.integer(upper, FaultCause::EvalError, id)?;
             if matches!(upper, CoreVal::Static(_)) {
                 let Some(n) = static_int(&upper) else {
-                    return unsupported("a non-integer sequence length");
+                    return unsupported(DeclineRule::OperandSort, "a non-integer sequence length");
                 };
                 if n.max(0) as usize > super::super::MAX_UNROLL {
-                    return unsupported("a sequence constructor too large to unroll");
+                    return unsupported(
+                        DeclineRule::LoweringCapacityLimit,
+                        "a sequence constructor too large to unroll",
+                    );
                 }
                 let mut xs = Vec::new();
                 for j in 1..=n {
@@ -294,7 +301,10 @@ impl<'a> Spec<'a> {
                 }
             })
         {
-            return unsupported("a possibly empty multi-bound lazy function loses its arity");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a possibly empty multi-bound lazy function loses its arity",
+            );
         }
         let Some(statics) = all_static(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
@@ -354,7 +364,10 @@ impl<'a> Spec<'a> {
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
+            return Err(super::Halt::from(
+                crate::pipeline::types::DeclineRule::GpuTargetRefusal
+                    .with_detail("a GPU target: a function built a key at a time"),
+            ));
         }
         let id = Some(at);
         let shape = self.shape(&domain);
@@ -407,7 +420,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(at);
         if !self.has_arena() {
-            return unsupported("a function over a set no stored form lists");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a function over a set no stored form lists",
+            );
         }
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let seed = self.make_seq(Vec::new(), id)?;
@@ -434,13 +450,19 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let entry = sorts::function(dom.clone(), sorts::of(&v));
         if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
+            return Err(super::Halt::from(
+                crate::pipeline::types::DeclineRule::GpuTargetRefusal
+                    .with_detail("a GPU target: a function built a key at a time"),
+            ));
         }
         let sort = sorts::join(&sorts::of(&f), &entry);
         let (f, v) = if !sorts::has_dynamic(&sort) {
             (f, v)
         } else if !self.has_arena() {
-            return unsupported("a function whose values have different shapes");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a function whose values have different shapes",
+            );
         } else if let Sort::Function { range, .. } = &sort {
             (self.convert(f, &sort, None), self.convert(v, range, None))
         } else {
@@ -514,14 +536,20 @@ impl<'a> Spec<'a> {
         };
         let id = Some(bind.set.id());
         let CoreVal::Static(domain) = self.value(dom, env, st)? else {
-            return unsupported("a pointwise choice with a dynamic domain");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a pointwise choice with a dynamic domain",
+            );
         };
         let keys = self.set_members(&domain, id)?;
         if keys.is_empty() {
             return self.op(self.tree.seq(Vec::new()), id).map(Some);
         }
         let CoreVal::Static(base) = self.value(base, env, st)? else {
-            return unsupported("a pointwise choice with a dynamic range");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a pointwise choice with a dynamic range",
+            );
         };
         let width = self.set_members(&base, id)?.len();
         let count = width
@@ -543,7 +571,9 @@ impl<'a> Spec<'a> {
             match static_bool(&holds) {
                 Some(true) => return Ok(Some(candidate)),
                 Some(false) => {}
-                None => return unsupported("a dynamic pointwise choice"),
+                None => {
+                    return unsupported(DeclineRule::RuntimeOperand, "a dynamic pointwise choice");
+                }
             }
         }
         self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id)
@@ -612,7 +642,10 @@ impl<'a> Spec<'a> {
                 .is_some_and(|n| n <= FUNC_SET_CASES)
         }) else {
             let CoreVal::Static(dom) = &dom else {
-                return unsupported("a set of functions over a set known only at run time");
+                return unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "a set of functions over a set known only at run time",
+                );
             };
             let keys = self.set_members(dom, id)?.to_vec();
             let range = self.factor(rng, r, env, st);
@@ -684,7 +717,10 @@ impl<'a> Spec<'a> {
         let mut raw = Vec::with_capacity(xs.len());
         for (i, x) in xs.iter().enumerate() {
             let Ok(i) = i32::try_from(i + 1) else {
-                return unsupported("a product of more sets than 32-bit indices");
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "a product of more sets than 32-bit indices",
+                );
             };
             keys.push(self.tree.int(i));
             raw.push(self.value(x, env, st)?);
@@ -722,11 +758,9 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State | EffectPhase::Step => {
-                super::super::MAX_UNROLL
-            }
+        let most = match self.regs {
+            Some(_) => INIT_LISTED,
+            None => super::super::MAX_UNROLL,
         };
         let rows = ops::product_rows(factors, most, what);
         let rows = self.op(rows, id)?;
@@ -765,7 +799,10 @@ impl<'a> Spec<'a> {
             End::Yield(v) if varies(v) => Sort::Dynamic,
             End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
             End::If { .. } | End::Raise(_) => {
-                return unsupported("a product set without a returning body");
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "a product set without a returning body",
+                );
             }
         };
         self.produce(
@@ -854,7 +891,7 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
 }
 
 /// The set `domain` is when its members are known at compile time
-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
+pub(in crate::pipeline::specialize) fn static_domain(domain: &Domain) -> Option<CanonValue> {
     match domain {
         Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
         Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,

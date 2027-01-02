@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::AUTO_COLD;
+use crate::harness::{AUTO_COLD, assert_probe_outrun};
 use crate::support::{
     Expect, Tlc, assert_every_run, assert_promoted, assert_report, assert_tlc, check_fixture,
 };
@@ -53,11 +53,21 @@ fn tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression() {
             } else {
                 assert_eq!(v["cpu_backend"], "jit", "{module}: {v}");
                 if backend == AUTO_COLD {
-                    assert_eq!(v["tier0"]["outcome"], "declined", "{module}: {v}");
+                    // the probe stops at the register write, unless the JIT is ready first
+                    if v["tier0"]["outcome"] == "declined" {
+                        assert!(v["speculative"].is_null(), "{module}: {v}");
+                        assert_eq!(
+                            v["tier0"]["reason"],
+                            "the check needs what a probe may not do: Denied(RegisterWrite)",
+                            "{module}: {v}"
+                        );
+                    } else {
+                        assert_probe_outrun(&v, module);
+                    }
                 }
             }
         }
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = check_fixture(module, backend);
             assert_report(module, code, v, want);
         }

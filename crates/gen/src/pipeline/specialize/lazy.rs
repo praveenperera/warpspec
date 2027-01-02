@@ -19,6 +19,7 @@ use super::env::{Bound, Callable, Env, Frame, FrameId, Named, NamedKey, lookup};
 use super::folds::free_slots;
 use super::value::Demand;
 use super::{FunctionTarget, Halt, Mode, R, Spec, St, unsupported};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::EffectSummary;
 use crate::pipeline::core_ir::{CoreVal, EffectPhase};
 use crate::pipeline::types::DeclineReason;
@@ -106,7 +107,10 @@ impl<'a> Spec<'a> {
             return evaluate(self, d);
         }
         let Some(id) = frame.id() else {
-            return unsupported("a name with effects in a frame the walk does not follow");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a name with effects in a frame the walk does not follow",
+            );
         };
         let name = (id, idx);
         // an assignment lists the set as it is written, and an application may keep the function
@@ -251,7 +255,10 @@ impl<'a> Spec<'a> {
                 self.b.number_from(before);
             }
             if result.is_ok() && numbers != given {
-                return unsupported("a name with effects whose evaluations write different ones");
+                return unsupported(
+                    DeclineRule::EffectPlacement,
+                    "a name with effects whose evaluations write different ones",
+                );
             }
         }
         self.evaluations.push(

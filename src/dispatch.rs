@@ -57,7 +57,7 @@ use attempt::execute;
 use overflow::{InvariantOverflow, invariant_overflow, stats_at};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
-use policy::{claim_decline, interpret, interpret_only, took_over};
+use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
 use report::{Fallback, FallbackKind, Route};
 use warpspec_abi::wire::claim::TrapStage;
 
@@ -183,6 +183,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         },
         |outcome| match outcome {
             StartupOutcome::Settled(done) => {
+                if let Err(stop) = r.race_policy.admits(tier0::Alone::Startup) {
+                    startup_prints = done.prints.into_values();
+                    return Err(stop);
+                }
                 if let Backend::Gpu { cuda } = r.backend {
                     let found = output.settled_message(&done);
                     startup_prints = done.prints.into_values();
@@ -202,6 +206,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     Ok(plan) => plan,
                     Err(why) => return Ok(report::Completion::declined(why)),
                 };
+                if let Err(barred) = plan.interpreter() {
+                    r.race_policy.admits(tier0::Alone::Compiled(barred))?;
+                }
                 let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
                 output.report_progress(&ready);
                 let depth = plan.options.depth;
@@ -213,6 +220,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     ready.admit_dfid()?;
                 }
                 if let Some(route) = plan.interpreter_route(&ready, output.tlc.is_some()) {
+                    r.race_policy.admits(tier0::Alone::Interpreter)?;
                     race.give_up();
                     output.record_fallback(FallbackKind::Routed(route));
                     return interpret_only(ready, plan.interpreter(), &mut output);
@@ -223,7 +231,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     tier0: &mut race,
                     cpu_key: CacheKey::Uncomputed,
                 };
-                if plan.options.storage.checkpoint.active() {
+                let outcome = if plan.options.storage.checkpoint.active() {
                     let cpu = match r.backend {
                         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
                         Backend::Gpu { cuda } => {
@@ -234,9 +242,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                             ));
                         }
                     };
-                    return execute(ready, cpu, &plan, r.compile, engines, &mut output);
-                }
-                eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                    execute(ready, cpu, &plan, r.compile, engines, &mut output)
+                } else {
+                    eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                };
+                race.finish_compare(outcome, &mut output)
             }
         },
     );

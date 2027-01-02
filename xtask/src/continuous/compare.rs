@@ -4,12 +4,14 @@
 
 use super::panel::{Case, Family, Pool};
 use crate::bench::cli::completion::{
-    BuildReceipt, Capture, Change, Completion, Expected, Mode, Receipts, Reference, Required,
-    Route, SearchReceipt, compare_dispatch, compare_expected, compare_search,
+    BuildReceipt, Capture, Change, Completion, Expected, Gap, Mode, Partial, Receipts, Reference,
+    Required, Route, SearchReceipt, compare_dispatch, compare_expected, compare_partial,
+    compare_search,
 };
-use crate::bench::cli::{CpuEngine, Verdict};
+use crate::bench::cli::{CpuEngine, Totals, Verdict};
 use color_eyre::eyre::Result;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum Owner {
@@ -73,86 +75,188 @@ fn shown<T: ToString>(evidence: &Evidence<T>) -> String {
     }
 }
 
-/// The reference to grade against and its text, where `None` means no second binary was asked
-fn referenced<T: ToString>(baseline: &Option<Evidence<T>>) -> (Reference<'_, T>, String) {
-    match baseline {
-        None => (Reference::Unrecorded, "no reference".into()),
-        Some(evidence) => (Reference::Measured(evidence.as_ref().ok()), shown(evidence)),
+/// What a second binary has to compare with
+pub enum Before<T> {
+    /// No second binary was asked
+    Unasked,
+    /// The saved report has no process of these inputs
+    Unsampled(String),
+    Ran(T),
+}
+
+/// The forced build, forced search and cold automatic search of one binary
+pub struct Side {
+    receipts: Evidence<Receipts>,
+    partial: Partial,
+    gaps: BTreeMap<Mode, Gap>,
+}
+
+impl Side {
+    pub fn parse(build: &Capture, run: &Capture, auto: &Capture) -> Self {
+        let partial = Partial::parse(build, run, auto);
+        let gaps = Partial::MODES
+            .into_iter()
+            .zip([build, run, auto])
+            .filter(|(mode, _)| !partial.shows(*mode))
+            .filter_map(|(mode, capture)| Some((mode, Gap::of(capture)?)))
+            .collect();
+        Self {
+            receipts: Receipts::parse(build, run, auto).map_err(|e| format!("{e:#}")),
+            partial,
+            gaps,
+        }
+    }
+
+    fn conclusive(&self) -> Option<&Receipts> {
+        self.receipts.as_ref().ok().filter(|r| r.is_conclusive())
     }
 }
 
-/// Grades a row's forced build, forced search and cold automatic search
-pub fn admission(
-    case: &Case,
-    baseline: &Option<Evidence<Receipts>>,
-    candidate: &Evidence<Receipts>,
-) -> (Change, Vec<Finding>) {
-    let (reference, before) = referenced(baseline);
-    let change = compare_expected(reference, &case.oracle, candidate.as_ref().ok());
-    let delta = format!("{before} -> {}", shown(candidate));
-    let mut findings = Vec::new();
-    match change {
-        Change::Same | Change::Gained => {}
-        Change::Lost => findings.push(Owner::Gen.finding(Mode::Jit, "admission", delta)),
-        Change::Wider { from, to } => {
-            findings.push(Owner::Gen.finding(Mode::Jit, "state_words", format!("{from} -> {to}")));
+/// What a row reports: alerts fail the run, notes only say what the row could not show
+#[derive(Debug, Default)]
+pub struct Findings {
+    pub alerts: Vec<Finding>,
+    pub notes: Vec<Finding>,
+}
+
+/// Grades a row's forced build, forced search and cold automatic search.
+///
+/// A row whose reference gave no whole evidence passes on the candidate's own, if the oracle
+/// settles the answer and no process got worse. A row whose gaps the manifest lists passes
+/// without those processes, and its entry must go once one of them leaves evidence
+pub fn admission(case: &Case, before: &Before<Side>, new: &Side) -> (Change, Findings) {
+    let mut found = Findings::default();
+    let candidate = new.receipts.as_ref().ok();
+    let (old, was) = match before {
+        Before::Unasked => (None, "no reference".into()),
+        Before::Unsampled(why) => (None, format!("no evidence: {why}")),
+        Before::Ran(old) => (Some(old), shown(&old.receipts)),
+    };
+    let delta = format!("{was} -> {}", shown(&new.receipts));
+    let listed = case.known.as_ref().filter(|known| known.gaps() == new.gaps);
+    let change = match (before, listed) {
+        (Before::Unsampled(_), _) => Change::Undecided,
+        (Before::Unasked | Before::Ran(_), Some(_)) => {
+            let shows = |mode: &Mode| new.gaps.contains_key(mode) || new.partial.shows(*mode);
+            if Partial::MODES.iter().all(shows) {
+                let none = Partial::default();
+                let old = old.map_or(&none, |old| &old.partial);
+                compare_partial(old, &case.oracle, &new.partial)
+            } else {
+                Change::Undecided
+            }
         }
+        (Before::Unasked, None) => compare_expected(Reference::Unrecorded, &case.oracle, candidate),
+        (Before::Ran(old), None) => match old.conclusive() {
+            Some(old) => compare_expected(Reference::Measured(Some(old)), &case.oracle, candidate),
+            None => match compare_expected(Reference::Unrecorded, &case.oracle, candidate) {
+                Change::Same => compare_partial(&old.partial, &case.oracle, &new.partial),
+                change @ (Change::Gained
+                | Change::Lost
+                | Change::Wider { .. }
+                | Change::AnswerChanged
+                | Change::Undecided) => change,
+            },
+        },
+    };
+    match change {
+        Change::Same | Change::Gained => {
+            if let Some(listed) = listed {
+                found.notes.push(Owner::Dispatch.finding(
+                    Mode::Auto,
+                    "gap",
+                    format!("known {:?}: {}", new.gaps, listed.reason),
+                ));
+            } else if old.is_some_and(|old| old.conclusive().is_none()) {
+                let note = format!("only the oracle confirms the answer: {delta}");
+                found
+                    .notes
+                    .push(Owner::Dispatch.finding(Mode::Auto, "reference", note));
+            }
+        }
+        Change::Lost => found
+            .alerts
+            .push(Owner::Gen.finding(Mode::Jit, "admission", delta)),
+        Change::Wider { from, to } => found.alerts.push(Owner::Gen.finding(
+            Mode::Jit,
+            "state_words",
+            format!("{from} -> {to}"),
+        )),
         Change::AnswerChanged => {
-            let owner = candidate
-                .as_ref()
-                .ok()
-                .and_then(Receipts::automatic)
-                .map_or(Owner::Dispatch, |search| {
-                    Owner::of_answer(&case.oracle, search.route)
-                });
-            findings.push(owner.finding(
+            let owner = new.partial.automatic().map_or(Owner::Dispatch, |search| {
+                Owner::of_answer(&case.oracle, search.route)
+            });
+            found.alerts.push(owner.finding(
                 Mode::Auto,
                 "answer",
                 format!("{delta}, expected {:?}", case.oracle),
             ));
         }
         Change::Undecided => {
-            let (mode, owner) = match candidate.as_ref().map(Receipts::completion) {
-                Ok(Completion::TimedOut) => (Mode::Jit, Owner::Gen),
-                Ok(
+            let (mode, owner) = match candidate.map(Receipts::completion) {
+                Some(Completion::TimedOut) => (Mode::Jit, Owner::Gen),
+                Some(
                     Completion::Compiled { .. }
                     | Completion::Fallback(_)
                     | Completion::Interpreted
                     | Completion::Settled
                     | Completion::Refused,
                 )
-                | Err(_) => (Mode::Auto, Owner::Dispatch),
+                | None => (Mode::Auto, Owner::Dispatch),
             };
-            findings.push(owner.finding(mode, "evidence", delta));
+            found.alerts.push(owner.finding(mode, "evidence", delta));
         }
     }
-    let route = |evidence: &Evidence<Receipts>| {
-        let search = evidence.as_ref().ok().and_then(Receipts::automatic)?;
-        Some(search.route)
-    };
-    if let (Some(from), Some(to)) = (baseline.as_ref().and_then(route), route(candidate))
+    if let Some(known) = &case.known {
+        let gone = known.gaps().into_keys();
+        for mode in gone.filter(|mode| new.partial.shows(*mode)) {
+            let why = "no longer a gap, so its entry in the manifest must go";
+            found
+                .alerts
+                .push(Owner::Dispatch.finding(mode, "gap", why.into()));
+        }
+    }
+    let route = |side: &Side| side.partial.automatic().map(|search| search.route);
+    if let (Some(from), Some(to)) = (old.and_then(route), route(new))
         && !compare_dispatch(from, to).holds()
     {
-        findings.push(Owner::Dispatch.finding(Mode::Auto, "engine", format!("{from} -> {to}")));
+        found
+            .alerts
+            .push(Owner::Dispatch.finding(Mode::Auto, "engine", format!("{from} -> {to}")));
     }
-    (change, findings)
+    (change, found)
 }
 
 /// Grades a row's forced interpreter search
 pub fn interpreter(
     case: &Case,
-    baseline: &Option<Evidence<SearchReceipt>>,
+    before: &Before<Evidence<SearchReceipt>>,
     candidate: &Evidence<SearchReceipt>,
-) -> Option<Finding> {
-    let (reference, before) = referenced(baseline);
+) -> Findings {
+    let (reference, was) = match before {
+        Before::Unasked => (Reference::Unrecorded, "no reference".into()),
+        Before::Unsampled(why) => (Reference::Measured(None), format!("no evidence: {why}")),
+        Before::Ran(Ok(old)) => (Reference::Measured(Some(old)), old.to_string()),
+        Before::Ran(missing @ Err(_)) => (Reference::Unrecorded, shown(missing)),
+    };
     let change = compare_search(
         Required::Interp,
         reference,
         &case.oracle,
         candidate.as_ref().ok(),
     );
+    let delta = format!("{was} -> {}", shown(candidate));
+    let mut found = Findings::default();
     let (owner, metric) = match change {
-        Change::Same | Change::Gained => return None,
+        Change::Same | Change::Gained => {
+            if matches!(before, Before::Ran(Err(_))) {
+                let note = format!("only the oracle confirms the answer: {delta}");
+                found
+                    .notes
+                    .push(Owner::Interp.finding(Mode::Interp, "reference", note));
+            }
+            return found;
+        }
         Change::Lost | Change::Wider { .. } => (Owner::Dispatch, "engine"),
         Change::AnswerChanged => (
             candidate
@@ -162,11 +266,10 @@ pub fn interpreter(
         ),
         Change::Undecided => (Owner::Interp, "evidence"),
     };
-    Some(owner.finding(
-        Mode::Interp,
-        metric,
-        format!("{before} -> {}", shown(candidate)),
-    ))
+    found
+        .alerts
+        .push(owner.finding(Mode::Interp, metric, delta));
+    found
 }
 
 /// What a process that finished its job cost. A decline or a failure has no comparable cost
@@ -175,20 +278,23 @@ struct Cost {
     wall_ms: f64,
     peak_kib: u64,
     owner: Owner,
+    /// The states a search visited, where it reports them
+    totals: Option<Totals>,
 }
 
 impl Cost {
     fn of(mode: Mode, capture: &Capture) -> Option<Self> {
-        let owner = match mode {
+        let (owner, totals) = match mode {
             Mode::Build => match BuildReceipt::parse(capture).ok()?.0 {
-                BuildReceipt::Built => Owner::Gen,
+                BuildReceipt::Built => (Owner::Gen, None),
                 BuildReceipt::Declined(_)
                 | BuildReceipt::Refused
                 | BuildReceipt::Limit
                 | BuildReceipt::Settled => return None,
             },
             Mode::Jit | Mode::Auto | Mode::Diagnostic | Mode::Interp => {
-                Owner::of_route(SearchReceipt::parse(capture).ok()?.route)
+                let search = SearchReceipt::parse(capture).ok()?;
+                (Owner::of_route(search.route), search.answer.totals)
             }
         };
         let process = capture.exited().ok()?;
@@ -196,15 +302,49 @@ impl Cost {
             wall_ms: process.wall.as_secs_f64() * 1000.,
             peak_kib: process.peak_rss.0 / 1024,
             owner,
+            totals,
         })
     }
 }
 
-/// Flags one process that took far longer or held far more memory than the baseline's
-pub fn costs(mode: Mode, baseline: &Capture, candidate: &Capture) -> Vec<Finding> {
+/// The memory of a compile that only the candidate completes, as its forced build measures it.
+///
+/// The cold automatic search compiles beside the interpreter, so it holds that much more
+/// whichever of them answers first
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewCompile {
+    peak_kib: u64,
+}
+
+impl NewCompile {
+    pub fn of(baseline: &Capture, candidate: &Capture) -> Self {
+        let declined = baseline.exited().is_ok() && Cost::of(Mode::Build, baseline).is_none();
+        match Cost::of(Mode::Build, candidate) {
+            Some(build) if declined => Self {
+                peak_kib: build.peak_kib,
+            },
+            Some(_) | None => Self::default(),
+        }
+    }
+}
+
+/// Flags one process that took far longer or held far more memory than the baseline's.
+///
+/// A model that draws random values does other work in each run, so two runs of it compare
+/// only where they visited as many states
+pub fn costs(
+    case: &Case,
+    mode: Mode,
+    baseline: &Capture,
+    candidate: &Capture,
+    compile: NewCompile,
+) -> Vec<Finding> {
     let (Some(old), Some(new)) = (Cost::of(mode, baseline), Cost::of(mode, candidate)) else {
         return Vec::new();
     };
+    if matches!(case.oracle, Expected::VariableSuccess) && old.totals != new.totals {
+        return Vec::new();
+    }
     let mut findings = Vec::new();
     if new.wall_ms - old.wall_ms >= 50. && new.wall_ms >= 2. * old.wall_ms {
         findings.push(new.owner.finding(
@@ -213,7 +353,7 @@ pub fn costs(mode: Mode, baseline: &Capture, candidate: &Capture) -> Vec<Finding
             format!("{:.2} -> {:.2}", old.wall_ms, new.wall_ms),
         ));
     }
-    if new.peak_kib.saturating_sub(old.peak_kib) >= 8192
+    if new.peak_kib.saturating_sub(old.peak_kib) >= 8192 + compile.peak_kib
         && new.peak_kib as f64 >= 1.5 * old.peak_kib as f64
     {
         findings.push(Owner::Store.finding(
@@ -306,6 +446,7 @@ pub fn growth(
 
 #[cfg(test)]
 mod tests {
+    use super::super::panel::Known;
     use super::*;
     use crate::bench::cli::{Bytes, Exited, SearchTotals};
     use serde_json::{Value, json};
@@ -322,6 +463,9 @@ mod tests {
                 distinct: 2,
                 depth: 2,
             }),
+            limit_secs: None,
+            known: None,
+            folder: None,
         }
     }
 
@@ -352,24 +496,21 @@ mod tests {
         })
     }
 
-    fn receipts(build: &Value, run: &Value, auto: &Value) -> Evidence<Receipts> {
+    fn side(build: &Value, run: &Value, auto: &Value) -> Side {
         let c = |r| capture(r, 20, 8000);
-        Receipts::parse(&c(build), &c(run), &c(auto)).map_err(|e| format!("{e:#}"))
+        Side::parse(&c(build), &c(run), &c(auto))
     }
 
-    fn compiled(words: u32) -> Evidence<Receipts> {
-        receipts(&built(words), &report("jit", words), &report("jit", words))
+    fn compiled(words: u32) -> Side {
+        side(&built(words), &report("jit", words), &report("jit", words))
     }
 
     fn metrics(findings: &[Finding]) -> Vec<(Owner, &'static str)> {
         findings.iter().map(|f| (f.owner, f.metric)).collect()
     }
 
-    #[test]
-    fn a_silent_fallback_with_the_right_answer_is_reported() {
-        let mut auto = report("interp", 1);
-        auto["compile"] = Value::Null;
-        auto["tier0"] = json!({"outcome":"fallback","fallback_kind":"declined"});
+    /// The forced build and search of a model the JIT does not support
+    fn declined() -> Value {
         let mut declined = report("jit", 1);
         declined["result"] = json!("stopped");
         declined["exit_code"] = json!(1);
@@ -377,44 +518,161 @@ mod tests {
         declined["stats"] = Value::Null;
         declined["compile"] = json!({"outcome":"declined","reason":"tuple_key"});
         declined["error"] = json!({"kind":"generation","reason":"unsupported","message":"x"});
-        let new = receipts(&declined, &declined, &auto);
-        let (change, findings) = admission(&case(1), &Some(compiled(1)), &new);
+        declined
+    }
+
+    fn interpreted() -> Value {
+        let mut auto = report("interp", 1);
+        auto["compile"] = Value::Null;
+        auto["tier0"] = json!({"outcome":"fallback","fallback_kind":"declined"});
+        auto
+    }
+
+    /// The same processes, of which those in `modes` ran out of time
+    fn late(build: &Value, run: &Value, auto: &Value, modes: &[Mode]) -> Side {
+        let c = |mode, r| {
+            if modes.contains(&mode) {
+                Capture::TimedOut
+            } else {
+                capture(r, 20, 8000)
+            }
+        };
+        Side::parse(
+            &c(Mode::Build, build),
+            &c(Mode::Jit, run),
+            &c(Mode::Auto, auto),
+        )
+    }
+
+    #[test]
+    fn a_silent_fallback_with_the_right_answer_is_reported() {
+        let new = || side(&declined(), &declined(), &interpreted());
+        let (change, found) = admission(&case(1), &Before::Ran(compiled(1)), &new());
         assert_eq!(change, Change::Lost);
         assert_eq!(
-            metrics(&findings),
+            metrics(&found.alerts),
             [(Owner::Gen, "admission"), (Owner::Dispatch, "engine")]
         );
         // with no baseline there is nothing to lose, and the answer is right
-        assert_eq!(admission(&case(1), &None, &new).0, Change::Same);
-        let (change, findings) = admission(&case(1), &Some(new), &compiled(1));
-        assert_eq!((change, findings.len()), (Change::Gained, 0));
+        assert_eq!(
+            admission(&case(1), &Before::Unasked, &new()).0,
+            Change::Same
+        );
+        let (change, found) = admission(&case(1), &Before::Ran(new()), &compiled(1));
+        assert_eq!((change, found.alerts.len()), (Change::Gained, 0));
     }
 
     #[test]
     fn each_failed_grade_names_its_subsystem() {
         let mut wrong = report("jit", 1);
         wrong["stats"]["depth"] = json!(1);
-        let late = Receipts::parse(
-            &capture(&built(1), 20, 8000),
-            &Capture::TimedOut,
-            &capture(&report("jit", 1), 20, 8000),
-        )
-        .map_err(|e| format!("{e:#}"));
+        let (build, run) = (built(1), report("jit", 1));
         for (new, finding) in [
             (compiled(2), (Owner::Gen, "state_words")),
+            (side(&build, &run, &wrong), (Owner::Gen, "answer")),
             (
-                receipts(&built(1), &report("jit", 1), &wrong),
-                (Owner::Gen, "answer"),
+                late(&build, &run, &run, &[Mode::Jit]),
+                (Owner::Gen, "evidence"),
             ),
-            (late, (Owner::Gen, "evidence")),
-            (Err("timed out".into()), (Owner::Dispatch, "evidence")),
+            (
+                late(&build, &run, &run, &[Mode::Auto]),
+                (Owner::Dispatch, "evidence"),
+            ),
         ] {
-            let (change, findings) = admission(&case(1), &Some(compiled(1)), &new);
+            let (change, found) = admission(&case(1), &Before::Ran(compiled(1)), &new);
             assert!(!change.holds());
-            assert_eq!(metrics(&findings), [finding]);
+            assert_eq!(metrics(&found.alerts), [finding]);
         }
-        let (change, _) = admission(&case(1), &Some(Err("changed inputs".into())), &compiled(1));
+        let unsampled = Before::Unsampled("changed inputs".into());
+        let (change, _) = admission(&case(1), &unsampled, &compiled(1));
         assert_eq!(change, Change::Undecided);
+    }
+
+    #[test]
+    fn a_reference_without_evidence_leaves_the_oracle_to_decide() {
+        // an older report names no reason the decoder knows
+        let mut unknown = declined();
+        unknown["compile"] = Value::Null;
+        let unread = || Before::Ran(side(&unknown, &unknown, &interpreted()));
+        let (change, found) = admission(&case(1), &unread(), &compiled(1));
+        assert!(change.holds() && found.alerts.is_empty());
+        assert_eq!(metrics(&found.notes), [(Owner::Dispatch, "reference")]);
+
+        let mut unsettled = case(1);
+        unsettled.oracle = Expected::Timeout;
+        assert_eq!(
+            admission(&unsettled, &unread(), &compiled(1)).0,
+            Change::Undecided
+        );
+        let mut wrong = report("jit", 1);
+        wrong["stats"]["depth"] = json!(1);
+        let wrong = side(&built(1), &wrong, &wrong);
+        assert_eq!(
+            admission(&case(1), &unread(), &wrong).0,
+            Change::AnswerChanged
+        );
+
+        // what the reference did show still holds the candidate
+        let run = report("jit", 1);
+        let slow = || Before::Ran(late(&built(1), &run, &run, &[Mode::Auto]));
+        let fallen = side(&declined(), &declined(), &interpreted());
+        assert_eq!(admission(&case(1), &slow(), &fallen).0, Change::Lost);
+        let wider = Change::Wider {
+            from: 1.try_into().unwrap(),
+            to: 2.try_into().unwrap(),
+        };
+        assert_eq!(admission(&case(1), &slow(), &compiled(2)).0, wider);
+    }
+
+    #[test]
+    fn a_listed_row_passes_only_while_the_named_processes_do_not_finish() {
+        let (build, run) = (built(1), report("jit", 1));
+        let both = [Mode::Jit, Mode::Auto];
+        let mut listed = case(1);
+        listed.oracle = Expected::Timeout;
+        listed.known = Some(Known {
+            build: None,
+            jit: Some(Gap::Timeout),
+            auto: Some(Gap::Timeout),
+            reason: "60 million states".into(),
+        });
+        let slow = || late(&build, &run, &run, &both);
+        let grade = |old: Side, new: Side| {
+            let (change, found) = admission(&listed, &Before::Ran(old), &new);
+            (change, metrics(&found.alerts), metrics(&found.notes))
+        };
+        let known = vec![(Owner::Dispatch, "gap")];
+        assert_eq!(grade(slow(), slow()), (Change::Same, vec![], known.clone()));
+        assert_eq!(
+            admission(&case(1), &Before::Ran(slow()), &slow()).0,
+            Change::Undecided
+        );
+
+        // it finishes now, in one process or in both
+        assert_eq!(
+            grade(compiled(1), compiled(1)),
+            (Change::Same, [known.clone(), known].concat(), vec![])
+        );
+        let (_, alerts, _) = grade(slow(), late(&build, &run, &run, &[Mode::Jit]));
+        assert!(alerts.contains(&(Owner::Dispatch, "gap")));
+
+        // a process that finished before, a crash, and a build that got worse are no exception
+        assert_eq!(
+            grade(late(&build, &run, &run, &[Mode::Jit]), slow()).0,
+            Change::Undecided
+        );
+        let refused = side(&build, &declined(), &declined());
+        assert_eq!(grade(slow(), refused).0, Change::Undecided);
+        let crashed = Side::parse(
+            &Capture::Faulted {
+                detail: "signal".into(),
+            },
+            &Capture::TimedOut,
+            &Capture::TimedOut,
+        );
+        assert_eq!(grade(slow(), crashed).0, Change::Undecided);
+        let fallen = late(&declined(), &run, &run, &both);
+        assert_eq!(grade(slow(), fallen).0, Change::Lost);
     }
 
     #[test]
@@ -422,11 +680,21 @@ mod tests {
         let run = |engine: &str| -> Evidence<SearchReceipt> {
             SearchReceipt::parse(&capture(&report(engine, 1), 20, 8000)).map_err(|e| e.to_string())
         };
-        assert!(interpreter(&case(1), &None, &run("interp")).is_none());
-        let finding = interpreter(&case(1), &None, &run("jit")).unwrap();
-        assert_eq!((finding.owner, finding.metric), (Owner::Dispatch, "engine"));
-        let finding = interpreter(&case(1), &Some(run("interp")), &Err("timed out".into()));
-        assert_eq!(finding.unwrap().metric, "evidence");
+        let grade = |before, new| {
+            let found = interpreter(&case(1), &before, &new);
+            (metrics(&found.alerts), metrics(&found.notes))
+        };
+        assert_eq!(grade(Before::Unasked, run("interp")), (vec![], vec![]));
+        let engine = vec![(Owner::Dispatch, "engine")];
+        assert_eq!(grade(Before::Unasked, run("jit")), (engine, vec![]));
+        let evidence = vec![(Owner::Interp, "evidence")];
+        let late = || Err("timed out".to_string());
+        assert_eq!(
+            grade(Before::Ran(run("interp")), late()),
+            (evidence, vec![])
+        );
+        let note = vec![(Owner::Interp, "reference")];
+        assert_eq!(grade(Before::Ran(late()), run("interp")), (vec![], note));
     }
 
     #[test]
@@ -434,13 +702,63 @@ mod tests {
         let old = capture(&report("jit", 1), 20, 8000);
         let new = capture(&report("interp", 1), 80, 18000);
         assert_eq!(
-            metrics(&costs(Mode::Auto, &old, &new)),
+            metrics(&costs(
+                &case(1),
+                Mode::Auto,
+                &old,
+                &new,
+                NewCompile::default()
+            )),
             [(Owner::Interp, "wall_ms"), (Owner::Store, "peak_kib")]
         );
+        let costs = |mode, old, new| costs(&case(1), mode, old, new, NewCompile::default());
         let noise = capture(&report("jit", 1), 55, 14000);
         assert!(costs(Mode::Auto, &old, &noise).is_empty());
         assert!(costs(Mode::Build, &old, &new).is_empty());
         assert!(costs(Mode::Auto, &Capture::TimedOut, &new).is_empty());
+    }
+
+    #[test]
+    fn a_random_model_costs_only_as_much_as_it_visits() {
+        let mut random = case(1);
+        random.oracle = Expected::VariableSuccess;
+        let run = |generated: u64, wall_ms| {
+            let mut run = report("jit", 1);
+            run["stats"]["generated"] = json!(generated);
+            capture(&run, wall_ms, 8000)
+        };
+        let old = run(67529, 65);
+        let slower = |case: &Case, new| {
+            let found = costs(case, Mode::Jit, &old, &new, NewCompile::default());
+            !found.is_empty()
+        };
+        assert!(!slower(&random, run(1538583, 272)));
+        assert!(slower(&random, run(67529, 272)));
+        assert!(slower(&case(1), run(1538583, 272)));
+    }
+
+    #[test]
+    fn only_a_new_compile_may_hold_the_compilers_memory() {
+        let build = |peak_kib| capture(&built(1), 1400, peak_kib);
+        let none = capture(&declined(), 60, 26000);
+        let auto = |engine: &str, peak_kib| capture(&report(engine, 1), 1600, peak_kib);
+        let old = auto("interp", 31000);
+        let grade =
+            |compile, new: &Capture| metrics(&costs(&case(1), Mode::Auto, &old, new, compile));
+        let compile = NewCompile::of(&none, &build(140000));
+        // the interpreter may answer first, and the compiler ran all the same
+        for engine in ["jit", "interp"] {
+            assert_eq!(grade(compile, &auto(engine, 155000)), []);
+            let growth = [(Owner::Store, "peak_kib")];
+            assert_eq!(grade(compile, &auto(engine, 180000)), growth);
+            for known in [
+                NewCompile::of(&build(140000), &build(140000)),
+                NewCompile::of(&none, &none),
+                NewCompile::of(&Capture::TimedOut, &build(140000)),
+            ] {
+                assert_eq!(grade(known, &auto(engine, 155000)), growth);
+            }
+        }
     }
 
     #[test]

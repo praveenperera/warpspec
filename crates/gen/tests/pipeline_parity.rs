@@ -1674,7 +1674,7 @@ Inv == x = 1",
         .compiled
         .expect("startup gives snapshot")
         .expect("compiles with arena sink");
-    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(model.lir().meta.init_at, vec![1, 0]);
     assert_eq!(
         model.found().stop,
@@ -2446,4 +2446,37 @@ Safe == [] (f[<<1,1,2>>] \in BOOLEAN)",
         "PROPERTY Safe",
     )
     .compiles(End::Pass, (2, 3, 2));
+}
+
+#[test]
+fn view_adds_no_state_layout_words() {
+    let main = r#"EXTENDS Naturals, Sequences
+VARIABLES x, tag, hist
+Init == x \in 0..2 /\ tag \in {"a", "b"} /\ hist = <<>>
+Next == x < 3 /\ x' = x + 1 /\ UNCHANGED tag /\ hist' = Append(hist, x)
+W == [i \in 0..2 |-> i * 10]
+Plain == x
+Picky == W[x]
+Pair == <<x, {x, 3 - x}, [k |-> tag]>>"#;
+    let base = case("ViewBaseLayout", main, "CHECK_DEADLOCK FALSE")
+        .compile_only()
+        .expect("base compiles");
+    for (view, answer) in [
+        ("Plain", Answer::Compiles(End::Pass, (4, 9, 2))),
+        ("Picky", Answer::Compiles(End::NextError, (3, 9, 1))),
+        ("Pair", Answer::Compiles(End::Pass, (8, 12, 2))),
+    ] {
+        let compiled = case(
+            &format!("ViewLayout{view}"),
+            main,
+            &format!("CHECK_DEADLOCK FALSE\nVIEW {view}"),
+        )
+        .gives(answer)
+        .expect("VIEW compiles");
+        assert_eq!(
+            compiled.lir().meta.words,
+            base.lir().meta.words,
+            "{view}: VIEW must not add state layout words"
+        );
+    }
 }

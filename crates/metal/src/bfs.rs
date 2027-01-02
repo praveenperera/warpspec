@@ -336,7 +336,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
     fn stepper() -> Model {
         Model::raw_for_test(
             ModelMeta {
-                dropped_checks: false,
+                checks: warpspec_lir::CheckCoverage::UNPRUNED,
                 name: "stepper".into(),
                 words: 1,
                 init: vec![1],
@@ -349,7 +349,6 @@ bool fingerprint(thread const State& st, thread ulong& key) {
                 runtime: None,
                 uses_intern: false,
                 invariant_failed: false,
-                pruned: Default::default(),
                 init_at: Vec::new(),
                 tlc_action_ids: Vec::new(),
                 cursor_words: 1,
@@ -552,7 +551,9 @@ bool fingerprint(thread const State& st, thread ulong& key) {
     #[test]
     fn a_model_that_left_out_a_check_never_reaches_the_search() {
         let mut m = stepper();
-        m.meta_mut_for_test().dropped_checks = true;
+        m.meta_mut_for_test().checks = warpspec_lir::CheckCoverage::Incomplete(
+            warpspec_lir::MissingChecks::Configured(warpspec_lir::PrunedChecks::NotNeeded),
+        );
         let Err(err) = run(&m, &Options::fixed(MIN_SLOTS_LOG2, 64)) else {
             panic!("a verdict search of a probe's model");
         };
@@ -565,9 +566,12 @@ bool fingerprint(thread const State& st, thread ulong& key) {
     #[test]
     fn a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness() {
         let mut dropped = stepper();
-        dropped.meta_mut_for_test().dropped_checks = true;
+        dropped.meta_mut_for_test().checks = warpspec_lir::CheckCoverage::Incomplete(
+            warpspec_lir::MissingChecks::Configured(warpspec_lir::PrunedChecks::NotNeeded),
+        );
         let mut skipped = stepper();
-        skipped.meta_mut_for_test().pruned = warpspec_lir::meta::Pruned::Skipped;
+        skipped.meta_mut_for_test().checks =
+            warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Pruned);
         for (m, why) in [
             (
                 dropped,

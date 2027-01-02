@@ -195,13 +195,14 @@ fn compile_direct_live_parts(
     let meta = model.meta();
     let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
     warpspec_gpu::check_model_checks(meta).map_err(|refusal| match refusal {
-        ChecksRefusal::SkippedPruned if lir.meta.pruned_checks => {
+        ChecksRefusal::SkippedPruned if lir.meta.checks.needs_pruned_checks() => {
             CompileError::Direct(Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND))
         }
         ChecksRefusal::SkippedPruned
         | ChecksRefusal::Init(_)
         | ChecksRefusal::DroppedChecks
-        | ChecksRefusal::MissingLiveness(_)
+        | ChecksRefusal::NoLiveness
+        | ChecksRefusal::UnsupportedLiveness(_)
         | ChecksRefusal::PrunedLiveness
         | ChecksRefusal::SymmetryLiveness
         | ChecksRefusal::ViewLiveness
@@ -868,8 +869,8 @@ pub fn run_cuda(kernels: &LiveKernels, opts: &Options) -> R<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use warpspec_lir::meta::{ModelMeta, Pruned};
+    use warpspec_lir::meta::ModelMeta;
+    use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 
     use super::{
         Arg, Blocker, ChecksRefusal, CompileError, Device, GpuModule, LiveError, LiveKernels,
@@ -906,16 +907,11 @@ mod tests {
 
     #[test]
     fn incomplete_checks_stop_liveness_before_device_access() {
-        let mut dropped = ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata");
+        let mut dropped = ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None);
         let mut skipped = dropped.clone();
-        dropped.dropped_checks = true;
-        skipped.pruned = Pruned::Skipped;
+        dropped.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
+        skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
         let opts = Options {
             states: 1,
             edges: 1,
@@ -951,7 +947,7 @@ mod tests {
         use warpspec_lir::build::{ModuleBuilder, StagedVal};
         use warpspec_lir::ir::{Int, Pass, Ty};
 
-        let mut mb = ModuleBuilder::new();
+        let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         mb.set_init(1, vec![0], 1);
         mb.add_u64_const("W", 1).expect("W");
         let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
@@ -972,8 +968,8 @@ mod tests {
         .expect("fingerprint");
         let mut module = mb.finish().expect("module");
         if pruned_checks {
-            module.meta.pruned_checks = true;
-            module.meta.pruned_lowered = true;
+            module.meta.checks =
+                CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(Vec::new())));
         }
         let verified = warpspec_lir::verify::verify(module).expect("verified");
         GpuModule::try_from(verified).expect("gpu module")
@@ -983,18 +979,13 @@ mod tests {
     fn compile_direct_live_preserves_pruned_and_dropped_refusal_kinds() {
         use warpspec_lir::gpu::Kind;
 
-        let base_meta = ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata");
+        let base_meta = ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None);
         let plain_ir = minimal_gpu_module(false);
         let pruned_ir = minimal_gpu_module(true);
 
         let mut dropped = base_meta.clone();
-        dropped.dropped_checks = true;
+        dropped.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
         let dropped_model = Model::raw_for_test(dropped, String::new());
         let Err(CompileError::Direct(blocker)) =
             compile_direct_live_parts(&dropped_model, &plain_ir, "sm_89", None)
@@ -1012,7 +1003,7 @@ mod tests {
         );
 
         let mut skipped = base_meta;
-        skipped.pruned = Pruned::Skipped;
+        skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
         let skipped_model = Model::raw_for_test(skipped, String::new());
         let Err(CompileError::Direct(blocker)) =
             compile_direct_live_parts(&skipped_model, &plain_ir, "sm_89", None)

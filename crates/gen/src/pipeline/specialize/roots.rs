@@ -3,21 +3,25 @@
 use std::collections::{BTreeMap, HashMap};
 
 use env::Env;
-use warpspec_abi::RunRegister;
-use warpspec_sema::hir::Expr;
-use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
+use warpspec_abi::{FaultStage, RunRegister};
+use warpspec_sema::hir::{Expr, VarId};
+use warpspec_sema::startup::{ActiveCheck, ActiveConstraint, TemporalAtom, TemporalTest};
 
 use super::super::analysis;
 use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
-    Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
-    StateValue, StepAtom, action_raises, run_register,
+    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Initial, Invariant,
+    LiveProgram, Slot, StateAtom, StateValue, StepAtom, action_raises, registers_set, run_register,
 };
-use super::super::types::{CoreVal, DeclineReason};
-use super::outcome::{Fails, refused, unsupported};
+use super::super::types::{CoreVal, DeclineReason, DeclineRule};
+use super::action::ActionLevels;
+use super::outcome::{Fails, declined, judge_prefix, refused, unsupported};
 use super::sites::Raising;
-use super::{InitRegisters, LeftByInit, Mode, R, RegisterValue, Spec, St, env, static_bool};
+use super::{
+    InitRegisters, LeftByInit, MAX_UNROLL, Mode, NodeBudget, R, RegisterValue, Spec, St, env,
+    static_bool,
+};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
 /// different subsets of the slots. Index each result by exactly the inputs
@@ -46,11 +50,11 @@ impl<'a> InitTest<'a> {
             let statements = s.close();
             let answer = answer?;
             if !statements.is_empty() {
-                return unsupported("a residual initial predicate");
+                return unsupported(DeclineRule::RuntimeOperand, "a residual initial predicate");
             }
             match static_bool(&answer) {
                 Some(b) => Ok((b, reads)),
-                None => unsupported("a dynamic initial predicate"),
+                None => unsupported(DeclineRule::RuntimeOperand, "a dynamic initial predicate"),
             }
         });
         std::mem::swap(&mut s.budget, &mut s.init_trials.work);
@@ -66,13 +70,28 @@ impl<'a> InitTest<'a> {
         } else {
             // Bound the cost of looking up a short circuit with many paths.
             if self.tables.len() >= 16 {
-                return unsupported("too many initial predicate projections");
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "too many initial predicate projections",
+                );
             }
             s.charge(slots.len())?;
             self.tables.push((slots, HashMap::from([(index, answer)])));
         }
         Ok(answer)
     }
+}
+
+/// How many members of a known set the walk of Init writes out one by one. It runs once, so a
+/// small program comes first, then a loop over every set, then a region for each member where
+/// only that lets the walk be written
+const INIT_UNROLLS: [usize; 3] = [16, 1, MAX_UNROLL];
+
+/// What `registers` hold, as a compiled search can read it
+fn held(registers: &BTreeMap<RunRegister, RegisterValue>) -> BTreeMap<RunRegister, LeftByInit> {
+    (registers.iter())
+        .map(|(key, v)| (*key, LeftByInit::of(v)))
+        .collect()
 }
 
 impl<'a> Spec<'a> {
@@ -99,9 +118,101 @@ impl<'a> Spec<'a> {
             primed: vec![None; self.vars()],
         };
         let r = self.action_root(init, &None, st).map_err(refused);
-        let left = self.regs.take().into_iter().flat_map(|r| r.values);
-        self.init_left = left.map(|(key, v)| (key, LeftByInit::of(&v))).collect();
+        let left = self.regs.take().map(|r| r.values).unwrap_or_default();
+        self.init_left = held(&left);
         r
+    }
+
+    /// Init as a run walks it: bare states in TLC's order, each judged as the run reaches it. The
+    /// walk starts from the registers startup left
+    pub(super) fn initial(
+        &mut self,
+        init: &'a Expr,
+    ) -> Result<Result<Initial, DeclineReason>, ControlledError> {
+        let startup = held(&self.startup_registers());
+        let left = std::mem::replace(&mut self.init_left, startup);
+        let initial = self.walked_init(init);
+        self.init_left = left;
+        initial
+    }
+
+    fn walked_init(
+        &mut self,
+        init: &'a Expr,
+    ) -> Result<Result<Initial, DeclineReason>, ControlledError> {
+        let walk = match self.init_walk(init)? {
+            Ok(walk) => walk,
+            Err(why) => return Ok(Err(why)),
+        };
+        // a run sets only integers
+        (self.init_left)
+            .extend((registers_set(&walk).into_iter()).map(|key| (key, LeftByInit::Integer)));
+        self.phase = EffectPhase::InitCheck;
+        self.open();
+        let state: Vec<CoreVal> = (0..self.vars())
+            .map(VarId::from_index)
+            .map(|v| match self.fixed.get(&v) {
+                Some(value) => CoreVal::Static(value.clone()),
+                None => {
+                    let sort = self.var_sort(v);
+                    self.bind(CoreExpr::ReadVar(v), sort)
+                }
+            })
+            .collect();
+        let constraints = self.constraints();
+        let judge = self.at_levels(Some(ActionLevels::NEXT), |s| s.judge(&constraints, &state));
+        let reads = self.close();
+        let judge = match judge {
+            Ok(judge) => judge_prefix(reads, judge),
+            Err(halt) => return declined(halt).map(Err),
+        };
+        Ok(Ok(Initial { walk, judge }))
+    }
+
+    /// The walk of Init under the first limit on unrolling it fits. Init and the search share
+    /// neither their limit nor their allowance, so neither takes the other's
+    fn init_walk(
+        &mut self,
+        init: &'a Expr,
+    ) -> Result<Result<Action, DeclineReason>, ControlledError> {
+        self.phase = EffectPhase::Init;
+        let search = (self.budget, self.unroll, self.unrolled);
+        // Init gives these variables their values, so its walk cannot read them as known
+        let fixed = std::mem::take(&mut self.fixed);
+        let mut first = None;
+        let mut walk = None;
+        for unroll in INIT_UNROLLS {
+            self.budget = NodeBudget::default();
+            self.unroll = unroll;
+            let st = St {
+                mode: Mode::Init,
+                primed: vec![None; self.vars()],
+            };
+            match self.region(|s| s.attempt(|s| s.action_root(init, &None, st))) {
+                Ok(action) => {
+                    walk = Some(action);
+                    break;
+                }
+                Err(halt) => {
+                    let why = declined(halt)?;
+                    first.get_or_insert(why);
+                }
+            }
+        }
+        (self.budget, self.unroll, self.unrolled) = search;
+        self.fixed = fixed;
+        Ok(match (walk, first) {
+            (Some(walk), _) => Ok(walk),
+            (None, Some(why)) => Err(why),
+            (None, None) => unreachable!("Init is walked under some limit"),
+        })
+    }
+
+    /// The constraints TLC puts to each candidate state, in order
+    pub(super) fn constraints(&self) -> Vec<(ActiveConstraint<'a>, FaultStage, Mode)> {
+        (self.input.checks.constraints.iter())
+            .map(|c| (*c, FaultStage::Constraint, Mode::Candidate))
+            .collect()
     }
 
     pub(super) fn next(

@@ -1,0 +1,256 @@
+{
+  "case": {
+    "id": "QualNative",
+    "spec": "specs/regress/QualNative.tla",
+    "cfg": "QualNative"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "QualNative.cfg": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "QualNative.tla": "a1a0d47b090035fc3bc407d7c693bbaea10437c0d26b2d17ca909f5d1be1fd74"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 8, col 8 to line 8, col 27 of module QualNative (Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    }
+  }
+}

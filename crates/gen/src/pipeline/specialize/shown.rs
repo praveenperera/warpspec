@@ -12,6 +12,7 @@ use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 
 use super::env::{Callable, Env};
 use super::{Halt, Mode, R, Spec, St, sorts, unsupported};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::{ProvenShape, Shape, kept};
 use crate::pipeline::core_ir::{CoreVal, Shown, ShownPart, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -323,7 +324,10 @@ impl<'a> Spec<'a> {
             return self.text(v.clone(), id);
         }
         if !self.has_arena() {
-            return unsupported("ToString of a value built in parts");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "ToString of a value built in parts",
+            );
         }
         let mut out = CoreVal::Static(self.made_string("")?);
         for part in shown.parts() {

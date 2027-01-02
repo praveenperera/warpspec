@@ -323,6 +323,132 @@ impl Legacy {
 /// The binaries of this checkout that integration tests run
 pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
 
+/// The command line's binary and package, which only that package's tests run
+pub const CLI: &str = "warpspec";
+
+/// What alone decides when a test runs `rustc`. The harness of the command line's tests and the
+/// command's unit tests include it
+pub const TEST_GATE: &str = "tests/support/backends.rs";
+
+/// The `--cpu-backend` values that start no `rustc`. A list with one of them and `rustc` is a
+/// list of backends to run
+pub const CPU_ENGINES: &[&str] = &["auto", "cranelift", "interp", "jit"];
+
+/// The calls and types of [`TEST_GATE`] that leave `rustc` out of what they hold
+pub const RUSTC_GATES: &[&str] = &[
+    "active_backends",
+    "active_rows",
+    "rows_to_run",
+    "BackendList",
+];
+
+/// The functions of the command that hand a model to the `rustc` runner, which starts at
+/// `rustc::prepare`. Any other function that does is a test's
+pub const RUNNER_BUILDS: &[(&str, &str)] = &[
+    ("src/conform.rs", "compiled"),
+    ("src/dispatch.rs", "prepare"),
+];
+
+/// A function of a command line test that runs `rustc` on every test run
+pub struct RustcTest {
+    /// Its file
+    pub path: &'static str,
+    /// Its name
+    pub test: &'static str,
+    /// What it does that only the `rustc` backend can, as the verb of a sentence about it
+    pub reason: &'static str,
+}
+
+/// The tests about the `rustc` backend itself: the runner's build, its cache and its process.
+/// A test that compares `rustc`'s answers with another backend's is none of them
+pub const RUSTC_TESTS: &[RustcTest] = &[
+    RustcTest {
+        path: "tests/cache_eviction.rs",
+        test: "a_zero_cache_limit_keeps_no_rustc_build_or_runner",
+        reason: "needs the target directory and the runner only a rustc build leaves",
+    },
+    RustcTest {
+        path: "tests/cache_eviction.rs",
+        test: "racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt",
+        reason: "needs a runner that checks share",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "built_runner",
+        reason: "builds the runner whose own command line its callers test",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "a_build_with_the_cache_off_never_claims_a_rustc_runner",
+        reason: "tests what a rustc build reports with the cache off",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "a_pruned_runtime_tree_is_rewritten",
+        reason: "tests the runtime tree only a rustc build reads",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "second_run_reuses_the_cached_rustc_runner",
+        reason: "tests the cached runner",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "cargo_build_target_config_still_runs_this_spec",
+        reason: "tests the Cargo configuration only a rustc build reads",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "killing_warpspec_kills_its_runner",
+        reason: "tests the process only the rustc backend searches in",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "checks_run_without_cargo_on_path",
+        reason: "asks for rustc where there is no Cargo, which builds nothing",
+    },
+    RustcTest {
+        path: "tests/code_cache.rs",
+        test: "failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry",
+        reason: "tests what a failed rustc build leaves in the cache",
+    },
+    RustcTest {
+        path: "tests/conform.rs",
+        test: "rustc_runners_follow_the_cache_policy",
+        reason: "tests which runners the cache keeps",
+    },
+    RustcTest {
+        path: "tests/dispatch_faults.rs",
+        test: "a_failed_runner_build_is_not_a_refusal",
+        reason: "replaces Cargo with one that fails, which builds nothing",
+    },
+    RustcTest {
+        path: "tests/handles.rs",
+        test: "signals_pause_rustc_runner_and_recover_uninterrupted_result",
+        reason: "tests the signals passed on to a runner",
+    },
+    RustcTest {
+        path: "tests/progress.rs",
+        test: "the_rustc_runner_reports_through_its_stderr",
+        reason: "tests the progress read from a runner",
+    },
+    RustcTest {
+        path: "tests/rustc_package.rs",
+        test: "check",
+        reason: "builds the runner whose claim its tests verify",
+    },
+    RustcTest {
+        path: "tests/rustc_package.rs",
+        test: "ring_runner",
+        reason: "builds the runner whose process its tests stop, limit and resume",
+    },
+    RustcTest {
+        path: "tests/soundness_audit/support.rs",
+        test: "run_bfs_files",
+        reason: "runs the runner alone, whose summary gives a stop a check's report drops",
+    },
+];
+
 /// A way an integration test goes on without the binary it is meant to run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OptionalBinary {
@@ -730,6 +856,20 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
               its request; the CLI never reads a runner's output as numbers or text",
     },
     SingleOwner {
+        job: "symmetry-group",
+        scope: Scope::Workspace,
+        owners: &["crates/sema/src/symmetry.rs"],
+        patterns: &[
+            Pattern::Struct("SymmetryGroup"),
+            Pattern::Struct("GroupOrder"),
+            Pattern::Enum("FactorSupport"),
+            Pattern::Enum("SymmetryError"),
+        ],
+        why: "sema's symmetry module alone decomposes SYMMETRY into independent direct-product \
+              factors, computes exact group orders past 64 bits, and certifies factor separability \
+              for every engine",
+    },
+    SingleOwner {
         job: "cpu-slot-walk",
         scope: Scope::Crate("."),
         owners: &[],
@@ -984,9 +1124,72 @@ pub(super) const ROW_DECISIONS: &[Decision] = &[
     decision("RowStop", "crates/host/src/search/row.rs"),
 ];
 
+/// A product capability or mandatory regression suite that must not be silently deleted
+#[derive(Clone, Copy, Debug)]
+pub struct CapabilityRequirement {
+    /// Short stable name for the report
+    pub name: &'static str,
+    /// Relative path to the file that defines the capability or regression suite
+    pub file: &'static str,
+    /// Optional `(EnumName, VariantName)` that must be defined in `file`
+    pub enum_variant: Option<(&'static str, &'static str)>,
+    /// Why removing it without an explicit architecture decision is forbidden
+    pub why: &'static str,
+}
+
+/// Capabilities and mandatory regression suites guarded by `check-arch`
+pub const REQUIRED_CAPABILITIES: &[CapabilityRequirement] = &[
+    CapabilityRequirement {
+        name: "compiled-effects-grant",
+        file: "crates/sema/src/startup.rs",
+        enum_variant: Some(("EffectGrant", "Runtime")),
+        why: "compiled models retain the runtime effect grant for TLC prints and registers",
+    },
+    CapabilityRequirement {
+        name: "gpu-compile-target",
+        file: "crates/sema/src/startup.rs",
+        enum_variant: Some(("CompileTarget", "Gpu")),
+        why: "GPU compilation is a first-class compile target",
+    },
+    CapabilityRequirement {
+        name: "compiled-effects-lowering",
+        file: "crates/gen/src/pipeline/lower/walk/effect.rs",
+        enum_variant: None,
+        why: "compiled effect lowering must not be deleted silently",
+    },
+    CapabilityRequirement {
+        name: "runtime-effects-audit",
+        file: "tests/soundness_audit/runtime_effects.rs",
+        enum_variant: None,
+        why: "runtime effect soundness coverage must not be deleted silently",
+    },
+    CapabilityRequirement {
+        name: "duplicate-init-suite",
+        file: "tests/duplicate_init.rs",
+        enum_variant: None,
+        why: "duplicate initial-state effect coverage must not be deleted silently",
+    },
+    CapabilityRequirement {
+        name: "widen-suite",
+        file: "tests/widen.rs",
+        enum_variant: None,
+        why: "layout widening coverage must not be deleted silently",
+    },
+];
+
+/// Capability and target types whose matches must name every variant
+pub(super) const CAPABILITY_DECISIONS: &[Decision] = &[
+    decision("EffectGrant", "crates/sema/src/startup.rs"),
+    decision("CompileTarget", "crates/sema/src/startup.rs"),
+];
+
 /// Host search has a different `Cause`, and a replay equality test selects neither a verdict
 /// nor a failure order, so each surface names only the types its modules decide with
 pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
+    DecisionSurface {
+        modules: &["src", "crates/gen/src"],
+        decisions: CAPABILITY_DECISIONS,
+    },
     DecisionSurface {
         modules: &["xtask/src"],
         decisions: COMPLETION_DECISIONS,
@@ -1034,5 +1237,226 @@ pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
     DecisionSurface {
         modules: &["src", "crates"],
         decisions: STOP_DECISIONS,
+    },
+];
+
+/// A production module allowed to read process environment variables directly
+#[derive(Clone, Copy, Debug)]
+pub struct EnvVarOwner {
+    /// Relative path to the owning production source file
+    pub file: &'static str,
+    /// Why this module is the single owner for its environment variables
+    pub why: &'static str,
+}
+
+/// Production modules allowed to read environment variables through `std::env`
+pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
+    EnvVarOwner {
+        file: "crates/cuda/src/driver/api.rs",
+        why: "owns WARPSPEC_LIBCUDA for CUDA driver library lookup",
+    },
+    EnvVarOwner {
+        file: "crates/cuda/src/nvrtc.rs",
+        why: "owns WARPSPEC_NVRTC and CUDA/Python NVRTC discovery environment variables",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/checkpoint.rs",
+        why: "owns WARPSPEC_PAUSE_AT_DEPTH for checkpoint pause-depth injection",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/lib.rs",
+        why: "owns EXIT_REQUEST_ENV and EXIT_MODEL_ENV for standalone runner handoff",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/liveness.rs",
+        why: "owns WARPSPEC_LIVE_SPILL_RAM and platform cache/temp paths for liveness spill",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/progress.rs",
+        why: "owns the host progress-reporting toggle environment variable",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/simulate.rs",
+        why: "owns the simulation generator mode environment toggle",
+    },
+    EnvVarOwner {
+        file: "crates/host/src/storage.rs",
+        why: "owns WARPSPEC_LIVE_SPILL_RAM for storage admission budgeting",
+    },
+    EnvVarOwner {
+        file: "crates/interp/src/host.rs",
+        why: "owns live host adapter PATH and TLA+ IOEnv lookups",
+    },
+    EnvVarOwner {
+        file: "crates/sema/src/order.rs",
+        why: "owns reading the whole environment for the compiler's System.getenv order",
+    },
+    EnvVarOwner {
+        file: "src/cache.rs",
+        why: "owns cache directory resolution including XDG_CACHE_HOME",
+    },
+    EnvVarOwner {
+        file: "src/cache/policy.rs",
+        why: "owns cache eviction limit environment parsing",
+    },
+    EnvVarOwner {
+        file: "src/commands/cache.rs",
+        why: "owns WARPSPEC_CACHE_MAX parsing for the cache CLI subcommand",
+    },
+    EnvVarOwner {
+        file: "src/conform.rs",
+        why: "owns conformance-harness TLC environment forwarding",
+    },
+    EnvVarOwner {
+        file: "src/device/eligibility.rs",
+        why: "owns WARPSPEC_NO_GPU for GPU eligibility gating",
+    },
+    EnvVarOwner {
+        file: "src/dispatch/gpu_report.rs",
+        why: "owns WARPSPEC_ARCH for GPU architecture reporting",
+    },
+    EnvVarOwner {
+        file: "src/download.rs",
+        why: "owns CI environment detection for non-interactive downloads",
+    },
+    EnvVarOwner {
+        file: "src/java.rs",
+        why: "owns Java runtime discovery environment variables",
+    },
+    EnvVarOwner {
+        file: "src/progress.rs",
+        why: "owns the CLI progress interval override environment variable",
+    },
+    EnvVarOwner {
+        file: "src/report/render/tlc.rs",
+        why: "owns TLC_STOP_TAG_ENV for TLC-format stop tag rendering",
+    },
+    EnvVarOwner {
+        file: "src/request.rs",
+        why: "owns CLI request and temporary-flag environment variable parsing",
+    },
+    EnvVarOwner {
+        file: "src/runner/rustc.rs",
+        why: "owns CARGO lookup when launching the standalone rustc runner",
+    },
+    EnvVarOwner {
+        file: "src/sany.rs",
+        why: "owns TLA_PATH lookup for SANY module resolution",
+    },
+    EnvVarOwner {
+        file: "src/tier0.rs",
+        why: "owns tier-0 compilation deadline and backend plan environment overrides",
+    },
+    EnvVarOwner {
+        file: "src/tlc.rs",
+        why: "owns TLC subprocess environment forwarding",
+    },
+    EnvVarOwner {
+        file: "src/upgrade/owner.rs",
+        why: "owns PATH, PATHEXT, CARGO_HOME, CARGO_INSTALL_ROOT, NIX_STORE_DIR, and HOME/USERPROFILE for install ownership checks",
+    },
+    EnvVarOwner {
+        file: "src/upgrade/release.rs",
+        why: "owns release API/download overrides and SystemRoot for self-upgrade",
+    },
+];
+
+/// A soundness, dispatch, or admission policy type that must not silently `#[derive(Default)]`
+#[derive(Clone, Copy, Debug)]
+pub struct ForbiddenDefault {
+    /// Relative path to the file defining the type
+    pub file: &'static str,
+    /// Struct or enum name
+    pub type_name: &'static str,
+    /// Why a derived default would weaken soundness, dispatch, or admission contracts
+    pub why: &'static str,
+}
+
+/// Policy types whose callers must choose values explicitly rather than rely on `#[derive(Default)]`
+pub const FORBIDDEN_DEFAULT_DERIVES: &[ForbiddenDefault] = &[
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "CompileTarget",
+        why: "callers must choose CPU vs GPU execution explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "EffectGrant",
+        why: "callers must choose whether runtime effects are denied or granted explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "ModelPurpose",
+        why: "verdict-ready models and speculative probes must never be confused by a default",
+    },
+    ForbiddenDefault {
+        file: "crates/sema/src/startup.rs",
+        type_name: "CompileRequest",
+        why: "a compilation request must state both purpose and target explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/abi/src/effect_gate.rs",
+        type_name: "EffectGate",
+        why: "effect authority must be minted explicitly per check",
+    },
+    ForbiddenDefault {
+        file: "crates/abi/src/effect_gate.rs",
+        type_name: "ProbeLedger",
+        why: "speculative effect ledgers must be opened explicitly",
+    },
+    ForbiddenDefault {
+        file: "src/dispatch/policy.rs",
+        type_name: "Policy",
+        why: "fallback and engine-selection policy must be chosen explicitly",
+    },
+    ForbiddenDefault {
+        file: "src/tier0.rs",
+        type_name: "RacePolicy",
+        why: "tier-0 race mode (first-wins, named, or compare-both) must be chosen explicitly",
+    },
+    ForbiddenDefault {
+        file: "src/tier0.rs",
+        type_name: "RaceEngine",
+        why: "named tier-0 engine selection must never silently default",
+    },
+    ForbiddenDefault {
+        file: "src/report/fallback.rs",
+        type_name: "FallbackKind",
+        why: "every fallback must record a concrete cause rather than a default variant",
+    },
+    ForbiddenDefault {
+        file: "crates/host/src/storage.rs",
+        type_name: "ResolvedStorage",
+        why: "storage admission budgets must be resolved explicitly from host limits",
+    },
+    ForbiddenDefault {
+        file: "crates/interp/src/load/options.rs",
+        type_name: "Options",
+        why: "interpreter load options own explicit semantic defaults rather than a silent derive",
+    },
+    ForbiddenDefault {
+        file: "crates/syntax/src/cfg.rs",
+        type_name: "Limits",
+        why: "config parsing bounds must be constructed explicitly to match TLC",
+    },
+    ForbiddenDefault {
+        file: "src/cache/policy.rs",
+        type_name: "Limits",
+        why: "cache eviction limits must be configured explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/cuda/src/search.rs",
+        type_name: "Options",
+        why: "CUDA search options must specify device and table sizing explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/metal/src/bfs.rs",
+        type_name: "Options",
+        why: "Metal BFS options must specify visited-table sizing explicitly",
+    },
+    ForbiddenDefault {
+        file: "crates/metal/src/compact.rs",
+        type_name: "Options",
+        why: "Metal compact search options must specify bucket sizing explicitly",
     },
 ];

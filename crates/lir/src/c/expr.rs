@@ -271,6 +271,9 @@ impl<'a> FnEmitter<'a> {
                     | SinkCall::Overflow
                     | SinkCall::Emit(_)
                     | SinkCall::Pruned(_) => return Err("a unit value".into()),
+                    SinkCall::Initial(_) => {
+                        return Err("Init's walk, which only the CPU runs".into());
+                    }
                     // these kernels always check pruned successors
                     SinkCall::ChecksPruned => "true".to_string(),
                     SinkCall::Trace(ev) => {

@@ -219,6 +219,7 @@ pub(crate) fn finish(
 
 #[cfg(test)]
 mod tests {
+    use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks};
     use warpspec_ptx::abi::{CTL_WORDS, STOP_DONE, STOP_PAUSE};
 
     use super::*;
@@ -234,13 +235,7 @@ mod tests {
     };
 
     fn metadata() -> ModelMeta {
-        ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata")
+        ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None)
     }
 
     fn options() -> Options {
@@ -295,7 +290,7 @@ mod tests {
     #[test]
     fn a_model_that_left_out_a_check_never_reaches_a_cuda_device() {
         let mut meta = metadata();
-        meta.dropped_checks = true;
+        meta.checks = CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
         let model = || Model::raw_for_test(meta.clone(), String::new());
         let opts = options();
         assert!(matches!(
@@ -324,8 +319,7 @@ mod tests {
         ));
         let skipped = Model::raw_for_test(
             ModelMeta {
-                dropped_checks: false,
-                pruned: warpspec_lir::meta::Pruned::Skipped,
+                checks: CheckCoverage::Incomplete(MissingChecks::Pruned),
                 ..meta.clone()
             },
             String::new(),

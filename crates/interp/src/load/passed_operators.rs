@@ -296,7 +296,7 @@ impl PassedOperators<'_, '_> {
     /// and the Java methods TLC puts in the place of some take none
     fn unread_params(&self, d: &Def) -> usize {
         match &d.origin {
-            Some((module, _)) if self.loader.standard.library.contains(module) => {
+            Some(from) if self.loader.standard.library.contains(&from.module) => {
                 d.params.len() - lower::pinst::written_arity(d)
             }
             _ => 0,

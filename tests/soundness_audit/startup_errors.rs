@@ -75,7 +75,7 @@ fn a_constant_definition_prints_through_the_operators_it_calls() {
     // constant definitions in order before the search, whether Init uses them or not
     let prints = json!(["\"first\"", "\"second\""]);
     for module in ["IndirectPrint", "IndirectPrintReached"] {
-        for backend in ["interp", "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let v = assert_tlc(module, backend, &Tlc::Passed((1, 2, 1)));
             assert_eq!(v["prints"], prints, "{module} under {backend}: {v}");
         }

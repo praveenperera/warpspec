@@ -7,7 +7,7 @@ use harness::{continued_counts, json, run};
 fn continued(spec: &str, mut check: impl FnMut(i32, &serde_json::Value)) {
     let dir = tempfile::tempdir().unwrap();
     let spill = dir.path().to_str().unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         for storage in [&[][..], &["--compact", "64"], &["--spill", spill]] {
             // the interpreter has no compact or spill table
             if backend == "interp" && !storage.is_empty() {

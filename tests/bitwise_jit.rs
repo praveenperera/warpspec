@@ -13,7 +13,10 @@ use serde_json::Value;
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
 use warpspec_lir::Dialect;
 
-const BACKENDS: [&str; 4] = ["jit", "rustc", "interp", AUTO_COLD];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", "interp", AUTO_COLD],
+    fast: &["jit", "interp", AUTO_COLD],
+};
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
 fn check(spec: &Path, backend: &str, extra: &[&str], exit: i32) -> Value {
@@ -102,7 +105,7 @@ Inv == (x & 3) = x /\ Not(x) = x \div 2 /\ shiftR(-1, x) = IF x = 0 THEN -1 ELSE
         let run = package.runnable_gpu(dialect).unwrap();
         assert_eq!(run.dialect(), dialect);
         assert_eq!(run.meta().invariant_names, ["Inv"]);
-        assert!(!run.meta().dropped_checks && !run.code().is_empty());
+        assert!(run.meta().checks.verdict().is_ok() && !run.code().is_empty());
     }
     let target = warpspec_ptx::Target::new(80).unwrap();
     let gpu = package.gpu_module().unwrap();

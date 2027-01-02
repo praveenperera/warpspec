@@ -1362,8 +1362,8 @@ fn warm_startup_emits_live_progress_and_stops_directly_on_compact_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cache = root.join("cache");
-    // 100k states runs long enough for a 1ms progress tick in a warm 1t BFS and overflows a
-    // tiny --compact 8 table immediately
+    // 5M states take an optimized warm search some 350 ms, though Windows wakes a timed wait
+    // only at its next 15.6 ms tick, and overflow a tiny --compact table immediately
     fs::write(
         root.join("CountBig.tla"),
         "\
@@ -1371,7 +1371,7 @@ fn warm_startup_emits_live_progress_and_stops_directly_on_compact_capacity() {
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
-Next == x < 100000 /\\ x' = x + 1
+Next == x < 5000000 /\\ x' = x + 1
 ====
 ",
     )

@@ -26,7 +26,7 @@ on:
         default: "1600"
         required: true
       shards:
-        description: Number of parallel matrix shards
+        description: Number of parallel matrix shards; each has its own seed, so this changes the cases
         default: "8"
         required: true
       fuzztla_ref:

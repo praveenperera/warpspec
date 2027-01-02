@@ -41,6 +41,15 @@ use warpspec_sema::hir::IdSpace;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::TlcException;
 
+/// The repository root, whether the including suite is the root package's or this crate's
+pub fn repo_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    match manifest.join("crates").is_dir() {
+        true => manifest.to_path_buf(),
+        false => manifest.join("../.."),
+    }
+}
+
 /// The CPU verdict request every case compiles for, with the checker's runtime granted
 pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
@@ -201,9 +210,7 @@ impl Case {
 
     /// The module `spec` under the cfg `cfg` in `dir`, from the repository root
     pub fn repo(dir: &str, spec: &str, cfg: &str) -> Self {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir);
+        let dir = repo_root().join(dir);
         Self {
             name: cfg.into(),
             spec: dir.join(format!("{spec}.tla")),
@@ -1100,7 +1107,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
 fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
     let kept = || m.meta.init.chunks_exact(m.meta.words as usize);
     if !m.meta.view_init_error()
-        || !m.meta.init_pruned.is_empty()
+        || (m.meta.checks.pruned_codes()).is_some_and(|codes| !codes.init.is_empty())
         || kept().any(|s| jit.invariants_hold(s) != 0)
     {
         return None;
@@ -1966,7 +1973,7 @@ fn verify_compiled_bfs(
 }
 
 /// Runs `test` on a stack of the size the checker's own thread compiles on
-pub fn on_checker_stack(test: impl FnOnce() + Send) {
+pub fn on_checker_stack<T: Send>(test: impl FnOnce() -> T + Send) -> T {
     let space = IdSpace::current();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -1974,6 +1981,6 @@ pub fn on_checker_stack(test: impl FnOnce() + Send) {
             .spawn_scoped(scope, move || space.enter(test))
             .expect("a thread for the test")
             .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    });
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }

@@ -1,5 +1,6 @@
 //! Applying a function, record, tuple or sequence, its domain, and which keys it has
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Name};
@@ -52,7 +53,7 @@ impl<'a> Spec<'a> {
             }
             Application::Builtin(b, args) => self.builtin_value(b, args, env, st, d, e),
             Application::Walk | Application::Predicate | Application::Value => {
-                unsupported("a call with no value entry")
+                unsupported(DeclineRule::UnprovenOperation, "a call with no value entry")
             }
         }
     }
@@ -131,7 +132,10 @@ impl<'a> Spec<'a> {
             // a tuple's or record's sort fixes its domain
             Sort::Tuple(xs) => {
                 let Ok(n) = i32::try_from(xs.len()) else {
-                    return unsupported("a tuple past 32-bit indices");
+                    return unsupported(
+                        DeclineRule::LoweringCapacityLimit,
+                        "a tuple past 32-bit indices",
+                    );
                 };
                 let keys = (1..=n).map(|i| self.tree.int(i)).collect();
                 return self.op(self.tree.set(keys), id).map(CoreVal::Static);
@@ -140,7 +144,10 @@ impl<'a> Spec<'a> {
                 let mut keys = Vec::with_capacity(fs.len());
                 for n in fs.keys() {
                     let Some(name) = self.tree.names().get(n) else {
-                        return unsupported("a record field with no rank startup gave it");
+                        return unsupported(
+                            DeclineRule::OperandSort,
+                            "a record field with no rank startup gave it",
+                        );
                     };
                     keys.push(
                         self.tree
@@ -163,7 +170,12 @@ impl<'a> Spec<'a> {
             | Sort::Symbol
             | Sort::Model
             | Sort::Set(_)
-            | Sort::Dynamic => return unsupported("DOMAIN of a value whose sort is no function"),
+            | Sort::Dynamic => {
+                return unsupported(
+                    DeclineRule::OperandSort,
+                    "DOMAIN of a value whose sort is no function",
+                );
+            }
         };
         Ok(self.bind(
             CoreExpr::Unary(CoreUnOp::Domain, f),
@@ -187,7 +199,10 @@ impl<'a> Spec<'a> {
             return self.whole_apply(f, k, id);
         }
         if !fs.is_function() {
-            return unsupported("an application of a value whose sort is no function");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "an application of a value whose sort is no function",
+            );
         }
         let k = match varies(&k) {
             false => k,
@@ -229,11 +244,17 @@ impl<'a> Spec<'a> {
         let sort = match (&fs, &k) {
             (Sort::Variants(rows), CoreVal::Static(n)) => {
                 let Some(name) = static_str(n) else {
-                    return unsupported("a variant indexed by a non-string");
+                    return unsupported(
+                        DeclineRule::OperandSort,
+                        "a variant indexed by a non-string",
+                    );
                 };
                 let sort = sorts::join_all(rows.iter().filter_map(|fs| fs.get(&name).cloned()));
                 if sort == Sort::Bottom {
-                    return unsupported("a variant field of unknown sort");
+                    return unsupported(
+                        DeclineRule::RuntimeOperand,
+                        "a variant field of unknown sort",
+                    );
                 }
                 sort
             }
@@ -248,7 +269,10 @@ impl<'a> Spec<'a> {
             (_, _) => sorts::apply(&fs),
         };
         if sorts::has_dynamic(&sort) && !self.has_arena() {
-            return unsupported("an application whose value has different shapes");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "an application whose value has different shapes",
+            );
         }
         let entry = CoreExpr::Binary(CoreBinOp::Apply, f, k);
         Ok(match total {
@@ -343,7 +367,10 @@ impl<'a> Spec<'a> {
         let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, env, st))?;
         let fs = sorts::of(&fv);
         if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
-            return unsupported("an application of a value whose sort is no function");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "an application of a value whose sort is no function",
+            );
         }
         let k = self.key(args, env, st, id)?.value;
         if matches!(fs, Sort::Function { .. } | Sort::Dynamic) {
@@ -361,7 +388,10 @@ impl<'a> Spec<'a> {
                         || s.form_scope(st).takes_whole_key(s.input, f, env))
                 })?
             {
-                return unsupported("a tuple key that may exceed the arity of a lazy function");
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "a tuple key that may exceed the arity of a lazy function",
+                );
             }
         }
         self.apply(fv, k, id)
@@ -420,13 +450,19 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(..) => {}
         }
         if literal {
-            return unsupported("SelectSeq with a literal instead of an operator");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "SelectSeq with a literal instead of an operator",
+            );
         }
         if !matches!(
             sorts::of(&value),
             Sort::Seq(_) | Sort::Tuple(_) | Sort::Dynamic
         ) {
-            return unsupported("SelectSeq of a value whose sort is no sequence");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "SelectSeq of a value whose sort is no sequence",
+            );
         }
         let shape = self.shape(&value);
         let cap = self.shapes.run(shape).1;
@@ -481,9 +517,10 @@ impl<'a> Spec<'a> {
         match sorts::of(&holds) {
             Sort::Bool => Ok(holds),
             Sort::Dynamic if self.has_arena() => Ok(self.of_kind(holds, Sort::Bool, error, id)),
-            Sort::Dynamic | Sort::Bottom => {
-                unsupported(format!("an unknown {method} predicate result"))
-            }
+            Sort::Dynamic | Sort::Bottom => unsupported(
+                DeclineRule::RuntimeOperand,
+                format!("an unknown {method} predicate result"),
+            ),
             Sort::Int
             | Sort::Str
             | Sort::Symbol
@@ -511,7 +548,10 @@ impl<'a> Spec<'a> {
         let before = self.callable(before, env)?;
         let (body, outer, literal) = self.method_operand(before);
         if literal {
-            return unsupported("SortSeq with a literal instead of an operator");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "SortSeq with a literal instead of an operator",
+            );
         }
         let cap = match &value {
             CoreVal::Static(v) => match v.node() {
@@ -532,16 +572,22 @@ impl<'a> Spec<'a> {
                 self.shapes.run(shape).1
             }
             CoreVal::Dynamic(..) => {
-                return unsupported("SortSeq of a value whose sort is no sequence");
+                return unsupported(
+                    DeclineRule::OperandSort,
+                    "SortSeq of a value whose sort is no sequence",
+                );
             }
         };
         let Some(cap) = cap else {
-            return unsupported("SortSeq of a sequence whose length no stored form bounds");
+            return unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "SortSeq of a sequence whose length no stored form bounds",
+            );
         };
         let len = self.length(&value, id)?;
         self.sequence_walk(len, Some(cap), id, |s, i, sorted| {
             let Some(at) = static_int(&i).and_then(|i| usize::try_from(i).ok()) else {
-                return unsupported("SortSeq in a loop");
+                return unsupported(DeclineRule::UnprovenOperation, "SortSeq in a loop");
             };
             s.charge(at)?;
             let mut xs = (1..at)
@@ -605,7 +651,7 @@ impl<'a> Spec<'a> {
         let n = self.op(ops::len(self.tree, c), id)?;
         match i32::try_from(n) {
             Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
-            Err(_) => unsupported("a length past 32 bits"),
+            Err(_) => unsupported(DeclineRule::LoweringCapacityLimit, "a length past 32 bits"),
         }
     }
 
@@ -631,7 +677,10 @@ impl<'a> Spec<'a> {
             );
         };
         if cap as usize > super::super::MAX_UNROLL {
-            return unsupported("a sequence walk too large to unroll");
+            return unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "a sequence walk too large to unroll",
+            );
         }
         self.charge(cap as usize)?;
         if (self.range_of(&len).hi).is_none_or(|hi| hi > i64::from(cap)) {

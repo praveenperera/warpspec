@@ -50,7 +50,7 @@ fn checkpoint_coordination_failure() {
         return;
     }
     let cfg = dir.join("MCCheckpointCoordinationFailure.cfg");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
         assert_eq!(code, Some(12), "{v}");
         assert_eq!(v["violation"]["property"], "SafetyInvariant", "{v}");

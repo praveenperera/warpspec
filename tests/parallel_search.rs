@@ -415,10 +415,12 @@ fn a_temporal_property_has_one_answer() {
 
 /// The rustc runner is a process of its own around the same search
 #[test]
-fn the_rustc_runner_answers_the_same_on_any_threads() {
+fn the_same_answer_on_any_threads_on_rustc() {
     let model = Model::new(Values::Packed);
-    let v = model.agree("rustc", &format!("{PLAIN}INVARIANT Hole\n"));
-    assert_eq!(v["exit_code"], 12, "{v}");
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        let v = model.agree(backend, &format!("{PLAIN}INVARIANT Hole\n"));
+        assert_eq!(v["exit_code"], 12, "{v}");
+    }
 }
 
 /// Checkpoint v2 save + resume under parallel BFS matches an uninterrupted run across plain,

@@ -1,4 +1,6 @@
 //! The same Cut checks and witnesses through each forced runner
+#[path = "support/harness.rs"]
+mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
 use serde_json::{Value, json};
@@ -39,6 +41,13 @@ fn fixture(cfg: &str) -> tempfile::TempDir {
     dir
 }
 
+static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+    jsonschema::draft202012::new(
+        &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
+    )
+    .unwrap()
+});
+
 fn check_spec(
     name: &str,
     tla: &str,
@@ -47,12 +56,6 @@ fn check_spec(
     cuda: Option<&str>,
     exit: i32,
 ) -> Value {
-    static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-        jsonschema::draft202012::new(
-            &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
-        )
-        .unwrap()
-    });
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
     fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
@@ -144,7 +147,7 @@ fn cut(args: &[&str], cuda: Option<&str>, backend: &str, cpu: Option<&str>) {
 
 #[test]
 fn forced_cpu_runners() {
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         cut(&["--cpu", "--cpu-backend", cpu], None, "cpu", Some(cpu));
     }
     let interp = check(
@@ -171,15 +174,18 @@ fn forced_cpu_runners() {
 
 #[test]
 fn cpu_selection_bypasses_device_admission() {
-    for (args, cpu) in [
-        (&["--cpu"][..], "jit"),
-        (&["--cpu", "--cpu-backend", "jit"], "jit"),
-        (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
-        (&["--cpu", "--cpu-backend", "interp"], "interp"),
-        (&["--cpu-backend", "jit"], "jit"),
-        (&["--cpu-backend", "rustc"], "rustc"),
-        (&["--cpu-backend", "interp"], "interp"),
-    ] {
+    for (args, cpu) in crate::harness::active_rows(
+        [
+            (&["--cpu"][..], "jit"),
+            (&["--cpu", "--cpu-backend", "jit"], "jit"),
+            (&["--cpu", "--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu", "--cpu-backend", "interp"], "interp"),
+            (&["--cpu-backend", "jit"], "jit"),
+            (&["--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu-backend", "interp"], "interp"),
+        ],
+        |row| row.1,
+    ) {
         let r = check("", args, Some("nvrtc"), 0);
         assert_eq!(r["backend"], "cpu");
         assert_eq!(r["cpu_backend"], cpu);
@@ -336,17 +342,31 @@ fn metal_and_automatic_selection() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
+fn a_forced_check_without_a_cuda_device_is_refused() {
+    let dir = fixture("");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "Cut.tla", "--json", "--gpu"])
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("WARPSPEC_TIER0", "off")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .output()
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    SCHEMA.validate(&r).unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(out.status.code(), Some(1), "{r}");
+    assert_eq!(r["exit_code"], 1);
+    assert_eq!(r["error"]["kind"], "gpu_unavailable");
+    assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
+    assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn cuda_compilers() {
-    if warpspec_cuda::driver::Driver::load()
-        .and_then(|driver| driver.device(0))
-        .is_err()
-    {
-        let r = check("", &["--gpu"], None, 1);
-        assert_eq!(r["error"]["kind"], "gpu_unavailable");
-        assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
-        assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
-        return;
-    }
     for compiler in ["ptx", "nvrtc"] {
         cut(&["--gpu"], Some(compiler), "gpu", None);
         check_unsupported_gpu_evidence_falls_back_to_tlc(Some(compiler));
@@ -784,4 +804,34 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
             Err(DeviceStop::Request(Mismatch::Model))));
         Ok(())
     }).unwrap();
+}
+
+/// A test whose runs are all rustc's must not pass where rustc is left out
+#[test]
+fn a_gate_that_leaves_nothing_to_run_panics() {
+    use crate::harness::{BackendList, rows_to_run};
+    use std::panic::catch_unwind;
+
+    assert!(catch_unwind(|| rows_to_run(["rustc", "rustc"], |b| b, false)).is_err());
+    assert_eq!(rows_to_run(["rustc"], |b| b, true).concat(), "rustc");
+    assert_eq!(rows_to_run(["jit", "rustc"], |b| b, false), ["jit"]);
+    assert_eq!(rows_to_run(["jit", "rustc"], |b| b, true), ["jit", "rustc"]);
+    assert_eq!(rows_to_run([""; 0], |b| b, false), [""; 0]);
+
+    let only_rustc = BackendList {
+        all: &["rustc"],
+        fast: &[],
+    };
+    assert!(catch_unwind(|| only_rustc.to_run(false)).is_err());
+    assert_eq!(only_rustc.to_run(true).concat(), "rustc");
+    let mixed = BackendList {
+        all: &["jit", "rustc"],
+        fast: &["jit"],
+    };
+    assert_eq!(mixed.to_run(false), ["jit"]);
+    let empty = BackendList {
+        all: &[],
+        fast: &[],
+    };
+    assert!(empty.to_run(false).is_empty());
 }

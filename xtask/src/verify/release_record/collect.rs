@@ -1,21 +1,17 @@
 //! Collect the same typed records that release verification consumes
 
 use super::*;
-use crate::verify::conformance::Engine;
 use crate::{
     audit_shards::{self, Shard},
     util::{self, Waited},
+    verify::kept_tests::listing::Listing,
 };
 use color_eyre::eyre::{Report, ensure, eyre};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{
-    env,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{env, process::Stdio, time::Duration};
 use summaries::{
-    Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
+    Backend, CorpusConfig, LegacyReport, Limit, Origin, Outcome, Pair, Side, TlcPrints, Witness,
     WitnessCheck,
 };
 
@@ -25,6 +21,12 @@ mod corpus;
 #[derive(Debug, clap::Args)]
 #[command(
     after_help = "Before tagging: cargo xtask release-evidence INPUTS --run corpus\n\
+    The same comparison in parts, where SIDE is baseline or candidate:\n\
+    \x20 --run corpus-binary-SIDE     build a release and its build record\n\
+    \x20 --run corpus-SIDE-K-of-N     run one shard of the models on it, or resume it\n\
+    \x20 --run corpus-baseline-again-K-of-N   try that shard's timeouts once more\n\
+    \x20 --run corpus-import-RUN_ID   take the parts of a GitHub run\n\
+    \x20 --run corpus-join            compare the parts and save corpus.json\n\
     To assemble: cargo xtask release-evidence INPUTS --reuse-corpus INPUTS/corpus.json\n\
     Keep the capture unchanged. Its checksum is saved in the shared Git directory.\n\
     Without --reuse-corpus, assembly always runs the comparison."
@@ -61,13 +63,13 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(output(Command::new("git").current_dir(dir).args(args))?
         .trim_end()
         .to_owned())
 }
 
-fn revision(dir: &Path) -> Result<CommitSha> {
+pub(crate) fn revision(dir: &Path) -> Result<CommitSha> {
     ensure!(
         Path::new(&git(dir, &["rev-parse", "--show-toplevel"])?).canonicalize()?
             == dir.canonicalize()?,
@@ -105,33 +107,200 @@ fn inventory_of(names: &[&str]) -> Result<AuditTests> {
     })
 }
 
-fn suite(root: &Path, name: &str) -> Command {
-    let mut cmd = util::cargo();
-    cmd.current_dir(root)
-        .args(["test", "--locked", "-p", "warpspec", "--test", name, "--"]);
-    cmd
+/// What `scripts/ci_tests.py` writes beside the test binaries it prebuilt
+#[derive(Deserialize)]
+struct PrebuiltManifest {
+    /// The commit the binaries were built from
+    commit_sha: CommitSha,
+    warpspec: PathBuf,
+    suites: BTreeMap<String, PathBuf>,
 }
 
-fn list(root: &Path, name: &str) -> Result<String> {
-    output(suite(root, name).args(["--list", "--format", "terse"]))
+/// Where the `soundness_audit` and `cross_product` test binaries come from: built here from the
+/// checkout, or prebuilt from the commit in question
+struct Suites {
+    prebuilt: Option<PrebuiltManifest>,
+    profile: Option<String>,
 }
+
+impl Suites {
+    fn from_env(head: &CommitSha) -> Result<Self> {
+        let manifest = env::var_os("WARPSPEC_PREBUILT_MANIFEST").filter(|p| !p.is_empty());
+        let profile = env::var("WARPSPEC_CARGO_PROFILE").ok();
+        Self::new(manifest.as_deref().map(Path::new), profile, head)
+    }
+
+    fn new(manifest: Option<&Path>, profile: Option<String>, head: &CommitSha) -> Result<Self> {
+        let prebuilt = manifest.map(read::<PrebuiltManifest>).transpose()?;
+        if let Some(PrebuiltManifest {
+            commit_sha: built, ..
+        }) = &prebuilt
+        {
+            ensure!(
+                built == head,
+                "WARPSPEC_PREBUILT_MANIFEST names binaries of {built}, not of {head}"
+            );
+        }
+        Ok(Self {
+            prebuilt,
+            profile: profile
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+        })
+    }
+
+    fn command(&self, root: &Path, name: &str) -> Result<Command> {
+        if let Some((manifest, bin)) = self
+            .prebuilt
+            .as_ref()
+            .and_then(|m| Some((m, m.suites.get(name)?)))
+        {
+            let (bin, cli) = (root.join(bin), root.join(&manifest.warpspec));
+            for path in [&bin, &cli] {
+                ensure!(path.is_file(), "missing prebuilt {}", path.display());
+            }
+            let mut cmd = Command::new(bin);
+            cmd.current_dir(root).env("CARGO_BIN_EXE_warpspec", cli);
+            return Ok(cmd);
+        }
+        let mut cmd = util::cargo();
+        cmd.current_dir(root).args(["test", "--locked"]);
+        if let Some(profile) = &self.profile {
+            cmd.args(["--profile", profile]);
+        }
+        cmd.args(["-p", "warpspec", "--test", name, "--"]);
+        Ok(cmd)
+    }
+
+    fn list(&self, root: &Path, name: &str) -> Result<String> {
+        output(
+            self.command(root, name)?
+                .args(["--list", "--format", "terse"]),
+        )
+    }
+
+    /// Runs a suite's tests, comparing every engine, and gives its output with the engines its
+    /// evidence has to record
+    fn run<'a>(
+        &self,
+        root: &Path,
+        name: &str,
+        args: impl IntoIterator<Item = &'a &'a str>,
+    ) -> Result<(String, SuiteEngines)> {
+        let engines = SuiteEngines::EVERY;
+        let mut cmd = self.command(root, name)?;
+        engines.require(&mut cmd);
+        Ok((output(cmd.args(args))?, engines))
+    }
+}
+
+const INVENTORY: &str = "results/release-inventory.json";
 
 fn inventory(root: &Path) -> Result<TestInventory> {
-    let mut inv: TestInventory = read(&root.join("results/release-inventory.json"))?;
-    inv.cross_product = audit_shards::listed(&list(root, "cross_product")?)?
+    let mut inv: TestInventory = read(&root.join(INVENTORY))?;
+    let head = git(root, &["rev-parse", "HEAD"])?
+        .parse()
+        .map_err(Report::msg)?;
+    let suites = Suites::from_env(&head)?;
+    inv.cross_product = audit_shards::listed(&suites.list(root, "cross_product")?)?
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let text = list(root, "soundness_audit")?;
+    let text = suites.list(root, "soundness_audit")?;
     let names = audit_shards::listed(&text)?;
-    let current = match platform()? {
-        Platform::Linux => &mut inv.audits.linux,
-        Platform::Macos => &mut inv.audits.macos,
-    };
-    for (i, slot) in current.iter_mut().enumerate() {
-        *slot = inventory_of(&selected(&names, u32::try_from(i + 1)?))?;
-    }
+    *inv.audits.on(platform()?) = audit_of(&names)?;
     Ok(inv)
+}
+
+impl PlatformAudits {
+    fn on(&mut self, platform: Platform) -> &mut Audit {
+        match platform {
+            Platform::Linux => &mut self.linux,
+            Platform::Macos => &mut self.macos,
+        }
+    }
+}
+
+fn audit_of(names: &[&str]) -> Result<Audit> {
+    let shards = (1..=AUDIT_SHARDS)
+        .map(|index| inventory_of(&selected(names, index)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(shards
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one list for each shard")))
+}
+
+/// The inventory of the checkout's sources on both platforms, which takes no build. The lists the
+/// test binaries print still decide: `release-evidence --inventory` reads those
+fn inventory_from_source(root: &Path) -> Result<TestInventory> {
+    let listing = Listing::of_checkout(root, &["cross_product", "soundness_audit"])?;
+    let audit = |platform| {
+        let names = listing.names("soundness_audit", platform)?;
+        audit_of(&names.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let cross_product = listing.names("cross_product", Platform::Linux)?;
+    ensure!(
+        cross_product == listing.names("cross_product", Platform::Macos)?,
+        "{INVENTORY} holds one cross_product list, and its tests differ by platform"
+    );
+    Ok(TestInventory {
+        cross_product,
+        audits: PlatformAudits {
+            macos: audit(Platform::Macos)?,
+            linux: audit(Platform::Linux)?,
+        },
+    })
+}
+
+/// Where the tracked inventory differs from the sources, one line each
+fn stale(tracked: &TestInventory, source: &TestInventory) -> Vec<String> {
+    let missing = |from: &[String], than: &[String], what: &str| -> Vec<String> {
+        (from.iter().filter(|name| !than.contains(name)))
+            .map(|name| format!("cross_product::{name} {what}"))
+            .collect()
+    };
+    let (old, new) = (&tracked.cross_product, &source.cross_product);
+    let mut found = missing(new, old, "is not in the inventory");
+    found.extend(missing(old, new, "is not in the source"));
+    if found.is_empty() && old != new {
+        found.push("the cross_product tests are not in order".to_owned());
+    }
+    let count = |audit: &Audit| audit.iter().map(|shard| shard.passed).sum::<u64>();
+    for (platform, old, new) in [
+        ("Linux", &tracked.audits.linux, &source.audits.linux),
+        ("macOS", &tracked.audits.macos, &source.audits.macos),
+    ] {
+        if old != new {
+            let (old, new) = (count(old), count(new));
+            found.push(if old == new {
+                format!("soundness_audit on {platform}: {new} tests, with other names or shards")
+            } else {
+                format!("soundness_audit on {platform}: {new} tests, and {old} in the inventory")
+            });
+        }
+    }
+    found
+}
+
+/// Compares the tracked inventory with the checkout's sources, or writes it from them
+pub(crate) fn check_inventory(root: &Path, write: bool) -> Result<bool> {
+    let source = inventory_from_source(root)?;
+    let path = root.join(INVENTORY);
+    if write {
+        fs::write(&path, serde_json::to_string_pretty(&source)? + "\n")?;
+        println!("wrote {INVENTORY}");
+        return Ok(true);
+    }
+    let found = stale(&read(&path)?, &source);
+    if found.is_empty() {
+        println!("{INVENTORY} names the tests of the sources");
+        return Ok(true);
+    }
+    for line in &found {
+        println!("{line}");
+    }
+    println!("{INVENTORY} is stale: cargo xtask verify release-inventory --write");
+    Ok(false)
 }
 
 fn selected<'a>(names: &'a [&'a str], index: u32) -> Vec<&'a str> {
@@ -163,52 +332,52 @@ fn check_tests(log: &str, expected: &[&str], filtered: usize) -> Result<()> {
     Ok(())
 }
 
-fn test_result(root: &Path, head: CommitSha, index: Option<u32>) -> Result<Value> {
-    if let Some(index) = index {
-        ensure!(
-            (1..=AUDIT_SHARDS).contains(&index),
-            "unknown audit shard {index}"
-        );
-        let text = list(root, "soundness_audit")?;
-        let names = audit_shards::listed(&text)?;
-        let mine = selected(&names, index);
-        let tests = inventory_of(&mine)?;
-        let log = output(
-            suite(root, "soundness_audit")
-                .args(["--exact", "--test-threads=2", "--color", "never"])
-                .args(&mine),
-        )?;
-        check_tests(&log, &mine, names.len() - mine.len())?;
-        Ok(json!(ShardResult {
-            commit_sha: head,
-            index,
-            platform: platform()?,
-            tests_sha256: tests.tests_sha256,
-            passed: tests.passed,
-            failed: 0,
-            status: ShardStatus::Passed
-        }))
-    } else {
-        let jar = env::var_os("TLA2TOOLS_JAR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "tools/tla2tools.jar".into());
-        ensure!(
-            root.join(jar).is_file(),
-            "cross-product requires the TLC jar"
-        );
-        util::run_checked(Command::new("java").arg("-version"))?;
-        let text = list(root, "cross_product")?;
-        let names = audit_shards::listed(&text)?;
-        check_tests(
-            &output(suite(root, "cross_product").args(["--color", "never"]))?,
-            &names,
-            0,
-        )?;
-        Ok(json!(CrossProduct {
-            commit_sha: head,
-            tests: names.into_iter().map(str::to_owned).collect()
-        }))
-    }
+fn audit_shard(root: &Path, suites: &Suites, head: CommitSha, index: u32) -> Result<ShardResult> {
+    ensure!(
+        (1..=AUDIT_SHARDS).contains(&index),
+        "unknown audit shard {index}"
+    );
+    let text = suites.list(root, "soundness_audit")?;
+    let names = audit_shards::listed(&text)?;
+    let mine = selected(&names, index);
+    let tests = inventory_of(&mine)?;
+    let args = ["--exact", "--test-threads=2", "--color", "never"];
+    let (log, engines) = suites.run(root, "soundness_audit", args.iter().chain(&mine))?;
+    check_tests(&log, &mine, names.len() - mine.len())?;
+    Ok(ShardResult {
+        commit_sha: head,
+        index,
+        platform: platform()?,
+        tests_sha256: tests.tests_sha256,
+        engines,
+        passed: tests.passed,
+        failed: 0,
+        status: ShardStatus::Passed,
+    })
+}
+
+/// Fails unless the jar and the `java` that `cross_product` compares its answers with are here
+fn require_tlc(root: &Path) -> Result<()> {
+    let jar = env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "tools/tla2tools.jar".into());
+    ensure!(
+        root.join(jar).is_file(),
+        "cross-product requires the TLC jar"
+    );
+    util::run_checked(Command::new("java").arg("-version"))
+}
+
+fn cross_product(root: &Path, suites: &Suites, head: CommitSha) -> Result<CrossProduct> {
+    let text = suites.list(root, "cross_product")?;
+    let names = audit_shards::listed(&text)?;
+    let (log, engines) = suites.run(root, "cross_product", &["--color", "never"])?;
+    check_tests(&log, &names, 0)?;
+    Ok(CrossProduct {
+        commit_sha: head,
+        engines,
+        tests: names.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -256,19 +425,16 @@ fn campaign(path: &Path, commit_sha: CommitSha) -> Result<Campaign> {
     })
 }
 
-fn build(root: &Path) -> Result<PathBuf> {
+/// The release build, besides its target directory
+const BUILD: [&str; 5] = ["build", "--locked", "--release", "-p", "warpspec"];
+
+pub(crate) fn build(root: &Path) -> Result<PathBuf> {
     let target = root.join("target/release-evidence");
     util::run_checked(
         util::cargo()
             .current_dir(root)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "warpspec",
-                "--target-dir",
-            ])
+            .args(BUILD)
+            .arg("--target-dir")
             .arg(&target)
             .stdout(Stdio::null()),
     )?;
@@ -317,6 +483,10 @@ fn fuzz_args(cmd: &mut Command, template: Template, seed: Option<u64>) {
 }
 
 fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()> {
+    if let Some(step) = corpus::Step::parse(name)? {
+        ensure!(seed.is_none(), "--seed requires a fuzz template");
+        return step.run(root, &revision(root)?, dir);
+    }
     let suite = Capture::parse(name, seed)?;
     let head = revision(root)?;
     let path = dir.join(format!("{name}.json"));
@@ -331,8 +501,15 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
     cmd.current_dir(root);
     let result = match suite {
         Capture::Corpus => return corpus::capture(root, &head, work.path(), &path),
-        Capture::CrossProduct => test_result(root, head.clone(), None)?,
-        Capture::Audit(index) => test_result(root, head.clone(), Some(index))?,
+        Capture::CrossProduct => {
+            let suites = Suites::from_env(&head)?;
+            require_tlc(root)?;
+            json!(cross_product(root, &suites, head.clone())?)
+        }
+        Capture::Audit(index) => {
+            let suites = Suites::from_env(&head)?;
+            json!(audit_shard(root, &suites, head.clone(), index)?)
+        }
         Capture::TlcSuite => {
             let tsv = work.path().join("tlc-suite.tsv");
             util::run_checked(
@@ -407,7 +584,7 @@ struct Stats {
 
 /// The release a report comes from, by where it puts what the POSTCONDITIONs printed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReportVersion {
+pub(crate) enum ReportVersion {
     /// Before 0.5: only in `postcondition.printed`, after the search's `prints`
     PostPrintsApart,
     /// 0.5 on: at the end of `prints` too, which `postcondition.printed` repeats
@@ -415,8 +592,16 @@ enum ReportVersion {
 }
 
 impl ReportVersion {
+    pub(crate) fn of(version: &Version) -> Self {
+        if version.before_05() {
+            Self::PostPrintsApart
+        } else {
+            Self::PostPrintsAppended
+        }
+    }
+
     /// Everything the run printed, in order: the search's prints, then the POSTCONDITIONs'
-    fn prints(self, prints: Vec<String>, postcondition: &Value) -> Result<Vec<String>> {
+    pub(crate) fn prints(self, prints: Vec<String>, postcondition: &Value) -> Result<Vec<String>> {
         let post: Vec<String> = match postcondition.get("printed") {
             None | Some(Value::Null) => Vec::new(),
             Some(printed) => serde_json::from_value(printed.clone())?,
@@ -494,7 +679,9 @@ impl Witnesses {
             Outcome::Answer(answer) if Pair::needs_tlc_prints(baseline, candidate) => {
                 Some(self.prints(spec, cfg, answer))
             }
-            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout => None,
+            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout | Outcome::Memory => {
+                None
+            }
         }
     }
 
@@ -584,11 +771,7 @@ fn answer(
             )
         );
     let stopped = report.result == WarpspecResult::Stopped;
-    let version = if report.version.before_05() {
-        ReportVersion::PostPrintsApart
-    } else {
-        ReportVersion::PostPrintsAppended
-    };
+    let version = ReportVersion::of(&report.version);
     let backend = backend(
         report.backend.as_deref(),
         report.cpu_backend,
@@ -710,36 +893,156 @@ fn check_command(bin: &Path, spec: &Path, cfg: &Path, config: CorpusConfig) -> C
     check_command_with_env(bin, spec, cfg, config, env::vars_os().map(|(key, _)| key))
 }
 
-fn check(
-    side: Side,
+/// How often a run's memory is read. v0.4.0 can take another GiB within 300 ms, and a run must be
+/// ended before it takes the memory of the command that runs it
+const MEMORY_WATCH: Duration = Duration::from_millis(20);
+
+/// The process `root` and all it started, directly or not, and their resident memory in KiB
+#[cfg(target_os = "linux")]
+fn process_tree(root: libc::pid_t) -> Result<(Vec<libc::pid_t>, u64)> {
+    // SAFETY: sysconf(3) only reads a constant
+    let page_kib = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })? / 1024;
+    let (mut tree, mut rss_kib) = (Vec::new(), 0);
+    let mut next = vec![root];
+    while let Some(pid) = next.pop() {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        // any of these files can be gone, as the process can end at any moment
+        let Ok(statm) = fs::read_to_string(process.join("statm")) else {
+            continue;
+        };
+        let pages = statm.split_whitespace().nth(1);
+        let pages = pages.ok_or_else(|| eyre!("unexpected statm {statm:?}"))?;
+        tree.push(pid);
+        rss_kib += pages.parse::<u64>()? * page_kib;
+        let Ok(threads) = fs::read_dir(process.join("task")) else {
+            continue;
+        };
+        for thread in threads.flatten() {
+            let children = fs::read_to_string(thread.path().join("children")).unwrap_or_default();
+            for child in children.split_whitespace() {
+                next.push(child.parse()?);
+            }
+        }
+    }
+    Ok((tree, rss_kib))
+}
+
+/// The process `root` and all it started, directly or not, and their resident memory in KiB
+#[cfg(not(target_os = "linux"))]
+fn process_tree(root: libc::pid_t) -> Result<(Vec<libc::pid_t>, u64)> {
+    let processes = output(Command::new("ps").args(["-axo", "pid=,ppid=,rss="]))?
+        .lines()
+        .map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [pid, parent, rss] = fields[..] else {
+                bail!("unexpected ps row {line:?}");
+            };
+            Ok((pid.parse()?, parent.parse()?, rss.parse()?))
+        })
+        .collect::<Result<Vec<(libc::pid_t, libc::pid_t, u64)>>>()?;
+    let (mut tree, mut rss_kib) = (Vec::new(), 0);
+    let mut next = vec![root];
+    while let Some(id) = next.pop() {
+        for &(pid, parent, rss) in &processes {
+            if pid == id {
+                tree.push(pid);
+                rss_kib += rss;
+            } else if parent == id {
+                next.push(pid);
+            }
+        }
+    }
+    Ok((tree, rss_kib))
+}
+
+/// Captures `cmd`, or nothing if it and all it started came to hold more than `memory_mib` and
+/// were killed. Following parents finds the search v0.4.0 runs in a process group of its own
+fn capture_within(
+    cmd: &mut Command,
+    time: Duration,
+    memory_mib: NonZeroU64,
+) -> Result<Option<Waited<util::Captured>>> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (started, start) = channel();
+    let (ended, end) = channel::<()>();
+    std::thread::scope(|scope| {
+        let watch = scope.spawn(move || -> Result<bool> {
+            let Ok(root) = start.recv() else {
+                return Ok(false);
+            };
+            let root = libc::pid_t::try_from(root)?;
+            while end.recv_timeout(MEMORY_WATCH) == Err(RecvTimeoutError::Timeout) {
+                let (tree, rss_kib) = process_tree(root)?;
+                if rss_kib > memory_mib.get() * 1024 {
+                    for pid in tree {
+                        // SAFETY: kill(2) on a process of the command, which is still waited on
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        let captured = util::capture_started(cmd, Some(time), |pid| {
+            // the watch ends only after this command does
+            let _ = started.send(pid);
+        });
+        drop(ended);
+        let over = watch.join().map_err(|_| eyre!("memory watch panicked"))??;
+        if over { Ok(None) } else { captured.map(Some) }
+    })
+}
+
+/// Runs one configuration of a model with the GPU hidden and `cache` as its only cache, so no
+/// code another command compiled can take part
+fn run_check(
     bin: &Path,
-    examples: &Path,
-    spec: &str,
-    cfg: &str,
+    spec: &Path,
+    cfg: &Path,
     config: CorpusConfig,
-    witnesses: &Witnesses,
-) -> Result<corpus::Run> {
-    let (spec, cfg_path) = (examples.join(spec), examples.join(cfg));
-    let mut cmd = check_command(bin, &spec, &cfg_path, config);
-    let Waited::Done(out) = util::capture(&mut cmd, Some(corpus::TIMEOUT))? else {
-        return Ok(corpus::Run::Timeout);
+    cache: &Path,
+) -> Result<corpus::RawRun> {
+    let mut cmd = check_command(bin, spec, cfg, config);
+    cmd.env("XDG_CACHE_HOME", cache).envs(corpus::HIDDEN_GPU);
+    let out = match capture_within(&mut cmd, corpus::TIMEOUT, corpus::MEMORY_MIB)? {
+        None => return Ok(corpus::RawRun::Memory),
+        Some(Waited::TimedOut) => return Ok(corpus::RawRun::Timeout),
+        Some(Waited::Done(out)) => out,
     };
     crate::verify::check_diagnostic(&out.stderr)?;
-    let line = out
+    let report = out
         .stdout
         .lines()
         .next_back()
-        .ok_or_else(|| eyre!("no report ({})", out.status))?;
-    // a run its configuration rules out is kept, so the capture reports every such run at once
-    answer(
-        side,
-        serde_json::from_str(line)?,
-        out.status.code(),
-        |raw| witnesses.check(&spec, &cfg_path, raw),
-    )
+        .ok_or_else(|| eyre!("no report ({})", out.status))?
+        .to_owned();
+    let exit_code = out
+        .status
+        .code()
+        .ok_or_else(|| eyre!("the run was killed ({})", out.status))?;
+    Ok(corpus::RawRun::Report { exit_code, report })
 }
 
-fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
+/// What a raw run says, with its counterexample replayed by `witness`. A run its configuration
+/// rules out is kept, so the capture reports every such run at once
+fn read_run(
+    side: Side,
+    raw: &corpus::RawRun,
+    witness: impl FnOnce(&Value) -> WitnessCheck,
+) -> Result<corpus::Run> {
+    match raw {
+        corpus::RawRun::Timeout => Ok(corpus::Run::Timeout),
+        corpus::RawRun::Memory => Ok(corpus::Run::Memory),
+        corpus::RawRun::Report { exit_code, report } => answer(
+            side,
+            serde_json::from_str(report)?,
+            Some(*exit_code),
+            witness,
+        ),
+    }
+}
+
+pub(crate) fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
     fs::create_dir(dir)?;
     let archive = dir.join("source.tar");
     util::run_checked(
@@ -939,6 +1242,10 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod inventory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -964,6 +1271,30 @@ mod tests {
         );
         assert_eq!(origin(report("interp", "next_evaluation")), Origin::Check);
         assert_eq!(origin(report("jit", "init_evaluation")), Origin::Check);
+    }
+
+    #[test]
+    fn a_run_over_its_memory_is_ended_with_everything_it_started() {
+        let limit = NonZeroU64::new(40).unwrap();
+        let time = Duration::from_secs(50);
+        // `tail` holds an input without a newline until its end, here in its own process group
+        let hungry =
+            "set -m; (head -c 200000000 /dev/zero; sleep 50.0417) | tail -n 1 >/dev/null & wait";
+        let over = capture_within(Command::new("bash").args(["-c", hungry]), time, limit);
+        assert!(over.unwrap().is_none());
+        let left = Command::new("pgrep")
+            .args(["-fx", "sleep 50.0417"])
+            .status()
+            .unwrap();
+        assert_eq!(left.code(), Some(1), "no process matches");
+
+        let small = "sleep 0.6; echo done";
+        let Some(Waited::Done(out)) =
+            capture_within(Command::new("sh").args(["-c", small]), time, limit).unwrap()
+        else {
+            panic!("a small run ends by itself")
+        };
+        assert_eq!(out.stdout, "done\n");
     }
 
     /// The fields v0.5.0's report of an ASSUME-only model has
@@ -1132,7 +1463,11 @@ mod tests {
                 };
                 summaries::judge_pair("model", CorpusConfig::Jit, &pair, None)
             };
-            assert_eq!(judge(&one_line, &wrapped), Ok(false), "{spec:?}");
+            assert_eq!(
+                judge(&one_line, &wrapped),
+                Ok(summaries::PairResult::NoEvidence),
+                "{spec:?}"
+            );
             assert_eq!(
                 judge(&wrapped, &one_line),
                 Err("the prints changed, and TLC does not print the candidate's".into()),
@@ -1154,7 +1489,7 @@ mod tests {
 
     #[test]
     fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
-        use summaries::judge_pair;
+        use summaries::{PairResult, judge_pair};
         // the fields of both releases' reports of the model
         let baseline = json!({
             "tool": "warpspec", "version": "0.4.0", "result": "violation", "exit_code": 13,
@@ -1183,7 +1518,7 @@ mod tests {
             let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
             judge_pair(model, CorpusConfig::Cpu, &pair, None)
         };
-        assert_eq!(judge(&baseline), Ok(false));
+        assert_eq!(judge(&baseline), Ok(PairResult::NoEvidence));
         let mut other = baseline;
         other["violation"]["property"] = json!("AllExtending");
         assert!(judge(&other).is_err());
@@ -1323,7 +1658,7 @@ mod tests {
                     assert_eq!(stop.to_string(), kind);
                     assert_eq!(backend, gpu.then_some(Backend::Cuda));
                 }
-                Outcome::Timeout => panic!("expected {kind}"),
+                Outcome::Timeout | Outcome::Memory => panic!("expected {kind}"),
             }
             assert!(run(Side::Candidate, raw.clone()).is_err());
             raw["version"] = json!("0.5.0");
@@ -1582,5 +1917,136 @@ mod tests {
                 "{config:?} args mismatch: {args:?}"
             );
         }
+    }
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Writes a manifest of two prebuilt files to `root`, `extra` merged over it
+    fn manifest(root: &Path, extra: &Value) -> PathBuf {
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for name in ["warpspec", "cross_product"] {
+            fs::write(root.join("bin").join(name), b"").unwrap();
+        }
+        let mut data = json!({
+            "warpspec": "bin/warpspec",
+            "suites": { "cross_product": "bin/cross_product" }
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        let path = root.join("prebuilt-manifest.json");
+        fs::write(&path, data.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn suite_honors_prebuilt_manifest_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let head: CommitSha = HEAD.parse().unwrap();
+        let path = manifest(root, &json!({"commit_sha": HEAD}));
+        let profile = Some("ci-test".to_owned());
+        let suites = Suites::new(Some(&path), profile, &head).unwrap();
+
+        let direct = suites.command(root, "cross_product").unwrap();
+        assert_eq!(
+            direct.get_program(),
+            root.join("bin/cross_product").as_os_str()
+        );
+        let cli = root.join("bin/warpspec");
+        assert!(
+            direct
+                .get_envs()
+                .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(cli.as_os_str()))
+        );
+
+        let fallback = suites.command(root, "soundness_audit").unwrap();
+        let args: Vec<_> = fallback.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "test",
+                "--locked",
+                "--profile",
+                "ci-test",
+                "-p",
+                "warpspec",
+                "--test",
+                "soundness_audit",
+                "--"
+            ]
+        );
+
+        fs::remove_file(cli).unwrap();
+        let missing = suites.command(root, "cross_product").unwrap_err();
+        assert!(missing.to_string().starts_with("missing prebuilt "));
+    }
+
+    #[test]
+    fn prebuilt_binaries_of_another_commit_are_no_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let head: CommitSha = HEAD.parse().unwrap();
+        for (extra, accepted) in [
+            (json!({"commit_sha": HEAD}), true),
+            (json!({"commit_sha": "b".repeat(40)}), false),
+            (json!({"commit_sha": "HEAD"}), false),
+            (json!({}), false),
+        ] {
+            let path = manifest(dir.path(), &extra);
+            let suites = Suites::new(Some(&path), None, &head);
+            assert_eq!(suites.is_ok(), accepted, "{extra}");
+        }
+        let missing = dir.path().join("none.json");
+        assert!(Suites::new(Some(&missing), None, &head).is_err());
+        assert!(Suites::new(None, None, &head).is_ok());
+    }
+
+    /// Stand-ins for the two test binaries, whose only test passes when it covers the rustc runner
+    #[cfg(unix)]
+    fn suites_that_need_rustc(root: &Path) -> Suites {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = manifest(
+            root,
+            &json!({
+                "commit_sha": HEAD,
+                "suites": {"soundness_audit": "bin/suite", "cross_product": "bin/suite"},
+            }),
+        );
+        let bin = root.join("bin/suite");
+        fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = --list ]; then echo 'a::b: test'; exit; fi\n\
+             [ \"$WARPSPEC_TEST_RUSTC\" = 1 ] || exit 1\n\
+             echo 'test a::b ... ok'\n\
+             echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        Suites::new(Some(&path), None, &HEAD.parse().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audit_shard_covers_every_engine_it_records() {
+        if !matches!(env::consts::OS, "linux" | "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let shard = audit_shard(dir.path(), &suites, HEAD.parse().unwrap(), 1).unwrap();
+        assert_eq!(shard.passed, 1);
+        assert_eq!(json!(shard)["engines"], json!(["interp", "jit", "rustc"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_product_covers_every_engine_it_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let cells = cross_product(dir.path(), &suites, HEAD.parse().unwrap()).unwrap();
+        assert_eq!(cells.tests, ["a::b"]);
+        assert_eq!(json!(cells)["engines"], json!(["interp", "jit", "rustc"]));
     }
 }

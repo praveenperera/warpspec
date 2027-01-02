@@ -3,7 +3,7 @@ use super::effects::{proposed, searched};
 use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
-    take_over,
+    name_symmetry, take_over,
 };
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
@@ -60,7 +60,7 @@ pub(super) fn execute<'a>(
     engines: Engines<'a>,
     output: &'a mut report::Output,
 ) -> Outcome {
-    let Some(policy) = Policy::of(cpu, plan.interpreter()) else {
+    let Some(policy) = Policy::of(cpu, plan.interpreter(), engines.tier0.is_comparing()) else {
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         return interpret_only(ready, plan.interpreter(), output);
     };
@@ -142,7 +142,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let output = &mut *self.output;
         match engine.warm(cache_key.as_ref(), input, opts) {
             WarmLookup::Hit(warm) => {
-                tier0.give_up();
+                tier0.give_up_for_warm_cache();
                 output.generated_cached(&warm.model);
                 return self.launch(snap, input, cache_key, Source::Cached(warm));
             }
@@ -153,7 +153,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                         .as_ref()
                         .is_some_and(|key| key.has_cached_image(opts)) =>
             {
-                tier0.give_up()
+                tier0.give_up_for_warm_cache()
             }
             WarmLookup::Miss | WarmLookup::BudgetExceeded => {}
         }
@@ -295,7 +295,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     Engine::Rustc => None,
                 };
                 if warm.is_some() {
-                    tier0.give_up();
+                    tier0.give_up_for_warm_cache();
                 } else if let Some(settled) = tier0.cold(output) {
                     return settled;
                 }
@@ -410,6 +410,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             }
         }
         let reason = claim_decline(self.engine(), reason, self.output)?;
+        let reason = name_symmetry(&self.ready, reason);
         self.decline(reason)
     }
 

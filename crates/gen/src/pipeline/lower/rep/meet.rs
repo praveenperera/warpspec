@@ -9,7 +9,7 @@ use super::super::stop::LR;
 use super::collect::variant_domain;
 use super::sequence::SeqSpec;
 use super::{Kind, Rep, Universes, index, join};
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, DeclineRule};
 
 /// Two register forms that no third one holds the values of
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,9 +27,7 @@ impl fmt::Display for NoCommonForm {
 
 impl From<NoCommonForm> for DeclineReason {
     fn from(why: NoCommonForm) -> Self {
-        DeclineReason::UnsupportedFeature {
-            why: why.to_string(),
-        }
+        DeclineRule::IncompatibleRegisterForm.with_detail(why.to_string())
     }
 }
 

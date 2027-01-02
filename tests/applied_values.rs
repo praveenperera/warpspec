@@ -23,7 +23,7 @@ fn check(source: &str, outcome: Outcome, prints: &[&str], compilation: Compilati
     let spec = dir.path().join("M.tla");
     std::fs::write(&spec, source).unwrap();
     std::fs::write(spec.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let output = run(&[
             "check",
             spec.to_str().unwrap(),

@@ -63,7 +63,7 @@ Inv == "a" \in (Left \cup Right)"#,
             1,
         ),
     ] {
-        for cpu in ["jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             for flags in [&[][..], &["--compact", "32", "--skip-liveness"]] {
                 let v = check(dir.path(), body, cfg, cpu, flags, 75);
                 assert_eq!(v["result"], "error");
@@ -77,12 +77,7 @@ Inv == "a" \in (Left \cup Right)"#,
             assert_eq!(v["cpu_backend"], "interp");
             assert_eq!(v["result"], "error");
             assert_eq!(counts(&v), (total, total, total));
-            if total == 1 {
-                assert_eq!(v["trace"].as_array().unwrap().len(), 1);
-                assert_eq!(v["trace"][0]["vars"]["x"], 0);
-            } else {
-                assert!(v["trace"].is_null());
-            }
+            assert!(v["trace"].is_null(), "{v}");
         }
     }
 }
@@ -98,7 +93,7 @@ V == Get("A", Variant("B", CASE FALSE -> <<0>>), <<1,2,3>>)
 Init == x = LET r[t \in {V}] == Len(t) IN r[<<1,2,3>>]
 Next == UNCHANGED x"#;
     let error = body.replace(r#"Get("A""#, r#"Get("B""#);
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let v = check(dir.path(), body, "", cpu, &[], 0);
         assert_eq!(v["cpu_backend"], cpu);
         assert_eq!(counts(&v), (1, 2, 1));
@@ -136,7 +131,7 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
             "simulate",
         ),
     ] {
-        for cpu in ["jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             let v = check(dir.path(), &body, cfg, cpu, mode, 1);
             assert_eq!(v["error"]["reason"], "unsupported", "{v}");
             assert!(v["postcondition"].is_null(), "{v}");
@@ -171,7 +166,7 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
             json!([format!(r#"<<"{name}", <<"z1", "a1">>>>"#)])
         );
     }
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let numeric = format!("{STRINGS}\nPost == TLCGet(\"distinct\") = 2 /\\ PrintT(2)");
         let v = check(dir.path(), &numeric, cfg, cpu, &[], 1);
         assert_eq!(v["error"]["reason"], "unsupported");
@@ -241,7 +236,7 @@ fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
                 assert_eq!(v["simulation"]["failing_trace"], 2);
             }
         }
-        for cpu in ["jit", "rustc"] {
+        for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             let v = check(dir.path(), body, cfg, cpu, flags, 1);
             assert_eq!(v["error"]["reason"], "unsupported", "{v}");
             assert!(v["cpu_backend"].is_null() && v["model"].is_null(), "{v}");
@@ -354,13 +349,16 @@ Inv == \E p \in P : Len(q[p]) < 2
 Row == [q |-> q, lens |-> [p \in P |-> Len(q[p])]]";
     let cfg = "CONSTANT P = {1, 2}\nINVARIANT Inv\nALIAS Row\nCHECK_DEADLOCK FALSE";
     let spill = dir.path().join("spill");
-    for (cpu, flags) in [
-        ("jit", &[][..]),
-        ("rustc", &[]),
-        ("auto", &["--compact", "32"]),
-        ("auto", &["--spill", spill.to_str().unwrap()]),
-        ("auto", &[]),
-    ] {
+    for (cpu, flags) in crate::harness::active_rows(
+        [
+            ("jit", &[][..]),
+            ("rustc", &[]),
+            ("auto", &["--compact", "32"]),
+            ("auto", &["--spill", spill.to_str().unwrap()]),
+            ("auto", &[]),
+        ],
+        |row| row.0,
+    ) {
         let v = check(dir.path(), body, cfg, cpu, flags, 12);
         assert_eq!(v["cpu_backend"], if cpu == "auto" { "jit" } else { cpu });
         assert_eq!(v["violation"]["property"], "Inv");
@@ -416,7 +414,7 @@ fn aliases_cannot_reconstruct_string_ranks_from_a_partial_trace() {
         "{STRINGS}\nInv == x = \"z\" \\o \"1\"\nRow == [x |-> x, ordered |-> Order(\"a\")]"
     );
     let cfg = "INVARIANT Inv\nALIAS Row";
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let v = check(dir.path(), &body, cfg, cpu, &[], 1);
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
     }
@@ -477,14 +475,17 @@ Next == x < 100 /\ x' = x + 1",
             assert_eq!(v["cpu_backend"], "interp");
             assert_eq!(counts(&v), totals);
         }
-        for (cpu, flags) in [
-            ("jit", &[][..]),
-            ("rustc", &[]),
-            ("auto", &["--compact", "32"]),
-            ("auto", &["--spill", spill.to_str().unwrap()]),
-            ("auto", &[flag, "1"]),
-            (AUTO_COLD, &[flag, "1"]),
-        ] {
+        for (cpu, flags) in crate::harness::active_rows(
+            [
+                ("jit", &[][..]),
+                ("rustc", &[]),
+                ("auto", &["--compact", "32"]),
+                ("auto", &["--spill", spill.to_str().unwrap()]),
+                ("auto", &[flag, "1"]),
+                (AUTO_COLD, &[flag, "1"]),
+            ],
+            |row| row.0,
+        ) {
             let flags = [&["--no-auto-widen"][..], flags].concat();
             let v = check(dir.path(), body, cfg, cpu, &flags, 1);
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
@@ -502,12 +503,15 @@ Init == x = 0
 Next == x < 40 /\ x' = x + 1
 Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")"#;
     let cfg = "CHECK_DEADLOCK FALSE\nPOSTCONDITION Post";
-    for (cpu, flags, exit) in [
-        (AUTO_COLD, &["--no-auto-widen"][..], 0),
-        ("jit", &["--no-auto-widen"], 1),
-        ("rustc", &["--no-auto-widen"], 1),
-        ("auto", &["--no-auto-widen", "--int-bits", "5"], 1),
-    ] {
+    for (cpu, flags, exit) in crate::harness::active_rows(
+        [
+            (AUTO_COLD, &["--no-auto-widen"][..], 0),
+            ("jit", &["--no-auto-widen"], 1),
+            ("rustc", &["--no-auto-widen"], 1),
+            ("auto", &["--no-auto-widen", "--int-bits", "5"], 1),
+        ],
+        |row| row.0,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let v = check(dir.path(), body, cfg, cpu, flags, exit);
         let rows = fs::read_to_string(dir.path().join("events.csv")).unwrap();

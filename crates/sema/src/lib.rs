@@ -33,6 +33,8 @@
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.
 //! - [`alias`]: shared variable-alias and `UNCHANGED`/`ENABLED UNCHANGED` walker matching TLC.
+//! - [`symmetry`]: the group a cfg's `SYMMETRY` generates, its independent factors and exact
+//!   order, and which values let the factors be taken one after another.
 
 pub mod actions;
 pub mod alias;
@@ -56,6 +58,7 @@ pub mod scoped;
 pub mod scopes;
 pub mod shadow;
 pub mod startup;
+pub mod symmetry;
 
 pub use actions::{
     Action, ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden,

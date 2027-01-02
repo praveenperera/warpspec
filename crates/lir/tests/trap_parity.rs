@@ -17,6 +17,7 @@ mod trapped_key;
 use std::fmt::Write as _;
 
 use trap_cases::Call;
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::interp::{Error, Interp, Value};
 use warpspec_lir::ir::{Int, Module};
 use warpspec_lir::opt::optimize;
@@ -247,7 +248,7 @@ template <typename F> static void traps(F body) {
 
     /// A model whose `successors` traps in state 1, `invariants_hold` in 2 and `fingerprint` in 3
     fn trapping_hooks() -> Module {
-        let mut m = ModuleBuilder::new();
+        let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         m.set_init(1, vec![0], 1);
         m.add_u64_const("W", 1).unwrap();
         m.func("successors", U32, true, |f| {

@@ -161,8 +161,10 @@ fn the_jit_prints_as_tlc_does_on_any_number_of_threads() {
 }
 
 #[test]
-fn the_rustc_runner_prints_as_tlc_does() {
-    answers_as_tlc(&["--cpu-backend", "rustc"]);
+fn prints_as_tlc_does_on_rustc() {
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        answers_as_tlc(&["--cpu-backend", backend]);
+    }
 }
 
 #[test]
@@ -194,7 +196,7 @@ fn a_trace_init_does_not_give_again_is_the_search_s_own() {
          Next == s' = s + 1 /\\ s < 36\nSmall == s < 35\n====\n",
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Small\n",
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
         Answer::new(12, (9, 9, 3))
             .trace(&["s = 33", "s = 34", "s = 35"])
@@ -281,7 +283,7 @@ fn a_probe_that_meets_a_print_leaves_every_line_to_the_search() {
 fn a_recovered_search_prints_what_follows_the_paused_one() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let files = chain(dir.path(), 20);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for depth in [1, 2, 11, 21] {
             let saved = dir.path().join(format!("{backend}-{depth}"));
             let backend = ["--cpu-backend", backend];
@@ -464,14 +466,17 @@ fn a_failing_initial_state_prints_no_line_of_a_later_one() {
     );
     let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
     let compact = ["--cpu-backend", "jit", "--compact", "1024"];
-    for args in [
-        &["--cpu-backend", "interp"][..],
-        &["--cpu-backend", AUTO_COLD],
-        &["--cpu-backend", "jit", "--threads", "1"],
-        &["--cpu-backend", "jit", "--threads", "8"],
-        &["--cpu-backend", "rustc"],
-        &compact,
-    ] {
+    for args in crate::harness::active_rows(
+        [
+            &["--cpu-backend", "interp"][..],
+            &["--cpu-backend", AUTO_COLD],
+            &["--cpu-backend", "jit", "--threads", "1"],
+            &["--cpu-backend", "jit", "--threads", "8"],
+            &["--cpu-backend", "rustc"],
+            &compact,
+        ],
+        |args| args[1],
+    ) {
         let (code, v) = report(&mut tier0(&arguments(&files, args)));
         Answer::initial(12, &["s = 2"])
             .prints(&[
@@ -629,7 +634,7 @@ fn an_interrupted_search_prints_nothing() {
 /// says so in its report, exits 12
 #[test]
 fn a_continued_search_prints_between_its_traces_as_tlc_does() {
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         for (name, tlc) in recorded() {
             let Some(continued) = tlc.continued else {
                 continue;
@@ -651,7 +656,7 @@ fn a_continued_search_prints_between_its_traces_as_tlc_does() {
 #[test]
 fn a_continued_search_reads_what_recovering_a_trace_wrote() {
     let files = ["tla", "cfg"].map(|e| format!("specs/regress/RuntimeRegisterTrace.{e}"));
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let args = ["--cpu-backend", backend, "--continue"];
         let (code, v) = report(&mut tier0(&arguments(&files, &args)));
         assert_eq!(code, Some(12), "{backend}: {v}");
@@ -665,7 +670,7 @@ fn a_continued_search_reads_what_recovering_a_trace_wrote() {
 /// and 3 distinct and never prints `Other`'s line
 #[test]
 fn a_depth_first_search_prints_one_action_at_a_time() {
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let args = ["--cpu-backend", backend, "--dfid", "6"];
         let files = files("PrintAroundViolation");
         let (code, v) = report(&mut tier0(&arguments(&files, &args)));
@@ -712,7 +717,7 @@ Con == PrintT(<<"con", x>>)
         "<<\"con\", 3>>",
     ];
     let prints = [&["<<\"con\", 0>>"][..], &one, &one, &put, &one, &put].concat();
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let args = ["--dfid", "4"].map(String::from);
         let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
         Answer::new(0, (4, 8, 3))
@@ -761,7 +766,9 @@ fn a_register_used_before_the_depth_first_worker_starts_is_refused() {
         );
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
         let (spec, cfg) = write_spec(dir.path(), name, &spec, cfg);
-        for backend in ["interp", "auto", AUTO_COLD, "jit", "rustc"] {
+        for backend in
+            crate::harness::active_backends(&["interp", "auto", AUTO_COLD, "jit", "rustc"])
+        {
             let args = ["--dfid", "10"].map(String::from);
             let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
             let at = format!("{name} {backend}");
@@ -878,7 +885,7 @@ Inv == PrintT(<<"inv", x, TLCGet(1)>>) /\ {holds}
             ),
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             for (walk, threads) in [
                 ("--simulate", "1"),
                 ("--simulate", "8"),

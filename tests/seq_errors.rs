@@ -62,6 +62,13 @@ fn reached_tail_of_empty_and_out_of_range_subseq_fail_as_in_tlc() {
     for (name, assume) in [
         ("TailAssume", "ASSUME Tail(<<>>) = <<>>"),
         ("SubSeqAssume", "ASSUME SubSeq(<<1>>, 1, 2) = <<1>>"),
+        ("SubSeqLowAssume", "ASSUME SubSeq(<<1, 2>>, 0, 1) = <<1>>"),
+        ("SubSeqEmptyAssume", "ASSUME SubSeq(<<>>, 1, 1) = <<>>"),
+        ("TailFnAssume", "ASSUME Tail([i \\in 2..3 |-> i]) = <<3>>"),
+        (
+            "SubSeqFnAssume",
+            "ASSUME SubSeq([i \\in 2..3 |-> i], 2, 1) = <<>>",
+        ),
     ] {
         let (code, v) = check(name, assume, "TRUE", "TRUE");
         assert_eq!(code, Some(10), "{name}: {v}");
@@ -253,7 +260,7 @@ fn tail_of_empty_in_init_and_an_unreached_branch_match_tlc_on_each_backend() {
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("write cfg");
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = run(&[
                 "check",
                 tla.to_str().expect("utf-8 path"),

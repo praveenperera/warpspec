@@ -300,7 +300,7 @@ Next == UNCHANGED x
 ====
 "#;
     let (spec, cfg) = write_spec(dir.path(), "M", tla, "INIT Init\nNEXT Next\n");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = crate::harness::warpspec(&[
             "check",
             arg(&spec),

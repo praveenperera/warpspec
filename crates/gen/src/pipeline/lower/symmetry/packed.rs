@@ -2,10 +2,9 @@
 
 use std::collections::HashMap;
 
-use super::{
-    CANON, Field, Group, Leaf, Lowering, ModuleBuilder, Tree, V, read_leaf, same_scalar_encoding,
-    u64v, words_ty, write_leaf,
-};
+use super::sorted::same_encoding;
+use super::{CANON, Field, Group, Lowering, ModuleBuilder, Tree, V, u64v, words_ty};
+use warpspec_lir::build::state::{Leaf, read as read_leaf, write as write_leaf};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal};
 use warpspec_lir::ir::Pass;
 use warpspec_value::canon::CanonValue;
@@ -104,7 +103,7 @@ impl Payload {
             else {
                 return None;
             };
-            if !same_scalar_encoding(field, &elems[0]) {
+            if !same_encoding(field, &elems[0]) {
                 return None;
             }
             bits += leaf.width();
@@ -350,7 +349,7 @@ impl<'a> TableCache<'a> {
         let table = self
             .slices
             .entry(values)
-            .or_insert_with(|| group.table(values, tree).ok())
+            .or_insert_with(|| group.whole_table(values, tree).ok())
             .as_deref()?;
         table.chunks_exact(values.len()).nth(member)
     }
@@ -369,7 +368,7 @@ impl<'a> TableCache<'a> {
                 if !totally_ordered(vs, tree) {
                     return None;
                 }
-                group.table(vs, tree).ok()
+                group.whole_table(vs, tree).ok()
             })
             .as_deref()?;
         table.chunks_exact(len).nth(member)
@@ -534,7 +533,7 @@ impl<'a> Permutation<'a, '_> {
                     elems: ys,
                 },
             ) => {
-                if xs.len() != ys.len() || !same_scalar_encoding(xs.first()?, ys.first()?) {
+                if xs.len() != ys.len() || !same_encoding(xs.first()?, ys.first()?) {
                     return None;
                 }
                 let from_payload = Payload::of(xs)?;
@@ -568,11 +567,11 @@ impl<'a> Permutation<'a, '_> {
             ) if universe == other => {
                 self.add_bitset(leaves, dests, universe)?;
             }
-            _ if same_scalar_encoding(from, to) => {
-                let Some(src) = super::single_scalar_leaf(from)? else {
+            _ if same_encoding(from, to) => {
+                let Some(src) = single_scalar_leaf(from)? else {
                     return Some(());
                 };
-                let dest = super::single_scalar_leaf(to)??;
+                let dest = single_scalar_leaf(to)??;
                 let rename = match from {
                     Field::Enum { .. } => match self.rename(from)? {
                         EnumRename::Identity => None,
@@ -609,14 +608,15 @@ pub(super) fn emit(
     } else {
         MAX_MEMBERS_MULTI_WORD
     };
-    if l.view.is_some() || moving.is_empty() || group.len() > max_members || words > MAX_WORDS {
+    let whole_len = group.whole_len()?;
+    if l.view.is_some() || moving.is_empty() || whole_len > max_members || words > MAX_WORDS {
         return None;
     }
     let mut cache = TableCache::new(group, l.tree);
-    let mut plans = Vec::with_capacity(group.len());
+    let mut plans = Vec::with_capacity(whole_len);
     let mut total_units = 0usize;
     let mut total_seq_loops = 0usize;
-    for member in 0..group.len() {
+    for member in 0..whole_len {
         let mut plan = Permutation {
             cache: &mut cache,
             member,
@@ -637,7 +637,7 @@ pub(super) fn emit(
         let member_loops = plan.moves.iter().filter(|m| m.has_seq_loop()).count();
         total_seq_loops = total_seq_loops.saturating_add(member_loops);
         if total_units > MAX_TOTAL_UNITS
-            || (group.len() > BASE_MAX_MEMBERS && total_seq_loops > MAX_LARGE_GROUP_SEQ_LOOPS)
+            || (whole_len > BASE_MAX_MEMBERS && total_seq_loops > MAX_LARGE_GROUP_SEQ_LOOPS)
         {
             return None;
         }
@@ -680,6 +680,23 @@ pub(super) fn emit(
         }
         b.ret(best.get())
     }))
+}
+
+/// The scalar leaf holding a field when it packs into a single word slice whose raw code
+/// uniquely identifies its value, or `Some(None)` when the field has a single possible value
+fn single_scalar_leaf(field: &Field) -> Option<Option<Leaf>> {
+    match field {
+        Field::Bool(leaf) => Some(Some(*leaf)),
+        Field::Int { leaf, .. } | Field::Enum { leaf, .. } => Some(*leaf),
+        Field::Handle(_)
+        | Field::BitSet { .. }
+        | Field::Tuple(_)
+        | Field::Record(_)
+        | Field::Fun { .. }
+        | Field::Map { .. }
+        | Field::Seq { .. }
+        | Field::Sparse { .. } => None,
+    }
 }
 
 #[cfg(test)]

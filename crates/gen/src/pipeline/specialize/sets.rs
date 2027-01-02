@@ -11,6 +11,9 @@
 //!   union puts its reducible side first (repeats included) or keeps written order; a lazy
 //!   `\cap`, `\` or filter enumerates the set it narrows, repeats included, keeping the members
 //!   its test admits; a quantifier ranges over the normalized set
+//! - TLC tests a member of a lazy set as it reaches it, once the members before it are states.
+//!   Where some test fails or needs the run, the stream carries the test
+//!   ([`Stream::Tested`]) and each member's own path runs it
 //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
 //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
 //!   so a range or a field set with effects runs once. A record set walks the candidate's
@@ -28,7 +31,9 @@ mod masks;
 mod members;
 mod stream;
 mod structure;
+mod walk;
 
+use crate::pipeline::DeclineRule;
 use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
@@ -228,9 +233,10 @@ impl<'a> Spec<'a> {
             }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) => {
-                unsupported("a bound whose domain's shape varies across states")
-            }
+            CoreVal::Dynamic(_, Sort::Dynamic) => unsupported(
+                DeclineRule::VaryingShape,
+                "a bound whose domain's shape varies across states",
+            ),
             CoreVal::Dynamic(
                 _,
                 Sort::Bottom
@@ -466,7 +472,10 @@ impl<'a> Spec<'a> {
                 End::Yield(v) if varies(v) => Sort::Dynamic,
                 End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
                 End::If { .. } | End::Raise(_) => {
-                    return unsupported("a set map without a returning body");
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "a set map without a returning body",
+                    );
                 }
             },
         };
@@ -554,9 +563,10 @@ impl<'a> Spec<'a> {
     fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St<'a>) -> R<SetVal<'a>> {
         self.charge(1)?;
         match form {
-            SetForm::SharedDomain => {
-                unsupported("membership in the domain of a shared lazy function")
-            }
+            SetForm::SharedDomain => unsupported(
+                DeclineRule::LazyValue,
+                "membership in the domain of a shared lazy function",
+            ),
             SetForm::Nat => Ok(SetVal::Nat),
             SetForm::Int => Ok(SetVal::Int),
             SetForm::Strings => Ok(SetVal::Strings),

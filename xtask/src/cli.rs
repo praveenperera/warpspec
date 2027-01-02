@@ -229,6 +229,21 @@ pub enum VerifyCmd {
     /// with warpspec and compare them; writes results/tlc-suite/tlc-suite.tsv and gates on
     /// results/tlc-suite/baseline.tsv
     TlcSuite(TlcSuiteArgs),
+    /// Check that a build still gives every answer the previous release gave, against TLC's
+    /// recorded answers in results/kept-answers
+    #[command(subcommand)]
+    KeptAnswers(crate::verify::kept_answers::Command),
+    /// Fail where a test was deleted, switched off or made to expect less than at the merge
+    /// base or in the previous release (see `xtask/src/verify/kept_tests.rs`)
+    #[command(subcommand)]
+    KeptTests(crate::verify::kept_tests::Command),
+    /// Compare results/release-inventory.json with the release audits' tests in the sources,
+    /// for Linux and macOS, without building them
+    ReleaseInventory {
+        /// Write the file instead
+        #[arg(long)]
+        write: bool,
+    },
     /// Compare the prints and TLC registers of models on TLC, a baseline release and a candidate
     /// build in every engine and storage mode; writes results/effects/report.md
     Effects(crate::verify::effects::EffectsArgs),
@@ -972,6 +987,17 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     update_baseline: a.update_baseline,
                 };
                 return Ok(code(tlc_suite::tlc_suite(&opts)?));
+            }
+            VerifyCmd::KeptAnswers(command) => {
+                return Ok(code(crate::verify::kept_answers::run(&root, command)?));
+            }
+            VerifyCmd::KeptTests(command) => {
+                return Ok(code(crate::verify::kept_tests::run(&root, &command)?));
+            }
+            VerifyCmd::ReleaseInventory { write } => {
+                return Ok(code(release_record::collect::check_inventory(
+                    &root, write,
+                )?));
             }
             VerifyCmd::Effects(a) => {
                 return Ok(code(crate::verify::effects::run(&root, a)?));

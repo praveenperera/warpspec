@@ -117,6 +117,15 @@ inherits = "release"
 debug = true
 strip = "none"
 
+# Optimized test profile for CI and heavy local suites: speeds up interpreter, compiler and
+# Cranelift execution while keeping debug assertions, overflow checks and backtrace line tables
+[profile.ci-test]
+inherits = "test"
+opt-level = 2
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
 [package]
 name = "warpspec"
 description = "Check a TLA+ spec with one command: generate, compile and run the GPU or CPU model checker"
@@ -229,6 +238,7 @@ toml = "1"
 
 [dev-dependencies]
 warpspec-gen = { workspace = true, features = ["fixtures"] }
+warpspec-sema = { workspace = true }
 # emits PTX from compiled models in tests/device_emission.rs, with no GPU present
 warpspec-ptx = { workspace = true }
 # seals Metal models on every host, so tests/metal_package.rs checks the runner's refusals

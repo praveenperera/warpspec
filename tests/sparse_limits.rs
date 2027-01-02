@@ -6,7 +6,10 @@ use harness::{counts, json, run};
 use serde_json::{Value, json};
 use std::fs;
 
-const BACKENDS: [&str; 4] = ["jit", "rustc", "interp", "auto"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", "interp", "auto"],
+    fast: &["jit", "interp", "auto"],
+};
 
 fn check(body: &str, config: &str, backend: &str, extra: &[&str], exit: i32) -> Value {
     let dir = tempfile::tempdir().unwrap();
@@ -132,7 +135,7 @@ fn pruned_trace_holds_all_members_independently_of_the_kept_limit() {
 
 #[test]
 fn explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer() {
-    for backend in ["jit", "rustc", "auto"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
         let v = check(
             GROW,
             "CONSTRAINT Keep INVARIANT Small",

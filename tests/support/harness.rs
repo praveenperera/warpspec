@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod backends;
+pub use backends::*;
+
 /// The repository root
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -102,7 +105,7 @@ fn guard_unfiltered_audit() {
                  and runs only before a release. Pass a module or test filter \
                  (`cargo test --test soundness_audit <module>`), run one shard \
                  (`scripts/ci_tests.py run soundness_audit K/18`), or set \
-                 {FULL_SOUNDNESS_AUDIT}=1 for an intentional full run"
+                 {FULL_SOUNDNESS_AUDIT}=1 and {TEST_RUSTC}=1 for an intentional full run"
             )
         })
     });
@@ -135,6 +138,7 @@ fn cli_backend(backend: &str) -> &str {
 fn keep_cold<'c>(cmd: &'c mut Command, backend: &str) -> &'c mut Command {
     if backend == AUTO_COLD {
         cmd.env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_POLICY")
             .env_remove("WARPSPEC_TIER0_RACE")
             .env_remove("WARPSPEC_TIER0_MAX_STATES")
             .env_remove("WARPSPEC_TIER0_MAX_MS")
@@ -175,6 +179,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_TIER0_POLICY")
         .env_remove("WARPSPEC_TIER0_RACE")
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_TIER0_MAX_STATES")
@@ -198,6 +203,46 @@ pub fn tier0(args: &[&str]) -> Command {
     let mut cmd = warpspec(args);
     cmd.env_remove("WARPSPEC_TIER0");
     cmd
+}
+
+/// What ends a cold default check whose compiled model is ready before tier 0's probe is done
+#[derive(Clone, Copy, Debug)]
+pub enum ProbeOutrun {
+    /// The JIT, which needs no help from the interpreter
+    Compiled,
+    /// The interpreter's own run, after the JIT stops at something it does not support
+    Fallback,
+}
+
+/// Whether tier 0's probe answered `v`, a cold default check of a spec it can answer. On a
+/// loaded machine the compiled model can be ready first, and then `outrun` must end the check
+pub fn probe_answered(v: &Value, outrun: ProbeOutrun, at: &str) -> bool {
+    if v["tier0"]["outcome"] == "checked" {
+        assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+        assert_eq!(v["speculative"], "tier0", "{at}: {v}");
+        return true;
+    }
+    match outrun {
+        ProbeOutrun::Compiled => assert_probe_outrun(v, at),
+        ProbeOutrun::Fallback => {
+            assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+            assert!(v["speculative"].is_null(), "{at}: {v}");
+            assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
+            assert_eq!(v["tier0"]["fallback_kind"], "unsupported", "{at}: {v}");
+        }
+    }
+    false
+}
+
+/// Checks that the JIT ended `v` after the check gave tier 0's probe up
+pub fn assert_probe_outrun(v: &Value, at: &str) {
+    assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+    assert!(v["speculative"].is_null(), "{at}: {v}");
+    assert_eq!(v["tier0"]["outcome"], "promoted", "{at}: {v}");
+    assert_eq!(
+        v["tier0"]["reason"], "still searching when the compiled model was ready",
+        "{at}: {v}"
+    );
 }
 
 /// Runs `cmd` under an address-space limit (`RLIMIT_AS`) of `bytes`, so a test can check

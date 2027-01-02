@@ -497,6 +497,17 @@ fn library_modules_in_memory() {
     );
     let root = spec(&checked).root();
     assert_eq!(def(root, "Twice").defined_in().unwrap().name(), "Mem");
+    // a second in-memory library with different text for the same module name parses its own text
+    let mem_v2 = "---- MODULE Mem ----\nEXTENDS Naturals\nTwice(n) == n + n + 1\nThrice(n) == n + n + n\n====\n";
+    let checked = check_file(
+        &dir.join("Root.tla"),
+        &Library::default().with_module("Mem", mem_v2),
+    );
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    assert!(spec(&checked).root().symbol("Thrice").is_some());
+    let checked = check_file(&dir.join("Root.tla"), &library);
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    assert!(spec(&checked).root().symbol("Thrice").is_none());
     // an in-memory module comes ahead of the standard module of its name
     let tlc = "---- MODULE TLC ----\nPrint(a, b) == b\n====\n";
     let checked = check_file(

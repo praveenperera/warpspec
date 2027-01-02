@@ -1,5 +1,6 @@
 //! Comparison, arithmetic and membership of two operands
 
+use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, StagedVal, TypedVal};
 use warpspec_value::canon::Node;
 
@@ -235,9 +236,10 @@ impl<'m> Ctx<'m> {
                     return Ok(found.get());
                 }
                 if !matches!(r, Rep::Set(_) | Rep::Mask(_)) {
-                    return self
-                        .l
-                        .no("membership in a value that is no represented set");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "membership in a value that is no represented set",
+                    );
                 }
                 let set = self.operand(y, &r)?;
                 let (found, at) = self.place(b, x, &r)?;
@@ -278,16 +280,18 @@ impl<'m> Ctx<'m> {
                         let within = x.zip(y, |x, y| x.bit_and(y.bit_not()?))?.none()?;
                         Ok(inside.into_iter().try_fold(within, StagedVal::and)?)
                     }
-                    _ => self
-                        .l
-                        .no("\\subseteq of values that are no represented sets"),
+                    _ => self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "\\subseteq of values that are no represented sets",
+                    ),
                 }
             }
             O::And => Ok(self.boolean(x)?.and(self.boolean(y)?)?),
             O::Or => Ok(self.boolean(x)?.or(self.boolean(y)?)?),
-            O::Apply | O::Pow | O::Range | O::Append | O::Concat => {
-                self.l.no(format!("{op:?} of values computed at run time"))
-            }
+            O::Apply | O::Pow | O::Range | O::Append | O::Concat => self.l.no(
+                DeclineRule::RuntimeOperand,
+                format!("{op:?} of values computed at run time"),
+            ),
         }
     }
 }

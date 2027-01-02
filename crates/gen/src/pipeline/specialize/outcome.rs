@@ -1,5 +1,6 @@
 //! How a walked path ends: with a value, in a TLC error, or declined
 
+use crate::pipeline::DeclineRule;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{AdmissionError, Decline as ValueDecline};
@@ -8,6 +9,7 @@ use super::super::admission::Decline;
 use super::super::control;
 use super::super::control::ControlledError;
 use super::super::core_ir::{Action, Block, End, Judge, Stmt};
+use super::super::types::LowerError;
 use super::super::types::{CoreVal, DeclineReason, FaultSiteId};
 use super::R;
 
@@ -137,6 +139,14 @@ pub(super) fn refused(h: Halt) -> ControlledError {
     }
 }
 
+/// Why a walk the program can do without was declined, or the defect or halt that stopped it
+pub(super) fn declined(h: Halt) -> Result<DeclineReason, ControlledError> {
+    match refused(h) {
+        ControlledError::Lower(LowerError::Declined(why)) => Ok(why),
+        e => Err(e),
+    }
+}
+
 /// A canonical-value decline as the compiler's: TLC's answer depends on how its heap holds the
 /// value, so the check runs in the interpreter
 pub(super) fn decline(d: ValueDecline, expr: Option<ExprId>) -> DeclineReason {
@@ -158,10 +168,8 @@ pub(super) fn too_large<T>(what: &'static str, size: Option<usize>, expr: Option
 }
 
 /// A construct this pass does not compile
-pub(super) fn unsupported<T>(why: impl Into<String>) -> R<T> {
-    Err(Halt::from(DeclineReason::UnsupportedFeature {
-        why: why.into(),
-    }))
+pub(super) fn unsupported<T>(rule: DeclineRule, why: impl Into<String>) -> R<T> {
+    Err(Halt::from(rule.with_detail(why)))
 }
 
 /// A startup value that did not admit as canonical, named by `slot`

@@ -74,7 +74,7 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
         "---- MODULE RlRewardOk ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nReward == 1 \\div 0\n====\n",
         "INIT Init\nNEXT Next\n_RL_REWARD Reward\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_report(
             &format!("RlRewardOk on {backend}"),
@@ -91,7 +91,7 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
         "---- MODULE RlRewardMissing ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
         "INIT Init\nNEXT Next\n_RL_REWARD Missing\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_eq!(code, Some(151), "RlRewardMissing on {backend}: {v}");
         assert_eq!(v["exit_code"], 151, "RlRewardMissing on {backend}: {v}");
@@ -108,7 +108,7 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
         "---- MODULE RlRewardArity ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nReward(a) == a\n====\n",
         "INIT Init\nNEXT Next\n_RL_REWARD Reward\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_eq!(code, Some(151), "RlRewardArity on {backend}: {v}");
         assert_eq!(v["exit_code"], 151, "RlRewardArity on {backend}: {v}");
@@ -126,7 +126,7 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
         "---- MODULE RlRewardConstOverride ----\nVARIABLE x\nReward == TRUE\nInit == x = 0\nNext == x' = x\n====\n",
         "CONSTANT Reward = TRUE\nINIT Init\nNEXT Next\n_RL_REWARD Reward\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_eq!(code, Some(151), "RlRewardConstOverride on {backend}: {v}");
         assert_eq!(
@@ -147,7 +147,7 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
         "---- MODULE RlRewardConstReplacedByOp ----\nEXTENDS Integers\nVARIABLE x\nA == 0\nB == x \\div 0\nInit == x = 0\nNext == x' = 1 - x\n====\n",
         "CONSTANT A = TRUE\nCONSTANT A <- B\nINIT Init\nNEXT Next\n_RL_REWARD A\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check(&spec, &cfg, backend, &[]);
         assert_report(
             &format!("RlRewardConstReplacedByOp on {backend}"),

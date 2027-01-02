@@ -4,6 +4,7 @@ use std::process::Command;
 use warpspec_abi::{BuildOutcome, MULT_MAX};
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget, compile};
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::{
     RustOptions, VerifiedModule, emit_rust_with,
     ir::Int,
@@ -41,7 +42,7 @@ fn packed_counts() -> VerifiedModule {
     };
     let counts = [0, 1, MULT_MAX, MULT_MAX + 1, u32::MAX];
     let mut m = warpspec_gen::fixtures::width(counts.len() as u64).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
     let u = Ty::Int(Int::U32);
     b.func("build", u.clone(), false, |f| {

@@ -29,6 +29,21 @@ class ReleaseRuns(unittest.TestCase):
         self.jobs.append({"name": "plan"})
         verify(self.record, "v1", "abc")
 
+    def test_a_failed_build_fails_the_run(self):
+        build = {"name": "build", "status": "completed", "conclusion": "success"}
+        self.jobs.append(build)
+        verify(self.record, "v1", "abc")
+        # the shards never start, and GitHub reports the run as failed
+        build["conclusion"] = "failure"
+        self.actual["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "conclusion=success, got failure"):
+            verify(self.record, "v1", "abc")
+        self.actual["conclusion"] = "success"
+        for job in self.jobs[:18]:
+            job["conclusion"] = "skipped"
+        with self.assertRaisesRegex(ValueError, "invalid audit job"):
+            verify(self.record, "v1", "abc")
+
     def nightly(self, event="workflow_dispatch"):
         self.run["name"] = "Nightly soundness"
         self.actual.update(name=self.run["name"], path=".github/workflows/nightly-soundness.yml",

@@ -2,16 +2,19 @@
 //! runs early in every search, and `--spill-ram 0` starts there and puts every run and state in
 //! a file. Counts and verdicts must match TLC's
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "support/runner.rs"]
+mod runner;
 
+use std::path::{Path, PathBuf};
+
+use runner::warpspec_host;
 use serde_json::Value;
 
 /// Whether the run passed, its stdout and its stderr. The host exits 0 on a pass and 1 on a
 /// checker error; any other code, such as a sanitizer's report after the checker's verdict,
 /// fails the test here
 fn host(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
+    let out = warpspec_host().args(args).output().expect("run warpspec-host");
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
     match out.status.code() {
         Some(0) => (true, stdout, stderr),
@@ -180,7 +183,7 @@ fn forced_liveness_spills_match_the_pass_in_memory() {
 #[test]
 fn a_bad_liveness_budget_stops_only_the_runs_that_use_it() {
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        warpspec_host()
             .args([&["gen-cpu-bfs", "--model", "live_counter", "--no-trace"][..], extra].concat())
             .env("WARPSPEC_LIVE_SPILL_RAM", "lots")
             .output()

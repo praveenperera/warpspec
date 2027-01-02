@@ -517,7 +517,7 @@ fn a_continued_deadlock_gives_its_postcondition_the_stop() {
 
         let dir = tempfile::tempdir().expect("temp dir");
         write_spec(dir.path(), "M", STOP_STATS, &cfg);
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
             let at = format!("{next} through tlc on {backend}: {text}");
             assert_eq!(code, Some(11), "{at}");
@@ -574,7 +574,7 @@ fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Early\nINVARIANT Mid\nCHECK_DEADLOCK FALSE\n";
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", INIT_ORIGIN, cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(255), "{at}");
@@ -847,7 +847,7 @@ fn a_continued_deadlock_after_an_error_reads_as_tlc_reports_it() {
         ERROR_THEN_DEADLOCK,
         "INIT Init\nNEXT Next\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let out = run(&[
             "check",
             arg(&spec),
@@ -1015,7 +1015,7 @@ fn continued_traces_go_through_the_alias() {
     }
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", ALIASED_CONTINUE, on);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(11), "{at}");
@@ -1154,7 +1154,7 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         RAISED_FIRST,
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(255), "{at}");
@@ -1265,7 +1265,7 @@ Early == x # 1
 
         let dir = tempfile::tempdir().expect("temp dir");
         write_spec(dir.path(), "M", spec, cfg);
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
             let at = format!("{label} through tlc on {backend}: {text}");
             assert_eq!(code, Some(0), "{at}");
@@ -1518,7 +1518,7 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
     }
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", next_spec, next_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(11), "{at}");
@@ -1549,7 +1549,7 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
 "#;
     let print_dir = tempfile::tempdir().expect("temp dir");
     write_spec(print_dir.path(), "M", print_next_spec, next_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(print_dir.path(), backend, &["-continue", "M"]);
         let at = format!("PrintT before overflow {backend}: {text}");
         assert_eq!(code, Some(11), "{at}");
@@ -1583,7 +1583,7 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
     let lazy_print_cfg = "INIT Init\nNEXT Next\n";
     let lazy_dir = tempfile::tempdir().expect("temp dir");
     write_spec(lazy_dir.path(), "M", lazy_print_spec, lazy_print_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         {
             let (code, text) = tlc(lazy_dir.path(), backend, &["M"]);
             let at = format!("Lazy PrintT before overflow plain {backend}: {text}");
@@ -2308,7 +2308,7 @@ fn a_depth_first_constraint_error_names_its_initial_state() {
             compiles: false,
         };
         let (tla, cfg) = case.model();
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let dir = tempfile::tempdir().expect("temp dir");
             let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
             let out = run(&[

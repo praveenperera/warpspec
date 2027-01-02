@@ -15,6 +15,7 @@ use super::super::{
     static_str, unsupported,
 };
 
+use crate::pipeline::DeclineRule;
 use crate::pipeline::admission::Decline;
 use crate::pipeline::core_ir::{
     CoreBinOp, CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Sort, run_register,
@@ -96,7 +97,10 @@ impl<'a> Spec<'a> {
             .any(|f| f.slots.iter().any(|slot| matches!(slot, Bound::Val(_))));
         let read = self.state_read(operand, env)?;
         if !bound && read == StateRead::Hidden {
-            return unsupported("a TLCEval override that can hide a state read from SANY");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a TLCEval override that can hide a state read from SANY",
+            );
         }
         // keep fingerprint mode for VIEW keys (including symmetry and forced
         // entries), but wrap their checks at the site like any other operand
@@ -118,7 +122,10 @@ impl<'a> Spec<'a> {
             || matches!(result, Err(Halt::Fails(Fails::If { .. }))))
             && self.b.sites()[first..].iter().any(wraps)
         {
-            return unsupported("a conditional error inside TLCEval");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a conditional error inside TLCEval",
+            );
         }
         if let Err(Halt::Fails(Fails::Raise(id))) = &result {
             let site = &self.b.sites()[usize::try_from(id.0).expect("site index fits usize")];
@@ -154,12 +161,15 @@ impl<'a> Spec<'a> {
         Ok(())
     }
 
-    /// Writes an ordered effect where the walk stands. One inside a run-time loop of Init has no
-    /// place in Init's order, where a read there needs none
+    /// Writes an ordered effect where the walk stands. One inside a run-time loop of an Init that
+    /// is listed has no place in Init's order, where a read there needs none. A run's own walk of
+    /// Init does each effect as it reaches it, in a loop or not
     pub(super) fn effect(&mut self, effect: Effect, mode: Mode) -> R<()> {
         self.require_effects()?;
         self.effect_gate(mode)?;
-        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) && self.frames.loops > 0
+        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
+            && self.regs.is_some()
+            && self.frames.loops > 0
         {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -223,7 +233,10 @@ impl<'a> Spec<'a> {
         let ok = if matches!(ok, CoreVal::Dynamic(_, Sort::Dynamic)) && self.has_arena() {
             self.of_kind(ok, Sort::Bool, (FaultCause::AssertFalse, text.clone()), id)
         } else if matches!(ok, CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom)) {
-            return unsupported("an Assert condition whose shape varies across states");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "an Assert condition whose shape varies across states",
+            );
         } else if matches!(ok, CoreVal::Dynamic(_, Sort::Bool)) {
             ok
         } else {
@@ -242,7 +255,10 @@ impl<'a> Spec<'a> {
     ) -> R<RunRegister> {
         let CoreVal::Static(k) = key else {
             return if may_name_a_register(&sorts::of(key)) {
-                unsupported("a register key known only at run time")
+                unsupported(
+                    DeclineRule::EffectPlacement,
+                    "a register key known only at run time",
+                )
             } else {
                 self.invalid_key(operator, id)
             };
@@ -302,7 +318,8 @@ impl<'a> Spec<'a> {
             };
         }
         let left = self.init_left.get(&reg).copied();
-        if left == Some(LeftByInit::Other) {
+        let walks_init = matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck);
+        if left == Some(LeftByInit::Other) && !walks_init {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
@@ -321,12 +338,22 @@ impl<'a> Spec<'a> {
                 .registers
                 .iter()
                 .any(|(key, _)| run_register(key) == Some(reg)),
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => left.is_some(),
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
+                left == Some(LeftByInit::Integer)
+            }
         };
         if !set_before {
             let site = self.effect_site();
             let set = self.b.register_set(reg, site);
-            self.check(set, FaultCause::EvalError, unset(), id)?;
+            match left {
+                Some(LeftByInit::Other) => {
+                    let label = format!("TLCGet({reg:?}) of the value startup left, no integer");
+                    self.trap_unless(set, TrapReason::Unsupported, &label, id)?;
+                }
+                Some(LeftByInit::Integer) | None => {
+                    self.check(set, FaultCause::EvalError, unset(), id)?;
+                }
+            }
         }
         let site = self.effect_site();
         Ok(self.b.read_register(reg, site))
@@ -362,11 +389,14 @@ impl<'a> Spec<'a> {
             Ok(Setting::Str(s)) => self.made_string(&s).map(CoreVal::Static),
             Ok(Setting::Int(n)) => match i32::try_from(n) {
                 Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
-                Err(_) => unsupported("a setting of the run past TLC's integers"),
+                Err(_) => unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "a setting of the run past TLC's integers",
+                ),
             },
             Ok(Setting::Bool(b)) => Ok(self.bool(b)),
             Err(SettingError::Evaluation(why)) => self.fail(FaultCause::EvalError, why, id),
-            Err(SettingError::Unknown(why)) => unsupported(why),
+            Err(SettingError::Unknown(why)) => unsupported(DeclineRule::EffectPlacement, why),
         }
     }
 
@@ -401,6 +431,7 @@ impl<'a> Spec<'a> {
                     (Met::Yes, _) => level_past(source + 1),
                     (Met::Unknown, _) => {
                         return unsupported(
+                            DeclineRule::EffectPlacement,
                             "the primed level in a first action of a composition after a way a run may take",
                         );
                     }
@@ -421,9 +452,10 @@ impl<'a> Spec<'a> {
         if self.regs.is_some() {
             return match of {
                 LevelOf::Checked => self.int(1),
-                LevelOf::Expanded | LevelOf::Composed(_) => {
-                    unsupported("the level of a step where Init takes none")
-                }
+                LevelOf::Expanded | LevelOf::Composed(_) => unsupported(
+                    DeclineRule::EffectPlacement,
+                    "the level of a step where Init takes none",
+                ),
             };
         }
         self.require_effects()?;
@@ -551,14 +583,17 @@ impl<'a> Spec<'a> {
                 }
             }
             (Some(_), CoreVal::Dynamic(..)) => {
-                return unsupported("TLCSet in Init of a value known only at run time");
+                return unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "TLCSet in Init of a value known only at run time",
+                );
             }
             // a register read as the search runs is read as an integer, which only holds
             // while every write the search makes is one
             (None, _) if sorts::of(&value) != Sort::Int => {
                 return Err(Halt::from(DeclineReason::UnsupportedEffect {
                     op: None,
-                    why: "TLCSet in Next of a value that is no integer".into(),
+                    why: "TLCSet of a value that is no integer as the run reaches it".into(),
                 }));
             }
             (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, mode)?,

@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::{
     Application, Assignment, Given, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
     kept, scan_target,
@@ -56,11 +57,22 @@ const LOOPED: usize = 256;
 type A = R<Action>;
 
 /// One alternative, none, or a choice between several in order
-fn choose(mut alts: Vec<Action>) -> Action {
+pub(super) fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),
         _ => Action::Choose(alts),
+    }
+}
+
+/// Whether every run of `a` ends in an error, so nothing after it runs
+fn raises(a: &Action) -> bool {
+    match a {
+        Action::Raise(_) => true,
+        Action::Do(_, next) => raises(next),
+        Action::If { then, els, .. } => raises(then) && raises(els),
+        Action::Choose(alts) => alts.last().is_some_and(raises),
+        Action::Disabled | Action::Found | Action::Generate(_) | Action::ForEach { .. } => false,
     }
 }
 
@@ -224,9 +236,10 @@ impl<'a> Cont<'a> {
             | Self::Unchanged(..)
             | Self::Found
             | Self::Passed(_)
-            | Self::ForallTail { .. } => {
-                unsupported("action composition in a witness or subscript")
-            }
+            | Self::ForallTail { .. } => unsupported(
+                DeclineRule::IntermediateState,
+                "action composition in a witness or subscript",
+            ),
         }
     }
 
@@ -411,7 +424,11 @@ impl<'a> Spec<'a> {
     }
 
     /// Runs `f` where an action reads `levels`
-    fn at_levels<T>(&mut self, levels: Option<ActionLevels>, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn at_levels<T>(
+        &mut self,
+        levels: Option<ActionLevels>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let before = std::mem::replace(&mut self.action_levels, levels);
         let r = f(self);
         self.action_levels = before;
@@ -468,7 +485,10 @@ impl<'a> Spec<'a> {
                 let searched = matches!(right.then, RightWalk::Action(_))
                     && right.output.mode == Mode::Witness;
                 if !searched && st.primed.iter().any(Option::is_none) {
-                    return unsupported("a partially assigned intermediate state");
+                    return unsupported(
+                        DeclineRule::IntermediateState,
+                        "a partially assigned intermediate state",
+                    );
                 }
                 // Keep primed reads on the output and isolate cached local values
                 // from the previous unprimed state.
@@ -489,7 +509,10 @@ impl<'a> Spec<'a> {
             Cont::Found => Ok(Action::Found),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
-                false => unsupported("a new assignment inside a universal action loop"),
+                false => unsupported(
+                    DeclineRule::IntermediateState,
+                    "a new assignment inside a universal action loop",
+                ),
             },
             Cont::Changed(v, env, rest) => {
                 let same = self.action_comparison(v, env, &st)?;
@@ -542,7 +565,10 @@ impl<'a> Spec<'a> {
             | Mode::Atom
             | Mode::Edge
             | Mode::Post => {
-                return unsupported("action outside a state walk");
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "action outside a state walk",
+                );
             }
         };
         let entry = walk.entry(&st.primed, Option::is_some);
@@ -572,7 +598,10 @@ impl<'a> Spec<'a> {
                 return self.local_action(slot, args, e, env, k, st);
             }
             Application::Value | Application::Builtin(..) => {
-                return unsupported("a value without an action entry");
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "a value without an action entry",
+                );
             }
         }
         if self.intermediate.is_none()
@@ -623,9 +652,10 @@ impl<'a> Spec<'a> {
             }
             ExprKind::Quant(false, binds, body) => self.exists(binds, body, env, k, st, e),
             ExprKind::Quant(true, binds, body) => self.forall(binds, body, env, k, st, e),
-            ExprKind::Call(..) | ExprKind::CallLocal(..) => {
-                unsupported("operator without a call proof")
-            }
+            ExprKind::Call(..) | ExprKind::CallLocal(..) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "operator without a call proof",
+            ),
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(arg), at)) => self.argument_action(arg, at, *slot, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
@@ -640,7 +670,10 @@ impl<'a> Spec<'a> {
             ExprKind::Builtin(warpspec_sema::hir::BuiltinId::Subseteq, args) if args.len() == 2 => {
                 self.assign_subset(&args[0], &args[1], e, env, k, st)
             }
-            ExprKind::App(..) => unsupported("application without a function proof"),
+            ExprKind::App(..) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "application without a function proof",
+            ),
             ExprKind::Unchanged(x) => {
                 let parts = self.unchanged_parts(x, env, &st)?;
                 self.unchanged(parts, 0, e, k, st)
@@ -664,7 +697,10 @@ impl<'a> Spec<'a> {
                 self.b.composed_since(first);
                 Ok(action)
             }
-            ExprKind::Temporal(..) => unsupported("a temporal form in an action"),
+            ExprKind::Temporal(..) => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a temporal form in an action",
+            ),
             ExprKind::Lit(_)
             | ExprKind::Const(_)
             | ExprKind::EvalError(_)
@@ -692,7 +728,10 @@ impl<'a> Spec<'a> {
             | ExprKind::Except(..)
             | ExprKind::Field(..)
             | ExprKind::Tuple(_)
-            | ExprKind::Product(_) => unsupported("a predicate without a value entry"),
+            | ExprKind::Product(_) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "a predicate without a value entry",
+            ),
         }
     }
 
@@ -757,9 +796,10 @@ impl<'a> Spec<'a> {
                 self.argument_action(arg, at, slot, k, st)
             }
             Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
-                unsupported("an unresolved local action call")
-            }
+            Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => unsupported(
+                DeclineRule::UnprovenOperation,
+                "an unresolved local action call",
+            ),
         }
     }
 
@@ -893,12 +933,14 @@ impl<'a> Spec<'a> {
             Target::Variable(v) => Ok(Some(v)),
             Target::Apart(f, _) => Ok(Some(VarId::from_index(f.slot as usize))),
             Target::Argument | Target::NotAVariable => Ok(None),
-            Target::Unresolved(Why::Depth) => {
-                unsupported("an assignment through a long chain of names")
-            }
-            Target::Unresolved(Why::NestedPrime) => {
-                unsupported("a primed expression inside a prime")
-            }
+            Target::Unresolved(Why::Depth) => unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "an assignment through a long chain of names",
+            ),
+            Target::Unresolved(Why::NestedPrime) => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a primed expression inside a prime",
+            ),
         }
     }
 
@@ -913,10 +955,16 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         if !matches!(st.mode, Mode::Next | Mode::Witness) {
-            return unsupported("composition outside a successor walk");
+            return unsupported(
+                DeclineRule::IntermediateState,
+                "composition outside a successor walk",
+            );
         }
         if st.primed.len() != self.vars() {
-            return unsupported("a composition where an ENABLED primes an expression apart");
+            return unsupported(
+                DeclineRule::IntermediateState,
+                "a composition where an ENABLED primes an expression apart",
+            );
         }
         // s0.copyWith(s1) copies the source value for each already assigned slot.
         // B starts instead with s1, including its original assignments.
@@ -982,7 +1030,12 @@ impl<'a> Spec<'a> {
             | Mode::Candidate
             | Mode::Primed
             | Mode::Atom
-            | Mode::Post => return unsupported("a composition tested outside a step"),
+            | Mode::Post => {
+                return unsupported(
+                    DeclineRule::IntermediateState,
+                    "a composition tested outside a step",
+                );
+            }
         };
         let seed = St {
             mode: Mode::Next,
@@ -1060,6 +1113,7 @@ impl<'a> Spec<'a> {
         let first = self.b.last_effect();
         if first != from && !paths.is_empty() && self.phase != EffectPhase::Successor {
             return unsupported(
+                DeclineRule::EffectPlacement,
                 "a composition whose first action has effects and more than one way",
             );
         }
@@ -1216,8 +1270,14 @@ impl<'a> Spec<'a> {
             Stream::Concat(parts) => {
                 let [first, second] = *parts;
                 let a = self.region(|sp| sp.assign_in(v, first, binding, k.clone(), st.clone()))?;
+                if raises(&a) {
+                    return Ok(a);
+                }
                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
+            }
+            Stream::Walked(Members::Static(ms)) if self.runs_init(&st) => {
+                self.each_listed(&ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()))
             }
             Stream::Walked(Members::Static(ms)) => {
                 if st.mode == Mode::Init
@@ -1255,21 +1315,55 @@ impl<'a> Spec<'a> {
             Stream::Walked(Members::Dynamic(set)) => {
                 self.assign_looped(set, |s, x| s.assign(v, x, binding, k, st))
             }
-            Stream::Tested(Members::Static(ms), tests) => {
-                if ms.len() > MAX_UNROLL {
-                    return too_large("an assignment's members", Some(ms.len()), None);
-                }
-                let mut alts = Vec::with_capacity(ms.len());
+            Stream::Walked(Members::Apart(set)) => self.each(&set, None, &|s, x| {
+                s.assign(v, x, binding, k.clone(), st.clone())
+            }),
+            Stream::Tested(ms, tests) => self.assign_kept(v, ms, &tests, binding, k, st),
+        }
+    }
+
+    /// `x' \in S` for the members of a lazy S that pass `tests`. Each member's path runs them
+    /// in turn, so the paths before it have run by then, and none follows one that fails
+    fn assign_kept(
+        &mut self,
+        v: VarId,
+        ms: Members<'a>,
+        tests: &[Test<'a>],
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match ms {
+            Members::Static(ms) if self.runs_init(&st) && ms.len() > self.unroll => self
+                .each_listed(&ms, &|s, x| {
+                    s.assign_passing(v, x, tests, binding, k.clone(), st.clone())
+                }),
+            Members::Apart(set) => self.each(&set, None, &|s, x| {
+                s.assign_passing(v, x, tests, binding, k.clone(), st.clone())
+            }),
+            Members::Static(ms) => {
+                let mut alts = Vec::new();
                 for m in ms {
-                    alts.push(self.region(|s| {
+                    let a = self.region(|s| {
                         let x = CoreVal::Static(m);
-                        s.assign_tested((v, x), &tests, binding, k.clone(), st.clone())
-                    })?);
+                        s.assign_passing(v, x, tests, binding, k.clone(), st.clone())
+                    })?;
+                    if matches!(a, Action::Disabled) {
+                        continue;
+                    }
+                    let last = raises(&a);
+                    alts.push(a);
+                    if last {
+                        break;
+                    }
+                    if alts.len() > MAX_UNROLL {
+                        return too_large("an assignment's members", Some(alts.len()), None);
+                    }
                 }
                 Ok(choose(alts))
             }
-            Stream::Tested(Members::Dynamic(set), tests) => {
-                self.assign_looped(set, |s, x| s.assign_tested((v, x), &tests, binding, k, st))
+            Members::Dynamic(set) => {
+                self.assign_looped(set, |s, x| s.assign_passing(v, x, tests, binding, k, st))
             }
         }
     }
@@ -1287,23 +1381,33 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// `x' = x` where every test admits `x`, each run only while none before it refused
-    fn assign_tested(
+    /// Gives `v` the value `x` where `x` passes `tests`, each run only while none before it
+    /// refused
+    fn assign_passing(
         &mut self,
-        (v, x): (VarId, CoreVal),
+        v: VarId,
+        x: CoreVal,
         tests: &[Test<'a>],
         binding: &Binding<'a>,
         k: Rc<Cont<'a>>,
-        mut st: St<'a>,
+        st: St<'a>,
     ) -> A {
-        let mut ok = self.bool(true);
-        for test in tests {
-            ok = self.short(true, ok, |s| {
-                s.keeps(x.clone(), &test.keep, &st, Some(test.site))
-            })?;
+        let Some((test, rest)) = tests.split_first() else {
+            return self.assign(v, x, binding, k, st);
+        };
+        let kept = self.keeps(x.clone(), test, &st)?;
+        match static_bool(&kept) {
+            Some(true) => self.assign_passing(v, x, rest, binding, k, st),
+            Some(false) => Ok(Action::Disabled),
+            None => {
+                let passes = self.branch(|s| s.assign_passing(v, x, rest, binding, k, st))?;
+                Ok(Action::If {
+                    cond: kept,
+                    then: Box::new(passes),
+                    els: Box::new(Action::Disabled),
+                })
+            }
         }
-        st.primed[v.index()] = Some(binding.bind(x, self.frames.loops));
-        self.guarded(ok, k, st)
     }
 
     /// The initial states that give `v` each of `ms`, as one region the walk of Init runs per
@@ -1359,12 +1463,28 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let domains = if st.mode.action() {
             self.bind_domains(binds, env, &st, id)?
+        } else if self.runs_init(&st) {
+            match self.attempt(|s| s.bind_domains(binds, env, &st, id)) {
+                Err(Halt::Decline(whole)) => {
+                    let walked = self.attempt(|s| {
+                        s.each_context(binds, env, &st, id, &|s, members| {
+                            let benv = s.bind_members(binds, members, env, id)?;
+                            s.act(body, &benv, k.clone(), st.clone())
+                        })
+                    });
+                    return match walked {
+                        Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                        walked => walked,
+                    };
+                }
+                domains => domains?,
+            }
         } else {
             // Init runs over listed members alone
-            let sets = self.bind_sets(binds, env, &st, id)?;
+            let sets = self.listed_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
-        let statics = if st.mode.action() {
+        let statics = if self.loops_over_sets(&st) {
             self.unrolled(&domains)
         } else {
             static_domains(&domains)
@@ -1424,11 +1544,11 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let domains = if st.mode.action() {
+        let domains = if self.loops_over_sets(&st) {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
-            (self.bind_sets(binds, env, &st, id)?.into_iter())
+            (self.listed_sets(binds, env, &st, id)?.into_iter())
                 .map(Domain::Set)
                 .collect()
         };
@@ -1467,7 +1587,10 @@ impl<'a> Spec<'a> {
             && let Some(factors) = self.guard_factors(body, first, rest, &st)?
         {
             if !k.generates() {
-                return unsupported("a guard product in a path-counting test");
+                return unsupported(
+                    DeclineRule::IncompatibleRegisterForm,
+                    "a guard product in a path-counting test",
+                );
             }
             // share the continuation instead of cloning it once per combination. Keep
             // the factors separate so the slot walk owns packed multiplicity and overflow
@@ -1547,8 +1670,11 @@ impl<'a> Spec<'a> {
         st: St<'a>,
         id: Option<ExprId>,
     ) -> A {
-        if !st.mode.action() {
-            return unsupported("a universal action over a set known only at run time in Init");
+        if !self.loops_over_sets(&st) {
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a universal action over a set known only at run time in Init",
+            );
         }
         let (domains, order) = match domains {
             ForallDomains::Unordered(domains) => (domains, MemberOrder::Listed),
@@ -1653,7 +1779,10 @@ impl<'a> Spec<'a> {
         };
         let named = self.effects_of(x, env).any() && !self.facts.effects.at(x.id()).any();
         if named {
-            return unsupported("an UNCHANGED of a name with effects");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "an UNCHANGED of a name with effects",
+            );
         }
         let mut parts = Vec::new();
         let mut host = UnchangedHost {
@@ -1670,7 +1799,10 @@ impl<'a> Spec<'a> {
         match alias::unchanged_parts(&mut host, x, env.clone(), order, &mut parts) {
             Ok(()) => {}
             Err(UnchangedError::Depth) => {
-                return unsupported("an UNCHANGED through a long chain of names");
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "an UNCHANGED through a long chain of names",
+                );
             }
             Err(UnchangedError::Host(never)) => match never {},
         }
@@ -1697,7 +1829,10 @@ impl<'a> Spec<'a> {
         mut st: St<'a>,
     ) -> A {
         if !st.mode.action() {
-            return unsupported("UNCHANGED outside Next");
+            return unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "UNCHANGED outside Next",
+            );
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
@@ -1719,7 +1854,10 @@ impl<'a> Spec<'a> {
                 ),
                 Part::Whole(x, env) => {
                     if self.intermediate.is_some() {
-                        return unsupported("UNCHANGED of an expression on an intermediate state");
+                        return unsupported(
+                            DeclineRule::IntermediateState,
+                            "UNCHANGED of an expression on an intermediate state",
+                        );
                     }
                     let same = self.action_comparison(x, env, &st)?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
@@ -1795,6 +1933,7 @@ impl<'a> Spec<'a> {
                 site,
             }));
         }
+        let judged = !self.runs_init(&st);
         let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
         self.open();
         // a register holds the value as the variable's stored form does
@@ -1809,11 +1948,12 @@ impl<'a> Spec<'a> {
             .collect();
         let stmts = self.close();
         let checks = &self.input.checks;
-        let mut cs: Vec<(ActiveConstraint<'a>, FaultStage, Mode)> = checks
-            .constraints
-            .iter()
-            .map(|c| (*c, FaultStage::Constraint, Mode::Candidate))
-            .collect();
+        let mut cs: Vec<(ActiveConstraint<'a>, FaultStage, Mode)> = if judged {
+            self.constraints()
+        } else {
+            // the walk hands over each state as Init reaches it, and the run judges it then
+            Vec::new()
+        };
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next
@@ -1850,7 +1990,7 @@ impl<'a> Spec<'a> {
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(
+    pub(super) fn judge(
         &mut self,
         cs: &[(ActiveConstraint<'a>, FaultStage, Mode)],
         state: &[CoreVal],

@@ -373,7 +373,7 @@ fn c2c_generated_count_is_deterministic_across_modes_and_threads() {
     }
 
     // JIT and rustc across exact, --compact, and --spill, with --threads 1 and repeated --threads 4.
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (storage, flags) in [
             ("exact", vec![]),
             ("compact", vec!["--compact", "4096"]),
@@ -425,7 +425,7 @@ fn multilevel_symmetry_preserves_frontier_order_across_levels() {
     let spill = dir.path().join("spill-deep");
     let want = (2_560, 5_632, 3);
 
-    for backend in ["jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD]) {
         check_ok(
             &spec,
             &cfg,
@@ -487,7 +487,7 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
 
     // Safe case: (c, y) precedes (d, y), so (a, y) wins every orbit and Inv == x /= b holds.
     let want_safe = (6_144, 14_336, 2);
-    for backend in ["jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD]) {
         for threads in ["1", "4"] {
             check_ok(
                 &safe_spec,
@@ -500,7 +500,7 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
             );
         }
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (storage, flags) in [
             ("compact", vec!["--compact", "2048"]),
             (
@@ -532,7 +532,7 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
 
     // Failing case: (a, y) wins every orbit and Inv == x /= a fails on (c, 1) -> (a, 1).
     let want_trace = vec![json!({"x": "c", "y": 1}), json!({"x": "a", "y": 1})];
-    for backend in ["jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", AUTO_COLD]) {
         for (storage, flags) in [
             ("exact", vec![]),
             ("compact", vec!["--compact", "2048"]),
@@ -609,25 +609,29 @@ fn asymmetric_invariants_see_each_orbits_first_state_with_jit() {
 }
 
 #[test]
-fn asymmetric_invariants_see_each_orbits_first_state_with_rustc() {
-    storage_modes_match_tlc("rustc");
+fn asymmetric_invariants_see_each_orbits_first_state_on_rustc() {
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        storage_modes_match_tlc(backend);
+    }
 }
 
 /// Pauses `mix` after each level under every storage mode and recovers it: on the same backend
-/// and storage, under another storage of the same key width, or on the other backend, taking the three in turn so
-/// each meets every mode. A recovered search knows the orbits it saved: it checks no copy of
+/// and storage, under another storage of the same key width, or on the other backend, taking the
+/// three in turn so each meets every mode. The JIT stands in for a rustc runner left out, so
+/// every pause still recovers. A recovered search knows the orbits it saved: it checks no copy of
 /// one, keeps every first state, and gives TLC's answer
 fn recovery_matches_tlc(mix: &Mix) {
     let dir = tempfile::tempdir().expect("tempdir");
     let spec = mix.write(dir.path());
     let saved = dir.path().join("saved");
+    let second = crate::harness::rustc_or_jit();
     for (i, mode) in Mode::ALL.into_iter().enumerate() {
         let other = mode.another();
         for depth in 1..=4 {
             let (from, to) = match (i + depth) % 3 {
                 0 => (Search("jit", "4", mode), Search("jit", "1", mode)),
-                1 => (Search("rustc", "1", mode), Search("rustc", "4", other)),
-                _ => (Search("jit", "1", mode), Search("rustc", "4", mode)),
+                1 => (Search(second, "1", mode), Search(second, "4", other)),
+                _ => (Search("jit", "1", mode), Search(second, "4", mode)),
             };
             let label = format!("{:?} {from:?} to {to:?} at {depth}", mix.invariants);
             let _ = std::fs::remove_dir_all(&saved);
@@ -723,7 +727,7 @@ INVARIANT TypeOK
         }
     }
     // a compiled search may move successors to a table that checks them after Next printed
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             let (code, v) = check(backend, threads);
             assert_eq!(code, Some(1), "{backend} t={threads}: {v}");
@@ -733,30 +737,14 @@ INVARIANT TypeOK
     }
 }
 
-/// GPU check for `C2c` (skipped automatically when no GPU device is visible, e.g. under
-/// `CUDA_VISIBLE_DEVICES=""` on CPU-only CI).
+/// `C2c` on the GPU, Metal's or CUDA's
 #[test]
-fn c2c_gpu_matches_tlc_when_device_available() {
-    if std::env::var("CUDA_VISIBLE_DEVICES")
-        .map(|v| v.trim().is_empty())
-        .unwrap_or(false)
-        && !cfg!(target_os = "macos")
-    {
-        return;
-    }
+#[ignore = "needs a GPU"]
+fn c2c_gpu_matches_tlc() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (spec, cfg) = write_spec(dir.path(), "C2c", C2C_TLA, C2C_CFG);
     let o = run(&["check", arg(&spec), arg(&cfg), "--gpu", "--json"]);
     let v = json(&o);
-    if o.status.code() != Some(0)
-        && v["result"] == "stopped"
-        && matches!(
-            v["error"]["kind"].as_str(),
-            Some("gpu_unavailable" | "device")
-        )
-    {
-        return;
-    }
     assert_eq!(o.status.code(), Some(0), "GPU C2c: {v}");
     assert_eq!(v["result"], "ok", "GPU C2c: {v}");
     assert_eq!(counts(&v), (12_288, 28_672, 2), "GPU C2c: {v}");

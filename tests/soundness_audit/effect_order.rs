@@ -382,7 +382,7 @@ fn compact_prints_each_invariant_check_once() {
     ];
     for (name, tla, cfg, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = run(&[
                 "check",
                 arg(&tla),
@@ -442,7 +442,7 @@ fn the_spill_tier_prints_each_line_once() {
     ];
     for (name, tla, cfg, want) in specs {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, &cfg);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let _ = std::fs::remove_dir_all(&spill);
             let out = run(&[
                 "check",
@@ -488,7 +488,7 @@ fn sym_print_tlc() -> Answer<'static> {
 fn a_symmetric_copy_stops_no_compact_print() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "SymPrint", SYM_PRINT_TLA, SYM_PRINT_CFG);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla),
@@ -524,7 +524,7 @@ fn a_failing_waiting_state_stops_the_prints() {
     let tlc: Vec<&str> = tlc.iter().map(String::as_str).collect();
     let trace = x_trace(&["0", "130"]);
     let want = Answer::violated("Inv", (131, 131, 2), &trace).printing(&tlc);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&budget_tla),

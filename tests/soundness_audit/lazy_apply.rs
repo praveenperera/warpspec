@@ -295,7 +295,7 @@ fn an_empty_lazy_domain_still_tests_the_except_key() {
         let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
         assert_answer(backend, code, &v, &delayed);
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let spill = dir.path().join(backend);
         for flags in [
             vec!["--compact", "8192"],
@@ -386,7 +386,13 @@ fn function_domains_survive_the_switch_to_compiled_search() {
         let inv = format!(r"x < 5000 \/ ({test})");
         let tla = shared_model(name, "", "x = 0", r"x < 5000 /\ x' = x + 1", &inv);
         let (spec, cfg) = write_spec(dir.path(), name, &tla, SHARED_CFG);
-        for backend in [crate::harness::AUTO_COLD, "auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[
+            crate::harness::AUTO_COLD,
+            "auto",
+            "interp",
+            "jit",
+            "rustc",
+        ]) {
             let spill = dir.path().join(format!("{name}-{backend}"));
             let mut modes = vec![vec![]];
             if forces_compiled(backend) {

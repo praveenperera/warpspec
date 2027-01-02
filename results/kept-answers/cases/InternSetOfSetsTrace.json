@@ -1,0 +1,344 @@
+{
+  "case": {
+    "id": "InternSetOfSetsTrace",
+    "spec": "specs/regress/InternSetOfSets.tla",
+    "cfg": "InternSetOfSetsTrace"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "InternSetOfSets.tla": "aee8f1bc719810f9a28c2b1110d9323ee82ea3249525e00b31d0ab7e9dd02b78",
+    "InternSetOfSetsTrace.cfg": "52f210c9714aad56ce66e4b8992efbc4c3d51b5ba584dfe8b583f5eb8b2b7ae4"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 199,
+          "distinct": 119,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "n": "0",
+            "s": "{}"
+          },
+          {
+            "n": "1",
+            "s": "{{10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          },
+          {
+            "n": "2",
+            "s": "{{1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          },
+          {
+            "n": "3",
+            "s": "{{1, 10, 11, 12, 13, 2, 5, 6, 7, 8, 9}, {1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 1366,
+          "distinct": 482,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "n": "0",
+            "s": "{}"
+          },
+          {
+            "n": "1",
+            "s": "{{10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          },
+          {
+            "n": "2",
+            "s": "{{1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          },
+          {
+            "n": "3",
+            "s": "{{1, 10, 11, 12, 13, 2, 5, 6, 7, 8, 9}, {1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "n": "0",
+            "s": "{}"
+          },
+          {
+            "n": "1",
+            "s": "{{10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          },
+          {
+            "n": "2",
+            "s": "{{1, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          },
+          {
+            "n": "3",
+            "s": "{{1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {1, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "n": "0",
+              "s": "{}"
+            },
+            {
+              "n": "1",
+              "s": "{{10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+            },
+            {
+              "n": "2",
+              "s": "{{1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+            },
+            {
+              "n": "3",
+              "s": "{{1, 10, 11, 12, 13, 2, 5, 6, 7, 8, 9}, {1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "n": "0",
+              "s": "{}"
+            },
+            {
+              "n": "1",
+              "s": "{{10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+            },
+            {
+              "n": "2",
+              "s": "{{1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+            },
+            {
+              "n": "3",
+              "s": "{{1, 10, 11, 12, 13, 2, 5, 6, 7, 8, 9}, {1, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

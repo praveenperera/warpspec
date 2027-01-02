@@ -5,7 +5,10 @@ use std::fs;
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
 };
-use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
+use warpspec_gen::pipeline::{DeclineReason, DeclineRule, lower::LowerError};
+
+#[path = "../../tests/support/backends.rs"]
+mod backends;
 
 #[test]
 fn invariant_overflow_keeps_the_second_arm_of_one_action() {
@@ -47,7 +50,11 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             assert_eq!(package.lir().unwrap().meta.tlc_action_ids, [0, 0]);
-            for engine in [Engine::Jit, Engine::Rustc] {
+            for (_, engine) in
+                backends::active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| {
+                    row.0
+                })
+            {
                 let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
                 let exit = match engine {
                     Engine::Jit => JitRun::new(&package, &request)
@@ -927,7 +934,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
                 };
                 let plan = plan.load(&ready).expect("options the JIT has");
                 assert_eq!(plan.interpreter(), Err(NeedsCompiled::Storage));
-                let policy = Policy::of(Cpu::Auto, plan.interpreter()).unwrap();
+                let policy = Policy::of(Cpu::Auto, plan.interpreter(), false).unwrap();
                 policy.decline(ready, reason, &mut race, &mut output)
             },
         )
@@ -1030,7 +1037,7 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         (FallbackKind::Limit, "limit"),
     ] {
         let decide = |cpu, interpreter| {
-            let policy = Policy::of(cpu, interpreter).unwrap();
+            let policy = Policy::of(cpu, interpreter, false).unwrap();
             stopped(policy.decide(Fallback::new(kind, "why".into())))
         };
         let required = Some((forced, "why".to_owned()));
@@ -1048,7 +1055,7 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         assert_eq!(decide(Cpu::Auto, Err(barred)), automatic, "{kind:?}");
     }
     for interpreter in [Ok(may_interpret()), Err(barred)] {
-        assert_eq!(Policy::of(Cpu::Interp, interpreter), None);
+        assert_eq!(Policy::of(Cpu::Interp, interpreter, false), None);
     }
 }
 
@@ -1108,9 +1115,7 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
         op: None,
         why: "print".into(),
     };
-    let feature = || DeclineReason::UnsupportedFeature {
-        why: "feature".into(),
-    };
+    let feature = || DeclineRule::UnprovenOperation.with_detail("feature");
     let barred = NeedsCompiled::Storage;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),

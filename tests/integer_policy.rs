@@ -117,7 +117,7 @@ fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("Policy.tla"), tla).unwrap();
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
-    for backend in ["interp", "jit", "rustc", "auto"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
         for compat in [false, true] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
             cmd.current_dir(dir.path()).args([

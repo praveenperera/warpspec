@@ -1,0 +1,1143 @@
+# Tests that are gone, switched off or expect less than they did, and why nothing is lost.
+# `cargo xtask verify kept-tests check` reads every entry, and fails if a protecting test is
+# missing or does not run in CI.
+#
+# [[replaced]]
+# test = "warpspec/soundness_audit::module::name"
+# change = "deleted"                       # or "not_run", or { weakened = "<sha256 it printed>" }
+# protected_by = ["warpspec/soundness_audit::module::other"]
+# reason = "what the other test checks"
+#
+# A deleted test may have `code_gone = ["name"]` in place of `protected_by`: code it named, which
+# the check requires to be gone as well. Or `words_gone = ["verify old-suite"]`: two words or a path
+# its strings name a command or file by, which no source may have now
+
+[[replaced]]
+test = "warpspec-interp/lib::par::pool::tests::finish_init_joins_peers_when_a_worker_panics"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::par::crew::tests::a_start_one_worker_fails_joins_the_others_first"]
+reason = "A worker that panics or gives up while starting still ends the start only after every other worker is joined"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::lease::tests::a_lease_outlives_the_layout_hold_it_was_taken_under"
+change = "deleted"
+protected_by = ["warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released"]
+reason = "Takes the layout alone while the lease lives, which keeps its runner, and reclaims the runner once the lease is released"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::lower::rep::capacity::tests::val_info_and_layout_handle_function_repr_with_tuple_sort"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/lib::pipeline::lower::rep::capacity::tests::layouts_bound_each_sequence_at_the_sort_of_its_place",
+    "warpspec-gen/lib::pipeline::schema::stored::tests::a_sort_beside_another_sorts_storage_is_no_part_of_a_layout",
+]
+reason = "The first makes the same checks of a tuple layout. No layout pairs a tuple sort with a function any more, which the second requires"
+
+[[replaced]]
+test = "warpspec-interp/lib::par::pool::tests::init_workers_keep_the_initial_state_level_for_enabled"
+change = { weakened = "725456d3ba4fac108af229830bad7d395c5bafe8c02ad7036130064f0cd1959a" }
+protected_by = ["warpspec/perf_interp_scaling::workers_share_a_search_with_temporal_properties"]
+reason = "Requires that four workers ran where four were asked for"
+
+[[replaced]]
+test = "warpspec-interp/lib::par::pool::tests::workers_keep_the_coordinators_invariant_indices"
+change = { weakened = "7e458230a52cc5a26402f3b8fa9f76d88b94f938cdea117f7fb36f29acfb3966" }
+protected_by = ["warpspec/perf_interp_scaling::workers_share_a_search_with_temporal_properties"]
+reason = "Requires that four workers ran where four were asked for"
+
+[[replaced]]
+test = "warpspec/check::variant_records_and_set_folds_match_tlc"
+change = { weakened = "969764888d84d26e3ff59aef5fe9b6b24ee5adb838ecd61e8df5104b376d6df5" }
+protected_by = ["warpspec/check::a_model_value_key_on_an_initial_tuple_is_tlcs_error"]
+reason = "RuntimeTupleModelKey had to stop here. It must give TLC's error, counts and trace there"
+
+[[replaced]]
+test = "warpspec/check::independent_evaluations_do_not_share_normalization"
+change = { weakened = "1c09d4056b5b8e215bf183ce86341f4049e91dd32b32fc681c01836a5496c015" }
+protected_by = ["warpspec/check::independent_evaluations_do_not_share_normalization"]
+reason = "It took a stop or an answer from every model. SubMembers must now answer, and a compiled engine may refuse only the other two"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::eligibility::tests::broken_evidence_and_internal_errors_are_damaged_not_declines"
+change = { weakened = "ccc130587a7e618659b98393282cc58845435b74dc9db98053dfb8ea28c986b7" }
+protected_by = ["warpspec/warpspec::dispatch::eligibility::tests::broken_evidence_and_internal_errors_are_damaged_not_declines"]
+reason = "The same errors must be the same damaged stops. Only the type that holds them has another name"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::eligibility::tests::pruned_init_retries_on_cpu_only_in_automatic_mode"
+change = { weakened = "4486cf9915dd467488c462d802f865a88fcce8dbd346c19c09393cf880f215da" }
+protected_by = ["warpspec/warpspec::dispatch::eligibility::tests::pruned_init_retries_on_cpu_only_in_automatic_mode"]
+reason = "The same answer, counts and trace after the same device stop. Only how the stop is settled changed"
+
+[[replaced]]
+test = "warpspec/warpspec::backend::tests::an_unreadable_proc_is_not_taken_as_no_driver"
+change = "deleted"
+code_gone = ["driver_absent"]
+reason = "driver_absent only decided whether to offer an NVRTC download, and both were deleted with the installer in 49008ebef. A missing driver is now found by loading the driver library, which reads no /proc entry, so there is no unreadable-/proc case"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_build::tests::oxide_build_bypasses_rustc_wrappers_and_shares_one_build_dir"
+change = "deleted"
+code_gone = ["Oxide", "cargo_home", "llc", "oxide_build"]
+reason = "The cargo-oxide command line was internal to the cuda-oxide kernel build, deleted in 49008ebef; GPU kernels are now written as PTX or compiled by NVRTC with no cargo build"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_build::tests::models_list_names_only_the_model_and_no_ablation_kernel"
+change = "deleted"
+code_gone = ["models_rs"]
+reason = "The generated models list of the cuda-oxide kernel crate was an internal build input, deleted with that crate in 49008ebef; kernels are emitted per model by crates/ptx and crates/lir with no list"
+
+[[replaced]]
+test = "warpspec/warpspec::proc::tests::a_cancel_stops_the_child_at_once"
+change = "deleted"
+code_gone = ["output_until", "sleep"]
+reason = "Cancel and output_until let a race stop a losing generator or runner process; 49008ebef deleted both, and the racing compile and tier 0 now run on threads of warpspec's own process, so no child is cancelled"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::a_disputed_record_keeps_its_dispute_and_its_owner"
+change = "deleted"
+code_gone = ["FileFormat", "INPUTS", "INPUTS_HEAD", "dispute", "disputed", "for_test", "owns_path"]
+reason = "The cached generation record and its dispute note were files only the external generator path wrote and read. The in-process compiler keeps no such record; the cache holds code images keyed by the sources (src/cache/key.rs)"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::an_executable_s_digest_is_remembered_until_it_changes"
+change = "deleted"
+code_gone = ["exe_digest", "for_test", "known_digest"]
+reason = "The digest memo identified the external generator executable for cache keys. The compiler is now inside warpspec and its identity is the build-time CODE_BUILD hash (src/cache/key.rs:12), so no executable is hashed"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::staged_embedded_tree_recognizes_abi_crate"
+change = "deleted"
+code_gone = ["is_staged_embedded_tree"]
+reason = "It listed which files a staged runtime tree could hold so that cleanup could claim it. That file-by-file ownership check is deleted; the runtime tree is compared whole with the embedded files (src/runner/runtime.rs)"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::the_bundled_run_is_exactly_the_bundled_files"
+change = "deleted"
+code_gone = ["bundled_file"]
+reason = "The bundled TLA+ modules were written to a cache directory for the external generator. They are now read from memory inside warpspec (crates/interp/src/bundled.rs), so there is no extracted tree to compare"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_tree_published_after_the_pruned_one_moves_aside_is_kept"
+change = "deleted"
+code_gone = ["MovedAside", "TreeKind", "is_complete", "runtime_dir"]
+reason = "This was a race inside the move-aside repair of an incomplete runtime tree. That repair is deleted: src/runner/runtime.rs only renames a fresh tree into place or checks the one there. The lost repair itself is listed under a_pruned_tree_is_replaced"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_tree_published_while_staging_is_never_moved_aside"
+change = "deleted"
+code_gone = ["TreeKind", "runtime_dir"]
+reason = "No code moves a published runtime tree aside any more (src/runner/runtime.rs), so the race cannot occur; a tree another process published is checked and used"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::the_runtime_lock_excludes_threads_of_one_process_per_cache"
+change = "deleted"
+code_gone = ["runtime_lock"]
+reason = "The lock file guarded the in-place repair of extracted trees. Extraction now stages privately and renames into place (src/runner/runtime.rs:99), which needs no lock"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::the_bundled_tree_holds_only_the_generator_modules"
+change = "deleted"
+code_gone = ["for_test", "modules_dir", "runtime_dir"]
+reason = "It checked the contents of the extracted module directory the external generator read. That directory is no longer written; modules are built into the interpreter (crates/interp/src/bundled.rs)"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::an_initial_predicate_error_agrees_with_the_cpu_rerun"
+change = "deleted"
+code_gone = ["Exhaustive", "liveness_atom_error_record", "parse_runner"]
+reason = "It compared the GPU's verdict with a CPU rerun's, and that comparison is deleted. The GPU pass still reports the Init phase of such an error, which init_order_and_initial_properties_match_tlc asserts, and hands it to the CPU"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation"
+change = "deleted"
+code_gone = ["Exhaustive", "parse_runner"]
+reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc and view_asym_matches_tlc hold the VIEW answers to TLC"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_level_only_the_cpu_settles_stays_unsettled_when_the_cpu_stops_first"
+change = "deleted"
+code_gone = ["Draft", "gpu_capacity_stop_record", "gpu_stop_record", "parse_runner", "same_level", "without_trace"]
+reason = "The state \"only the CPU settles this level\" is gone with the rerun. The rule that an unsettled level gives no verdict is kept by the ordered walk, which the_tracer_opens_only_for_an_end_the_ordered_walk_settles and a_trapped_successor_stops_the_run_only_where_no_failure_comes_first cover"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::metal_s_failure_stands_through_the_cpu_rerun"
+change = "deleted"
+code_gone = ["Exhaustive", "OverflowSite", "parse_runner"]
+reason = "Metal no longer hands an overflow to a CPU rerun for its trace; the shared ordered walk names the overflow's site itself, which an_encoding_overflow_is_a_stop_with_its_site asserts"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_search_stop_names_an_overflow_beside_its_failed_invariant"
+change = "deleted"
+code_gone = ["SameLevel", "gpu_stop_record", "parse_runner"]
+reason = "The same-level overflow flag existed to rerun the check with wider integers, which is deleted (src/widen.rs). Which of the two failures is reported is asserted by the_first_violation_in_tlc_order_wins"
+
+[[replaced]]
+test = "warpspec/warpspec::generator::tests::streamed_lowering_hash_matches_whole_files"
+change = "deleted"
+code_gone = ["lowering_hash"]
+reason = "It hashed the model.json and model.lir files the external generator left on disk. The compiler hands its result over in memory and no such files exist"
+
+[[replaced]]
+test = "warpspec/warpspec::check::tests::a_recorded_generation_serves_a_gpu_check_only_with_its_blockers"
+change = "deleted"
+code_gone = ["CudaBuild", "GpuToolchain", "Oxide", "cargo_home", "llc", "recorded_arch"]
+reason = "The recorded generation and its stored GPU blockers are deleted. GPU eligibility is now decided from the compiled package on every check (src/device/eligibility.rs), so no record can lack it"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_trace::tests::only_a_one_code_model_skips_the_settling_trace"
+change = "deleted"
+code_gone = ["settled_by_trace"]
+reason = "The shortcut that let a model with one invariant code skip the settling trace is deleted. Every failing GPU end now goes through the ordered walk"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::parses_color_eyre_reports"
+change = "deleted"
+code_gone = ["parse_runner"]
+reason = "It read a verdict out of the runner's printed error report. Runners now return a typed claim (crates/abi/src/wire/claim), and no error text is parsed"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::generator_failures_come_from_the_record"
+change = "deleted"
+code_gone = ["Exhaustive", "f", "generator_failure", "hinted"]
+reason = "The generator subprocess and its failure record are deleted; startup and compile failures are Rust values inside warpspec, so no stderr can be mistaken for one"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::companion_removed_only_beside_a_builtin_warpspec"
+change = "deleted"
+code_gone = ["remove_companion", "t"]
+reason = "The separate tla-gpu-gen binary is no longer shipped, and `warpspec upgrade` handles one file only. Releases that needed the companion are refused as too old"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::generator_probe_follows_the_release"
+change = "deleted"
+code_gone = ["GenProbe", "for_release"]
+reason = "It chose how to test a downloaded tla-gpu-gen by release. No companion is downloaded, and the releases before v0.3.0 it distinguished are refused"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::this_build_has_builtin_generator"
+change = "deleted"
+code_gone = ["Companion", "GeneratorKind", "THIS_GENERATOR"]
+reason = "The marker told an upgrade whether a release had its generator built in. Every release does now and the companion path that read the marker is deleted"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::failed_upgrade_rollback_preserves_dangling_generator_symlink"
+change = "deleted"
+code_gone = ["install_pair", "new_gen", "t"]
+reason = "The rollback restored the first of two swapped files. Upgrade replaces one file, so there is no earlier swap to undo"
+
+[[replaced]]
+test = "warpspec/warpspec::widen::tests::the_budget_takes_both_flags_from_their_narrowest_one_at_a_time"
+change = "deleted"
+code_gone = ["MAX_INT_BITS", "MAX_SEQ_WORDS", "MAX_SET_CAP", "MAX_WIDENINGS"]
+reason = "It bounded how many times a check could be rerun with wider limits. Reruns are deleted: widths are proved before the search, and a check that still overflows goes to the interpreter"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::checks_over_constants_fold"
+change = "deleted"
+code_gone = ["const_bool"]
+reason = "Checks the text the staged generator emitted for a constant check. That text generator was deleted and replaced by typed LIR, so no such text exists"
+
+[[replaced]]
+test = "warpspec-gen/lib::emit::tests::block_reuses_pure_stmts_and_keeps_impure_ones"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp", "enumerate", "f", "needed", "spell", "t"]
+reason = "Internal of the staged text emitter's statement block (deduplicating generated Rust statements), deleted with it; typed LIR replaced it"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::tests::a_rewound_log_is_the_log_it_was_marked_at"
+change = "deleted"
+code_gone = ["inner", "ix", "mark_logs", "merges_into", "rewind_logs", "same_kind_since"]
+reason = "Internal undo log of the staged generator, deleted with it; the pipeline compiler has no staging log to rewind"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::cond::tests::code_parses_once_and_renders_back"
+change = "deleted"
+code_gone = ["Cond"]
+reason = "Tests the staged generator's wrapper around generated condition text, deleted with it; conditions are typed LIR values now"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::expr::tests::raw_code_renders_its_text_and_reads_its_tokens"
+change = "deleted"
+code_gone = ["StageExpr", "Temp", "spell", "t"]
+reason = "Tests the staged generator's raw-code token wrapper, deleted with it; nothing scans generated text now"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::expr::tests::a_lone_token_is_a_temp"
+change = "deleted"
+code_gone = ["StageExpr", "Temp", "t"]
+reason = "Tests how the staged generator recognized temporaries in its own text, deleted with it; LIR temporaries are typed"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::repr::tests::forms_round_trip_through_reprs"
+change = "deleted"
+code_gone = ["Cond", "INTERVAL", "Intv"]
+reason = "Conversion between two private enums of the staged generator, both deleted with it"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::repr::tests::seen_reads_places_and_what_was_packed"
+change = "deleted"
+code_gone = ["INTERVAL", "LISTED", "t", "untracked"]
+reason = "Private bookkeeping of the staged generator's packed places, deleted with it; LIR records slots as types"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::stmts::tests::index_follows_pushes_and_truncation"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp"]
+reason = "Private index of the staged generator's statement list, deleted with it"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::stmts::tests::first_definition_wins"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp", "needed"]
+reason = "Lookup rule of the staged generator's private statement index (generated temporaries, not TLA+ definitions), deleted with it"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::stored::tests::places_read_back_as_the_reps_they_record"
+change = "deleted"
+code_gone = ["CV", "ConstLazy", "NestedReps", "VarSetRep", "nested_reps", "reads_as"]
+reason = "Private place table of the staged generator, deleted with it; LIR records representation as types"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::temp::tests::only_staged_tokens_are_temps"
+change = "deleted"
+code_gone = ["Temp", "refs", "spell", "t"]
+reason = "Tests the naming of temporaries in generated text, deleted with the staged generator"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::with_enabled_sub_restores_slot_on_unwind"
+change = "deleted"
+code_gone = ["CV", "CfgValues", "DEFAULT_MAX_TEMPS", "EffectBuiltins", "TlcOrder", "const_eval", "cv", "enabled_changed", "java_methods", "new_gen", "with_enabled_sub"]
+reason = "Tests that a private field of the staging context was restored after a panic. The staging context was deleted; the pipeline compiler has no such mutable slot"
+
+[[replaced]]
+test = "warpspec-gen/lib::text::tests::fill_never_expands_a_placeholder_inside_a_value"
+change = "deleted"
+code_gone = ["t"]
+reason = "Tests the text template filler of the staged generator, deleted with it; no template is filled with spec text now"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::values_read_back_as_traces_print_them"
+change = "deleted"
+code_gone = ["CV", "Tup", "cv", "parse_value", "parse_value_with_bound"]
+reason = "Tests the parser of values printed by the separate generator process for ALIAS evaluation. That process and its text protocol were deleted; the interpreter evaluates ALIAS on values directly"
+
+[[replaced]]
+test = "warpspec-gen/lib::sym::tests::canon_and_fixed_vars_reuse_cached_remaps_for_repeated_enum_sequences"
+change = "deleted"
+code_gone = ["CV", "Lay", "Univ", "cv", "fixed_vars", "int_range", "vals"]
+reason = "Internal remap cache of the staged symmetry text generator, deleted with it. It asserted an image count and a private variable list, not a user-visible answer"
+
+[[replaced]]
+test = "warpspec-gen/lib::act::shared::tests::membership_and_bounds_build_nothing"
+change = "deleted"
+code_gone = ["only_enumerated"]
+reason = "Tests a deleted static analysis of which shared unions are only enumerated. The interpreter now tracks set listing as it runs and the compiler declines shared unions; shared_unions_observe_when_their_members_are_listed holds the affected counts or refusals"
+
+[[replaced]]
+test = "warpspec-gen/lib::act::shared::tests::aliases_substitutions_and_cfg_names_build"
+change = "deleted"
+code_gone = ["only_enumerated"]
+reason = "Tests the same deleted static analysis for aliased and cfg-named unions. The interpreter tracks set listing at run time; an_assignment_through_an_alias_builds_the_set_it_lists and shared_unions_observe_when_their_members_are_listed hold the counts for aliases and refusals for shared unions"
+
+[[replaced]]
+test = "warpspec-gen/lib::cv::tests::cv_and_warpspec_value_agree_on_ordering_equality_and_lazy_membership"
+change = "deleted"
+code_gone = ["CV", "OUTSIDE_EVAL", "TlcOrder", "Tup", "eq_stops", "to_value", "untyped"]
+reason = "Compared the generator's own value type CV with the shared one. CV was deleted with the staged generator, so only one of the two remains"
+
+[[replaced]]
+test = "warpspec-gen/lib::locate::tests::finds_a_call_outside_comments"
+change = "deleted"
+code_gone = ["call_site"]
+reason = "A text scan for calls in source. Deleted; calls and positions now come from parsed syntax nodes"
+
+[[replaced]]
+test = "warpspec-gen/lib::rt::tests::call_sites_skip_comments_and_strings"
+change = "deleted"
+code_gone = ["call_site"]
+reason = "A text scan for call sites. Deleted; calls and positions now come from parsed syntax nodes"
+
+[[replaced]]
+test = "warpspec-gen/lib::sym::tests::symmetry_refuses_sparse_sets_with_different_encodings"
+change = "deleted"
+code_gone = ["CV", "Lay", "hi", "int_range", "sparse", "t"]
+reason = "Guarded a limit of the deleted symmetry emitter, which needed one encoding per permuted sparse set. Images are now built on lowered values, and P::symmetry compiles fields of different bounds"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::sequence_elements_widen_only_within_their_bits"
+change = "deleted"
+code_gone = ["Past", "hi", "t"]
+reason = "The bit budget of the deleted generator's widening pass. Widths are now settled by the pipeline's own analysis, and an overflow stops the run"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::refuses_an_io_record_over_the_spec"
+change = "deleted"
+code_gone = ["refuse_shared_outputs"]
+reason = "The --io-record flag was deleted with the staged generator; startup effects are recorded in memory and no such file is written"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::record_union_comparability_and_never_equal_handle_edge_cases"
+change = "deleted"
+code_gone = ["CV", "CfgValues", "DEFAULT_MAX_TEMPS", "E", "EffectBuiltins", "I", "TlcOrder", "Tup", "Univ", "const_eval", "cv", "int_range", "java_methods", "never_equal", "new_gen", "vals_compare"]
+reason = "Tested two predicates of the deleted stager that guessed whether unlike values can be compared. Comparison now runs on values, whose errors crates/intern/tests/semantics.rs::values_order_as_tlc_orders_them and crates/tlc-value/tests/canon.rs cover"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ"
+change = "deleted"
+code_gone = ["CV", "CfgValues", "DEFAULT_MAX_TEMPS", "E", "EffectBuiltins", "TlcOrder", "Tup", "Univ", "const_eval", "cv", "java_methods", "listed_append", "listed_subseq", "new_gen", "ti"]
+reason = "Tested the deleted stager's enum listings for SubSeq and Append. Values are no longer listed as enums this way; SubSeq errors are checked by tests/seq_errors.rs"
+
+[[replaced]]
+test = "warpspec-abi/lib::tests::codegen_emitters_and_schema_hash_are_consistent"
+change = "deleted"
+code_gone = ["codegen", "emit_cuda_consts", "emit_msl_consts", "emit_ptx_consts", "emit_rust_inv_consts", "emit_rust_model_consts"]
+reason = "The abi crate's per-language text emitters were deleted; typed IR reads the constants directly. The schema-hash half is still tested by the_contract_hash_covers_the_version_and_the_schema"
+
+[[replaced]]
+test = "warpspec-cuda/lib::compile::tests::direct_module_compile_matches_rust_source_ptx"
+change = "deleted"
+code_gone = ["compile_direct_from_module", "lower_model"]
+reason = "The Rust-source reader was deleted (15dcca294); typed IR is the only path to PTX, so there are no two paths to compare"
+
+[[replaced]]
+test = "warpspec-host/lib::check_order::tests::too_large_replay_marks_mixed_and_table_full_levels_ambiguous"
+change = "deleted"
+code_gone = ["settle_level_stop"]
+reason = "The level replay and its size limit were deleted; the search settles in one-worker order, so no level is ambiguous"
+
+[[replaced]]
+test = "warpspec-host/lib::continue_check::tests::a_failure_met_at_no_place_keeps_what_is_known"
+change = "deleted"
+code_gone = ["f", "somewhere"]
+reason = "The merge of failures found by parallel workers was deleted; failures settle in one-worker order, so each has a place"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::small_batches_write_the_same_dump_and_coverage"
+change = "deleted"
+code_gone = ["DiagArgs", "Dump", "FirstStop", "Format"]
+reason = "The labeled search's batches and their merge were deleted; one ordered writer makes the dump and coverage"
+
+[[replaced]]
+test = "warpspec-host/lib::fair::tests::gpu_coloring_refuses_pruned_checks_the_kernels_skip"
+change = "deleted"
+code_gone = ["GpuLiveness", "no_trace", "symmetry_liveness"]
+reason = "The cuda-oxide kernels that skipped pruned checks were deleted (e1178c7cd); the shared searches' refusal of left-out checks is tested"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::a_resumed_table_takes_the_load_the_search_would_fill_it_to"
+change = "deleted"
+code_gone = ["MAX_AUTO_SLOTS", "capped", "recover_slots"]
+reason = "The Auto table sizing was deleted for search::visited; a resumed run's counts at several sizes are asserted"
+
+[[replaced]]
+test = "warpspec-host/lib::generated::tests::sym_chunk_sink_budget_cap_stops_without_table_full_and_packed_iter_streams"
+change = "deleted"
+code_gone = ["PackedBlockIter", "SymChunkSink", "budgeted"]
+reason = "SymChunkSink and its packed iterator were deleted; counts under SYMMETRY past the budget are asserted on the replacement"
+
+[[replaced]]
+test = "warpspec-host/lib::spill::cpu::tests::grow_hot_never_exceeds_simultaneous_old_plus_new_room"
+change = "deleted"
+code_gone = ["grow_hot"]
+reason = "The hot tier and its growth were deleted; search::visited keeps the index within the budget"
+
+[[replaced]]
+test = "warpspec-host/auto::a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts"
+change = "deleted"
+code_gone = ["spill_dir"]
+reason = "The hidden --auto-max-slots flag and the in-memory hot tier were deleted; past the budget the search spills, with TLC's counts asserted"
+
+[[replaced]]
+test = "warpspec-intern/ffi::c_helpers_build_and_operate_on_values"
+change = "deleted"
+code_gone = ["InvalidArgument", "RtStatus", "enumerate", "f", "warpspec_arena_free", "warpspec_arena_new", "warpspec_intern_func", "warpspec_intern_int", "warpspec_intern_model", "warpspec_intern_record", "warpspec_intern_seq", "warpspec_intern_set", "warpspec_intern_str", "warpspec_rt_cardinality", "warpspec_rt_choose", "warpspec_rt_cmp", "warpspec_rt_except", "warpspec_rt_field", "warpspec_rt_len", "warpspec_rt_permute_handle", "warpspec_rt_select_seq", "warpspec_rt_subseq", "warpspec_str_id"]
+reason = "The C interface of warpspec-intern was deleted; this test was its only caller"
+
+[[replaced]]
+test = "warpspec-interp/lib::par::tests::finish_init_joins_peers_before_removing_snapshot_dir"
+change = "deleted"
+code_gone = ["PanicGuard", "PoolState", "init_failed", "sleep"]
+reason = "The pool no longer writes a snapshot directory for its workers to parse; workers share the startup snapshot in memory (crates/interp/src/snapshot.rs)"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_lone_literal_casts"
+change = "deleted"
+code_gone = ["I"]
+reason = "Literal typing in the Rust-source reader warpspec_lir::lower, deleted by 15dcca294 and replaced by the typed LIR builder, where every literal has a type"
+
+[[replaced]]
+test = "warpspec-lir/diff_fuzz::regression_match_arms_keep_rust_order"
+change = "deleted"
+code_gone = ["I"]
+reason = "Duplicate and late match arms of the Rust-source reader deleted by 15dcca294. The typed builder rejects a duplicate case at crates/lir/src/build/switch.rs:43, and the curated matrix covers switches"
+
+[[replaced]]
+test = "warpspec-sema/lib::order::tests::name_order_guards_nest_and_restore_on_drop"
+change = "deleted"
+code_gone = ["inner", "name_cmp"]
+reason = "The thread-local name order and its guards were deleted; each model now carries its own order (crates/sema/src/order.rs, tested by live_models_sort_the_same_fields_independently)"
+
+[[replaced]]
+test = "warpspec-sema/lib::shadow::tests::tlc_trace_modules_covers_transitive_closure"
+change = "deleted"
+code_gone = ["TLC_TRACE_MODULES", "f"]
+reason = "The hard-coded TLC_TRACE_MODULES list was deleted; crates/sema/src/shadow.rs:176 compares the modules the trace load read. The refusal itself is asserted by soundness_audit shadowing::local_integers_shadowing_tlc_trace_dependency_is_refused"
+
+[[replaced]]
+test = "warpspec-store/lib::packed::tests::a_block_put_back_holds_the_states_left"
+change = "deleted"
+code_gone = ["bytes_from", "each_block", "into_rest", "put_back", "states_from"]
+reason = "Internal of the frontier replaced by the host search rewrite; no block is put back any more. Runs resumed mid-search are held to TLC counts by crates/host/tests/checkpoint.rs"
+
+[[replaced]]
+test = "warpspec-store/lib::spill::tests::frontier_save_unpacks_ram_file_and_open_chunks_in_order"
+change = "deleted"
+code_gone = ["Put", "Save", "f"]
+reason = "The Save trait and Frontier::save were deleted by 9fc4b5681; crates/host/src/checkpoint.rs saves the frontier. Chunk order is asserted by frontier_chunks_round_trip_through_files and resumed counts by crates/host/tests/checkpoint.rs"
+
+[[replaced]]
+test = "warpspec-value/lib::memory::tests::budgeted_string_stops_cleanly_at_byte_cap"
+change = "deleted"
+code_gone = ["BudgetedString"]
+reason = "BudgetedString was deleted by 3a4d9857d and has no callers; the byte cap is still asserted for BudgetedVec and the budgeted sort in crates/tlc-value/src/memory.rs"
+
+[[replaced]]
+test = "xtask/lib::bench::tests::gen_suite_order_and_args_match_the_script"
+change = "deleted"
+code_gone = ["gen_suite_arms"]
+reason = "Internal of a developer xtask command (generator comparison, tla-mc bench, compact compare, JFR profile, CPU job wrapper or industrial scan) deleted by e4dfa0f6c; benchmarks now run the real CLI"
+
+[[replaced]]
+test = "xtask/lib::bench::tests::size_line_matches_the_python_print"
+change = "deleted"
+code_gone = ["HostReport", "size_line"]
+reason = "Internal of a developer xtask command (generator comparison, tla-mc bench, compact compare, JFR profile, CPU job wrapper or industrial scan) deleted by e4dfa0f6c; benchmarks now run the real CLI"
+
+[[replaced]]
+test = "xtask/lib::bench::tests::lm_suite_order_matches_the_script"
+change = "deleted"
+code_gone = ["LmStep", "Tlamc", "lm_suite_steps"]
+reason = "Internal of a developer xtask command (generator comparison, tla-mc bench, compact compare, JFR profile, CPU job wrapper or industrial scan) deleted by e4dfa0f6c; benchmarks now run the real CLI"
+
+[[replaced]]
+test = "xtask/lib::bench::host::tests::tail_sink_keeps_last_unfiltered_lines"
+change = "deleted"
+code_gone = ["TailSink"]
+reason = "Internal of a developer xtask command (generator comparison, tla-mc bench, compact compare, JFR profile, CPU job wrapper or industrial scan) deleted by e4dfa0f6c; benchmarks now run the real CLI"
+
+[[replaced]]
+test = "xtask/shards::compact_buckets_match_the_cset_layout"
+change = "deleted"
+code_gone = ["buckets_for", "per_bucket"]
+reason = "Internal of a developer xtask command (generator comparison, tla-mc bench, compact compare, JFR profile, CPU job wrapper or industrial scan) deleted by e4dfa0f6c; benchmarks now run the real CLI"
+
+[[replaced]]
+test = "xtask/lib::gpu_run::tests::sanitizer_summaries_decide_a_clean_run"
+change = "deleted"
+code_gone = ["SanitizerSummary", "clean"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/lib::submit::tests::durations_parse_like_the_python_check"
+change = "deleted"
+code_gone = ["JobDuration", "secs"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/lib::submit::tests::priority_follows_the_queue_rule"
+change = "deleted"
+code_gone = ["JobDuration", "Low", "Medium", "Priority", "priority_and_name"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/lib::submit::tests::phases_refuse_build_and_quote_like_shlex"
+change = "deleted"
+code_gone = ["Phases", "shell_quote"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/cli::gpu_suite_gates_the_liveness_models_on_the_cpu_verdict"
+change = "deleted"
+code_gone = ["genlive"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/cli::gpu_suite_fails_genlive_on_a_finding_behind_a_violation"
+change = "deleted"
+code_gone = ["genlive"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/cli::gpu_suite_fails_gencheck_on_a_sanitizer_finding"
+change = "deleted"
+code_gone = ["dry"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/cli::gpu_suite_fails_a_profile_with_no_metrics"
+change = "deleted"
+code_gone = ["profile"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/shards::first_fit_decreasing_packs_largest_first"
+change = "deleted"
+code_gone = ["pack_shards"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/shards::a_model_larger_than_the_cap_gets_its_own_shard"
+change = "deleted"
+code_gone = ["pack_shards"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/shards::equal_sizes_pack_in_name_order_whatever_the_input_order"
+change = "deleted"
+code_gone = ["pack_shards", "shard_ptx_name"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/shards::shard_models_list_skips_the_inline_ablation"
+change = "deleted"
+code_gone = ["gen_kernels_block"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/verdicts::gpu_expectations_drop_the_source_and_fill_unknown_counts"
+change = "deleted"
+code_gone = ["ExpectedRow", "gpu_expectation", "strip_source"]
+reason = "The cuda-oxide host, its kernels crate and the xtask GPU suite, shard and submit commands were deleted by e1178c7cd; this tested that driver with fake tools. The GPU backend is now direct PTX and NVRTC, gated by crates/cuda/tests/live.rs and crates/lir/tests/cuda_host.rs"
+
+[[replaced]]
+test = "xtask/lib::verify::trace_validate::cfg::tests::reads_sections_constants_and_deadlock_checking"
+change = "deleted"
+code_gone = ["InitNext", "parse_cfg"]
+reason = "trace-validate's own cfg parser was deleted by bce469509; TLC reads the cfg through the Java driver. Deadlock checking and constants are still asserted through the command in xtask/tests/trace_validate.rs"
+
+[[replaced]]
+test = "xtask/lib::verify::trace_validate::cfg::tests::prefers_specification_and_requires_a_behavior"
+change = "deleted"
+code_gone = ["parse_cfg"]
+reason = "trace-validate's own cfg parser was deleted by bce469509; TLC chooses the behavior through the Java driver, and driver.rs rejects_false_constants_conflicting_behaviors_and_undefined_names asserts conflicting behaviors are rejected"
+
+[[replaced]]
+test = "xtask/lib::verify::trace_validate::oracle::tests::classifies_tlc_verdicts"
+change = "deleted"
+code_gone = ["InvariantEval"]
+reason = "Classification of TLC's stdout was deleted by bce469509 and replaced by typed results of the Java driver"
+
+[[replaced]]
+test = "xtask/lib::verify::trace_validate::spec::tests::uses_the_specs_own_tlc_and_fails_where_tlc_splits_further"
+change = "deleted"
+code_gone = ["ClauseKind", "clauses", "module_head", "parse_cfg"]
+reason = "The generated wrapper module was deleted by bce469509, and TLC itself now splits properties. Name clashes are still covered by reaches_tlc_without_clashing_with_the_specs_definitions"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_a_cache_whose_bundled_tree_every_check_refuses"
+change = "deleted"
+code_gone = ["t"]
+reason = "The extracted v1/bundled module tree was deleted: standard modules are now compiled in and read from crates/interp/src/bundled.rs, so no on-disk module tree can be edited, incomplete or refused"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_and_cache_maintenance_agree_on_edited_bundled_and_extra_runtime_files"
+change = "deleted"
+code_gone = ["t"]
+reason = "It edits a module in the extracted v1/bundled tree, which no longer exists; standard modules are compiled in (crates/interp/src/bundled.rs)"
+
+[[replaced]]
+test = "warpspec/cache_eviction::prune_counts_retained_active_runtime_toward_the_cap"
+change = "deleted"
+code_gone = ["file_name", "t"]
+reason = "It tested that the always-kept extracted v1/bundled tree counts toward the cap. That tree was deleted and modules are compiled in, so no managed entry is exempt from pruning any more"
+
+[[replaced]]
+test = "warpspec/cache_eviction::default_backend_adoption_refreshes_the_digest_memo_and_record"
+change = "deleted"
+code_gone = ["t"]
+reason = "The digests/ memo and inputs/ record files were deleted and replaced by .wswarm entries. The remaining rule, that a hit refreshes an old entry's use time, is asserted for the .wscode image"
+
+[[replaced]]
+test = "warpspec/cache_eviction::symlinked_model_source_txt_never_overwrites_outside_file_on_warm_check"
+change = "deleted"
+code_gone = ["model_dir", "second", "t"]
+reason = "The source.txt file in a model directory was deleted with generated model sources. The rule that a cache write never follows a link at its destination is asserted at the file layer, with that same file name"
+
+[[replaced]]
+test = "warpspec/cache_eviction::incomplete_bundled_with_foreign_file_is_refused_and_preserved"
+change = "deleted"
+code_gone = ["bundled_dir", "second", "t"]
+reason = "The extracted v1/bundled tree was deleted; standard modules are compiled in (crates/interp/src/bundled.rs)"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_module_planted_in_a_ready_bundled_tree_is_never_loaded"
+change = "deleted"
+code_gone = ["t"]
+reason = "The extracted v1/bundled tree was deleted; standard modules are compiled in (crates/interp/src/bundled.rs), so nothing planted in the cache is on a module search path"
+
+[[replaced]]
+test = "warpspec/cache_eviction::symlinked_v1_spill_never_deletes_external_folder_with_user_data"
+change = "deleted"
+code_gone = ["t"]
+reason = "The cache no longer has a spill/ area and no check sweeps old spill directories there; spill files go to the system temporary directory or the one the user names (crates/host/src/storage.rs)"
+
+[[replaced]]
+test = "warpspec/cache_eviction::edited_bundled_module_is_refused_and_preserved_untouched"
+change = "deleted"
+code_gone = ["clean", "second", "t"]
+reason = "The extracted v1/bundled tree was deleted; standard modules are compiled in (crates/interp/src/bundled.rs)"
+
+[[replaced]]
+test = "warpspec/cache_eviction::warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle"
+change = "deleted"
+code_gone = ["second", "t"]
+reason = "The source.txt file was deleted with generated model sources. The hourly refresh of an entry's use time is asserted at the file layer and for a warm .wscode hit"
+
+[[replaced]]
+test = "warpspec/cache_eviction::concurrent_cold_bundled_extraction_succeeds_across_many_processes"
+change = "deleted"
+code_gone = ["bundled_dir", "enumerate", "race", "t"]
+reason = "The extracted v1/bundled tree was deleted, so there is no extraction to race. Concurrent cold checks sharing one cache are still tested"
+
+[[replaced]]
+test = "warpspec/cache_eviction::malformed_lowered_hash_in_inputs_record_does_not_panic"
+change = "deleted"
+code_gone = ["t"]
+reason = "The JSON inputs/ record was deleted and replaced by checksummed .wswarm and .wsmeta files. Corrupting either still gives the right answer"
+
+[[replaced]]
+test = "warpspec/check::cuda_oxide_refuses_a_model_with_pruned_checks"
+change = "deleted"
+code_gone = ["oxide"]
+reason = "The cuda-oxide backend, whose kernels skipped checks on pruned states, was deleted in e1178c7cd and the PTX and NVRTC kernels replaced it; the rule that a default check runs neither cargo nor rustc has its own test"
+
+[[replaced]]
+test = "warpspec/check::the_jit_runs_the_generators_ir_or_lowers_the_model_itself"
+change = "deleted"
+code_gone = ["f", "lowering", "model_dir"]
+reason = "The cached model.lir file and the JIT's fallback of lowering generated Rust were deleted in 15dcca294. The rule that a damaged or foreign cached artifact is rebuilt and never run is tested on today's native code file"
+
+[[replaced]]
+test = "warpspec/upgrade::shipped_generator_is_never_removed"
+change = "deleted"
+code_gone = ["t"]
+reason = "Releases no longer ship tla-gpu-gen and --remove-legacy-gen was deleted in e4dfa0f6c, so there is no shipped generator to keep"
+
+[[replaced]]
+test = "warpspec/upgrade::release_without_a_working_generator_is_refused"
+change = "deleted"
+code_gone = ["t"]
+reason = "The second binary, tla-gpu-gen, is no longer part of a release; the same rule for a broken or wrong-version warpspec is tested"
+
+[[replaced]]
+test = "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers"
+change = "deleted"
+protected_by = [
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_a",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_b",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_ab",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_c",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_ac",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_bc",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_abc",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::every_nonempty_subset_has_a_test",
+]
+reason = "One test looped over the seven node subsets. Each subset now has a test that checks the same promises, fairness rules and steps, and the last requires all seven"
+
+[[replaced]]
+test = "xtask/workflows::nightly_runs_every_adversarial_template_with_community_modules"
+change = "deleted"
+protected_by = ["xtask/workflows::nightly_fuzzing_shares_one_build_across_every_campaign"]
+reason = "The matrix must still list every adversarial template. CommunityModules is now installed once, in the job whose tools every campaign unpacks, and that step must still have no condition"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::an_empty_interval_function_cannot_prove_record_nonmembership"
+change = { weakened = "12b80bf6ee2726c47086236054facc6e030f347eaed57a8d0345e8cef60bc7f8" }
+protected_by = ["warpspec/pipeline_cli::an_empty_interval_function_cannot_prove_record_nonmembership"]
+reason = "The same test, moved, with every assertion. It starts the binary Cargo built, and its rustc run needs WARPSPEC_TEST_RUSTC=1, which the nightly and release jobs set"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required"
+change = { weakened = "28714d9e93ebd4f5088f6722be70fbc60b000a48f4e3c906d054a95ca25fcdd5" }
+protected_by = ["warpspec/pipeline_cli::invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required"]
+reason = "The same test, moved, with every assertion. It starts the binary Cargo built, and its rustc run needs WARPSPEC_TEST_RUSTC=1, which the nightly and release jobs set"
+
+[[replaced]]
+test = "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"
+change = { weakened = "3e7afa299ea6f333cea9a506f8bd6c97e77c2fa489b31ba7d77c8504ff4a3597" }
+protected_by = ["warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"]
+reason = "It compared the exit codes of two backends. It now requires exit 1 from each one it runs, beside the same stop and error kind"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::detects_deleted_test_function"
+change = "deleted"
+protected_by = ["xtask/lib::verify::kept_tests::tests::a_deleted_test_fails_by_name"]
+reason = "A file that loses one of its two tests fails by the lost one's name"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::detects_weakened_answer_to_stop_and_disjunctive_branch"
+change = "deleted"
+protected_by = [
+    "xtask/lib::verify::kept_tests::tests::an_answer_that_became_a_refusal_fails",
+    "xtask/lib::verify::kept_tests::tests::a_test_that_also_accepts_a_stop_fails",
+]
+reason = "An expected exit or result that became a stop's fails, and so does a branch that accepts a stop beside the answer"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::strengthening_or_adding_tests_passes"
+change = "deleted"
+protected_by = [
+    "xtask/lib::verify::kept_tests::tests::a_stop_that_became_an_answer_and_a_new_test_are_kept",
+]
+reason = "A test whose expected stop became an answer passes, and so does a new test beside it"
+
+[[replaced]]
+test = "warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable"
+change = { weakened = "2e2d77ec3cff38b7ff6f71f0c5c5ab7b2a0773e14f7ebe361d2c970914e178ed" }
+protected_by = ["warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable"]
+reason = "Every assertion is the same. The list of backends that may decline is the same one, read through a field that also holds the shorter list for pull requests"
+
+[[replaced]]
+test = "warpspec/tlc::tool_trace_includes_action_call_and_honors_max_set_size"
+change = { weakened = "3206ca30896cf99f234949223fe3934d20d017ed3133f91cabcd544a6de6700b" }
+protected_by = ["warpspec/tlc::tool_trace_includes_action_call_and_honors_max_set_size"]
+reason = "Every assertion is the same. The list of backends that may decline is the same one, read through a field that also holds the shorter list for pull requests"
+
+[[replaced]]
+test = "warpspec/progress::a_short_compiled_search_explains_the_restart_before_totals"
+change = "deleted"
+protected_by = ["warpspec/progress::a_compiled_search_explains_the_restart_before_totals"]
+reason = "The same test with the same checks. Its search is no longer short, as Windows could end it before the first progress line"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"
+change = { weakened = "045fd093bd1a3e40db9a86cd1ce6b20f88f0329934ac6a7a8e3203e847d96dad" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It passed over a spec it could not compare without a word. Each skip must now match a recorded reason, a divergence or a broken reference still fails, and at least 200 specs must be compared"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::compile_disk_spec"
+change = { weakened = "500cc17d9cd7990b4a6b9134f80176dd6c5c04acb1d038b31ef76b32159c32a6" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing for a spec the compiler refused. It now returns the refusal, which the test holds against its recorded reason"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::steps::DiskSpec::try_reference"
+change = { weakened = "72500aa9891ef91b7d017046e8e354d7c3b82f1ada9d79fef61e6ce5ef602874" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing when the interpreter stopped. It now returns the reason, and the test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::steps::Probe<'_>::ask"
+change = { weakened = "5af973daa2830ed9c035aaecb8dbc9be87756e705ad7756b3781d8cdbc1368e9" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing when the interpreter stopped. It now returns the reason, and the test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::steps::DiskSpec::try_reference"
+change = { weakened = "72500aa9891ef91b7d017046e8e354d7c3b82f1ada9d79fef61e6ce5ef602874" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "Only steps_regress calls this shared helper. It returned nothing when the interpreter stopped. It now returns the reason, and that test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::steps::Probe<'_>::ask"
+change = { weakened = "5af973daa2830ed9c035aaecb8dbc9be87756e705ad7756b3781d8cdbc1368e9" }
+protected_by = [
+    "warpspec-gen/step_parity_planted_faults::every_planted_fault_is_named",
+    "warpspec-gen/step_parity_planted_faults::every_engine_steps_as_the_interpreter_does",
+]
+reason = "It panicked when the interpreter stopped. It now returns the reason, and the reference both tests are built on panics with it"
+
+[[replaced]]
+test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
+change = { weakened = "97dbdb7f5feac7bfc6f94a9a01463dd854341efb136e1901d96dbc549cbec381" }
+protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
+reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
+
+[[replaced]]
+test = "warpspec-cuda/lib::driver::tests::driver_resolves_every_entry_point"
+change = "not_run"
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks only what a check says without a device"
+
+[[replaced]]
+test = "warpspec-cuda/live::live_models_on_the_gpu"
+change = "not_run"
+protected_by = ["warpspec-cuda/live::live_models_fail_their_properties_as_on_the_cpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the kernels on the PTX simulator"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_64_bit_model_without_128_bit_integers"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles the same kind of source with the host's C++ compiler"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_bare_kernel_to_ptx_and_cubin"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles CUDA source with the host's C++ compiler, and nothing to PTX or a CUBIN"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_generated_model_with_a_view"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc::a_generated_model_with_a_view_lowers_to_cuda"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps every check made before NVRTC compiles the source"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_model_that_checks_its_pruned_states"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc::a_model_that_checks_its_pruned_states_lowers_to_cuda"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps every check made before NVRTC compiles the source"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_the_bfs_program_around_a_model"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles the models with the host's C++ compiler and a host search"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_the_wide_and_narrow_integer_helpers"
+change = "not_run"
+protected_by = ["warpspec-cuda/prelude::integer_helpers_match_rust_without_undefined_behavior"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the same helpers on the host"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::refuses_a_target_nvrtc_does_not_support"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc_discovery::discovery_passes_over_an_nvrtc_that_cannot_compile_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the targets of stand-in libraries"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::reports_the_log_when_the_model_does_not_compile"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles working models only, so no CI test reads the log"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc_discovery::an_installed_nvrtc_compiles_from_a_directory_of_its_own"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc_discovery::a_library_needs_its_builtins_beside_it"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the lookup with a stand-in library"
+
+[[replaced]]
+test = "warpspec-cuda/sim::no_initial_state_walks_nothing"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_simulates_the_cpu_s_behaviors_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here simulates models that have initial states, on the host"
+
+[[replaced]]
+test = "warpspec-cuda/sim::nvrtc_compiles_the_simulation_program"
+change = "not_run"
+protected_by = ["warpspec-cuda/sim::a_step_rule_without_actions_has_no_source"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the check that needed no NVRTC"
+
+[[replaced]]
+test = "warpspec-cuda/sim::walks_the_cpu_s_behaviors_on_the_gpu"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_simulates_the_cpu_s_behaviors_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the same walks built for the host"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::liveness_modules_emit_and_assemble"
+change = "deleted"
+protected_by = ["warpspec-ptx/lib::tests::every_liveness_module_emits"]
+reason = "It makes every check but the one by ptxas, which no CI job has. The ignored every_simulated_program_assembles makes that one, and docs/releasing.md runs it"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::nested_range_step_matches_the_interpreter"
+change = { weakened = "6ff83a2d140b545c007ef67a81386c94d2f3fc8a1805f43ef4dba8eaec91b417" }
+protected_by = ["warpspec-ptx/lib::tests::nested_range_step_matches_the_interpreter"]
+reason = "It makes every check but the one by ptxas, which no CI job has. The ignored every_simulated_program_assembles makes that one, and docs/releasing.md runs it"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::every_model_assembles"
+change = "not_run"
+protected_by = ["warpspec-ptx/lib::tests::searches_match_the_interpreter"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the PTX on the simulator"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::every_width_assembles"
+change = "not_run"
+protected_by = ["warpspec-ptx/ptxas::width_fixtures_emit_without_an_assembler"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here writes the PTX of four widths"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::kernels_with_recursive_calls_and_large_locals_assemble"
+change = "not_run"
+protected_by = ["warpspec-ptx/lib::tests::recursive_calls_and_large_constant_index_locals_match_the_interpreter"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the same functions on the simulator"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::ordered_cut_assembles"
+change = "not_run"
+protected_by = ["warpspec-ptx/lib::tests::trace_sim::ordered_trace_kernel_matches_the_interpreter"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the trace kernel on the simulator"
+
+[[replaced]]
+test = "warpspec/backend_contract::cuda_compilers"
+change = "not_run"
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device, and now runs on every machine"
+
+[[replaced]]
+test = "warpspec/backend_contract::cuda_compilers"
+change = { weakened = "36a18ca9ab263f724f4b29c5586403a66b9ddff2871de6a7128038bbb0c79438" }
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "It only lost the ways to pass without running"
+
+[[replaced]]
+test = "warpspec/check::a_cuda_violation_is_traced_without_cargo"
+change = "not_run"
+protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here covers direct PTX and a CPU trace, not the retrace after a GPU search"
+
+[[replaced]]
+test = "warpspec/check::a_cuda_violation_is_traced_without_cargo"
+change = { weakened = "4f909c8f471bbf6e6a42fda0b8a3365714042e094b1fdd0c77843c306253bd85" }
+protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
+reason = "It only lost the ways to pass without running"
+
+[[replaced]]
+test = "warpspec/check::an_initial_state_the_constraint_prunes_fails_on_cuda"
+change = "not_run"
+protected_by = ["warpspec/check::an_initial_state_the_constraint_prunes_fails_on_the_cpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks of the CPU's answer"
+
+[[replaced]]
+test = "warpspec/check::compact_and_spill_on_cuda_check_invariants_only_on_new_orbits"
+change = "not_run"
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device"
+
+[[replaced]]
+test = "warpspec/check::cuda_pruned_initial_cli_never_reports_success"
+change = "not_run"
+protected_by = ["warpspec/check::a_cuda_check_of_pruned_states_without_a_device_gives_no_answer"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device, and now runs on every machine"
+
+[[replaced]]
+test = "warpspec/check::cuda_pruned_successor_cli_trims_new_kernels"
+change = "not_run"
+protected_by = ["warpspec/check::a_cuda_check_of_pruned_states_without_a_device_gives_no_answer"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device, and now runs on every machine"
+
+[[replaced]]
+test = "warpspec/check::cuda_pruned_successor_cli_trims_new_kernels"
+change = { weakened = "b28b36cbd2d5ac8d5632db9996d702f306bd36b581795eb2fc6cd5cc44506f51" }
+protected_by = ["warpspec/check::a_cuda_check_of_pruned_states_without_a_device_gives_no_answer"]
+reason = "It only lost the ways to pass without running"
+
+[[replaced]]
+test = "warpspec/check::nvrtc_builds_kernels_ahead_without_a_gpu"
+change = "not_run"
+protected_by = ["warpspec/check::direct_ptx_kernels_cache_apart_from_nvrtc"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the cache of direct PTX"
+
+[[replaced]]
+test = "warpspec/check::nvrtc_names_a_target_it_does_not_support"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc_discovery::discovery_passes_over_an_nvrtc_that_cannot_compile_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the targets of stand-in libraries"
+
+[[replaced]]
+test = "warpspec/check::pruned_state_checks_run_on_the_gpu"
+change = "not_run"
+protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks of direct PTX and of the CPU's trace"
+
+[[replaced]]
+test = "warpspec/check::the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses"
+change = "not_run"
+protected_by = ["warpspec/check::direct_ptx_names_an_old_arch_and_keeps_nothing"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without NVRTC"
+
+[[replaced]]
+test = "warpspec/symmetry_generated::c2c_gpu_matches_tlc_when_device_available"
+change = "deleted"
+protected_by = ["warpspec/symmetry_generated::c2c_generated_count_is_deterministic_across_modes_and_threads"]
+reason = "No CI job has a GPU, and without one it passed with no check. It is now the ignored c2c_gpu_matches_tlc, which docs/releasing.md runs. The test named here checks the CPU"
+
+[[replaced]]
+test = "warpspec/backend_contract::check_spec"
+change = { weakened = "9840079a059411c12a2331a45d08b01c745c890ae07d762acaca636dffd7615d" }
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "It still validates every report. The schema moved out of it, so that the test named here can use it too"
+
+[[replaced]]
+test = "warpspec/check::gpu_orbit_checks"
+change = { weakened = "7c703d07ed4efe9f2f4c3119ede83765975f5ed90cc0ca3d4e8f41376d1a3778" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "It makes the same checks through a helper that the test named here calls as well"
+
+[[replaced]]
+test = "warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_with_rustc"
+change = "deleted"
+protected_by = ["warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/function_domain_error_parity::the_rustc_runner_raises_and_refuses_as_the_jit_does"
+change = "deleted"
+protected_by = ["warpspec/function_domain_error_parity::raises_and_refuses_as_the_jit_does_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/nested_temporal::the_rustc_runner_gives_tlcs_answer"
+change = "deleted"
+protected_by = ["warpspec/nested_temporal::tlcs_answer_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/parallel_search::the_rustc_runner_answers_the_same_on_any_threads"
+change = "deleted"
+protected_by = ["warpspec/parallel_search::the_same_answer_on_any_threads_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/symmetry_generated::asymmetric_invariants_see_each_orbits_first_state_with_rustc"
+change = "deleted"
+protected_by = ["warpspec/symmetry_generated::asymmetric_invariants_see_each_orbits_first_state_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/check::dump_dot_and_coverage_under_a_view_match_tlc"
+change = { weakened = "8c1051b2b0b6c037cc3c1edaf4dd369160d1a15dfbe5fb9beeea44f40860ca39" }
+protected_by = ["warpspec/check::dump_dot_and_coverage_under_a_view_match_tlc"]
+reason = "It makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec/check::view_collapses_states_with_one_view"
+change = { weakened = "a0586293f741bbab6f200f9ed95ca6a74739c3a9871d4ca95ea51d4f23341311" }
+protected_by = ["warpspec/check::view_collapses_states_with_one_view"]
+reason = "The JIT's run moved into the loop over both compiled backends, which makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"
+change = { weakened = "d51630838235c29294e6d0002ecb3f01ff656e338e243314a2140cc28778608b" }
+protected_by = ["warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"]
+reason = "It requires the refusal under each storage of the JIT as well as of the rustc runner. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::symmetry::tests::a_closed_set_gives_its_generators"
+change = "deleted"
+protected_by = ["warpspec-sema/lib::symmetry::tests::a_group_is_its_closure_however_it_factors"]
+reason = "Every engine now takes the group from one place, whose test closes the generators of each factor again and requires all its members"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::symmetry::tests::a_set_missing_a_product_is_refused"
+change = "deleted"
+protected_by = ["warpspec-sema/lib::symmetry::tests::a_group_is_its_closure_however_it_factors"]
+reason = "A set that lacks a product is completed, as TLC does, and no longer refused. The test requires the members and the order of such groups"
+
+[[replaced]]
+test = "warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"
+change = { weakened = "1d75a56e9b7851aabb8ac338394573bb5dd6eff9cac458e724a239fdd278b5c2" }
+protected_by = ["warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"]
+reason = "The JIT gives the answer either way. The probe it runs beside stops at the register write, or is outrun before it gets there, and the test requires the typed reason of each"
+
+[[replaced]]
+test = "xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"
+change = { weakened = "6c911f7e98c0b7e60dc08cea119cd2c04da5c1b083307ab418ef52024c0631e6" }
+protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"]
+reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"

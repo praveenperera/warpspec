@@ -7,7 +7,10 @@
 use crate::harness::AUTO_COLD;
 use crate::support::{check, write_spec};
 
-const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 /// TLC with CommunityModules (`-workers 1`) on a constant invariant of the
 /// test at `alpha`, negated or not: TRUE passes (exit 0), FALSE is refused as an invariant

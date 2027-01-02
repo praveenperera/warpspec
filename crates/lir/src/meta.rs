@@ -8,6 +8,7 @@ use std::fmt;
 mod init;
 mod live;
 
+pub use crate::coverage::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 pub use init::{InitEmission, InitError, InitEvidence, PrunedFail, Seed};
 pub(crate) use live::LiveEntry;
 pub use live::{Atom, Check, Fair, Literal, LiveMeta, Node, Solution, lowered_liveness_tables};
@@ -21,8 +22,10 @@ pub enum ChecksRefusal {
     SkippedPruned,
     /// Lowering omitted an `INVARIANT` or `PROPERTY` TLC checks
     DroppedChecks,
-    /// A requested liveness pass is not available, with the underlying reason when known
-    MissingLiveness(String),
+    /// A liveness pass was asked of a model whose PROPERTIES need none
+    NoLiveness,
+    /// The PROPERTIES need a liveness pass the backend has no code for, for this reason
+    UnsupportedLiveness(String),
     /// The GPU liveness pass cannot check states pruned by `CONSTRAINT` or `ACTION_CONSTRAINT`
     PrunedLiveness,
     /// The GPU liveness pass cannot check temporal properties under `SYMMETRY`
@@ -45,10 +48,8 @@ impl ChecksRefusal {
             Self::DroppedChecks => {
                 "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it".to_owned()
             }
-            Self::MissingLiveness(why) if !why.is_empty() => why.clone(),
-            Self::MissingLiveness(_) => {
-                "the model requires a liveness pass that the GPU cannot run".to_owned()
-            }
+            Self::NoLiveness => "the model has no lowered liveness pass".to_owned(),
+            Self::UnsupportedLiveness(why) => why.clone(),
             Self::PrunedLiveness => {
                 "the GPU liveness pass does not check the states a CONSTRAINT or ACTION_CONSTRAINT prunes".to_owned()
             }
@@ -75,7 +76,8 @@ impl ChecksRefusal {
         match self {
             Self::Init(_) | Self::DroppedChecks => crate::gpu::Blocker::construct(backend, reason),
             Self::SkippedPruned => crate::gpu::Blocker::pruned_checks(backend),
-            Self::MissingLiveness(_)
+            Self::NoLiveness
+            | Self::UnsupportedLiveness(_)
             | Self::SymmetryLiveness
             | Self::ViewLiveness
             | Self::SafetyTemporal => crate::gpu::Blocker::new(
@@ -121,10 +123,8 @@ pub fn check_liveness_module(
     let meta = ModelMeta::new("liveness", module, module.checked().liveness().cloned());
     gpu_checks::<crate::VerdictReady>(&meta)?;
     match meta.liveness {
-        None => Err(ChecksRefusal::MissingLiveness(
-            "the model has no lowered liveness pass".into(),
-        )),
-        Some(Liveness::Unsupported(why)) => Err(ChecksRefusal::MissingLiveness(why)),
+        None => Err(ChecksRefusal::NoLiveness),
+        Some(Liveness::Unsupported(why)) => Err(ChecksRefusal::UnsupportedLiveness(why)),
         Some(Liveness::Lowered(tables)) => Ok(tables),
     }
 }
@@ -140,19 +140,23 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
     meta: &ModelMeta,
 ) -> Result<Option<&PrunedCodes>, ChecksRefusal> {
     meta.init_evidence().map_err(ChecksRefusal::Init)?;
-    let pruned = match &meta.pruned {
-        Pruned::None => None,
-        Pruned::Skipped if !P::VERDICT => None,
-        Pruned::Skipped => return Err(ChecksRefusal::SkippedPruned),
-        Pruned::Checked(codes) => Some(codes),
+    let pruned = match meta.checks.verdict() {
+        Ok(pruned) => pruned.codes(),
+        // a probe that leaves out a configured check is no use to a GPU, which has no
+        // interpreter beside it to make that check
+        Err(MissingChecks::Pruned) if !P::VERDICT => None,
+        Err(MissingChecks::ConfiguredAndPruned) if !P::VERDICT => {
+            return Err(ChecksRefusal::DroppedChecks);
+        }
+        Err(MissingChecks::Pruned | MissingChecks::ConfiguredAndPruned) => {
+            return Err(ChecksRefusal::SkippedPruned);
+        }
+        Err(MissingChecks::Configured(_)) => return Err(ChecksRefusal::DroppedChecks),
     };
-    if meta.dropped_checks {
-        return Err(ChecksRefusal::DroppedChecks);
-    }
     match &meta.liveness {
         None => {}
         Some(Liveness::Unsupported(why)) => {
-            return Err(ChecksRefusal::MissingLiveness(why.clone()));
+            return Err(ChecksRefusal::UnsupportedLiveness(why.clone()));
         }
         Some(Liveness::Lowered(_)) if meta.symmetry => {
             return Err(ChecksRefusal::SymmetryLiveness);
@@ -173,12 +177,11 @@ pub(crate) fn gpu_checks<P: crate::Purpose>(
 
 /// What the host needs to know about a model besides its code
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ModelMeta {
     /// The state or an intermediate expression needs the compiled arena
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_intern: bool,
     /// The model can test each invariant independently for continued search
-    #[serde(default)]
     pub invariant_failed: bool,
     /// The model's name, for reports
     pub name: String,
@@ -194,109 +197,45 @@ pub struct ModelMeta {
     /// Flags on an invariant code for an evaluation error, or a value outside the encoding
     pub inv_eval_error: u32,
     pub inv_overflow: u32,
-    /// The liveness pass the cfg's PROPERTIES need, or None when they need none. Required, so
-    /// metadata that predates it fails to parse unless it goes through [`ModelMeta::parse`]
+    /// The liveness pass the cfg's PROPERTIES need, or None when they need none
     // an explicit deserializer, since serde reads a missing Option field as None
     #[serde(deserialize_with = "Option::deserialize")]
     pub liveness: Option<Liveness>,
     /// Whether the cfg has a SYMMETRY, under which Init's states are seeded in order
     pub symmetry: bool,
     /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for
-    /// several: a host refuses the modes that need one state per fingerprint. Absent when false
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// several: a host refuses the modes that need one state per fingerprint.
     pub view: bool,
     /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
-    /// states before it are checked, as a host must stop too. Absent when false
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// states before it are checked, as a host must stop too.
     pub view_init_error: bool,
     /// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
     /// raises no error and gives no value outside the encoding, so the lowest code a level
-    /// reports is the first failure TLC meets. Absent when false
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// reports is the first failure TLC meets.
     pub inv_one_code: bool,
     /// Used bits of the one packed word that is each state's own key (the generated model's
     /// `DENSE_KEY_BITS`), which a plain search may keep in a dense bitmap
-    /// (`warpspec_store::dense`) in place of its fingerprint table. 0, and absent, for every
-    /// other model
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// (`warpspec_store::dense`) in place of its fingerprint table. 0 for every other
+    /// model
     pub dense_key_bits: u32,
     /// The widest integer the model's code holds, in bits, which decides whether a compiler
-    /// without 128-bit integers can take it; 0 from a generator that predates it, whose
-    /// lowerings held nothing wider than the platform's compiler
-    #[serde(default)]
+    /// without 128-bit integers can take it
     pub int_bits: u32,
     /// For a model that calls the checker's runtime as it runs TLC's `TLCGet`, `TLCSet`,
-    /// `Print` or `PrintT`; absent from the metadata of every other model
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `Print` or `PrintT`; None for every other model
+    #[serde(deserialize_with = "Option::deserialize")]
     pub runtime: Option<Runtime>,
-    /// The checks TLC makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, and whether
-    /// the lowered code makes them; [`Pruned::None`] for a model without any, and absent then
-    #[serde(default, skip_serializing_if = "Pruned::is_none")]
-    pub pruned: Pruned,
-    /// Whether the lowering left out an INVARIANT or PROPERTY TLC checks, as only a probe's
-    /// may, so that no verdict search takes the model; absent for every other model
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub dropped_checks: bool,
-    /// The place in Init's order of each kept initial state, then each entry of `pruned`'s
-    /// `init`; omitted on the wire when the places are the entries' own indices
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Which of the checks TLC makes the lowered code holds
+    pub checks: CheckCoverage,
+    /// The place in Init's order of each kept initial state, then of each failing pruned
+    /// one ([`PrunedCodes::init`]); empty when the places are the entries' own indices
     pub init_at: Vec<u32>,
-    /// Ordered TLC action index per slot, absent in older models
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Ordered TLC action index per slot
     pub tlc_action_ids: Vec<u32>,
     /// The u64 words of the family cursor every trace record carries (the slot shape's
     /// `famw`), whether or not the model prunes: the ordered walk writes that many for each
     /// build, so a host sizes its cursor buffers from this alone
-    #[serde(default = "one")]
     pub cursor_words: usize,
-}
-
-/// The checks a model makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, as the
-/// lowered code has them
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Pruned {
-    /// The model has no such checks
-    #[default]
-    None,
-    /// It has them, and the lowered code skips them, so a backend that searches with it would
-    /// pass a violation only a pruned state shows: a host refuses it
-    Skipped,
-    /// The lowered code makes them, reporting each failure to its sink's `pruned`
-    Checked(PrunedCodes),
-}
-
-impl Pruned {
-    pub fn is_none(&self) -> bool {
-        matches!(self, Pruned::None)
-    }
-
-    /// The codes, for a model whose lowered code checks pruned states
-    pub fn codes(&self) -> Option<&PrunedCodes> {
-        match self {
-            Pruned::Checked(c) => Some(c),
-            Pruned::None | Pruned::Skipped => None,
-        }
-    }
-}
-
-/// How the codes of failed checks on pruned states read (host/src/generated.rs `PrunedFail`)
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PrunedCodes {
-    /// Init's states the CONSTRAINT prunes that fail a check, one code each
-    pub init: Vec<u32>,
-    /// The flag set in the code of a failed PROPERTY conjunct rather than an invariant
-    pub property: u32,
-    /// The code of a successor whose sequence its slot cut short, 0 when no slot does
-    pub truncated: u32,
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-fn one() -> usize {
-    1
 }
 
 /// The failure of two invariant codes that a run reports: the lowest, 0 being none
@@ -512,52 +451,17 @@ impl ModelMeta {
                 prints: m.prints,
                 recovery: m.recovery.clone(),
             }),
-            pruned: match (m.pruned_checks, m.pruned_lowered) {
-                (false, _) => Pruned::None,
-                (true, false) => Pruned::Skipped,
-                (true, true) => Pruned::Checked(PrunedCodes {
-                    init: m.init_pruned.clone(),
-                    property: m.pruned_property,
-                    truncated: m.pruned_truncated,
-                }),
-            },
-            dropped_checks: m.dropped_checks,
+            checks: m.checks.clone(),
             init_at: m.init_at.clone(),
             tlc_action_ids: m.tlc_action_ids.clone(),
             cursor_words: module.checked().cursor_words().get() as usize,
         }
     }
 
-    /// Parses the generator's metadata. A generator older than the liveness lowering writes
-    /// `"live": true` where this one writes `liveness`; such a model's liveness counts as not
-    /// lowered, so the CPU checks it rather than a GPU passing it unchecked
-    pub fn parse(mut json: serde_json::Value) -> Result<Self, serde_json::Error> {
-        if let Some(o) = json.as_object_mut()
-            && !o.contains_key("liveness")
-            && let Some(live) = o.remove("live")
-        {
-            let liveness = match live.as_bool() {
-                Some(false) => serde_json::Value::Null,
-                _ => serde_json::json!({
-                    "unsupported": "the model was lowered by a generator that predates the GPU liveness pass; update warpspec-gen or clear the cache"
-                }),
-            };
-            o.insert("liveness".into(), liveness);
-        }
-        // a generator that predates the GPU's checks of pruned states wrote whether the model
-        // has them, which its lowering skipped
-        if let Some(o) = json.as_object_mut()
-            && !o.contains_key("pruned")
-            && let Some(had) = o.remove("pruned_checks")
-            && had.as_bool() == Some(true)
-        {
-            o.insert("pruned".into(), serde_json::json!("skipped"));
-        }
-        let explicit_order = json.get("init_at").is_some();
+    /// Parses written metadata, every field of which must be there
+    pub fn parse(json: serde_json::Value) -> Result<Self, serde_json::Error> {
         let model: Self = serde_json::from_value(json)?;
-        model
-            .parse_init(explicit_order.then_some(&model.init_at))
-            .map_err(serde::de::Error::custom)?;
+        model.init_evidence().map_err(serde::de::Error::custom)?;
         Ok(model)
     }
 
@@ -676,7 +580,7 @@ mod tests {
 
     fn meta() -> ModelMeta {
         ModelMeta {
-            dropped_checks: false,
+            checks: CheckCoverage::UNPRUNED,
             name: "m".into(),
             words: 1,
             init: vec![0],
@@ -689,7 +593,6 @@ mod tests {
             runtime: None,
             uses_intern: false,
             invariant_failed: false,
-            pruned: Pruned::None,
             init_at: Vec::new(),
             tlc_action_ids: Vec::new(),
             cursor_words: 1,
@@ -719,24 +622,10 @@ mod tests {
         let mut m = meta();
         m.liveness = admitted;
         let refusal = check_model_checks(&m).unwrap_err();
-        assert_eq!(refusal, ChecksRefusal::MissingLiveness(why.into()));
+        assert_eq!(refusal, ChecksRefusal::UnsupportedLiveness(why.into()));
         let blocker = refusal.into_blocker("Metal");
         assert_eq!(blocker.kind, crate::gpu::Kind::Liveness);
         assert_eq!(blocker.reason, why);
-    }
-
-    /// A probe's mark that it left out a check survives the metadata's wire form, which omits
-    /// it for every other model
-    #[test]
-    fn a_dropped_check_survives_the_metadata_wire() {
-        let mut m = meta();
-        let plain = serde_json::to_value(&m).expect("serialize");
-        assert_eq!(plain.get("dropped_checks"), None);
-        assert!(!ModelMeta::parse(plain).expect("parse").dropped_checks);
-        m.dropped_checks = true;
-        let wire = serde_json::to_value(&m).expect("serialize");
-        assert_eq!(wire["dropped_checks"], serde_json::Value::Bool(true));
-        assert!(ModelMeta::parse(wire).expect("parse").dropped_checks);
     }
 
     /// TLC reports its totals after an error inside Init, but none after a false invariant
@@ -770,30 +659,71 @@ mod tests {
         );
     }
 
-    /// Metadata from a generator that predates the liveness lowering never reads as a model
-    /// without liveness checks
+    /// No field of the metadata has a value it reads as when it is missing, so none can claim a
+    /// check, a VIEW or a liveness pass the writer did not speak of
     #[test]
-    fn older_metadata_leaves_liveness_to_the_cpu() {
-        let mut json = serde_json::to_value(meta()).expect("serialize");
-        let o = json.as_object_mut().expect("an object");
-        o.remove("liveness");
-        let with = |live: Option<bool>| {
-            let mut j = json.clone();
-            if let Some(l) = live {
-                j["live"] = serde_json::json!(l);
-            }
-            ModelMeta::parse(j)
-        };
-        assert!(matches!(
-            with(Some(true)).expect("parses").liveness,
-            Some(Liveness::Unsupported(_))
-        ));
-        assert_eq!(with(Some(false)).expect("parses").liveness, None);
-        assert!(with(None).is_err());
-        assert_eq!(
-            ModelMeta::parse(serde_json::to_value(meta()).expect("serialize")).expect("parses"),
-            meta()
-        );
+    fn every_field_is_required() {
+        let m = meta();
+        let json = serde_json::to_value(&m).expect("serialize");
+        assert_eq!(ModelMeta::parse(json.clone()).expect("parses"), m);
+        let fields: Vec<String> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        for field in fields {
+            let mut without = json.clone();
+            without.as_object_mut().expect("an object").remove(&field);
+            let why = ModelMeta::parse(without).expect_err(&field).to_string();
+            assert!(
+                why.contains(&format!("missing field `{field}`")),
+                "{field}: {why}"
+            );
+        }
+        let mut extra = json;
+        extra["live"] = true.into();
+        assert!(ModelMeta::parse(extra).is_err());
+    }
+
+    /// Only a module that kept every check gives a verdict, and a probe may leave out only
+    /// those on pruned states
+    #[test]
+    fn a_gpu_refuses_each_missing_check_by_its_kind() {
+        let codes = || PrunedChecks::Lowered(PrunedCodes::canonical(Vec::new()));
+        let complete = [CheckCoverage::UNPRUNED, CheckCoverage::Complete(codes())];
+        for checks in complete {
+            let m = ModelMeta {
+                checks: checks.clone(),
+                ..meta()
+            };
+            assert_eq!(check_model_checks(&m), Ok(checks.pruned_codes()));
+        }
+        for (missing, verdict, probe) in [
+            (MissingChecks::Pruned, ChecksRefusal::SkippedPruned, None),
+            (
+                MissingChecks::ConfiguredAndPruned,
+                ChecksRefusal::SkippedPruned,
+                Some(ChecksRefusal::DroppedChecks),
+            ),
+            (
+                MissingChecks::Configured(codes()),
+                ChecksRefusal::DroppedChecks,
+                Some(ChecksRefusal::DroppedChecks),
+            ),
+            (
+                MissingChecks::Configured(PrunedChecks::NotNeeded),
+                ChecksRefusal::DroppedChecks,
+                Some(ChecksRefusal::DroppedChecks),
+            ),
+        ] {
+            let m = ModelMeta {
+                checks: CheckCoverage::Incomplete(missing),
+                ..meta()
+            };
+            assert_eq!(check_model_checks(&m), Err(verdict));
+            assert_eq!(gpu_checks::<crate::Probe>(&m), probe.map_or(Ok(None), Err));
+        }
     }
 
     /// The model ABI reads `state_atoms + step_atoms` names with no length, and indices
@@ -884,26 +814,26 @@ mod tests {
     }
 
     #[test]
-    fn only_an_omitted_order_table_has_implicit_positions() {
+    fn only_an_empty_order_table_has_implicit_positions() {
         let mut m = meta();
         m.init = vec![4, 5];
         m.init_generated = 3;
-        m.pruned = Pruned::Checked(PrunedCodes {
-            init: vec![1],
-            property: warpspec_abi::PRUNED_PROPERTY,
-            truncated: warpspec_abi::PRUNED_TRUNCATED,
-        });
+        m.checks = CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(vec![1])));
         let mut json = serde_json::to_value(&m).unwrap();
-        let legacy = ModelMeta::parse(json.clone()).unwrap();
+        let implicit = ModelMeta::parse(json.clone()).unwrap();
         assert_eq!(
-            legacy.init_evidence().unwrap().items().collect::<Vec<_>>(),
+            implicit
+                .init_evidence()
+                .unwrap()
+                .items()
+                .collect::<Vec<_>>(),
             [
                 (0, InitItem::Kept(0)),
                 (1, InitItem::Kept(1)),
                 (2, InitItem::Pruned(0))
             ]
         );
-        for at in [vec![], vec![0, 1], vec![0, 1, 2, 3]] {
+        for at in [vec![0, 1], vec![0, 1, 2, 3]] {
             json["init_at"] = serde_json::json!(at);
             assert!(ModelMeta::parse(json.clone()).is_err());
         }
@@ -955,7 +885,7 @@ mod tests {
     #[test]
     fn builder_refuses_partial_order() {
         use crate::build::{BuildError, ModuleBuilder};
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         builder.set_init(1, vec![4, 5], 2);
         builder.meta_mut().init_at = vec![1];
         assert!(matches!(builder.finish(), Err(BuildError::InvalidMeta(_))));
@@ -1002,14 +932,11 @@ mod tests {
             })
         );
         // pruned state at init_at = 0 failing inv 2 beats kept state at init_at = 1 failing inv 1
-        let pruned_codes = PrunedCodes {
-            init: vec![2],
-            property: 1 << 28,
-            truncated: 1 << 27,
-        };
+        let failing =
+            |init| CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(init)));
         m.init = vec![1, 2];
         m.init_generated = 3;
-        m.pruned = Pruned::Checked(pruned_codes.clone());
+        m.checks = failing(vec![2]);
         m.init_at = vec![1, 2, 0];
         assert_eq!(
             m.first_init_failure(&[1, 0], &[11, 22]).unwrap(),
@@ -1026,10 +953,7 @@ mod tests {
                 ),
             })
         );
-        m.pruned = Pruned::Checked(PrunedCodes {
-            init: vec![(1 << 28) | 1, 1 << 27],
-            ..pruned_codes
-        });
+        m.checks = failing(vec![(1 << 28) | 1, 1 << 27]);
         m.init_generated = 4;
         m.init_at = vec![2, 3, 0, 1];
         assert_eq!(
@@ -1093,11 +1017,8 @@ mod tests {
             m.view = view;
             assert_eq!(m.needs_ordered_representatives(), want);
 
-            let ir = crate::ir::Meta {
-                symmetry,
-                view,
-                ..crate::ir::Meta::default()
-            };
+            let mut ir = crate::ir::Meta::empty(CheckCoverage::UNPRUNED);
+            (ir.symmetry, ir.view) = (symmetry, view);
             assert_eq!(ir.needs_ordered_representatives(), want);
         }
 

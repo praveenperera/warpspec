@@ -9,6 +9,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use super::super::env::Env;
 use super::super::{Halt, Mode, R, Spec, St, sorts, unsupported};
 use super::stream::{Members, Stream};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::UnionOrder;
 use crate::pipeline::core_ir::{Action, CoreVal};
 use crate::pipeline::types::DeclineReason;
@@ -49,7 +50,10 @@ impl<'a> Spec<'a> {
     ) -> R<Action> {
         self.charge(1)?;
         let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
-            return unsupported("an assignment through deeply nested set definitions");
+            return unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "an assignment through deeply nested set definitions",
+            );
         };
         let env = &env;
         if let Some(body) = self.evaluated_at_each_use(e) {
@@ -120,7 +124,10 @@ impl<'a> Spec<'a> {
             let (Stream::Walked(Members::Static(xs)), Stream::Walked(Members::Static(ys))) =
                 (a.stream, b.stream)
             else {
-                return unsupported("a union TLC lists at once of sets known only at run time");
+                return unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "a union TLC lists at once of sets known only at run time",
+                );
             };
             let sides = [&xs, &ys].map(|ms| self.tree.set(ms.clone()));
             let [xs_set, ys_set] = sides;

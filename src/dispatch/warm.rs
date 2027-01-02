@@ -78,7 +78,7 @@ pub(super) fn try_run(
         return WarmRun::Fallthrough(Box::new(output));
     };
     let LoadedWarmStartup { warm, jit } = loaded;
-    if jit.model.meta.runtime.is_some() || jit.model.meta.dropped_checks {
+    if jit.model.meta.runtime.is_some() || jit.model.meta.checks.verdict().is_err() {
         return WarmRun::Fallthrough(Box::new(output));
     }
     // interned-arena BFS always runs row 0 via ordered_builds (needing a traced image or lazy
@@ -252,7 +252,16 @@ pub(super) fn try_run(
 /// Whether `r` asks for nothing a warm run cannot give. The command's dumps, coverage and checks
 /// are in its options by now, and a graph dump or coverage is the plan's `graph`
 fn eligible(r: &Request, plan: &Plan, output: &report::Output) -> bool {
-    matches!(r.backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
+    let policy_allows_warm = match r.race_policy {
+        crate::dispatch::tier0::RacePolicy::FirstWins
+        | crate::dispatch::tier0::RacePolicy::Named(crate::dispatch::tier0::RaceEngine::Compiled) => {
+            true
+        }
+        crate::dispatch::tier0::RacePolicy::Named(crate::dispatch::tier0::RaceEngine::Tier0)
+        | crate::dispatch::tier0::RacePolicy::CompareBoth => false,
+    };
+    policy_allows_warm
+        && matches!(r.backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
         && matches!(r.mode, Mode::Bfs | Mode::Walk(_))
         && output.tlc.is_none()
         && plan.graph.is_none()

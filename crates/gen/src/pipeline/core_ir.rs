@@ -40,11 +40,13 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod emission;
+mod initial;
 mod term;
 mod unread;
 mod verify;
 pub(crate) mod visit;
 
+use crate::pipeline::DeclineRule;
 use visit::{Seen, Visit};
 
 use std::collections::HashMap;
@@ -62,6 +64,8 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
 pub use super::schema::Sort;
+pub(super) use initial::registers_set;
+pub use initial::{Initial, InitialSource, Opening};
 pub use term::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
     SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
@@ -513,9 +517,7 @@ type Temps = HashMap<TempId, CanonValue>;
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
 
 fn dynamic_init() -> DeclineReason {
-    DeclineReason::UnsupportedFeature {
-        why: "an Init value known only at run time".into(),
-    }
+    DeclineRule::RuntimeOperand.with_detail("an Init value known only at run time")
 }
 
 fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
@@ -527,9 +529,7 @@ fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
 
 fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
     let Node::Bool(b) = value(p, v)?.node() else {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "an Init condition that is no Boolean".into(),
-        });
+        return Err(DeclineRule::OperandSort.with_detail("an Init condition that is no Boolean"));
     };
     Ok(b)
 }
@@ -934,6 +934,8 @@ pub struct CoreProgram {
     pub vars: usize,
     /// Init, every value known, its constraints judged on each state
     pub init: Action,
+    /// Init as a run walks it, or why no run can
+    pub initial: Result<Initial, DeclineReason>,
     /// Next's startup actions in TLC's order
     pub next: Vec<Slot>,
     pub invariants: Vec<Invariant>,
@@ -1494,6 +1496,7 @@ impl CoreBuilder {
         CoreProgram {
             vars: parts.vars,
             init: parts.init,
+            initial: parts.initial,
             next: parts.next,
             invariants: parts.invariants,
             view: parts.view,
@@ -1508,6 +1511,7 @@ impl CoreBuilder {
 pub struct CoreParts {
     pub vars: usize,
     pub init: Action,
+    pub initial: Result<Initial, DeclineReason>,
     pub next: Vec<Slot>,
     pub invariants: Vec<Invariant>,
     pub view: Option<Block>,
@@ -1589,17 +1593,26 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
 
 /// Whether walking an action stops at a check before it generates a candidate
 pub(super) fn action_raises(a: &Action) -> bool {
+    raises(|v| v.action(a))
+}
+
+/// Whether some statement of `stmts` can raise
+fn stmts_raise(stmts: &[Stmt]) -> bool {
+    raises(|v| v.stmts(stmts))
+}
+
+fn raises<'a>(visit: impl FnOnce(&mut dyn Visit<'a>)) -> bool {
     struct Raises(bool);
-    impl Visit<'_> for Raises {
+    impl<'a> Visit<'a> for Raises {
         fn fault(&mut self) {
             self.0 = true;
         }
 
         // Successor constraints run after generation.
-        fn judge(&mut self, _: &Judge) {}
+        fn judge(&mut self, _: &'a Judge) {}
     }
     let mut raises = Raises(false);
-    raises.action(a);
+    visit(&mut raises);
     raises.0
 }
 
@@ -1645,6 +1658,13 @@ pub(super) fn invariant_writes_registers(inv: &Invariant) -> bool {
 pub(super) fn action_needs_runtime(a: &Action) -> bool {
     let mut found = false;
     each_action_stmt(a, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Whether judging a state observes or modifies the runtime
+pub(super) fn judge_needs_runtime(j: &Judge) -> bool {
+    let mut found = false;
+    each_judge_stmt(j, &mut |s| found |= calls_runtime(s));
     found
 }
 

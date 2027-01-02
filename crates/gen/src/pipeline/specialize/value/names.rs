@@ -1,6 +1,7 @@
 //! What a name stands for: state variables, LET definitions, arguments and operator calls, each
 //! with the values earlier reads on the same path left
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, LocalSlot, VarId};
@@ -169,7 +170,7 @@ impl<'a> Spec<'a> {
             EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
             EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
         };
-        unsupported(why)
+        unsupported(DeclineRule::UnsupportedActionEntry, why)
     }
 
     /// A dominating value with the same evaluation context and primed reads
@@ -223,7 +224,10 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         let Some((b, at)) = lookup(env, slot) else {
-            return unsupported("a local name past its frames");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "a local name past its frames",
+            );
         };
         if let Bound::Val(v) = b {
             return match d {
@@ -246,7 +250,10 @@ impl<'a> Spec<'a> {
                 Bound::Lazy(arg) => (arg.expr, &arg.env),
                 Bound::Let(def) if def.params.is_empty() => (&def.body, &at),
                 Bound::Let(_) | Bound::Op(_) | Bound::Val(_) => {
-                    return unsupported("an operator used as a value");
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "an operator used as a value",
+                    );
                 }
             };
             return self.effectful_name((frame, slot.idx), scoped, effects, st, d);
@@ -272,7 +279,10 @@ impl<'a> Spec<'a> {
             Bound::Let(def) if def.params.is_empty() => {
                 s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
-            Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
+            Bound::Let(_) | Bound::Op(_) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "an operator used as a value",
+            ),
         };
         // the name stands for one value on the rest of this path wherever its context and any
         // primed variables it actually read still match
@@ -318,10 +328,14 @@ impl<'a> Spec<'a> {
             Some((Bound::Lazy(..) | Bound::Val(_), _)) if args.is_empty() => {
                 self.local(slot, env, st, d)
             }
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) => {
-                unsupported("a value applied as an operator")
-            }
-            None => unsupported("a local name past its frames"),
+            Some((Bound::Lazy(..) | Bound::Val(_), _)) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "a value applied as an operator",
+            ),
+            None => unsupported(
+                DeclineRule::UnprovenOperation,
+                "a local name past its frames",
+            ),
         }
     }
 
@@ -389,12 +403,14 @@ impl<'a> Spec<'a> {
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
             Mode::Candidate => self.undefined(v, Some(e.id())),
             Mode::Edge => Ok(self.read_post(v)),
-            Mode::Primed | Mode::WitnessPrime | Mode::Post => {
-                unsupported("a doubly primed variable")
-            }
-            Mode::Init | Mode::State | Mode::View | Mode::Atom => {
-                unsupported("a primed variable outside an action")
-            }
+            Mode::Primed | Mode::WitnessPrime | Mode::Post => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a doubly primed variable",
+            ),
+            Mode::Init | Mode::State | Mode::View | Mode::Atom => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a primed variable outside an action",
+            ),
         }
     }
 
@@ -460,7 +476,10 @@ impl<'a> Spec<'a> {
             }
             Callable::Lambda(l, lenv) => {
                 if args.len() != l.params as usize {
-                    return unsupported("a LAMBDA applied to the wrong number of arguments");
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "a LAMBDA applied to the wrong number of arguments",
+                    );
                 }
                 let arity = vec![0; l.params as usize];
                 let slots = self.arg_slots(&arity, args, env)?;
@@ -469,7 +488,10 @@ impl<'a> Spec<'a> {
             Callable::Let(def, fenv) => (&def.params, &def.body, fenv.clone()),
         };
         if params.len() != args.len() {
-            return unsupported("an operator applied to the wrong number of arguments");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "an operator applied to the wrong number of arguments",
+            );
         }
         let slots = self.arg_slots(params, args, env)?;
         Ok((body, self.push_env(&outer, slots)))
@@ -499,14 +521,20 @@ impl<'a> Spec<'a> {
             Some(OperatorSource::Global(id)) => return Ok(Callable::Global(id)),
             Some(OperatorSource::Lambda(l)) => return Ok(Callable::Lambda(l, env.clone())),
             Some(OperatorSource::Local(s)) => s,
-            None => return unsupported("an operator argument that names no operator"),
+            None => {
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "an operator argument that names no operator",
+                );
+            }
         };
         match lookup(env, slot) {
             Some((Bound::Op(c), _)) => Ok(c),
             Some((Bound::Let(def), at)) => Ok(Callable::Let(def, at)),
-            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => {
-                unsupported("an operator argument that is no operator")
-            }
+            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => unsupported(
+                DeclineRule::UnprovenOperation,
+                "an operator argument that is no operator",
+            ),
         }
     }
 

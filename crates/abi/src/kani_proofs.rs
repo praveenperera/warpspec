@@ -150,9 +150,9 @@ fn separate_tag_spaces() {
                 site: NO_SITE
             })
     );
-    assert!(TraceSlots::from_model(true, true, false).is_err());
+    assert!(TraceSlots::from_model(true, false).is_err());
     assert!(matches!(
-        TraceSlots::from_model(true, true, true),
+        TraceSlots::from_model(true, true),
         Ok(TraceSlots::WithPruned)
     ));
 }
@@ -452,7 +452,7 @@ fn pruned_payload() {
     kani::cover!(code == 1);
     kani::cover!(code == OVER | 1);
     kani::cover!(code == OVER | (3 << INV_TRAP_SHIFT) | 1);
-    kani::cover!(code == OVER | (10 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == OVER | (11 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | 1);
     kani::cover!(code == EVAL | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | OVER | 1);
@@ -618,7 +618,7 @@ mod ordered {
             || (code & 0x8800_0000 == 0
                 && code & 0x007f_ffff != 0
                 && (detail == 0
-                    || (flags == 1 && detail <= 9)
+                    || (flags == 1 && detail <= 10)
                     || (flags == 2 && code & (1 << 28) != 0 && (13..=15).contains(&detail))))
     }
 
@@ -626,7 +626,7 @@ mod ordered {
         let cause = code & !12;
         code & 12 != 12
             && (matches!(cause, 1 | 2 | 3 | 18 | 34 | 66)
-                || (cause & 255 == 1 && (1..=9).contains(&(cause >> 8))))
+                || (cause & 255 == 1 && (1..=10).contains(&(cause >> 8))))
     }
 
     #[kani::proof]
