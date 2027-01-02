@@ -81,6 +81,8 @@ Totals agree on every run. A user loses 10 to 40 % of search speed on a model al
 - Docs, schema descriptions, changelog, AGENTS.md, skill, npm README, install scripts and the workflows that are mine are updated.
 - The "check it with the rustc runner" hints now name `--cpu-backend interp` or the JIT.
 
+- Release binary (x86_64 Linux, same profile): 47,192,296 bytes before, 43,005,400 after, 8.9 % smaller. v0.4.0's was 97,502,552.
+
 ## Decisions
 - **Refusal exit code**: 1, as every other refused value of that flag.
 - **Runtime tree repair** (v0.4.0 rewrote a damaged tree, the base stopped): the tree left the product with the rustc runners, so the repair has nothing left to act on.
@@ -141,18 +143,22 @@ Each restored process test was shown to fail with its behavior removed (six muta
 | `tool_frames` | 71 of 72 passed; the one failure was a call I had not moved to the reference, fixed, rerun queued |
 | `warpspec-gen` `finite_domains` 13, `io_replay` 6, `perf_builtins` 3, `perf_cdot_mccrdt` 8, `perf_fast_symmetry` 4, `perf_small_shapes` 16, `pipeline_e2e` 18 | passed |
 | `crates/host`: clippy and 229 unit tests, as CI runs them | passed |
-| `xtask --lib` | passed but for 3 `tlc_cache` tests, which fail only because this machine sets `_JAVA_OPTIONS`; all 30 pass without it |
+| `xtask --lib` 526 | passed with `_JAVA_OPTIONS` unset; this machine sets it, and then 3 `tlc_cache` tests fail |
+| `xtask` integration: `cli` 6, `completion_gate` 4, `package_check` 9, `process` 4, `release_corpus` 3, `soundness_oracles` 10, `tlc_bench` 6, `verdicts` 11, `workflows` 6, `fuzz` 5, `fuzz_soundness_templates` 3, `bench_cli` 41, `trace_validate` 50 | passed |
+| `xtask` `fuzz_diff` | 13 of 19 passed. Five failed because their fake `warpspec` had no fake reference beside it (fixed, rerun in progress); I am looking at the sixth, `every_template_checks_fixed_inputs_without_sampling_until_agreement` |
+| `cross_product` | 22 passed: every representation, feature and storage mode on the interpreter, the JIT and the reference |
+| `crates/host` chaos 8, worker liveness 1 | passed |
 
 Tests that fail here:
 - `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `check::random_walks_check_several_temporal_properties`: the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
-- `check::dump_dot_and_coverage_match_tlc` and `check::interned_corpus_models_check_without_a_rust_toolchain`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access is limited to this one, so they are **not verified**.
+- `check::dump_dot_and_coverage_match_tlc`, `check::interned_corpus_models_check_without_a_rust_toolchain` and the 8 tests of `corpus_gap`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access is limited to this one, so they are **not verified**.
 - `upgrade::release_without_a_working_binary_is_refused`: `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified** here; the code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
 - `single_binary::single_binary_without_cargo_or_path_checks_all_modes`: failed 2 of 14 runs here and 2 of 14 runs of the unchanged base, side by side under load, when the JIT answers a four-state model before tier 0 does. Both answers are right; the test was already unstable.
 
-Running now: every remaining root suite (`cross_product` included), the host crate's chaos tests, the `xtask` integration tests, then the 62 `soundness_audit` modules `select-audit` names. The rustc builds of these tests run one at a time, which is what takes the time. Nothing blocks me.
+Running now: the remaining root suites and the 62 `soundness_audit` modules `select-audit` names. The rustc builds of these tests run one at a time, which is what takes the time. Nothing blocks me.
 
 ## Left
-Those results, binary size after, final fmt, clippy and architecture check, last review of the diff.
+Those results, final fmt, clippy and architecture check, last review of the diff.
 
 ## Open points
 - **Losses against v0.4.0 already in the base, for their owner:** `specs/regress/RuntimeTupleModelKey` (v0.4.0 and TLC: exit 75; base: stops, "a value whose source the interpreter does not track") and `--simulate` or `--generate` with several temporal properties (`LiveCounter` with `ReachesN InfOftenZero ZeroLeadsToN Steps`; v0.4.0: ok; base: stops, "needs TLC's joint violation report").
