@@ -8,6 +8,12 @@ Mode:       1 "permissionMode":"auto"
 `cloud/graph-recording-c` at the commit above. It starts at `a9efd688a`, the tip of
 `cloud/graph-recording-b`, which has nothing newer.
 
+**Known defects at this commit, found by review, being fixed now** (all only with `--coverage`):
+
+- A failing check whose Init, Next or VIEW reads a register (`TLCGet(1)`) stops instead of reporting.
+- A failing check whose successor has no fingerprint (`x' = {1, "a"}`) stops instead of exiting 75.
+- Quadratic counting in the interpreter under SYMMETRY with a liveness property.
+
 **What it closes**
 
 - `--coverage` and `--dump-states` were wrong under temporal properties, after any failure and, in the Init row,
