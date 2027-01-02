@@ -982,3 +982,135 @@ fn alias_non_string_format_stops_cleanly_without_partial_answer() {
         );
     }
 }
+
+#[test]
+fn records_print_as_tlc_prints_an_aliased_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
+    let cases: &[(&str, &str, &str, Option<&str>, Option<&str>)] = &[
+        (
+            "Two",
+            "[sum |-> x + 1, nx |-> 0]",
+            "/\\ sum = 2\n/\\ nx = 0\n",
+            Some(r#"{"nx":"0","sum":"2"}"#),
+            Some(r#"{"nx":0,"sum":2}"#),
+        ),
+        (
+            "Quote",
+            r#"[a |-> IF x = 1 THEN "q\"z" ELSE ""]"#,
+            "a = \"q\\\"z\"\n",
+            None,
+            None,
+        ),
+        (
+            "Empty",
+            r"[k \in (IF x = 1 THEN {} ELSE {}) |-> 0]",
+            "",
+            Some("{}"),
+            Some("{}"),
+        ),
+        (
+            "DivErr",
+            r"[bad |-> x \div 0]",
+            "/\\ x = 1\n/\\ _ALIASEvalError = \"The second argument of \\\\div is 0.\"\n",
+            None,
+            None,
+        ),
+        ("NotRec", "x + 6", "x = 1\n", None, Some(r#"{"x":1}"#)),
+        (
+            "Nested",
+            "[r |-> [z |-> x - 1, a |-> x]]",
+            "r = [z |-> 0, a |-> 1]\n",
+            None,
+            None,
+        ),
+        (
+            "FmtPos",
+            r#"[_format |-> "%2$s<-%1$s%n", a |-> x - 1, b |-> x + 1]"#,
+            "0<-a\n2<-b\n",
+            None,
+            None,
+        ),
+        (
+            "FmtLine",
+            r#"[_format |-> "%s=%s", a |-> x - 1, b |-> x + 1]"#,
+            "a=0b=2",
+            None,
+            None,
+        ),
+    ];
+
+    for &(name, alias_expr, want_text, want_tla, want_vars) in cases {
+        let spec = dir.path().join(format!("Al{name}.tla"));
+        let conf = dir.path().join(format!("Al{name}.cfg"));
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE Al{name} ----\nEXTENDS Integers\nVARIABLE x\n\
+                 Init == x = 1\nNext == x' = x\nInv == x # 1\nA == {alias_expr}\n====\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&conf, cfg).unwrap();
+
+        for backend in ["interp", harness::AUTO_COLD, "jit"] {
+            let human = check(&[
+                "check",
+                spec.to_str().unwrap(),
+                conf.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--no-cache",
+            ]);
+            let text = stdout(&human);
+            if want_text.is_empty() {
+                assert!(
+                    !text.contains(" = "),
+                    "{name} on {backend}: expected empty record, got:\n{text}"
+                );
+            } else {
+                assert!(
+                    text.contains(want_text),
+                    "{name} on {backend}: missing {want_text:?} in:\n{text}"
+                );
+            }
+
+            let out_json = check(&[
+                "check",
+                spec.to_str().unwrap(),
+                conf.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--no-cache",
+                "--json",
+            ]);
+            let v = json(&out_json);
+            if let Some(tla_s) = want_tla {
+                assert_eq!(
+                    v["trace"][0]["tla"].to_string(),
+                    tla_s,
+                    "{name} tla on {backend}: {v}"
+                );
+            }
+            if let Some(vars_s) = want_vars {
+                assert_eq!(
+                    v["trace"][0]["vars"].to_string(),
+                    vars_s,
+                    "{name} vars on {backend}: {v}"
+                );
+            }
+            if name == "DivErr" {
+                assert_eq!(
+                    v["trace"][0]["vars"]["_ALIASEvalError"], "The second argument of \\div is 0.",
+                    "{name} on {backend}: {v}"
+                );
+            }
+        }
+    }
+}

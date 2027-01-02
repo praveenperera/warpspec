@@ -248,16 +248,17 @@ fn runtime_funcset_explosion_stops_within_staging_budget() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("FuncSetCap.tla");
     let cfg = dir.path().join("FuncSetCap.cfg");
-    std::fs::write(
-        &spec,
-        "---- MODULE FuncSetCap ----\nEXTENDS Naturals\nNodes == 1..5\nVARIABLES a, b\n\
-         Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes\n\
-         Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :\n\
-                   \\/ (a' = a /\\ b' = {f[v] : v \\in a})\n\
-                   \\/ (a' = b /\\ b' = a)\n\
-         TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes\n====\n",
-    )
-    .unwrap();
+    let body = "\
+EXTENDS Naturals
+Nodes == 1..5
+VARIABLES a, b
+Init == a \\in SUBSET Nodes /\\ b \\in SUBSET Nodes
+Next == \\E f \\in {g \\in [a -> b] : \\A v \\in a : g[v] \\in b} :
+          \\/ (a' = a /\\ b' = {f[v] : v \\in a})
+          \\/ (a' = b /\\ b' = a)
+TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes
+";
+    std::fs::write(&spec, format!("---- MODULE FuncSetCap ----\n{body}====\n")).unwrap();
     std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").unwrap();
 
     for backend in ["interp", harness::AUTO_COLD, "jit"] {
