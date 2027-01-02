@@ -854,10 +854,13 @@ impl Machine<'_> {
     /// The doubt over a message that prints `formatted`. An error printing one is raised in place
     /// of the message's, through the source of whichever value inside it failed
     fn prints(&self, formatted: &[&Value]) -> Option<Doubt> {
-        let known = formatted
-            .iter()
-            .all(|v| formats_without_source(v) || tlc_prints(v, self.budget()));
+        let known = formatted.iter().all(|v| self.prints_without_error(v));
         (!known).then_some(Doubt::Message)
+    }
+
+    /// Whether TLC is known to print `v` with no error, which could leave through any part of it
+    fn prints_without_error(&self, v: &Value) -> bool {
+        formats_without_source(v) || tlc_prints(v, self.budget())
     }
 
     /// The error `reason` TLC raises in place of an exception it caught where it is, outside
@@ -1038,6 +1041,8 @@ impl Machine<'_> {
             Value::Fun(kv, _) => {
                 kv.iter().all(|(k, _)| is_scalar(k)) || v.graph(self.budget()).is_ok()
             }
+            // converting it evaluates its entries
+            Value::LazyFun(_) => false,
             _ => true,
         }
     }
@@ -1062,7 +1067,7 @@ impl Machine<'_> {
     /// that fails have a handler: a function adds none, and a tuple, record or set may. An error
     /// printing a side could leave through any part of it, so both must print without one
     pub(crate) fn equality_meets_no_source(&self, x: &Value, y: &Value) -> bool {
-        if !formats_without_source(x) || !formats_without_source(y) {
+        if !self.prints_without_error(x) || !self.prints_without_error(y) {
             return false;
         }
         let budget = self.budget();
@@ -1084,10 +1089,36 @@ impl Machine<'_> {
                 }
                 _ => self.sorts_without_source(y),
             },
-            // the set refuses a value of any other kind itself
-            Value::Set(_) => !y.is_set(),
+            // the set refuses a value of any other kind itself, and TLC sorts both sets before
+            // it compares their members in turn
+            Value::Set(xs) => {
+                !y.is_set()
+                    || self
+                        .listed_beside(y, xs.len())
+                        .is_some_and(|ys| self.refused_pair(xs.iter().zip(ys.iter())))
+            }
             _ => self.refused_part(x, y),
         }
+    }
+
+    /// The `len` members of the set `y` in TLC's order, none where it holds another number of
+    /// them, or listing them could fail or evaluate a predicate
+    fn listed_beside(&self, y: &Value, len: usize) -> Option<crate::value::Items<Value>> {
+        let budget = self.budget();
+        match y {
+            Value::Set(_) => {}
+            Value::Lazy(l) => match &**l {
+                Lazy::Interval(..)
+                | Lazy::Subset(Value::Set(_))
+                | Lazy::Unreduced(_, _, Origin::Enum) => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+        if crate::value::tlc_size(y, budget).ok()? != len as u64 {
+            return None;
+        }
+        y.members(budget).ok()
     }
 
     /// [`Self::equality_meets_no_source`] where the first of `pairs` TLC cannot compare fails
@@ -1178,7 +1209,8 @@ impl Machine<'_> {
         let keys = || pairs.iter().map(|(key, _)| key).chain(&scalar);
         // a longer domain is searched by comparing, whose order decides which key refuses `k`
         let in_turn = pairs.len() < LINEAR_SEARCH_THRESHOLD || keys().all(is_scalar);
-        let prints = formats_without_source(k) && keys().all(formats_without_source);
+        let prints =
+            self.prints_without_error(k) && keys().all(|key| self.prints_without_error(key));
         if f.unbuilt() || self.lazy.built_early.get() || !prints {
             self.raised_on(ValueSource::Unknown, &[], fault);
             return;
@@ -1260,7 +1292,9 @@ impl Machine<'_> {
         key_source: impl Fn(&Value) -> ValueSource,
         fault: &Fault,
     ) -> bool {
-        if self.calls.failure.borrow().is_some() || !keys.iter().all(formats_without_source) {
+        if self.calls.failure.borrow().is_some()
+            || !keys.iter().all(|k| self.prints_without_error(k))
+        {
             return false;
         }
         let mut at = v.clone();

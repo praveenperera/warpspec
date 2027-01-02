@@ -801,8 +801,10 @@ impl<'p> Machine<'p> {
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
                 self.receiver(a, x, env, cx)
             }
-            _ if self.own_source(a, x, env, cx) == ValueSource::Parts
-                && self.equality_meets_no_source(x, y) =>
+            _ if matches!(
+                self.own_source(a, x, env, cx),
+                ValueSource::Parts | ValueSource::Unsourced
+            ) && self.equality_meets_no_source(x, y) =>
             {
                 ValueSource::Unsourced
             }

@@ -6,7 +6,7 @@ use warpspec_tlc_value::stdlib::{self, ModelUpdate};
 use warpspec_tlc_value::{contains_failed_filter, tlc_enumerable};
 
 use super::unlisted;
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::{Ctx, Elements, Env, Machine, Members};
 use crate::value::{
@@ -138,6 +138,56 @@ impl<'p> Machine<'p> {
         } else if !is_reducible(&a) && is_empty_reducible(&b) {
             self.adopt(&a);
         }
+        let operands = self.in_diagnostic().then(|| (a.clone(), b.clone()));
+        self.list_union(a, b).inspect_err(|f| {
+            if let Some((a, b)) = &operands
+                && let Some(source) = self.cup_source(args, [a, b], env, cx)
+            {
+                self.raised_on(source, &[a, b], f);
+            }
+        })
+    }
+
+    /// The source an error adding the members of one operand of `\cup` to the other leaves
+    /// through, where no member of either holds it. TLC asks the first operand it can reduce
+    /// whether it holds each member of the other
+    fn cup_source(
+        &self,
+        args: &'p [Expr],
+        [a, b]: [&Value; 2],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> Option<ValueSource> {
+        let (receiver, asked, added) = match is_reducible(a) {
+            true => (&args[0], a, b),
+            false => (&args[1], b, a),
+        };
+        self.search_meets_no_source(added, asked)
+            .then(|| self.receiver(receiver, asked, env, cx).itself())
+    }
+
+    /// Whether an error searching `set` for each of `members` leaves through no member of
+    /// either. An interval refuses a value of another kind itself, and a sorted set is searched
+    /// by comparing what is sought with its members, which a scalar refuses itself
+    fn search_meets_no_source(&self, members: &Value, set: &Value) -> bool {
+        let listed = match members {
+            Value::Set(_) => true,
+            Value::Lazy(l) => matches!(**l, Lazy::Interval(..)),
+            _ => false,
+        };
+        let scalars = || match members {
+            Value::Set(xs) => xs.iter().all(|x| is_scalar(x) && !self.adopted(x)),
+            _ => true,
+        };
+        listed
+            && match set {
+                Value::Set(_) => scalars(),
+                Value::Lazy(l) => matches!(**l, Lazy::Interval(..)),
+                _ => false,
+            }
+    }
+
+    fn list_union(&self, a: Value, b: Value) -> R<Value> {
         let budget = self.budget();
         // the standard implementation owns lazy dispatch and the written order of set
         // literals. For two reducible operands, keep intervals unlisted until both size
@@ -338,6 +388,12 @@ impl<'p> Machine<'p> {
             // first member, each itself
             _ if !a.is_set() => ValueSource::Unsourced,
             _ if !b.is_set() => self.between(sa.itself(), sb.itself()),
+            // only the two sets have a handler around the search
+            (_, ValueSource::Unsourced | ValueSource::Parts)
+                if self.search_meets_no_source(a, b) =>
+            {
+                sb.itself()
+            }
             (true, ValueSource::Unsourced) => sb,
             _ => self.between(sa, sb),
         };
