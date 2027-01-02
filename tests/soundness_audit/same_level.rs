@@ -1,20 +1,19 @@
 //! An overflow beside a violation: a successor that left the encoding in the level where an
-//! invariant failed may fail an invariant TLC checks first. When no wider layout holds that
-//! successor, the check once reported the narrow run's invariant and trace, which need not
-//! be TLC's; it now stops on the overflow, whatever kept the check from widening, and the
-//! default backend hands that overflow to tier 0, which reaches TLC's violation. An error
+//! invariant failed may fail an invariant TLC checks first. The check once reported the narrow
+//! run's invariant and trace, which need not be TLC's; it now searches a layout that holds the
+//! successor and reports TLC's, and where it may not widen it stops on the overflow, which the
+//! default backend hands to tier 0. An error
 //! TLC raises beside the violation, such as a false Assert, fails in every layout, so it is
 //! settled by the first of the two TLC meets rather than widened for
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Decline, assert_declined};
 use crate::harness::{AUTO_COLD, json, run, tier0};
 use crate::support::{BACKENDS, arg, write_spec};
 
-/// Grow appends a 102nd 10-bit element, 1,027 bits past the 16-word carrier, and breaks A;
-/// Mark fits and breaks B. TLC reports A with Grow's trace (exit 12), which no layout lets
-/// warpspec reach
+/// Grow appends a 102nd 10-bit element, 1,027 bits past the 16 words a sequence held once, and
+/// breaks A; Mark fits and breaks B. TLC 2026.11.28 reports A with Grow's trace (exit 12), at 2
+/// states generated, 1 distinct and depth 1
 const SPEC: &str = "---- MODULE UnresolvedLevel ----
 EXTENDS Naturals, Sequences
 VARIABLES s, pc
@@ -33,7 +32,7 @@ const CFG: &str =
     "INIT Init\nNEXT Next\nINVARIANTS TypeOK A B\nCONSTRAINT Bound\nCHECK_DEADLOCK FALSE\n";
 
 #[test]
-fn an_overflow_no_layout_holds_beside_a_violation_stops_the_check() {
+fn an_overflow_beside_a_violation_widens_to_tlcs_or_stops_the_check() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, cfg) = write_spec(dir.path(), "UnresolvedLevel", SPEC, CFG);
     let spill = dir.path().join("spill");
@@ -86,14 +85,21 @@ fn an_overflow_no_layout_holds_beside_a_violation_stops_the_check() {
                     assert!(v[part].is_null(), "{at}: {part}: {v}");
                 }
             } else {
-                assert_declined(
-                    &at,
-                    out.status.code(),
-                    &v,
-                    Decline::Generation(
-                        "unsupported feature: a function over more than 64 values of one kind",
-                    ),
-                );
+                assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "A", "{at}: {v}");
+                let counted = match &v["stats"] {
+                    Value::Null => &v["compiled_bfs"],
+                    stats => stats,
+                };
+                for (count, tlcs) in [("generated", 2), ("distinct", 1), ("depth", 1)] {
+                    assert_eq!(counted[count], tlcs, "{at}: {count}: {v}");
+                }
+                let trace = v["trace"].as_array().expect("a trace");
+                let lengths: Vec<_> = (trace.iter())
+                    .map(|state| state["vars"]["s"].as_array().expect("s").len())
+                    .collect();
+                assert_eq!(lengths, [101, 102], "{at}: {v}");
+                assert_eq!(trace[1]["action"], "Grow", "{at}: {v}");
             }
         }
     }
