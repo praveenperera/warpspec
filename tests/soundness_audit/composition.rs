@@ -713,3 +713,100 @@ PostCondition == TLCSet(42, TLCGet("generated")) /\ TLCGet(0) = 63
         }
     }
 }
+
+/// A first action that takes one path for each member of a set only the state tells, and a right
+/// action that quantifies over one or applies a function there, give TLC 2026.12.01's answers
+/// with `-Dtlc2.tool.impl.Tool.cdot=true`
+#[test]
+fn a_composition_loops_over_sets_of_the_state() {
+    struct Loop {
+        defs: &'static str,
+        next: &'static str,
+        /// (generated, distinct, queue, depth), none where the first action raises
+        totals: Option<(u64, u64, u64, u64)>,
+        prints: Vec<String>,
+    }
+    let quiet = |defs, next, totals| Loop {
+        defs,
+        next,
+        totals: Some(totals),
+        prints: vec![],
+    };
+    let members = |x: u64, last: u64, level: u64| {
+        (0..=last).map(move |n| format!("<<\"b\", {x}, {n}, {level}>>"))
+    };
+    let cases = [
+        quiet(
+            "",
+            r"(\E m \in s : x < 3 /\ x' = x + m /\ s' = s \ {m}) \cdot (x' = x /\ s' = s \cup {1})",
+            (15, 7, 0, 4),
+        ),
+        quiet(
+            "",
+            r"x < 3 /\ ((x' = x + 1 /\ s' = s) \cdot (\A m \in s : m < 9 /\ x' = x /\ s' = s))",
+            (7, 4, 0, 4),
+        ),
+        quiet(
+            r"F == [i \in 0..5 |-> i < 4]",
+            r"x < 3 /\ ((x' = x + 1 /\ s' = s) \cdot (F[x] /\ x' = x /\ s' = s))",
+            (7, 4, 0, 4),
+        ),
+        // the second member divides by zero once the first built its state
+        Loop {
+            defs: "",
+            next: r"(\E m \in s : x' = x + 4 \div (2 - m) /\ s' = s) \cdot (x' = x /\ s' = s)",
+            totals: None,
+            prints: vec![],
+        },
+        Loop {
+            defs: "",
+            next: r#"x < 3 /\ ((\E m \in s : PrintT(<<"a", m>>) /\ x' = x + m /\ s' = s)
+                       \cdot (PrintT(<<"b", x>>) /\ x' = x /\ s' = s))"#,
+            totals: Some((13, 5, 0, 3)),
+            prints: (0..3)
+                .flat_map(|x| {
+                    let a = [1, 2].map(|m| format!("<<\"a\", {m}>>"));
+                    a.into_iter()
+                        .chain([1, 2].map(|m| format!("<<\"b\", {}>>", x + m)))
+                })
+                .collect(),
+        },
+        Loop {
+            defs: "",
+            next: r#"x < 3 /\ ((\E m \in s : x' = x + m /\ s' = s \cup {x})
+                       \cdot (\E n \in s : PrintT(<<"b", x, n, TLCGet("level")>>)
+                                            /\ n > 1 /\ x' = x /\ s' = s))"#,
+            totals: Some((17, 5, 0, 3)),
+            prints: [
+                (1, 2),
+                (2, 2),
+                (1, 3),
+                (2, 3),
+                (3, 3),
+                (2, 3),
+                (3, 3),
+                (4, 3),
+            ]
+            .into_iter()
+            .flat_map(|(x, level)| members(x, 2, level))
+            .collect(),
+        },
+    ];
+    for case in cases {
+        let (defs, next) = (case.defs, case.next);
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLES x, s\n{defs}\n\
+             Init == x = 0 /\\ s = {{1, 2}}\nNext == {next}\n====\n"
+        );
+        for backend in EVERY_BACKEND {
+            let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+            for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                let at = format!("{next} {mode}: {v}");
+                let exit = if case.totals.is_some() { 0 } else { 255 };
+                assert_eq!(code, Some(exit), "{at}");
+                assert_eq!(stopped(&v), case.totals.unwrap_or((1, 1, 0, 1)), "{at}");
+                assert_eq!(v["prints"], json!(case.prints), "{at}");
+            }
+        }
+    }
+}
