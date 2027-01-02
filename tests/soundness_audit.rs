@@ -22,6 +22,9 @@ mod evaluation_order;
 #[path = "soundness_audit/value_order.rs"]
 mod value_order;
 
+#[path = "soundness_audit/unlike_values.rs"]
+mod unlike_values;
+
 #[path = "soundness_audit/made_strings.rs"]
 mod made_strings;
 

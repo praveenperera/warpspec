@@ -173,6 +173,20 @@ impl<'a> Answer<'a> {
 
     /// Asserts the check labeled `at`, which exited with `code` and reported `v`, gave it
     pub(crate) fn assert(&self, at: &str, code: Option<i32>, v: &Value) {
+        self.assert_counted(at, code, v, self.totals(v));
+    }
+
+    /// [`Self::assert`] of a run on `backend`. Where an error stopped a compiled search asked for
+    /// by name, `compiled_bfs` holds what it counted
+    pub(crate) fn assert_on(&self, backend: &str, at: &str, code: Option<i32>, v: &Value) {
+        let totals = match self.totals(v) {
+            Value::Null if forced(backend) => &v["compiled_bfs"],
+            totals => totals,
+        };
+        self.assert_counted(at, code, v, totals);
+    }
+
+    fn assert_counted(&self, at: &str, code: Option<i32>, v: &Value, totals: &Value) {
         assert_eq!(code, Some(self.exit), "{at}: {v}");
         assert_eq!(v["prints"], serde_json::json!(self.prints), "{at}: {v}");
         let trace: Vec<String> = v["trace"]
@@ -193,7 +207,6 @@ impl<'a> Answer<'a> {
         assert_eq!(trace, self.trace, "{at}: {v}");
         // last, so a report that fails here has every other part right
         if let Some((distinct, generated, depth)) = self.counts {
-            let totals = self.totals(v);
             let given = ["distinct", "generated", "depth"].map(|k| totals[k].as_u64());
             let want = [distinct, generated, depth].map(Some);
             assert_eq!(given, want, "distinct, generated, depth: {at}: {v}");
@@ -258,6 +271,16 @@ pub(crate) fn assert_answers(
             answer.assert(&format!("{what} on {at}"), code, &v);
         }
     }
+}
+
+/// [`assert_answers`] on the compiled searches asked for by name too, in every storage mode
+pub(crate) fn assert_every_answer(what: &str, tla: &str, cfg: &str, answer: &Answer<'_>) {
+    for backend in ["jit", "rustc"] {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            answer.assert_on(backend, &format!("{what} on {at}"), code, &v);
+        }
+    }
+    assert_answers(what, tla, cfg, &[], answer);
 }
 
 /// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want`, and the whole
