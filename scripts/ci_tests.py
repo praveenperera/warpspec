@@ -567,6 +567,7 @@ def validate():
     workflows = {p.name: p.read_text() for p in sorted((ROOT / ".github/workflows").glob("*.yml"))}
     validate_rustc(workspace_at(ROOT), workflows)
     validate_callers(workflows)
+    validate_release_paths(workflows)
     validate_kept(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
@@ -796,13 +797,31 @@ def workflow_job(workflow: str, name: str) -> str:
     return found[1] if found else ""
 
 
+def called_workflows(text: str) -> set[str]:
+    """The reusable workflows the jobs of a workflow call"""
+    return set(re.findall(r"^    uses: \./\.github/workflows/(\S+)$", text, re.M))
+
+
 def validate_callers(workflows: dict[str, str]) -> None:
     """A reusable workflow that no job calls runs nothing, whatever the documents say of it"""
-    called = {name for text in workflows.values()
-              for name in re.findall(r"^    uses: \./\.github/workflows/(\S+)$", text, re.M)}
+    called = {name for text in workflows.values() for name in called_workflows(text)}
     reusable = {name for name, text in workflows.items() if re.search(r"^  workflow_call:", text, re.M)}
     if idle := reusable - called:
         fail(f"no workflow calls {', '.join(sorted(idle))}")
+
+
+def validate_release_paths(workflows: dict[str, str]) -> None:
+    """A pull request that changes a workflow a release runs starts release.yml, where GitHub
+    refuses a call that no longer fits"""
+    reached, waiting = set(), ["release.yml"]
+    while waiting:
+        if (name := waiting.pop()) not in reached:
+            reached.add(name)
+            waiting += called_workflows(workflows[name])
+    paths = re.search(r"^  pull_request:\n(?:    .*\n)*?    paths:\n((?:      .*\n)+)", workflows["release.yml"], re.M)
+    given = set(re.findall(r"^ +- \.github/workflows/(\S+)$", paths[1], re.M)) if paths else set()
+    if missing := reached - given:
+        fail(f"a pull request must start release.yml on a change to {', '.join(sorted(missing))}")
 
 
 def validate_kept(workflows: dict[str, str]) -> None:

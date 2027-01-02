@@ -81,20 +81,36 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/workflows/soundness-audit.yml
+      - .github/workflows/kept-answers.yml
+      - .cargo/config.toml
       - .gitattributes
+      - LICENSE
+      - THIRD_PARTY_LICENSES.md
       - scripts/install.sh
       - scripts/install.ps1
       - npm/**
       - build.rs
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
+      - xtask/src/verify/kept_answers.rs
+      - xtask/src/verify/kept_answers/**
+      - xtask/src/verify/kept_tests.rs
+      - xtask/src/verify/kept_tests/**
       - xtask/src/verify/release_record.rs
       - xtask/src/verify/release_record/**
+      # the models the archives and the packaged install check
+      - skills/warpspec/examples/Lock.*
+      - specs/regress/MapBagArith.*
+      - tests/specs/Jugs.*
       - results/examples-revision.txt
       - scripts/verify_release_runs.py
       - scripts/ci_tests.py
       - Cargo.toml
       - Cargo.lock
+      - crates/*/Cargo.toml
+      - crates/host/Cargo.lock
+      - xtask/Cargo.toml
+      - xtask/Cargo.lock
   workflow_dispatch:
     inputs:
       tag:

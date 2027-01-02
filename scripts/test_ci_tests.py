@@ -1748,6 +1748,21 @@ class KeptSinceRelease(unittest.TestCase):
         self.rejected(ci.validate_callers, "no workflow calls new.yml",
                       new="on:\n  workflow_call:\njobs:\n  # uses: ./.github/workflows/new.yml\n")
 
+    def test_a_change_to_a_called_workflow_starts_the_release_checks(self):
+        ci.validate_release_paths(self.workflows)
+        for name in ("release", "soundness-audit", "kept-answers"):
+            path = f"      - .github/workflows/{name}.yml\n"
+            self.assertIn(path, self.release)
+            for other in ("", f"      # - .github/workflows/{name}.yml\n"):
+                self.rejected(ci.validate_release_paths, f"start release.yml on a change to {name}.yml\n",
+                              release=self.release.replace(path, other))
+        job = "  kept-answers:\n    uses: ./.github/workflows/fuzztla-nightly.yml\n"
+        self.rejected(ci.validate_release_paths, "on a change to fuzztla-nightly.yml\n", release=self.release + job)
+        self.rejected(ci.validate_release_paths, "on a change to fuzztla-nightly.yml\n",
+                      kept_answers=self.workflows["kept-answers.yml"] + job)
+        self.rejected(ci.validate_release_paths, "kept-answers.yml, release.yml, soundness-audit.yml\n",
+                      release=self.release.replace("    paths:\n", "    paths-ignore:\n"))
+
     def test_nightly_and_release_run_each_check(self):
         ci.validate_kept(self.workflows)
         for name in ("nightly-soundness", "release"):
