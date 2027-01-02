@@ -91,6 +91,10 @@ fn a_test_that_no_longer_runs_fails() {
     for (attribute, by) in [
         ("#[ignore = \"slow\"]", "#[ignore]"),
         ("#[cfg(windows)]", "#[cfg(windows)]"),
+        (
+            "#[cfg_attr(debug_assertions, ignore = \"slow\")]",
+            "#[cfg(not (debug_assertions))]",
+        ),
     ] {
         let found = after(
             "#[test]\n    fn an_assert",
@@ -442,4 +446,28 @@ fn an_entry_for_deleted_code_holds_only_while_the_code_is_gone() {
     let untested = entry("code_gone = [\"load\"]").unwrap();
     assert!(!untested.excuses(&change(&both_went)));
     assert!(entry("").is_err(), "an entry needs a ground");
+}
+
+#[test]
+fn a_condition_ci_meets_does_not_switch_a_test_off() {
+    let runs = |attribute: &str| {
+        let read = inventory(&format!("{attribute} #[test] fn t() {{ assert!(go()); }}"));
+        read.tests[&id("t")].runs.in_ci()
+    };
+    for on in [
+        "",
+        "#[cfg(all(any(target_os = \"linux\", windows), not(miri)))]",
+        "#[cfg(debug_assertions)]",
+        "#[cfg_attr(windows, ignore)]",
+    ] {
+        assert!(runs(on), "{on}");
+    }
+    for off in [
+        "#[ignore]",
+        "#[cfg(not(debug_assertions))]",
+        "#[cfg_attr(debug_assertions, ignore = \"slow\")]",
+        "#[cfg(windows)]",
+    ] {
+        assert!(!runs(off), "{off}");
+    }
 }

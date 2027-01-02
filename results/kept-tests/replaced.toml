@@ -1,5 +1,6 @@
-# Tests that are gone, switched off or expect less than they did, and why nothing is lost. `cargo xtask verify kept-tests check` reads every entry, and fails if a
-# protecting test is missing or does not run in CI.
+# Tests that are gone, switched off or expect less than they did, and why nothing is lost.
+# `cargo xtask verify kept-tests check` reads every entry, and fails if a protecting test is
+# missing or does not run in CI.
 #
 # [[replaced]]
 # test = "warpspec/soundness_audit::module::name"

@@ -131,6 +131,15 @@ impl Runs {
             {
                 runs.require(&meta);
             }
+            if attr.path().is_ident("cfg_attr")
+                && let Ok(parts) =
+                    attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                && let Some(when) = parts.first()
+                && parts.iter().skip(1).any(|m| m.path().is_ident("ignore"))
+            {
+                let when = when.to_token_stream();
+                runs.conditions.insert(format!("not ({when})"));
+            }
             runs.ignored |= attr.path().is_ident("ignore");
         }
         runs
@@ -159,10 +168,11 @@ impl Runs {
     }
 }
 
-/// Whether a `cfg` condition holds for a Linux x86-64 build with every feature
+/// Whether a `cfg` condition holds for the Linux x86-64 build CI tests, which has every feature and
+/// debug assertions
 fn holds_on_linux(meta: &Meta) -> bool {
     match meta {
-        Meta::Path(path) => !["windows", "kani", "debug_assertions"]
+        Meta::Path(path) => !["windows", "kani", "miri"]
             .iter()
             .any(|name| path.is_ident(name)),
         Meta::NameValue(pair) => {
@@ -221,15 +231,46 @@ impl Inventory {
                 &Scope {
                     id: TestId(format!("{}/{}", target.package, target.name)),
                     runs: Runs {
-                        conditions: target.features,
+                        conditions: target.features.clone(),
                         ignored: false,
                     },
                     in_tests: target.is_test,
                 },
             )?;
+            if target.is_test {
+                inventory.add_compile_fixtures(&target, &sources);
+            }
         }
         ensure!(!inventory.tests.is_empty(), "no target has a test");
         Ok(inventory)
+    }
+
+    /// Adds each program `trybuild` compiles for the target, which no function names
+    fn add_compile_fixtures(&mut self, target: &Target, sources: &Sources) {
+        let uses_trybuild = (sources.files.get(&target.root)).is_some_and(|file| {
+            let tokens = file.to_token_stream().to_string();
+            tokens.contains("trybuild")
+        });
+        if !uses_trybuild {
+            return;
+        }
+        let dir = target.root.with_extension("");
+        for (path, file) in &sources.files {
+            let Some(name) = path.file_stem().filter(|_| path.parent() == Some(&dir)) else {
+                continue;
+            };
+            let id = format!(
+                "{}/{}::{}",
+                target.package,
+                target.name,
+                name.to_string_lossy()
+            );
+            let entry = Entry {
+                body: Body::of(file.to_token_stream()),
+                runs: Runs::default(),
+            };
+            Self::add(&mut self.tests, TestId(id), entry);
+        }
     }
 
     /// The tests written in one test file, its submodules left out
