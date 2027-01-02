@@ -39,8 +39,8 @@ property = "Inv"
 
 [[case]]
 family = "simulation"
-spec = "specs/regress/ViewRecord.tla"
-cfg = "specs/regress/ViewRecord.cfg"
+spec = "specs/regress/InternSymSeqs.tla"
+cfg = "specs/regress/InternSymSeqs.cfg"
 flags = ["--simulate", "--num-traces", "100", "--seed", "1"]
 exit = 0
 
