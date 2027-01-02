@@ -251,19 +251,31 @@ pub(crate) trait Visit<'a> {
                 assigned.iter().flatten().for_each(|v| self.read(v));
             }
             Action::Generate(Generated::Complete { state, judge }) => {
+                self.candidate(state);
                 for (i, v) in state.iter().enumerate() {
-                    self.read(v);
-                    self.seen(Seen::State(i, v));
+                    if let Some(v) = v {
+                        self.state(i, v);
+                    }
                 }
                 self.judge(judge);
             }
         }
     }
 
+    /// A complete candidate, before its values
+    fn candidate(&mut self, _: &'a [Option<CoreVal>]) {}
+
+    fn state(&mut self, var: usize, v: &'a CoreVal) {
+        self.read(v);
+        self.seen(Seen::State(var, v));
+    }
+
     fn judge(&mut self, j: &'a Judge) {
         match j {
-            Judge::Constraint { check, .. } => self.judge(check),
-            Judge::Keep | Judge::Prune => {}
+            Judge::Constraint { check, .. } | Judge::Fingerprint(check) => self.judge(check),
+            Judge::Keep(late) | Judge::Prune(late) => {
+                late.iter().for_each(|(v, x)| self.state(v.index(), x))
+            }
             Judge::Raise(_) => self.fault(),
             Judge::Do(stmts, rest) => {
                 self.stmts(stmts);

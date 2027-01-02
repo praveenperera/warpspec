@@ -101,7 +101,7 @@
             "expansion", "budget", "initial_evaluation", "integer_width", "state_arithmetic", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
             "unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin", "coupled_symmetry"]
         },
-        "stage": { "enum": [null, "next", "constraint", "action_constraint", "invariant", "property"] },
+        "stage": { "enum": [null, "next", "constraint", "action_constraint", "fingerprint", "invariant", "property"] },
         "state": {
           "type": ["object", "null"],
           "description": "The generated or cached packed layout, retained after fallback. Null when no layout was produced.",

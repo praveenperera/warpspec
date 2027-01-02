@@ -17,7 +17,7 @@ use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::entries::Evaluated;
 use super::value::Demand;
-use super::{Mode, Raising, Spec, St};
+use super::{Mode, Raising, SlotValue, Spec, St};
 
 /// Unique deterministic identifier of a lexical frame within one [`super::Spec`] run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -390,7 +390,7 @@ pub(super) enum PrimedDeps {
     /// `Some(flag)` iff an unassigned slot was consulted so `Spec::changing` governed the
     /// fault cause
     Slots {
-        slots: Vec<(usize, Option<CoreVal>)>,
+        slots: Vec<(usize, Option<SlotValue>)>,
         changing: Option<bool>,
     },
 }
@@ -408,7 +408,7 @@ impl PrimedDeps {
                         st.primed
                             .get(*idx)
                             .and_then(Option::as_ref)
-                            .map(|a| &a.value)
+                            .map(|a| &a.held)
                             == val.as_ref()
                     })
             }
@@ -488,7 +488,7 @@ impl PrimedReads {
                     st.primed
                         .get(idx)
                         .and_then(Option::as_ref)
-                        .map(|a| a.value.clone()),
+                        .map(|a| a.held.clone()),
                 )
             })
             .collect();
@@ -652,21 +652,21 @@ mod tests {
 
         let st_assigned_and_missing = St::new(
             Mode::Next,
-            vec![Some(Binding::Stored.bind(one.clone())), None],
+            vec![Some(Binding::default().bind(one.clone())), None],
         );
         let st_primed_mode = St::new(
             Mode::Primed,
-            vec![Some(Binding::Stored.bind(one.clone())), None],
+            vec![Some(Binding::default().bind(one.clone())), None],
         );
         let st_slot0_changed = St::new(
             Mode::Next,
-            vec![Some(Binding::Stored.bind(two.clone())), None],
+            vec![Some(Binding::default().bind(two.clone())), None],
         );
         let st_slot1_assigned = St::new(
             Mode::Next,
             vec![
-                Some(Binding::Stored.bind(one.clone())),
-                Some(Binding::Stored.bind(two)),
+                Some(Binding::default().bind(one.clone())),
+                Some(Binding::default().bind(two)),
             ],
         );
 
@@ -681,7 +681,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 before: None,
                 primed: PrimedDeps::Slots {
-                    slots: vec![(0, Some(one)), (1, None)],
+                    slots: vec![(0, Some(one.into())), (1, None)],
                     changing: Some(false),
                 },
             },
@@ -758,7 +758,7 @@ mod tests {
         let one = CoreVal::Static(tree.int(1));
         let st = St::new(
             Mode::Next,
-            vec![Some(Binding::Stored.bind(one.clone())), None],
+            vec![Some(Binding::default().bind(one.clone())), None],
         );
 
         // empty reads become PrimedDeps::None
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(
             deps_assigned,
             PrimedDeps::Slots {
-                slots: vec![(0, Some(one.clone()))],
+                slots: vec![(0, Some(one.clone().into()))],
                 changing: None,
             }
         );
@@ -800,7 +800,7 @@ mod tests {
         assert_eq!(
             deps_outer,
             PrimedDeps::Slots {
-                slots: vec![(0, Some(one)), (1, None)],
+                slots: vec![(0, Some(one.into())), (1, None)],
                 changing: Some(false),
             }
         );
@@ -819,13 +819,13 @@ mod tests {
         let st_initial = St::new(Mode::Next, vec![None, None]);
         let st_v0_set = St::new(
             Mode::Next,
-            vec![Some(Binding::Stored.bind(one.clone())), None],
+            vec![Some(Binding::default().bind(one.clone())), None],
         );
         let st_both_set = St::new(
             Mode::Next,
             vec![
-                Some(Binding::Stored.bind(one.clone())),
-                Some(Binding::Stored.bind(two.clone())),
+                Some(Binding::default().bind(one.clone())),
+                Some(Binding::default().bind(two.clone())),
             ],
         );
 
@@ -981,7 +981,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 before: None,
                 primed: PrimedDeps::Slots {
-                    slots: vec![(0, Some(one))],
+                    slots: vec![(0, Some(one.into()))],
                     changing: None,
                 },
             },

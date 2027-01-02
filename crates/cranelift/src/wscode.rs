@@ -49,7 +49,9 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 16 optionally stores compiled trace walks alongside a verdict model image
 /// 17 reloads the sink length after a full chunk is forwarded
 /// 18 states check coverage once and drops the context parameter of entry points
-pub const FORMAT: u32 = 18;
+/// 21 flags a build that failed at its successor's fingerprint and lists the variables a
+/// candidate may leave unbuilt
+pub const FORMAT: u32 = 21;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

@@ -5,7 +5,7 @@
 #[path = "support/pipeline_fixtures.rs"]
 pub mod fixtures;
 
-use warpspec_abi::{FaultKind, NO_SITE, TrapReason};
+use warpspec_abi::{FaultKind, INV_OVERFLOW, NO_SITE, TrapReason};
 use warpspec_interp::Verdict;
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
@@ -167,7 +167,6 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
     let stats = report.stats;
     assert_eq!((stats.generated, stats.distinct, stats.depth), (4, 2, 2));
 
-    // The search must hand off rather than force TLC's lazy intersection.
     let it = Interp::new(&m).expect("interpreter");
     let mut cap = Capture {
         generated: 0,
@@ -184,11 +183,12 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
         .expect("successors from x = 0")
         .bits()
         .expect("u32");
-    assert!(cap.overflowed);
-    assert_eq!(n, 0);
-    assert_eq!(cap.generated, 0);
-    assert!(cap.kept.is_empty());
+    assert!(!cap.overflowed);
+    assert_eq!(n, 3);
+    assert_eq!(cap.generated, 3);
+    assert_eq!(cap.kept, [2]);
 
+    cap.kept.clear();
     let n = it
         .call(
             TraceWalk::Ordered.name(),
@@ -199,15 +199,11 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
         .bits()
         .expect("u32");
     assert_eq!(n, 3);
-    let mixed_kinds = Outcome::Failed {
-        fault: FaultKind::Trap(TrapReason::MixedKinds).to_code(),
-        site: NO_SITE,
-    };
     assert_eq!(
         cap.builds,
         [
-            (0, 1, mixed_kinds),
-            (1, 1, mixed_kinds),
+            (0, 1, Outcome::Pruned),
+            (1, 1, Outcome::Pruned),
             (2, 1, Outcome::Kept)
         ]
     );

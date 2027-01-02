@@ -4,6 +4,7 @@ use crate::pipeline::DeclineRule;
 use std::collections::HashMap;
 
 use env::Env;
+use warpspec_abi::FaultStage;
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
 use warpspec_value::canon::Node;
@@ -319,11 +320,12 @@ impl<'a> Spec<'a> {
         };
         self.phase = EffectPhase::State;
         let st = St::new(Mode::View, vec![None; self.vars()]);
-        let block = self
-            .raising(Raising::Fingerprint, |s| {
-                s.block(|s| s.view_key(e, &None, &st))
-            })
-            .map_err(refused)?;
+        let before = std::mem::replace(&mut self.stage, FaultStage::Fingerprint);
+        let block = self.raising(Raising::Fingerprint, |s| {
+            s.block(|s| s.view_key(e, &None, &st))
+        });
+        self.stage = before;
+        let block = block.map_err(refused)?;
         if super::super::core_ir::block_needs_runtime(&block) {
             return Err(DeclineReason::UnsupportedEffect {
                 op: None,

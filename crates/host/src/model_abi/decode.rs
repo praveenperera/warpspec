@@ -16,7 +16,7 @@ use crate::HostStop;
 use crate::compiled::{
     Fairness, InitOrder, LivenessCheck, LivenessFacts, Model, ModelFacts, PrunedFacts, RecoveryFacts, Solution, TableauNode, intern,
 };
-use crate::generated::{FAULT_KIND, FAULT_MODULE, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, InitStop, ModelCode};
+use crate::generated::{FAULT_ACTION_CONSTRAINT, FAULT_CONSTRAINT, FAULT_KIND, FAULT_MODULE, FAULT_UNDEFINED, FAULT_UNKNOWN, InitStop, ModelCode};
 use warpspec_abi::{ABI_VERSION, ENTRY_SYMBOL, MAX_WORDS, NO_SLOT};
 
 /// A version of the ABI this runner reads: each one from the first to [`Version::LAST_OLD`],
@@ -42,6 +42,8 @@ impl From<VersionRefusal> for HostStop {
 
 impl Version {
     pub(super) const LAST_OLD: u32 = 17;
+    /// The stages a `FAULT_*` code could flag through [`Self::LAST_OLD`]
+    const OLD_STAGES: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
     pub(super) const CURRENT: Self = Self(ABI_VERSION);
 
     pub(super) fn parse(found: u32) -> std::result::Result<Self, VersionRefusal> {
@@ -98,11 +100,17 @@ impl Version {
     fn fault_bits(self) -> u32 {
         match self.0 {
             ..14 => FAULT_KIND,
-            14 => FAULT_KIND | FAULT_PRUNING,
-            15 => FAULT_KIND | FAULT_PRUNING | FAULT_MODULE,
-            16..=Self::LAST_OLD => FAULT_KIND | FAULT_PRUNING | FAULT_MODULE | FAULT_UNDEFINED | FAULT_UNKNOWN,
+            14 => FAULT_KIND | Self::OLD_STAGES,
+            15 => FAULT_KIND | Self::OLD_STAGES | FAULT_MODULE,
+            16..=Self::LAST_OLD => FAULT_KIND | Self::OLD_STAGES | FAULT_MODULE | FAULT_UNDEFINED | FAULT_UNKNOWN,
             _ => u32::MAX,
         }
+    }
+
+    /// Whether a failed VIEW has the generated site and no stage. Before version 14 a failed
+    /// constraint looks the same
+    fn names_view_by_site(self) -> bool {
+        matches!(self.0, 14..=Self::LAST_OLD)
     }
 
     fn traces_copies(self) -> bool {
@@ -255,6 +263,7 @@ pub(super) unsafe fn model(table: *const ModelVTable, lib: Option<libloading::Li
         live,
         faults: Faults {
             bits: version.fault_bits(),
+            names_view_by_site: version.names_view_by_site(),
             slot: vt.overflow_slot,
             code: vt.overflow_fault,
             site: vt.overflow_site,

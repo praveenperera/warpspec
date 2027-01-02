@@ -328,7 +328,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The built-in `b` of `vals`, the values of `args`
-    fn builtin_of(
+    pub(super) fn builtin_of(
         &mut self,
         b: BuiltinId,
         args: &'a [Expr],

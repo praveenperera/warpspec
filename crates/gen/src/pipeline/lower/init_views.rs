@@ -253,7 +253,9 @@ pub(in crate::pipeline) fn initial_evidence(
     init: &init::InitStates,
     input: &CompilerInput<'_>,
 ) -> LR<()> {
-    use warpspec_abi::wire::claim::{Check, Fault, UnkeyedInit};
+    use warpspec_abi::wire::claim::{
+        Check, Fault, InitGeneration, InitGenerationStage, UnkeyedInit,
+    };
     use warpspec_lir::ir::InitStop;
 
     let gpu = input.request.target().is_gpu();
@@ -294,16 +296,27 @@ pub(in crate::pipeline) fn initial_evidence(
                         ))
                         .into());
                 };
-                let candidate = matches!(f.stage, init::InitStage::Constraint { .. });
-                if u64::from(f.after) + u64::from(candidate) != init.generated {
+                let counted = match f.stage {
+                    init::InitStage::Init => 0,
+                    init::InitStage::Constraint { .. } | init::InitStage::Fingerprint => 1,
+                };
+                if u64::from(f.after) + counted != init.generated {
                     return bug("an Init fault out of order");
                 }
                 let message = format!("Evaluating Init failed: {}", f.label)
                     .try_into()
                     .expect("nonempty diagnostic");
+                let generation = |stage| InitGeneration {
+                    fault: Fault { site: 0, raised },
+                    stage,
+                };
                 Some(match &f.stage {
                     init::InitStage::Init => InitStop::Generation {
-                        fault: Fault { site: 0, raised },
+                        fault: generation(InitGenerationStage::Init),
+                        message,
+                    },
+                    init::InitStage::Fingerprint => InitStop::Generation {
+                        fault: generation(InitGenerationStage::Fingerprint),
                         message,
                     },
                     init::InitStage::Constraint { index, state } => {

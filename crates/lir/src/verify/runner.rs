@@ -77,7 +77,7 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         ));
     }
     if let Some(crate::ir::InitStop::Generation { fault, .. }) = &m.meta.init_stop
-        && (fault.site != 0 || fault.raised == warpspec_abi::RaisedKind::Unknown)
+        && (fault.fault.site != 0 || fault.fault.raised == warpspec_abi::RaisedKind::Unknown)
     {
         return Err(err("invalid Init generation fault".into()));
     }
@@ -242,8 +242,10 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
                     &Ty::Unit,
                 )?;
             }
-            // rebuilding a pruned successor in a runtime model would repeat its effects
-            Some(Err(why)) if m.meta.runtime && !why.is_empty() => {}
+            // rebuilding a pruned successor in a runtime model would repeat its effects, and a
+            // slot left unbuilt has no value to decode
+            Some(Err(why)) if (m.meta.runtime || !m.meta.unbuilt.is_empty()) && !why.is_empty() => {
+            }
             Some(Err(_)) | None => return Err(err("missing pruned decoder".into())),
         }
     } else if m.pruned_trace.is_some() {

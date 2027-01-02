@@ -449,7 +449,9 @@ pub(super) fn leaves_initial_open(kind: FallbackKind) -> bool {
                     | Some(TrapStage::Constraint | TrapStage::Invariant | TrapStage::Property) => {
                         true
                     }
-                    Some(TrapStage::Next | TrapStage::ActionConstraint) => false,
+                    Some(
+                        TrapStage::Next | TrapStage::ActionConstraint | TrapStage::Fingerprint,
+                    ) => false,
                 }
         }
         FallbackKind::Unsupported | FallbackKind::Unsettled => true,

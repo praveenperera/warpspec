@@ -201,7 +201,7 @@ pub trait Spec: 'static {
     fn next_overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> NextOverflow {
         match Self::overflow_action(s, checks) {
             None => NextOverflow::None,
-            Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning() => NextOverflow::Unknown,
+            Some(OverflowAction::Slot { slot, stage, .. }) if stage.on_successor() => NextOverflow::Unknown { slot },
             Some(a) => NextOverflow::Action(a),
         }
     }

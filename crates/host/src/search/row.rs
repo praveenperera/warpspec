@@ -10,7 +10,7 @@ use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
     Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Visit,
 };
-use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classify_site};
+use warpspec_abi::{FaultKind, FaultStage, RaisedKind, SiteRef, TrapClass, TrapReason, classify_site};
 
 use super::Discoveries;
 use super::lineage::Lineage;
@@ -139,7 +139,7 @@ impl From<TrapStage> for EncodingOrigin {
     fn from(stage: TrapStage) -> Self {
         match stage {
             TrapStage::Property => Self::Property,
-            TrapStage::Next | TrapStage::Constraint | TrapStage::ActionConstraint | TrapStage::Invariant => Self::Next,
+            TrapStage::Next | TrapStage::Constraint | TrapStage::ActionConstraint | TrapStage::Fingerprint | TrapStage::Invariant => Self::Next,
         }
     }
 }
@@ -297,17 +297,11 @@ pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> Row
 }
 
 fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
-    let constraint = ConstraintKind::of(kind.stage());
     let classified = classify_site(site);
     match (kind.raised(), classified) {
         (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
         (None, SiteRef::Table(_) | SiteRef::None) => {
-            let stage = match kind.stage() {
-                warpspec_abi::FaultStage::Next => TrapStage::Next,
-                warpspec_abi::FaultStage::Constraint => TrapStage::Constraint,
-                warpspec_abi::FaultStage::ActionConstraint => TrapStage::ActionConstraint,
-            };
-            RowStop::trap(site, stage, kind.trap_reason())
+            RowStop::trap(site, kind.stage().into(), kind.trap_reason())
         }
         (None, SiteRef::EvalError | SiteRef::Composed | SiteRef::Generated | SiteRef::Fork | SiteRef::Truncated) => {
             RowStop::Damaged("invalid encoding limit site")
@@ -316,16 +310,22 @@ fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
         (Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)), site_ref) => {
             match site_ref {
                 SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => {}
-                SiteRef::Generated if constraint.is_some() => {}
+                SiteRef::Generated if kind.on_successor() => {}
                 SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated => {
                     return RowStop::Damaged("invalid raised fault site");
                 }
                 SiteRef::Incomplete => unreachable!("unassigned successor"),
             }
             let fault = ClaimFault { site, raised };
-            RowStop::Fault(match constraint {
-                Some(constraint) => ExpansionFault::Constraint { occurrence, constraint, fault },
-                None => ExpansionFault::Next { occurrence, fault },
+            RowStop::Fault(match kind.stage() {
+                FaultStage::Next => ExpansionFault::Next { occurrence, fault },
+                FaultStage::Constraint => {
+                    ExpansionFault::Constraint { occurrence, constraint: ConstraintKind::State, fault }
+                }
+                FaultStage::ActionConstraint => {
+                    ExpansionFault::Constraint { occurrence, constraint: ConstraintKind::Action, fault }
+                }
+                FaultStage::Fingerprint => ExpansionFault::Fingerprint { occurrence, fault },
             })
         }
     }
@@ -622,7 +622,8 @@ impl<P: Spec> Expansion<'_, P> {
         let Some(kind) = FaultKind::from_code(fault) else {
             return RowStop::Damaged("unknown build fault");
         };
-        if P::meta().view && site == warpspec_abi::GENERATED_SITE && !kind.is_pruning()
+        // a state under a VIEW has its words, where one of values TLC leaves unbuilt has none
+        if P::meta().view && kind.stage() == FaultStage::Fingerprint
             && let Some(raised) = kind.raised().filter(|r| *r != RaisedKind::Unknown)
         {
             let (ending, failure) = ExpansionFault::view(
@@ -632,7 +633,7 @@ impl<P: Spec> Expansion<'_, P> {
             return RowStop::Fault(failure);
         }
         let stop = build_stop(kind, site, at);
-        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. })) {
+        if self.rows.max_set_size.is_some() && matches!(&stop, RowStop::Fault(failure) if failure.counts_unlisted()) {
             return RowStop::Refusal("incomplete depth-first action vector");
         }
         stop

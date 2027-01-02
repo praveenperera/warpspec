@@ -22,6 +22,11 @@ const UNBUILT: Decline = Decline::Identity(
 );
 const SHARED: Decline =
     Decline::Identity("walking a constant definition whose set may repeat members");
+/// A repeating set TLC shares between its uses, which the first use may have built in place
+const USED: Decline =
+    Decline::Identity("walking an assigned set that may repeat members after another use of it");
+const USED_ARGUMENT: Decline =
+    Decline::Identity("walking an argument whose set may repeat members after another use of it");
 const RUNTIME: Decline = Decline::Runner("unsupported builtin in compiled model");
 
 const SHARED_S: Decline = Decline::Runner(
@@ -741,14 +746,7 @@ fn a_wrapped_unbuilt_union_keeps_its_repeats() {
             &spec(name, vars, &defs),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = match name {
-            "UnionIf" | "ProductUnion" | "DeepUnion" | "UnknownPrimed" | "VariableDirect" => {
-                Some(Decline::SetOrder)
-            }
-            "UnknownInit" => Some(LAZY_UNION),
-            _ => None,
-        };
-        verify(&tla, &cfg, why, Answer::passed(want));
+        verify(&tla, &cfg, None, Answer::passed(want));
     }
 }
 
@@ -911,9 +909,7 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessCompared",
             r"s' = U /\ s' # {} /\ y' \in s'",
-            Some(Decline::Generation(
-                "enumerating a lazy union after another use of the witness",
-            )),
+            Some(USED),
             Answer::passed((1, 2, 1)),
         ),
         (
@@ -1321,12 +1317,7 @@ fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::SetOrder),
-        Answer::passed((3, 4, 2)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((3, 4, 2)));
 }
 
 /// TLC holds one set object for `s'`, its alias `a' = s'` and every disjunct after the
@@ -1364,12 +1355,7 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
             &with_sets(name, vars, defs),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::SetOrder),
-            Answer::passed(tlc_counts),
-        );
+        verify(&tla, &cfg, Some(USED), Answer::passed(tlc_counts));
     }
     let name = "PlainAlias";
     let (tla, cfg) = write_spec(
@@ -1382,12 +1368,7 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::SetOrder),
-        Answer::passed((2, 3, 2)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((2, 3, 2)));
 }
 
 /// TLC evaluates an operator's argument once, so its uses share one set, which the first use
@@ -2381,10 +2362,9 @@ fn except_preserves_the_bound_sets_repeated_keys() {
 /// A state set reads as its assignment built it only where nothing TLC does to it later can
 /// change what a walk meets: `UNION` of two enumerations a state holds is built at once and
 /// so lists its members before a lazy operand, on every backend. A lazy union a state holds
-/// lists as TLC's fingerprint of the state cached it, alone or as a receiver of another
-/// union, which the compiled backends do not follow, so they refuse before searching where
-/// the default check gives TLC 2026.11.28's answer. A lazy union a written record, a set
-/// literal or a chosen member holds stays lazy too
+/// lists as TLC 2026.11.28's fingerprint of the state cached it, alone or as a receiver of
+/// another union. A lazy union a written record, a set literal or a chosen member holds stays
+/// lazy too, and every engine stops
 #[test]
 fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -2421,7 +2401,7 @@ fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
             format!("{p}Init == u = P \\cup P /\\ x = {{}}\nNext == UNCHANGED u /\\ x' \\in u"),
             no_inv,
             Ends::Passes(4, 17, 2),
-            Ends::Stops,
+            Ends::Passes(4, 17, 2),
         ),
         (
             "HeldUnionReceiver",
@@ -2432,7 +2412,7 @@ fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
             ),
             no_inv,
             Ends::Passes(4, 21, 2),
-            Ends::Stops,
+            Ends::Passes(4, 21, 2),
         ),
         // a record field holds the lazy union as written: TLC generates 33 and finds 4
         (

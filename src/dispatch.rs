@@ -646,6 +646,13 @@ impl PackedModel for ExecModel {
         }
     }
 
+    fn unbuilt(&self) -> &[u32] {
+        match self {
+            Self::Compiled(p) => p.unbuilt(),
+            Self::Cached(c) => c.unbuilt(),
+        }
+    }
+
     fn decode(
         &self,
         tree: &warpspec_value::canon::Tree,

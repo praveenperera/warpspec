@@ -149,7 +149,7 @@ pub(crate) struct Repeated<'a> {
     max_copies: u32,
     pub(crate) reads: Vec<&'a Stmt>,
     pub(crate) factors: Vec<Factor<'a>>,
-    pub(crate) state: &'a [CoreVal],
+    pub(crate) state: Vec<&'a CoreVal>,
 }
 
 /// Only collapse a whole slot. Each filter may read its own integer and values
@@ -241,11 +241,12 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
     }
     let Action::Generate(Generated::Complete {
         state,
-        judge: Judge::Keep,
+        judge: Judge::Keep(_),
     }) = body
     else {
         return None;
     };
+    let state: Vec<&CoreVal> = state.iter().map(Option::as_ref).collect::<Option<_>>()?;
     state.iter().all(|v| outer(v, &local)).then_some(Repeated {
         copies,
         max_copies,

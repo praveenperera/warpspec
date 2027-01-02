@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use color_eyre::eyre::eyre;
 use warpspec_abi::FaultKind;
-use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
+use warpspec_abi::wire::claim::{ArtifactId, ConstraintKind, Encoding, Request};
 use warpspec_cranelift::{
     Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, StateBuf,
     TracedModel,
@@ -1144,7 +1144,7 @@ unsafe impl CompiledCode for JitModel {
         let found = self.walks()?.first_failure_skipping(
             s,
             Some(warpspec_abi::PRUNED_TRUNCATED),
-            warpspec_abi::FAULT_PRUNING,
+            warpspec_abi::FAULT_ON_SUCCESSOR,
         );
         Ok(found.as_ref().map_or(NextOverflow::None, |found| {
             NextOverflow::Action(failed_build(found))
@@ -1200,7 +1200,9 @@ unsafe impl CompiledCode for JitModel {
         match self.failure(s, true)? {
             Some(FirstFailure::Overflow {
                 slot, fault, it, ..
-            }) if fault.is_pruning() => self.decode_pruned_var(s, slot, &it, var, out),
+            }) if ConstraintKind::of(fault.stage()).is_some() => {
+                self.decode_pruned_var(s, slot, &it, var, out)
+            }
             Some(FirstFailure::Overflow { .. } | FirstFailure::Pruned { .. }) | None => Err(eyre!(
                 "no CONSTRAINT or ACTION_CONSTRAINT stopped the build"
             )),

@@ -50,7 +50,7 @@ use crate::pipeline::DeclineRule;
 use eval::{Evaluator, Stop};
 use visit::{Seen, Visit};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -445,9 +445,16 @@ pub enum Generated {
         assigned: Vec<Option<CoreVal>>,
         site: FaultSiteId,
     },
-    /// Every variable assigned, judged by the constraints
-    Complete { state: Vec<CoreVal>, judge: Judge },
+    /// Every variable assigned, judged by the constraints. A variable with no value here holds a
+    /// set TLC has not built, which listing may fail to
+    Complete {
+        state: Vec<Option<CoreVal>>,
+        judge: Judge,
+    },
 }
+
+/// The values of variables a candidate left unbuilt, in the variables' order
+pub type Late = Vec<(VarId, CoreVal)>;
 
 /// The constraints on a complete candidate, in order
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -457,10 +464,14 @@ pub enum Judge {
         index: usize,
         check: Box<Judge>,
     },
-    /// Every constraint holds
-    Keep,
-    /// A constraint is false: the candidate is generated and dropped
-    Prune,
+    /// Every constraint holds, and TLC fingerprints the candidate, which builds what it left
+    /// unbuilt
+    Fingerprint(Box<Judge>),
+    /// The candidate is kept, every variable it left unbuilt built since
+    Keep(Late),
+    /// A constraint is false: the candidate is generated and dropped. Only the variables a check
+    /// of the dropped candidate reads are built
+    Prune(Late),
     /// A constraint raised on the candidate, which TLC counted
     Raise(FaultSiteId),
     Do(Vec<Stmt>, Box<Judge>),
@@ -479,7 +490,8 @@ pub type InitAction = Effect<CanonValue>;
 pub(crate) enum InitEvent {
     Effect(InitAction),
     Generated {
-        values: Vec<CanonValue>,
+        /// None for a variable TLC left unbuilt
+        values: Vec<Option<CanonValue>>,
         checks: Vec<InitAction>,
         decision: InitDecision,
     },
@@ -489,7 +501,13 @@ pub(crate) enum InitEvent {
 pub(crate) enum InitDecision {
     Keep,
     Prune,
-    Raise { index: usize, site: FaultSiteId },
+    /// The constraint at `index` raised
+    Raise {
+        index: usize,
+        site: FaultSiteId,
+    },
+    /// Every constraint holds, and building a variable it left unbuilt raised
+    Unbuildable(FaultSiteId),
 }
 
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
@@ -554,24 +572,51 @@ fn init_stmts(
     }
 }
 
+fn built(
+    values: &mut [Option<CanonValue>],
+    p: &Evaluator<'_>,
+    late: &Late,
+) -> Result<(), DeclineReason> {
+    for (v, x) in late {
+        values[v.index()] = Some(known(p.value(x))?);
+    }
+    Ok(())
+}
+
 fn init_judge(
     mut judge: &Judge,
+    values: &mut [Option<CanonValue>],
     p: &mut Evaluator<'_>,
     checks: &mut Vec<InitAction>,
 ) -> Result<InitDecision, DeclineReason> {
+    enum At {
+        Constraint(usize),
+        Fingerprint,
+    }
     let mut current = None;
-    let raised = |index: Option<usize>, site| InitDecision::Raise {
-        index: index.expect("verified initial constraint has a predicate index"),
-        site,
+    let raised = |at: Option<At>, site| match at {
+        Some(At::Constraint(index)) => InitDecision::Raise { index, site },
+        Some(At::Fingerprint) => InitDecision::Unbuildable(site),
+        None => unreachable!("verified initial constraint has a predicate index"),
     };
     loop {
         judge = match judge {
             Judge::Constraint { index, check } => {
-                current = Some(*index);
+                current = Some(At::Constraint(*index));
                 check
             }
-            Judge::Keep => return Ok(InitDecision::Keep),
-            Judge::Prune => return Ok(InitDecision::Prune),
+            Judge::Fingerprint(build) => {
+                current = Some(At::Fingerprint);
+                build
+            }
+            Judge::Keep(late) => {
+                built(values, p, late)?;
+                return Ok(InitDecision::Keep);
+            }
+            Judge::Prune(late) => {
+                built(values, p, late)?;
+                return Ok(InitDecision::Prune);
+            }
             Judge::Raise(site) => return Ok(raised(current, *site)),
             Judge::Do(stmts, rest) => {
                 if let ControlFlow::Break(site) = init_stmts(stmts, p, |e| {
@@ -663,10 +708,12 @@ fn walk_init(
         }
         Action::Found => return Err(dynamic_init().into()),
         Action::Generate(Generated::Complete { state, judge }) => {
-            let values = state.iter().map(|v| known(p.value(v)));
-            let values = values.collect::<Result<_, _>>()?;
+            let values = state
+                .iter()
+                .map(|v| v.as_ref().map(|v| p.value(v)).transpose());
+            let mut values = known(values.collect::<Result<Vec<_>, _>>())?;
             let mut checks = Vec::new();
-            let decision = init_judge(judge, p, &mut checks)?;
+            let decision = init_judge(judge, &mut values, p, &mut checks)?;
             InitEvent::Generated {
                 values,
                 checks,
@@ -678,7 +725,7 @@ fn walk_init(
         event,
         InitEvent::Raise(_)
             | InitEvent::Generated {
-                decision: InitDecision::Raise { .. },
+                decision: InitDecision::Raise { .. } | InitDecision::Unbuildable(_),
                 ..
             }
     );
@@ -718,7 +765,9 @@ pub(super) fn agreed(
     let mut seen: Option<Vec<Option<CanonValue>>> = None;
     init_events(init, tree, control, |event| {
         if let InitEvent::Generated { values, .. } = event {
-            let here = vars.iter().map(|v| values.get(v.index()).cloned());
+            let here = vars
+                .iter()
+                .map(|v| values.get(v.index()).cloned().flatten());
             seen = Some(match seen.take() {
                 None => here.collect(),
                 Some(old) => (old.into_iter().zip(here))
@@ -1457,23 +1506,52 @@ pub fn each_judge_stmt<'a>(j: &'a Judge, f: &mut dyn FnMut(&'a Stmt)) {
 
 /// Whether some path of `a` prunes a candidate
 pub fn prunes(a: &Action) -> bool {
-    fn judge(j: &Judge) -> bool {
+    any_pruned(a, &|_, _| true)
+}
+
+/// Whether some path of `a` prunes a candidate that still holds a set TLC has not built
+pub fn prunes_unbuilt(a: &Action) -> bool {
+    any_pruned(a, &|state, late| {
+        late.len() < state.iter().filter(|x| x.is_none()).count()
+    })
+}
+
+/// The variables some candidate of `actions` leaves unbuilt, in order
+pub fn unbuilt<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Vec<VarId> {
+    struct Unbuilt(BTreeSet<usize>);
+    impl Visit<'_> for Unbuilt {
+        fn candidate(&mut self, state: &[Option<CoreVal>]) {
+            let unbuilt = state.iter().enumerate().filter(|(_, x)| x.is_none());
+            self.0.extend(unbuilt.map(|(i, _)| i));
+        }
+    }
+    let mut found = Unbuilt(BTreeSet::new());
+    for a in actions {
+        found.action(a);
+    }
+    found.0.into_iter().map(VarId::from_index).collect()
+}
+
+fn any_pruned(a: &Action, f: &impl Fn(&[Option<CoreVal>], &Late) -> bool) -> bool {
+    fn judge(j: &Judge, f: &impl Fn(&Late) -> bool) -> bool {
         match j {
-            Judge::Constraint { check, .. } => judge(check),
-            Judge::Prune => true,
-            Judge::Keep | Judge::Raise(_) => false,
-            Judge::Do(_, rest) => judge(rest),
-            Judge::If { then, els, .. } => judge(then) || judge(els),
+            Judge::Constraint { check, .. } => judge(check, f),
+            Judge::Prune(late) => f(late),
+            Judge::Keep(_) | Judge::Fingerprint(_) | Judge::Raise(_) => false,
+            Judge::Do(_, rest) => judge(rest, f),
+            Judge::If { then, els, .. } => judge(then, f) || judge(els, f),
         }
     }
     match a {
         Action::Disabled | Action::Raise(_) | Action::Found => false,
-        Action::Do(_, rest) => prunes(rest),
-        Action::Choose(xs) => xs.iter().any(prunes),
-        Action::If { then, els, .. } => prunes(then) || prunes(els),
-        Action::ForEach { body, .. } => prunes(body),
+        Action::Do(_, rest) => any_pruned(rest, f),
+        Action::Choose(xs) => xs.iter().any(|x| any_pruned(x, f)),
+        Action::If { then, els, .. } => any_pruned(then, f) || any_pruned(els, f),
+        Action::ForEach { body, .. } => any_pruned(body, f),
         Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => false,
-        Action::Generate(Generated::Complete { judge: j, .. }) => judge(j),
+        Action::Generate(Generated::Complete { state, judge: j }) => {
+            judge(j, &|late| f(state, late))
+        }
     }
 }
 
@@ -1602,7 +1680,7 @@ mod tests {
         });
         let one = Action::Generate(Generated::Complete {
             state: vec![],
-            judge: Judge::Keep,
+            judge: Judge::Keep(Vec::new()),
         });
         let full = Action::ForEach {
             plan: LoopPlan::Enumerate(IterPlan {

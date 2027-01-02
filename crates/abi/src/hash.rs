@@ -2,10 +2,10 @@
 //! schema tags automatically move cache and contract fingerprints without manual version bumps.
 
 use crate::fault::{
-    FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
-    FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultStage, RaisedKind,
-    TrapReason, ViolationKind,
+    FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_FINGERPRINT,
+    FAULT_KIND_MASK, FAULT_MODULE, FAULT_ON_SUCCESSOR, FAULT_OVERFLOW, FAULT_TRAP_MASK,
+    FAULT_TRAP_SHIFT, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultStage,
+    RaisedKind, TrapReason, ViolationKind,
 };
 use crate::kernel::{
     ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT,
@@ -197,7 +197,8 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_u32(FAULT_ASSERT)
 .write_u32(FAULT_CONSTRAINT)
 .write_u32(FAULT_ACTION_CONSTRAINT)
-.write_u32(FAULT_PRUNING)
+.write_u32(FAULT_FINGERPRINT)
+.write_u32(FAULT_ON_SUCCESSOR)
 .write_u32(FAULT_MODULE)
 .write_u32(FAULT_UNDEFINED)
 .write_u32(FAULT_UNKNOWN)
@@ -268,6 +269,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(FaultStage::Next.as_wire().as_bytes())
 .write_bytes(FaultStage::Constraint.as_wire().as_bytes())
 .write_bytes(FaultStage::ActionConstraint.as_wire().as_bytes())
+.write_bytes(FaultStage::Fingerprint.as_wire().as_bytes())
 .write_bytes(FaultCause::EncodingLimit.violation_kind().as_bytes())
 .write_bytes(FaultCause::EvalError.violation_kind().as_bytes())
 .write_bytes(FaultCause::AssertFalse.violation_kind().as_bytes())

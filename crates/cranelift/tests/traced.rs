@@ -14,7 +14,7 @@ use std::ops::ControlFlow;
 
 use warpspec_abi::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_MODULE,
-    FAULT_PRUNING,
+    FAULT_ON_SUCCESSOR,
 };
 use warpspec_cranelift::{FirstFailure, TracedModel};
 use warpspec_lir::interp::{Error as InterpError, Interp, Sink, Value};
@@ -104,7 +104,7 @@ fn unknown_fault_round_trips() {
 }
 
 /// Pruning faults carry FAULT_CONSTRAINT / FAULT_ACTION_CONSTRAINT and GENERATED_SITE in
-/// `first_failure`, and `first_failure_skipping(..., FAULT_PRUNING)` skips them so trace
+/// `first_failure`, and `first_failure_skipping(..., FAULT_ON_SUCCESSOR)` skips them so trace
 /// rebuild ignores pruning checks
 #[test]
 fn a_pruning_fault_names_its_check() {
@@ -118,7 +118,7 @@ fn a_pruning_fault_names_its_check() {
         (FAULT_ASSERT | FAULT_CONSTRAINT, GENERATED_SITE)
     );
     assert_eq!(
-        traced.first_failure_skipping(&[0], None, FAULT_PRUNING),
+        traced.first_failure_skipping(&[0], None, FAULT_ON_SUCCESSOR),
         None
     );
     let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[1], None) else {
@@ -132,7 +132,7 @@ fn a_pruning_fault_names_its_check() {
         )
     );
     assert_eq!(
-        traced.first_failure_skipping(&[1], None, FAULT_PRUNING),
+        traced.first_failure_skipping(&[1], None, FAULT_ON_SUCCESSOR),
         None
     );
 }
@@ -169,7 +169,7 @@ fn a_value_past_its_encoding_stops_before_pruning() {
     assert_eq!(*fault, warpspec_abi::FaultKind::EncodingLimit);
     assert_ne!(*site, GENERATED_SITE);
     assert_eq!(
-        traced.first_failure_skipping(&state, None, FAULT_PRUNING),
+        traced.first_failure_skipping(&state, None, FAULT_ON_SUCCESSOR),
         Some(found)
     );
 }
@@ -180,7 +180,7 @@ fn a_wide_fork_has_a_nonzero_next_fault() {
     let m = source::module("fork_violation");
     let traced = TracedModel::compile(&m).expect("compile");
     assert_eq!(
-        traced.first_failure_skipping(&[0], None, FAULT_PRUNING),
+        traced.first_failure_skipping(&[0], None, FAULT_ON_SUCCESSOR),
         Some(FirstFailure::Overflow {
             slot: 0,
             fault: warpspec_abi::FaultKind::EncodingLimit,
@@ -251,7 +251,7 @@ fn assert_stream(m: &VerifiedModule, x: u64, copies: u32, overflow: bool) {
 fn saturated_slot_has_a_nonzero_next_fault() {
     let traced = trace_slot(SlotResult::Saturated);
     assert_eq!(
-        traced.first_failure_skipping(&[0], None, FAULT_PRUNING),
+        traced.first_failure_skipping(&[0], None, FAULT_ON_SUCCESSOR),
         Some(FirstFailure::Overflow {
             slot: 0,
             fault: warpspec_abi::FaultKind::EncodingLimit,

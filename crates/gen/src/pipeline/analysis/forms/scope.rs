@@ -12,7 +12,7 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::Held;
 
 use super::super::recursion::RecursionPlans;
-use super::class::bound;
+use super::class::{SetClass, bound};
 use super::frozen::ConstProps;
 use super::sorts::SlotSorts;
 use super::variables::Given;
@@ -35,6 +35,8 @@ pub(crate) struct FormScope<'v> {
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
     /// every function and normalizes every enumeration it stores
     pub(super) fingerprinted: bool,
+    /// What the path gave the unprimed variables of Init or the primed ones of a step
+    pub(super) assigned: Option<(&'v dyn WitnessForms, bool)>,
     /// What the values of unprimed and of primed variables are known to be
     pub(super) plain: SlotSorts<'v>,
     pub(super) next: SlotSorts<'v>,
@@ -63,6 +65,7 @@ impl<'v> FormScope<'v> {
             slots: Slots::Stored,
             walked: None,
             fingerprinted: false,
+            assigned: None,
             plain: SlotSorts::Unknown,
             next: SlotSorts::Unknown,
             converted: false,
@@ -75,6 +78,25 @@ impl<'v> FormScope<'v> {
             converted: fingerprinted && !symmetry,
             ..self
         }
+    }
+
+    /// With what the path `assigned`, to unprimed variables where `plain` says
+    pub(crate) fn assigned(self, assigned: &'v dyn WitnessForms, plain: bool) -> Self {
+        Self {
+            assigned: Some((assigned, plain)),
+            ..self
+        }
+    }
+
+    /// How TLC holds the set the path assigned `v`, where it may repeat members
+    pub(super) fn assigned_class(self, v: VarId, primed: bool) -> Option<SetClass> {
+        let (path, plain) = self.assigned?;
+        (plain != primed).then(|| path.assigned_class(v))?
+    }
+
+    /// Whether a variable read so is a state TLC fingerprinted whole
+    pub(super) fn reads_fingerprinted(self, primed: bool) -> bool {
+        self.fingerprinted && !primed && !matches!(self.slots, Slots::Primed(_))
     }
 
     /// With the sorts of the values unprimed and primed variables are read as
@@ -115,9 +137,7 @@ impl<'v> FormScope<'v> {
     }
 
     pub(super) fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
-        if self.fingerprinted
-            && !primed
-            && !matches!(self.slots, Slots::Primed(_))
+        if self.reads_fingerprinted(primed)
             && matches!(
                 asked,
                 Asked::Built | Asked::Graph | Asked::WholeKey | Asked::Unique | Asked::FewRepeats

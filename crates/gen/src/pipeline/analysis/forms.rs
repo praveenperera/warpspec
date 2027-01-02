@@ -581,9 +581,12 @@ impl<T> VarForms<T> {
 /// Facts about one assigned value, including every set nested inside it
 pub(crate) type ValueForm = VarForms<bool>;
 
-/// The primed slots on the current ENABLED path, independent of Init and Next
+/// What the current path assigned
 pub(crate) trait WitnessForms {
+    /// How TLC holds the value an ENABLED path gave `v`, independent of Init and Next
     fn assigned_form(&self, v: VarId) -> Option<ValueForm>;
+    /// How TLC holds the set that may repeat members the path gave `v`
+    fn assigned_class(&self, v: VarId) -> Option<SetClass>;
 }
 
 impl VarForms {
@@ -1234,8 +1237,13 @@ impl<'a, 'v> Forms<'a, 'v> {
         let operands = Operands::of(op, classes);
         let class = self.class(e, frames, depth);
         let parts = || [a, b].map(|x| self.inspect(x, effects, frames, false, depth));
+        let to_test = match operands {
+            Operands::Settled => false,
+            Operands::ToTest => true,
+            Operands::Unknown => parts().iter().all(|p| self.told_by_a_run(p, effects)),
+        };
         // testing the operands evaluates them once more than computing the operation does
-        if operands == Operands::ToTest && !effects.at(e.id()).any() {
+        if to_test && !effects.at(e.id()).any() {
             return SetForm::IfSets(Box::new(IfSets {
                 lazy: LazySet::Operation(op, parts()),
                 expr: e,
@@ -1272,6 +1280,26 @@ impl<'a, 'v> Forms<'a, 'v> {
                 sourced(SetForm::Difference(a, b))
             }
         }
+    }
+
+    /// Whether a run tells how TLC holds the set of `form`: the syntax does, or the set is an
+    /// `IF` whose condition does
+    fn told_by_a_run<F: ShapeFrames<'a>>(
+        &self,
+        form: &SetForm<'a, F>,
+        effects: &EffectFacts,
+    ) -> bool {
+        let SetForm::Value {
+            expr,
+            frames,
+            class,
+        } = form
+        else {
+            return true;
+        };
+        class.reduces().is_some()
+            || unwrap_set(self.input, self.vars, effects, expr, frames)
+                .is_some_and(|(set, _)| matches!(set.kind, ExprKind::If(..)))
     }
 
     fn holders(&self) -> &Holders {

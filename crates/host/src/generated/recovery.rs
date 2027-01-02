@@ -16,9 +16,9 @@ pub enum NextOverflow {
     None,
     /// A build failed in Next itself
     Action(OverflowAction),
-    /// A pruning fault occurred and the model provides no `overflow_next` callback to check
-    /// whether a later build in Next also fails
-    Unknown,
+    /// The first failing build is the one of `slot`, which failed on the successor Next had
+    /// built. The model does not say whether a later build fails in Next
+    Unknown { slot: u32 },
 }
 
 /// Why TLC fails rebuilding the counterexample trace's last step
@@ -121,12 +121,10 @@ pub(crate) fn overflow_build<P: Spec>(s: &P::St, from: &ExpandFrom) -> Option<Ov
 /// Whether TLC counts the build `action` names as generated before it fails
 pub(crate) fn counted_build(action: Option<OverflowAction>) -> bool {
     match action {
-        // a site the model names for a successor TLC counted before it failed: one that
-        // leaves a variable unassigned, or whose CONSTRAINT, ACTION_CONSTRAINT or
-        // fingerprinting raised TLC's error
-        Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE | GENERATED_SITE), .. }) => true,
+        // TLC counted a successor that leaves a variable unassigned before it failed
+        Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE), .. }) => true,
         // the check ran on the successor Next built, which TLC generated
-        Some(OverflowAction::Slot { fault, stage, .. }) => stage.is_pruning() && Raised::of(Some(fault)).is_some(),
+        Some(OverflowAction::Slot { fault, stage, .. }) => stage.on_successor() && Raised::of(Some(fault)).is_some(),
         Some(OverflowAction::Unnamed) | None => false,
     }
 }

@@ -70,7 +70,7 @@ impl<'a> Spec<'a> {
         }
         let Action::Generate(Generated::Complete {
             state,
-            judge: Judge::Keep,
+            judge: Judge::Keep(_),
         }) = at
         else {
             return Ok(None);
@@ -85,7 +85,7 @@ impl<'a> Spec<'a> {
         for (bound, xs) in bounds.into_iter().rev() {
             let Some(i) = state
                 .iter()
-                .position(|v| matches!(v, CoreVal::Dynamic(t, _) if *t == bound.elem))
+                .position(|v| matches!(v, Some(CoreVal::Dynamic(t, _)) if *t == bound.elem))
             else {
                 return Ok(None);
             };
@@ -122,13 +122,13 @@ impl<'a> Spec<'a> {
             for &(i, xs, stride) in &axes[1..] {
                 let n = (start / stride) % xs.len();
                 digits[i] = n * stride;
-                st.primed[i] = Some(Binding::Stored.bind(CoreVal::Static(xs[n].clone())));
+                st.primed[i] = Some(Binding::default().bind(CoreVal::Static(xs[n].clone())));
             }
             let mut accepted = Vec::new();
             'member: for (n, member) in members.iter().enumerate() {
                 self.control.tick()?;
                 digits[last] = n;
-                st.primed[last] = Some(Binding::Stored.bind(CoreVal::Static(member.clone())));
+                st.primed[last] = Some(Binding::default().bind(CoreVal::Static(member.clone())));
                 for test in &mut checks {
                     if !test.holds(self, &st, &digits)? {
                         continue 'member;
@@ -151,20 +151,17 @@ impl<'a> Spec<'a> {
                 }
             };
             let (bound, val) = self.bound(Domain::Set(CoreVal::Static(set)));
-            let mut state: Vec<_> = st
-                .primed
-                .iter()
-                .flatten()
-                .map(|x| x.value.clone())
+            let mut state: Vec<_> = (st.primed.iter().flatten())
+                .map(|x| x.held.built().cloned())
                 .collect();
-            state[last] = val;
+            state[last] = Some(val);
             rows.push(Action::ForEach {
                 plan: LoopPlan::Enumerate(IterPlan {
                     bounds: vec![bound],
                 }),
                 body: Box::new(Action::Generate(Generated::Complete {
                     state,
-                    judge: Judge::Keep,
+                    judge: Judge::Keep(Vec::new()),
                 })),
             });
         }

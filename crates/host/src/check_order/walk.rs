@@ -18,7 +18,7 @@ use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::FaultKind;
 use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{
-    ConstraintKind, ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
+    ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
     Stop, SuccessorCheck, TrapStage, WalkEnd, WalkRequest,
 };
 
@@ -81,7 +81,7 @@ fn undrawable<St>(candidates: &[Candidate<St>]) -> bool {
         match fault.filter(|kind| kind.raised().is_some()) {
             None => true,
             // the slot's walk ends here, but TLC still draws from the successors past it
-            Some(kind) if ConstraintKind::of(kind.stage()).is_some() => true,
+            Some(kind) if kind.on_successor() => true,
             // the replay ends the action here, but the action's later slots were still walked
             Some(_) => candidates[i + 1..]
                 .iter()
@@ -232,8 +232,7 @@ fn behavior<P: Spec>(
                             End::Trap(Stop::from_trap_at(site, reason, Some(stage)))
                         }
                         RowStop::Fault(failure) => {
-                            // TLC counts the successor a constraint raised on
-                            let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
+                            let raised = u64::from(failure.counts_unlisted());
                             generated = generated
                                 .checked_add(successors.len() as u64 + raised)
                                 .ok_or_else(|| eyre!("simulation count overflow"))?;

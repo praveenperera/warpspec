@@ -73,7 +73,7 @@ pub(super) use choice::{Arm, Choice};
 pub(super) use each::{RowBody, Rows, run};
 pub(super) use filter::stmts_pure;
 pub(super) use masks::Masked;
-pub(super) use stream::Stream;
+pub(super) use stream::{Stream, Walked};
 pub(super) use structure::ranked_fields;
 pub(super) use walk::Asked;
 
@@ -320,6 +320,30 @@ impl SetVal<'_> {
 type SetVals<'a> = RankedFields<SetVal<'a>>;
 
 impl<'a> SetVal<'a> {
+    /// Whether how TLC holds this set is not known, in one of the states at least
+    fn holds_untold(&self) -> bool {
+        match self {
+            SetVal::Untold { .. } => true,
+            SetVal::Doubtful(inner) | SetVal::Sourced(inner) => inner.holds_untold(),
+            SetVal::Either { yes, no, .. } => yes.holds_untold() || no.holds_untold(),
+            SetVal::Value(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Interval(..)
+            | SetVal::Sequences(_)
+            | SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Product(_)
+            | SetVal::Filter { .. } => false,
+        }
+    }
+
     fn either(
         test: CoreVal,
         yes: impl FnOnce() -> SetVal<'a>,
@@ -504,6 +528,12 @@ impl<'a> Spec<'a> {
             e,
             env,
         )
+    }
+
+    /// [`Self::form`] of a set TLC walks, which knows the sets the path assigned
+    pub(super) fn walk_class(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> SetClass {
+        let scope = self.walk_scope(st);
+        value_class(self.input, scope, self.active_frozen(), e, env).class
     }
 
     /// Whether TLC lists the set `e` evaluates to, and every set inside it, canonically
@@ -893,6 +923,9 @@ impl<'a> Spec<'a> {
 
     /// The set `e` denotes as membership tests it, decomposed by the single `SetForm` owner
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
+        if let Some(source) = self.reads_unbuilt(e, st) {
+            return self.set_val(source.value.expr, &source.value.env, &source.before);
+        }
         let form = self.inspected(e, env, st);
         self.form_val(form, st)
     }
@@ -1050,6 +1083,9 @@ impl<'a> Spec<'a> {
                 frames: env,
                 class,
             } => {
+                if let Some(source) = self.reads_unbuilt(expr, st) {
+                    return self.set_val(source.value.expr, &source.value.env, &source.before);
+                }
                 let split = class.reduces() != Some(true)
                     || self.unsettled_choice(expr, &env, st)?.is_some();
                 if split && let Some(chosen) = self.chosen_form(expr, &env, st)? {
@@ -1116,9 +1152,13 @@ impl<'a> Spec<'a> {
     /// The set an `IF` chooses, each branch in its own form, none where a branch has to run to
     /// tell it
     fn chosen_form(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<SetVal<'a>>> {
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return Ok(None);
+        };
         let ExprKind::If(test, yes, no) = &e.kind else {
             return Ok(None);
         };
+        let env = &env;
         if self.facts.effects.at(e.id()).any() {
             return Ok(None);
         }
@@ -1429,12 +1469,12 @@ impl<'a> Spec<'a> {
                 parts,
                 frames,
             } => return self.lazy_big_union(sets, parts, &frames, id, st),
-            LazySet::Operation(op, [a, b]) => (op, self.form_val(a, st)?, b),
+            LazySet::Operation(op, [a, b]) => (op, self.operand_val(a, st)?, b),
         };
         let left = self.reducible(&a, id)?;
         let b = match op {
             SetOp::Union if static_bool(&left) == Some(false) => self.kept_part(b, st)?,
-            SetOp::Union | SetOp::Intersect | SetOp::Difference => self.form_val(b, st)?,
+            SetOp::Union | SetOp::Intersect | SetOp::Difference => self.operand_val(b, st)?,
         };
         let right = self.reducible(&b, id)?;
         let at_once = self.at_once(op, [left.clone(), right.clone()])?;
@@ -1453,6 +1493,19 @@ impl<'a> Spec<'a> {
             SetOp::Difference => SetVal::Difference(Box::new(a), Box::new(b)),
         };
         Ok((set, at_once))
+    }
+
+    /// The set of an operand whose `Reducible` test decides what TLC makes of the operation
+    fn operand_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+        let untold = matches!(&form, SetForm::Value { class, .. } if class.reduces().is_none());
+        let set = self.form_val(form, st)?;
+        if untold && set.holds_untold() {
+            return unsupported(
+                DeclineRule::LazyValue,
+                "an operand of a set operation whose lazy TLC form the syntax does not tell",
+            );
+        }
+        Ok(set)
     }
 
     /// [`Self::lazy_val`] of `UNION sets`, which TLC keeps lazily where one of them is no set
@@ -1500,6 +1553,10 @@ impl<'a> Spec<'a> {
         });
         let (lazy, at_once) = match tested {
             Ok(Some(tested)) => tested,
+            Ok(None) if class.reduces().is_none() => {
+                let set = self.value(expr, &env, st)?;
+                return Ok(self.computed_set(expr, &env, set, st));
+            }
             Err(h @ Halt::Halted(_)) => return Err(h),
             Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
                 let whole = SetForm::Value {
@@ -1514,7 +1571,7 @@ impl<'a> Spec<'a> {
             true => SetVal::Sourced(Box::new(lazy)),
             false => lazy,
         };
-        if class.reduces() != Some(true) || static_bool(&at_once) == Some(false) {
+        if class.reduces() == Some(false) || static_bool(&at_once) == Some(false) {
             return Ok(lazy);
         }
         let set = self.cond(
@@ -1522,10 +1579,21 @@ impl<'a> Spec<'a> {
             |s| s.value(expr, &env, st),
             |s| s.op(s.tree.set(Vec::new()), id).map(CoreVal::Static),
         )?;
-        let set = match self.computed_val(st, expr, &env, &set) {
-            true => SetVal::Value(set),
-            false => SetVal::Doubtful(Box::new(SetVal::Value(set))),
-        };
+        let set = self.computed_set(expr, &env, set, st);
         Ok(SetVal::either(at_once, || set, || lazy))
+    }
+
+    /// The set `value` of `expr`, which TLC computes at once
+    fn computed_set(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        value: CoreVal,
+        st: &St,
+    ) -> SetVal<'a> {
+        match self.computed_val(st, expr, env, &value) {
+            true => SetVal::Value(value),
+            false => SetVal::Doubtful(Box::new(SetVal::Value(value))),
+        }
     }
 }

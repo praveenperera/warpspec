@@ -68,25 +68,30 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        // TLC puts the members together as they are, sorting them only later
+        if d.is_evaluated() {
+            return self.evaluated_parts(xs, env, st, id).map(Evaluated::from);
+        }
         let mut held = false;
         for x in xs.iter().filter(|_| d.lists_whole()) {
             held = held || self.constructor(x, env).is_some() || self.unlistable(x, env, st)?;
         }
-        let vs = match held {
-            true => self.or_declined(|s| s.each_value(xs, env, st))?,
-            false => Some(self.each_value(xs, env, st)?),
+        // the members are compared with each other before any is fingerprinted
+        let part = match xs.len() < 2 || self.all_raise_eval_alone(xs, env, st)? {
+            true => d.of_part(),
+            false => Demand::Value,
+        };
+        let vs = match held && part == Demand::Value {
+            true => self.or_declined(|s| s.each_value(xs, env, st, part))?,
+            false => Some(self.each_value(xs, env, st, part)?),
         };
         let vs = match vs {
             Some(vs) => vs,
             None => {
                 self.member_converted(xs, env, st)?;
-                self.each_value(xs, env, st)?
+                self.each_value(xs, env, st, part)?
             }
         };
-        // TLC puts the members together as they are, sorting them only later
-        if d.is_evaluated() {
-            return self.discarded_set(id).map(Evaluated::from);
-        }
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
         if d.lists_whole()
@@ -107,11 +112,11 @@ impl<'a> Spec<'a> {
         fs: &'a [(Name, Expr)],
         env: &Env<'a>,
         st: &St,
-        id: Option<ExprId>,
+        (d, id): (Demand, Option<ExprId>),
     ) -> R<CoreVal> {
         let vs = fs
             .iter()
-            .map(|(n, x)| Ok((*n, self.value(x, env, st)?)))
+            .map(|(n, x)| Ok((*n, self.value_by(x, env, st, d)?)))
             .collect::<R<Vec<_>>>()?;
         self.make_record(vs, id)
     }

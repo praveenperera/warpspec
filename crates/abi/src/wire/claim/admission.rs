@@ -315,9 +315,12 @@ impl<'a> AdmissionContext<'a> {
         let mut order = self.events(&exit.checked, &[], events)?;
         let emitted = size(&exit.checked);
         let timing = match &exit.failure {
-            InitFault::Generation(f) => {
-                f.admit(FaultContext::State)?;
-                InitEnd::Generation
+            InitFault::Generation(g) => {
+                g.fault.admit(FaultContext::State)?;
+                match g.stage {
+                    InitGenerationStage::Init => InitEnd::Generation,
+                    InitGenerationStage::Fingerprint => InitEnd::Fingerprint,
+                }
             }
             InitFault::Incomplete(state) => {
                 self.partial(state)?;
@@ -418,6 +421,14 @@ impl<'a> AdmissionContext<'a> {
                 builds.incomplete(&mut self.index, occurrence)?;
                 fault.admit(constraint.context())?;
                 require(self.mode.succ_order().contains(&constraint.step()))?;
+                VisitEnd::Incomplete
+            }
+            Some(ExpansionFault::Fingerprint { occurrence, fault }) => {
+                // as for a constraint, the action's whole vector is unknown
+                require(self.mode != CheckMode::Dfid)?;
+                builds.incomplete(&mut self.index, occurrence)?;
+                fault.admit(FaultContext::SuccessorState)?;
+                require(self.mode.succ_order().contains(&SuccStep::Seen))?;
                 VisitEnd::Incomplete
             }
             Some(ExpansionFault::Deadlock) => {
@@ -984,6 +995,10 @@ impl<'a> AdmissionContext<'a> {
                                 fault.admit(constraint.context())?;
                                 require(self.mode.succ_order().contains(&constraint.step()))?;
                             }
+                            // a walk takes no fingerprint
+                            ExpansionFault::Fingerprint { .. } => {
+                                return Err(ClaimError::WrongMode);
+                            }
                             ExpansionFault::Check(f) => {
                                 require(!successors.is_empty())?;
                                 // the replay of a walk supplies no class
@@ -1000,10 +1015,7 @@ impl<'a> AdmissionContext<'a> {
                             }
                             ExpansionFault::Deadlock => require(self.request.deadlock)?,
                         }
-                        // the successor a constraint raised on was generated, but the
-                        // claim holds no state for it
-                        let raised = matches!(failure, ExpansionFault::Constraint { .. });
-                        let generated = size(successors) + u64::from(raised);
+                        let generated = size(successors) + u64::from(failure.counts_unlisted());
                         if stats.completed_walks == 0 && path.steps.is_empty() {
                             counts(generated == available)?
                         }

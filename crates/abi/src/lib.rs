@@ -77,10 +77,10 @@ pub use effect_gate::{
     can_reuse_speculative,
 };
 pub use fault::{
-    FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
-    FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultKind, FaultStage,
-    RaisedKind, TrapClass, TrapReason, ViolationKind,
+    FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_FINGERPRINT,
+    FAULT_KIND_MASK, FAULT_MODULE, FAULT_ON_SUCCESSOR, FAULT_OVERFLOW, FAULT_TRAP_MASK,
+    FAULT_TRAP_SHIFT, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultKind,
+    FaultStage, RaisedKind, TrapClass, TrapReason, ViolationKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use kernel::{
@@ -244,6 +244,7 @@ mod tests {
             FaultStage::Next,
             FaultStage::Constraint,
             FaultStage::ActionConstraint,
+            FaultStage::Fingerprint,
         ];
         let mut valid_codes = std::collections::BTreeSet::new();
         for stage in all_stages {
@@ -253,7 +254,7 @@ mod tests {
                 assert_eq!(FaultKind::from_code(code), Some(fk), "code={code:#x}");
                 assert_eq!(fk.cause(), cause);
                 assert_eq!(fk.stage(), stage);
-                assert_eq!(fk.is_pruning(), stage != FaultStage::Next);
+                assert_eq!(fk.on_successor(), stage != FaultStage::Next);
                 assert_eq!(fk.is_encoding_limit(), cause.is_encoding_limit());
                 assert_eq!(fk.is_non_tlc_stop(), cause.is_non_tlc_stop());
                 assert_eq!(fk.trap_reason(), cause.trap_reason());
@@ -272,8 +273,8 @@ mod tests {
             fault::NextFault::from_build(FAULT_OVERFLOW, Some(FORK_SITE)),
             fault::NextFault::Fork
         );
-        // exhaustively verify every 13-bit combination (including FORK bit 7, trap bits 8..12, and bit 12)
-        for code in 0u32..8192 {
+        // exhaustively verify every 14-bit combination (including FORK bit 7, trap bits 8..12, the fingerprint bit 12, and bit 13)
+        for code in 0u32..16384 {
             if valid_codes.contains(&code) {
                 assert!(
                     FaultKind::from_code(code).is_some(),

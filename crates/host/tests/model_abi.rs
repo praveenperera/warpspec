@@ -508,11 +508,11 @@ fn released_libraries_answer_as_their_runner_answered() {
 
 #[test]
 fn a_version_no_release_had_is_refused() {
-    for version in [0, 18, 20, 22] {
+    for version in [0, 18, 20, 21, 23] {
         let lib = build_from("ring.c", &format!("ring_{version}"), &[&format!("-DVERSION={version}")]);
         let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib.to_str().unwrap()]);
         assert!(!ok && v["distinct"].is_null(), "{v}");
-        let want = format!("built for model ABI version {version}, this runner reads versions 1 to 17 and 21");
+        let want = format!("built for model ABI version {version}, this runner reads versions 1 to 17 and 22");
         assert!(stderr.contains(&want), "{stderr}");
     }
 }

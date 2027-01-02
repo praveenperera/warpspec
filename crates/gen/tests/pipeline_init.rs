@@ -490,9 +490,12 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
             assert!(matches!(
                 m.meta.init_stop,
                 Some(warpspec_lir::ir::InitStop::Generation {
-                    fault: warpspec_abi::wire::claim::Fault {
-                        site: 0,
-                        raised: warpspec_abi::RaisedKind::Module
+                    fault: warpspec_abi::wire::claim::InitGeneration {
+                        fault: warpspec_abi::wire::claim::Fault {
+                            site: 0,
+                            raised: warpspec_abi::RaisedKind::Module
+                        },
+                        stage: warpspec_abi::wire::claim::InitGenerationStage::Init,
                     },
                     ..
                 })

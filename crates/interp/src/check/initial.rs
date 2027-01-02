@@ -526,6 +526,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                                 None,
                                 &f,
                             )?;
+                        } else {
+                            self.evidence.failed_fingerprint(&f)?;
                         }
                         return Err(f);
                     }

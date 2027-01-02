@@ -109,8 +109,8 @@ impl<'a> Spec<'a> {
         // a conversion after the updates must not hide what their own operands raise
         let asked = match (ups.iter()).all(|(path, x)| self.quiet(x, st) && quiet_path(self, path))
         {
-            true => d,
-            false => Demand::Value,
+            true if !d.is_evaluated() => d,
+            true | false => Demand::Value,
         };
         let fv = self.or_declined(|s| s.value_by(f, env, st, asked))?;
         let mut fv = match fv {

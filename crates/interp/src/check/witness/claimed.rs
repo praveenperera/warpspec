@@ -3,7 +3,7 @@
 
 use warpspec_abi::SiteRef;
 use warpspec_abi::finalization::SearchCounts;
-use warpspec_abi::wire::claim::{self, Admission, ConstraintKind};
+use warpspec_abi::wire::claim::{self, Admission, InitGenerationStage};
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
@@ -297,23 +297,6 @@ impl Evidence for Claimed {
         self.0.generation(split)
     }
 
-    fn failed_to_sort(&mut self) -> R<bool> {
-        let Terminal::Expansion {
-            failure:
-                claim::ExpansionFault::Constraint {
-                    constraint: ConstraintKind::State,
-                    fault,
-                    ..
-                },
-            ..
-        } = self.0.terminal()?
-        else {
-            return Ok(false);
-        };
-        self.0.admission_fault = Some(AdmissionFault::Unsorted(fault.raised));
-        Ok(true)
-    }
-
     fn failed_view(
         &mut self,
         b: crate::value::Budget<'_>,
@@ -321,7 +304,35 @@ impl Evidence for Claimed {
         split: Option<u64>,
         error: &Fault,
     ) -> R<()> {
-        self.0.failed_view(b, state, split, error)
+        // TLC sorts the sets of the state before it computes the VIEW
+        match self.0.fingerprint_claimed()? {
+            true => self.failed_fingerprint(error),
+            false => self.0.failed_view(b, state, split, error),
+        }
+    }
+
+    fn failed_fingerprint(&mut self, error: &Fault) -> R<()> {
+        // an expansion checks the class where it accepts the failure
+        if let Terminal::Init(exit) = self.0.terminal()? {
+            let claim::InitFault::Generation(claimed) = &exit.failure else {
+                return Err(WitnessMismatch::ExpectedInitialGenerationFault.into_fault());
+            };
+            let stage = InitGenerationStage::Fingerprint;
+            let raised = CheckRaised::of(error);
+            check(
+                claimed.stage == stage
+                    && raised.is_some_and(|r| r.may_be_claimed(claimed.fault.raised)),
+                || WitnessMismatch::InitialGenerationFaultMismatch {
+                    site: claimed.fault.site,
+                    expected_stage: claimed.stage,
+                    actual_stage: stage,
+                    expected_raised: claimed.fault.raised,
+                    actual_raised: raised.and_then(CheckRaised::claimed),
+                },
+            )?;
+        }
+        self.0.admission_fault = Some(AdmissionFault::Fingerprint);
+        Ok(())
     }
 
     fn failed_constraint(
@@ -449,20 +460,30 @@ impl Evidence for Claimed {
     fn initial_raised(s: &Search<'_, '_, Self>, error: &Fault) -> R<()> {
         let w = &s.evidence.0;
         let Terminal::Init(claim::InitExit {
-            failure: claim::InitFault::Generation(site),
+            failure: claim::InitFault::Generation(raised),
             ..
         }) = w.terminal()?
         else {
             return Err(WitnessMismatch::ExpectedInitialGenerationFault.into_fault());
         };
         let actual_raised = CheckRaised::of(error).and_then(CheckRaised::claimed);
-        check(site.site == 0 && actual_raised == Some(site.raised), || {
-            WitnessMismatch::InitialGenerationFaultMismatch {
-                site: site.site,
-                expected_raised: site.raised,
-                actual_raised,
+        let stage = match w.admission_fault {
+            Some(AdmissionFault::Fingerprint) => InitGenerationStage::Fingerprint,
+            None | Some(AdmissionFault::Constraint | AdmissionFault::View(_)) => {
+                InitGenerationStage::Init
             }
-        })?;
+        };
+        let fault = raised.fault;
+        check(
+            fault.site == 0 && raised.stage == stage && actual_raised == Some(fault.raised),
+            || WitnessMismatch::InitialGenerationFaultMismatch {
+                site: fault.site,
+                expected_stage: raised.stage,
+                actual_stage: stage,
+                expected_raised: fault.raised,
+                actual_raised,
+            },
+        )?;
         w.settle(s)
     }
 
@@ -483,12 +504,16 @@ impl Evidence for Claimed {
 
     fn initial_class(s: &Search<'_, '_, Self>, raised: CheckRaised) -> R<()> {
         use claim::{InitFault, InitialCheck as I, Predicate};
-        let Terminal::Init(claim::InitExit {
-            failure: InitFault::Check(claimed),
-            ..
-        }) = s.evidence.0.terminal()?
-        else {
+        let Terminal::Init(exit) = s.evidence.0.terminal()? else {
             return Err(WitnessMismatch::MissingInitialCheckFailure.into_fault());
+        };
+        let claimed = match &exit.failure {
+            InitFault::Check(claimed) => claimed,
+            // as for a VIEW below, the first pass checked it
+            InitFault::Generation(claimed) if claimed.stage == InitGenerationStage::Fingerprint => {
+                return Ok(());
+            }
+            _ => return Err(WitnessMismatch::MissingInitialCheckFailure.into_fault()),
         };
         let stated = match claimed {
             I::Constraint { fault, .. }
@@ -747,10 +772,16 @@ impl WireReplay {
                     && b.successor.is_none()
                     && b.raised() == fault.raised
             }
+            (Failure::Next(b), _, Some(X::Fingerprint { fault, .. })) => {
+                self.admission_fault == Some(AdmissionFault::Fingerprint)
+                    && b.successor.is_none()
+                    && b.raised() == fault.raised
+            }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
                 let composed = b.in_compose && b.raised() == warpspec_abi::RaisedKind::Module;
                 !b.cause.constraint()
                     && b.successor.is_none()
+                    && self.admission_fault.is_none()
                     && match warpspec_abi::classify_site(fault.site) {
                         // a table entry names a check in the compiled code, where the error
                         // was met and not what it is
@@ -771,13 +802,9 @@ impl WireReplay {
                     constraint, fault, ..
                 }),
             ) => {
-                let unsorted = *constraint == ConstraintKind::State
-                    && self.admission_fault == Some(AdmissionFault::Unsorted(fault.raised))
-                    && !b.cause.constraint()
-                    && b.successor.is_none();
-                let judged = b.cause.pruner().map(Pruner::kind) == Some(*constraint)
-                    && b.successor.is_some();
-                (unsorted || judged) && b.raised() == fault.raised
+                b.cause.pruner().map(Pruner::kind) == Some(*constraint)
+                    && b.successor.is_some()
+                    && b.raised() == fault.raised
             }
             _ => false,
         };
@@ -886,8 +913,11 @@ fn describe_claimed_failure(
         (Some(InitFault::Check(I::View { fault })), _) => {
             format!("initial view (raised {:?})", fault.raised)
         }
-        (Some(InitFault::Generation(fault)), _) => {
-            format!("initial generation (raised {:?})", fault.raised)
+        (Some(InitFault::Generation(g)), _) => {
+            format!(
+                "initial generation at {:?} (raised {:?})",
+                g.stage, g.fault.raised
+            )
         }
         (Some(InitFault::Incomplete(_)), _) => "initial incomplete".into(),
         (_, Some(X::Deadlock)) => "deadlock".into(),
@@ -939,6 +969,9 @@ fn describe_claimed_failure(
                 "next error (raised {:?} at site {})",
                 fault.raised, fault.site
             )
+        }
+        (_, Some(X::Fingerprint { fault, .. })) => {
+            format!("successor fingerprint (raised {:?})", fault.raised)
         }
         (
             _,

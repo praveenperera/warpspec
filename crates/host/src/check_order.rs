@@ -2232,7 +2232,7 @@ mod tests {
     use super::*;
     use crate::search::{self, Discoveries};
     use crate::generated::{
-        FAULT_ACTION_CONSTRAINT, FAULT_CONSTRAINT, InitReplay, LiveMeta, ModelCode, SpecMeta,
+        FAULT_ACTION_CONSTRAINT, FAULT_CONSTRAINT, FAULT_FINGERPRINT, InitReplay, LiveMeta, ModelCode, SpecMeta,
     };
 
     // Synthetic Spec harness for deterministic, self-contained tests of every TLC precedence rule
@@ -2813,8 +2813,9 @@ mod tests {
         // Next failure does not count as generated; CONSTRAINT/ACTION_CONSTRAINT failure does.
         assert_eq!(overflow_generated_at(5, false), 4);
         assert_eq!(overflow_generated_at(5, true), 5);
-        assert!(crate::generated::Stage::of_code(FAULT_CONSTRAINT).is_pruning());
-        assert!(crate::generated::Stage::of_code(FAULT_ACTION_CONSTRAINT).is_pruning());
+        for code in [FAULT_CONSTRAINT, FAULT_ACTION_CONSTRAINT, FAULT_FINGERPRINT] {
+            assert!(crate::generated::Stage::of_code(code).unwrap().on_successor());
+        }
 
         // Unordered level precedence: Deadlock > Invariant > Overflow.
         assert_eq!(

@@ -458,12 +458,8 @@ fn assignment_enumeration_conditional_keeps_the_selected_walk() {
     let (tla, cfg) = write_spec(dir.path(), "M", &tla, NO_INV_CFG);
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{backend}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-            assert!(v["stats"].is_null(), "{backend}: {v}");
+        if forces_compiled(backend) {
+            assert_declined(backend, code, &v, evaluation_order::Decline::SetOrder);
         } else {
             assert_eq!(code, Some(0), "{backend}: {v}");
             assert_eq!(v["result"], "ok", "{backend}: {v}");

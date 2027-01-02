@@ -1,6 +1,8 @@
 //! What a name stands for: state variables, LET definitions, arguments and operator calls, each
 //! with the values earlier reads on the same path left
 
+use std::rc::Rc;
+
 use crate::pipeline::DeclineRule;
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
@@ -9,12 +11,13 @@ use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, OpId, VarId};
 use super::super::deep::Call;
 use super::super::entries::{Evaluated, LazyListings};
 use super::super::env::{
-    Bound, Callable, Env, LazyArgument, LookupCtx, NameId, Named, NamedKey, lookup,
+    Bound, Callable, Env, LazyArgument, LookupCtx, NameId, Named, NamedKey, Scoped, lookup,
 };
 use super::super::outcome::Fails;
 use super::super::sites::Raising;
 use super::super::{
-    Before, Binding, Halt, MAX_UNFOLD, Mode, R, Spec, St, detached, static_bool, unsupported,
+    AssignedFrom, Before, Binding, Halt, MAX_UNFOLD, Mode, R, SlotValue, Spec, St, detached,
+    static_bool, unsupported,
 };
 use super::Demand;
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, EffectPhase, FaultSiteId, Seek, Stmt};
@@ -251,7 +254,7 @@ impl<'a> Spec<'a> {
     /// The second state of a step between two stored states, as the state an ENABLED searches from
     fn step_end(&mut self) -> Before<'a> {
         let state = (0..self.vars())
-            .map(|v| Some(Binding::Stored.bind(self.read_post(VarId::from_index(v)))))
+            .map(|v| Some(Binding::default().bind(self.read_post(VarId::from_index(v)))))
             .collect();
         Before::Walked {
             id: self.frames.next(),
@@ -309,6 +312,7 @@ impl<'a> Spec<'a> {
                 | Demand::Listed
                 | Demand::Opened
                 | Demand::Normalized
+                | Demand::Fingerprinted
                 | Demand::Converted
                 | Demand::Sorted
                 | Demand::SameKind
@@ -319,7 +323,10 @@ impl<'a> Spec<'a> {
             };
         }
         if let Bound::Lazy(arg) = &b
-            && matches!(st.mode, Mode::Init | Mode::Next | Mode::Collect)
+            && matches!(
+                st.mode,
+                Mode::Init | Mode::Next | Mode::Collect | Mode::Witness
+            )
         {
             arg.read(self, st)?;
         }
@@ -334,6 +341,7 @@ impl<'a> Spec<'a> {
                 | Demand::Listed
                 | Demand::Opened
                 | Demand::Normalized
+                | Demand::Fingerprinted
                 | Demand::Converted
                 | Demand::Sorted
                 | Demand::SameKind
@@ -517,7 +525,10 @@ impl<'a> Spec<'a> {
                 if let Before::Walked { state, .. } = &st.before =>
             {
                 match &state[v.index()] {
-                    Some(x) => Ok(x.observe().clone()),
+                    Some(x) => {
+                        let held = self.read_assignment(x);
+                        self.held_value(held, Demand::Value)
+                    }
                     None => self.unassigned(v, e),
                 }
             }
@@ -564,6 +575,54 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// What the path assigned to the variable `e` reads, where TLC has not built it
+    pub(in crate::pipeline::specialize) fn reads_unbuilt(
+        &mut self,
+        e: &Expr,
+        st: &St,
+    ) -> Option<Rc<AssignedFrom<'a>>> {
+        let v = match (&e.kind, st.mode) {
+            (ExprKind::Var(v), Mode::Init | Mode::Candidate | Mode::Primed)
+            | (ExprKind::Primed(v), Mode::Next | Mode::Step) => v.index(),
+            _ => return None,
+        };
+        let SlotValue::Unbuilt(id) = &st.primed.get(v)?.as_ref()?.held else {
+            return None;
+        };
+        if let Some(reads) = self.primed_reads.last_mut() {
+            reads.record_slot(v);
+        }
+        Some(self.sources[id.0].clone())
+    }
+
+    /// The value of what TLC holds, built as `d` asks. Where nothing says when TLC builds it, an
+    /// error building it stops the run
+    pub(in crate::pipeline::specialize) fn held_value(
+        &mut self,
+        held: SlotValue,
+        d: Demand,
+    ) -> R<CoreVal> {
+        match held {
+            SlotValue::Built(v) => Ok(v),
+            SlotValue::Unbuilt(id) => {
+                let source = self.sources[id.0].clone();
+                Ok(self.unbuilt_value(&source, d)?.value)
+            }
+        }
+    }
+
+    pub(super) fn unbuilt_value(&mut self, source: &AssignedFrom<'a>, d: Demand) -> R<Evaluated> {
+        let AssignedFrom {
+            value: Scoped { expr, env },
+            before,
+        } = source;
+        let raising = match d.lists() || d.is_evaluated() || matches!(d, Demand::Truth(_)) {
+            true => self.raising,
+            false => self.raising.entry(),
+        };
+        self.raising(raising, |s| s.evaluated(expr, env, before, d))
+    }
+
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     pub(super) fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         if let Some(reads) = self.primed_reads.last_mut() {
@@ -573,7 +632,10 @@ impl<'a> Spec<'a> {
             }
         }
         match st.primed.get(v.index()) {
-            Some(Some(x)) => Ok(x.observe().clone()),
+            Some(Some(x)) => {
+                let held = self.read_assignment(x);
+                self.held_value(held, Demand::Value)
+            }
             Some(None) | None if self.changing => {
                 let label = warpspec_sema::messages::subscript_unassigned(self.slot_name(v));
                 self.fail(FaultCause::EvalError, label, Some(e.id()))

@@ -23,7 +23,7 @@ use crate::check::search::Search;
 use crate::check::verdict::CheckRaised;
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::{ContinueCursor, Cursor};
-use crate::check::witness::words::{StateWords, replay_matches};
+use crate::check::witness::words::{Judged, StateWords};
 use crate::check::witness::{RowStanding, WitnessMismatch, check};
 
 pub(crate) struct Lookups {
@@ -222,8 +222,8 @@ pub(crate) enum BoundEvidence {
 pub(super) enum AdmissionFault {
     Constraint,
     View(RaisedKind),
-    /// A successor TLC generated holds a set it cannot sort
-    Unsorted(RaisedKind),
+    /// Fingerprinting raised on a state with no words, whose build the claim names instead
+    Fingerprint,
 }
 
 /// Parent links were indexed on admission
@@ -330,6 +330,7 @@ impl WireReplay {
                     claim::ExpansionFault::Deadlock
                     | claim::ExpansionFault::Next { .. }
                     | claim::ExpansionFault::Constraint { .. }
+                    | claim::ExpansionFault::Fingerprint { .. }
                     | claim::ExpansionFault::Check(_) => {}
                 }
             }
@@ -769,8 +770,8 @@ impl WireReplay {
         let row = self.last_row()?;
         let at = usize::try_from(at)
             .map_err(|_| WitnessMismatch::StandingIndexOverflow { at }.into_fault())?;
-        let same = |state: &[u64]| {
-            if self.same_words(b, t.iter(), state)? {
+        let same = |state: &[u64], judged| {
+            if self.same_words(b, t.iter(), state, judged)? {
                 return Ok(());
             }
             Err(recovery(
@@ -778,7 +779,8 @@ impl WireReplay {
             ))
         };
         if let Some(item) = row.emissions.get(at).filter(|_| at < self.emitted) {
-            same(&item.candidate.state)?;
+            let admission = &item.candidate.admission;
+            same(&item.candidate.state, Judged::of(admission))?;
             return Ok(if item.candidate.admission.is_repeat() {
                 RowStanding::CheckedRepeat
             } else {
@@ -797,7 +799,11 @@ impl WireReplay {
         let Some(later) = later else {
             return Err(recovery("a successor past the compiled search's evidence"));
         };
-        same(&later.state)?;
+        let judged = match &later.standing {
+            Standing::Pruned {} => Judged::Left,
+            Standing::Repeats { .. } | Standing::Visited {} | Standing::New {} => Judged::Kept,
+        };
+        same(&later.state, judged)?;
         match &later.standing {
             Standing::Repeats { representative, .. } => {
                 Ok(RowStanding::Repeats(self.decode(representative)?.into()))
@@ -869,8 +875,9 @@ impl WireReplay {
                     }
                     .into_fault());
                 }
+                let judged = Judged::of(&item.candidate.admission);
                 check(
-                    self.same_words(b, state.values(), &item.candidate.state)?,
+                    self.same_words(b, state.values(), &item.candidate.state, judged)?,
                     || WitnessMismatch::CandidateStateMismatch {
                         emission: self.emitted,
                     },
@@ -893,6 +900,7 @@ impl WireReplay {
             }
             _ => return Err(WitnessMismatch::UnexpectedCandidateStage { split }.into_fault()),
         };
+        let judged = Judged::of(&admission);
         check(expected.admission == admission, || {
             WitnessMismatch::CandidateAdmissionMismatch {
                 emission: self.emitted,
@@ -900,13 +908,29 @@ impl WireReplay {
                 actual: admission,
             }
         })?;
-        check(self.same_words(b, state.values(), &expected.state)?, || {
-            WitnessMismatch::CandidateStateMismatch {
+        check(
+            self.same_words(b, state.values(), &expected.state, judged)?,
+            || WitnessMismatch::CandidateStateMismatch {
                 emission: self.emitted,
-            }
-        })?;
+            },
+        )?;
         self.emitted += 1;
         Ok(())
+    }
+
+    /// Whether the claim stops at fingerprinting the state itself
+    pub(super) fn fingerprint_claimed(&self) -> R<bool> {
+        Ok(match self.terminal()? {
+            Terminal::Init(i) => matches!(
+                &i.failure,
+                claim::InitFault::Generation(at)
+                    if at.stage == claim::InitGenerationStage::Fingerprint
+            ),
+            Terminal::Expansion { failure, .. } => {
+                matches!(failure, claim::ExpansionFault::Fingerprint { .. })
+            }
+            _ => false,
+        })
     }
 
     pub(in crate::check) fn failed_view(
@@ -959,7 +983,8 @@ impl WireReplay {
         let occurrence = match failure {
             claim::ExpansionFault::Next { occurrence, .. }
             | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
-            | claim::ExpansionFault::Constraint { occurrence, .. } => occurrence.clone(),
+            | claim::ExpansionFault::Constraint { occurrence, .. }
+            | claim::ExpansionFault::Fingerprint { occurrence, .. } => occurrence.clone(),
             _ => return Err(WitnessMismatch::UnexpectedGenerationFailure.into_fault()),
         };
         let split = split.ok_or_else(|| WitnessMismatch::MissingGenerationSplit.into_fault())?;
@@ -980,8 +1005,9 @@ impl WireReplay {
         b: Budget<'_>,
         values: impl Iterator<Item = &'a Value>,
         words: &[u64],
+        judged: Judged,
     ) -> R<bool> {
-        replay_matches(b, values, &self.decode(words)?)
+        self.states.matches(b, values, words, judged)
     }
 
     pub(in crate::check) fn partial_matches(

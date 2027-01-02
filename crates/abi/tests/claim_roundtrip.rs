@@ -251,7 +251,14 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
 fn init_errors_preserve_the_original_prefix_and_discoveries() {
     // a second Init in TLC can reset generated below distinct
     for failure in [
-        InitFault::Generation(fault()),
+        InitFault::Generation(InitGeneration {
+            fault: fault(),
+            stage: InitGenerationStage::Init,
+        }),
+        InitFault::Generation(InitGeneration {
+            fault: fault(),
+            stage: InitGenerationStage::Fingerprint,
+        }),
         InitFault::Check(init_inv(Fate::Kept, raised())),
     ] {
         let init = InitExit {

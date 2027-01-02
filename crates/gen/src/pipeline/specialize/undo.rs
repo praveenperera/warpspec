@@ -1,5 +1,8 @@
 //! Walks that may be given up, and what undoing one restores
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::startup::StartupRegister;
 
@@ -12,6 +15,7 @@ use super::{InitExpansion, R, RegisterValue, Spec, env};
 #[derive(Default)]
 pub(super) struct Changes {
     pub(super) arguments: Vec<env::ArgumentChange>,
+    pub(super) built: Vec<Rc<Cell<bool>>>,
     pub(super) registers: Vec<(StartupRegister, Option<RegisterValue>)>,
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
@@ -24,6 +28,7 @@ pub(super) struct Changes {
 pub(super) struct SpecMark {
     core: Mark,
     outer: Option<usize>,
+    built: usize,
     registers: usize,
     held: usize,
     narrowed: usize,
@@ -160,6 +165,7 @@ impl<'a> Spec<'a> {
         SpecMark {
             core: self.b.mark(),
             outer,
+            built: log.built.len(),
             registers: log.registers.len(),
             held: log.held.len(),
             narrowed: log.narrowed.len(),
@@ -230,6 +236,9 @@ impl<'a> Spec<'a> {
         let log = self.changes.as_mut().expect("active mark");
         for change in log.arguments.drain(mark.outer.unwrap_or(0)..).rev() {
             change.undo();
+        }
+        for set in log.built.drain(mark.built..) {
+            set.set(false);
         }
         self.discard_code(mark);
     }

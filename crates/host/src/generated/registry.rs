@@ -8,7 +8,7 @@ pub trait WithModel {
     fn run<P: Spec>(self) -> Self::Out;
 }
 
-pub use warpspec_abi::wire::claim::{Fault as InitGeneration, UnkeyedInit};
+pub use warpspec_abi::wire::claim::{ConstraintKind, InitGeneration, UnkeyedInit};
 
 /// The generated models a runner compiles in, which [`models!`] lists
 pub trait Registry {

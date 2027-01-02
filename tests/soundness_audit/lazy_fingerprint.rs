@@ -52,7 +52,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(1, 2),
-            Some(Decline::SetOrder),
         ),
         (
             "PrunedNextDiff",
@@ -60,7 +59,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(1, 2),
-            Some(Decline::SetOrder),
         ),
         (
             "PrunedActionCap",
@@ -68,7 +66,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "ACTION_CONSTRAINT Keep",
             "Keep == x' = 0",
             Want::Passes(1, 2),
-            Some(Decline::SetOrder),
         ),
         // TLC checks the invariant on a pruned successor, which reads no lazy set here
         (
@@ -77,7 +74,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep\nINVARIANT Inv",
             "Keep == x = 0\nInv == x \\in 0..1",
             Want::Passes(1, 2),
-            Some(Decline::SetOrder),
         ),
         // TLC generates the initial state, prunes it and reports 0 distinct
         (
@@ -86,7 +82,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(0, 1),
-            Some(Decline::MemberOrder),
         ),
         // a kept successor is fingerprinted, which raises
         (
@@ -95,7 +90,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "",
             "",
             Want::Raises("next_evaluation"),
-            Some(Decline::SetOrder),
         ),
         (
             "KeptActionDiff",
@@ -103,7 +97,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "ACTION_CONSTRAINT Keep",
             "Keep == x' = 1",
             Want::Raises("next_evaluation"),
-            Some(Decline::SetOrder),
         ),
         // a CONSTRAINT that reads the set raises before anything prunes
         (
@@ -112,7 +105,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == y = {} /\\ x = 0",
             Want::ConstraintError,
-            Some(Decline::SetOrder),
         ),
         (
             "KeptInitCap",
@@ -120,7 +112,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Raises("init_evaluation"),
-            None,
         ),
         // the invariant fails on the pruned successor, which TLC cannot rebuild for the trace: it
         // prints the initial state and stops there
@@ -130,10 +121,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep\nINVARIANT Inv",
             "Keep == x = 0\nInv == x = 0",
             Want::Violated,
-            Some(Decline::SetOrder),
         ),
     ];
-    for (name, defs, cfg, extra, want, decline) in cases {
+    for (name, defs, cfg, extra, want) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -145,13 +135,6 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
                 if tier0_stops(backend, code, &v) {
-                    continue;
-                }
-                if let Some(decline) = decline
-                    && (forced(backend) || mode.iter().any(|arg| arg == "--compact"))
-                {
-                    assert_declined(&what, code, &v, decline);
-                    assert!(v["compiled_bfs"].is_null(), "{what}");
                     continue;
                 }
                 match want {
@@ -168,10 +151,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                         assert_eq!(code, Some(75), "{what}");
                         assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
                         assert_eq!(stopped_counts(&v), (1, 2, 1), "{what}");
-                        if !v["runner"].is_null() {
-                            assert_eq!(v["runner"]["trace_unprintable"], true, "{what}");
-                            assert!(v["trace"].is_null(), "{what}");
-                        }
+                        let states: Vec<_> = v["trace"].as_array().into_iter().flatten().collect();
+                        assert_eq!(states.len(), 1, "{what}");
+                        assert_eq!(states[0]["tla"], json!({"x": "0", "y": "{}"}), "{what}");
                     }
                     Want::Violated => {
                         assert_eq!(code, Some(12), "{what}");
@@ -198,36 +180,27 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let next = |guard: &str| format!("Init == x = 0 /\\ y = {{}}\nNext == {guard}y' = {CAP}");
     let cases = [
-        (
-            "PrunedCap",
-            next("x' = x + 1 /\\ "),
-            "",
-            Some((1, 2)),
-            Decline::MemberOrder,
-        ),
+        ("PrunedCap", next("x' = x + 1 /\\ "), "", Some((1, 2))),
         (
             "PrunedConst",
             next("x = 0 /\\ x' = 1 /\\ "),
             "",
             Some((1, 2)),
-            Decline::SetOrder,
         ),
         (
             "PrunedGuarded",
             next("x = 0 /\\ x' = x + 1 /\\ "),
             "",
             Some((1, 2)),
-            Decline::SetOrder,
         ),
         (
             "PrunedTyped",
             next("x' = x + 1 /\\ "),
             "INVARIANT TypeOK",
             None,
-            Decline::MemberOrder,
         ),
     ];
-    for (name, defs, cfg, passes, decline) in cases {
+    for (name, defs, cfg, passes) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -244,11 +217,6 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
                 if tier0_stops(backend, code, &v) {
-                    continue;
-                }
-                if forced(backend) || mode.iter().any(|arg| arg == "--compact") {
-                    assert_declined(&what, code, &v, decline);
-                    assert!(v["compiled_bfs"].is_null(), "{what}");
                     continue;
                 }
                 match passes {
@@ -293,7 +261,7 @@ fn check_lazy(
             {
                 assert_declined(&at, code, &v, reason);
             } else {
-                answer.assert(&at, code, &v);
+                answer.assert_on(backend, &at, code, &v);
                 assert_eq!(v["error"]["kind"].as_str(), error, "{at}: {v}");
             }
         }
@@ -379,7 +347,7 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         &ok_tla,
         &ok_cfg,
         &modes(dir.path(), "CompletePrunedInit"),
-        Some(Decline::MemberOrder),
+        None,
         Answer::new(0, (1, 3, 1)),
         None,
     );
@@ -409,15 +377,11 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = match name {
-            "NestedCap" | "NestedDiff" => Some(Decline::SetOrder),
-            _ => None,
-        };
         check_lazy(
             &tla,
             &cfg,
             &modes(dir.path(), name),
-            why,
+            None,
             Answer::new(0, (2, 2, 2)),
             None,
         );
@@ -456,10 +420,6 @@ fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
             }
             let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
             let what = format!("DelayedNested mode {i} {backend}: {v}");
-            if forced(backend) || !mode.is_empty() {
-                assert_declined(&what, code, &v, Decline::SetOrder);
-                continue;
-            }
             assert_eq!(code, Some(0), "{what}");
             assert_eq!(counts(&v), (129, 129, 129), "{what}");
         }
@@ -508,13 +468,12 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
     );
-    let why = Some(Decline::SetOrder);
     let pruned = Answer::new(0, (1, 2, 1));
     check_lazy(
         &pruned_tla,
         &pruned_cfg,
         &modes(dir.path(), "RuntimeConstraint"),
-        why,
+        None,
         pruned,
         None,
     );
@@ -522,11 +481,11 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         &kept_tla,
         &kept_cfg,
         &modes(dir.path(), "RuntimeConstraintKept"),
-        why,
+        None,
         Answer::new(75, (1, 2, 1)).trace(&["x = 0, y = {}"]),
         Some("next_evaluation"),
     );
-    check_lazy(&reads_tla, &reads_cfg, &[vec![]], why, pruned, None);
+    check_lazy(&reads_tla, &reads_cfg, &[vec![]], None, pruned, None);
     let (vp_tla, vp_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewPruned",
@@ -538,7 +497,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
     );
-    check_lazy(&vp_tla, &vp_cfg, &[vec![]], why, pruned, None);
+    check_lazy(&vp_tla, &vp_cfg, &[vec![]], None, pruned, None);
     let (vk_tla, vk_cfg) = write_spec(
         dir.path(),
         "RuntimeConstraintViewKept",
@@ -554,7 +513,7 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
         &vk_tla,
         &vk_cfg,
         &[vec![]],
-        why,
+        None,
         Answer::new(0, (2, 2, 2)),
         None,
     );
@@ -589,6 +548,13 @@ crate::support::case_tests! {
     ),
     cup_func_set => ("CupFuncSet", format!("[{{0}} -> ({CAP} \\cup {{}})]")),
     cup_tuple => ("CupTuple", format!("<<{CAP} \\cup {{}}, 0>>")),
+    cap_tuple => ("CapTuple", format!("<<{CAP}, 0>>")),
+    cap_record => ("CapRecord", format!("[a |-> {CAP}, b |-> 0]")),
+    cap_set => ("CapSet", format!("{{{CAP}}}")),
+    cap_function => ("CapFunction", format!("1 :> {CAP}")),
+    cap_nested => ("CapNested", format!("<<[a |-> <<{CAP} \\cup {{}}>>]>>")),
+    cap_let => ("CapLet", format!("LET b == {CAP} IN <<b, b>>")),
+    cap_if => ("CapIf", format!("IF x = 0 THEN <<{CAP}>> ELSE <<>>")),
 }
 
 fn check_union((set, expr): (&str, String)) {
@@ -603,12 +569,11 @@ fn check_union((set, expr): (&str, String)) {
     // after the initial state x = 0, y = {}
     let kname = format!("Kept{set}");
     let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), UNION_KEPT);
-    let why = Some(Decline::SetOrder);
     check_lazy(
         &tla,
         &cfg,
         &modes(dir.path(), &name),
-        why,
+        None,
         Answer::new(0, (1, 2, 1)),
         None,
     );
@@ -616,7 +581,7 @@ fn check_union((set, expr): (&str, String)) {
         &ktla,
         &kcfg,
         &modes(dir.path(), &kname),
-        why,
+        None,
         Answer::new(75, (1, 2, 1)).trace(&["x = 0, y = {}"]),
         Some("next_evaluation"),
     );
@@ -638,7 +603,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
             &tla,
             &cfg,
             &modes(dir.path(), &name),
-            Some(Decline::MemberOrder),
+            None,
             Answer::new(0, (0, 1, 1)),
             None,
         );
@@ -770,17 +735,6 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                     .collect();
                 let (code, v) = check(&tla, &cfg, backend, &mode);
                 let what = format!("{name} {backend} {mode:?}: {v}");
-                let why = match name {
-                    "FingerprintCount" => Some(Decline::SetOrder),
-                    "FingerprintFirst" => Some(Decline::MemberOrder),
-                    _ => None,
-                };
-                if let Some(why) = why
-                    && (forced(backend) || storage)
-                {
-                    assert_declined(&what, code, &v, why);
-                    continue;
-                }
                 assert_eq!(code, Some(75), "{what}");
                 assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
                 assert_eq!(counts(&v), want, "{what}");

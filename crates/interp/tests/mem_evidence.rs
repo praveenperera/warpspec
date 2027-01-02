@@ -70,6 +70,9 @@ impl PackedModel for Words<'_> {
     fn words(&self) -> u64 {
         1
     }
+    fn unbuilt(&self) -> &[u32] {
+        &[]
+    }
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
         Ok((self.decode)(tree, state[0]))
     }

@@ -1160,9 +1160,9 @@ pub enum InitStop {
     /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
     /// initial states before stopping on it
     Constraint(InitMessage),
-    /// Init raised before emitting its next state, with a fault the CPU can replay
+    /// Init raised on a state it lists no words of, with a fault the CPU can replay
     Generation {
-        fault: warpspec_abi::wire::claim::Fault,
+        fault: warpspec_abi::wire::claim::InitGeneration,
         message: InitMessage,
     },
 }
@@ -1239,6 +1239,9 @@ pub struct Meta {
     pub view: bool,
     /// Initial occurrences the search must replay without consulting the fingerprint table
     pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
+    /// The variables that a state the constraints drop, or raise on, may hold as a set TLC has
+    /// not built. Their words in such a state say nothing
+    pub unbuilt: Vec<u32>,
     /// The first error after the initial states already generated
     #[serde(deserialize_with = "Option::deserialize")]
     pub init_stop: Option<InitStop>,
@@ -1324,6 +1327,7 @@ impl Meta {
             symmetry: false,
             view: false,
             unkeyed_init: Vec::new(),
+            unbuilt: Vec::new(),
             init_stop: None,
             init_replay: InitReplay::LiveRegisters,
             inv_one_code: false,

@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_abi::{CHECK_EFFECT, FaultStage};
-use warpspec_sema::hir::Expr;
+use warpspec_sema::hir::{Expr, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
 };
@@ -160,7 +160,12 @@ enum Region {
     InitJudge(Option<usize>),
     NextBody,
     NextJudge,
+    /// Building what an initial or a successor state left unbuilt, to fingerprint it
+    InitFingerprint,
+    NextFingerprint,
     State,
+    /// The VIEW of a state, which TLC evaluates to fingerprint it
+    View,
     /// A liveness atom over a step, which reads both its states
     Edge,
     /// The search for an ENABLED's witness, met in a region of this kind
@@ -175,6 +180,8 @@ enum Searched {
     InitConstraint,
     Stored,
     Constraint,
+    InitFingerprint,
+    Fingerprint,
 }
 
 impl Region {
@@ -184,6 +191,8 @@ impl Region {
             Region::InitJudge(_) => Searched::InitConstraint,
             Region::NextBody | Region::State | Region::Edge => Searched::Stored,
             Region::NextJudge => Searched::Constraint,
+            Region::InitFingerprint => Searched::InitFingerprint,
+            Region::NextFingerprint | Region::View => Searched::Fingerprint,
             Region::Witness(from) => from,
         })
     }
@@ -191,9 +200,11 @@ impl Region {
     fn phase(self) -> EffectPhase {
         match self {
             Region::InitBody => EffectPhase::Init,
-            Region::InitJudge(_) => EffectPhase::InitCheck,
-            Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::State | Region::Edge | Region::Witness(_) => EffectPhase::State,
+            Region::InitJudge(_) | Region::InitFingerprint => EffectPhase::InitCheck,
+            Region::NextBody | Region::NextJudge | Region::NextFingerprint => {
+                EffectPhase::Successor
+            }
+            Region::State | Region::View | Region::Edge | Region::Witness(_) => EffectPhase::State,
         }
     }
 
@@ -204,6 +215,12 @@ impl Region {
             | Region::State
             | Region::Edge
             | Region::Witness(Searched::Init | Searched::Stored) => stage == FaultStage::Next,
+            Region::View
+            | Region::InitFingerprint
+            | Region::NextFingerprint
+            | Region::Witness(Searched::InitFingerprint | Searched::Fingerprint) => {
+                stage == FaultStage::Fingerprint
+            }
             Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
             Region::Witness(Searched::InitConstraint) => stage == FaultStage::Constraint,
             Region::NextJudge | Region::Witness(Searched::Constraint) => {
@@ -216,21 +233,32 @@ impl Region {
         match self {
             Region::InitBody
             | Region::InitJudge(_)
-            | Region::Witness(Searched::Init | Searched::InitConstraint) => false,
+            | Region::InitFingerprint
+            | Region::Witness(
+                Searched::Init | Searched::InitConstraint | Searched::InitFingerprint,
+            ) => false,
             Region::NextBody
             | Region::NextJudge
+            | Region::NextFingerprint
             | Region::State
+            | Region::View
             | Region::Edge
-            | Region::Witness(Searched::Stored | Searched::Constraint) => true,
+            | Region::Witness(Searched::Stored | Searched::Constraint | Searched::Fingerprint) => {
+                true
+            }
         }
     }
 
     fn judge(self) -> Region {
         match self {
-            Region::InitBody | Region::InitJudge(_) => Region::InitJudge(None),
+            Region::InitBody | Region::InitJudge(_) | Region::InitFingerprint => {
+                Region::InitJudge(None)
+            }
             Region::NextBody
             | Region::NextJudge
+            | Region::NextFingerprint
             | Region::State
+            | Region::View
             | Region::Edge
             | Region::Witness(_) => Region::NextJudge,
         }
@@ -249,6 +277,9 @@ struct Verifier<'p> {
     effects: u64,
     /// How many run-time loops enclose the point
     loops: u32,
+
+    /// The variables the candidate being judged left unbuilt, in order
+    unbuilt: Vec<VarId>,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -271,6 +302,8 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         scopes: vec![HashSet::new()],
         effects: 0,
         loops: 0,
+
+        unbuilt: Vec::new(),
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -294,7 +327,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::State))?;
     }
     if let Some(view) = &p.view {
-        v.scoped(|v| v.block_any(view, Region::State))?;
+        v.scoped(|v| v.block_any(view, Region::View))?;
     }
     if let Some(live) = &p.live {
         // an atom's 1-based number is the code its error returns, and a pruned state's
@@ -1281,9 +1314,11 @@ impl Verifier<'_> {
                         self.p.vars
                     )));
                 }
-                for x in state {
+                for x in state.iter().flatten() {
                     self.operand(x)?;
                 }
+                let unbuilt = state.iter().enumerate().filter(|(_, x)| x.is_none());
+                self.unbuilt = unbuilt.map(|(i, _)| VarId::from_index(i)).collect();
                 self.judge(judge, r.judge())
             }
         }
@@ -1298,7 +1333,44 @@ impl Verifier<'_> {
                 }
                 self.judge(check, Region::InitJudge(Some(*index)))
             }
-            Judge::Keep | Judge::Prune => Ok(()),
+            Judge::Fingerprint(build) => {
+                let r = match r {
+                    Region::InitJudge(_) => Region::InitFingerprint,
+                    Region::NextJudge => Region::NextFingerprint,
+                    Region::InitBody
+                    | Region::InitFingerprint
+                    | Region::NextBody
+                    | Region::NextFingerprint
+                    | Region::State
+                    | Region::View
+                    | Region::Edge
+                    | Region::Witness(_) => {
+                        return Err(CoreVerifyError::Candidate(format!(
+                            "a candidate fingerprinted in {r:?}"
+                        )));
+                    }
+                };
+                self.judge(build, r)
+            }
+            Judge::Keep(late) => {
+                if !late.iter().map(|(v, _)| v).eq(&self.unbuilt) {
+                    return Err(CoreVerifyError::Candidate(format!(
+                        "a candidate kept with {} variables built of {} unbuilt",
+                        late.len(),
+                        self.unbuilt.len()
+                    )));
+                }
+                late.iter().try_for_each(|(_, x)| self.operand(x).map(drop))
+            }
+            Judge::Prune(late) => {
+                let mut left = self.unbuilt.iter();
+                if !late.iter().all(|(v, _)| left.any(|u| u == v)) {
+                    return Err(CoreVerifyError::Candidate(
+                        "a dropped candidate with a variable built twice".into(),
+                    ));
+                }
+                late.iter().try_for_each(|(_, x)| self.operand(x).map(drop))
+            }
             Judge::Raise(site) => self.site(*site, r),
             Judge::Do(stmts, rest) => {
                 self.stmts(stmts, r)?;
@@ -1464,8 +1536,8 @@ mod tests {
                         }],
                     }),
                     body: Box::new(Action::Generate(Generated::Complete {
-                        state: vec![value],
-                        judge: Judge::Keep,
+                        state: vec![Some(value)],
+                        judge: Judge::Keep(Vec::new()),
                     })),
                 },
             }],

@@ -4,11 +4,15 @@ use std::fmt;
 
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Bound, Callable, Env, lookup};
+use super::super::undo::Trial;
 use super::super::value::Demand;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
+use super::super::{
+    AssignedFrom, Halt, MAX_UNROLL, Mode, R, Repeating, Spec, St, static_bool, too_large,
+    unsupported,
+};
 use super::binds::TupleWidth;
 use super::each::{Product, RowBody, Rows};
 use super::{SetVal, member_frames};
@@ -89,6 +93,29 @@ impl LazyDecline {
     }
 }
 
+/// A set to walk, with the state its expression reads
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) struct Walked<'a> {
+    pub expr: &'a Expr,
+    pub env: Env<'a>,
+    pub st: St<'a>,
+}
+
+impl<'a> Walked<'a> {
+    pub fn new(expr: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Self {
+        Walked {
+            expr,
+            env: env.clone(),
+            st: st.clone(),
+        }
+    }
+
+    /// The part `expr` of this set's expression
+    pub fn part(&self, expr: &'a Expr) -> Self {
+        Self::new(expr, &self.env, &self.st)
+    }
+}
+
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
 enum Keep<'a> {
     /// The members of this set
@@ -151,47 +178,8 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St<'a>,
     ) -> R<Stream<'a>> {
-        self.charge(1)?;
-        if st.mode.keeps_forms()
-            && let Some(v) = self.target(e, env, st)?
-            && let Some(assignment) = &st.primed[v.index()]
-            && let super::super::Binding::Witness(w) = &assignment.facts
-            && let Some(union) = &w.union
-        {
-            if union.order.replace(super::super::UnionOrder::Observed)
-                != super::super::UnionOrder::Fresh
-            {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "enumerating a lazy union after another use of the witness",
-                );
-            }
-            let source = &union.source;
-            let before = &union.before;
-            // only reuse a pure source. Replaying an effect would run it twice
-            if self.facts.effects.at(source.expr.id()).any() {
-                return unsupported(
-                    DeclineRule::EffectPlacement,
-                    "enumerating a previously assigned union with effects",
-                );
-            }
-            if let Some(body) = private_union(self.input, source.expr)
-                && !self.facts.effects.at(body.id()).any()
-            {
-                return self.stream(body, &None, before);
-            }
-            return self.stream(source.expr, &source.env, before);
-        }
-        if let Some(shared) = self.shared_repeats(st, e, env, 32)? {
-            return Err(Halt::from(shared.declined(e.id())));
-        }
-        let Some((e, source)) = self.unwrap_set_tracked(st, e, env) else {
-            return unsupported(
-                DeclineRule::LoweringCapacityLimit,
-                "an assignment through deeply nested set definitions",
-            );
-        };
-        let env = &source;
+        let set = self.walked_set(&Walked::new(e, env, st))?;
+        let (e, env, st) = (set.expr, &set.env, &set.st);
         let id = Some(e.id());
         // evaluating the call as a canonical set would discard repeated assignments
         if let ExprKind::Call(_, args) = &e.kind
@@ -203,7 +191,22 @@ impl<'a> Spec<'a> {
                 s.stream(body, env, st)
             });
         }
-        let class = self.form(st, e, env);
+        // an arm's repeats can be listed only where the condition is known
+        if let ExprKind::If(c, a, b) = &e.kind
+            && !self.enumerates_distinct(st, e, env)
+        {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            if let Some(holds) = static_bool(&c) {
+                return self.stream(if holds { a } else { b }, env, st);
+            }
+        }
+        if let ExprKind::Product(factors) = &e.kind
+            && !self.enumerates_distinct(st, e, env)
+            && let Some(rows) = self.repeated_rows(factors, env, st, id)?
+        {
+            return Ok(Stream::Static(rows));
+        }
+        let class = self.walk_class(st, e, env);
         // TLC keeps UNION lazily over some sets, listing the overlaps of their members
         if let ExprKind::Builtin(BuiltinId::BigUnion, args) = &e.kind
             && class.reduces() != Some(true)
@@ -245,7 +248,7 @@ impl<'a> Spec<'a> {
             });
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
-            if st.mode == super::super::Mode::Init
+            if st.mode == Mode::Init
                 && !self.facts.effects.at(e.id()).any()
                 && let Some(rows) = self.product_filter(b, p, env, st)?
             {
@@ -373,6 +376,109 @@ impl<'a> Spec<'a> {
         r
     }
 
+    /// The set TLC walks for `set`: the one a definition, an argument or a variable the path
+    /// assigned stands for. Declines where TLC may have built it in place, which ends its
+    /// repeats
+    pub(in crate::pipeline::specialize) fn walked_set(
+        &mut self,
+        set: &Walked<'a>,
+    ) -> R<Walked<'a>> {
+        let mut set = set.clone();
+        loop {
+            self.charge(1)?;
+            let Walked { expr, env, st } = &set;
+            if let Some(v) = self.target(expr, env, st)?
+                && let Some(Some(x)) = st.primed.get(v.index())
+                && let Some(from) = x.facts.repeats.clone()
+            {
+                set = self.assigned_set(&from, st.mode, expr.id())?;
+                continue;
+            }
+            if let Some(shared) = self.shared_repeats(st, expr, env, 32)? {
+                return Err(Halt::from(shared.declined(expr.id())));
+            }
+            let Some((expr, env)) = self.unwrap_set_tracked(st, expr, env) else {
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "an assignment through deeply nested set definitions",
+                );
+            };
+            return Ok(Walked::new(expr, &env, st));
+        }
+    }
+
+    /// The set a path assigned, as it was written
+    fn assigned_set(&self, from: &Repeating<'a>, mode: Mode, id: ExprId) -> R<Walked<'a>> {
+        if from.built.get() || self.loops > from.loops {
+            return Err(Halt::from(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: Some(id),
+                why: "walking an assigned set that may repeat members after another use of it, \
+                      which may have built it in place"
+                    .into(),
+            }));
+        }
+        let AssignedFrom {
+            value: source,
+            before,
+        } = &from.source;
+        // only reuse a pure source. Replaying an effect would run it twice
+        if self.facts.effects.at(source.expr.id()).any() {
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "enumerating a previously assigned union with effects",
+            );
+        }
+        // a successor that holds the definition's value has it built, a witness does not
+        if mode == Mode::Witness
+            && let Some(body) = private_union(self.input, source.expr)
+            && !self.facts.effects.at(body.id()).any()
+        {
+            return Ok(Walked::new(body, &None, before));
+        }
+        Ok(Walked::new(source.expr, &source.env, before))
+    }
+
+    /// The tuples of a product with a factor that repeats members, repeats included, where
+    /// every factor's members are known. TLC walks each factor as it lists itself
+    fn repeated_rows(
+        &mut self,
+        factors: &'a [Expr],
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Option<Vec<CanonValue>>> {
+        if factors.iter().any(|x| self.facts.effects.at(x.id()).any()) {
+            return Ok(None);
+        }
+        let lists = self.probe(|s| {
+            let mut lists = Vec::with_capacity(factors.len());
+            for x in factors {
+                match s.stream(x, env, st) {
+                    Ok(Stream::Static(members)) => lists.push(members),
+                    Ok(
+                        Stream::Walked(_)
+                        | Stream::Product(_)
+                        | Stream::Concat(_)
+                        | Stream::Tested(..),
+                    )
+                    | Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(Trial::Proof(None)),
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                }
+            }
+            Ok(Trial::Kept(Some(lists)))
+        })?;
+        let Some(lists) = lists else {
+            return Ok(None);
+        };
+        let factors = lists.iter().map(Vec::as_slice).collect();
+        let Ok(rows) = ops::product_rows(factors, MAX_UNROLL, "a product of sets") else {
+            return too_large("a product of sets", None, id);
+        };
+        let rows = rows.map(|row| self.tree.seq(row));
+        Ok(rows.collect::<Result<_, _>>().ok())
+    }
+
     /// A conditional can select different kinds of set on each iteration. Distinct
     /// enumeration is sufficient in both arms, even when their classes disagree.
     fn distinct_component(&self, st: &St, e: &'a Expr, env: &Env<'a>, fuel: u8) -> bool {
@@ -491,8 +597,8 @@ impl<'a> Spec<'a> {
             }
         }
         let swapped = match (
-            self.form(st, a, env).reduces(),
-            self.form(st, b, env).reduces(),
+            self.walk_class(st, a, env).reduces(),
+            self.walk_class(st, b, env).reduces(),
         ) {
             (Some(true) | Some(false), Some(false)) => false,
             (Some(false), Some(true)) => {

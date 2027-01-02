@@ -80,6 +80,10 @@
 //! - `model-or-set`: a value that is a model value in some states and a set in others, under
 //!   `\cup`, `\cap`, `\` and `UNION`, tested by `=`, `#`, `\in` and `\subseteq` in an invariant, a
 //!   guard or an update
+//! - `except-domain`: `EXCEPT` at a key of a function whose lazy domain has an empty part, where
+//!   the run chooses the function or a tuple, record, function or set holds it
+//! - `finite-sets`: `IsFiniteSet` of a set of functions, records, tuples, subsets or filtered
+//!   members over an operand whose test fails, that is infinite or that is no set
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -1352,6 +1356,10 @@ pub enum Template {
     FilterFault,
     /// Set operators and tests on a value that is a model value in some states
     ModelOrSet,
+    /// Updates of a function whose lazy domain has an empty part
+    ExceptDomain,
+    /// Questions whether a set built from a failing test or from no set is finite
+    FiniteSets,
 }
 
 /// Why a template skips a check before running it
@@ -1367,7 +1375,7 @@ const FUNCTION_ONLY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 27] = [
+    pub const ADVERSARIAL: [Template; 29] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1395,6 +1403,8 @@ impl Template {
         Template::PrunedAction,
         Template::FilterFault,
         Template::ModelOrSet,
+        Template::ExceptDomain,
+        Template::FiniteSets,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1428,6 +1438,8 @@ impl Template {
             Template::PrunedAction => "pruned-action",
             Template::FilterFault => "filter-fault",
             Template::ModelOrSet => "model-or-set",
+            Template::ExceptDomain => "except-domain",
+            Template::FiniteSets => "finite-sets",
         }
     }
 
@@ -1466,6 +1478,8 @@ impl Template {
             | Template::PrunedAction
             | Template::FilterFault
             | Template::ModelOrSet
+            | Template::ExceptDomain
+            | Template::FiniteSets
             | Template::RuntimeClassSet => &[],
         }
     }
@@ -1635,6 +1649,8 @@ impl Template {
             Template::PrunedAction => pruned_action(&mut rng),
             Template::FilterFault => filter_fault(&mut rng),
             Template::ModelOrSet => model_or_set(&mut rng),
+            Template::ExceptDomain => except_domain(&mut rng),
+            Template::FiniteSets => finite_sets(&mut rng),
         })
     }
 }
@@ -2248,6 +2264,154 @@ Inv == {inv}"
         made,
     );
     spec.features.extend([tested, guarded, used]);
+    spec
+}
+
+fn except_domain(rng: &mut Rng) -> TextSpec {
+    let top = rng.range(1, 4);
+    let (a, b) = (rng.range(1, 3), rng.range(1, 4));
+    let pairs = format!(r"({{{a}}} \X {{{b}}})");
+    let (emptied, part) = match rng.below(4) {
+        0 => ("empty_minus", format!(r"{pairs} \ {pairs}")),
+        1 => ("empty_cap", format!(r"{pairs} \cap {{<<{b}, 9>>}}")),
+        2 => ("empty_filter", format!(r"{{p \in {pairs} : p[1] > 9}}")),
+        _ => ("no_empty_part", "{}".to_string()),
+    };
+    let (joined, domain) = *rng.pick(&[
+        ("part_right", r"{A} \cup Part"),
+        ("part_left", r"Part \cup {A}"),
+        ("part_alone", "Part"),
+    ]);
+    let body = rng.pick(&["0", "x"]);
+    let (held, holder, path, binds) = *rng.pick(&[
+        ("held_plain", "F", "", ""),
+        ("held_choice", "IF x = Top THEN F ELSE G", "", ""),
+        (
+            "held_case",
+            "CASE x = Top -> F [] OTHER -> G",
+            "",
+            "",
+        ),
+        ("held_tuple", "<<F>>", "[1]", ""),
+        ("held_chosen_part", "<<IF x = Top THEN F ELSE G>>", "[1]", ""),
+        ("held_function", r"[k \in {1, 2} |-> F]", "[1]", ""),
+        ("held_record", "[a |-> F]", ".a", ""),
+        ("held_pair", "1 :> F", "[1]", ""),
+        ("held_merge", "(2 :> G) @@ (1 :> F)", "[1]", ""),
+        ("held_append", "Append(<<>>, F)", "[1]", ""),
+        ("held_tail", "Tail(<<G, F>>)", "[1]", ""),
+        ("held_member", "g", "", r"\A g \in {F} : "),
+        ("held_part_member", "g", "[1]", r"\E g \in {<<F>>} : "),
+        ("held_choose", r"CHOOSE g \in UNION {{F}} : TRUE", "", ""),
+        ("held_let", "g", "[1]", "LET g == <<F>> IN "),
+    ]);
+    let key = match rng.below(5) {
+        0 => a.to_string(),
+        1 => (a + rng.range(1, 3)).to_string(),
+        2 => format!("<<{a}, {b}>>"),
+        3 => "x".to_string(),
+        _ => "{1}".to_string(),
+    };
+    let (tested, test) = *rng.pick(&[
+        ("read_key", r"[A] \in {0, 5, x}"),
+        ("compared", " # <<99>>"),
+    ]);
+    let (used, next, inv) = *rng.pick(&[
+        ("except_invariant", r"x < Top /\ x' = x + 1", r"x < Top \/ Test"),
+        (
+            "except_update",
+            r"x < Top /\ x' = IF Test THEN x + 1 ELSE Top",
+            "TRUE",
+        ),
+        ("except_guard", r"x < Top /\ Test /\ x' = x + 1", "TRUE"),
+    ]);
+    let mut spec = small_case(
+        ", Sequences",
+        format!(
+            r"A == {a}
+Top == {top}
+Part == {part}
+F == [s \in {domain} |-> {body}]
+G == [s \in {{A}} |-> {body}]
+Test == {binds}[{holder} EXCEPT !{path}[{key}] = 5]{path}{test}
+Init == x = 0
+Next == {next}
+Inv == {inv}"
+        ),
+        "INVARIANT Inv\n",
+        false,
+        emptied,
+    );
+    spec.features.extend([joined, held, tested, used]);
+    spec
+}
+
+fn finite_sets(rng: &mut Rng) -> TextSpec {
+    let (top, k) = (rng.range(1, 4), rng.range(1, 9));
+    let (over, operand) = *rng.pick(&[
+        ("failing_test", r"{a \in SUBSET {x} : 1 \div 0 = 0}"),
+        ("late_failing_test", r"{a \in SUBSET {x} : 1 \div (Top - x) >= 0}"),
+        ("failing_cap", r"(SUBSET {x}) \cap ({x} \X {x})"),
+        ("passing_test", r"{a \in SUBSET {x} : a = {}}"),
+        ("no_members", r"{x} \ {x}"),
+        ("infinite", "Nat"),
+        ("interval", "1..x"),
+        ("over_tuple", "<<K, x>>"),
+        ("over_record", "[a |-> x]"),
+        ("over_function", r"[i \in {5} |-> x]"),
+        ("over_lazy_function", r"[i \in SUBSET {1} |-> x]"),
+        ("over_number", "x"),
+    ]);
+    let (asked, set) = *rng.pick(&[
+        ("function_domain", "[S -> {x}]"),
+        ("function_range", "[{K} -> S]"),
+        ("infinite_range", "[S -> Nat]"),
+        ("infinite_domain", "[Nat -> S]"),
+        ("product_left", r"S \X {x}"),
+        ("product_right", r"{x} \X S"),
+        ("record_field", "[a : {x}, b : S]"),
+        ("subsets", "SUBSET S"),
+        ("filtered", r"{i \in S : TRUE}"),
+        ("twice_filtered", r"{j \in {i \in S : TRUE} : TRUE}"),
+        ("joined", r"S \cup {K}"),
+        ("removed", r"S \ {K}"),
+        ("removed_from", r"Nat \ S"),
+        ("flattened", "UNION {S, S}"),
+        ("operand", "S"),
+    ]);
+    let (used, next, inv) = *rng.pick(&[
+        (
+            "finite_invariant",
+            r"x < Top /\ x' = x + 1",
+            r"x < Top \/ Finite",
+        ),
+        (
+            "infinite_invariant",
+            r"x < Top /\ x' = x + 1",
+            r"x < Top \/ ~Finite",
+        ),
+        (
+            "finite_update",
+            r"x < Top /\ x' = IF Finite THEN x + 1 ELSE Top",
+            "TRUE",
+        ),
+    ]);
+    let mut spec = small_case(
+        ", FiniteSets",
+        format!(
+            r"K == {k}
+Top == {top}
+S == {operand}
+Finite == IsFiniteSet({set})
+Init == x = 0
+Next == {next}
+Inv == {inv}"
+        ),
+        "INVARIANT Inv\n",
+        false,
+        over,
+    );
+    spec.features.extend([asked, used]);
     spec
 }
 
@@ -7288,6 +7452,73 @@ mod tests {
                     "mixed_invariant",
                     "mixed_deadlock",
                     "mixed_update",
+                ][..],
+            ),
+            (
+                Template::FiniteSets,
+                &[
+                    "failing_test",
+                    "late_failing_test",
+                    "failing_cap",
+                    "passing_test",
+                    "no_members",
+                    "infinite",
+                    "interval",
+                    "over_tuple",
+                    "over_record",
+                    "over_function",
+                    "over_lazy_function",
+                    "over_number",
+                    "function_domain",
+                    "function_range",
+                    "infinite_range",
+                    "infinite_domain",
+                    "product_left",
+                    "product_right",
+                    "record_field",
+                    "subsets",
+                    "filtered",
+                    "twice_filtered",
+                    "joined",
+                    "removed",
+                    "removed_from",
+                    "flattened",
+                    "operand",
+                    "finite_invariant",
+                    "infinite_invariant",
+                    "finite_update",
+                ][..],
+            ),
+            (
+                Template::ExceptDomain,
+                &[
+                    "empty_minus",
+                    "empty_cap",
+                    "empty_filter",
+                    "no_empty_part",
+                    "part_right",
+                    "part_left",
+                    "part_alone",
+                    "held_plain",
+                    "held_choice",
+                    "held_case",
+                    "held_tuple",
+                    "held_chosen_part",
+                    "held_function",
+                    "held_record",
+                    "held_pair",
+                    "held_merge",
+                    "held_append",
+                    "held_tail",
+                    "held_member",
+                    "held_part_member",
+                    "held_choose",
+                    "held_let",
+                    "read_key",
+                    "compared",
+                    "except_invariant",
+                    "except_update",
+                    "except_guard",
                 ][..],
             ),
             (

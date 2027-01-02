@@ -222,6 +222,8 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `pruned-action` | A `[][A]_x` property returns false, fails an `Assert` or divides by zero on a step that `CONSTRAINT` or `ACTION_CONSTRAINT` prunes. Constraints can also keep, discard or inspect a lazy intersection, difference or product |
 | `filter-fault` | Nested filters over listed pairs or lazy products, forced by membership, set operations, `SelectSeq` or `SortSeq`. A predicate can fail on a member other than the one queried |
 | `model-or-set` | A value that is a model value in some states and a set in others, under `\cup`, `\cap`, `\` and `UNION`. An invariant, a guard or an update tests the result by `=`, `#`, `\in` or `\subseteq` |
+| `except-domain` | `EXCEPT` at a key of a function whose lazy domain has an empty part. The run chooses the function, or a tuple, record, function or set holds it |
+| `finite-sets` | `IsFiniteSet` of a set of functions, records, tuples, subsets or filtered members over an operand whose test fails, that is infinite or that is no set |
 
 For `community-io` and `statement-cache`, each run starts with a separate copy of the spec and cfg. The comparison includes the names and bytes of the files the templates write.
 
@@ -289,7 +291,7 @@ The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these de
 | `pruned-action` | Four backend checks plus `threads,compact,spill` |
 | `stored-function` | Four backend checks plus `compact,spill,continue,continue-tlc,simulate,dfid` |
 | `random` | Four backend checks plus `default-ints,threads,compact,spill,continue,dfid` |
-| All others, including `bitwise`, `bag-queries`, `filter-fault` and `model-or-set` | Four backend checks plus `threads,compact,spill,continue,dfid` |
+| All others, including `bitwise`, `bag-queries`, `filter-fault`, `model-or-set`, `except-domain` and `finite-sets` | Four backend checks plus `threads,compact,spill,continue,dfid` |
 
 A report that names a different backend from the one requested is a fault. The cache counts come from the JSON report's `cache.hit`. The `warpspec tlc` commands use a private cache and one worker. Their text output omits the backend and cache status, so both are `unreported`. A miss can occur in an existing directory when a different backend compiles the model. Only new model directories under `<cache>/v1/models/` are removed after the spec. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
 

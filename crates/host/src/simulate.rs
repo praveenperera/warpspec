@@ -512,7 +512,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                 let action = P::overflow_action(&cur, PrunedChecks::Checked);
                 let is_tlc_error = matches!(action, Some(OverflowAction::Slot { fault, .. }) if Raised::of(Some(fault)).is_some());
                 if !is_tlc_error {
-                    let pruning = matches!(action, Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning());
+                    let pruning = matches!(action, Some(OverflowAction::Slot { stage, .. }) if stage.on_successor());
                     if pruning {
                         tally.generated += 1;
                     }
@@ -649,7 +649,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                         }
                         let pruning = matches!(
                             P::overflow_action(&cur, PrunedChecks::Checked),
-                            Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning()
+                            Some(OverflowAction::Slot { stage, .. }) if stage.on_successor()
                         );
                         if pruning {
                             tally.generated += 1;
@@ -782,7 +782,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                     // a state
                     let pruning = matches!(
                         P::overflow_action(&cur, PrunedChecks::Checked),
-                        Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning()
+                        Some(OverflowAction::Slot { stage, .. }) if stage.on_successor()
                     );
                     tally.generated += overflow_generated_at(at_gen, pruning);
                     return Walk::Failed(Failure {

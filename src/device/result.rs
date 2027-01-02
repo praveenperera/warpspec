@@ -19,9 +19,9 @@ use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{
     Acceptance, Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, Check,
     ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
-    ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
-    LassoStates, Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop,
-    SuccessorCheck, TemporalStatus, TrapStage, Visit,
+    ExpansionFault, Fault, History, InitExit, InitFault, InitGeneration, InitGenerationStage,
+    InitTail, InitialCheck, Lasso, LassoExit, LassoStates, Node, PartialState, Predicate, Progress,
+    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{
     DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, TrapReason,
@@ -1317,7 +1317,10 @@ fn init_failure(
             }
         }
         Candidate::Fault { site, raised, .. } => Failure::Check {
-            check: InitFault::Generation(fault(*site, *raised)?),
+            check: InitFault::Generation(InitGeneration {
+                fault: fault(*site, *raised)?,
+                stage: InitGenerationStage::Init,
+            }),
             bits: ERR_ENCODING | ERR_INVARIANT,
         },
         Candidate::Overflow { site, reason, .. } => Failure::Encoding {

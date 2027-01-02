@@ -30,6 +30,7 @@ pub(crate) struct CachedModel {
     intern: Option<Intern>,
     pub(crate) init_replay: InitReplay,
     pub(crate) unkeyed_init: usize,
+    unbuilt: Vec<u32>,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
     slot_famw: Option<u64>,
@@ -107,6 +108,7 @@ impl CachedModel {
             intern: image.intern().cloned(),
             init_replay: recorded.init_replay,
             unkeyed_init: recorded.unkeyed_init.len(),
+            unbuilt: recorded.unbuilt.clone(),
             checks_liveness,
             module_digest: image.module_digest().to_owned(),
             slot_famw,
@@ -177,6 +179,10 @@ impl PackedModel for CachedModel {
 
     fn words(&self) -> u64 {
         self.meta.words as u64
+    }
+
+    fn unbuilt(&self) -> &[u32] {
+        &self.unbuilt
     }
 
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {

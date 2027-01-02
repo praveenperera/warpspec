@@ -34,23 +34,25 @@ use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
     Bind, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
 };
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, StateAdmission};
 use warpspec_value::canon::CanonValue;
 
 use super::env::{
     Bound, Callable, Env, FrameAlloc, LazyArgument, NameId, Scoped, let_frame, lookup, push,
 };
 use super::join::Arrivals;
-use super::sets::{BoundMember, BoundWalk, Stream, TupleWidth, stmts_pure};
+use super::sets::{BoundMember, BoundWalk, Stream, TupleWidth, Walked, stmts_pure};
+use super::sites::Raising;
+use super::undo::Trial;
 use super::value::{Demand, operator, static_domains};
 use super::{
-    Before, Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder,
-    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, unsupported,
+    AssignedFrom, Before, Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Repeating,
+    SlotValue, SourceId, Spec, St, judge_prefix, prefix, sorts, static_bool, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreVal, Domain, EffectPhase, FoldSource, Generated,
-    IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_needs_runtime, action_raises,
-    each_action_stmt,
+    Action, Bound as PlanBound, CoreBinOp, CoreVal, Domain, EffectPhase, FaultSite, FoldSource,
+    Generated, IterPlan, Judge, Late, LoopPlan, MANY, Seek, Sort, Stmt, action_needs_runtime,
+    action_raises, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -195,20 +197,7 @@ impl<'a> Cont<'a> {
             pending.push(*e);
             rest = next;
         }
-        let mut seen = HashSet::new();
-        while let Some(e) = pending.pop() {
-            spec.control.tick()?;
-            if matches!(e.kind, ExprKind::Var(id) if id == v) {
-                return Ok(true);
-            }
-            if let ExprKind::Call(op, _) | ExprKind::OpRef(op) = e.kind
-                && seen.insert(op)
-            {
-                pending.push(&spec.input.program.ops[op].body);
-            }
-            e.each_child(&mut |child| pending.push(child));
-        }
-        Ok(false)
+        mentions(spec, pending, v)
     }
 
     /// Whether a path that goes on with it has nothing left to walk but its end, which is as
@@ -403,11 +392,11 @@ impl<'a> Spec<'a> {
             Cont::Collect => Ok(Action::Disabled),
             Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
             Cont::Compose(right, env, output, rest) => {
-                let st = self.resume_from(st, output);
+                let st = self.resume_from(st, output)?;
                 self.scoped(right, env, rest.clone(), st)
             }
             Cont::Test(right, env, output) => {
-                let st = self.resume_from(st, output);
+                let st = self.resume_from(st, output)?;
                 self.region(|s| {
                     let holds = s.truth(right, env, &st, "an action")?;
                     s.guarded(holds, Rc::new(Cont::Found), st)
@@ -722,21 +711,31 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        let otherwise = |s: &mut Self, k, st| match els {
-            Some(els) => s.act(els, env, k, st),
-            None => s.next_conj(k, st),
-        };
+        self.either(
+            (c, then.id()),
+            |s, k, st| s.act(then, env, k, st),
+            |s, k, st| match els {
+                Some(els) => s.act(els, env, k, st),
+                None => s.next_conj(k, st),
+            },
+            k,
+            st,
+        )
+    }
+
+    /// Walks `then` where `c` holds and `els` elsewhere. `site` names the conditional
+    fn either(
+        &mut self,
+        (c, site): (CoreVal, ExprId),
+        then: impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> A,
+        els: impl Fn(&mut Self, Rc<Cont<'a>>, St<'a>) -> A,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
         match static_bool(&c) {
-            Some(true) => self.act(then, env, k, st),
-            Some(false) => otherwise(self, k, st),
-            None => self.branches(
-                c,
-                then.id(),
-                &k,
-                &st,
-                |s, k, st| s.act(then, env, k, st),
-                otherwise,
-            ),
+            Some(true) => then(self, k, st),
+            Some(false) => els(self, k, st),
+            None => self.branches(c, site, &k, &st, then, els),
         }
     }
 
@@ -752,11 +751,83 @@ impl<'a> Spec<'a> {
     ) -> A {
         match self.target(lhs, env, &st)? {
             Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.value(rhs, env, &st)?;
-                let binding = self.binding(Given::Value, rhs, env, &st);
+                if let Some(shared) = self.handed_on(rhs, env, &st)? {
+                    let mut st = st;
+                    st.primed[v.index()] = Some(shared);
+                    return self.next_conj(k, st);
+                }
+                let x = self.assigned_value(rhs, env, &st)?;
+                let binding = self.value_binding(&x, rhs, env, &st);
                 self.assign(v, x, &binding, k, st)
             }
             Some(_) | None => self.guard_value(e, env, k, st),
+        }
+    }
+
+    /// What `rhs` holds where it names a variable the path gave a set that may repeat members:
+    /// TLC hands that set on, so whatever builds it for one of the two builds it for both
+    fn handed_on(
+        &self,
+        rhs: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<Option<super::Assignment<'a>>> {
+        let Some(v) = self.target(rhs, env, st)? else {
+            return Ok(None);
+        };
+        let given = st.primed[v.index()].as_ref();
+        Ok(given.filter(|x| x.facts.repeats.is_some()).cloned())
+    }
+
+    /// What `x' = rhs` leaves in `x'`. TLC evaluates `rhs` and builds its sets only once it
+    /// fingerprints the successor, so where building can fail the path goes on without the value
+    fn assigned_value(&mut self, rhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SlotValue> {
+        if !matches!(st.mode, Mode::Init | Mode::Next)
+            || self.facts.effects.at(rhs.id()).any()
+            || self.computed(st, rhs, env)
+        {
+            return self.value(rhs, env, st).map(SlotValue::Built);
+        }
+        let evaluated = self.trial(|s| s.stops(|s| s.value_by(rhs, env, st, Demand::Evaluated)));
+        let evaluated = match evaluated? {
+            Some(stops) => stops,
+            None => return self.value(rhs, env, st).map(SlotValue::Built),
+        };
+        let built = self.probe(|s| {
+            let first = s.b.sites().len();
+            let v = s.value(rhs, env, st)?;
+            let as_evaluated = s.b.sites()[first..].iter().all(|site| {
+                (evaluated.iter())
+                    .any(|e| (&e.cause, &e.label, e.expr) == (&site.cause, &site.label, site.expr))
+            });
+            Ok(match as_evaluated {
+                true => Trial::Kept(Some(v)),
+                false => Trial::Proof(None),
+            })
+        });
+        match built {
+            Ok(Some(v)) => return Ok(SlotValue::Built(v)),
+            Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => {}
+            Err(h @ Halt::Halted(_)) => return Err(h),
+        }
+        self.value_by(rhs, env, st, Demand::Evaluated)?;
+        self.sources.push(Rc::new(AssignedFrom {
+            value: Scoped {
+                expr: rhs,
+                env: env.clone(),
+            },
+            before: st.clone(),
+        }));
+        Ok(SlotValue::Unbuilt(SourceId(self.sources.len() - 1)))
+    }
+
+    /// The faults and traps `f` can stop at, none where it always stops
+    fn stops<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<Option<Vec<FaultSite>>> {
+        let first = self.b.sites().len();
+        match f(self) {
+            Ok(_) => Ok(Some(self.b.sites()[first..].to_vec())),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            Err(h @ Halt::Halted(_)) => Err(h),
         }
     }
 
@@ -772,12 +843,75 @@ impl<'a> Spec<'a> {
     ) -> A {
         match self.target(lhs, env, &st)? {
             Some(v) if st.primed[v.index()].is_none() => {
-                let s = self.stream(set, env, &st)?;
-                let binding = self.binding(Given::Part, set, env, &st);
-                self.assign_in(v, s, &binding, k, st)
+                let set = Walked::new(set, env, &st);
+                self.assign_from(v, set, k, st)
             }
             Some(_) | None => self.guard_value(e, env, k, st),
         }
+    }
+
+    /// Gives `v` each member of `set`. Where the set may repeat members, TLC walks the one an IF
+    /// or a CASE chooses as it is written
+    fn assign_from(&mut self, v: VarId, set: Walked<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+        if !self.enumerates_distinct(&set.st, set.expr, &set.env) {
+            let written = self.walked_set(&set)?;
+            match &written.expr.kind {
+                ExprKind::If(c, a, b) => {
+                    let c = self.truth(c, &written.env, &written.st, "an IF condition")?;
+                    let arm = |x| {
+                        let set = written.part(x);
+                        move |s: &mut Self, k, st| s.assign_from(v, set.clone(), k, st)
+                    };
+                    return self.either((c, a.id()), arm(a), arm(b), k, st);
+                }
+                ExprKind::Case(arms, other) => {
+                    return self.assign_case(v, arms, other.as_deref(), &written, k, st);
+                }
+                ExprKind::Call(_, args) if !args.is_empty() => {
+                    if let Application::Operator(OperatorCall::Global(op, args)) =
+                        application(self.input, written.expr, Entry::Value)?
+                    {
+                        let Walked { env, st: at, .. } = &written;
+                        return self.called(
+                            &Callable::Global(op),
+                            args,
+                            env,
+                            at,
+                            |s, body, env| s.assign_from(v, Walked::new(body, env, at), k, st),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let members = self.stream(set.expr, &set.env, &set.st)?;
+        let binding = self.binding(Given::Part, set.expr, &set.env, &set.st);
+        self.assign_in(v, members, &binding, k, st)
+    }
+
+    fn assign_case(
+        &mut self,
+        v: VarId,
+        arms: &'a [(Expr, Expr)],
+        other: Option<&'a Expr>,
+        case: &Walked<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        let Some(((p, x), rest)) = arms.split_first() else {
+            return match other {
+                Some(o) => self.assign_from(v, case.part(o), k, st),
+                None => self.no_case(case.expr),
+            };
+        };
+        let c = self.truth(p, &case.env, &case.st, "a CASE guard")?;
+        self.either(
+            (c, x.id()),
+            |s, k, st| s.assign_from(v, case.part(x), k, st),
+            |s, k, st| s.assign_case(v, rest, other, case, k, st),
+            k,
+            st,
+        )
     }
 
     /// `x' \subseteq set`, which assigns `x'` each subset, as `x' \in SUBSET set`
@@ -938,14 +1072,20 @@ impl<'a> Spec<'a> {
     }
 
     /// The step `output` starting instead from the state the path `walked` assigned
-    fn resume_from(&mut self, walked: St<'a>, output: &St<'a>) -> St<'a> {
-        St {
+    fn resume_from(&mut self, walked: St<'a>, output: &St<'a>) -> R<St<'a>> {
+        if (walked.primed.iter().flatten()).any(|x| x.held.built().is_none()) {
+            return unsupported(
+                DeclineRule::IntermediateState,
+                "an intermediate state holding a set TLC has not built",
+            );
+        }
+        Ok(St {
             before: Before::Walked {
                 id: self.frames.next(),
                 state: walked.primed.into(),
             },
             ..output.clone()
-        }
+        })
     }
 
     /// The value `v` has in the state `st` starts from, as an assignment of its successor.
@@ -963,7 +1103,7 @@ impl<'a> Spec<'a> {
         };
         let binding = match st.mode.keeps_forms() {
             true => Binding::witness(self.facts.forms.current(v)),
-            false => Binding::Stored,
+            false => Binding::default(),
         };
         Some(binding.bind(now))
     }
@@ -980,26 +1120,17 @@ impl<'a> Spec<'a> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
                 Some(o) => self.act(o, env, k, st),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    "Attempted to evaluate a CASE with no conditions true".into(),
-                    Some(e.id()),
-                ),
+                None => self.no_case(e),
             };
         };
         let c = self.truth(p, env, &st, "a CASE guard")?;
-        match static_bool(&c) {
-            Some(true) => self.act(x, env, k, st),
-            Some(false) => self.act_case(rest, other, env, k, st, e),
-            None => self.branches(
-                c,
-                x.id(),
-                &k,
-                &st,
-                |s, k, st| s.act(x, env, k, st),
-                |s, k, st| s.act_case(rest, other, env, k, st, e),
-            ),
-        }
+        self.either(
+            (c, x.id()),
+            |s, k, st| s.act(x, env, k, st),
+            |s, k, st| s.act_case(rest, other, env, k, st, e),
+            k,
+            st,
+        )
     }
 
     /// The rest of the path, run only where `ok` holds
@@ -1070,29 +1201,63 @@ impl<'a> Spec<'a> {
     }
 
     fn binding(&self, given: Given, rhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Binding<'a> {
-        if !st.mode.keeps_forms() {
-            return Binding::Stored;
-        }
-        let form =
-            self.form_scope(st)
-                .assignment(self.input, self.active_frozen(), given, rhs, env);
-        let union = (matches!(given, Given::Value)
-            && self.form(st, rhs, env) == SetClass::Lazy(LazyForm::Union))
-        .then(|| WitnessUnion {
-            source: Scoped {
-                expr: rhs,
-                env: env.clone(),
-            },
-            before: st.clone(),
-            order: std::cell::Cell::new(UnionOrder::Fresh),
+        let form = st.mode.keeps_forms().then(|| {
+            let scope = self.form_scope(st);
+            Rc::new(scope.assignment(self.input, self.active_frozen(), given, rhs, env))
         });
-        Binding::Witness(Rc::new(WitnessValue { form, union }))
+        Binding {
+            form,
+            repeats: None,
+        }
+    }
+
+    /// [`Self::binding`] of `held`, the value of `rhs`
+    fn value_binding(
+        &self,
+        held: &SlotValue,
+        rhs: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> Binding<'a> {
+        let set = (held.built())
+            .is_none_or(|v| matches!(sorts::of(v), Sort::Set(_) | Sort::Dynamic | Sort::Bottom));
+        let repeats = if set {
+            self.repeating(rhs, env, st)
+        } else {
+            None
+        };
+        Binding {
+            repeats,
+            ..self.binding(Given::Value, rhs, env, st)
+        }
+    }
+
+    /// How a later walk lists the value of `rhs`, where it may be a set that repeats members
+    fn repeating(&self, rhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Option<Rc<Repeating<'a>>> {
+        let class = self.walk_class(st, rhs, env);
+        let listed_once = class.reduces() == Some(true)
+            || class == SetClass::Lazy(LazyForm::Infinite)
+            || self.enumerates_distinct(st, rhs, env);
+        (!listed_once).then(|| {
+            Rc::new(Repeating {
+                source: AssignedFrom {
+                    value: Scoped {
+                        expr: rhs,
+                        env: env.clone(),
+                    },
+                    before: st.clone(),
+                },
+                class,
+                loops: self.loops,
+                built: Rc::default(),
+            })
+        })
     }
 
     fn assign(
         &mut self,
         v: VarId,
-        x: CoreVal,
+        x: impl Into<SlotValue>,
         binding: &Binding<'a>,
         k: Rc<Cont<'a>>,
         mut st: St<'a>,
@@ -1117,7 +1282,8 @@ impl<'a> Spec<'a> {
         if st.mode != Mode::Init {
             return self.each(s, &st, &assign);
         }
-        if matches!(binding, Binding::Stored)
+        if binding.form.is_none()
+            && binding.repeats.is_none()
             && match self.init_expansion {
                 InitExpansion::UnrollOnly => false,
                 InitExpansion::ShareStored => ms.len() > 1 && !k.mentions(self, v)?,
@@ -1161,7 +1327,7 @@ impl<'a> Spec<'a> {
         let sort = sorts::elem(&sorts::of(&set));
         let elem = self.b.fresh_temp(sort.clone());
         let x = CoreVal::Dynamic(elem, sort.clone());
-        let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()))?;
+        let body = self.region(|s| s.assign(v, x, &Binding::default(), k.clone(), st.clone()))?;
         let mut plain = true;
         each_action_stmt(&body, &mut |_| plain = false);
         if !plain && ms.len() <= MAX_UNROLL {
@@ -1686,8 +1852,8 @@ impl<'a> Spec<'a> {
             let (slot, now) = match part {
                 Part::Variable(v) => (*v, self.carried(*v, &st)),
                 Part::Apart(f, env) => {
-                    let now = self.value(f.sub, env, &st)?;
-                    let now = self.binding(Given::Value, f.sub, env, &st).bind(now);
+                    let now = self.value(f.sub, env, &st)?.into();
+                    let now = self.value_binding(&now, f.sub, env, &st).bind(now);
                     (VarId::from_index(f.slot as usize), Some(now))
                 }
                 Part::Whole(x, env) => {
@@ -1713,7 +1879,9 @@ impl<'a> Spec<'a> {
                 // a variable assigned earlier on the path compares its value with the
                 // current one
                 (Some(x), Some(now)) => {
-                    let (x, now) = (x.observe().clone(), now.observe().clone());
+                    let (x, now) = (self.read_assignment(&x), self.read_assignment(&now));
+                    let x = self.held_value(x, Demand::Normalized)?;
+                    let now = self.held_value(now, Demand::Normalized)?;
                     let same = self.eq(x, now, Some(e.id()))?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);
@@ -1727,6 +1895,10 @@ impl<'a> Spec<'a> {
     /// then ACTION_CONSTRAINT in order
     fn candidate(&mut self, st: St<'a>) -> A {
         self.charge(st.primed.len())?;
+        // TLC builds every set of a state it fingerprints
+        for x in st.primed.iter().flatten() {
+            self.read_assignment(x);
+        }
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
             let site = match st.mode {
@@ -1757,21 +1929,24 @@ impl<'a> Spec<'a> {
                     None,
                 ),
             };
+            let assigned = st.primed.into_iter().map(|a| match a.map(|x| x.held) {
+                None => Ok(None),
+                Some(SlotValue::Built(v)) => Ok(Some(v)),
+                Some(SlotValue::Unbuilt(_)) => unsupported(
+                    DeclineRule::LazyValue,
+                    "an incomplete state holding a set TLC has not built",
+                ),
+            });
             return Ok(Action::Generate(Generated::Incomplete {
-                assigned: st.primed.into_iter().map(|a| a.map(|x| x.value)).collect(),
+                assigned: assigned.collect::<R<_>>()?,
                 site,
             }));
         }
-        let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
         self.open();
-        // a register holds the value as the variable's stored form does
-        let state: Vec<CoreVal> = (state.into_iter().enumerate())
-            .map(|(i, v)| {
-                let sort = self.var_sort(VarId::from_index(i));
-                match self.has_arena() {
-                    true => self.convert(v, &sort, None),
-                    false => v,
-                }
+        let state: Vec<SlotValue> = (st.primed.into_iter().flatten().enumerate())
+            .map(|(i, x)| match x.held {
+                SlotValue::Built(v) => SlotValue::Built(self.stored_form(VarId::from_index(i), v)),
+                unbuilt @ SlotValue::Unbuilt(_) => unbuilt,
             })
             .collect();
         let stmts = self.close();
@@ -1808,56 +1983,108 @@ impl<'a> Spec<'a> {
         let judge = self.judge(&cs, &state);
         self.phase = before;
         let judge = judge?;
+        let state = state.iter().map(|x| x.built().cloned()).collect();
         Ok(prefix(
             stmts,
             Action::Generate(Generated::Complete { state, judge }),
         ))
     }
 
-    /// The candidate `state`, which every constraint lets through. TLC sorts the sets in it
-    /// before it looks the state up, and stops at one it cannot sort
-    fn kept(&mut self, state: &[CoreVal]) -> R<Judge> {
-        let unsorted: Vec<_> = (state.iter())
-            .filter(|v| !self.always_sorted(v))
-            .cloned()
-            .collect();
-        if unsorted.is_empty() {
-            return Ok(Judge::Keep);
+    /// `x` as a register holds it, in the stored form of variable `v`
+    fn stored_form(&mut self, v: VarId, x: CoreVal) -> CoreVal {
+        match self.has_arena() {
+            true => {
+                let sort = self.var_sort(v);
+                self.convert(x, &sort, None)
+            }
+            false => x,
         }
-        if self.phase == EffectPhase::InitCheck {
-            return unsupported(
-                DeclineRule::IncomparableOperands,
-                "an initial state that may hold a set TLC cannot sort",
-            );
-        }
-        let before = std::mem::replace(&mut self.stage, FaultStage::Constraint);
-        self.open();
-        let sorts = unsorted.into_iter().try_for_each(|v| self.sort_whole(&v));
-        let r = match sorts {
-            Ok(()) => Ok(()),
-            Err(h) => Err(self.closed(h)),
+    }
+
+    /// The constraints hold, so TLC fingerprints the candidate `state`, which sorts the sets it
+    /// holds and lists those it left unbuilt, in the variables' order. Under a VIEW it lists
+    /// none, and on a random walk it does neither
+    fn kept(&mut self, state: &[SlotValue]) -> R<Judge> {
+        let walks = self.input.config.admission == StateAdmission::RandomWalk;
+        let lists = !walks && self.input.plan.view.is_none();
+        let raising = |raises| match raises {
+            true => Raising::Own,
+            false => Raising::Entry,
         };
+        let mut open = Vec::new();
+        for (v, held) in slots(state) {
+            match held {
+                SlotValue::Built(x) if self.always_sorted(x) => {}
+                SlotValue::Built(_) => open.push((v, held.clone(), raising(!walks))),
+                SlotValue::Unbuilt(_) => open.push((v, held.clone(), raising(lists))),
+            }
+        }
+        if open.is_empty() {
+            return Ok(Judge::Keep(Vec::new()));
+        }
+        let before = std::mem::replace(&mut self.stage, FaultStage::Fingerprint);
+        let judge = self.late(open, Judge::Keep);
         self.stage = before;
+        Ok(Judge::Fingerprint(Box::new(judge?)))
+    }
+
+    /// A constraint is false, and TLC checks the candidate `state` before it drops it. What such
+    /// a check reads is built where nothing can fail, and elsewhere stops the run
+    fn dropped(&mut self, state: &[SlotValue]) -> R<Judge> {
+        let mut read = Vec::new();
+        for (v, held) in slots(state) {
+            if matches!(held, SlotValue::Unbuilt(_)) && self.checks_read(v)? {
+                read.push((v, held.clone(), Raising::Entry));
+            }
+        }
+        if read.is_empty() {
+            return Ok(Judge::Prune(Vec::new()));
+        }
+        self.late(read, Judge::Prune)
+    }
+
+    /// Sorts the built values of `open` and builds the others, in order
+    fn late(&mut self, open: Vec<(VarId, SlotValue, Raising)>, end: fn(Late) -> Judge) -> R<Judge> {
+        self.open();
+        let mut late = Late::new();
+        let built = open.into_iter().try_for_each(|(v, held, raising)| {
+            self.raising(raising, |s| match held {
+                SlotValue::Built(x) => s.sort_whole(&x),
+                unbuilt @ SlotValue::Unbuilt(_) => {
+                    let x = s.held_value(unbuilt, Demand::Fingerprinted)?;
+                    late.push((v, s.stored_form(v, x)));
+                    Ok(())
+                }
+            })
+        });
+        let judge = match built {
+            Ok(()) => Ok(end(late)),
+            Err(h) => self.closed(h).map(Fails::judge),
+        };
         let stmts = self.close();
-        Ok(judge_prefix(
-            stmts,
-            match r {
-                Ok(()) => Judge::Keep,
-                Err(f) => f.map(Fails::judge)?,
-            },
-        ))
+        Ok(judge_prefix(stmts, judge?))
+    }
+
+    /// Whether a check TLC makes of a candidate it drops may read `v`
+    fn checks_read(&self, v: VarId) -> R<bool> {
+        let checks = &self.input.checks;
+        let of = (checks.invariants.iter())
+            .chain(&checks.init)
+            .chain(&checks.action)
+            .map(|c| c.expr);
+        mentions(self, of.collect(), v)
     }
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
+    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[SlotValue]) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return self.kept(state);
         };
         let values = state.iter().cloned();
         let st = St::new(
             *mode,
-            values.map(|v| Some(Binding::Stored.bind(v))).collect(),
+            values.map(|v| Some(Binding::default().bind(v))).collect(),
         );
         let entries = self.entries;
         self.open();
@@ -1870,22 +2097,30 @@ impl<'a> Spec<'a> {
         self.stage = before;
         let check_stmts = self.close();
         let guarded = stmts_may_raise(&check_stmts);
+        let dropped = |s: &mut Self| {
+            let before = std::mem::replace(&mut s.stage, *stage);
+            let judge = s.conditional(|s| s.dropped(state));
+            s.stage = before;
+            judge
+        };
         // successful constant predicates disappear, so the residual tree cannot
         // recover a raising predicate's place by counting preceding checks
-        let init_check = self.phase == EffectPhase::InitCheck && (guarded || r.is_err());
+        let init_check = self.phase == EffectPhase::InitCheck
+            && (guarded || r.is_err() || state.iter().any(|x| x.built().is_none()));
         let j = match r {
             Ok(v) => match static_bool(&v) {
                 Some(true) if guarded => self.conditional(|s| s.judge(rest, state)),
                 Some(true) => self.judge(rest, state),
-                Some(false) => Ok(Judge::Prune),
+                Some(false) => dropped(self),
                 None => {
                     self.open();
                     let then = self.conditional(|s| s.judge(rest, state));
                     let stmts = self.close();
-                    then.map(|then| Judge::If {
+                    let then = judge_prefix(stmts, then?);
+                    Ok(Judge::If {
                         cond: v,
-                        then: Box::new(judge_prefix(stmts, then)),
-                        els: Box::new(Judge::Prune),
+                        then: Box::new(then),
+                        els: Box::new(dropped(self)?),
                     })
                 }
             },
@@ -1902,6 +2137,29 @@ impl<'a> Spec<'a> {
             check
         })
     }
+}
+
+/// Each variable of `state` with what it holds, in order
+fn slots(state: &[SlotValue]) -> impl Iterator<Item = (VarId, &SlotValue)> {
+    (state.iter().enumerate()).map(|(i, x)| (VarId::from_index(i), x))
+}
+
+/// Whether evaluating one of `exprs` may read `v`, through the definitions they name
+fn mentions<'a>(spec: &Spec<'a>, mut pending: Vec<&'a Expr>, v: VarId) -> R<bool> {
+    let mut seen = HashSet::new();
+    while let Some(e) = pending.pop() {
+        spec.control.tick()?;
+        if matches!(e.kind, ExprKind::Var(id) | ExprKind::Primed(id) if id == v) {
+            return Ok(true);
+        }
+        if let ExprKind::Call(op, _) | ExprKind::OpRef(op) = e.kind
+            && seen.insert(op)
+        {
+            pending.push(&spec.input.program.ops[op].body);
+        }
+        e.each_child(&mut |child| pending.push(child));
+    }
+    Ok(false)
 }
 
 /// Whether any statement in `stmts` can raise a fault, guarding later constraints

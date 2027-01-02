@@ -1,5 +1,6 @@
 //! Typed fault classification splitting encoding limits, core TLC evaluation errors, false
-//! `Assert`, standard-module errors, `CONSTRAINT` errors, and `ACTION_CONSTRAINT` errors.
+//! `Assert`, standard-module errors, `CONSTRAINT` errors, `ACTION_CONSTRAINT` errors, and
+//! errors raised fingerprinting a successor.
 
 /// Low 2-bit mask selecting the base fault kind.
 pub const FAULT_KIND_MASK: u32 = 3;
@@ -15,8 +16,11 @@ pub const FAULT_ASSERT: u32 = 3;
 pub const FAULT_CONSTRAINT: u32 = 4;
 /// Stage flag: fault raised evaluating an `ACTION_CONSTRAINT` on `(source, successor)`.
 pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
-/// Mask for either pruning check stage (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`).
-pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+/// Stage flag: fault raised fingerprinting a successor the constraints keep, which evaluates
+/// the `VIEW` and lists every set the successor holds unbuilt.
+pub const FAULT_FINGERPRINT: u32 = 1 << 12;
+/// Mask for every stage after `Next` generated the successor.
+pub const FAULT_ON_SUCCESSOR: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT | FAULT_FINGERPRINT;
 
 /// Flag set beside [`FAULT_EVAL`] when a standard module's operator raised the error (TLC BFS
 /// exit 255 rather than core evaluator exit 75).
@@ -40,7 +44,7 @@ pub const FAULT_TRAP_MASK: u32 = 0xF << FAULT_TRAP_SHIFT;
 
 /// Mask of every defined bit in a wire `fault` code.
 pub const FAULT_VALID_MASK: u32 = FAULT_KIND_MASK
-    | FAULT_PRUNING
+    | FAULT_ON_SUCCESSOR
     | FAULT_MODULE
     | FAULT_UNDEFINED
     | FAULT_UNKNOWN
@@ -234,7 +238,7 @@ impl FaultCause {
     /// trap IDs, or conflicting flags set together).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
-        let base = code & !FAULT_PRUNING;
+        let base = code & !FAULT_ON_SUCCESSOR;
         match base & !FAULT_TRAP_MASK {
             FAULT_OVERFLOW if base == FAULT_OVERFLOW => Some(Self::EncodingLimit),
             FAULT_OVERFLOW => match TrapReason::from_code(base >> FAULT_TRAP_SHIFT) {
@@ -368,17 +372,21 @@ pub enum FaultStage {
     Constraint,
     /// Inside an `ACTION_CONSTRAINT` on `(source, successor)`.
     ActionConstraint,
+    /// Fingerprinting a successor the constraints keep. TLC counts it as generated, and its
+    /// fingerprint never reaches the seen set.
+    Fingerprint,
 }
 
 impl FaultStage {
+    /// The stage a wire code flags, `None` when it flags more than one.
     #[inline]
-    pub const fn of_code(code: u32) -> Self {
-        if code & FAULT_ACTION_CONSTRAINT != 0 {
-            Self::ActionConstraint
-        } else if code & FAULT_CONSTRAINT != 0 {
-            Self::Constraint
-        } else {
-            Self::Next
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code & FAULT_ON_SUCCESSOR {
+            0 => Some(Self::Next),
+            FAULT_CONSTRAINT => Some(Self::Constraint),
+            FAULT_ACTION_CONSTRAINT => Some(Self::ActionConstraint),
+            FAULT_FINGERPRINT => Some(Self::Fingerprint),
+            _ => None,
         }
     }
 
@@ -388,18 +396,25 @@ impl FaultStage {
             Self::Next => 0,
             Self::Constraint => FAULT_CONSTRAINT,
             Self::ActionConstraint => FAULT_ACTION_CONSTRAINT,
+            Self::Fingerprint => FAULT_FINGERPRINT,
         }
     }
 
+    /// Whether `Next` had generated the successor, which TLC then counts. TLC runs none of
+    /// these checks when it rebuilds the last step of a trace.
     #[inline]
-    pub const fn is_pruning(self) -> bool {
-        matches!(self, Self::Constraint | Self::ActionConstraint)
+    pub const fn on_successor(self) -> bool {
+        match self {
+            Self::Next => false,
+            Self::Constraint | Self::ActionConstraint | Self::Fingerprint => true,
+        }
     }
 
     wire_tags! {
         Next => "next",
         Constraint => "constraint",
         ActionConstraint => "action_constraint",
+        Fingerprint => "fingerprint",
     }
 }
 
@@ -430,7 +445,7 @@ impl RaisedKind {
 
 /// Complete typed fault classification, explicitly separating encoding limits and typed
 /// traps from core evaluation errors, false assertions, standard-module errors, state
-/// `CONSTRAINT` errors, and `ACTION_CONSTRAINT` errors.
+/// `CONSTRAINT` errors, `ACTION_CONSTRAINT` errors, and fingerprint errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaultKind {
     /// Value outside warpspec's state encoding while evaluating `Next`.
@@ -451,6 +466,8 @@ pub enum FaultKind {
     ConstraintError(FaultCause),
     /// Fault raised while evaluating an `ACTION_CONSTRAINT` on `(source, successor)`.
     ActionConstraintError(FaultCause),
+    /// Fault raised while fingerprinting a successor the constraints keep.
+    FingerprintError(FaultCause),
 }
 
 impl FaultKind {
@@ -469,22 +486,23 @@ impl FaultKind {
             },
             FaultStage::Constraint => Self::ConstraintError(cause),
             FaultStage::ActionConstraint => Self::ActionConstraintError(cause),
+            FaultStage::Fingerprint => Self::FingerprintError(cause),
         }
     }
 
     /// Decodes a wire `fault` code (`FAULT_*` bitmask) into a typed [`FaultKind`].
-    /// Returns `None` for `0`, unknown bits, or contradictory flags (`FAULT_CONSTRAINT` and
-    /// `FAULT_ACTION_CONSTRAINT` set together, `FAULT_MODULE`/`FAULT_UNDEFINED`/`FAULT_UNKNOWN`
+    /// Returns `None` for `0`, unknown bits, or contradictory flags (more than one stage of
+    /// [`FAULT_ON_SUCCESSOR`], `FAULT_MODULE`/`FAULT_UNDEFINED`/`FAULT_UNKNOWN`
     /// without `FAULT_EVAL`, or trap bits without `FAULT_OVERFLOW`).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
-        if code & FAULT_PRUNING == FAULT_PRUNING {
+        let Some(stage) = FaultStage::of_code(code) else {
             return None;
-        }
+        };
         let Some(cause) = FaultCause::from_code(code) else {
             return None;
         };
-        Some(Self::new(cause, FaultStage::of_code(code)))
+        Some(Self::new(cause, stage))
     }
 
     /// Encodes this [`FaultKind`] back into its wire `FAULT_*` code.
@@ -504,7 +522,9 @@ impl FaultKind {
             Self::ModuleError => FaultCause::ModuleError,
             Self::UndefinedIdent => FaultCause::UndefinedIdent,
             Self::UnknownError => FaultCause::UnknownError,
-            Self::ConstraintError(c) | Self::ActionConstraintError(c) => c,
+            Self::ConstraintError(c)
+            | Self::ActionConstraintError(c)
+            | Self::FingerprintError(c) => c,
         }
     }
 
@@ -521,13 +541,14 @@ impl FaultKind {
             | Self::UnknownError => FaultStage::Next,
             Self::ConstraintError(_) => FaultStage::Constraint,
             Self::ActionConstraintError(_) => FaultStage::ActionConstraint,
+            Self::FingerprintError(_) => FaultStage::Fingerprint,
         }
     }
 
-    /// Whether this fault was raised by a pruning check (`CONSTRAINT` or `ACTION_CONSTRAINT`).
+    /// Whether `Next` had generated the successor this fault was raised on.
     #[inline]
-    pub const fn is_pruning(self) -> bool {
-        self.stage().is_pruning()
+    pub const fn on_successor(self) -> bool {
+        self.stage().on_successor()
     }
 
     /// Typed [`TrapReason`] if this fault is a compiled model trap (at any stage).
@@ -567,7 +588,7 @@ pub enum NextFault {
 }
 
 impl NextFault {
-    // retain the low overflow kind and bit 7 (code 129) for ABI v21 compatibility
+    // retain the low overflow kind and bit 7 (code 129) for ABI compatibility
     const FORK_BIT: u32 = 1 << 7;
     const FORK: u32 = Self::FORK_BIT | FAULT_OVERFLOW;
 

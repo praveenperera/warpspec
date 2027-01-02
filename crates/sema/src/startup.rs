@@ -816,6 +816,9 @@ pub trait PackedModel {
     fn matches_slots(&self, claim: &warpspec_abi::wire::claim::ExitClaim) -> bool;
     /// State width in words
     fn words(&self) -> u64;
+    /// The variables that a state the constraints drop, or raise on, may hold as a set TLC has
+    /// not built, whose words there say nothing
+    fn unbuilt(&self) -> &[u32];
     /// Read one state in the projection's canonical tree
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String>;
 }

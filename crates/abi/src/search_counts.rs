@@ -477,6 +477,8 @@ pub enum InitEnd {
     Generation,
     /// Assignment failed before the state was checked
     Incomplete,
+    /// Fingerprinting the last complete state raised, which has no words to check
+    Fingerprint,
     /// A check failed on the last complete state
     Check,
 }
@@ -494,7 +496,11 @@ impl InitTail {
         if inserted > checked {
             return None;
         }
-        let emitted = checked.checked_add(u64::from(end == InitEnd::Incomplete))?;
+        let unlisted = match end {
+            InitEnd::Incomplete | InitEnd::Fingerprint => 1,
+            InitEnd::Generation | InitEnd::Check => 0,
+        };
+        let emitted = checked.checked_add(unlisted)?;
         match (mode, self) {
             (CheckMode::Dfid, Self::Batch { remaining }) => {
                 // DFID checks only a fully constructed vector

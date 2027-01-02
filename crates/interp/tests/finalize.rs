@@ -1321,8 +1321,9 @@ mod compiled {
     use super::*;
     use warpspec_abi::wire::claim::{
         Acceptance, Admission, BfsExit, Candidate, Check, ContinueExit, Edge, Emission, ExitClaim,
-        Expansion, FinishedCounts, History, InitExit, InitFault, InitTail, InitialCheck, Lasso,
-        LassoExit, LassoStates, Node, Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
+        Expansion, FinishedCounts, History, InitExit, InitFault, InitGeneration,
+        InitGenerationStage, InitTail, InitialCheck, Lasso, LassoExit, LassoStates, Node,
+        Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
     };
     use warpspec_interp::{
         CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, CompilerInput,
@@ -1967,9 +1968,12 @@ Show == [n |-> x]"#,
                 SearchExit::Bfs(BfsExit::InitFailure(InitExit {
                     checked: vec![root(1)],
                     tail: InitTail::Immediate,
-                    failure: InitFault::Generation(Fault {
-                        site: 0,
-                        raised: RaisedKind::Module,
+                    failure: InitFault::Generation(InitGeneration {
+                        fault: Fault {
+                            site: 0,
+                            raised: RaisedKind::Module,
+                        },
+                        stage: InitGenerationStage::Init,
                     }),
                 }))
             },

@@ -1,6 +1,6 @@
 //! Where a run stops: each check, the site it reports and the code it returns
 
-use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
@@ -126,7 +126,7 @@ impl<'m> Ctx<'m> {
         ok: StagedVal,
         var: VarId,
     ) -> LR<()> {
-        let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
+        let kind = FaultKind::new(FaultCause::EncodingLimit, self.stage);
         carry(|k| b.guard(ok, |b| k.hold(self.fail_at(b, kind, site_of(var)))))
     }
 
@@ -142,7 +142,7 @@ impl<'m> Ctx<'m> {
                 Some(fs) => fs.fault(),
                 None => return bug("a check at an unknown site"),
             },
-            None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+            None => FaultKind::new(FaultCause::EncodingLimit, self.stage),
         };
         self.fail_kind(b, kind)
     }
@@ -154,7 +154,7 @@ impl<'m> Ctx<'m> {
         // by whether it was raised before the successor was generated (0) or on it
         let at = if kind.is_non_tlc_stop() {
             warpspec_abi::NO_SITE
-        } else if self.generated || kind.stage() != FaultStage::Next {
+        } else if kind.on_successor() {
             warpspec_abi::GENERATED_SITE
         } else {
             0

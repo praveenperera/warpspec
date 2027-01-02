@@ -105,8 +105,8 @@ Next == Step(Print(2,2)) \/ Step(1)",
         assert_eq!(
             slot.body,
             Action::Generate(Generated::Complete {
-                state: vec![CoreVal::Static(value)],
-                judge: Judge::Keep
+                state: vec![Some(CoreVal::Static(value))],
+                judge: Judge::Keep(Vec::new())
             })
         );
     }
@@ -166,8 +166,8 @@ Next == \E i \in 1..2 : LET v == i * 10 IN \E j \in {3} : x' = v + j",
         assert_eq!(
             slot.body,
             Action::Generate(Generated::Complete {
-                state: vec![CoreVal::Static(input.startup.tree.int(n))],
-                judge: Judge::Keep
+                state: vec![Some(CoreVal::Static(input.startup.tree.int(n)))],
+                judge: Judge::Keep(Vec::new())
             })
         );
     }

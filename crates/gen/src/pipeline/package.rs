@@ -242,6 +242,12 @@ impl PackedModel for CompiledPackage {
     fn words(&self) -> u64 {
         self.plan.schema.state_words
     }
+    fn unbuilt(&self) -> &[u32] {
+        match &self.artifact {
+            CompiledArtifact::Verdict(m) => &m.module().meta.unbuilt,
+            CompiledArtifact::Probe(m) => &m.module().meta.unbuilt,
+        }
+    }
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
         self.layout()
             .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?

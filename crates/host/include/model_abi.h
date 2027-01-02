@@ -36,7 +36,8 @@
  * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. Version 18
  * adds tlc_action_ids for trace recovery. Version 19 separates the runtime operations of Init
  * and Next from those of checks. Version 20 appends unanswered to ws_model_intern. Version 21
- * appends traced_ordered, the ordered trace walk, which names the action behind each build.
+ * appends traced_ordered, the ordered trace walk, which names the action behind each build, and
+ * lets overflow_fault and traced_ordered's codes flag WS_FAULT_FINGERPRINT.
  *
  * A runner reads versions 1 to 17, which releases had, and 21; no release had 18 to 20, so it
  * refuses them. What an older table does not say stays unknown: a run that depends on it stops
@@ -91,7 +92,10 @@
    ACTION_CONSTRAINT's, on the successor Next built, which TLC counts as generated */
 #define WS_FAULT_CONSTRAINT 4u
 #define WS_FAULT_ACTION_CONSTRAINT 8u
-#define WS_FAULT_PRUNING (WS_FAULT_CONSTRAINT | WS_FAULT_ACTION_CONSTRAINT)
+/* version 21: fingerprinting the successor failed, which evaluates the VIEW and lists every set
+   the successor holds unbuilt */
+#define WS_FAULT_FINGERPRINT 4096u
+#define WS_FAULT_ON_SUCCESSOR (WS_FAULT_CONSTRAINT | WS_FAULT_ACTION_CONSTRAINT | WS_FAULT_FINGERPRINT)
 
 /* flags in an invariants_hold code, beside 1 + the failing invariant's index */
 #define WS_INV_EVAL_ERROR (1u << 30)
@@ -331,7 +335,8 @@ typedef struct {
        overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell; from
        version 14 with WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT set when the check was
        the CONSTRAINT's or ACTION_CONSTRAINT's, and from version 15 with WS_FAULT_MODULE beside
-       a standard module's evaluation error */
+       a standard module's evaluation error, and from version 21 with WS_FAULT_FINGERPRINT when
+       fingerprinting the successor failed */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
        the PROPERTY's [][A]_v conjuncts on s -> t, or 0 when none does or the model cannot tell */
@@ -369,13 +374,13 @@ typedef struct {
     /* version 14, optional: variable var of the successor Next built from state whose
        CONSTRAINT or ACTION_CONSTRAINT check stopped the slot overflow_slot names (overflow_fault
        flags WS_FAULT_CONSTRAINT or WS_FAULT_ACTION_CONSTRAINT), visited as decode_var visits a
-       state's; nonzero when the model cannot decode it or the check was Next's */
+       state's; nonzero when the model cannot decode it or another check failed */
     uint32_t (*decode_overflow_var)(void *ctx, const uint64_t *state, size_t var, const ws_value_visitor *v, void *user);
     /* version 14, optional: the first build from state that fails in Next itself (skipping
-       CONSTRAINT and ACTION_CONSTRAINT checks, which TLC does not run when rebuilding a trace's
+       the checks WS_FAULT_ON_SUCCESSOR flags, which TLC does not run when rebuilding a trace's
        last step), returning its fault code (1 an encoding overflow, 2 an evaluation error, 3 a
        false Assert, 129 a fork past WS_MULT_MAX) and writing its slot to *slot_out, or 0 when every failing build from state
-       was a pruning check. When omitted and overflow_fault reports a pruning fault after a
+       was such a check. When omitted and overflow_fault reports one after a
        stop, whether Next itself fails during trace rebuild is unknown */
     uint32_t (*overflow_next)(void *ctx, const uint64_t *state, uint32_t *slot_out);
     /* version 15: TLC's error evaluating a CONSTRAINT on the initial state after the last state

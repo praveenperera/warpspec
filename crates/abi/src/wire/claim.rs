@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 11;
+pub const VERSION: u64 = 13;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -304,8 +304,20 @@ pub enum TrapStage {
     Next,
     Constraint,
     ActionConstraint,
+    Fingerprint,
     Property,
     Invariant,
+}
+
+impl From<crate::FaultStage> for TrapStage {
+    fn from(stage: crate::FaultStage) -> Self {
+        match stage {
+            crate::FaultStage::Next => Self::Next,
+            crate::FaultStage::Constraint => Self::Constraint,
+            crate::FaultStage::ActionConstraint => Self::ActionConstraint,
+            crate::FaultStage::Fingerprint => Self::Fingerprint,
+        }
+    }
 }
 
 /// Why the engine stopped without a TLC answer
@@ -463,10 +475,10 @@ pub enum ConstraintKind {
 }
 
 impl ConstraintKind {
-    /// The constraint a build's failed check belongs to, `None` for a check Next made
+    /// The constraint a build's failed check belongs to, `None` for a check of another stage
     pub fn of(stage: crate::FaultStage) -> Option<Self> {
         match stage {
-            crate::FaultStage::Next => None,
+            crate::FaultStage::Next | crate::FaultStage::Fingerprint => None,
             crate::FaultStage::Constraint => Some(Self::State),
             crate::FaultStage::ActionConstraint => Some(Self::Action),
         }
@@ -1549,12 +1561,31 @@ pub struct InitExit {
     rename_all = "snake_case"
 )]
 pub enum InitFault {
-    /// Raised before the next occurrence
-    Generation(Fault),
+    /// Raised on no checked occurrence
+    Generation(InitGeneration),
     /// Unassigned variables
     Incomplete(PartialState),
     /// Last checked occurrence
     Check(InitialCheck),
+}
+/// A fault of Init that no listed state holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitGeneration {
+    /// What raised
+    pub fault: Fault,
+    /// Whether the state it raised on was generated
+    pub stage: InitGenerationStage,
+}
+/// How far Init got with the state it raised on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitGenerationStage {
+    /// Evaluating Init, before its next state
+    Init,
+    /// Fingerprinting the next state, which TLC has counted. It holds a set TLC cannot list,
+    /// so it has no words
+    Fingerprint,
 }
 /// Incomplete concrete state
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1641,6 +1672,13 @@ pub enum ExpansionFault {
         constraint: ConstraintKind,
         fault: Fault,
     },
+    /// Fingerprinting raised on the state this occurrence generated, which the constraints
+    /// keep and no emission lists: it holds a value TLC leaves unbuilt, which has no words.
+    /// Where the state has words the emission lists it, as [`SuccessorCheck::View`] does
+    Fingerprint {
+        occurrence: Occurrence,
+        fault: Fault,
+    },
     /// Last complete emission failed
     Check(SuccessorCheck),
     /// No emissions
@@ -1648,6 +1686,17 @@ pub enum ExpansionFault {
 }
 
 impl ExpansionFault {
+    /// Whether TLC counts a successor as generated that no emission of the row lists
+    pub fn counts_unlisted(&self) -> bool {
+        match self {
+            Self::Constraint { .. } | Self::Fingerprint { .. } => true,
+            Self::Next { .. }
+            | Self::SuccessorUnassigned { .. }
+            | Self::Check(_)
+            | Self::Deadlock => false,
+        }
+    }
+
     /// The VIEW raised on the `state` that `occurrence` generated: the emission the row
     /// ends with, and the failure, which holds of no other emission
     pub fn view(occurrence: Occurrence, state: Vec<u64>, fault: Fault) -> (Emission, Self) {

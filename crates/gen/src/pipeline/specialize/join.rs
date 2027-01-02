@@ -20,7 +20,7 @@ use warpspec_sema::hir::{ExprId, VarId};
 use super::action::{Cont, one_path};
 use super::expansion::Written;
 use super::outcome::{Fails, Halt};
-use super::{Assignment, Before, Binding, Mode, R, Spec, St, sorts, unsupported};
+use super::{Assignment, Before, Binding, Mode, R, SlotValue, Spec, St, sorts, unsupported};
 use crate::pipeline::DeclineRule;
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Def, Sort, Stmt, TempId};
 
@@ -261,20 +261,24 @@ impl<'a> Spec<'a> {
                 return None;
             }
             // one temporary both branches name was bound before them
-            if given.iter().all(|a| a.value == first.value) {
+            if given.iter().all(|a| a.held == first.held) {
                 row.settled.push((i, Settled::Assigned(first.clone())));
                 continue;
             }
+            let values: Vec<&CoreVal> = given.iter().filter_map(|a| a.held.built()).collect();
+            if values.len() != given.len() {
+                return None;
+            }
             let v = VarId::from_index(i);
-            let now = |a: &&Assignment| match &a.value {
+            let now = |x: &&CoreVal| match x {
                 CoreVal::Dynamic(t, _) => reads.get(t) == Some(&v),
                 CoreVal::Static(_) => false,
             };
-            if given.iter().all(now) {
+            if values.iter().all(now) {
                 row.settled.push((i, Settled::Current(first.facts.clone())));
                 continue;
             }
-            let mut sorts: Vec<Sort> = given.iter().map(|a| sorts::of(&a.value)).collect();
+            let mut sorts: Vec<Sort> = values.into_iter().map(sorts::of).collect();
             if guarded {
                 // a path that stops at a guard yields what the variable holds now
                 if i >= self.vars() {
@@ -333,8 +337,15 @@ impl<'a> Spec<'a> {
             parts.push(self.bool(st.is_some()));
         }
         for (i, _) in &row.slots {
-            parts.push(match st.and_then(|st| st.primed[*i].as_ref()) {
-                Some(a) => a.value.clone(),
+            let assigned = st.and_then(|st| st.primed[*i].as_ref());
+            parts.push(match assigned.map(|a| &a.held) {
+                Some(SlotValue::Built(x)) => x.clone(),
+                Some(SlotValue::Unbuilt(_)) => {
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "a joined path that left a set unbuilt",
+                    );
+                }
                 None => self.now(VarId::from_index(*i)),
             });
         }

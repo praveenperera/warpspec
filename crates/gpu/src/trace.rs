@@ -10,6 +10,7 @@ use std::fmt;
 use std::ops::Range;
 
 use warpspec_abi::trace_recovery::TraceSlots;
+use warpspec_abi::wire::claim::ConstraintKind;
 use warpspec_abi::{FaultKind, PrunedCodes, SiteRef, TRUNCATED_SITE, classify_site};
 use warpspec_lir::admission::{Admitted, Trace};
 use warpspec_lir::meta::{InitEvidence, InitItem, PrunedFail};
@@ -401,7 +402,7 @@ impl OrderedRecords {
 /// and a TLC error raises in Next, with no word of the successor known
 fn failed(at: usize, fault: u32, site: u64, words: usize) -> Result<Candidate, OrderedRecordError> {
     let kind = FaultKind::from_code(fault).ok_or(OrderedRecordError::Fault { at, code: fault })?;
-    if kind.is_pruning() && kind.raised().is_some() {
+    if ConstraintKind::of(kind.stage()).is_some() && kind.raised().is_some() {
         return Err(OrderedRecordError::Constraint { at });
     }
     let classified = classify_site(site);

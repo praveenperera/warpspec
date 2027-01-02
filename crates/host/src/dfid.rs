@@ -370,11 +370,15 @@ impl<St: Copy> Expansion<St> {
                 },
                 None => return Err(eyre!("invalid pruned check {code:#x}")),
             },
-            BuildOutcome::Failed { fault, site } => Failed {
-                fault: Fault::from_code(fault).ok_or_else(|| eyre!("invalid build fault {fault:#x}"))?,
-                site: (site != warpspec_abi::NO_SITE).then_some(site),
-                stage: Stage::of_code(fault),
-            },
+            BuildOutcome::Failed { fault, site } => {
+                let kind = warpspec_abi::FaultKind::from_code(fault)
+                    .ok_or_else(|| eyre!("invalid build fault {fault:#x}"))?;
+                Failed {
+                    fault: kind.cause().into(),
+                    site: (site != warpspec_abi::NO_SITE).then_some(site),
+                    stage: kind.stage(),
+                }
+            }
             BuildOutcome::Fork => Failed {
                 fault: Fault::Overflow, site: Some(warpspec_abi::FORK_SITE), stage: Stage::Next,
             },
@@ -764,8 +768,9 @@ impl<P: Spec> Search<P> {
         let Some(failed) = row.failed else { return Ok(None) };
         classify_trap(failed.fault.trap_reason())?;
         // a TLC error needs the complete vector, an encoding stop gives no verdict
-        if (failed.stage.is_pruning() && !failed.fault.is_non_tlc_stop())
-            || matches!(failed.site, Some(warpspec_abi::GENERATED_SITE | warpspec_abi::INCOMPLETE_SITE))
+        if (failed.stage.on_successor() && !failed.fault.is_non_tlc_stop())
+            || failed.stage == Stage::Fingerprint
+            || failed.site == Some(warpspec_abi::INCOMPLETE_SITE)
             || (P::meta().view && failed.site.is_none())
         {
             return Err(Failure::Unsettled(INCOMPLETE));

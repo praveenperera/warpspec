@@ -11,7 +11,7 @@ use std::fmt;
 use std::ops::Deref;
 
 use warpspec_abi::RaisedKind;
-use warpspec_abi::wire::claim::Admission;
+use warpspec_abi::wire::claim::{Admission, InitGenerationStage};
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -191,6 +191,8 @@ pub(crate) enum WitnessMismatch {
     },
     InitialGenerationFaultMismatch {
         site: u64,
+        expected_stage: InitGenerationStage,
+        actual_stage: InitGenerationStage,
         expected_raised: RaisedKind,
         actual_raised: Option<RaisedKind>,
     },
@@ -581,11 +583,13 @@ impl fmt::Display for WitnessMismatch {
             }
             Self::InitialGenerationFaultMismatch {
                 site,
+                expected_stage,
+                actual_stage,
                 expected_raised,
                 actual_raised,
             } => write!(
                 f,
-                "initial generation fault mismatch (site {site}, expected {expected_raised:?}, got {actual_raised:?})"
+                "initial generation fault mismatch (site {site}, expected {expected_raised:?} at {expected_stage:?}, got {actual_raised:?} at {actual_stage:?})"
             ),
             Self::UnexpectedFailureAfterAdmissionError => {
                 write!(
@@ -920,10 +924,8 @@ pub(super) trait Evidence: Sized {
         error: &Fault,
     ) -> R<()>;
 
-    /// Whether the claim says that TLC generated the next state and failed to sort a set in it,
-    /// which compiled code does after the constraints and in their stage. Called where
-    /// fingerprinting the state raised
-    fn failed_to_sort(&mut self) -> R<bool>;
+    /// Checks the error fingerprinting raised on the state just generated
+    fn failed_fingerprint(&mut self, error: &Fault) -> R<()>;
 
     /// Check a constraint error on the initial candidate before admission
     fn failed_constraint(
@@ -1030,11 +1032,6 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn failed_to_sort(&mut self) -> R<bool> {
-        Ok(false)
-    }
-
-    #[inline]
     fn failed_view(
         &mut self,
         _: crate::value::Budget<'_>,
@@ -1042,6 +1039,11 @@ impl Evidence for Live {
         _: Option<u64>,
         _: &Fault,
     ) -> R<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn failed_fingerprint(&mut self, _: &Fault) -> R<()> {
         Ok(())
     }
 
@@ -1122,7 +1124,11 @@ mod tests {
 
     use warpspec_abi::wire::claim;
 
-    use super::{MISMATCH_PREFIX, WitnessMismatch, check, cursor::Cursor, words::StateWords};
+    use super::{
+        MISMATCH_PREFIX, WitnessMismatch, check,
+        cursor::Cursor,
+        words::{PackedWords, StateWords},
+    };
     use crate::error::Fault;
 
     fn internal_message(res: Result<impl std::fmt::Debug, Fault>) -> String {
@@ -1138,7 +1144,10 @@ mod tests {
         assert_eq!(cursor.advance(2).unwrap(), 0);
         let split_order = internal_message(cursor.advance(1));
 
-        let packed = StateWords::Packed(HashMap::new());
+        let packed = StateWords::Packed(PackedWords {
+            states: HashMap::new(),
+            unbuilt: Vec::new(),
+        });
         let missing_packed = internal_message(packed.decode(&[42]));
 
         let scalar = StateWords::Scalar(Vec::new());

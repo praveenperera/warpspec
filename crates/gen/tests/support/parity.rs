@@ -2116,7 +2116,7 @@ fn verify_compiled_bfs(
             let counted = matches!(
                 site,
                 warpspec_abi::INCOMPLETE_SITE | warpspec_abi::GENERATED_SITE
-            ) || (fault.stage().is_pruning() && fault.raised().is_some());
+            ) || (fault.stage().on_successor() && fault.raised().is_some());
             if let Some((d, g, depth)) = reference.counts {
                 let got = (
                     found.distinct,

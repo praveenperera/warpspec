@@ -66,6 +66,8 @@ pub(super) struct LiveFns {
 pub(super) struct Faults {
     /// The bits its `FAULT_*` codes give a meaning
     pub(super) bits: u32,
+    /// Whether the site alone tells a failed VIEW from an error of Next
+    pub(super) names_view_by_site: bool,
     pub(super) slot: Option<StateCodeFn>,
     pub(super) code: Option<StateCodeFn>,
     pub(super) site: Option<HashFn>,
@@ -642,7 +644,13 @@ unsafe impl CompiledCode for LibraryCode {
             None => OverflowAction::Unnamed,
             Some(slot) => {
                 let code = self.fault_code(s);
-                OverflowAction::Slot { slot, fault: Fault::from_code(code).unwrap_or(Fault::Overflow), site: self.fault_site(s), stage: Stage::of_code(code) }
+                let site = self.fault_site(s);
+                let (fault, flagged) = Fault::and_stage(code);
+                let stage = match (flagged, site.map(classify_site)) {
+                    (Stage::Next, Some(SiteRef::Generated)) if self.faults.names_view_by_site => Stage::Fingerprint,
+                    (Stage::Next | Stage::Constraint | Stage::ActionConstraint | Stage::Fingerprint, _) => flagged,
+                };
+                OverflowAction::Slot { slot, fault, site, stage }
             }
         })
     }
@@ -653,7 +661,7 @@ unsafe impl CompiledCode for LibraryCode {
                 return Ok(NextOverflow::None);
             }
             return Ok(match self.first_failure(s, true)? {
-                OverflowAction::Slot { stage, .. } if stage.is_pruning() => NextOverflow::Unknown,
+                OverflowAction::Slot { slot, stage, .. } if stage.on_successor() => NextOverflow::Unknown { slot },
                 failed @ (OverflowAction::Slot { .. } | OverflowAction::Unnamed) => NextOverflow::Action(failed),
             });
         };
@@ -668,6 +676,12 @@ unsafe impl CompiledCode for LibraryCode {
                 (Fault::from_code(code).ok_or_else(|| eyre!("code {code:#x}, which the model ABI does not define"))?, None)
             }
         };
+        if self.faults.names_view_by_site
+            && let OverflowAction::Slot { slot: first, stage: Stage::Fingerprint, .. } = self.first_failure(s, true)?
+            && first == slot
+        {
+            return Ok(NextOverflow::Unknown { slot });
+        }
         Ok(NextOverflow::Action(OverflowAction::Slot { slot, fault, site, stage: Stage::Next }))
     }
 

@@ -64,8 +64,8 @@ fn generates(input: &CompilerInput<'_>, action: &Action, n: i32) {
     assert_eq!(
         *action,
         Action::Generate(Generated::Complete {
-            state: vec![CoreVal::Static(input.startup.tree.int(n))],
-            judge: Judge::Keep,
+            state: vec![Some(CoreVal::Static(input.startup.tree.int(n)))],
+            judge: Judge::Keep(Vec::new()),
         })
     );
 }

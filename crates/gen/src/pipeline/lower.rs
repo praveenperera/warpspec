@@ -69,7 +69,7 @@ use self::walk::{Lowering, PrunedChecks as EdgeChecks};
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
-use super::core_ir::{VerifiedCore, prunes};
+use super::core_ir::{VerifiedCore, prunes, prunes_unbuilt, unbuilt};
 use super::symmetry::{CanonMode, Group};
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, DeclineRule, GenerationLimit,
@@ -626,6 +626,11 @@ fn module(
                 .collect();
         }
         meta.view = input.plan.view.is_some();
+        let candidates = std::iter::once(&program.init).chain(program.next.iter().map(|s| &s.body));
+        meta.unbuilt = unbuilt(candidates)
+            .iter()
+            .map(|v| v.index() as u32)
+            .collect();
         initial_evidence(meta, init, input)?;
         // specialization can fold a startup register into a constant. witness
         // verification runs the original predicate and constraints, not the fold
@@ -708,7 +713,12 @@ fn module(
                 || bug("a failing pruned initial state past the pruned ones"),
                 Ok,
             )?;
-        let trace = decode::pruned_trace(&mut out, l, words, rt.is_some(), &vals)?;
+        let left = program.next.iter().any(|s| prunes_unbuilt(&s.body));
+        let withheld = match rt.is_some() {
+            true => Some(decode::Withheld::Runtime),
+            false => left.then_some(decode::Withheld::Unbuilt),
+        };
+        let trace = decode::pruned_trace(&mut out, l, words, withheld, &vals)?;
         out.set_pruned_trace(trace);
         edge_checks.declare(&mut out, words)?;
         out.func("pruned", U32, false, |f| {

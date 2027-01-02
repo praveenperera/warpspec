@@ -48,7 +48,7 @@ use access::leading_conjunct;
 use action::Then;
 use coerce::Conversion;
 use iterate::Witnesses;
-use warpspec_abi::FaultKind;
+use warpspec_abi::{FaultKind, FaultStage};
 use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedLocal, StagedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
@@ -274,9 +274,8 @@ pub struct Ctx<'m> {
     pub role: Role,
     /// The states it reads, and the successor it makes
     pub(super) states: EdgeStates,
-    /// Whether the walk is past the point its successor was generated (its constraints and
-    /// VIEW), where a TLC error stops at the generated site rather than Next's
-    generated: bool,
+    /// Where a stop that names no site is raised
+    stage: FaultStage,
     /// What the innermost region of witnesses being walked has found
     found: Option<Witnesses>,
     pub(super) temps: HashMap<TempId, Held>,
@@ -315,7 +314,7 @@ impl<'m> Ctx<'m> {
             l,
             role,
             states,
-            generated: false,
+            stage: FaultStage::Next,
             found: None,
             temps: HashMap::new(),
             domains: HashMap::new(),

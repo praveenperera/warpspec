@@ -23,7 +23,7 @@ use super::iterate::Witnesses;
 use super::{Course, Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{
-    Action, CoreExpr, CoreVal, Def, Generated, Judge, MANY, Stmt, TempId,
+    Action, CoreExpr, CoreVal, Def, Generated, Judge, Late, MANY, Stmt, TempId,
 };
 use crate::pipeline::schema::ROW_SITE;
 use crate::pipeline::types::Sort;
@@ -235,16 +235,17 @@ impl<'m> Ctx<'m> {
         }
         let Action::Generate(Generated::Complete {
             state,
-            judge: Judge::Keep,
+            judge: Judge::Keep(late),
         }) = rest
         else {
             return false;
         };
-        interned
-            || (state.iter().zip(self.l.var_reps)).any(|(v, rep)| {
-                *rep == Rep::Handle
-                    && matches!(v, CoreVal::Dynamic(_, sort) if *sort != Sort::Dynamic)
-            })
+        late.is_empty()
+            && (interned
+                || (state.iter().zip(self.l.var_reps)).any(|(v, rep)| {
+                    *rep == Rep::Handle
+                        && matches!(v, Some(CoreVal::Dynamic(_, sort)) if *sort != Sort::Dynamic)
+                }))
     }
 
     fn whole_action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
@@ -322,7 +323,7 @@ impl<'m> Ctx<'m> {
                 self.fail_at(b, FaultKind::EncodingLimit, warpspec_abi::INCOMPLETE_SITE)
             }
             Action::Generate(Generated::Complete { state, judge }) => {
-                self.complete(b, state)?;
+                self.complete(b, state.iter().map(Option::as_ref))?;
                 self.judge(b, judge)
             }
         }
@@ -342,34 +343,46 @@ impl<'m> Ctx<'m> {
     }
 
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
-    /// counts it as generated
-    pub(super) fn complete(&mut self, b: &mut BlockBuilder<'_, '_>, state: &[CoreVal]) -> LR<()> {
-        let t = self.delivery()?.1;
+    /// counts it as generated. A variable left unbuilt has the bits of the current state, which
+    /// no check of the successor reads before its judge replaces them
+    pub(super) fn complete<'v>(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        state: impl ExactSizeIterator<Item = Option<&'v CoreVal>> + Clone,
+    ) -> LR<()> {
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
         }
         // every store below replaces only the bits of its part, so one copy of the whole state
         // settles each variable that stays as it was
-        if self.l.parts.keeps_any(state) {
-            b.assign_local(t, self.state()?.get())?;
+        if self.l.parts.keeps_any(state.clone()) {
+            b.assign_local(self.delivery()?.1, self.state()?.get())?;
         }
-        for (i, ((v, field), rep)) in state
-            .iter()
-            .zip(self.l.fields)
-            .zip(self.l.var_reps)
-            .enumerate()
-        {
-            let place = Place::from(VarId::from_index(i));
-            if let CoreVal::Dynamic(id, _) = v
-                && self.updated(b, t, *id, &place)?
-            {
-                continue;
+        for (i, v) in state.enumerate() {
+            if let Some(v) = v {
+                self.store_var(b, VarId::from_index(i), v)?;
             }
-            self.assign(b, t, &place, &Entry::always(field, rep), v)?;
         }
-        self.count_generated(b)?;
-        self.generated = true;
-        Ok(())
+        self.count_generated(b)
+    }
+
+    fn build_late(&self, b: &mut BlockBuilder<'_, '_>, late: &Late) -> LR<()> {
+        late.iter()
+            .try_for_each(|(var, v)| self.store_var(b, *var, v))
+    }
+
+    /// Stores `v` as variable `var` of the successor, checked to fit its layout
+    fn store_var(&self, b: &mut BlockBuilder<'_, '_>, var: VarId, v: &CoreVal) -> LR<()> {
+        let t = self.delivery()?.1;
+        let i = var.index();
+        let place = Place::from(var);
+        if let CoreVal::Dynamic(id, _) = v
+            && self.updated(b, t, *id, &place)?
+        {
+            return Ok(());
+        }
+        let part = Entry::always(&self.l.fields[i], &self.l.var_reps[i]);
+        self.assign(b, t, &place, &part, v)
     }
 
     /// Checks that `v` fits the part at `place` of the successor `t` and stores it there. A
@@ -506,8 +519,19 @@ impl<'m> Ctx<'m> {
     pub(super) fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
         match j {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
-            Judge::Keep => self.emission(b, BuildOutcome::Built),
-            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
+            Judge::Fingerprint(build) => {
+                let mut cx = self.clone();
+                cx.stage = FaultStage::Fingerprint;
+                cx.judge(b, build)
+            }
+            Judge::Keep(late) => {
+                self.build_late(b, late)?;
+                self.emission(b, BuildOutcome::Built)
+            }
+            Judge::Prune(late) => {
+                self.build_late(b, late)?;
+                self.emission(b, BuildOutcome::Constrained)
+            }
             Judge::Raise(site) => self.fail(b, Some(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
@@ -635,7 +659,7 @@ impl<'m> Ctx<'m> {
             return Ok(());
         };
         let mut cx = self.clone();
-        cx.generated = true;
+        cx.stage = FaultStage::Fingerprint;
         cx.temps.clear();
         carry(|k| {
             b.block(|b| {

@@ -75,6 +75,7 @@ impl<'c> Overflowed<'c> {
             | ExpansionFault::Next { .. }
             | ExpansionFault::SuccessorUnassigned { .. }
             | ExpansionFault::Constraint { .. }
+            | ExpansionFault::Fingerprint { .. }
             | ExpansionFault::Deadlock => None,
         }
     }

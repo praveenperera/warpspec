@@ -578,10 +578,11 @@ impl Parts {
     }
 
     /// Whether the complete successor `state` leaves some variable as it was, whole or but for
-    /// the entries it replaces
-    pub fn keeps_any(&self, state: &[CoreVal]) -> bool {
-        state.iter().enumerate().any(|(i, v)| match v {
-            CoreVal::Dynamic(t, _) => match self.defs.get(t) {
+    /// the entries it replaces, or unbuilt
+    pub fn keeps_any<'v>(&self, state: impl Iterator<Item = Option<&'v CoreVal>>) -> bool {
+        state.enumerate().any(|(i, v)| match v {
+            None => true,
+            Some(CoreVal::Dynamic(t, _)) => match self.defs.get(t) {
                 Some(
                     Part::Read {
                         place,
@@ -594,7 +595,7 @@ impl Parts {
                 })
                 | None => false,
             },
-            CoreVal::Static(_) => false,
+            Some(CoreVal::Static(_)) => false,
         })
     }
 

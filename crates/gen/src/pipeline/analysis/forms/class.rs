@@ -8,7 +8,7 @@ use warpspec_value::canon::CanonValue;
 use super::super::effects::EffectFacts;
 use super::calls::{Answer, Question};
 use super::kinds::FuncKind;
-use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
+use super::{Asked, Forms, LazyForm, MAX_REPEATS, Origin, SetForm, ShapeFrames, unwrap_set};
 use crate::pipeline::core_ir::SetOp;
 
 /// How TLC holds a value, where that value is a set
@@ -248,6 +248,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                 .reduce(ValueClass::join)
                 .unwrap_or(SetClass::Unknown.into()),
             ExprKind::Builtin(b, args) => self.builtin_class(e, (*b, args), frames, next),
+            ExprKind::Var(v) if let Some(class) = self.vars.assigned_class(*v, false) => {
+                class.into()
+            }
+            ExprKind::Primed(v) if let Some(class) = self.vars.assigned_class(*v, true) => {
+                class.into()
+            }
             _ => self.held(e, frames, next),
         }
     }
@@ -582,6 +588,9 @@ impl<'a, 'v> Forms<'a, 'v> {
         let Some((e, env)) = unwrap_set(self.input, self.vars, effects, e, frames) else {
             return false;
         };
+        if self.fingerprinted(e, &env, next) {
+            return true;
+        }
         match self.class(e, &env, next) {
             SetClass::Enumerated
             | SetClass::Interval
@@ -623,6 +632,29 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.enumerates_distinct(&b.set, effects, &env, next);
         }
         false
+    }
+
+    /// Whether `e` is a value, or a part of one, of a state TLC fingerprinted whole, which built
+    /// every set in it
+    fn fingerprinted<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        match &e.kind {
+            ExprKind::Var(_) => self.vars.reads_fingerprinted(false),
+            ExprKind::Field(x, _) | ExprKind::App(x, _) => self.fingerprinted(x, frames, next),
+            ExprKind::Local(slot) => match frames.origin(*slot) {
+                Origin::MemberOf(x, at) | Origin::ValueOf(x, at) => {
+                    self.fingerprinted(x, &at, next)
+                }
+                Origin::Unknown
+                | Origin::Settled
+                | Origin::Constant(_)
+                | Origin::PartOf(..)
+                | Origin::Parameter(..) => false,
+            },
+            _ => false,
+        }
     }
 
     pub(super) fn domain_source<F: ShapeFrames<'a>>(

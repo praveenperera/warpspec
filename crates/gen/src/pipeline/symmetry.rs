@@ -257,8 +257,11 @@ impl Group {
     }
 
     /// Declines a state of `values` whose factors may not be taken one after another
-    pub fn judge(&self, values: &[CanonValue]) -> Result<(), DeclineReason> {
-        let supports = values.iter().map(|v| self.support_of(v));
+    pub fn judge<'v>(
+        &self,
+        values: impl IntoIterator<Item = &'v CanonValue>,
+    ) -> Result<(), DeclineReason> {
+        let supports = values.into_iter().map(|v| self.support_of(v));
         match FactorSupport::product(supports).is_separable() {
             true => Ok(()),
             false => Err(symmetry_decline(self.group.coupled().to_string())),

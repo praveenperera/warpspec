@@ -254,36 +254,75 @@ impl Before<'_> {
     }
 }
 
+/// The search may build what it reads
 fn detached<'b>(slot: &Option<Assignment<'_>>) -> Option<Assignment<'b>> {
-    slot.as_ref().map(|x| Assignment {
-        value: x.observe().clone(),
-        facts: match &x.facts {
-            Binding::Stored => Binding::Stored,
-            Binding::Witness(w) => Binding::witness(w.form),
-        },
+    slot.as_ref().map(|x| {
+        if let Some(set) = &x.facts.repeats {
+            set.built.set(true);
+        }
+        Assignment {
+            held: x.held.clone(),
+            facts: Binding {
+                form: x.facts.form.clone(),
+                repeats: None,
+            },
+        }
     })
 }
 
 #[derive(Clone)]
 struct Assignment<'a> {
-    value: CoreVal,
+    held: SlotValue,
     facts: Binding<'a>,
 }
 
-#[derive(Clone)]
-enum Binding<'a> {
-    Stored,
-    Witness(Rc<WitnessValue<'a>>),
+/// What TLC holds in a variable a path has assigned
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SlotValue {
+    /// A value, which building cannot fail for
+    Built(CoreVal),
+    /// A value TLC has evaluated and not built, which building may fail for
+    Unbuilt(SourceId),
+}
+
+impl From<CoreVal> for SlotValue {
+    fn from(v: CoreVal) -> Self {
+        Self::Built(v)
+    }
+}
+
+impl SlotValue {
+    fn built(&self) -> Option<&CoreVal> {
+        match self {
+            Self::Built(v) => Some(v),
+            Self::Unbuilt(_) => None,
+        }
+    }
+}
+
+/// The place of an [`AssignedFrom`] in [`Spec::sources`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceId(usize);
+
+/// The expression a path assigned, with the state it read before the assignment
+struct AssignedFrom<'a> {
+    value: env::Scoped<'a>,
+    before: St<'a>,
+}
+
+/// What a path knows of a value it assigned besides the value
+#[derive(Clone, Default)]
+struct Binding<'a> {
+    /// How TLC holds the value, where a witness search assigned it
+    form: Option<Rc<analysis::ValueForm>>,
+    /// Where the value may be a set that repeats members, how to list it
+    repeats: Option<Rc<Repeating<'a>>>,
 }
 
 impl<'a> Binding<'a> {
-    fn witness(form: analysis::ValueForm) -> Self {
-        Self::Witness(Rc::new(WitnessValue { form, union: None }))
-    }
-
-    fn bind(&self, value: CoreVal) -> Assignment<'a> {
+    fn bind(&self, held: impl Into<SlotValue>) -> Assignment<'a> {
         Assignment {
-            value,
+            held: held.into(),
             facts: self.clone(),
         }
     }
@@ -356,28 +395,33 @@ impl<'a> St<'a> {
 }
 
 impl Binding<'_> {
+    fn witness(form: analysis::ValueForm) -> Self {
+        Self {
+            form: Some(Rc::new(form)),
+            repeats: None,
+        }
+    }
+
     /// Whether a value TLC holds in this way is held in the other way too
     fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Binding::Stored, Binding::Stored) => true,
-            (Binding::Witness(x), Binding::Witness(y)) => {
-                x.form == y.form && x.union.is_none() && y.union.is_none()
-            }
-            (Binding::Stored, Binding::Witness(_)) | (Binding::Witness(_), Binding::Stored) => {
-                false
-            }
-        }
+        self.form == other.form && self.repeats.is_none() && other.repeats.is_none()
     }
 }
 
-struct WitnessValue<'a> {
-    form: analysis::ValueForm,
-    union: Option<WitnessUnion<'a>>,
+/// An assigned set TLC may have left unbuilt, which it lists as written and with repeats until
+/// it builds the set in place
+struct Repeating<'a> {
+    source: AssignedFrom<'a>,
+    class: analysis::SetClass,
+    /// The run-time loops around the assignment
+    loops: u32,
+    /// Whether something on the walk may have built it
+    built: Rc<Cell<bool>>,
 }
 
 impl analysis::AssignedSorts for St<'_> {
     fn assigned_sort(&self, v: VarId) -> Option<Sort> {
-        Some(sorts::of(&self.primed.get(v.index())?.as_ref()?.value))
+        (self.primed.get(v.index())?.as_ref()?.held.built()).map(sorts::of)
     }
 }
 
@@ -385,7 +429,9 @@ impl analysis::AssignedSorts for Before<'_> {
     fn assigned_sort(&self, v: VarId) -> Option<Sort> {
         match self {
             Self::Stored => None,
-            Self::Walked { state, .. } => Some(sorts::of(&state.get(v.index())?.as_ref()?.value)),
+            Self::Walked { state, .. } => {
+                (state.get(v.index())?.as_ref()?.held.built()).map(sorts::of)
+            }
         }
     }
 }
@@ -393,6 +439,10 @@ impl analysis::AssignedSorts for Before<'_> {
 impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
         self.primed.get(v.index())?.as_ref()?.form()
+    }
+
+    fn assigned_class(&self, v: VarId) -> Option<analysis::SetClass> {
+        self.primed.get(v.index())?.as_ref()?.class()
     }
 }
 
@@ -403,36 +453,24 @@ impl analysis::WitnessForms for Before<'_> {
             Self::Walked { state, .. } => state.get(v.index())?.as_ref()?.form(),
         }
     }
-}
 
-struct WitnessUnion<'a> {
-    source: env::Scoped<'a>,
-    before: St<'a>,
-    order: Cell<UnionOrder>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnionOrder {
-    Fresh,
-    Observed,
+    fn assigned_class(&self, v: VarId) -> Option<analysis::SetClass> {
+        match self {
+            Self::Stored => None,
+            Self::Walked { state, .. } => state.get(v.index())?.as_ref()?.class(),
+        }
+    }
 }
 
 impl Assignment<'_> {
     /// The form of this value alone, none where the facts of the variable tell of it
     fn form(&self) -> Option<analysis::ValueForm> {
-        match &self.facts {
-            Binding::Witness(w) => Some(w.form),
-            Binding::Stored => None,
-        }
+        self.facts.form.as_deref().copied()
     }
 
-    fn observe(&self) -> &CoreVal {
-        if let Binding::Witness(w) = &self.facts
-            && let Some(union) = &w.union
-        {
-            union.order.set(UnionOrder::Observed);
-        }
-        &self.value
+    /// How TLC holds the set, where it may repeat members
+    fn class(&self) -> Option<analysis::SetClass> {
+        self.facts.repeats.as_ref().map(|set| set.class)
     }
 }
 
@@ -472,6 +510,8 @@ pub(crate) struct Spec<'a> {
     fingerprinted: HashSet<TempId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
+    /// What the walked paths assigned without building it
+    sources: Vec<Rc<AssignedFrom<'a>>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -603,6 +643,7 @@ impl<'a> Spec<'a> {
             fingerprinted: HashSet::new(),
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
+            sources: Vec::new(),
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
@@ -718,6 +759,22 @@ impl<'a> Spec<'a> {
             Mode::Collect | Mode::Witness => scope.witness(st),
             _ => scope,
         }
+    }
+
+    /// [`Self::form_scope`] of a walk over a set, which knows the sets the path assigned
+    fn walk_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
+        self.form_scope(st).assigned(st, st.mode == Mode::Init)
+    }
+
+    /// What the path assigned in `x`, for a use that may build it in place
+    fn read_assignment(&mut self, x: &Assignment<'_>) -> SlotValue {
+        if let Some(set) = &x.facts.repeats
+            && !set.built.replace(true)
+            && let Some(log) = &mut self.changes
+        {
+            log.built.push(set.built.clone());
+        }
+        x.held.clone()
     }
 
     /// The sorts of what [`Self::read_var`] reads

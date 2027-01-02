@@ -30,7 +30,7 @@ pub enum FirstFailure {
     /// The build left the state encoding or raised an error: the `FAULT_*` code the model's
     /// `fault` gives (encoding limit for a model without it), the overflow site its failed check left,
     /// and the cursor its slot started from (empty for a slot without one), from which the
-    /// model's `pruned_var` decodes the successor a `FAULT_PRUNING` check stopped on
+    /// model's `pruned_var` decodes the successor a `FAULT_ON_SUCCESSOR` check stopped on
     Overflow {
         slot: u32,
         fault: FaultKind,
@@ -456,7 +456,7 @@ impl TracedModel {
     }
 
     /// As [`Self::first_failure`], skipping any build whose `fault` code carries a bit in
-    /// `skip_fault_mask` (such as `FAULT_PRUNING`, for checks TLC does not run when
+    /// `skip_fault_mask` (such as `FAULT_ON_SUCCESSOR`, for checks TLC does not run when
     /// rebuilding a trace's last step)
     pub fn first_failure_skipping(
         &self,

@@ -107,9 +107,9 @@ use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
-    StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    settle_result, stop,
+    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, PackedWords, Report, SearchInput,
+    SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup,
+    conclude, settle_result, stop,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
@@ -1139,7 +1139,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     let row = row.iter().map(value).collect::<Result<Vec<_>, _>>()?;
                     table.insert(state, row);
                 }
-                StateWords::Packed(table)
+                StateWords::Packed(PackedWords {
+                    states: table,
+                    unbuilt: decode.unbuilt().to_vec(),
+                })
             }
             None if matches!(
                 claim.outcome(),

@@ -769,7 +769,7 @@ for family in random override module-overrides symmetry hostile-text multiplicit
   lazy-function stored-function made-strings infinite-compare subseq temporal tlcget-key \
   runtime-class-set continued-deadlock community-io statement-cache mixed-failures \
   simulation-order set-quantifier bitwise bag-queries query-overflow init-order pruned-action filter-fault \
-  model-or-set
+  model-or-set except-domain finite-sets
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
 done

@@ -35,8 +35,11 @@ pub const FAULT_CONSTRAINT: u32 = warpspec_abi::FAULT_CONSTRAINT;
 /// Set in a model's `FAULT_*` code when the check that failed is the ACTION_CONSTRAINT's, on
 /// `(source, successor)` Next built ([`Stage::ActionConstraint`])
 pub const FAULT_ACTION_CONSTRAINT: u32 = warpspec_abi::FAULT_ACTION_CONSTRAINT;
-/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
-pub const FAULT_PRUNING: u32 = warpspec_abi::FAULT_PRUNING;
+/// Set in a model's `FAULT_*` code when fingerprinting the successor Next built failed
+/// ([`Stage::Fingerprint`]), from ABI version 21
+pub const FAULT_FINGERPRINT: u32 = warpspec_abi::FAULT_FINGERPRINT;
+/// Mask for every check on a successor Next built
+pub const FAULT_ON_SUCCESSOR: u32 = warpspec_abi::FAULT_ON_SUCCESSOR;
 /// Set beside an evaluation error's code where a standard module's operator raised it
 /// ([`Fault::Module`]), from ABI version 15
 pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
@@ -53,67 +56,7 @@ pub const FAULT_TRAP_MASK: u32 = warpspec_abi::FAULT_TRAP_MASK;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
 /// and which predicate explains a `--tlc-ints` overflow
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    /// In Next, before it built the successor: TLC never generated it
-    Next,
-    /// In the state CONSTRAINT, on the successor Next built: TLC counts it as generated, and
-    /// its trace ends at it
-    Constraint,
-    /// In the ACTION_CONSTRAINT, on `(source, successor)` Next built: TLC counts it as
-    /// generated, and its trace ends at it
-    ActionConstraint,
-}
-
-impl Stage {
-    /// The stage a model's `FAULT_*` code names
-    pub fn of_code(code: u32) -> Self {
-        warpspec_abi::FaultStage::of_code(code).into()
-    }
-
-    /// The stage flag bits for a model's `FAULT_*` code
-    pub fn flag(self) -> u32 {
-        match self {
-            Self::Next => warpspec_abi::FaultStage::Next.flag(),
-            Self::Constraint => warpspec_abi::FaultStage::Constraint.flag(),
-            Self::ActionConstraint => warpspec_abi::FaultStage::ActionConstraint.flag(),
-        }
-    }
-
-    /// Whether the check ran on the successor Next already built (`CONSTRAINT` or
-    /// `ACTION_CONSTRAINT`)
-    pub fn is_pruning(self) -> bool {
-        matches!(self, Self::Constraint | Self::ActionConstraint)
-    }
-
-    /// The wire name in the trace's `violation.stage`
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Next => warpspec_abi::FaultStage::Next.as_wire(),
-            Self::Constraint => warpspec_abi::FaultStage::Constraint.as_wire(),
-            Self::ActionConstraint => warpspec_abi::FaultStage::ActionConstraint.as_wire(),
-        }
-    }
-
-    /// Parses a wire name from the trace's `violation.stage`
-    pub fn parse(s: &str) -> Option<Self> {
-        match warpspec_abi::FaultStage::from_wire(s)? {
-            warpspec_abi::FaultStage::Next => Some(Self::Next),
-            warpspec_abi::FaultStage::Constraint => Some(Self::Constraint),
-            warpspec_abi::FaultStage::ActionConstraint => Some(Self::ActionConstraint),
-        }
-    }
-}
-
-impl From<warpspec_abi::FaultStage> for Stage {
-    fn from(stage: warpspec_abi::FaultStage) -> Self {
-        match stage {
-            warpspec_abi::FaultStage::Next => Self::Next,
-            warpspec_abi::FaultStage::Constraint => Self::Constraint,
-            warpspec_abi::FaultStage::ActionConstraint => Self::ActionConstraint,
-        }
-    }
-}
+pub use warpspec_abi::FaultStage as Stage;
 
 impl From<warpspec_abi::FaultCause> for Fault {
     fn from(cause: warpspec_abi::FaultCause) -> Self {
@@ -131,12 +74,21 @@ impl From<warpspec_abi::FaultCause> for Fault {
 }
 
 impl Fault {
-    /// The model's `FAULT_*` code, without its [`FAULT_PRUNING`] flag: 1 an overflow (with
+    /// The model's `FAULT_*` code, without its [`FAULT_ON_SUCCESSOR`] flag: 1 an overflow (with
     /// optional [`FAULT_TRAP_MASK`] bits naming a [`warpspec_abi::TrapReason`]), 2 an
     /// evaluation error (with [`FAULT_MODULE`] a standard module's), 3 a false Assert; `None`
     /// for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
         warpspec_abi::FaultCause::from_code(code).map(Self::from)
+    }
+
+    /// What a nonzero `FAULT_*` code says failed and where. A code no model writes is an
+    /// encoding overflow in Next
+    pub fn and_stage(code: u32) -> (Self, Stage) {
+        match warpspec_abi::FaultKind::from_code(code) {
+            Some(kind) => (kind.cause().into(), kind.stage()),
+            None => (Self::Overflow, Stage::Next),
+        }
     }
 
     /// The model's `FAULT_*` code, with no stage flag
@@ -261,7 +213,7 @@ impl Failed {
 
     pub(crate) fn detail(self) -> warpspec_abi::wire::ViolationDetail {
         let raised = Raised::of(Some(self.fault)).map(Raised::kind);
-        let stage = (raised.is_some() || self.stage.is_pruning()).then(|| warpspec_abi::FaultStage::of_code(self.stage.flag()));
+        let stage = (raised.is_some() || self.stage.on_successor()).then_some(self.stage);
         warpspec_abi::wire::ViolationDetail { kind: self.fault.kind(), name: None, site: self.site, raised, stage }
     }
 }

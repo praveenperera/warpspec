@@ -8,7 +8,7 @@ use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate, InitBatch};
 use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, ContinueExit, DfidExit, Event, FatalEvent, Initial, InitExit, InitFault, InitTail,
+    Admission, BfsExit, ContinueExit, DfidExit, Event, FatalEvent, Initial, InitExit, InitFault, InitGenerationStage, InitTail,
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, UnkeyedInit, WalkEnd, WalkInit,
 };
 
@@ -261,7 +261,15 @@ pub(super) fn admit<P: Spec>(
         return Ok(Some(damaged("missing initial constraint candidate")));
     }
     if let Some(InitStop::Generation { fault, .. }) = meta.init_error {
-        if roots.len() != meta.init_generated {
+        let unlisted = match fault.stage {
+            InitGenerationStage::Init => 0,
+            InitGenerationStage::Fingerprint if matches!(mode, CheckMode::Bfs | CheckMode::Continue) && !walk => 1,
+            InitGenerationStage::Fingerprint => return Ok(Some(refusal(
+                "a fault fingerprinting an initial state outside a breadth-first search",
+                Progress::Unavailable,
+            ))),
+        };
+        if roots.len() + unlisted != meta.init_generated {
             return Ok(Some(damaged("incomplete Init prefix before generation fault")));
         }
         return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Generation(fault)));

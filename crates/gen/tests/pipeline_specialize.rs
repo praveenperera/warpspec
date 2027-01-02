@@ -3064,8 +3064,8 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     let x = CoreVal::Dynamic(TempId(0), Sort::Int);
     let keep = |v: CoreVal| {
         Action::Generate(Generated::Complete {
-            state: vec![v],
-            judge: Judge::Keep,
+            state: vec![Some(v)],
+            judge: Judge::Keep(Vec::new()),
         })
     };
     let site = FaultSite {
@@ -3244,8 +3244,8 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                 vec![],
                 vec![Sort::Int],
                 Action::Generate(Generated::Complete {
-                    state: vec![x.clone(), x.clone()],
-                    judge: Judge::Keep,
+                    state: vec![Some(x.clone()), Some(x.clone())],
+                    judge: Judge::Keep(Vec::new()),
                 }),
             ),
             CoreVerifyError::Candidate("a candidate of 2 values for 1 variables".into()),

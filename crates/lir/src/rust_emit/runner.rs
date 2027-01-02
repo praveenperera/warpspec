@@ -354,7 +354,7 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
     };
     emit_meta_consts(m, &have, Some(&runner), o)?;
     if let Some(crate::ir::InitStop::Generation { fault, .. }) = &m.meta.init_stop {
-        writeln!(o, "pub const INIT_GENERATION: Option<warpspec_abi::wire::claim::Fault> = Some(warpspec_abi::wire::claim::Fault {{ site: {}, raised: warpspec_abi::RaisedKind::{:?} }});", fault.site, fault.raised).unwrap();
+        writeln!(o, "pub const INIT_GENERATION: Option<warpspec_abi::wire::claim::InitGeneration> = Some(warpspec_abi::wire::claim::InitGeneration {{ fault: warpspec_abi::wire::claim::Fault {{ site: {}, raised: warpspec_abi::RaisedKind::{:?} }}, stage: warpspec_abi::wire::claim::InitGenerationStage::{:?} }});", fault.fault.site, fault.fault.raised, fault.stage).unwrap();
     }
     if !m.meta.unkeyed_init.is_empty() {
         use warpspec_abi::wire::claim::UnkeyedInit;
@@ -926,7 +926,7 @@ impl<F: FnMut(u32, u32, u64, &[u64])> super::TraceSink for WsOverflows<'_, F> {
 /// slot, the `FAULT_*` code of the check that failed, the overflow site it left (0 for an
 /// error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count past
 /// MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the successor of
-/// when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned successor whose
+/// when the code is flagged FAULT_ON_SUCCESSOR; with `cuts`, also each pruned successor whose
 /// sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
 pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
     let mut sink = WsOverflows { s, cuts, f: &mut f };

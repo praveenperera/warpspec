@@ -944,8 +944,37 @@ fn a_version_without_overflow_next_leaves_a_rebuild_unknown() {
             v.overflow_next = None;
             v.overflow_fault = Some(in_constraint);
         }),
-        NextOverflow::Unknown
+        NextOverflow::Unknown { slot: 0 }
     ));
+}
+
+/// Through version 17 only the generated site tells a failed VIEW from an error of Next, which
+/// `overflow_next` reports too
+#[test]
+fn a_released_library_names_a_failed_view_by_its_site() {
+    let _runtime = crate::rt::test_support::runtime_alone();
+    type P = generated::trace_overflow::Params;
+    unsafe extern "C" fn at_generated_site(_: *mut c_void, _: *const u64) -> u64 {
+        warpspec_abi::GENERATED_SITE + 1
+    }
+    let failures = |version| {
+        let model = opened(edited::<P>(|v, _| {
+            v.abi_version = version;
+            v.overflow_site = Some(at_generated_site);
+        }))
+        .unwrap();
+        // state 2 is the one whose division fails
+        (model.code.first_failure(&[2], true).unwrap(), model.code.first_next_failure(&[2]).unwrap())
+    };
+    for version in [14, 17] {
+        let (first, next) = failures(version);
+        let OverflowAction::Slot { slot, site, stage, .. } = first else { panic!("version {version}: {first:?}") };
+        assert_eq!((slot, site, stage), (0, Some(warpspec_abi::GENERATED_SITE), generated::Stage::Fingerprint), "version {version}");
+        assert_eq!(next, NextOverflow::Unknown { slot: 0 }, "version {version}");
+    }
+    let (first, next) = failures(ABI_VERSION);
+    assert!(matches!(first, OverflowAction::Slot { slot: 0, stage: generated::Stage::Next, .. }), "{first:?}");
+    assert!(matches!(next, NextOverflow::Action(OverflowAction::Slot { slot: 0, stage: generated::Stage::Next, .. })), "{next:?}");
 }
 
 #[test]

@@ -86,6 +86,8 @@ pub enum InitStage {
     Init,
     /// A CONSTRAINT on a state Init generated
     Constraint { index: usize, state: Vec<u64> },
+    /// Listing a set the kept state holds unbuilt, so the state has no words
+    Fingerprint,
 }
 
 /// One initial state at its ordinal in Init's order
@@ -155,8 +157,9 @@ pub struct PrunedInit {
     pub at: u32,
     /// Its words, when the layout holds it
     pub words: Option<Vec<u64>>,
-    /// Its variables' values, which a counterexample ending at it prints
-    pub vals: Vec<CanonValue>,
+    /// Its variables' values, which a counterexample ending at it prints. None for one TLC
+    /// left unbuilt
+    pub vals: Vec<Option<CanonValue>>,
 }
 
 struct Packer<'a> {
@@ -191,7 +194,7 @@ impl Packer<'_> {
                 match decision {
                     InitDecision::Keep => {
                         if let Some(group) = self.judge {
-                            group.judge(&values)?;
+                            group.judge(values.iter().flatten())?;
                         }
                         let words =
                             self.pack(&values)?
@@ -221,6 +224,9 @@ impl Packer<'_> {
                         })?;
                         self.raise(site, at, InitStage::Constraint { index, state });
                     }
+                    InitDecision::Unbuildable(site) => {
+                        self.raise(site, at, InitStage::Fingerprint);
+                    }
                 }
             }
         }
@@ -239,14 +245,17 @@ impl Packer<'_> {
     }
 
     /// The state `vals` packed, or why the layout does not hold it
-    fn pack(&self, vals: &[CanonValue]) -> Result<Result<Vec<u64>, String>, DeclineReason> {
+    fn pack(&self, vals: &[Option<CanonValue>]) -> Result<Result<Vec<u64>, String>, DeclineReason> {
         if vals.len() != self.fields.len() {
             return Err(DeclineRule::IncompatibleRegisterForm
                 .with_detail("an initial state of another number of variables than the layout's"));
         }
         let mut words = vec![0u64; self.out.state_words];
         for (f, v) in self.fields.iter().zip(vals) {
-            if let Err(why) = f.pack(v, self.u, &mut words) {
+            // the bits of a variable left unbuilt say nothing, as in a pruned successor
+            if let Some(v) = v
+                && let Err(why) = f.pack(v, self.u, &mut words)
+            {
                 return Ok(Err(why));
             }
         }

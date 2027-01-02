@@ -423,7 +423,7 @@ impl<'m> Ctx<'m> {
                         it.place().index(u64v(0))?,
                         more.select(next, TypedVal::lit(0u64)).into_val(),
                     )?;
-                    k.hold(self.complete(b, repeat.state))?;
+                    k.hold(self.complete(b, repeat.state.iter().copied().map(Some)))?;
                     let count = wide.select(
                         TypedVal::lit(warpspec_abi::MULT_MAX + 1),
                         TypedVal::lit(1u32),
@@ -446,7 +446,7 @@ impl<'m> Ctx<'m> {
         }
         carry(|k| {
             b.for_range("copy", TypedVal::lit(0u64), end, |b, _| {
-                k.hold(self.complete(b, repeat.state))?;
+                k.hold(self.complete(b, repeat.state.iter().copied().map(Some)))?;
                 k.hold(self.emit_charged(b, BuildOutcome::Built))
             })?;
             b.if_then(wide.into_val(), |b| {

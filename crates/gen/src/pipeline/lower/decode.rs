@@ -359,22 +359,47 @@ fn atom_text(v: &CanonValue) -> String {
     }
 }
 
+/// Why a model has no decoders of its pruned states
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Withheld {
+    /// Rebuilding a pruned successor would do its effects again
+    Runtime,
+    /// A pruned state may hold a set TLC never built, whose bits say nothing
+    Unbuilt,
+}
+
+impl std::fmt::Display for Withheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Runtime => {
+                "a pruned successor of a model that calls the checker's runtime, which rebuilding \
+                 it would call again"
+            }
+            Self::Unbuilt => "a pruned state holding a set TLC has not built",
+        })
+    }
+}
+
 /// The decoders of the model's pruned states: `init` gives the values of each pruned initial
-/// state in `PrunedCodes::init`'s order. A model calling the checker's runtime has none, as
-/// rebuilding its pruned successor would do its effects again
-pub fn pruned_trace(
+/// state in `PrunedCodes::init`'s order
+pub(super) fn pruned_trace(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     words: u64,
-    runtime: bool,
-    init: &[&[CanonValue]],
+    withheld: Option<Withheld>,
+    init: &[&[Option<CanonValue>]],
 ) -> LR<Result<PrunedTrace, String>> {
-    if runtime {
-        return Ok(Err(
-            "a pruned successor of a model that calls the checker's runtime, which rebuilding \
-             it would call again"
-                .into(),
-        ));
+    let init = init
+        .iter()
+        .map(|vals| vals.iter().map(Option::as_ref).collect());
+    let init: Option<Vec<Vec<&CanonValue>>> = init.collect();
+    let (init, why) = match (init, withheld) {
+        (Some(init), None) => (init, None),
+        (None, _) => (Vec::new(), Some(Withheld::Unbuilt)),
+        (Some(_), why) => (Vec::new(), why),
+    };
+    if let Some(why) = why {
+        return Ok(Err(why.to_string()));
     }
     let mut strings = Strings::default();
     for k in [Kind::Str, Kind::Model] {

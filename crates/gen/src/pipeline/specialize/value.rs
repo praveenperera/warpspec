@@ -67,6 +67,8 @@ pub(super) enum Demand {
     Opened,
     /// A set TLC lists whole before it looks at any member, to compare, count or sort it
     Normalized,
+    /// A value of a state TLC fingerprints, which lists every set in it
+    Fingerprinted,
     /// A set TLC lists whole into an enumeration it leaves as listed, as `TLCEval` does of one
     /// that reads the state or a bound name
     Converted,
@@ -93,6 +95,7 @@ impl Demand {
             Self::Listed
             | Self::Opened
             | Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::Assignment => true,
@@ -109,6 +112,7 @@ impl Demand {
         match self {
             Self::Listed | Self::Opened | Self::Sorted | Self::Assignment => true,
             Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::SameKind
             | Self::Value
@@ -121,7 +125,7 @@ impl Demand {
     /// Whether TLC lists the set to its end whatever its members are
     pub(super) fn lists_whole(self) -> bool {
         match self {
-            Self::Normalized | Self::Converted | Self::Sorted => true,
+            Self::Normalized | Self::Fingerprinted | Self::Converted | Self::Sorted => true,
             Self::Value
             | Self::Evaluated
             | Self::Listed
@@ -136,7 +140,7 @@ impl Demand {
     /// Whether TLC sorts the set as it has it
     pub(super) fn sorts(self) -> bool {
         match self {
-            Self::Normalized | Self::Sorted => true,
+            Self::Normalized | Self::Fingerprinted | Self::Sorted => true,
             Self::Value
             | Self::Evaluated
             | Self::Listed
@@ -155,6 +159,7 @@ impl Demand {
             Self::Listed
             | Self::Opened
             | Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::SameKind
@@ -172,6 +177,7 @@ impl Demand {
             Self::Listed
             | Self::Opened
             | Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::SameKind
@@ -188,6 +194,7 @@ impl Demand {
             | Self::Listed
             | Self::Opened
             | Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::SameKind
@@ -199,7 +206,11 @@ impl Demand {
     /// Whether `v`, a value without parts, answers this as it answers any other use
     pub(super) fn takes_scalar(self, v: &CoreVal) -> bool {
         match self {
-            Self::Value | Self::Normalized | Self::Converted | Self::SameKind => true,
+            Self::Value
+            | Self::Normalized
+            | Self::Fingerprinted
+            | Self::Converted
+            | Self::SameKind => true,
             // the error for a value of another kind names where it is computed
             Self::Truth(_) => static_bool(v).is_some(),
             Self::Evaluated
@@ -221,7 +232,7 @@ impl Demand {
     pub(super) fn of_operand(self) -> Self {
         match self {
             Self::Listed | Self::Opened | Self::Assignment => Self::Listed,
-            Self::Normalized => Self::Normalized,
+            Self::Normalized | Self::Fingerprinted => Self::Normalized,
             Self::Converted => Self::Converted,
             Self::Sorted => Self::Sorted,
             Self::SameKind => Self::SameKind,
@@ -236,6 +247,7 @@ impl Demand {
             Self::Listed
             | Self::Opened
             | Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::Assignment => Self::Listed,
@@ -254,12 +266,31 @@ impl Demand {
                 Some(false) => Self::Opened,
             },
             Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::Value
             | Self::Evaluated
             | Self::Truth(_)
             | Self::Injectivity(..) => self.of_operand(),
+        }
+    }
+
+    /// What a part of a tuple, a record or a set is asked for
+    pub(super) fn of_part(self) -> Self {
+        match self {
+            Self::Fingerprinted => Self::Fingerprinted,
+            Self::Value
+            | Self::Evaluated
+            | Self::Listed
+            | Self::Opened
+            | Self::Normalized
+            | Self::Converted
+            | Self::Sorted
+            | Self::SameKind
+            | Self::Assignment
+            | Self::Truth(_)
+            | Self::Injectivity(..) => Self::Value,
         }
     }
 
@@ -271,6 +302,7 @@ impl Demand {
             | Self::Evaluated
             | Self::Listed
             | Self::Normalized
+            | Self::Fingerprinted
             | Self::Converted
             | Self::Sorted
             | Self::SameKind
@@ -295,6 +327,7 @@ impl Demand {
                 | Self::Listed
                 | Self::Opened
                 | Self::Normalized
+                | Self::Fingerprinted
                 | Self::Converted
                 | Self::Sorted
                 | Self::SameKind
@@ -304,6 +337,7 @@ impl Demand {
                 | Self::Listed
                 | Self::Opened
                 | Self::Normalized
+                | Self::Fingerprinted
                 | Self::Converted
                 | Self::Sorted
                 | Self::SameKind,
@@ -314,6 +348,7 @@ impl Demand {
                 | Self::Listed
                 | Self::Opened
                 | Self::Normalized
+                | Self::Fingerprinted
                 | Self::Converted
                 | Self::Sorted
                 | Self::SameKind
@@ -433,12 +468,16 @@ impl<'a> Spec<'a> {
                 "a lazy set that may repeat members inside an assignment value",
             );
         }
-        if matches!(d, Demand::Normalized | Demand::Converted)
-            && matches!(
-                e.kind,
-                ExprKind::App(..) | ExprKind::Field(..) | ExprKind::Except(..) | ExprKind::Local(_)
-            )
-            && self.unlistable(e, env, st)?
+        if let Some(source) = self.reads_unbuilt(e, st) {
+            return self.unbuilt_value(&source, d);
+        }
+        if matches!(
+            d,
+            Demand::Normalized | Demand::Fingerprinted | Demand::Converted
+        ) && matches!(
+            e.kind,
+            ExprKind::App(..) | ExprKind::Field(..) | ExprKind::Except(..) | ExprKind::Local(_)
+        ) && self.unlistable(e, env, st)?
         {
             return self.fail(
                 FaultCause::EvalError,
@@ -451,7 +490,9 @@ impl<'a> Spec<'a> {
             Some(entered) => s.entered_value(entered, e, env, st, d),
             None => s.form_value(e, env, st, d),
         })?;
-        self.lose_parts(e, env, st, &made.value);
+        if !d.is_evaluated() {
+            self.lose_parts(e, env, st, &made.value);
+        }
         Ok(made)
     }
 
@@ -516,10 +557,15 @@ impl<'a> Spec<'a> {
             ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, env, st, e),
             ExprKind::Choose(b, body) => self.choose(b, body, env, st, (d, e)),
             ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, (d, e)),
+            // TLC puts parts together as it holds them
+            ExprKind::Tuple(xs) if d.is_evaluated() => self.evaluated_parts(xs, env, st, id),
+            ExprKind::Record(fs) if d.is_evaluated() => {
+                self.evaluated_parts(fs.iter().map(|(_, x)| x), env, st, id)
+            }
             ExprKind::Tuple(xs) => self
-                .each_value(xs, env, st)
+                .each_value(xs, env, st, d.of_part())
                 .and_then(|vs| self.make_seq(vs, id)),
-            ExprKind::Record(fs) => self.record(fs, env, st, id),
+            ExprKind::Record(fs) => self.record(fs, env, st, (d.of_part(), id)),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, (d, e)),
             ExprKind::Field(r, n) => self.field(r, *n, env, st, (d, id)),
             ExprKind::FuncSet(dom, rng) => self.func_set([dom, rng], id, env, st, (d, false)),
@@ -588,6 +634,14 @@ impl<'a> Spec<'a> {
                 self.value_by(base, env, st, Demand::Evaluated)?;
                 self.discarded_set(id).map(Evaluated::from)
             }
+            (BuiltinId::ColonGt, [_, _]) if d.is_evaluated() => {
+                self.evaluated_parts(args, env, st, id).map(Evaluated::from)
+            }
+            (BuiltinId::ColonGt, [_, _]) if d == Demand::Fingerprinted => {
+                let vals = self.each_value(args, env, st, d)?;
+                self.builtin_of(b, args, vals, env, st, id)
+                    .map(Evaluated::from)
+            }
             (BuiltinId::BigUnion, [sets]) => {
                 let d = d.of_tested();
                 match self.or_declined(|s| s.union_of(sets, env, st, d, id))? {
@@ -620,8 +674,22 @@ impl<'a> Spec<'a> {
         self.demanded(made?, d, id)
     }
 
-    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
-        xs.iter().map(|x| self.value(x, env, st)).collect()
+    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St, d: Demand) -> R<Vec<CoreVal>> {
+        (xs.iter().map(|x| self.value_by(x, env, st, d))).collect()
+    }
+
+    /// Evaluates the parts of a value whose caller discards it, building none of them
+    pub(super) fn evaluated_parts(
+        &mut self,
+        parts: impl IntoIterator<Item = &'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        for x in parts {
+            self.value_by(x, env, st, Demand::Evaluated)?;
+        }
+        self.discarded_set(id)
     }
 
     fn tuple_injective(
@@ -631,7 +699,7 @@ impl<'a> Spec<'a> {
         st: &St,
         (call, held): (ExprId, Held),
     ) -> R<Evaluated> {
-        let vs = self.each_value(xs, env, st)?;
+        let vs = self.each_value(xs, env, st, Demand::Value)?;
         self.holding_all([held], |s| s.pairwise_injective(&vs, Some(call)))
             .map(Evaluated::from)
     }
@@ -674,6 +742,7 @@ impl<'a> Spec<'a> {
             | Demand::Listed
             | Demand::Opened
             | Demand::Normalized
+            | Demand::Fingerprinted
             | Demand::Converted
             | Demand::Sorted
             | Demand::SameKind
@@ -685,7 +754,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// A placeholder value returned by a lazy set constructor under [`Demand::Evaluated`],
+    /// A placeholder for a value TLC holds unbuilt under [`Demand::Evaluated`],
     /// whose caller discards the value after checking sub-expression errors and effects
     pub(super) fn discarded_set(&mut self, id: Option<ExprId>) -> R<CoreVal> {
         self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static)
