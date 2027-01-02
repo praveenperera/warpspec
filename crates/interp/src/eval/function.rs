@@ -424,22 +424,28 @@ impl<'p> Machine<'p> {
                  unbuilt"
             )));
         }
-        // an unbuilt function of several bounds fails a key that is no tuple of as many
-        if let Value::Fun(kv, _) = v {
-            let arity = |key: &Value| match key {
-                Value::Seq(xs, _) => Some(xs.len()),
-                _ => None,
-            };
-            let bounds = kv.first().and_then(|(first, _)| arity(first));
-            if bounds.is_some()
-                && kv.iter().all(|(key, _)| arity(key) == bounds)
-                && arity(k) < bounds
-            {
-                return Err(Fault::unsupported(format!(
-                    "EXCEPT at the key {k}, no tuple as long as its keys, of {v}, which TLC \
-                     may hold unbuilt"
-                )));
-            }
+        // an unbuilt function of several bounds fails a shorter key and updates at a longer one
+        if let Some(bounds) = key_width(v)
+            && tuple_width(k) != Some(bounds)
+        {
+            return Err(Fault::unsupported(format!(
+                "EXCEPT at the key {k}, no tuple as long as its keys, of {v}, which TLC may hold \
+                 unbuilt"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuses the key `k` of `v`, a function the interpreter holds built, where it is longer than
+    /// each key of `v`. One TLC still holds unbuilt binds the first parts of such a key, so where
+    /// this machine built a function early the answer is not known
+    pub(super) fn tests_key_width(&self, v: &Value, k: &Value) -> R<()> {
+        if self.lazy.built_early.get()
+            && let Some(width) = tuple_width(k)
+            && let Some(bounds) = key_width(v)
+            && width > bounds
+        {
+            return Err(long_key_refusal(bounds, width));
         }
         Ok(())
     }
@@ -663,7 +669,6 @@ impl<'p> Machine<'p> {
             let Some(xs) = self.to_tuple(k)? else {
                 return Err(mismatch(LambdaFailure::ArgumentList));
             };
-            check_key_width(entry.binds, xs.len())?;
             for (at, (b, part)) in entry.binds.iter().zip(xs.iter()).enumerate() {
                 if !member(part, at)? {
                     return Ok(Selected::Outside(at));
@@ -706,12 +711,6 @@ impl<'p> Machine<'p> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = match pending.view()? {
             FunctionView::Graph(graph) => {
-                let binds = pending.entry().binds;
-                if binds.len() > 1
-                    && let Value::Seq(parts, _) = k
-                {
-                    check_key_width(binds, parts.len())?;
-                }
                 return match access {
                     LazyAccess::Select => Ok(self
                         .select_for_except(graph, k)?
@@ -929,10 +928,7 @@ impl<'p> Machine<'p> {
         let failed = |key: &Value, why| Err(self.lambda_fault(built(), of, applying, key, why));
         let parts = match (binds.len(), key.as_ref()) {
             (1, k) => std::slice::from_ref(k),
-            (_, Value::Seq(xs, _)) => {
-                check_key_width(binds, xs.len())?;
-                xs.as_ref()
-            }
+            (_, Value::Seq(xs, _)) => xs.as_ref(),
             _ => return failed(&key, LambdaFailure::ArgumentList),
         };
         let mut inner = fenv.clone();
@@ -975,16 +971,28 @@ fn check_key_reaches(binds: &[Bind], width: usize) -> R<()> {
     Ok(())
 }
 
-/// A lambda binds a prefix, but its converted graph compares the whole key.
-/// The result must not depend on whether another use converted the function
-fn check_key_width(binds: &[Bind], width: usize) -> R<()> {
-    if width > binds.len() {
-        return Err(Fault::unsupported(format!(
-            "applying a function of {} bounds at a tuple of length {width}",
-            binds.len()
-        )));
+/// A lambda binds the first parts of a longer key, but its converted graph compares the whole key
+pub(super) fn long_key_refusal(bounds: usize, width: usize) -> Fault {
+    Fault::unsupported(format!(
+        "applying a function of {bounds} bounds at a tuple of length {width}, which TLC answers \
+         by whether it has converted the function"
+    ))
+}
+
+/// How many parts each key of the built function `v` has, where every key is a tuple of as many
+fn key_width(v: &Value) -> Option<usize> {
+    let Value::Fun(kv, _) = v else { return None };
+    let first = tuple_width(&kv.first()?.0)?;
+    kv.iter()
+        .all(|(key, _)| tuple_width(key) == Some(first))
+        .then_some(first)
+}
+
+fn tuple_width(key: &Value) -> Option<usize> {
+    match key {
+        Value::Seq(xs, _) => Some(xs.len()),
+        _ => None,
     }
-    Ok(())
 }
 
 /// `f[k]`, an error outside the domain

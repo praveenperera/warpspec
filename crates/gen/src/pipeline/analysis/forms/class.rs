@@ -1,11 +1,12 @@
 //! How TLC holds the set an expression gives, and whether it lists one member twice
 
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, OpId};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::CanonValue;
 
 use super::super::effects::EffectFacts;
+use super::super::held::lazy_state;
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
 
@@ -383,7 +384,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             FuncKind::Tuple | FuncKind::Interval | FuncKind::LazyInterval => SetClass::Interval,
             FuncKind::Built | FuncKind::BuiltNonInterval => SetClass::Reduced,
             FuncKind::Record | FuncKind::Listed | FuncKind::LazyListed => SetClass::Enumerated,
-            FuncKind::Lazy | FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {
+            FuncKind::Lazy
+            | FuncKind::LazyAlike
+            | FuncKind::NonInterval
+            | FuncKind::NotFunction
+            | FuncKind::Unknown => {
                 if self.settled_as(Asked::Listed, f, frames, next) {
                     SetClass::Enumerated
                 } else if self.settled_as(Asked::Keyed, f, frames, next) {
@@ -447,6 +452,39 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.enumerates_distinct(&b.set, effects, &env, next);
         }
         false
+    }
+
+    /// Whether the lazy set `e` is built of powersets, products and enumerations alone, so none of
+    /// its parts holds a set of another kind that its members do not show
+    pub(super) fn of_one_kind<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        if let Some((e, frames)) = self.follow(e, frames) {
+            return self.of_one_kind(e, &frames, next);
+        }
+        let part = |x: &'a Expr| self.of_one_kind(x, frames, next);
+        match &e.kind {
+            ExprKind::Builtin(BuiltinId::Subset, args) => args.iter().all(part),
+            ExprKind::FuncSet(from, to) => part(from) && part(to),
+            ExprKind::RecordSet(fields) => fields.iter().all(|(_, x)| part(x)),
+            ExprKind::Product(sets) => sets.iter().all(part),
+            _ => self.class(e, frames, next).reduces() == Some(true),
+        }
+    }
+
+    /// The definition `e` names, where startup kept its value unbuilt or built in its own machine
+    pub(super) fn kept_call(&self, e: &Expr) -> Option<OpId> {
+        match &e.kind {
+            ExprKind::Label(x) => self.kept_call(x),
+            ExprKind::Call(op, args) if args.is_empty() => lazy_state(self.input, *op).map(|_| *op),
+            _ => None,
+        }
     }
 
     pub(super) fn domain_source<F: ShapeFrames<'a>>(

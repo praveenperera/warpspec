@@ -103,6 +103,14 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Whether each use of the definition with this body is a function of its own that TLC holds
+    /// unbuilt here. One built at another use differs: it has no value at a key longer than its
+    /// bounds
+    fn holds_afresh(&self, body: &Expr) -> bool {
+        self.lazy.keep.get()
+            && matches!(&body.kind, ExprKind::FuncCons(binds, _) if binds.len() > 1)
+    }
+
     pub(super) fn call_global_lazy(
         &self,
         id: OpId,
@@ -138,7 +146,7 @@ impl<'p> Machine<'p> {
                 mode
             };
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
+            if frames.is_some() || self.holds_afresh(&op.body) {
                 return self.eval_lazy_mode(&op.body, &frames, cx, body_mode);
             }
             // use `subst` / `state_memo` only when already cached; never force an uncached
@@ -275,6 +283,7 @@ impl<'p> Machine<'p> {
                         .lazy_fun_apply(id, &k, cx.control)
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
+                self.tests_key_width(&fv, &k)?;
                 return fv
                     .select_placing_miss(&k, self.budget(), |miss, reason| {
                         // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
@@ -343,6 +352,7 @@ impl<'p> Machine<'p> {
             } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &key)?;
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
@@ -439,7 +449,7 @@ impl<'p> Machine<'p> {
             }
             // what TLC's context decides differs between uses, so no value is kept
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
+            if frames.is_some() || self.holds_afresh(&op.body) {
                 return self.eval(&op.body, &frames, cx);
             }
             if let Some(memo) = &cache.subst {
@@ -630,8 +640,7 @@ impl<'p> Machine<'p> {
             sets,
             body,
             env: fenv,
-            // an action walks the entry on the step being built, not on the function's state
-            state: _,
+            state,
             walk,
         } = target
         else {
@@ -651,7 +660,9 @@ impl<'p> Machine<'p> {
             return Ok(ActionApplication::Value(v));
         };
         walk.begin()?;
+        // an action walks the entry on the step being built, not on the function's state
         let arg = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &arg)?;
         let of = Constructor {
             binds,
             sets: &sets,

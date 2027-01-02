@@ -73,10 +73,13 @@ impl<'v> FormScope<'v> {
         }
     }
 
+    /// Whether a variable, `primed` or not, is read from a state TLC fingerprinted whole
+    pub(super) fn reads_fingerprinted(self, primed: bool) -> bool {
+        self.fingerprinted && !primed && !matches!(self.slots, Slots::Primed(_))
+    }
+
     pub(super) fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
-        if self.fingerprinted
-            && !primed
-            && !matches!(self.slots, Slots::Primed(_))
+        if self.reads_fingerprinted(primed)
             && matches!(
                 asked,
                 Asked::Built | Asked::Graph | Asked::WholeKey | Asked::Unique | Asked::FewRepeats

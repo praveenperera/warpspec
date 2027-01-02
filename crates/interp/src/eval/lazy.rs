@@ -7,6 +7,7 @@ use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
 use warpspec_tlc_value::val::ValueSources;
 use warpspec_tlc_value::{RuntimeClass, SetSource};
+use warpspec_value::canon::LazyState;
 
 use crate::diagnostic::{ValueSource, is_scalar, members_hold_no_source};
 use crate::error::{Fault, R};
@@ -88,6 +89,21 @@ struct Compared {
 }
 
 impl<'p> Machine<'p> {
+    /// What TLC holds of `v`, a value with a lazy function or filter
+    pub(crate) fn lazy_state(&self, v: &Value) -> LazyState {
+        let funs = self.lazy.funs.borrow();
+        if let Value::LazyFun(id) = v
+            && funs[id.0 as usize].built().is_some()
+        {
+            return LazyState::Built;
+        }
+        let unbuilt = |id: &value::LazyFunId| funs[id.0 as usize].graph().is_none();
+        match crate::par::value_holds_filter(v) || !value::lazy_functions(v).iter().all(unbuilt) {
+            true => LazyState::Unsettled,
+            false => LazyState::Unbuilt,
+        }
+    }
+
     /// A cache miss must leave the predicate to the action walker: evaluating
     /// it here could test a variable that the predicate is meant to assign
     pub(crate) fn cached_guard(

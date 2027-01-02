@@ -18,6 +18,7 @@
 mod callgraph;
 mod effects;
 mod forms;
+mod held;
 mod infer;
 #[cfg(feature = "fixtures")]
 mod misguess;
@@ -44,6 +45,7 @@ pub(crate) use self::forms::{
     WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
     lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };
+pub(crate) use self::held::{Held, KeptFunctions};
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
@@ -445,6 +447,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
     pub(super) recursion: RecursionPlans,
+    pub(super) kept_functions: KeptFunctions,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
@@ -489,6 +492,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
+        let kept_functions = KeptFunctions::of(input, &prepared, &graph);
         let composition = composes(input, &graph);
         let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
@@ -513,6 +517,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         Ok(ProgramFacts {
             effects,
             recursion,
+            kept_functions,
             forms,
             frozen,
             constrained_sequences,
@@ -806,6 +811,19 @@ fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(),
     Ok(())
 }
 
+/// Whether the search can evaluate again the set a kept function is over. TLC tests a member of an
+/// intersection or difference by its operands, whether it has listed the set or not
+fn startup_bound(input: &CompilerInput<'_>, e: &Expr) -> bool {
+    use BuiltinId as B;
+    match &e.kind {
+        ExprKind::Label(x) => startup_bound(input, x),
+        ExprKind::Builtin(B::Union | B::Intersect | B::SetMinus, sets) => {
+            sets.iter().all(|s| startup_bound(input, s))
+        }
+        _ => startup_constructor(input, e),
+    }
+}
+
 /// Constructors whose source still describes the value startup kept. Leave membership,
 /// enumeration and whole-value demands to their respective specializers. In particular,
 /// never turn a filter with a deferred predicate into an eagerly computed set.
@@ -817,6 +835,10 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
         ExprKind::Call(id, args) if args.is_empty() => {
             return input.program.ops[*id].body.is_bare_literal()
                 || matches!(input.startup.memos.get(id.index()), Some(Some(_)));
+        }
+        // TLC evaluates the bounds once and an entry at each use, as the search does
+        ExprKind::FuncCons(binds, _) => {
+            return binds.iter().all(|b| startup_bound(input, &b.set));
         }
         ExprKind::Label(_)
         | ExprKind::RecordSet(_)
@@ -873,8 +895,10 @@ fn admission(
             continue;
         }
         if let Some(Some(Err(err))) = startup.memos.get(id.index()) {
-            let replay = matches!(err, AdmissionError::Decline(Decline::Identity(_)))
-                && op.startup.keeps_value()
+            let replay = matches!(
+                err,
+                AdmissionError::Decline(Decline::Identity(_) | Decline::Lazy(_))
+            ) && op.startup.keeps_value()
                 && !op.startup_reads_state
                 && !op.recursive
                 && !effects.op(id).any()

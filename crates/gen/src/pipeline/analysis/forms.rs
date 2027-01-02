@@ -22,7 +22,7 @@ use scope::{Holders, Slots};
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, PathEl, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, OpId, PathEl, VarId,
 };
 use warpspec_sema::startup::CompilerInput;
 
@@ -47,6 +47,14 @@ const STEPS: u32 = 1 << 14;
 pub(crate) enum SetForm<'a, F> {
     /// A shared function can expose its graph instead of the original bound.
     SharedDomain,
+    /// `DOMAIN` of the function startup kept for the definition `op`: `source` until TLC builds
+    /// it, and the keys of its graph, the value of `expr`, from then on
+    KeptDomain {
+        op: OpId,
+        expr: &'a Expr,
+        frames: F,
+        source: Box<SetForm<'a, F>>,
+    },
     /// `Nat`
     Nat,
     /// `Int`
@@ -98,7 +106,9 @@ impl<'a, F> SetForm<'a, F> {
         match self {
             Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
             Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
-            Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
+            Self::Sequences(base) | Self::Sourced(base) | Self::KeptDomain { source: base, .. } => {
+                base.tests_subsets()
+            }
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
                 d.tests_subsets() || r.tests_subsets()
             }
@@ -114,7 +124,7 @@ impl<'a, F> SetForm<'a, F> {
     /// The expression this is the powerset of the value of
     pub(crate) fn power_base(self) -> Option<(&'a Expr, F)> {
         match self {
-            Self::Sourced(inner) => inner.power_base(),
+            Self::Sourced(inner) | Self::KeptDomain { source: inner, .. } => inner.power_base(),
             Self::Subset(base) => match *base {
                 Self::Value { expr, frames, .. } => Some((expr, frames)),
                 _ => None,
@@ -147,7 +157,12 @@ impl<'a, F> SetForm<'a, F> {
                     p.for_each_frame(f);
                 }
             }
-            Self::Filter { base, frames, .. } => {
+            Self::KeptDomain {
+                source: base,
+                frames,
+                ..
+            }
+            | Self::Filter { base, frames, .. } => {
                 base.for_each_frame(f);
                 f(frames);
             }
@@ -904,6 +919,15 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::Domain, args) if args.len() == 1 => self
                 .domain_source(&args[0], effects, frames, next)
                 .map(sourced)
+                .map(|source| match self.kept_call(&args[0]) {
+                    Some(op) => SetForm::KeptDomain {
+                        op,
+                        expr: e,
+                        frames: frames.clone(),
+                        source: Box::new(source),
+                    },
+                    None => source,
+                })
                 .unwrap_or_else(|| value(e, frames.clone())),
             ExprKind::SetFilter(b, p)
                 if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>
