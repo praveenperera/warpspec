@@ -1164,11 +1164,6 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some("compiled search hit an encoding overflow".into()),
             },
-            Ok(Completion::Encoding { name, limit }) => Self {
-                outcome: CompiledCompareOutcome::EncodingOverflow,
-                answer: None,
-                detail: Some(format!("compiled encoding limit on {name}: {limit}")),
-            },
             Ok(Completion::RunnerEncoding { message, .. }) => Self {
                 outcome: CompiledCompareOutcome::EncodingOverflow,
                 answer: None,
@@ -1352,6 +1347,7 @@ mod tests {
                     table: crate::request::Table::Growing,
                     spill: None,
                     live_spill_ram: None,
+                    cache_dir: None,
                 },
                 compile: &warpspec_gen::pipeline::CompileOptions::default(),
                 features: &crate::request::Features::default(),

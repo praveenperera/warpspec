@@ -929,7 +929,7 @@ fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
 pub(super) fn temporal_plan<'i, 's>(input: &'i CompilerInput<'s>) -> Option<&'i TemporalPlan<'s>> {
     let graph = TemporalGraph::select(Reductions {
         view: input.plan.view.is_some(),
-        permutes: !input.permutations.is_empty(),
+        permutes: !input.symmetry.is_empty(),
     });
     input.temporal.as_ref().filter(|_| graph.is_ok())
 }

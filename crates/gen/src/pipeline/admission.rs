@@ -111,7 +111,6 @@ impl DeclineReason {
             | Self::InitialEvaluation
             | Self::IntegerWidth
             | Self::StateArithmetic
-            | Self::Encoding { .. }
             | Self::IdentitySensitive { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
@@ -566,7 +565,10 @@ mod tests {
         let why = || String::from("why");
         for (reason, scope) in [
             (
-                DeclineReason::UnsupportedFeature { why: why() },
+                DeclineReason::UnsupportedFeature {
+                    rule: DeclineRule::UnsupportedSyntax,
+                    why: why(),
+                },
                 DeclineScope::Path(TrapReason::Unsupported),
             ),
             (

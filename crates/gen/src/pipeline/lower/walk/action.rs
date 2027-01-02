@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use warpspec_abi::BuildOutcome;
+use warpspec_abi::{BuildOutcome, TrapReason};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedLocal, StagedVal, TypedLocal, TypedVal,
@@ -522,9 +522,11 @@ impl<'m> Ctx<'m> {
         let Some(ok) = symmetry::judged(b, mode, t)? else {
             return Ok(());
         };
-        let cause = FaultCause::Trap(warpspec_abi::TrapReason::CoupledSymmetry);
-        let kind = FaultKind::new(cause, FaultStage::Next);
-        carry(|k| b.guard(ok, |b| k.hold(self.fail_kind(b, kind))))
+        carry(|k| {
+            b.guard(ok, |b| {
+                k.hold(self.unsited_trap(b, TrapReason::CoupledSymmetry))
+            })
+        })
     }
 
     /// The VIEW's checks on the successor, and that its value fits the key

@@ -25,9 +25,9 @@ use warpspec_abi::wire::claim::{
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
-    CheckMessages, Draws, FinalReport, Finalized, InitCount, Options, PackedModel, PendingWrites,
-    Postconditions, PrintLog, Report, SimOptions, SimStats, Simulation, Stats, Transcript,
-    UnderSymmetry, Verdict, WalkKind, WalkPlan, WitnessOutcome,
+    CheckMessages, CycleSearch, Draws, FinalReport, Finalized, InitCount, Options, PackedModel,
+    PendingWrites, Postconditions, PrintLog, Report, SimOptions, SimStats, Simulation, Stats,
+    Transcript, UnderSymmetry, Verdict, WalkKind, WalkPlan, WitnessOutcome,
 };
 
 use crate::{
@@ -306,6 +306,7 @@ impl<'a> Eligible<'a> {
             dump,
             command_checks,
             continue_search,
+            cycle_search,
             dfid,
             // the plan's storage and the walks hold the count, and [`keep`] leaves no entry for
             // a spec whose startup read either
@@ -407,6 +408,7 @@ impl<'a> Eligible<'a> {
             && dump.is_none()
             && command_checks.is_empty()
             && !continue_search
+            && *cycle_search == CycleSearch::Run
             && dfid.is_none()
             && depth.is_none()
             && graph.is_none()

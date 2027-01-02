@@ -728,7 +728,10 @@ fn module(
     let sites = &mut out.meta_mut().sites;
     for misfit in l.misfits.take() {
         let Ok(id) = u32::try_from(sites.len()) else {
-            return l.no("more checks than a site number counts");
+            return l.no(
+                DeclineRule::LoweringCapacityLimit,
+                "more checks than a site number counts",
+            );
         };
         sites.push(warpspec_lir::ir::FaultSite {
             id,

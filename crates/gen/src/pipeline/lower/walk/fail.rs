@@ -12,6 +12,7 @@ use super::super::words_ty;
 use super::action::{Delivery, Measurement, Role};
 use super::made::{Lengthens, Making};
 use super::{Ctx, Ending, Lowering, one, u64v};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::core_ir::{Block, CoreVal, FaultSiteId};
 use crate::pipeline::lower::rep::Rep;
 use crate::pipeline::lower::state::{Field, Limits, Room};
@@ -211,7 +212,10 @@ impl<'m> Ctx<'m> {
         let sites = self.l.sites.len();
         match (SiteNumber::at(sites + place)).zip(SiteNumber::at(sites + misfits.len())) {
             Some((first, _)) => Ok(first),
-            None => self.l.no("more checks than a site number counts"),
+            None => self.l.no(
+                DeclineRule::LoweringCapacityLimit,
+                "more checks than a site number counts",
+            ),
         }
     }
 
@@ -271,7 +275,12 @@ impl<'m> Ctx<'m> {
         if let Delivery::Measure(meter) = self.delivery()?.0 {
             return Ok(b.ret(meter.measured(Measurement::Full))?);
         }
-        let kind = FaultKind::new(FaultCause::Trap(TrapReason::Capacity), FaultStage::Next);
+        self.unsited_trap(b, TrapReason::Capacity)
+    }
+
+    /// Stops the walk of Next with a trap no site records, which the model's trap places list
+    pub(super) fn unsited_trap(&self, b: &mut BlockBuilder<'_, '_>, reason: TrapReason) -> LR<()> {
+        let kind = FaultKind::new(FaultCause::Trap(reason), FaultStage::Next);
         self.l.unsited.borrow_mut().push(kind);
         self.fail_kind(b, kind)
     }
