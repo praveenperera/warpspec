@@ -2,7 +2,7 @@ WORKING
 
 # Second round: GPU report, search time, cache warning
 
-On top of the accepted `4f22e5a1`, in these commits: `dfb6793c` (report), `412c089e`, `931020c0`, `cadf3166`, `e845bfc3`, `03ded9ea` (times), `5cc320b4` (cache). The sections after this one are the first round's, with the accepted differences marked.
+On top of the accepted `4f22e5a1`, in these commits: `dfb6793c` (report), `412c089e`, `931020c0`, `cadf3166`, `e845bfc3`, `03ded9ea` and three test commits after it (times), `5cc320b4` (cache). The sections after this one are the first round's, with the accepted differences marked.
 
 ## What changed
 
@@ -10,6 +10,7 @@ On top of the accepted `4f22e5a1`, in these commits: `dfb6793c` (report), `412c0
 2. **`stats.seconds` is the search alone.** So are `simulation.seconds`, `timings.search_s` and the rates. The engine that searches measures itself once, and a compiled search puts its time on its claim; reports, checkpoints and recovery read it there. `docs/architecture.md` ("Run times") names the owners.
    - Compile time uses the fields that were already there: `timings.generate_s` (spec to model) and `timings.build_s` (model to machine code or kernels). They now have descriptions in the schema and a table in `docs/cli.md`.
    - The JIT compiles some code only once the search calls for it. MCWriteThroughCache spent 2.6 s there in the middle of its search. That time moved to `build_s`.
+   - Four existing tests changed for it. Three in `crates/host/tests/stops.rs` and `tests/rustc_package.rs` compared the encoded claims of two runs byte for byte; they now compare every byte but the measured time. `tight_code_cache_budget_preserves_original_pair_when_traced_pair_exceeds_limit` expected `build_s` 0 from a warm run whose cache limit had kept the trace code out. That run did compile it, inside its search, so the test now expects `build_s` above 0, and still a cache hit with `generate_s` 0.
    - The lines of `src/report/render/tlc.rs` that print run times are not edited.
 3. **A cache that cannot be used** gives one `warning:` line with the reason on stderr, for `check` and `tlc`. Answer, exit code and stdout are those of a good cache. `--json`, `--quiet` and `--no-cache` print none. `src/cache/health.rs` decides, for `doctor` and the checks alike.
    - Found on the way: **a user with no home directory got `fault: no cache directory` and no answer from every check, where v0.4.0 answered.** The check now goes on and warns.
