@@ -10,7 +10,6 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -594,11 +593,6 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                if (forced(b) || storage) && name == "CdotConstraintLevel" {
-                    let why = CompiledDecline::Generation("effects during action composition");
-                    assert_declined(&at, out.status.code(), &v, why);
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
                 assert_eq!(stopped(&v), totals, "{at}");
