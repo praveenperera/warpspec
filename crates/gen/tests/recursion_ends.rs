@@ -444,6 +444,16 @@ U(n, s) == IF n <= 0 THEN s ELSE U(n - 1, {v \in s : v < 3 \/ (v + n) % 50 # 0} 
             r"Cardinality(U(300 + x, {7})) % 7",
         )
         .compiles(End::Pass, (7, 7, 7));
+        // the argument is a set its calls build, and at first one TLC does not
+        for start in ["{x, 7}", "1..x"] {
+            stepped(
+                "Narrows",
+                r"RECURSIVE C(_, _)
+C(n, s) == IF n <= 0 THEN s ELSE C(n - 1, s \cap 0..(3 + (n % 3)))",
+                &format!("Cardinality(C(150 * x + 3, {start}))"),
+            )
+            .compiles(End::Pass, (7, 7, 7));
+        }
         stepped(
             "Forms",
             r"RECURSIVE Alt(_, _)

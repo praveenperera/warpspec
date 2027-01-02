@@ -6,7 +6,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
 
-use super::env::{Callable, Env};
+use super::env::{Bound, Callable, Env};
 use super::sets::SetVal;
 use super::value::{Demand, all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
@@ -440,6 +440,22 @@ impl HeldAs {
             .of(value)
             .reducible(self.reduces)
             .held_as(self.func)
+    }
+}
+
+/// The value the name `e` is bound to, where it was evaluated before. What is known of how TLC
+/// keeps it, such as what a loop carries, is on the value and not in the syntax
+fn evaluated_name<'e>(e: &Expr, env: &'e Env<'_>) -> Option<&'e Evaluated> {
+    let ExprKind::Local(slot) = &e.kind else {
+        return None;
+    };
+    let mut at = env;
+    for _ in 0..slot.depth {
+        at = &at.as_ref()?.next;
+    }
+    match at.as_ref()?.slots.get(slot.idx as usize)? {
+        Bound::Val(v) => Some(v),
+        Bound::Lazy(_) | Bound::Op(_) | Bound::Let(_) => None,
     }
 }
 
@@ -901,8 +917,11 @@ impl<'a> Spec<'a> {
             BuiltinId::SetMinus => SetOp::Difference,
             _ => unreachable!("not a set combination"),
         };
-        let ca = self.form(st, left, env).reduces();
-        let cb = self.form(st, right, env).reduces();
+        let reduces = |x| match evaluated_name(x, env) {
+            Some(v) if v.reduces => Some(true),
+            Some(_) | None => self.form(st, x, env).reduces(),
+        };
+        let [ca, cb] = [left, right].map(reduces);
         let reduces = [ca, cb].map(|c| c == Some(true));
         if op != SetOp::Union && reduces[0] && !reduces[1] {
             let a = self.operand(left, env, st)?;
@@ -1117,10 +1136,12 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<()> {
-        if !self.form_scope(st).unique_entries(self.input, expr, env) {
-            self.lists(None, id)?;
+        if evaluated_name(expr, env).is_some_and(Evaluated::distinct)
+            || self.form_scope(st).unique_entries(self.input, expr, env)
+        {
+            return Ok(());
         }
-        Ok(())
+        self.lists(None, id)
     }
 
     /// Whether an empty operand gives TLC the answer, which then lists neither operand
