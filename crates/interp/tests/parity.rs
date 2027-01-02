@@ -3517,11 +3517,17 @@ Init ==
 Next == UNCHANGED <<x, y>>
 ====
 "#;
-    let r = check_temp("SymTupleSource", sourced_tla, cfg, &o1, Limits::default());
+    let r = check_temp("SymTupleSource", sourced_tla, cfg, &o1, Limits::default()).expect("source");
     assert!(
-        matches!(&r, Err(Stop::Unsupported(why)) if why.contains("source")),
-        "{r:?}"
+        matches!(
+            &r.verdict,
+            Verdict::InitError { message, at: warpspec_interp::InitStep::State(warpspec_interp::InitTotals::Replayed(2)) }
+                if message.contains("compare")
+        ),
+        "{:?}",
+        r.verdict
     );
+    assert_eq!(r.stats.distinct, 0);
 
     let par_tla = r#"---- MODULE SymFunEqLenPar ----
 EXTENDS Integers, TLC
