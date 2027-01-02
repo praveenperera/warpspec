@@ -76,6 +76,28 @@ pub(super) enum OnMetal {
     Said(Was),
 }
 
+/// A case the baseline took for a GPU whose search then gave no right answer
+///
+/// A build that refuses it loses nothing. One that takes it must first be held to TLC's answer
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FalseYes {
+    pub case: CaseId,
+    /// The GPUs the baseline was run on, since one says nothing of another
+    pub on: BTreeSet<GpuBackend>,
+    pub gave: GpuGave,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum_macros::Display)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GpuGave {
+    #[strum(serialize = "no answer")]
+    NoAnswer,
+    #[strum(serialize = "a wrong answer")]
+    WrongAnswer,
+}
+
 /// What a build says of a case
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -298,6 +320,26 @@ impl GpuRecord {
             (GpuBackend::GpuMetal, OnMetal::Said(was)) => Some(was),
             (GpuBackend::GpuMetal, OnMetal::NotAsked) => None,
         }
+    }
+
+    /// Fails unless each of `listed` is a case the baseline took on the GPUs it names, once
+    pub fn check_false_yes(&self, listed: &[FalseYes]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for FalseYes {
+            case, on, reason, ..
+        } in listed
+        {
+            ensure!(!reason.trim().is_empty(), "false yes of {case}: no reason");
+            ensure!(!on.is_empty(), "false yes of {case}: on no GPU");
+            ensure!(seen.insert(case), "false yes of {case}: listed twice");
+            for &backend in on {
+                ensure!(
+                    self.was(case, backend) == Some(Was::Eligible),
+                    "false yes of {case}: the baseline did not take it on {backend}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The cases the baseline was not asked about on Metal

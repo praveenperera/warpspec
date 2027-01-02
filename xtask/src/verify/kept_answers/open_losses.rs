@@ -156,6 +156,7 @@ impl Failure {
             | Self::MissingMode { .. }
             | Self::NotAsked { .. }
             | Self::UnknownCase(_)
+            | Self::FalseYes { .. }
             | Self::StaleDifference { .. }
             | Self::Undocumented { .. }
             | Self::OpenLossGone(_)

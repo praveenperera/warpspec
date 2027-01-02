@@ -8,7 +8,9 @@ use super::answer::{
     self, Answer, Answering, Aspect, By, Fallback, Limit, Part, Run, of_report, of_tlc, of_tool_run,
 };
 use super::differences::Differences;
-use super::gpu::{self, Column, GpuBackend, GpuRecord, GpuSaid, Said, Was as GpuWas};
+use super::gpu::{
+    self, Column, FalseYes, GpuBackend, GpuGave, GpuRecord, GpuSaid, Said, Was as GpuWas,
+};
 use super::history::{self, Change, GpuChange, OpenLoss, Rows};
 use super::judge::{
     Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, cover, judge,
@@ -128,6 +130,7 @@ fn record() -> Record {
         options: [(id("tlc-metadir"), option_row())].into(),
         gpu_only: Vec::new(),
         not_asked: Vec::new(),
+        false_yes: Vec::new(),
         gpu: gpu_record(&[("Case", "eligible", "eligible")]),
     }
 }
@@ -2264,6 +2267,93 @@ fn a_gpu_loss_passes_only_while_it_is_listed_and_unchanged() {
             "OPEN open-losses.toml: a release keeps every answer, and 1 are lost",
         ]
     );
+}
+
+fn false_yes(case: &str, on: &[GpuBackend], gave: GpuGave) -> FalseYes {
+    FalseYes {
+        case: id(case),
+        on: on.iter().copied().collect(),
+        gave,
+        reason: "its search stopped".to_owned(),
+    }
+}
+
+#[test]
+fn a_false_yes_is_no_loss_on_the_gpu_it_was_seen_on_and_is_not_restored_unseen() {
+    let mut record = gpu_cases();
+    record.false_yes = vec![false_yes("Case", &[GpuBackend::GpuCuda], GpuGave::NoAnswer)];
+    let none = OpenLosses::default();
+    let lines = |on_both: Said, scope| {
+        let said = [
+            ("Case", on_both),
+            ("Other", Said::Eligible),
+            ("Refused", refused("cpu_only_builtin")),
+        ];
+        let evidence = Evidence {
+            gpu: gpus(&said, &said),
+            ..kept(&record)
+        };
+        gpu_lines(&record, &evidence, scope, &none)
+    };
+    for scope in [Scope::Gpu, Scope::Release] {
+        assert_eq!(
+            lines(refused("interned_handle"), scope),
+            ["LOST Case gpu-metal: the baseline took it, now refused (interned_handle): a handle"]
+        );
+        assert_eq!(
+            lines(Said::Eligible, scope),
+            [
+                "TAKEN Case gpu-cuda: the baseline took it and its search gave no answer; compare \
+                 the build's search with TLC and remove Case from false_yes of gpu-cases.toml"
+            ]
+        );
+    }
+    let detail = "exit 101".to_owned();
+    assert_eq!(
+        lines(Said::NoReport { detail }, Scope::Gpu),
+        [
+            "BROKEN Case gpu-cuda: no readable report: exit 101",
+            "BROKEN Case gpu-metal: no readable report: exit 101"
+        ]
+    );
+}
+
+#[test]
+fn a_false_yes_names_a_case_the_baseline_took_there_once() {
+    let record = gpu_record(&[
+        ("Case", "eligible", "not_asked"),
+        ("Refused", "refused", "eligible"),
+    ]);
+    let check = |listed: &[FalseYes]| {
+        let checked = record.check_false_yes(listed);
+        checked.map_err(|e| e.to_string())
+    };
+    let case = |on: &[GpuBackend]| false_yes("Case", on, GpuGave::WrongAnswer);
+    let cuda = case(&[GpuBackend::GpuCuda]);
+    assert_eq!(check(std::slice::from_ref(&cuda)), Ok(()));
+    let silent = FalseYes {
+        reason: " ".to_owned(),
+        ..cuda.clone()
+    };
+    for (listed, error) in [
+        (vec![silent], "false yes of Case: no reason"),
+        (vec![case(&[])], "false yes of Case: on no GPU"),
+        (vec![cuda.clone(), cuda], "false yes of Case: listed twice"),
+        (
+            vec![case(&GpuBackend::ALL)],
+            "false yes of Case: the baseline did not take it on gpu-metal",
+        ),
+        (
+            vec![false_yes("Refused", &GpuBackend::ALL, GpuGave::NoAnswer)],
+            "false yes of Refused: the baseline did not take it on gpu-cuda",
+        ),
+        (
+            vec![false_yes("Gone", &[GpuBackend::GpuCuda], GpuGave::NoAnswer)],
+            "false yes of Gone: the baseline did not take it on gpu-cuda",
+        ),
+    ] {
+        assert_eq!(check(&listed), Err(error.to_owned()));
+    }
 }
 
 #[test]

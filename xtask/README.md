@@ -703,6 +703,10 @@ entry is a case v0.4.0 needs minutes for: a build is asked each time, and v0.4.0
 are captured. A model it gave no answer to is a `not_asked` entry, with what it said once and why it
 is not asked. The check prints each of those, and a cfg of `corpus/examples/specifications` that is in neither list fails.
 
+Some cases v0.4.0 took gave no answer once a GPU searched them, or a wrong one. A `false_yes` entry
+says so, with the GPU it was seen on. Refusing such a case is no loss. A build that takes it fails
+until its search is compared with TLC and the entry is removed.
+
 A case v0.4.0 took and the build does not is `LOST`, whether the build refuses it, stops, or
 answers the check at startup so that no model is compiled. It can be listed in `open-losses.toml`
 under `gpu_cuda` or `gpu_metal`, by the same rules as an answer. A case v0.4.0 did not take is no

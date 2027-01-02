@@ -585,6 +585,8 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
             Failure::NotAsked { case, backend } => {
                 *backend != GpuBackend::HOST || record.is_slow(case)
             }
+            // the record says so of the release itself
+            Failure::FalseYes { .. } => true,
             // it is the check of a release build that refuses it
             Failure::MetalUnknown(_) => true,
             Failure::StaleCommit { .. }

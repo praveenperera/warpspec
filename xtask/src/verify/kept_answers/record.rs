@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
-use super::gpu::GpuRecord;
+use super::gpu::{FalseYes, GpuBackend, GpuGave, GpuRecord};
 use super::options::{self, List, Lists};
 use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 use crate::verify::release_record::Sha256Digest;
@@ -533,6 +533,7 @@ pub(super) struct Record {
     /// Models no GPU is asked about
     pub not_asked: Vec<NotAsked>,
     pub gpu: GpuRecord,
+    pub false_yes: Vec<FalseYes>,
 }
 
 /// A case without a row, and the files its model loads now. They have no recorded digest: a
@@ -564,6 +565,8 @@ pub(super) struct GpuCases {
     slow: Vec<Slow>,
     #[serde(default)]
     pub not_asked: Vec<NotAsked>,
+    #[serde(default)]
+    false_yes: Vec<FalseYes>,
 }
 
 /// A case the baseline needs minutes to answer, and a build does not
@@ -707,12 +710,14 @@ impl Record {
             })
             .collect::<Result<_>>()?,
             not_asked: gpu.not_asked,
+            false_yes: gpu.false_yes,
             panel,
             gpu: GpuRecord::load(root)?,
         };
         record.check(&lists)?;
         let cases = record.gpu_cases().map(|case| &case.id);
         record.gpu.check(&record.panel.baseline, cases)?;
+        record.gpu.check_false_yes(&record.false_yes)?;
         for row in record.rows.values() {
             let now = inputs(root, &row.case)?;
             ensure!(
@@ -790,6 +795,13 @@ impl Record {
             .any(|only| only.case.id == *case && only.baseline == AskBaseline::Once)
     }
 
+    /// What the baseline gave on `backend` after it took the case, where that was no right answer
+    pub fn false_yes(&self, case: &CaseId, backend: GpuBackend) -> Option<GpuGave> {
+        (self.false_yes.iter())
+            .find(|entry| entry.case == *case && entry.on.contains(&backend))
+            .map(|entry| entry.gave)
+    }
+
     /// The digest that ties evidence to this record
     pub fn digest(&self) -> Result<Sha256Digest> {
         let rows: Vec<_> = self.rows.values().collect();
@@ -800,6 +812,7 @@ impl Record {
             options,
             &self.gpu_only,
             gpu,
+            &self.false_yes,
         ))?))
     }
 }

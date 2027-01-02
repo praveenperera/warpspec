@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::allowed::{Entry, Ground};
 use super::answer::{Answer, Aspect, Fallback, Limit, Part, Run};
 use super::differences::{Differences, Known};
-use super::gpu::{GpuBackend, GpuSaid, Said, Was as GpuWas};
+use super::gpu::{GpuBackend, GpuGave, GpuSaid, Said, Was as GpuWas};
 use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
 use super::record::{Case, CaseId, Mode, Record, Row, Scope, Tlc, Was};
@@ -83,6 +83,12 @@ pub(super) enum Failure {
         case: CaseId,
         backend: GpuBackend,
         now: Said,
+    },
+    /// The build takes a case for which the baseline's GPU search gave no right answer
+    FalseYes {
+        case: CaseId,
+        backend: GpuBackend,
+        gave: GpuGave,
     },
     /// `differences.toml` lists a difference from TLC that is gone in these modes
     StaleDifference {
@@ -167,6 +173,7 @@ impl Failure {
             Self::Mode { .. }
             | Self::Options { .. }
             | Self::Gpu { .. }
+            | Self::FalseYes { .. }
             | Self::StaleDifference { .. }
             | Self::Undocumented { .. }
             | Self::OpenLossGone(_)
@@ -199,6 +206,15 @@ impl fmt::Display for Failure {
                     write!(f, "LOST {case} {backend}: the baseline took it, now {now}")
                 }
             },
+            Self::FalseYes {
+                case,
+                backend,
+                gave,
+            } => write!(
+                f,
+                "TAKEN {case} {backend}: the baseline took it and its search gave {gave}; compare the \
+                 build's search with TLC and remove {case} from false_yes of gpu-cases.toml"
+            ),
             Self::StaleDifference { case, part, modes } => write!(
                 f,
                 "STALE {case}: {part} is TLC's now in {}; remove that from differences.toml",
@@ -387,10 +403,19 @@ fn judge_backend(
             failures.push(Failure::NotAsked { case, backend });
             continue;
         };
+        let false_yes = record.false_yes(id, backend);
         let kept = match (record.gpu.was(id, backend), now) {
             (_, Said::NoReport { .. }) => false,
-            (_, Said::Eligible) => true,
-            (Some(GpuWas::Eligible), _) => false,
+            (_, Said::Eligible) => {
+                let taken = case.clone();
+                failures.extend(false_yes.map(|gave| Failure::FalseYes {
+                    case: taken,
+                    backend,
+                    gave,
+                }));
+                true
+            }
+            (Some(GpuWas::Eligible), _) => false_yes.is_some(),
             (Some(GpuWas::Refused | GpuWas::Stopped) | None, _) => true,
         };
         if !kept {

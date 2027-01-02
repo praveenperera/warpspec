@@ -7,6 +7,9 @@
 #
 # A `not_asked` entry is a model whose answer takes minutes. `baseline` is what the previous
 # release said when it was asked once, with 15 minutes to answer.
+#
+# A `false_yes` entry is a case the previous release took on a GPU, where its search then gave no
+# answer or a wrong one. `on` names the GPUs that was seen on.
 
 [[slow]]
 reason = "The previous release generates code for 7 minutes before it says anything."
@@ -61,6 +64,144 @@ reason = "The previous release did not finish generating code in 15 minutes."
 cfg = "corpus/examples/specifications/dag-consensus/TLCSailfish2.cfg"
 baseline = "no_answer"
 reason = "The previous release did not finish generating code in 15 minutes."
+
+[[false_yes]]
+case = "CdotAFailProp"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped in the liveness pass, which could not tell which failure TLC reports first."
+
+[[false_yes]]
+case = "CdotNested"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped in the liveness pass, which could not tell which failure TLC reports first."
+
+[[false_yes]]
+case = "ChooseOrderMixed"
+on = ["gpu_cuda"]
+gave = "wrong_answer"
+reason = "The search stopped on a CHOOSE that TLC evaluates."
+
+[[false_yes]]
+case = "FingerprintShow"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because the POSTCONDITION reads a seed or fingerprint that TLC picks at random."
+
+[[false_yes]]
+case = "InstStoreModelKey"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "LivePureOrderCdot"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped in the liveness pass, which could not tell which failure TLC reports first."
+
+[[false_yes]]
+case = "MapQuantOrder"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapSortIntervalModel"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapSortShapesMixed"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapStopExceptEmpty"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapStopFieldOrder"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapTupleModelConst"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapTupleModelTuple"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapTupleSourceInterval"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapTupleSourceSet"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "MapTypedKeysOther"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "ParamStoreModelKey"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "PossibleSeedShow"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because the POSTCONDITION reads a seed or fingerprint that TLC picks at random."
+
+[[false_yes]]
+case = "PostConfig"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because the POSTCONDITION reads a seed or fingerprint that TLC picks at random."
+
+[[false_yes]]
+case = "PostMode"
+on = ["gpu_cuda"]
+gave = "wrong_answer"
+reason = "The search found a POSTCONDITION false that is true in TLC."
+
+[[false_yes]]
+case = "PrintOnceInManyStates"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "SeqLimit"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
+
+[[false_yes]]
+case = "VarCycleModelKey"
+on = ["gpu_cuda"]
+gave = "no_answer"
+reason = "The search stopped because a value does not fit the encoding the model was compiled with."
 
 [[case]]
 id = "MCBakery"
