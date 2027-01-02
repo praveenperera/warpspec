@@ -225,8 +225,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
     })
 }
 
-/// `path` from the root, as the file a writer that makes missing directories puts it at. A `..` after a directory that does not exist is
-/// resolved as written, since creating that directory makes a real one
+/// `path` from the root, as the file a writer that makes missing directories puts it at. A `..`
+/// after a directory that does not exist is resolved as written, since creating that directory
+/// makes a real one
 pub fn settled(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut settled = PathBuf::new();

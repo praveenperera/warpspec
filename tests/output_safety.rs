@@ -95,6 +95,12 @@ fn outputs() -> Vec<(Vec<&'static str>, &'static str)> {
     all
 }
 
+/// Whether the writer behind `option` makes missing directories, without which a path through
+/// one names no file
+fn makes_directories(option: &str) -> bool {
+    option != "-userFile" && !option.starts_with("--dump-")
+}
+
 #[test]
 fn no_output_replaces_the_spec_the_cfg_or_an_imported_module() {
     let dir = inputs();
@@ -127,8 +133,7 @@ fn an_input_is_found_behind_every_other_name_for_it() {
     }
     for name in &names {
         for (args, option) in outputs() {
-            if option == "-userFile" && name.starts_with("new/") {
-                // a log's directory is never made, so this names no file
+            if name.starts_with("new/") && !makes_directories(option) {
                 continue;
             }
             let args = [&args[..], &[name.as_str()]].concat();
