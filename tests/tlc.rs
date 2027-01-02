@@ -3742,29 +3742,406 @@ fn dumps_follow_the_postconditions_before_them() {
     }
 }
 
-/// TLC's -continue writes a -dumpTrace file where it stops, which warpspec does not write, so
-/// it refuses the pair before checking anything, as `check` refuses `--continue` with a trace
-/// dump, and leaves no file
+/// The lines a `-noTE` run prints for its trace, without the places TLC writes in the headers
+fn trace_lines(text: &str) -> Vec<String> {
+    let of = |l: &str| match l.split_once(" line ") {
+        Some((header, _)) if header.starts_with("State ") || header.starts_with("Back to") => {
+            format!("{header}>")
+        }
+        _ => l.to_owned(),
+    };
+    text.lines()
+        .skip_while(|l| !l.starts_with("State 1: "))
+        .take_while(|l| !l.starts_with("The number of states") && !l.contains("states generated"))
+        .filter(|l| !l.is_empty())
+        .map(of)
+        .collect()
+}
+
+/// A walk's failure reaches -dumpTrace and -difftrace as a search's does. TLC's simulator
+/// diffs the last state too, where its breadth-first search prints it whole, and both show a
+/// record's fields sorted. The exits, lines and JSON are those of TLC 2026.11.28 under
+/// `-simulate num=1 -depth 6`, and `-generate` gives the same
 #[test]
-fn a_continued_check_refuses_a_trace_dump() {
+fn a_walk_dumps_and_diffs_its_trace_as_tlc() {
     let work = tempfile::tempdir().expect("a temporary directory");
-    let json = work.path().join("t.json");
-    let json_s = json.to_str().expect("UTF-8");
-    let out = tlc(&[
-        "-continue",
+    let spec = r#"---- MODULE W ----
+EXTENDS Integers, TLC
+CONSTANT M
+VARIABLES a, f, w
+vars == <<a, f, w>>
+Interned == [za |-> 0, zb |-> 0]
+Init == a = 0 /\ f = ("zb" :> 1 @@ "za" :> 2) /\ w = [zb |-> <<M, {}>>, za |-> 1]
+Step == a < 3 /\ a' = a + 1 /\ UNCHANGED <<f, w>>
+Back == a = 3 /\ a' = 1 /\ UNCHANGED <<f, w>>
+Next == Step \/ Back
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Small == a < 2
+Live == <>[](a = 1)
+Show == [twice |-> a * 2, f |-> f]
+====
+"#;
+    std::fs::write(work.path().join("W.tla"), spec).expect("write the spec");
+    let whole = |a: u32| {
+        let rows = [
+            &format!("/\\ a = {a}"),
+            r"/\ f = [za |-> 2, zb |-> 1]",
+            r"/\ w = [za |-> 1, zb |-> <<M, {}>>]",
+        ];
+        rows.map(str::to_owned).to_vec()
+    };
+    let shown = |a: u32| {
+        vec![
+            format!("/\\ twice = {}", a * 2),
+            r"/\ f = [za |-> 2, zb |-> 1]".to_owned(),
+        ]
+    };
+    let record = |a: u32| serde_json::json!({"a": a, "f": {"zb": 1, "za": 2}, "w": {"zb": ["M", []], "za": 1}});
+    let aliased = |a: u32| serde_json::json!({"twice": a * 2, "f": {"zb": 1, "za": 2}});
+    // what fails, its exit, the values of `a` along the trace and where a lasso goes back to
+    for (config, exit, walked, back) in [
+        ("INVARIANT Small", 12, &[0, 1, 2][..], None),
+        ("CONSTRAINT Small", 11, &[0, 1], None),
+        ("INVARIANT Small\nALIAS Show", 12, &[0, 1, 2], None),
+        ("PROPERTY Live", 13, &[0, 1, 2, 3], Some(2)),
+    ] {
+        let alias = config.contains("ALIAS");
+        let cfg = format!("SPECIFICATION Spec\nCONSTANT M = M\n{config}\n");
+        std::fs::write(work.path().join("W.cfg"), cfg).expect("write the config");
+        for backend in ["interp", "jit", "auto"] {
+            // compiled walks check no temporal property, which another test covers
+            if backend == "jit" && back.is_some() {
+                continue;
+            }
+            for (walk, diff) in [
+                ("-simulate", false),
+                ("-simulate", true),
+                ("-generate", true),
+            ] {
+                let what = format!("{config} {backend} {walk} {diff}");
+                let (json, tla) = (work.path().join("t.json"), work.path().join("t.tla"));
+                let _ = (std::fs::remove_file(&json), std::fs::remove_file(&tla));
+                let dumps = ["-dumpTrace", "json", "t.json", "-dumpTrace", "tla", "t.tla"];
+                let mut args = vec![
+                    "-noTE",
+                    "--cpu-backend",
+                    backend,
+                    walk,
+                    "num=1",
+                    "-depth",
+                    "6",
+                ];
+                args.extend(dumps);
+                args.extend(diff.then_some("-difftrace"));
+                args.push("W");
+                let out = tlc_in(work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(exit), "{what}: {text}");
+
+                let mut want = Vec::new();
+                for (i, &a) in walked.iter().enumerate() {
+                    let action = if i == 0 { "Init" } else { "Step" };
+                    want.push(format!("State {}: <{action}>", i + 1));
+                    let rows = if alias { shown(a) } else { whole(a) };
+                    let kept = if diff && i > 0 { 1 } else { rows.len() };
+                    want.extend(rows.into_iter().take(kept));
+                }
+                want.extend(back.map(|to| format!("Back to state {to}: <Back>")));
+                let mut lines = trace_lines(&text);
+                lines.iter_mut().for_each(|l| {
+                    if l == "State 1: <Initial predicate>" {
+                        *l = "State 1: <Init>".into();
+                    }
+                });
+                lines.truncate(want.len());
+                assert_eq!(lines, want, "{what}: {text}");
+
+                let read = std::fs::read_to_string(&json).expect("the JSON dump");
+                let read: serde_json::Value = serde_json::from_str(&read).expect("JSON");
+                let states: Vec<_> = (walked.iter().enumerate())
+                    .map(|(i, &a)| {
+                        let fields = if alias { aliased(a) } else { record(a) };
+                        serde_json::json!([i + 1, fields])
+                    })
+                    .collect();
+                let dumped = &read["counterexample"];
+                assert_eq!(dumped["state"], serde_json::json!(states), "{what}");
+                let actions = dumped["action"].as_array().expect("the steps");
+                let steps = walked.len() - 1 + usize::from(back.is_some());
+                assert_eq!(actions.len(), steps, "{what}: {read}");
+                if let Some(to) = back {
+                    let last = &actions[steps - 1];
+                    assert_eq!(last[1]["name"], "Back", "{what}");
+                    assert_eq!(last[2], states[to - 1], "{what}");
+                }
+                let module = std::fs::read_to_string(&tla).expect("the TLA+ dump");
+                assert!(
+                    module.starts_with("---- MODULE t ----\n"),
+                    "{what}: {module}"
+                );
+            }
+        }
+    }
+    // no failure, no file
+    let cfg = "SPECIFICATION Spec\nCONSTANT M = M\n";
+    std::fs::write(work.path().join("W.cfg"), cfg).expect("write the config");
+    let _ = std::fs::remove_file(work.path().join("t.json"));
+    let args = [
+        "-simulate",
+        "num=1",
+        "-depth",
+        "3",
         "-dumpTrace",
         "json",
-        json_s,
-        "tests/specs/tlc/PostDump",
-    ]);
-    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
-        "{text}"
-    );
-    assert!(!text.contains("states generated"), "{text}");
-    assert!(!json.exists());
+        "t.json",
+        "W",
+    ];
+    let out = tlc_in(work.path(), &args);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(!work.path().join("t.json").exists());
+}
+
+/// A breadth-first search exits with the error's own code, where a walk and `-dfid` raise any
+/// error computing a successor as the general one and file an action property's error with
+/// liveness. Each exit is TLC 2026.11.28's
+#[test]
+fn error_exits_follow_the_search_mode() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = r#"---- MODULE E ----
+EXTENDS Integers, Sequences, TLC
+CONSTANT M
+VARIABLE x
+Init == x = 0
+Go == x < 2 /\ x' = x + 1
+Eval == <<1>>[x + 1] = 1 /\ Go
+Apply == Go /\ (x = 1 => M[1] = 2)
+Fails == x < 2 /\ Assert(x # 1, "no") /\ x' = x + 1
+Divides == x < 2 /\ (x = 1 => 1 \div (x - 1) = 1) /\ x' = x + 1
+InitEval == x = 0 /\ <<1>>[3] = 1
+StepEval == [][<<1>>[x'] = 1]_x
+StepDivides == [][1 \div (2 - x') > 0]_x
+StepFails == [][Assert(x' # 2, "no")]_x
+PrunedEval == x < 2 \/ <<1>>[3] = 1
+Pruned == x < 2
+====
+"#;
+    std::fs::write(work.path().join("E.tla"), spec).expect("write the spec");
+    for (init, next, rest, exits) in [
+        ("Init", "Eval", "", [75, 255, 255]),
+        ("Init", "Apply", "", [75, 255, 255]),
+        ("Init", "Fails", "", [14, 255, 255]),
+        ("Init", "Divides", "", [255, 255, 255]),
+        ("InitEval", "Go", "", [75, 255, 75]),
+        ("Init", "Go", "PROPERTY StepEval", [75, 13, 13]),
+        ("Init", "Go", "PROPERTY StepDivides", [255, 13, 13]),
+        ("Init", "Go", "PROPERTY StepFails", [14, 13, 13]),
+        (
+            "Init",
+            "Go",
+            "INVARIANT PrunedEval\nCONSTRAINT Pruned",
+            [75, 76, 76],
+        ),
+    ] {
+        let cfg =
+            format!("INIT {init}\nNEXT {next}\nCONSTANT M = M\nCHECK_DEADLOCK FALSE\n{rest}\n");
+        std::fs::write(work.path().join("E.cfg"), cfg).expect("write the config");
+        let modes = [&[][..], &["-simulate", "num=3"], &["-dfid", "5"]];
+        for (mode, exit) in modes.into_iter().zip(exits) {
+            for backend in ["interp", "auto"] {
+                let args = [&["-noTE", "--cpu-backend", backend], mode, &["E"]].concat();
+                let out = tlc_in(work.path(), &args);
+                let what = format!("{init} {next} {rest} {mode:?} {backend}");
+                assert_eq!(out.status.code(), Some(exit), "{what}: {}", stdout(&out));
+            }
+        }
+    }
+}
+
+/// TLC's `_JsonTrace` of each kind of value a state can hold, and `-difftrace` of a lasso,
+/// which diffs its last state too. All of it is TLC 2026.11.28's
+#[test]
+fn a_trace_dump_holds_every_value_as_tlcs_json() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = r#"---- MODULE V ----
+EXTENDS Integers, TLC
+CONSTANTS M, B
+VARIABLES a, e, f, k, m, n, q, r, s, t
+rest == <<e, f, k, m, n, q, r, s, t>>
+vars == <<a, rest>>
+Init ==
+    /\ a = 0
+    /\ e = <<{}, <<>>>>
+    /\ f = (1 :> 1 @@ 3 :> 3)
+    /\ k = {B, 12}
+    /\ m = ("a" :> 1 @@ M :> 2)
+    /\ n = -3
+    /\ q = "x\"y"
+    /\ r = [p |-> 1, q |-> <<TRUE, "a", M>>]
+    /\ s = {{}, 1..3}
+    /\ t = (<<1, 2>> :> -1)
+Step == a < 3 /\ a' = a + 1 /\ UNCHANGED rest
+Back == a = 3 /\ a' = 1 /\ UNCHANGED rest
+Next == Step \/ Back
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Live == <>[](a = 1)
+====
+"#;
+    std::fs::write(work.path().join("V.tla"), spec).expect("write the spec");
+    let cfg = "SPECIFICATION Spec\nCONSTANTS M = M B = 4B\nPROPERTY Live\n";
+    std::fs::write(work.path().join("V.cfg"), cfg).expect("write the config");
+    let state = |a: u32| {
+        serde_json::json!([a + 1, {
+            "a": a,
+            "e": [[], []],
+            "f": {"1": 1, "3": 3},
+            "k": ["4B", 12],
+            "m": {"a": 1, "M": 2},
+            "n": -3,
+            "q": "x\"y",
+            "r": {"p": 1, "q": [true, "a", "M"]},
+            "s": [[], [1, 2, 3]],
+            "t": {"<<1, 2>>": -1},
+        }])
+    };
+    for backend in ["interp", "auto"] {
+        let dump = ["-dumpTrace", "json", "t.json", "--cpu-backend", backend];
+        let args = [&["-noTE", "-difftrace"], &dump[..], &["V"]].concat();
+        let out = tlc_in(work.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+        let lines = trace_lines(&text);
+        let want = [
+            "State 1: <Initial predicate>",
+            "/\\ a = 0",
+            "/\\ e = <<{}, <<>>>>",
+            "/\\ f = (1 :> 1 @@ 3 :> 3)",
+            "/\\ k = {4B, 12}",
+            r#"/\ m = (M :> 2 @@ "a" :> 1)"#,
+            "/\\ n = -3",
+            r#"/\ q = "x\"y""#,
+            r#"/\ r = [q |-> <<TRUE, "a", M>>, p |-> 1]"#,
+            "/\\ s = {{}, 1..3}",
+            "/\\ t = (<<1, 2>> :> -1)",
+            "State 2: <Step>",
+            "/\\ a = 1",
+            "State 3: <Step>",
+            "/\\ a = 2",
+            "State 4: <Step>",
+            "/\\ a = 3",
+            "Back to state 2: <Back>",
+        ];
+        assert_eq!(lines[..want.len()], want, "{backend}: {text}");
+        let read = std::fs::read_to_string(work.path().join("t.json")).expect("the JSON dump");
+        let read: serde_json::Value = serde_json::from_str(&read).expect("JSON");
+        assert_eq!(
+            read["counterexample"]["state"],
+            serde_json::json!([state(0), state(1), state(2), state(3)]),
+            "{backend}"
+        );
+        std::fs::remove_file(work.path().join("t.json")).expect("remove the dump");
+    }
+}
+
+/// Under -continue, -dumpTrace writes its files where a deadlock ends the search, whether an
+/// invariant failed before it or not, and none where the search ran to its end. The exits, the
+/// printed lines and the JSON are those of TLC 2026.11.28 (`-workers 1`), as is its choice to
+/// exit 0 after the violations of a finished -continue
+#[test]
+fn a_continued_check_writes_a_trace_dump_at_a_deadlock() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = "---- MODULE D ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1
+Hit == x # 1
+Kept == x # 9
+====
+";
+    std::fs::write(work.path().join("D.tla"), spec).expect("write the spec");
+    let location = serde_json::json!({
+        "beginLine": 5, "beginColumn": 9, "endLine": 5, "endColumn": 27, "module": "D",
+    });
+    let state = |x: u32| serde_json::json!([x + 1, {"x": x}]);
+    let step = |x: u32| {
+        let action = serde_json::json!({"name": "Next", "location": location});
+        serde_json::json!([state(x), action, state(x + 1)])
+    };
+    let dumped = serde_json::json!({
+        "counterexample": {"action": [step(0), step(1), step(2)], "state": ([0, 1, 2, 3].map(state))},
+        "vars": ["x"],
+    });
+    for (invariant, hits) in [("Hit", 1), ("Kept", 0)] {
+        for deadlock in [true, false] {
+            let cfg = format!(
+                "INIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK {}\n",
+                if deadlock { "TRUE" } else { "FALSE" }
+            );
+            std::fs::write(work.path().join("D.cfg"), cfg).expect("write the config");
+            for backend in ["interp", "jit", "auto"] {
+                let what = format!("{invariant} {deadlock} {backend}");
+                let (json, tla) = (work.path().join("t.json"), work.path().join("t.tla"));
+                let _ = (std::fs::remove_file(&json), std::fs::remove_file(&tla));
+                let out = tlc_in(
+                    work.path(),
+                    &[
+                        "-continue",
+                        "--cpu-backend",
+                        backend,
+                        "-dumpTrace",
+                        "json",
+                        "t.json",
+                        "-dumpTrace",
+                        "tla",
+                        "t.tla",
+                        "D",
+                    ],
+                );
+                let text = stdout(&out);
+                assert_eq!(
+                    out.status.code(),
+                    Some(if deadlock { 11 } else { 0 }),
+                    "{what}: {text}"
+                );
+                let lines = |start: &str| text.lines().filter(|l| l.starts_with(start)).count();
+                assert_eq!(
+                    lines("Error: Invariant Hit is violated."),
+                    hits,
+                    "{what}: {text}"
+                );
+                assert_eq!(
+                    lines("Error: Deadlock reached."),
+                    usize::from(deadlock),
+                    "{what}"
+                );
+                assert_eq!(
+                    lines("\"CounterExample written: "),
+                    2 * usize::from(deadlock),
+                    "{what}"
+                );
+                assert!(
+                    text.contains("4 states generated, 4 distinct states found"),
+                    "{what}"
+                );
+                assert_eq!(
+                    (json.exists(), tla.exists()),
+                    (deadlock, deadlock),
+                    "{what}: {text}"
+                );
+                if deadlock {
+                    let read = std::fs::read_to_string(&json).expect("the JSON dump");
+                    let read: serde_json::Value = serde_json::from_str(&read).expect("JSON");
+                    assert_eq!(read, dumped, "{what}");
+                    let module = std::fs::read_to_string(&tla).expect("the TLA+ dump");
+                    assert!(
+                        module.starts_with("---- MODULE t ----\n"),
+                        "{what}: {module}"
+                    );
+                    assert!(module.contains("<<4, [x |-> 3]>>}]"), "{what}: {module}");
+                }
+            }
+        }
+    }
 }
 
 /// The CPU backends the regressions against TLC run on

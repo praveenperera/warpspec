@@ -162,3 +162,47 @@ Second == x # 1
         );
     }
 }
+
+/// TLC (2026.11.28) under `-simulate num=1 -depth 2`: the simulator sorts its initial states
+/// before it walks, so a set whose members do not compare raises there (exit 255), though no
+/// expression reads it
+#[test]
+fn simulation_raises_on_an_initial_set_it_cannot_sort() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for (name, set, exit) in [
+        ("SimUnsortable", "{1, \"a\"}", 255),
+        ("SimSortable", "{\"b\", \"a\"}", 0),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLES x, n
+Init == n = 0 /\\ x = {set}
+Next == n < 2 /\\ n' = n + 1 /\\ UNCHANGED x
+====
+"
+        );
+        write_spec(d, name, &tla, "INIT Init\nNEXT Next\n");
+        for b in ["interp"].into_iter().chain(BACKENDS) {
+            let (code, text) = tlc(d, b, &["-simulate", "num=1", "-depth", "2", name]);
+            // a compiled walk has no layout for the set
+            let forced = exit != 0 && matches!(b, "jit" | "rustc");
+            assert_eq!(
+                code,
+                Some(if forced { 1 } else { exit }),
+                "{name} {b}: {text}"
+            );
+            assert_eq!(
+                text.contains("Attempted to compare string \"a\" with non-string:\n1"),
+                exit != 0 && !forced,
+                "{name} {b}: {text}"
+            );
+            assert_eq!(
+                text.contains("The number of states generated: 3"),
+                exit == 0,
+                "{name} {b}: {text}"
+            );
+        }
+    }
+}

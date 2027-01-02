@@ -188,15 +188,7 @@ fn tlc_continues_in_occurrence_order_and_exits_zero() {
 fn unsupported_requests_stop_without_search_results() {
     let dir = model();
     for flags in [
-        &["--simulate", "--diff-trace"][..],
-        &["--simulate", "--dump-trace-json", "x.json"],
-        &["--gpu", "--simulate", "--diff-trace"],
-        &["--gpu", "--simulate", "--dump-trace-json", "x.json"],
-        &["--gpu", "--simulate", "--dump-trace-tla", "Trace.tla"],
-        &["--gpu", "--generate", "--diff-trace"],
-        &["--gpu", "--generate", "--dump-trace-json", "x.json"],
-        &["--gpu", "--generate", "--dump-trace-tla", "Trace.tla"],
-        &["--build-only", "--simulate"],
+        &["--build-only", "--simulate"][..],
         &["--build-only", "--gpu"],
         &["--build-only", "--cpu-backend", "interp"],
     ] {

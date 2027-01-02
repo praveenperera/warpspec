@@ -514,11 +514,9 @@ fn parse(
                 "TLC checks no postcondition under -dfid",
             ));
         }
-        // under -continue TLC writes one where a deadlock stops it, which warpspec does not
         for (given, flag) in [
             (dumps.state.is_some(), "-dump"),
             (dumps.coverage, "-coverage"),
-            (dumps.traces().next().is_some(), "-dumpTrace"),
         ] {
             if given {
                 return Err(ArgError::Conflict { flag, with });

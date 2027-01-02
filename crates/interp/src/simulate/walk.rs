@@ -29,6 +29,8 @@ use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
 };
 use warpspec_abi::walk::Rng;
+use warpspec_tlc_value::order;
+use warpspec_value::TlcError;
 
 pub(super) fn walk<'a>(
     m: &Machine<'a>,
@@ -317,6 +319,25 @@ pub(super) fn walk<'a>(
         return Err(Stop::Unsupported(
             "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk".into(),
         ));
+    }
+
+    // the simulator normalizes the initial states once, so every behavior starts from sorted
+    // values, and a set whose members do not compare ends the run here
+    let sorted = (init_states.as_slice().iter().flatten())
+        .try_for_each(|v| order::settle(v.clone(), m.budget()).map(drop));
+    match sorted.map_err(|f| (TlcError::of(&f), f)) {
+        Ok(()) => {}
+        Err((Some(error), _)) => {
+            return Ok(WalkResult {
+                verdict: Verdict::SpecError {
+                    message: error.to_string(),
+                },
+                stats: initial_stats(states_generated),
+                trace: None,
+                walked: Walked::Nothing,
+            });
+        }
+        Err((None, f)) => return Err(stop_without_verdict(f)),
     }
 
     if sim.refuse_draws && init_states.len() > 1 {

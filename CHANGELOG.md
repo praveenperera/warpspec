@@ -70,6 +70,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
 - `CounterExample` in a `POSTCONDITION` includes each action's name and location, and `console |-> FALSE` after an evaluation error.
 - A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module.
+- `-dumpTrace` works with `-continue`, and writes the files where a deadlock ends the search.
+- A simulation whose initial state holds a set TLC cannot sort, such as `{1, "a"}`, exits 255 with TLC's error before the first behavior, also where nothing reads the set.
 - `-maxSetSize` counts the repeats TLC lists while it walks a nested lazy set, as well as its members. `UNION {(SUBSET {1, 2}) \cup (SUBSET {1, 2}), {{5}, {6}, {7}}}` has 7 members but lists 11 entries, so a check with `-maxSetSize 10` exits 75, as in TLC. A product, set of records or set of functions over such a set counts every combination of its repeats.
 - PlusCal macros can return inside a procedure, also when a procedure is named `null`. A bound name that shadows a recursive function is no longer read as a call to it.
 

@@ -267,6 +267,24 @@ fn simulated_traces_are_aliased() {
             );
         }
     }
+    // a primed name on the last state reads that state itself
+    for backend in ["interp", "jit", "auto"] {
+        let args = [
+            "check",
+            SPEC,
+            &cfg("Derived"),
+            "--simulate",
+            "--seed",
+            "1",
+            "--json",
+        ];
+        let v = json(&check(&[&args[..], &["--cpu-backend", backend]].concat()));
+        let trace = v["trace"].as_array().expect("a trace");
+        let last = trace.last().expect("a state");
+        assert_eq!(last["vars"]["total"], 3, "{backend}: {v}");
+        assert_eq!(last["vars"]["next"], 3, "{backend}: {v}");
+        assert!(last["vars"].get("secret").is_none(), "{backend}: {v}");
+    }
 }
 
 /// Records built through IF, CASE, LET, nested constructors, operator calls, field

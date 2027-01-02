@@ -2144,17 +2144,15 @@ pub(crate) fn finish_walk(
             ..Finalized::nothing(f.not_run())
         });
     }
-    let counterexample = match started {
+    let (counterexample, dumped) = match started {
         true => f.simulated_counterexample(m, &walk.walked, end, counts),
-        false => Ok(Counterexample::Empty),
+        false => Ok((Counterexample::Empty, DumpedTrace::Empty)),
     }
     .map_err(stop)?;
     let (postconditions, trace_dumps) =
         if f.has_checks() && started && fin::finalizers_follow(CheckMode::Simulate, end) {
             let post =
                 fin::Postconditions::after_simulation(tlc_workers(m), StopCounts::AtStop(counts));
-            // a walk refuses `-dumpTrace` before it starts, so this trace is never written
-            let dumped = DumpedTrace::Unknown("a simulated behavior");
             f.postconditions(m, post, counterexample, dumped)
                 .map_err(stop)?
         } else {
@@ -2184,41 +2182,40 @@ impl Finalizers {
 
     /// The counterexample TLC's simulator reads its POSTCONDITIONs with. It builds a finite
     /// behavior's whether any reads it or not, evaluating the ALIAS on each state again once
-    /// the behavior is printed
+    /// the behavior is printed. `-dumpTrace` writes the same behavior
     fn simulated_counterexample(
         &self,
         m: &Machine<'_>,
         walked: &Walked,
         end: CheckEnd,
         counts: SearchCounts,
-    ) -> R<Counterexample> {
+    ) -> R<(Counterexample, DumpedTrace)> {
         let reported = end.counterexample_on_console(CheckMode::Simulate);
+        let shown = |states: &[List<Value>]| {
+            if self.alias.is_none() {
+                return records(m, states).map(Some);
+            }
+            let mut values = Values::default();
+            for k in 0..states.len() {
+                values.push(self.simulated(k, states, |r| self.alias_row(m, r, states, counts))?);
+            }
+            values.values(m, states)
+        };
+        let unreadable = DumpedTrace::Unknown("a trace whose ALIAS raised on a state");
+        let same = |b: Behavior| (Counterexample::States(b.clone()), DumpedTrace::Behavior(b));
         Ok(match walked {
-            Walked::Nothing | Walked::Initial(_) => Counterexample::Empty,
+            Walked::Nothing | Walked::Initial(_) => (Counterexample::Empty, DumpedTrace::Empty),
             Walked::Finite { states, actions } => {
                 let steps = TraceSteps {
                     actions,
                     reported,
                     close: None,
                 };
-                let shown = if self.alias.is_some() {
-                    let mut values = Values::default();
-                    for k in 0..states.len() {
-                        let row =
-                            self.simulated(k, states, |r| self.alias_row(m, r, states, counts))?;
-                        values.push(row);
-                    }
-                    values.values(m, states)?
-                } else {
-                    Some(records(m, states)?)
-                };
-                match shown {
-                    Some(shown) => Counterexample::States(steps.behavior(shown)?),
-                    None => Counterexample::Unreadable,
+                match shown(states)? {
+                    Some(shown) => same(steps.behavior(shown)?),
+                    None => (Counterexample::Unreadable, unreadable),
                 }
             }
-            // the simulator's liveness checker fails on a state its ALIAS replaced
-            Walked::Lasso(_) if self.alias.is_some() => Counterexample::Lasso,
             Walked::Lasso(lasso) => {
                 let closing = lasso.simulated_closing();
                 let steps = TraceSteps {
@@ -2226,7 +2223,19 @@ impl Finalizers {
                     reported,
                     close: Some(&closing),
                 };
-                Counterexample::States(steps.behavior(records(m, &lasso.states)?)?)
+                // the simulator's liveness checker fails on a state its ALIAS replaced, so no
+                // POSTCONDITION has TLC's counterexample. The files hold the rows printed
+                match (self.has_alias(), self.dumps) {
+                    (false, _) => same(steps.behavior(records(m, &lasso.states)?)?),
+                    (true, false) => (Counterexample::Lasso, DumpedTrace::Empty),
+                    (true, true) => {
+                        let dumped = match shown(&lasso.states)? {
+                            Some(shown) => DumpedTrace::Behavior(steps.behavior(shown)?),
+                            None => unreadable,
+                        };
+                        (Counterexample::Lasso, dumped)
+                    }
+                }
             }
         })
     }

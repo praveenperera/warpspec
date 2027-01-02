@@ -7527,7 +7527,7 @@ fn usage_error_with_json_prints_one_object() {
         // a TLA+ file whose name is no module name, which SANY would not read back
         &["--dump-trace-tla", "broken-name.tla"],
         // TLC writes no counterexample file under -dfid, and under -continue only at a
-        // deadlock, which a continued search keeps no trace to write
+        // deadlock, where `warpspec tlc` writes it. `check` keeps its own refusal of the pair
         &["--dump-trace-json", "t.json", "--continue"],
         &["--dump-trace-tla", "t.tla", "--dfid", "3"],
     ] {

@@ -207,7 +207,16 @@ pub(super) enum Rows {
 }
 
 impl Rows {
-    fn of(verdict: &Verdict, output: &Output) -> Self {
+    fn of(answer: &Answer, output: &Output) -> Self {
+        // TLC's simulator has one printer for every failure, which diffs the last state too
+        if answer.simulation().is_some() {
+            return if output.diff_trace {
+                Self::DiffRest
+            } else {
+                Self::Full
+            };
+        }
+        let verdict = answer.verdict();
         let dfid = output.dfid.is_some();
         // whether DFID shows the failure with its difference-aware state printer, and whether
         // TLC's liveness printer shows it
@@ -802,7 +811,7 @@ impl Answer {
             deepened: &output.deepened,
             warnings: warnings(messages),
             continued: output.continued,
-            rows: Rows::of(self.verdict(), output),
+            rows: Rows::of(self, output),
         })
     }
 

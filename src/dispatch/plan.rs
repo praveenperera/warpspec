@@ -32,8 +32,6 @@ pub(super) fn tlc_flag(flag: &'static str) -> &'static str {
     match flag {
         "--checkpoint-interval" => "-checkpoint",
         "--dump-dot" | "--dump-states" => "-dump",
-        "--dump-trace-json" | "--dump-trace-tla" => "-dumpTrace",
-        "--diff-trace" => "-difftrace",
         _ => flag.strip_prefix('-').unwrap_or(flag),
     }
 }
@@ -253,12 +251,6 @@ impl DispatchPlan<'_> {
 }
 
 pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
-    // these searches print and record their own traces
-    if matches!(r.mode, Mode::Continue | Mode::Walk(_))
-        && let Some(flag) = r.dumps.trace_flag()
-    {
-        return Err(Refusal::Feature(flag));
-    }
     let depth = match &r.mode {
         Mode::Bfs => None,
         Mode::Continue => None,
