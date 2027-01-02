@@ -1083,6 +1083,11 @@ fn instance_enabled(rng: &mut Rng) -> TextSpec {
         ),
         ("P(c, d) == INSTANCE Leaf", "P(x, x)", "apart_implicit"),
         (
+            "c == x\nd == x\nI == INSTANCE Leaf",
+            "I",
+            "apart_implicit_plain",
+        ),
+        (
             "P(F(_)) == INSTANCE Leaf WITH c <- F(x), d <- F(0)",
             "P(LAMBDA v : v + 1)",
             "apart_operator",
@@ -1104,7 +1109,8 @@ fn instance_enabled(rng: &mut Rng) -> TextSpec {
     ]);
     features.insert(place);
     let holds = format!("{name}!{use_of}");
-    let (next, inv, property) = match rng.below(5) {
+    let mut fair = String::new();
+    let (next, inv, property) = match rng.below(6) {
         0 => {
             features.insert("apart_guard");
             (
@@ -1134,7 +1140,19 @@ fn instance_enabled(rng: &mut Rng) -> TextSpec {
             (
                 format!("x < {limit} /\\ x' = x + 1"),
                 "TRUE".to_owned(),
-                Some(format!("{name}!{}", rng.pick(&["Weak", "Strong"]))),
+                Some(format!(
+                    "{name}!{}",
+                    rng.pick(&["Weak", "Strong", "Passed"])
+                )),
+            )
+        }
+        4 => {
+            features.insert("apart_specification");
+            fair = format!(" /\\ {name}!{}", rng.pick(&["Weak", "Strong", "Passed"]));
+            (
+                format!("x < {limit} /\\ x' = x + 1"),
+                "TRUE".to_owned(),
+                Some(format!("<>(x = {limit})")),
             )
         }
         _ => {
@@ -1164,6 +1182,7 @@ ByLet == LET S(v) == d' = v IN ENABLED (S(1) /\ c' = 2)
 Again == ENABLED (c' = 1 /\ ENABLED (c' = 2 /\ d' = 3) /\ d' = 2)
 Weak == WF_c(Step)
 Strong == SF_<<c, d>>(Step)
+Passed == LET F(A(_)) == WF_c(A(1) /\ d' = 2) IN F(Set)
 ====
 ---- MODULE Middle ----
 VARIABLE w
@@ -1174,10 +1193,11 @@ VARIABLE x
 Init == x = 0
 Next == {next}
 Inv == {inv}
+Spec == Init /\ [][Next]_x{fair}
 {live}====
 "#
         ),
-        cfg: format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{check}"),
+        cfg: format!("SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{check}"),
         features,
     }
 }
@@ -6776,6 +6796,7 @@ mod tests {
                 "apart_expression",
                 "apart_constant",
                 "apart_implicit",
+                "apart_implicit_plain",
                 "apart_operator",
                 "apart_nested",
                 "apart_stated",
@@ -6788,6 +6809,7 @@ mod tests {
                 "apart_negated",
                 "apart_let",
                 "apart_fairness",
+                "apart_specification",
                 "apart_invariant",
                 "unchanged_boundary",
                 "unchanged_instance_tuple",
