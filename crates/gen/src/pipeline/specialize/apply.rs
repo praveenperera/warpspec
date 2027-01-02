@@ -25,6 +25,9 @@ use crate::pipeline::types::DeclineReason;
 
 enum TupleUse {
     SingleFormal,
+    /// The formals take the first parts of a longer key, as no use has built the function
+    FirstParts,
+    /// An earlier use may have built the function, whose graph then has no longer key
     MultipleFormals,
     Binding(TupleWidth),
 }
@@ -216,9 +219,15 @@ impl<'a> Spec<'a> {
             };
             inner = self.push_env(&inner, slots);
         } else {
+            let usage = match c.anew {
+                true => TupleUse::FirstParts,
+                false => TupleUse::MultipleFormals,
+            };
+            self.check_tuple_width(&key.value, c.binds.len(), usage, id)?;
             let mut parts = Vec::with_capacity(c.binds.len());
             for (i, domain) in domains.into_iter().enumerate() {
-                let part = self.part(&key.value, i, c.binds.len(), id)?;
+                let at = self.int(i + 1)?;
+                let part = self.apply(key.value.clone(), at, id)?;
                 last = domain.or(last);
                 let domain = last.as_ref().expect("the first bound has a domain");
                 self.in_domain(part.clone(), domain, st, id)?;
@@ -324,9 +333,9 @@ impl<'a> Spec<'a> {
             TupleUse::Binding(TupleWidth::Unsettled) => {
                 Some("a tuple of names bound to more parts, which TLC reads or refuses by its form")
             }
-            TupleUse::SingleFormal | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => {
-                None
-            }
+            TupleUse::SingleFormal
+            | TupleUse::FirstParts
+            | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => None,
         };
         if let Some(why) = extra {
             let fits = self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?;
@@ -338,7 +347,9 @@ impl<'a> Spec<'a> {
             )?;
         }
         let valid = match usage {
-            TupleUse::Binding(TupleWidth::AtLeast) => self.compare(CoreBinOp::Ge, len, want, id)?,
+            TupleUse::FirstParts | TupleUse::Binding(TupleWidth::AtLeast) => {
+                self.compare(CoreBinOp::Ge, len, want, id)?
+            }
             TupleUse::SingleFormal
             | TupleUse::MultipleFormals
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::Unsettled) => {
@@ -352,25 +363,10 @@ impl<'a> Spec<'a> {
                 "a tuple member of the wrong width makes a lazy function return Java null",
                 id,
             ),
-            TupleUse::Binding(_) | TupleUse::MultipleFormals => {
+            TupleUse::Binding(_) | TupleUse::FirstParts | TupleUse::MultipleFormals => {
                 self.check(valid, FaultCause::EvalError, wrong.into(), id)
             }
         }
-    }
-
-    /// Part `i` of the key of a function of `n` bounds, TLC's error for no tuple of that many
-    pub(super) fn part(
-        &mut self,
-        key: &CoreVal,
-        i: usize,
-        n: usize,
-        id: Option<ExprId>,
-    ) -> R<CoreVal> {
-        if i == 0 {
-            self.check_tuple_width(key, n, TupleUse::MultipleFormals, id)?;
-        }
-        let at = self.int(i + 1)?;
-        self.apply(key.clone(), at, id)
     }
 
     /// The names bound `b` gives the member `x`, a tuple bound's one per part
