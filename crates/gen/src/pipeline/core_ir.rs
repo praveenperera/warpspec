@@ -1413,7 +1413,7 @@ impl CoreBuilder {
         self.push(Stmt::Let {
             dst,
             sort: Sort::Int,
-            def: Def::ReadRegister { key, site, unset },
+            def: Def::ReadRegister { key, site },
         });
         CoreVal::Dynamic(dst, Sort::Int)
     }

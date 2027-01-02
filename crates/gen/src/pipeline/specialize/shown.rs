@@ -12,6 +12,7 @@ use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 
 use super::env::{Callable, Env};
 use super::{Halt, Mode, R, Spec, St, sorts, unsupported};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::{ProvenShape, Shape, kept};
 use crate::pipeline::core_ir::{CoreVal, Shown, ShownPart, Sort};
 use crate::pipeline::types::DeclineReason;
