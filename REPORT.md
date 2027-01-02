@@ -1,8 +1,73 @@
-WORKING
+HANDOVER: a363683112c9725e11e7295205690a30379601fd
+
+# State of `cloud/cli-reports`
+
+Written for a reader with no memory of the session that did the work. Everything is committed and pushed: `a3636831` is the head, the tree is clean, and no code is half done. **All product work of every task given so far is finished. Only checks are left.** No check is running any more.
+
+- The first six items ended at `4f22e5a1`, which the owner accepted.
+- The three later tasks (GPU report, search time, cache warning) are implemented, tested and documented in the ten commits after it.
+
+| Commit | What it does |
+|---|---|
+| `dfb6793c` | Report on the GPU for specs with no behavior |
+| `412c089e` | Time the search alone again |
+| `931020c0` | Read a device run's build time by a method |
+| `5cc320b4` | Warn once when the cache cannot be used |
+| `cadf3166` | Leave code compiled in the search out of its time |
+| `e845bfc3` | Say where code compiled on demand counts |
+| `03ded9ea` | Name the owner of the search time |
+| `711a40ed`, `563154ea`, `a3636831` | Tests only: compare claims without their measured time, and expect compiled trace code in `build_s` |
+
+## What is left, in order
+
+1. `cargo test --locked -p warpspec --test check`, whole. It was stopped at 97 of 227. Two failures are expected, both also on the base commit: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties`. Any other failure is new.
+2. The 60 tests of `soundness_audit` below. Filters go after `--`: `cargo test --locked -p warpspec --test soundness_audit -- --exact MODULE::TEST ...`.
+3. Root suites the change may reach that were not run in this round: `compiled_admission`, `dispatch_soundness`, `dispatch_faults`, `tlc_ints`. I have not read whether each really reaches it.
+4. The final gates on the last commit, since they last ran at `03ded9ea`: `cargo fmt --all -- --check`, clippy `-D warnings` for the workspace, `xtask` and `crates/host`, `check-arch`, `check-internal-ids`.
+5. Optional: a release build, to compare MCWriteThroughCache's times with v0.4.0 directly. The table below uses a debug build.
+6. Set the first line of this file to `DONE: ` and the full SHA, and bring the checks up to date.
+7. Not before the owner asks: merge `cloud/cranelift-only`. Its removal of the rustc runner conflicts with this branch in `src/cache/**`, `doctor` and their tests, and here also in `src/dispatch.rs`.
+
+Audit tests still to run:
+
+- `liveness_after_stop` (1): `tlc_s_liveness_step_after_a_stop_follows_its_call_stack`
+- `stop_cause` (6): `a_temporal_atom_error_on_an_initial_state_wins`, `a_temporal_atom_error_yields_to_inits_own_error_only`, `an_implied_action_met_before_an_invariant_wins`, `an_implied_action_stops_with_tlc_s_totals_at_the_step`, `an_initial_predicate_error_on_an_earlier_state_wins`, `an_invariant_met_before_a_deadlock_in_one_level_wins`
+- `stop_counts` (9): `a_register_writing_step_recounts_the_branch_it_took`, `a_stopped_search_reports_tlcs_totals_at_the_failure`, `an_init_stop_with_no_state_kept_reports_tlcs_totals`, `an_ordered_search_reports_tlcs_totals_at_the_failure`, `expansion_atom_error_preserves_init_progress_counts`, `repeated_action_preserves_stop_queue_and_depth_in_json_and_tlc_tool`, `safety_stop_selects_tlcs_first_failure_and_counts_in_all_storage_modes`, `tlc_closes_a_stopped_search_with_its_totals_at_the_failure`, `worker_counts_measure_shared_batches_not_requested_threads`
+- `stop_totals` (5): `a_later_invariant_tlc_meets_first_stops_the_run_before_dumps_or_postconditions`, `a_plain_search_stops_with_tlc_s_totals_and_trace`, `a_register_writer_s_stop_is_placed`, `placing_the_stop_again_repeats_no_print`, `plain_bfs_action_property_stops_report_tlc_totals`
+- `tier0_race` (3): `either_side_of_the_race_gives_tlcs_counts`, `tier0_answers_the_race_when_the_generator_refuses_the_spec`, `tier0_reports_a_print_from_the_race_once`
+- `tlcget_keys` (4): `a_key_that_prints_is_evaluated_once`, `an_invalid_key_fails_a_postcondition`, `an_invalid_key_raises_tlcs_error_at_every_site`, `tlcget_config_nonexistent_field_and_postcondition_tlcset`
+- `tlcget_modes` (2): `tlcget_counters_in_assume_match_tlc_under_dfid_and_simulate`, `tlcget_stats_initial_counts_duplicate_init_emissions`
+- `tool_answers` (29): `a_function_on_a_named_set_reports_its_body`, `a_replacement_that_writes_a_file_writes_twice`, `an_error_on_an_initial_state_counts_by_what_raised_it`, `dfid_passes_over_init_twice`, `except_keys_of_another_kind::a_function_on_an_interval`, `except_keys_of_another_kind::a_record`, `except_keys_of_another_kind::a_tuple`, `except_outside_the_domain_changes_nothing`, `infinite_sets::a_function_set`, `infinite_sets::a_listed_set_and_nat`, `infinite_sets::a_member_of_a_set_of_them`, `infinite_sets::a_powerset_and_nat`, `infinite_sets::a_record_and_nat`, `infinite_sets::nat_and_an_interval`, `properties_that_are_no_boolean::a_conjunct`, `properties_that_are_no_boolean::a_conjunct_naming_one`, `properties_that_are_no_boolean::a_definition`, `properties_that_are_no_boolean::a_let`, `properties_that_are_no_boolean::a_sum`, `properties_that_are_no_boolean::an_application`, `properties_that_are_no_boolean::an_if`, `properties_that_are_no_boolean::beside_a_temporal_one`, `sets_of_sequences_compare_by_their_elements`, `simulated_postconditions::a_step_that_fails`, `simulated_postconditions::a_violated_initial_state`, `simulated_postconditions::a_violated_invariant`, `simulated_postconditions::an_alias_leaves_its_states`, `simulated_postconditions::an_initial_state_that_fails`, `simulated_postconditions::an_invariant_that_fails`
+- `warm_cache` (1): `only_the_cached_image_proves_a_warm_check`
+
+Audit tests that passed (90), by module: `after_run` 18, `dfid` 3, `fixed_table` 7, `full_table` 3, `hostile_text` 28, `init_order` 6, `liveness_after_stop` 5, `sim_stats` 4, `speculative` 3, `stop_cause` 2, and a few each from `evaluation_order`, `first_stop`, `init_check_order`, `interacting_failures`, `jvm_properties`, `let_effects`, `overrides`, `print_order` and `replay_raise`. Only the modules in the list above plus `dfid`, `full_table`, `sim_stats` and `speculative` were chosen; the others came along because a filter matches part of a name.
+
+## What the code does not show
+
+**Where things are decided**
+
+- The engine that searches measures itself once and stamps the time on its claim (`ExitClaim::with_elapsed`, read by `seconds()`). Reports, checkpoints and recovery read it there. `Machine.began` serves only time limits and `TLCGet("duration")`.
+- `SearchClock` in `crates/host/src/search.rs` subtracts what the JIT compiled on demand during the search. `run()` in `src/dispatch.rs` adds that time to `timings.build_s`.
+- `Keeping` in `src/cache/health.rs` decides whether a cache can be used. `Output::keep_in` and `warn_of_cache` in `src/report.rs` print the one line.
+- Because claims carry a measured time, two runs never give equal bytes. A new test that compares encoded claims must leave out `nanoseconds`.
+- `cache` in a report with `hit` false does not prove that the entry was kept, so only a hit silences the warning.
+- `tlc` runs with a quiet `Output`, so `--quiet` alone must not silence its warning.
+
+**Building and testing**
+
+- `crates/host` is outside the workspace: use `--manifest-path crates/host/Cargo.toml --features dynamic,lean` (CI uses `lean`). `xtask` needs `--manifest-path xtask/Cargo.toml`. `-p warpspec` has no library: use `--bins`.
+- Tests that use the rustc backend build a small Rust project each, often for one to three minutes. Two heavy test runs at once on 4 cores slow each other down badly, and two builds at once can starve a test of memory. Run one at a time. `tlc` took 18 minutes beside another run, and the first round's nine audit modules took 78.
+- `soundness_audit` filters match any part of a test's name. `sim_`, `dfid` and `hostile_text` pull in many tests of other modules; prefer `MODULE::` or `--exact`.
+- Three audit tests need `third_party/CommunityModules`, and three `warpspec-syntax` tests need submodules that were not fetched, because the brief does not name those repositories.
+- Four `xtask` tests need `JAVA_TOOL_OPTIONS` unset or a UTF-8 locale.
+- This machine runs as root, so a read-only directory does not block writes here. Tests put a file where a directory belongs instead.
+- `cloud/cli-losses` changed how `src/report/render/tlc.rs` prints run times (`c68d074a`). Those lines are not edited here and must not be.
+
+**On the old machine only, not in Git:** `tools/tla2tools.jar`, `tools/CommunityModules-deps.jar`, `tools/tlapm-lib`, the v0.4.0 release binary and the corpus at `286420be1`. A new machine must fetch them again as the brief says. Rust was 1.100.1, Java 21.
 
 # Second round: GPU report, search time, cache warning
 
-On top of the accepted `4f22e5a1`, in these commits: `dfb6793c` (report), `412c089e`, `931020c0`, `cadf3166`, `e845bfc3`, `03ded9ea` and three test commits after it (times), `5cc320b4` (cache). The sections after this one are the first round's, with the accepted differences marked.
+On top of the accepted `4f22e5a1`, in these commits: `dfb6793c` (report), `412c089e`, `931020c0`, `cadf3166`, `e845bfc3`, `03ded9ea` and the test commits `711a40ed`, `563154ea`, `a3636831` (times), `5cc320b4` (cache). The sections after this one are the first round's, with the accepted differences marked.
 
 ## What changed
 
@@ -46,7 +111,49 @@ Times are in seconds. v0.4.0 is its release build, this branch a debug build, so
 
 In the corpus sweep, 21 configs that v0.4.0 called eligible are now reported as not eligible, each with its blocker, and one (`SlidingPuzzles`) the other way. That is what the new compiler admits, not the report, and I did not change it. Examples: `GameOfLife`, `MCWriteThroughCache`, `MCFlashWithMutex`, `MCbtree`.
 
-# Output safety, `doctor`, `cache status` and cache ownership
+## Checks of the second round
+
+Product code last changed in `03ded9ea`. The three commits after it change only test files, so a product result from `03ded9ea` holds for `a3636831`.
+
+| Check | At | Result |
+|---|---|---|
+| `cargo fmt --check` (workspace, `xtask`), clippy `-D warnings` (workspace, `xtask`), `check-arch`, `check-internal-ids`, `xtask` tests filtered by `bench` | `03ded9ea` | pass |
+| `crates/host` clippy, features `lean` and `dynamic,lean` | `03ded9ea` | pass |
+| `crates/host` tests, `--features dynamic,lean` | `03ded9ea` | pass but 5 of the 27 in `stops`, which compared measured times |
+| `crates/host` `--test stops`, after the test fix | `711a40ed` | 27 pass |
+| `warpspec-abi` and `warpspec-interp`, all tests | `e845bfc3` | pass |
+| `warpspec` unit tests (`--bins`) | `e845bfc3` | 205 pass |
+| `cargo check --target aarch64-apple-darwin -p warpspec --bins` | `a3636831` | pass. Types only: nothing was linked or run, and test code was not checked |
+| `tests/check.rs` | `a3636831` | **Stopped at 97 of 227**: 96 pass, 1 fails as on the base commit (`a_model_value_key_on_an_initial_tuple_is_tlcs_error`) |
+| `soundness_audit`, modules this change reaches | `a3636831` | **Stopped**: none failed. Of the 80 tests chosen, 20 pass and 60 were not run (listed under "What is left"). 70 tests of other modules passed besides |
+
+Root suites at `e845bfc3`, all pass: `backend_contract` 19, `cache_doctor` 16, `cache_eviction` 43, `cache_warning` 7, `cli_surface` 44, `code_cache` 18, `cold_selection` 5, `compiled_stop` 1, `conform` 44, `device_result` 29, `device_walks` 19, `dfid` 41, `finalize_fixtures` 8, `forced_backends` 2, `fv_speculation_adoption` 8, `generate_mode` 28, `gpu_report` 15, `native_package` 21, `output_safety` 10, `parity_modes_and_determinism` 8, `progress` 20, `runner_wire` 17, `schema` 28, `search_time` 7, `single_binary` 2, `tier0` 41, `tier0_io` 16, `tier0_liveness` 7.
+
+Three root suites had one failure each in that run:
+
+- `claim_decode_and_view_replay`, 16 of 17: `a_graph_dump_holds_the_steps_before_a_view_raised` had no memory for a 256 MiB stack while two builds ran. It passes alone at `711a40ed`.
+- `rustc_package`, 15 of 16: compared measured times. 16 of 16 at `a3636831`.
+- `warm_traced_cache`, 6 of 7: expected `build_s` 0. 7 of 7 at `563154ea`.
+
+Root suites at `a3636831`, all pass: `fp128` 17, `handles` 4, `live_spill` 4, `parallel_search` 7, `print_order` 15, `rustc_package` 16, `symmetry_generated` 10, `tlc` 126, `tool_frames` 72, `trap_reasons` 4.
+
+New tests, run against `4f22e5a1`: `tests/search_time.rs` 6 of 7 fail, `tests/cache_warning.rs` 5 of 7, and the new one of `tests/gpu_report.rs` fails. The other three state what must not change: a stopped check keeps its compile times, `--json`, `--quiet` and `--no-cache` do not warn, and looking for the problem leaves no file.
+
+Corpus sweep of `--gpu-report --json`, both versions, 206 configs, made with the debug build of `dfb6793c`. Three reports did not fit its 40 s limit: `EWD998ChanID_export` and `EWD998ChanID_shiviz` need about 205 s, and `CarTalkPuzzle` Model_3 was stopped after 300 s. v0.4.0 gave a generation error for all three. Two configs end without a report, as they should: `Hanoi` Model_1 has a Java override and `SmokeEWD998_SC` would run a process.
+
+## Not run in the second round
+
+- Anything on a GPU. The time a device run spends on its kernels (`src/device/`) is compiled and linted for CUDA. The Metal part (`src/device/metal.rs`) is only type-checked from Linux. Please build and run it on macOS before a release.
+- macOS and Windows, for the cache warning too. A read-only directory was not tried, because this machine runs as root; the tests put files where directories belong.
+- A release build of this branch, so its times against v0.4.0's are not compared.
+- The unfiltered `soundness_audit`, `cross_product`, the completion panel and the other release-only checks.
+- `results/release-inventory.json` needs nothing: no test it lists was added, renamed or removed.
+- `cloud/cranelift-only` is not merged, as you asked. It will conflict in `src/dispatch.rs`, `src/cache.rs`, `src/cache/health.rs` and their tests.
+
+
+# First round, accepted at `4f22e5a1`
+
+## Output safety, `doctor`, `cache status` and cache ownership
 
 Branch `cloud/cli-reports`, base `7e32ce302792ae7a87953215552dada455f66dd8`.
 
@@ -243,3 +350,87 @@ All 91 rows of `cli-reports.tsv`. Every current test named here exists in the tr
 | `refuses_meta_out_over_imported_module` | `no_output_replaces_the_spec_the_cfg_or_an_imported_module` (`tests/output_safety.rs`) |
 | `refuses_outputs_that_name_one_file` | `two_outputs_never_share_a_file` (`tests/output_safety.rs`) |
 | `a_generation_stop_carries_its_hint` | `max_set_size_reaches_every_listing_and_leaves_intervals_walkable` (`tests/tlc.rs`). The old test's own spec now gets TLC's answer |
+
+# Every task and answer received
+
+Verbatim, in order. Times are UTC.
+
+### The brief (2027-01-02T01:11Z)
+
+> You work alone in a cloud VM on WarpSpec, a Rust TLA+ model checker, on branch `cloud/cli-reports`. Read `AGENTS.md` first: it is binding. WarpSpec must give TLC's verdict, counts and trace, or stop with an error, and v0.5.0 must still answer everything v0.4.0 answered correctly. Quality matters more than speed. Nobody can answer questions: decide from these rules, and write down what you decided and why.
+>
+> ## Machine
+> 4 vCPUs, 16 GB RAM, 30 GB disk, no GPU and no `ptxas`. Before building: `export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=3 CUDA_VISIBLE_DEVICES= WARPSPEC_NO_GPU=1`. Use stable Rust through rustup if the preinstalled one is older than the workspace needs. Run long commands in the background with a log file, never several cargo commands at once in one checkout, and watch `df -h`.
+>
+> References to install outside the checkout:
+> - TLC: build `tla2tools.jar` from tlaplus commit `faafd1753ce53f89ea378419a697cfd2c905f3b7`, the way `.github/workflows/fuzztla-nightly.yml` does, with Java 21, and download the CommunityModules jar that workflow pins. Put both in `tools/` of the checkout (Git ignores them). If the source cannot be fetched, use the jar of the tlaplus v1.8.0 release and say so in the report.
+> - WarpSpec v0.4.0: `warpspec-v0.4.0-x86_64-unknown-linux-gnu.tar.gz` from this repository's v0.4.0 GitHub release.
+> - Example specs, if you need them: `https://github.com/tlaplus/Examples` at `286420be1` in `corpus/examples`.
+>
+> ## Rules
+> - TLC decides what is right, v0.4.0 decides what must still be answered. Compare exit code, generated, distinct, depth, violated property or error, trace and printed lines, never only "no error".
+> - Anything that worked in v0.4.0 and would stop working is a loss, and only the owner of the project approves a loss, by name. Never turn an expected answer into an expected stop, delete a test or weaken an assertion to get green, unless this brief names it. If a test has to go, name the test that protects the behavior now.
+> - Fix the rule in its one owner, not the single case. Show each new test failing without the fix. Never run the unfiltered `soundness_audit`.
+> - Before you finish: `cargo fmt --all -- --check`, clippy with `-D warnings` for the workspace and for `xtask`, the full `--lib` and integration tests of each crate you changed, the root suites and filtered `soundness_audit` modules your change reaches, `cargo xtask check-arch` and `cargo xtask check-internal-ids`. Say exactly what you did not run.
+> - Commits: small, subject of at most 50 characters, the same author and committer as `git log -1 --format='%an <%ae>'` on this branch, no AI credit, no `Claude-Session` or other trailers, no planning labels. Update the documentation and changelog lines your change makes wrong.
+> - Push only to `cloud/cli-reports` and `cloud/cli-reports-report`. Never force-push, never open a pull request, never start or change GitHub workflow runs, never touch other branches, issues or releases.
+> - Do not edit `results/release-inventory.json`. Say what it needs.
+>
+> ## Keep work safe
+> Push your first commit or report within about 15 minutes, and then at least every 30 minutes, work in progress included. A usage limit can pause you at any time: continue from the pushed state when you are resumed.
+>
+> Keep `REPORT.md` on the separate branch `cloud/cli-reports-report`, which holds only that file (`git worktree add --orphan`). First line: `WORKING`, `BLOCKED: reason` or `DONE: full commit SHA`. Then: what changed, decisions with reasons, the comparison table with TLC and v0.4.0, checks with their results, what was not run, and open problems. First push it within 15 minutes with: whether the clone, the push, the toolchain, TLC and the v0.4.0 binary work, free disk, and the time `cargo check --locked -p warpspec --tests` took.
+>
+> # Your task
+> **Fix one data loss and restore two status commands.** Work in this order, one or more commits each, and push each when it is finished.
+>
+> **1. Outputs must never overwrite inputs.** `warpspec gen SPEC CFG OUT --manifest F` replaces F without a word and exits 0 when F is the spec, the cfg or an imported module. So do `--emit-lir`, `--emit-wscode`, `--emit-msl` and `--emit-cuda`. v0.4.0 refused any output that named an input or another output (`distinct_outputs`, `refuse_shared_meta` and `with_outputs` in `git show v0.4.0:crates/gen/src/lib.rs`), with tests `a_meta_record_never_overwrites_an_input_or_the_model` and `refuses_outputs_that_name_one_file`. Both tests were deleted.
+> - Write one rule with one owner: every path the command will write is checked against every path it read or will read (spec, cfg, imported modules, and for a new `.tla` file also the places where it would hide a module) and against every other output. Files written beside an output count too, such as the default manifest.
+> - Compare files, not spelling: relative paths, symbolic links, hard links, and letter case on file systems that ignore it. Check before anything is written, and name the option and the file in the error.
+> - `warpspec check` has the same hole in both versions: `--dump-dot D.tla` replaces the spec. Use the same rule there, for `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla` and the matching `warpspec tlc` options. Writing to an old output file again must still work.
+> - `OUT` itself now fails with "File exists (os error 17)", where v0.4.0 said which input it was. Bring a clear message back, and check whether v0.4.0 replaced an existing plain `OUT` file. If it did, so must this branch.
+>
+> **2. `warpspec doctor`, text and `--json`.** Compare both binaries. v0.4.0 documented and printed: version and path, cores and whether Cranelift compiles for this CPU, the GPU (Metal, or the NVIDIA driver and NVRTC) or why there is none, `cargo` and `rustc`, the cache with its size and whether it is writable, a hint for each problem, and a last line that says whether the machine is ready. This branch prints Cranelift's internal settings and says nothing about the GPU. Restore the report and v0.4.0's JSON field names, and keep the useful new fields, such as corrupt cache entries. What no longer exists may go: cuda-oxide fields, and everything about the rustc backend, which another session is removing. If a name's meaning changed, choose a new name instead of reusing it.
+>
+> **3. `warpspec cache status`, text and `--json`.** v0.4.0 documented: total size, managed size against the cap (`WARPSPEC_CACHE_MAX`), size outside the cap, each area with size and entries, oldest and newest entry, and the legacy fields. This branch lists every file, one line each, which is thousands of lines. Restore the summary and the JSON fields as far as the cache still has those parts, and describe the new layout's areas in the same form. Keep the list of single entries in the JSON. Also check that the size cap still holds for everything the cache writes, and report it if an area grows without limit.
+>
+> Add tests on typed JSON fields, not on prose, and a schema for both reports if the repository's schema test can hold them. Update `docs/cli.md` and `CHANGELOG.md`. In the changelog, also correct the claim that `EWD998PCal` runs on the JIT: v0.4.0's JIT and this one both refuse it, and the default check answers it through the interpreter. First confirm that on this branch.
+>
+> Other sessions edit `src/dispatch/**`, `src/request.rs`, `src/cache/**` and `doctor` (removal of the rustc backend) and `src/tlc.rs`. Keep your edits there small and in separate commits. Use temporary cache directories in every test and every manual run.
+
+### First message after it (2027-01-02T01:21Z)
+
+> Three more items for you, after your three. Product code first, tests with it.
+> 4. The cache must never delete or replace a file WarpSpec did not write. Today `scan_images` in src/cache/eviction.rs trusts the name: a user's file named with 64 hex characters and .wscode is deleted by `cache clean`, and src/cache/lease.rs replaces it (Replace::Any) when a check needs that key. v0.4.0 read the file's header and kept it; the check then ran without the cache. Restore that, with one owner for the question "did WarpSpec write this". `age_size_and_scope_preserve_unmanaged_files` in tests/cache_eviction.rs writes "1234" into such names and expects their deletion: give it real images, and add the foreign file that must stay. Corrupt images that do carry the header may still be rebuilt.
+> 5. Marked directories: v0.4.0 kept a tree that held a file it did not know. Now the marker alone lets the whole tree go. The runner and target trees leave with the rustc backend, so restore this only for trees that remain, and for old releases' trees that `clean --old` removes. Symbolic links are never followed.
+> 6. Restore v0.4.0's tests for these rules, for the size limit, for status, prune and clean, for locks, and for doctor, as far as the cache still has the parts: `git show v0.4.0:tests/cache_eviction.rs`, `tests/cache_doctor.rs`, `tests/code_cache.rs`, `src/cache.rs`, `src/cache_cmd.rs`, `src/runtime.rs`. Look for each behavior in today's tests first. End with a table: old test name, where it is protected now, or why it no longer applies.
+
+### Second message (2027-01-02T06:03Z)
+
+> You are resumed: an earlier limit or pause is over. Continue from your pushed state. Two additions to your rules:
+> 1. Tests of v0.4.0 without a full replacement are listed per session: `git fetch origin cloud/data`, then `git show origin/cloud/data:NAME.tsv`, with the name of your branch after `cloud/`. If the file exists, each listed test is yours: bring its assertion back, or name the current test that would fail if the behavior broke. Report every name. The table comes from reading and is wrong in places. Never merge that branch.
+> 2. The project's owner puts compatibility of old interfaces (a flag, an environment variable, a program name, a C or Rust interface) behind correctness, simplicity, one typed owner and ease of reasoning. What the checker can do, its speed and its test coverage are never given up that way.
+
+### Third message (2027-01-02T10:30Z)
+
+> Your report 4f22e5a1 is accepted: the output rule, doctor, cache status and ownership are good work. Two tasks never reached you, and one of your listed differences has to go. Same branch, same rules, one or more commits each. When all are done, write a new REPORT.md section and DONE with the new commit.
+>
+> 1. `check --gpu-report` on a spec that has only ASSUMEs (no behavior) prints an ordinary check result, and `--json` has no `"kind":"gpu_report"`. v0.4.0 printed the report. Examples: the corpus models PrintValues and SimpleMath; about 11 configs are affected. The option promises a report and no check, so every spec that loads gets the report, its process exits as documented, and nothing of the spec is evaluated, printed or written beyond what docs/cli.md allows for the report. Test text and JSON against docs/schema/gpu-report-v1.json.
+>
+> 2. `stats.seconds` and the rates made from it changed meaning. On a cold cache they now include compilation; v0.4.0 counted the search alone (corpus model MCWriteThroughCache, cold: 0.62 s here against 0.015 s; warm the same in both). Restore v0.4.0's meaning: seconds is the search, and distinct_per_s and generated_per_s follow from it. Give the compile time in a field of its own, documented and in the schema (use an existing one if it already says exactly that). Cover the JIT cold and warm, the interpreter, simulation, and a run that stopped. Read every other use of the same number (progress lines, TLC-style output, checkpoint and recovery) so that one owner measures it. Branch cloud/cli-losses changed how src/report/render/tlc.rs prints run times (c68d074a): do not edit those lines.
+>
+> 3. A cache directory that cannot be used: v0.4.0 named the problem on stderr and went on, this branch says nothing. Bring the warning back, once per run, for check and tlc, in text on stderr only, with no change of the answer, the exit code or stdout. Not when --no-cache is given.
+>
+> Accepted as you propose: the strict size limit, missing runtime sources in doctor, when cache clean is refused, the `runner/` directory shown as other, `gen` with an OUT that does not exist. EWD998PCal with N = 3 is no loss: on a faster machine this branch's base answers it in 13 s with TLC's totals, v0.4.0 in 12 s.
+>
+> Afterwards, not now: branch cloud/cranelift-only removes the rustc runner and its cache areas and conflicts with yours in src/cache/**, doctor and their tests. When it is finished I will ask you to merge it into your branch, since you own the ownership rules.
+
+### Handover message (2027-01-02, about 13:35Z)
+
+Sent by a script or another session, marked as an automated scheduled task:
+
+> This session has to continue in a new one that runs without approval prompts. Nothing is wrong with your work. Please do only this now:
+> 1. Start nothing new. Let a check that is already running finish only if it needs less than 5 more minutes, otherwise stop it.
+> 2. Commit work in progress and push it to your cloud/ branch, even if it does not build (say so in the commit subject).
+> 3. Rewrite REPORT.md on your report branch for a reader who has none of this session's memory: what is done with commits, what is in progress and its exact state, every decision with its reason, what you learned that the code does not show, every check with its result and which are still to run, each remaining step in order, and the full text of every task or answer you were given by message after the brief. If all your work is really finished and checked, its first line is the usual DONE line. Otherwise its first line is: HANDOVER: full commit SHA of your cloud/ branch.
+> 4. Push the report last. After that push nothing more and do nothing more, whatever message arrives: another session then writes to this branch.
