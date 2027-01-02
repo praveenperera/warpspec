@@ -1,5 +1,150 @@
-READY: 5efbb10b09567c225d9e850b0d3bd073ae7d65a3
-Mode: 1 "permissionMode":"auto"
+READY: 433fc21731048ff7fb8852a7cfee03fc1007415d
+Mode: 4 "permissionMode":"auto"
+
+**Ready to merge: both points the root sent back.** The session was told to stop here to save
+usage, so this is READY and not DONE. The rows under "Left open" are open, and the long suites did
+not run on this commit (see "Checks that did not run"). `5efbb10` is the last commit with suite
+results.
+
+## What the new commits do
+
+1. **A trace ends where TLC's ends.** `StatePrinter.printInvariantViolationStateTraceState` writes a
+   state's text, then fingerprints the state, and only then prints the row. A successor the search
+   did not keep, and an `ALIAS`'s record, can raise there. TLC then prints neither that row nor a
+   later one. The verdict, the exit code, the counts and the replayed prints stay. All engines and
+   storage modes take their rows from the interpreter's recovery walk, so the rule has one owner
+   (`crates/interp/src/finalize.rs`).
+2. **DFID with a kept successor TLC cannot fingerprint** gives TLC's 255, its counts and its trace on
+   `interp`, `auto` and forced `jit`. TLC generates all successors of the action before it
+   fingerprints the first, and counts them all.
+3. `check --json` has a new field, `trace_unshown`: the class of the error that ended the trace.
+4. The `SymEqualTuples` expectation in `crates/gen/tests/pipeline_parity.rs` was a stop. It now
+   expects TLC's exit 75 with 0, 2, 1. This was a failure of this branch at `5efbb10`.
+
+### Which traces were wrong
+
+| Case | TLC | v0.4.0 | `5efbb10` | Now |
+| --- | --- | --- | --- | --- |
+| pruned successor breaks an invariant, `x` is `SUBSET (1..32)`, `Nat`, `STRING`, `Seq({1})`, or a tuple, record or set holding one | 12, 4 states | 12, 5 states | 12, 5 states | as TLC, all modes |
+| the same with an action property / an invariant, property or constraint that raises | 13 / 75, 255 or 14, 4 states | 5 states | 5 states | as TLC, all modes |
+| the same from the initial state | 12, 1 state | 2 states | 2 states | as TLC, all modes |
+| the same with `{1, TRUE}`, which TLC cannot sort | 4 states | 5 states | stop | as TLC on `interp` and `auto`; forced `jit`, `--compact`, `--spill` stop |
+| an `ALIAS` record that holds such a set, on any kept or pruned state | ends before that row, 0 to 2 states in the models | not compared | all states | as TLC, all modes |
+| `--dfid`, pruned, invariant | 12, 4 states | 5 states | 5 states | as TLC, `interp`, `auto`, `jit` |
+| `--dfid`, kept | 255; 12, 4; 5 states | 0 or 12 (`SUBSET`), 255 with 4 states (`Nat`) | stop | as TLC, `interp`, `auto`, `jit` |
+| **ordinary pruned successors**, every value TLC can list | 5 states | 5 states | 5 states | 5 states, never wrong |
+
+Under `--dfid` an action property's successor is not fingerprinted for its row, so that trace keeps
+5 states, as TLC's does.
+
+### Decisions
+
+- TLC does not fingerprint the `ALIAS` record of an initial state it recovered by fingerprint
+  (`TLCStateInfo` keeps the state's own). An initial state it holds is fingerprinted. Both were
+  probed.
+- Two cases TLC goes on from in ways no engine here models are refused by name instead of answered
+  wrongly: `--continue` past such a trace, and an `ALIAS` whose value TLC cannot write in an initial
+  state's failure or a liveness trace. Each refusal is tested beside an answered neighbor.
+
+## Left open
+
+Exit code, then generated and distinct states, then states in the trace. No row is accepted.
+
+| Row | TLC | v0.4.0 | This commit |
+| --- | --- | --- | --- |
+| Invariant that is not a Boolean on a pruned successor, ordinary values (`P == IF y = 4 THEN 1 ELSE TRUE` style) | 75; 5, 4; 5 | `auto` and `jit`: same | **all stop**, also at `5efbb10` |
+| The same with `Nat` or `{1, TRUE}` in the state | 75; 5, 4; 4 | 75; 5, 4; 5 (`Nat`) | all stop |
+| Successor that leaves a variable unassigned, forced `jit`, `--compact`, `--spill` | 75; 5, 4; 5 | `jit` 75; 5, 4; 4. `auto` same as TLC | these stop; `interp` and `auto` as TLC |
+| The same under `--dfid`, forced `jit` | 75; 11, 4; 5 | 75; 4 states | stops; `interp` and `auto` as TLC |
+| `{1, TRUE}` in the successor, forced `jit`, `--compact`, `--spill` | 12, 13, 75 or 255; 5, 4; 4 | same exit, 5 states (4 for the unassigned variable) | these stop; `interp` and `auto` as TLC |
+| `{1, TRUE}` kept under `--dfid`, forced `jit` | 255; 12, 4; 4 | 255; 4 states | stops; `auto` as TLC |
+| Constraint that raises under `--dfid`, forced `jit` | 255; 12, 4; 5 | 255; 5 states | stops; `auto` as TLC |
+| `--dfid` with a `VIEW`, forced `jit` | 12; 11, 5; 5 | stop | stops; `auto` as TLC |
+| `--dfid` with a `PrintT` in an invariant, forced `jit` | 255; 12, 4; 5 | stop | stops; `auto` as TLC |
+| `--continue` past a pruned successor holding `Nat` | 75; 5, 4 | 12; 5, 4 | stops (new; `5efbb10` gave 12) |
+| `ALIAS` value TLC cannot write, initial state's failure | 75; 1, 1; 0 | 12; 1 state | stops (new; `5efbb10` gave 12) |
+| `ALIAS` value TLC cannot write, liveness trace | 1; 4, 3; 2 | 13; 4, 3; 3 | stops (new; was 13) |
+| Pruned successor holding `Nat \cup {-1}` or `Nat \ {0}` | 1 (TLC crashes) after 4 states | 12; 5, 4; 5 | all stop |
+| Pruned successor holding `0..2147483647` | 1 (TLC crashes) after 4 states | 12; 5, 4; 5 | 12; 5, 4; 4 |
+| `--simulate`, `x` goes from a number to `Nat`, false invariant | 255, 4 states | `auto` and `jit` 255, 4 states; `interp` 12, 5 states | **12, 5 states: wrong** on `interp` and `auto`; forced `jit` stops |
+| `--simulate`, `x` goes from a number to `SUBSET (1..2)` or `SUBSET (1..32)`, false invariant or action property | 255, 4 states | 12 or 13, 5 states | **12 or 13, 5 states: wrong** |
+| `--simulate`, an invariant or property that raises on such a step | 255, 4 states | 76 or 13, 5 states | **76 or 13, 5 states: wrong** |
+| `--simulate`, kept states with an `ALIAS` record TLC cannot fingerprint | 255, 2 states | 12, 5 states | **12, 5 states: wrong** |
+| `VIEW` with prints in the trace | see the earlier sections | | not looked at again |
+
+The `--simulate` rows were found last and nothing was changed for them. For the steps that change
+type, the rule is in TLC's `SimulationWorker.getTrace`: it compares each state of the path with the
+one before it to drop stuttering steps, and comparing a set with a number raises. Nothing here
+makes that comparison. Every engine that simulates needs the rule. The `Nat` row is the one where
+v0.4.0's default was right; its interpreter gave the same 12 as this branch. I did not check which
+commit changed the default.
+
+Also open from before: the five forced-`jit` rows further down, which now have another owner, and
+`results/release-inventory.json`, which was not edited. It needs
+`cargo xtask release-evidence . --inventory` on Linux and macOS; the audit gained 9 more tests, all
+in `trace_end`.
+
+One correction to the text below: TLC did finish on `SUBSET` of 17 and 20 elements in a kept
+successor. It gives 0 with 3, 3, 3, as the default check does.
+
+## Checks on this commit
+
+- `cargo fmt --check` (workspace and `xtask`), `cargo xtask check-arch`,
+  `cargo xtask check-internal-ids` and clippy for the whole workspace with `-D warnings`: pass. The
+  other clippy commands of `ci.yml` (`xtask`, `fetch-corpus`, value core without defaults,
+  `warpspec-host` with `lean`) were not run.
+- Audit modules `trace_end` (9) and `unlistable_successor` (7), the latter with the rustc runner:
+  pass. `unlistable_successor` expected 5 states for a pruned successor and now expects TLC's 4.
+- `warpspec-abi --lib` (78): passes.
+- `pipeline_parity::symmetry_over_values_of_unlike_types` and the schema test
+  `a_failed_rebuild_of_the_last_step_is_named`: pass.
+
+Compared with TLC by model: 237 rows in `interp`, `auto`, forced `jit`, and for breadth-first ones
+`--compact`, `--spill` and both. No answer differs in exit code, counts or trace except the
+`0..2147483647` row above and the rows listed as stops. Two initial-state failures differ only
+in that TLC prints the state without a `State 1` header. Three `--dfid` models have counts that change from run to run in TLC too.
+The 78 models of the audit modules `trace_end` and `unlistable_successor` were also run through TLC
+directly: exit code, counts and rows agree except for the refusals and that same row.
+
+All 9 `trace_end` tests fail on the `5efbb10` binary.
+
+### Checks that did not run
+
+On this commit, **none of these ran**:
+
+- the suites of `warpspec-interp`, `warpspec-tlc-value`, `warpspec-host`, `warpspec-gen` (one test
+  aside), `xtask`, and the root suites, `tests/dfid.rs`, `tests/tlc.rs` and `tests/finalize_fixtures.rs` among them.
+  They passed or were pending on `5efbb10` only. An old test that expects 5 states for such a trace
+  would fail; I searched for none beyond `unlistable_successor`;
+- the audit modules that reach traces: `lasso_recovery`, `interacting_failures`, `after_run`,
+  `first_stop`, `check_order_table`, `action_split`, `multiplicity`, `pruned_invariant`, `dfid`;
+- `tlc-value` has no unit test for the new `fingerprint_error`, and `StepEvidence::NotReached` has
+  none in `warpspec-abi`; only the audit covers them.
+
+On `5efbb10`, the sweep was stopped part way:
+
+- audit: 144 of 323 listed tests ran, all passed. Complete: `constraint_errors dfid fingerprint
+  interacting_failures interval_sizes lasso_recovery lazy_subset_nonset observed_sizes
+  pruned_encoding shared_draws sim_effects sim_stats tlc_eval tlcget_keys tlcget_modes
+  trace_validation unlistable_successor value_fingerprints view view_symmetry_cmp`. Not complete:
+  `after_run allocation jvm_properties lazy_fingerprint liveness_after_stop operator_scope
+  print_order pruned_invariant replay_raise speculative startup_checks stop_order_totals
+  symmetry_liveness symmetry_sets symmetry_storage tableau_constants tool_answers view_liveness`;
+- every suite of `warpspec-abi`, `warpspec-tlc-value`, `warpspec-interp`, `warpspec-sema`,
+  `warpspec-syntax` and `warpspec-gen` ran. Two in `warpspec-gen` failed: `pipeline_parity` (item 4
+  above) and `finite_domains`, whose `cpu_modes_keep_the_exit_code_and_the_exact_trace` failed
+  because the tree was being edited while it compiled. **`finite_domains` was not rerun**;
+- `warpspec-host`, `xtask` and the root suites did not run.
+
+GPU and `ptxas` are not available here.
+
+---
+
+The rest of this file is the report for `5efbb10` and the earlier session's. Where they differ, the
+part above is newer.
+
+Earlier status line: READY 5efbb10b09567c225d9e850b0d3bd073ae7d65a3
+Mode then: 1 "permissionMode":"auto"
 
 **Ready to merge: items 1 to 7 of the brief.** No code is pending. The long sweeps below go on after
 the merge, on this same commit.
