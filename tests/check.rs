@@ -7475,8 +7475,9 @@ fn usage_error_with_json_prints_one_object() {
     );
 }
 
-/// A cargo build.target moves the reference's runner under target/<triple>/, which must not
-/// leave it copying a missing or stale binary, nor running one built without the setting
+/// A cargo config's build.target moves the reference's runner under target/<triple>/, which must
+/// not leave it copying a missing or stale binary, nor running one built without the setting
+#[cfg(unix)]
 #[test]
 fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
     let host = Command::new("rustc")
@@ -7487,16 +7488,22 @@ fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
         .lines()
         .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .expect("rustc reports its host");
-    let check = |target: Option<&str>| {
-        let mut cmd = Command::new(harness::program("rustc"));
-        cmd.env_remove("CARGO_BUILD_TARGET").current_dir(repo());
-        if let Some(target) = target {
-            cmd.env("CARGO_BUILD_TARGET", target);
-        }
-        let args = ["check", "tests/specs/Jugs.tla", "--cpu", "--json"];
-        let out = cmd
-            .args(args)
+    // a cargo home with the packages of this one and a config of its own
+    let own = std::env::var_os("CARGO_HOME").map_or_else(
+        || std::env::home_dir().expect("a home").join(".cargo"),
+        PathBuf::from,
+    );
+    let home = tempfile::tempdir().expect("temp dir");
+    for dir in ["registry", "git"] {
+        std::os::unix::fs::symlink(own.join(dir), home.path().join(dir)).expect("link");
+    }
+    let check = |config: &str| {
+        std::fs::write(home.path().join("config.toml"), config).expect("write the cargo config");
+        let out = Command::new(harness::program("rustc"))
+            .env("CARGO_HOME", home.path())
+            .args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
             .args(["--cpu-backend", "rustc"])
+            .current_dir(repo())
             .output()
             .expect("run the reference");
         let v = json(&out);
@@ -7504,7 +7511,7 @@ fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
         assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
         v["cache"]["key"].clone()
     };
-    assert_ne!(check(Some(&host)), check(None));
+    assert_ne!(check(&format!("[build]\ntarget = \"{host}\"\n")), check(""));
 }
 
 #[test]
@@ -8477,8 +8484,8 @@ mod continue_search {
                 .env("WARPSPEC_TIER0", "off")
                 .args(["check", spec, "--cpu", "--continue", "--json"])
                 .arg("--cache-dir")
-                .cpu_backend_arg(backend)
                 .arg(cache.path())
+                .cpu_backend_arg(backend)
                 .env("PATH", &path)
                 .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_CPU_BACKEND")
@@ -13440,8 +13447,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
-        err.contains("invalid value 'c'")
-            && err.contains("possible values: auto, jit, rustc, interp"),
+        err.contains("invalid value 'c'") && err.contains("possible values: auto, jit, interp"),
         "{err}"
     );
     let out = warpspec(&wide)
