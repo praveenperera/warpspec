@@ -1,26 +1,33 @@
-READY: b8d831856bfb81decd864017b91ace7a0c787638
+READY: 1ff8fd89629764a56d387199e470526b2dc23afb
 Mode: 1 auto
 
-**Ready to merge early; its full checks are still running.** This is not yet the `GREEN:` commit, as the whole `warpspec-gen` suite has not finished on it. That line follows when it has.
+**Ready to merge early.** Audit modules and root suites are still running on it, so this is not yet the `GREEN:` commit. That line follows once the last `warpspec-gen` binaries are through.
 
 **What it closes**, on top of `d9eaee6d`:
 
 - `a239914` Charge what a loose walk of a set lists: a compiled model could pass where TLC raises its `-maxSetSize` error. Also settles the three `warpspec-gen` tests that failed.
 - `e336211` Ask each branch and part whether it is finite: the six random models that stopped first on forced `jit` (s40/r170, s45/r223, s46/r124, s46/r191, s45/r285, s47/r078).
 - `b8d8318` Ask each set a choice gives if it is finite: forced-`jit` stops on `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`. (An earlier version of this report said it closes a wrong answer on `IsFiniteSet(Seq(V))`. That was wrong: only an unpushed state had it; every pushed commit stopped there and `auto` answered as TLC.)
+- `4975bc8` Name each stop after the initial states fail: removes a wildcard arm that `check-arch` rejects, in `src/dispatch/policy.rs`.
+- `262240a` New `lazy_set_ops` cases for the two rules above. On `d9eaee6d` forced `jit` stops on 11 of the finite-set formulas and 2 of the chosen ones.
+- `781bd45` Type aliases for clippy, no change of behavior.
+- `1ff8fd8` `an_empty_interval_function_cannot_prove_record_nonmembership` in `pipeline_e2e` now expects TLC's error (exit 75, 1 generated, 1 distinct, depth 1) where it expected a stop. The branch answers this model since `f5962366`; TLC confirms the answer. A second model in the same test keeps the decline itself under test: `jit` and `rustc` must stop on it and `auto` must give TLC's 76.
 
 **Checks that ran**
 
 | Check | Commit | Result |
 | --- | --- | --- |
-| Random models, seeds 40, 45, 46, 47 (1,200), against TLC | `b8d8318` | `auto` 1,199 same, 1 stop; `jit` 1,198 same, 2 stops; `interp` 1,199 same, 1 stop; **0 wrong**; no model stops that the base or v0.4.0 answers |
+| Random models, seeds 33, 40, 44, 45, 46, 47 (1,800), against TLC | `b8d8318` | **0 wrong** on all engines; no model stops that the base or v0.4.0 answers; `auto` and `interp` stop on s47/r144, `jit` on s47/r144 and s46/r276, and both older builds stop on them too |
 | 117 formulas on `IsFiniteSet`, `\subseteq`, choices, all three engines | `b8d8318` | 0 wrong; 1 forced-`jit` stop that only the base answers, `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` |
-| `warpspec-gen` suite | `b8d8318` | 5 of 42 binaries done, all pass, the rest running; on the earlier `a239914`, 20 binaries done, all pass |
+| `warpspec-gen` suite, one binary at a time | `b8d8318` | 41 binaries done, 40 pass; in `pipeline_e2e` one test failed, the one `1ff8fd8` corrects, and it passes there run alone. The last binaries are running |
+| `lazy_set_ops`, test by test | `781bd45` | 21 done, all pass; the rest running |
+| clippy `--workspace --all-targets -D warnings` | `781bd45` | clean |
+| `cargo fmt --check`, `check-arch`, `check-internal-ids` | `781bd45` | clean |
 | The eight lost models | `e336211` | same as TLC on `auto`, `jit`, `interp` |
 
-**Still missing**: the rest of the `warpspec-gen` suite; the other 13 seeds (3,900 models, running) and the 1,508 earlier models; `soundness_audit` modules (`lazy_set_ops` first), root suites, the value and interpreter crates, `xtask`; fmt, clippy, `check-arch`, `check-internal-ids`; new audit cases for the rules above.
+**Still missing**: the other `soundness_audit` modules, the root suites, the value, intern, tlc-value and interpreter crates, `xtask` tests and its clippy; the other 11 seeds and the 1,508 earlier models.
 
-**Known and open**: forced `jit` stops on some functions over a non-set held in a tuple or record literal, or chosen by an `IF`, that v0.4.0 answers (18 of 44 formulas in Appendix B). `auto` and `interp` answer all of them.
+**Known and open**: forced `jit` stops on some functions over a non-set held in a tuple or record literal, or chosen by an `IF`, that v0.4.0 answers (18 of 44 formulas in Appendix B). `auto` and `interp` answer all of them. A fix for most is in work and not pushed yet.
 
 **For whoever merges**: `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. `finite_lazy` takes one more argument, the `IsFiniteSet` expression. The one edit in `specialize/builtin.rs` is that call; `builtin/fold.rs` is unchanged since `d9eaee6d`. The base is not merged here.
 
