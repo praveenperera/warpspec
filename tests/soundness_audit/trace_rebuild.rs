@@ -251,9 +251,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
 
 /// TLC 2026.11.28 reads the old VIEW from its trace. After Inv changes the register,
 /// recovering x = 1 fails with exit 1. A changed initial view gives a null initial
-/// state and exit 12 with 4 states, or 255 with -continue. No run prints a complete trace, so
-/// the check reports the search's own for the exit TLC keeps and stops without an answer for
-/// the others, as the compiled engine does for every VIEW that reads a register
+/// state and exit 12, or 255 with -continue. Neither run prints a complete trace
 #[test]
 fn recovery_uses_the_view_stored_before_the_register_changed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -269,15 +267,6 @@ fn recovery_uses_the_view_stored_before_the_register_changed() {
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for flags in [vec![], vec!["--continue".into()]] {
                 let (code, v) = check(&p, &c, b, &flags);
-                if x == 0 && flags.is_empty() && !crate::evaluation_order::forces_compiled(b) {
-                    assert_eq!(code, Some(12), "{b}: {v}");
-                    assert_eq!(crate::support::stopped_counts(&v), (4, 4, 4), "{b}: {v}");
-                    let trace: Vec<_> = (v["trace"].as_array().unwrap().iter())
-                        .map(|s| s["vars"]["x"].as_u64())
-                        .collect();
-                    assert_eq!(trace, [0, 1, 2, 3].map(Some), "{b}: {v}");
-                    continue;
-                }
                 assert_eq!(code, Some(1), "{flags:?} {b}: {v}");
                 assert_eq!(v["result"], "stopped", "{b}: {v}");
                 assert_eq!(

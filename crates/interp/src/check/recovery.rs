@@ -561,9 +561,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         match decided.outcome() {
             TraceRecoveryOutcome::Succeeded => Ok(recovered(None)),
-            // TLC's printer raises before it shows a state and the verdict stands
+            // TLC's printer raises before it shows a state and the verdict stands. A VIEW that reads
+            // a register written since names another state, so its trace is refused below
             TraceRecoveryOutcome::FailedLikeTlc(f)
-                if f.kind() == tr::RecoveryFailureKind::NoMatchingInitialState =>
+                if f.kind() == tr::RecoveryFailureKind::NoMatchingInitialState
+                    && self.prog.plan.view.is_none() =>
             {
                 Ok(recovered(None))
             }
