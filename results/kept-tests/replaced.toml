@@ -1278,7 +1278,7 @@ reason = "A helper that builds the rows other tests compare; it now gives each c
 
 [[replaced]]
 test = "specs/regress/GuardErr.cfg"
-change = { weakened = "ac2bab5c50dcee4a84ed660fe893ee80dc3db9cd7ad4f963f6f2afd498a8eaa7" }
+change = { weakened = "2185fc76b096c453f18277f0bd3e81c949aa09afb90d3780642d0af81c55dcc8" }
 protected_by = [
     "warpspec-interp/manifest::the_interpreter_agrees_with_tlc_on_the_regression_models",
     "warpspec/check::continue_search::an_error_stops_the_continued_search_at_tlc_totals",
@@ -3670,3 +3670,215 @@ test = "xtask/release_corpus::release_record_reuses_only_complete_unchanged_capt
 change = { weakened = "6c911f7e98c0b7e60dc08cea119cd2c04da5c1b083307ab418ef52024c0631e6" }
 protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_unchanged_captures"]
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
+
+[[replaced]]
+test = "warpspec/widen::a_literal_too_varied_to_list_unions_with_a_conditional_set"
+change = "deleted"
+protected_by = ["warpspec/widen::forced_jit_keeps_widened_passing_counts"]
+reason = "The same model keeps TLC's three counts on the interpreter, the JIT and the default check"
+
+[[replaced]]
+test = "warpspec/widen::a_record_with_a_sequence_joins_a_set_of_records"
+change = "deleted"
+protected_by = ["warpspec/widen::forced_jit_keeps_widened_passing_counts"]
+reason = "The same model keeps TLC's three counts on the interpreter, the JIT and the default check"
+
+[[replaced]]
+test = "warpspec/widen::sequences_past_two_words_keep_tlcs_counts"
+change = "deleted"
+protected_by = [
+    "warpspec/widen::forced_jit_keeps_widened_passing_counts",
+    "warpspec/widen::forced_jit_keeps_widened_violations_and_errors",
+]
+reason = "The first checks the same passing counts, the second the same violation, its trace and the printed state"
+
+[[replaced]]
+test = "warpspec/widen::a_trimmed_concatenation_grows_past_its_operands_carriers"
+change = "deleted"
+protected_by = ["warpspec/widen::forced_jit_keeps_widened_violations_and_errors"]
+reason = "The same model fails Safe after the same two states, with the lengths and the last element checked too"
+
+[[replaced]]
+test = "warpspec/widen::append_at_a_full_carrier_keeps_the_tail_successor"
+change = "deleted"
+protected_by = ["warpspec/widen::forced_jit_keeps_widened_violations_and_errors"]
+reason = "The same model fails Safe in its 13th state, and the twelve elements of that state are checked"
+
+[[replaced]]
+test = "warpspec/widen::record_set_union_still_catches_incomparable_shared_field"
+change = "deleted"
+protected_by = ["warpspec/widen::forced_jit_keeps_widened_violations_and_errors"]
+reason = "The same model stops with exit 75 and the same error and step"
+
+[[replaced]]
+test = "warpspec/warpspec::tests::checkpoints_refuse_continue_and_dfid"
+change = "deleted"
+protected_by = [
+    "warpspec/cli_surface::restored_option_conflicts_limits_and_dfid",
+    "warpspec/cli_surface::usage_errors_exit_1_and_report_json_when_requested",
+]
+reason = "Each pair of options is refused through the command line, and a checkpoint alone is accepted and passes"
+
+[[replaced]]
+test = "warpspec/warpspec::runner::tests::dfid_runs_the_depth_first_driver_without_the_bfs_sizes"
+change = "deleted"
+protected_by = ["warpspec/cli_surface::restored_option_conflicts_limits_and_dfid"]
+reason = "A depth-first check with the same options gives one thread, its depth limit, no deadlock check, no liveness and no trace"
+
+[[replaced]]
+test = "warpspec/warpspec::tests::generate_defaults_and_conflicts"
+change = "deleted"
+protected_by = [
+    "warpspec/cli_surface::restored_option_conflicts_limits_and_dfid",
+    "warpspec/cli_surface::usage_errors_exit_1_and_report_json_when_requested",
+    "warpspec/warpspec::request::tests::walk_defaults_and_replay_are_resolved_before_dispatch",
+]
+reason = "The first runs the same options and refuses most conflicts, the second refuses the other two, the third parses a replay. A GPU is no conflict any more"
+
+[[replaced]]
+test = "warpspec/warpspec::tests::simulate_defaults_and_refuses_bfs_sizing"
+change = "deleted"
+protected_by = [
+    "warpspec/cli_surface::restored_option_conflicts_limits_and_dfid",
+    "warpspec/cli_surface::usage_errors_exit_1_and_report_json_when_requested",
+    "warpspec/warpspec::request::tests::walk_defaults_and_replay_are_resolved_before_dispatch",
+]
+reason = "The first two refuse the same conflicts and bad values, the third checks the default walks, depth and seed"
+
+[[replaced]]
+test = "warpspec/warpspec::tests::slots_stop_at_two_to_the_32"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::request::tests::slots_accept_two_to_the_32_and_refuse_larger",
+    "warpspec/cli_surface::restored_option_conflicts_limits_and_dfid",
+]
+reason = "The same accepted and refused sizes, by the parser and through the command line"
+
+[[replaced]]
+test = "warpspec/warpspec::cpu_backend::tests::the_flag_beats_the_variable_and_a_bad_variable_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/cli_surface::restored_option_conflicts_limits_and_dfid",
+    "warpspec/check::cpu_backend_choice_falls_back_or_refuses",
+]
+reason = "Both run the command with each value of the variable, with a flag over it, and with two bad values"
+
+[[replaced]]
+test = "warpspec/tlc_ints::no_trace_keeps_the_verdict"
+change = "deleted"
+protected_by = ["warpspec/tlc_ints::no_trace_keeps_add_and_inv_later_verdicts_on_jit"]
+reason = "The same two models keep TLC's exit code, counts and error without a trace on three engines"
+
+[[replaced]]
+test = "warpspec/check::a_search_that_spills_among_inits_states_stops_on_inits_later_error"
+change = "deleted"
+protected_by = ["warpspec/check::init_fault_stops_when_init_spills_with_or_without_checkpoint"]
+reason = "The same model stops with exit 75 and TLC's counts while Init's level is on disk, with a checkpoint and without one"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::continue_stops_on_an_unordered_tie_rather_than_guess"
+change = "deleted"
+protected_by = ["warpspec/check::spilled_continue_keeps_tlc_stop_order_on_continue_kinds"]
+reason = "The same model now gets TLC's own stop on disk too, where version 0.4.0 could only refuse to guess"
+
+[[replaced]]
+test = "warpspec/warpspec::postcondition::tests::rebuild_error_skips_finalizers_but_keeps_search_witness_replay"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::after_run::init_view_assume_and_dfid_skip_postcondition",
+    "warpspec/soundness_audit::trace_rebuild::a_second_missing_successor_prevents_worker_finalizers",
+    "warpspec/soundness_audit::trace_rebuild::a_repeated_worker_fault_keeps_the_violation_and_both_prints",
+    "warpspec/soundness_audit::trace_rebuild::a_null_printed_successor_does_not_cancel_the_worker_counterexample",
+]
+reason = "The first checks a VIEW error on an initial state, an ASSUME error and depth-first search, the next two that a failed rebuild skips the postcondition and keeps the prints, the last that a good one runs it"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::coverage_of_ewd998_matches_tlc_and_the_plain_search"
+change = "deleted"
+protected_by = [
+    "warpspec/check::coverage_of_constrained_ewd998_matches_tlc_on_one_and_four_threads",
+]
+reason = "A smaller model of the same spec keeps each action's two counts and the pruned count with one thread and four"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::dump_holds_every_state_and_transition"
+change = "deleted"
+protected_by = ["warpspec/check::dump_dot_and_states_cover_symmetry_and_multi_thread_parity"]
+reason = "The dumps of two of its models hold every state and transition, and are the same with one thread and four"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::liveness_model_reports_coverage_with_its_verdict"
+change = "deleted"
+protected_by = ["warpspec/check::liveness_violation_reports_coverage_rows"]
+reason = "A violated temporal property comes with each action's two counts, which add up to the distinct states"
+
+[[replaced]]
+test = "warpspec-gen/lib::cfg::tests::point_values_make_tables"
+change = "deleted"
+protected_by = [
+    "warpspec-sema/lib::cfg::tests::point_values_refuse_mixed_arities",
+    "warpspec-syntax/cfg::values_of_every_kind",
+]
+reason = "The first refuses two arities with the same message, the second reads a table of points with two arguments"
+
+[[replaced]]
+test = "warpspec-gen/lib::cfg::tests::unsupported_entries_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec-sema/lib::cfg::tests::unsupported_cfg_entries_are_refused",
+    "warpspec-syntax/cfg::values_of_every_kind",
+]
+reason = "The first refuses the two entries that are still refused, the second reads a name with a prefix, which is supported now"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::substitutions_follow_tlcs_cfg_rules"
+change = "deleted"
+protected_by = [
+    "warpspec/check::cfg_substitutions_and_view_rules_follow_tlc",
+    "warpspec-sema/binding::tlc_reports_each_misbinding_with_its_own_message",
+    "warpspec-sema/binding::replacements_are_checked_whether_or_not_the_spec_reads_them",
+    "warpspec/soundness_audit::fresh_constants::a_substitution_tlc_cannot_compute_at_startup_refuses_the_cfg",
+]
+reason = "The first checks a variable, a cycle and a printing replacement, the second chains and unknown names, the third numbers of arguments, the last replacements that are not constant"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::view_fingerprints_the_view_without_state_words"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::view_adds_no_state_layout_words",
+    "warpspec-gen/pipeline_parity::a_view_keys_the_states",
+    "warpspec/check::cfg_substitutions_and_view_rules_follow_tlc",
+]
+reason = "The first checks that a view adds no word to a state, the second which states it keeps, the third its error on an initial state beside a temporal property"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::view_refusals_name_the_reason"
+change = "deleted"
+protected_by = [
+    "warpspec/check::cfg_substitutions_and_view_rules_follow_tlc",
+    "warpspec-gen/pipeline_liveness::a_view_with_a_symmetry_leaves_temporal_checks_uncompiled",
+]
+reason = "The first refuses a view that is a variable or takes arguments and checks one without liveness, the second refuses a view with symmetry and a temporal property"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::view_takes_the_body_its_module_wrote"
+change = "deleted"
+protected_by = ["warpspec/check::cfg_substitutions_and_view_rules_follow_tlc"]
+reason = "The same three replacements of a view give the same initial states and the same refusal"
+
+[[replaced]]
+test = "warpspec-host/lib::continue_check::tests::deadlocks_are_counted_and_the_search_goes_on"
+change = "deleted"
+protected_by = [
+    "warpspec/check::continue_search::the_deadlock_tlc_stops_at_ends_the_search",
+    "warpspec-host/stops::deadlock_ends_the_original_dequeue_even_under_continue",
+]
+reason = "The same model now ends at its first deadlock with TLC's counts, as TLC does, where version 0.4.0 searched on"
+
+[[replaced]]
+test = "warpspec-host/lib::liveness::tests::stuttering_cycle_takes_the_shortest_stem"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::liveness::tests::stuttering_cycle_uses_the_first_completed_component",
+]
+reason = "The same model gets TLC's own lasso, with two states before the cycle, where version 0.4.0 gave a shorter one"
