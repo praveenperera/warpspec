@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::R;
 use super::literal::rust_str_lit;
-use crate::ir::Module;
+use crate::ir::{Module, Particle, Tableau};
 
 /// The most initial states `INIT` lists one by one; past this it is written as runs
 const INIT_LISTED: usize = 1 << 16;
@@ -170,7 +170,7 @@ pub(super) fn emit_meta_consts(
         "HAS_PRUNED_CHECKS",
         "Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks",
         "bool",
-        meta.pruned_checks.to_string(),
+        meta.checks.needs_pruned_checks().to_string(),
     );
     if meta.dense_key_bits != 0 {
         put(
@@ -228,11 +228,12 @@ pub(super) fn emit_meta_consts(
             nums(&meta.tlc_action_ids),
         );
     }
+    let codes = meta.checks.pruned_codes();
     put(
         "INIT_PRUNED",
         "Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code each",
         "&[u32]",
-        nums(&meta.init_pruned),
+        nums(codes.map_or(&[], |codes| &codes.init)),
     );
     put(
         "INIT_AT",
@@ -240,21 +241,23 @@ pub(super) fn emit_meta_consts(
         "&[u32]",
         nums(&meta.init_at),
     );
-    if runner.is_none() {
-        if meta.pruned_property != 0 {
+    if runner.is_none()
+        && let Some(codes) = codes
+    {
+        if codes.property != 0 {
             put(
                 "PRUNED_PROPERTY",
                 "Pruned-state code flag for a temporal property check",
                 "u32",
-                meta.pruned_property.to_string(),
+                codes.property.to_string(),
             );
         }
-        if meta.pruned_truncated != 0 {
+        if codes.truncated != 0 {
             put(
                 "PRUNED_TRUNCATED",
                 "Pruned-state code sentinel when too many pruned failures occurred",
                 "u32",
-                meta.pruned_truncated.to_string(),
+                codes.truncated.to_string(),
             );
         }
     }
@@ -274,19 +277,38 @@ pub(super) fn emit_meta_consts(
         if runner.is_some() {
             let recovery = match &meta.recovery {
                 Some(r) => format!(
-                    "Some(({}, {}, {}))",
+                    "Some(({}, {}, {}, ({}, {})))",
                     r.seeds,
                     r.init_reads,
-                    nums(&r.through)
+                    nums(&r.through),
+                    r.checks.constraints,
+                    r.checks.invariants
                 ),
                 None => "None".into(),
             };
             put(
                 "RT_RECOVERY",
                 "Effects evaluated again when TLC recovers a behavior",
-                "Option<(usize, bool, &[u32])>",
+                "Option<(usize, bool, &[u32], (bool, bool))>",
                 recovery,
             );
+            if let Some(r) = meta.recovery.as_ref().and_then(|r| r.revisits.as_ref()) {
+                let particle = |p: &Particle| {
+                    let (literals, next) = (nums(&p.literals), nums(&p.next));
+                    format!("({literals}, {}, {next}, {})", p.blocked, p.accepting)
+                };
+                let tableau = |t: &Tableau| {
+                    let particles: Vec<String> = t.particles.iter().map(particle).collect();
+                    format!("({}, {}, &[{}])", t.init, t.safety, particles.join(", "))
+                };
+                let tableaux: Vec<String> = r.tableaux.iter().map(tableau).collect();
+                put(
+                    "RT_REVISITS",
+                    "What decides which states TLC's temporal checks expand again",
+                    "Option<(&[i64], &[(usize, bool, &[(&[u32], bool, &[u32], bool)])])>",
+                    format!("Some((&{:?}, &[{}]))", r.counters, tableaux.join(", ")),
+                );
+            }
         }
     }
     if !existing.contains("INIT") {

@@ -36,7 +36,6 @@ pub(crate) fn pruned_state_tla<P: Spec>(parent: &P::St, code: u32, level: u64) -
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(level.saturating_sub(1));
     crate::rt::expand_begin();
     let found = first_pruned::<P, _>(parent, code, |slot, it| (slot, it.to_vec()));

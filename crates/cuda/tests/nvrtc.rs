@@ -452,7 +452,11 @@ fn pruning_models() -> Vec<(&'static str, Model)> {
             Dialect::Cuda,
         )
         .unwrap_or_else(|b| panic!("{name}: {b}"));
-        let codes = low.meta().pruned.codes().expect("checked pruned states");
+        let codes = low
+            .meta()
+            .checks
+            .pruned_codes()
+            .expect("checked pruned states");
         assert_eq!(codes.init, init_codes, "{name}");
         assert_eq!(low.code().contains(".pruned("), prunes_successors, "{name}");
         (name, Model::from_runnable(&low.into_runnable()).unwrap())

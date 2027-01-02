@@ -10,7 +10,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod arithmetic;
-mod effects;
+pub(super) mod effects;
 mod fold;
 mod injective;
 mod sequence;
@@ -28,6 +28,7 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
+use super::json::Json;
 use super::value::{Demand, all_static, comparable};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
@@ -38,6 +39,25 @@ use crate::pipeline::core_ir::{
     SetSource, Sort, Stmt,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
+
+/// Most members of a set whose permutations are listed while compiling
+const PERMUTED: usize = 6;
+
+/// Every order of `xs`
+fn images(xs: &[CanonValue]) -> Vec<Vec<CanonValue>> {
+    if xs.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for (i, x) in xs.iter().enumerate() {
+        let rest: Vec<_> = (xs[..i].iter()).chain(&xs[i + 1..]).cloned().collect();
+        out.extend(images(&rest).into_iter().map(|mut order| {
+            order.insert(0, x.clone());
+            order
+        }));
+    }
+    out
+}
 
 /// Whether a set operation still has to count the members of its operands
 #[derive(Clone, Copy)]
@@ -60,7 +80,7 @@ impl<'a> Spec<'a> {
         b: BuiltinId,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -96,11 +116,37 @@ impl<'a> Spec<'a> {
         if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
             return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
         }
+        if let (B::SortSeq, [seq, before]) = (b, args) {
+            return self.sort_sequence(seq, before, env, st, id);
+        }
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
         }
+        if let Some((form, operand)) = Json::of(b, args) {
+            return match self.json(form, operand, env, st)? {
+                Some(text) => self.made_string(&text).map(CoreVal::Static),
+                None => Err(unplanned(b, id)),
+            };
+        }
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
+        }
+        match (b, args) {
+            (B::Print, [label, value]) => {
+                // TLC prints both arguments and returns the second
+                let label = self.shown(label, env, st)?;
+                let v = self.value(value, env, st)?;
+                let value = self.shown_value(v.clone(), (value, env, st))?;
+                self.effect(Effect::Print { label, value }, st.mode)?;
+                return Ok(v);
+            }
+            (B::PrintT, [value]) => {
+                let value = self.shown(value, env, st)?;
+                self.effect(Effect::PrintT { value }, st.mode)?;
+                return Ok(self.bool(true));
+            }
+            (B::ToString, [value]) => return self.string_of(value, env, st, id),
+            _ => {}
         }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
         // order of its own, walks the left set's members one at a time in TLC's order through
@@ -125,24 +171,36 @@ impl<'a> Spec<'a> {
         self.builtin_of(b, args, vals, env, st, id)
     }
 
-    /// `Permutations(set)`, which has a plan only for the empty set
+    /// `Permutations(set)` of a set known at compile time
     fn permutations(
         &mut self,
         set: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let v = self.value(set, env, st)?;
-        if let CoreVal::Static(c) = &v
-            && matches!(c.node(), Node::Set(xs) if xs.is_empty())
-        {
-            let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
-            return self
-                .op(self.tree.set(vec![empty_fn]), id)
-                .map(CoreVal::Static);
+        let CoreVal::Static(c) = &v else {
+            return Err(unplanned(BuiltinId::Permutations, id));
+        };
+        let Node::Set(xs) = c.node() else {
+            return self.fail(
+                FaultCause::ModuleError,
+                "Permutations expects a finite set".into(),
+                id,
+            );
+        };
+        if xs.len() > PERMUTED {
+            return unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                format!("Permutations of a set of {} members", xs.len()),
+            );
         }
-        Err(unplanned(BuiltinId::Permutations, id))
+        let fs = (images(xs).into_iter())
+            .map(|to| self.tree.function(xs.iter().cloned().zip(to).collect()))
+            .collect::<Result<Vec<_>, _>>();
+        let fs = self.op(fs, id)?;
+        self.op(self.tree.set(fs), id).map(CoreVal::Static)
     }
 
     /// The built-in `b` of `vals`, the values of `args`
@@ -152,7 +210,7 @@ impl<'a> Spec<'a> {
         args: &'a [Expr],
         vals: Vec<CoreVal>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         use BuiltinId as B;
@@ -288,23 +346,9 @@ impl<'a> Spec<'a> {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
             }),
             B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
-            B::Print => {
-                // TLC prints both arguments and returns the second
-                self.printable(&vals[0])?;
-                self.printable(&vals[1])?;
-                self.effect(Effect::Print {
-                    label: arg(0),
-                    value: arg(1),
-                })?;
-                Ok(arg(1))
-            }
-            B::PrintT => {
-                self.printable(&vals[0])?;
-                self.effect(Effect::PrintT { value: arg(0) })?;
-                Ok(self.bool(true))
-            }
+            B::Print | B::PrintT | B::ToString => unreachable!("handled by shown"),
             B::Assert => self.assert(arg(0), &vals[1], id),
-            B::TlcGet => self.tlc_get(arg(0), id),
+            B::TlcGet => self.tlc_get(arg(0), st.mode, id),
             B::TlcSet => self.tlc_set(arg(0), arg(1), st, id),
             B::RandomElement => Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -314,7 +358,6 @@ impl<'a> Spec<'a> {
             B::JavaTime
             | B::TlcEval
             | B::Any
-            | B::ToString
             | B::Permutations
             | B::SortSeq
             | B::SelectSeq
@@ -544,7 +587,7 @@ impl<'a> Spec<'a> {
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(c) = self.selected_constructor(f, env, st)?
@@ -587,7 +630,7 @@ impl<'a> Spec<'a> {
         operand: &'a Expr,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let given = self.value(operand, env, st)?;
@@ -662,6 +705,7 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         | B::Tail
         | B::TlcEval
         | B::PrintT
+        | B::ToString
         | B::TlcGet
         | B::RandomElement => 1,
         B::Plus
@@ -694,7 +738,6 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         | B::Seq
         | B::JavaTime
         | B::Any
-        | B::ToString
         | B::Permutations
         | B::SortSeq
         | B::SelectSeq

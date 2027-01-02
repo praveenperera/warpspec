@@ -63,12 +63,30 @@ fn detects_corrupt_images_and_blank_directories() {
     let ok = doctor();
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
     let report: Value = serde_json::from_slice(&ok.stdout).unwrap();
+<<<<<<< HEAD
     assert_eq!(report["runtime"]["embedded"], true);
+||||||| 3e86a7b80
+    assert_eq!(report["runtime"]["available"], true);
+=======
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     assert_eq!(report["ok"], true);
+<<<<<<< HEAD
     assert_eq!(report["cpu"]["cranelift"]["ok"], true);
     assert_eq!(report["rust"]["available"], false);
     assert_eq!(report["rust"]["cargo"], Value::Null);
     assert_eq!(report["rust"]["rustc"], Value::Null);
+||||||| 3e86a7b80
+    assert_eq!(report["jit"]["available"], true);
+    assert_eq!(report["rust"]["optional"], true);
+    assert_eq!(report["rust"]["available"], false);
+    assert_eq!(report["rust"]["cargo"], Value::Null);
+    assert_eq!(report["rust"]["rustc"], Value::Null);
+=======
+    assert_eq!(report["jit"]["available"], true);
+    for removed in ["rust", "runtime"] {
+        assert!(report.get(removed).is_none(), "{report}");
+    }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     assert!(!root.join("cache").exists());
     let code = dir.path().join("cache/v1/code");
     fs::create_dir_all(&code).unwrap();

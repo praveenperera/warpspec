@@ -7,7 +7,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+<<<<<<< HEAD
 use warpspec_abi::wire::claim::UnkeyedInit;
+||||||| 3e86a7b80
+=======
+use warpspec_abi::RunRegister;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
 use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
 use warpspec_gen::pipeline::lower::init::{
@@ -27,7 +32,6 @@ use warpspec_lir::ModelMeta;
 use warpspec_lir::interp::{Interp, Value as LirValue};
 use warpspec_lir::ir::Int;
 use warpspec_lir::meta::{InitCutoff, InitError, InitItem, InitStop, Stop};
-use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{Reader, ops::as_int};
 
 /// Both targets a verdict compiles for: each must give the same evidence
@@ -297,7 +301,7 @@ Next == UNCHANGED x",
             .iter()
             .map(|(place, action)| {
                 let InitAction::WriteRegister {
-                    key: StartupRegister::Index(i),
+                    key: RunRegister::Index(i),
                     value,
                 } = action
                 else {
@@ -590,7 +594,10 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
                 let InitAction::PrintT { value } = action else {
                     panic!("expected PrintT")
                 };
-                (*place, as_int(&Reader, value).unwrap())
+                (
+                    *place,
+                    as_int(&Reader, value.values().next().unwrap()).unwrap(),
+                )
             })
             .collect::<Vec<_>>(),
         [
@@ -637,6 +644,7 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         let m = meta(&pkg);
         let lowered = &pkg.lir().unwrap().meta;
         assert_eq!(lowered.init_at, [1, 3, 2]);
+<<<<<<< HEAD
         assert_eq!(lowered.init_pruned, [1]);
         assert_eq!(
             lowered.unkeyed_init,
@@ -648,6 +656,37 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
                 })
                 .collect::<Vec<_>>()
         );
+||||||| 3e86a7b80
+        assert_eq!(lowered.init_pruned, [1]);
+        if !target.is_gpu() {
+            use warpspec_abi::wire::claim::UnkeyedInit;
+            assert_eq!(
+                lowered.unkeyed_init,
+                init.pruned
+                    .iter()
+                    .map(|p| UnkeyedInit::Pruned {
+                        at: p.at,
+                        state: p.words.clone().unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+=======
+        assert_eq!(lowered.checks.pruned_codes().unwrap().init, [1]);
+        if !target.is_gpu() {
+            use warpspec_abi::wire::claim::UnkeyedInit;
+            assert_eq!(
+                lowered.unkeyed_init,
+                init.pruned
+                    .iter()
+                    .map(|p| UnkeyedInit::Pruned {
+                        at: p.at,
+                        state: p.words.clone().unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert_eq!(m.init_generated, 5);
         assert_eq!(
             m.init_evidence().unwrap().items().collect::<Vec<_>>(),
@@ -821,7 +860,7 @@ Next == UNCHANGED x",
             (
                 write,
                 InitAction::WriteRegister {
-                    key: StartupRegister::Index(1),
+                    key: RunRegister::Index(1),
                     value,
                 },
             ),
@@ -832,7 +871,7 @@ Next == UNCHANGED x",
         };
         assert_eq!((*write, *print), (InitEffect::Own(at), InitEffect::Own(at)));
         assert_eq!(as_int(&Reader, value).unwrap(), expected);
-        assert_eq!(shown, value);
+        assert_eq!(shown.values().collect::<Vec<_>>(), [value]);
     }
 }
 

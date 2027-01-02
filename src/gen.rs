@@ -2,8 +2,14 @@ use crate::{
     atomic::{AtomicFile, Installed},
     cache,
     commands::generate::{Gen, Target},
+<<<<<<< HEAD
     dispatch::{COMPILED_EFFECTS, Engine},
     report::Hint,
+||||||| 3e86a7b80
+    dispatch::{COMPILED_EFFECTS, Engine},
+=======
+    dispatch::{COMPILED_EFFECTS, cpu_plan},
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 };
 use color_eyre::eyre::{Report, Result, WrapErr, ensure, eyre};
 use serde_json::json;
@@ -85,15 +91,7 @@ pub(crate) fn run(args: Gen) -> Result<()> {
         let (target, plan) = if gpu {
             (CompileTarget::Gpu, CompilePlan::from(flags))
         } else {
-            let engine = if targets.contains(&Target::Wscode) {
-                Engine::Jit
-            } else {
-                Engine::Rustc
-            };
-            (
-                CompileTarget::Cpu(COMPILED_EFFECTS),
-                engine.compilation(flags),
-            )
+            (CompileTarget::Cpu(COMPILED_EFFECTS), cpu_plan(flags))
         };
         let input = snap
             .compiler_input(CompileRequest::verdict(target))

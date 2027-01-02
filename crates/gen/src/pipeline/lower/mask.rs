@@ -894,6 +894,11 @@ pub struct Bits {
 }
 
 impl Bits {
+    /// What no member's position passes
+    pub fn places(&self) -> u64 {
+        self.words.len() as u64 * 64
+    }
+
     /// The words of `x`, none where `rep` holds no bits. Each word reads `x` again, so share
     /// it first
     pub fn of(rep: &Rep, x: &StagedVal, u: &Universes) -> BuildResult<Option<Self>> {

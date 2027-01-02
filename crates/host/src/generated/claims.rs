@@ -55,7 +55,7 @@ pub struct ClaimSearch<'a> {
     /// The model and search to run
     pub request: &'a warpspec_abi::wire::claim::Request,
     /// Limits and key representation for this run
-    pub storage: &'a crate::Storage,
+    pub storage: &'a crate::ResolvedStorage,
 }
 impl WithModel for ClaimSearch<'_> {
     type Out = Result<crate::HostExit>;
@@ -70,6 +70,7 @@ impl WithModel for ClaimSearch<'_> {
             bail!("request does not identify the installed model");
         }
         let mut seen = Discoveries::<P>::new(self.storage)?;
+        let _effects = crate::rt::Ending::guard();
         let outcome = match RouteRefusal::of::<P>() {
             Some(RouteRefusal(why)) => claim_refusal(why, Progress::BeforeInit),
             None => crate::search::run::<P>(&mut seen, request, self.storage)?,
@@ -79,15 +80,19 @@ impl WithModel for ClaimSearch<'_> {
         // admitting the claim
         let conclusive_stop = match &outcome {
             SearchExit::Stopped(stop) => match stop.reason {
-                Stop::Unsettled { .. } | Stop::Internal { .. } => seen.walk_fault.is_none(),
+                Stop::Unsettled { .. } | Stop::Internal { .. } => seen.walks.handoff.is_none(),
                 Stop::Capacity { .. } | Stop::Encoding { .. } | Stop::Fork { .. } | Stop::Refusal { .. } => false,
             },
             SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
             | SearchExit::Continue(_) | SearchExit::Simulate(_) => false,
         };
-        // the states of an answer and of a fork name values by handle, so the arena goes with them
+        // the states of an answer, a fork and a kept behavior name values by handle, so the arena
+        // goes with them
         let carries_arena = match &outcome {
-            SearchExit::Stopped(stop) => matches!(stop.reason, Stop::Fork { .. }),
+            SearchExit::Stopped(stop) => {
+                matches!(stop.reason, Stop::Fork { .. })
+                    || (seen.walks.handoff.is_some() && !seen.walks.behaviors.is_empty())
+            }
             SearchExit::Bfs(BfsExit::Paused(_)) => false,
             SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
             | SearchExit::Continue(_) | SearchExit::Simulate(_) => true,
@@ -100,7 +105,7 @@ impl WithModel for ClaimSearch<'_> {
         let (outcome, arena) = match arena {
             Ok(arena) => (outcome, arena),
             Err(why) => {
-                seen.walk_fault = None;
+                seen.walks = Default::default();
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
@@ -108,30 +113,44 @@ impl WithModel for ClaimSearch<'_> {
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
-        if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+        let stopped = matches!(claim.outcome(), SearchExit::Stopped(_));
+        if stopped && !claim.ran_out() {
+            let walks = seen.walks.of_stop();
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
-                .with_state(arena, None).with_walk_fault(seen.walk_fault);
+                .with_state(arena, None).with_walks(walks.handoff, walks.behaviors);
         }
         // the search records the index it ended with wherever it opened a checkpoint
+<<<<<<< HEAD
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index, seen.elapsed));
         if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
+||||||| 3e86a7b80
+        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
+        if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+            return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
+=======
+        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
+        let registers = match crate::rt::finish() {
+            Some(effects) if meta.runtime.is_some() => Registers::Recorded(effects),
+            Some(_) | None => Registers::Unchanged {},
+        };
+        if stopped || matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+            return Ok(HostExit::admit(claim, registers, SeenStates::Unavailable {})?
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 .with_state(arena, checkpoint));
         }
-        let registers = if meta.runtime.is_some() {
-            Registers::Recorded {
-                entries: crate::rt::snapshot().into_iter().collect(),
-            }
-        } else {
-            Registers::Unchanged {}
-        };
         let index = seen.index;
         let liveness = seen.liveness.take();
+<<<<<<< HEAD
         // the interpreter repeats Init to confirm a failure there, and records it itself
         let graph = match claim.outcome() {
             SearchExit::Bfs(BfsExit::InitFailure(_)) => None,
             _ => seen.graph.take().map(warpspec_abi::wire::graph::GraphWriter::finish),
         };
+||||||| 3e86a7b80
+=======
+        let behaviors = std::mem::take(&mut seen.walks.behaviors);
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else if request.seen_states {
@@ -139,10 +158,16 @@ impl WithModel for ClaimSearch<'_> {
         } else {
             SeenStates::Verify {}
         };
-        Ok(HostExit::admit(claim, registers, states)?
+        HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)
             .with_liveness(liveness)
+<<<<<<< HEAD
             .with_graph(graph))
+||||||| 3e86a7b80
+            .with_liveness(liveness))
+=======
+            .with_walks(None, behaviors)
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 }

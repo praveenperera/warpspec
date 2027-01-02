@@ -7,8 +7,14 @@
 //! draws from an interval without listing it, so one past -maxSetSize, which warpspec
 //! refused, is drawn from
 
+<<<<<<< HEAD
 use crate::gen_error_class::{Answer, forced};
 use crate::harness::AUTO_COLD;
+||||||| 3e86a7b80
+use crate::gen_error_class::{Answer, forced};
+=======
+use crate::gen_error_class::Answer;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use crate::support::{
     BACKENDS, Ends, Expect, Tlc, assert_every_redrawn_run, assert_every_run, assert_report, check,
     ends_as, write_spec,
@@ -202,8 +208,7 @@ fn a_state_that_cannot_draw_fails_as_tlcs_does() {
 /// a `LazyValue` per call, and so is a LET definition per evaluation of the LET. `Read`, read
 /// once with register 0 set to 0 and again with it set to 1, reached the same argument in the
 /// same scope both times, so the compiled checks reused the first register read and found the
-/// invariant violated in the initial state, where TLC 2026.11.28 passes it. They now decline
-/// the reads, whose order they do not fix
+/// invariant violated in the initial state, where TLC 2026.11.28 passes it
 #[test]
 fn each_call_reads_its_argument_anew() {
     let inv = "Inv == TLCSet(0, 0) /\\ Read = x /\\ TLCSet(0, 1) /\\ Read = x + 1";
@@ -220,19 +225,7 @@ fn each_call_reads_its_argument_anew() {
         let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
         for backend in ["interp"].into_iter().chain(BACKENDS) {
             let (code, v) = check(&spec, &conf, backend, &[]);
-            let at = format!("{name} on {backend}");
-            if forced(backend) {
-                crate::evaluation_order::assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    crate::evaluation_order::Decline::Generation(
-                        "TLCSet in an invariant, a PROPERTY or the VIEW",
-                    ),
-                );
-            } else {
-                Answer::new(0, (2, 3, 2)).assert(&at, code, &v);
-            }
+            Answer::new(0, (2, 3, 2)).assert(&format!("{name} on {backend}"), code, &v);
         }
     }
 }

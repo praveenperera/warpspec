@@ -1,9 +1,17 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
+<<<<<<< HEAD
     CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Engine, Fallback,
     MayInterpret, Path, Plan, deadline_from_gpu, execute, interpret,
     places::{Places, placed},
     tier0,
+||||||| 3e86a7b80
+    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
+    deadline_from_gpu, execute, interpret, tier0,
+=======
+    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Fallback, MayInterpret, Path, deadline_from_gpu,
+    execute, interpret, tier0,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 };
 use crate::{
     cache::{self, CodeUse, KernelSession, Store, key::Key},
@@ -361,7 +369,7 @@ impl Route {
             Selection::Cpu(cpu) => Self::Cpu(cpu),
             // an explicit non-auto --cpu-backend selects that CPU engine directly
             Selection::Automatic {
-                cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
+                cpu: cpu @ (Cpu::Interp | Cpu::Jit),
                 ..
             } => Self::Cpu(cpu),
             Selection::Automatic {
@@ -470,7 +478,20 @@ pub(super) fn dispatch_walks<'a>(
         return ready.walk().map(report::Completion::finished);
     }
     ready
+<<<<<<< HEAD
         .accept_walk(&walked.bound, &package, walked.init, walked.claim)
+||||||| 3e86a7b80
+        .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim)
+=======
+        .accept_walk(
+            &walked.bound,
+            &package,
+            walked.init,
+            walked.claim,
+            None,
+            &[],
+        )
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         .map(report::Completion::finished)
 }
 
@@ -528,7 +549,7 @@ pub(super) fn behavior_files(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocke
 
 /// The interpreter owns initial and action PROPERTY checks, prints, draws and registers
 pub(super) fn walk_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker> {
-    ready.needs_tlc_runtime().then(|| {
+    (ready.needs_tlc_runtime() || ready.refuses_draws() || ready.checks_properties()).then(|| {
         cpu_blocker(
             Kind::CpuOnlyBuiltin,
             "these walks require the interpreter for TLC runtime operations, properties or seeded draws",
@@ -552,7 +573,35 @@ fn walks<'run, 's>(
     cache: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<Walked<'run, 's>, Refusal> {
+<<<<<<< HEAD
     let (bound, request) = walk_request(ready, input, package)?;
+||||||| 3e86a7b80
+    let model = package
+        .lir()
+        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
+    let init_generated = model.meta.init_generated;
+    let bound = bind(ready, input)?;
+    let request = ready.walk_request(&bound, package).map_err(damaged)?;
+    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
+    if !model.meta.walkable_init() {
+        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
+    }
+=======
+    let model = package
+        .lir()
+        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
+    let (generated, distinct) = model.meta.init_counts();
+    let init = warpspec_interp::InitCount {
+        generated,
+        distinct,
+    };
+    let bound = bind(ready, input)?;
+    let request = ready.walk_request(&bound, package).map_err(damaged)?;
+    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
+    if !model.meta.walkable_init() {
+        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
+    }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     let claim = on_device(
         cuda,
         Asked {
@@ -565,6 +614,7 @@ fn walks<'run, 's>(
         |_| {},
         output,
     )?;
+<<<<<<< HEAD
     let (generated, distinct) = lir(package)?.meta.init_counts();
     let init = warpspec_interp::InitCount {
         generated,
@@ -594,6 +644,15 @@ fn lir(package: &CompiledPackage) -> Result<&VerifiedModule, Refusal> {
     package
         .lir()
         .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))
+||||||| 3e86a7b80
+    Ok(Walked {
+        bound,
+        init_generated,
+        claim,
+    })
+=======
+    Ok(Walked { bound, init, claim })
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 fn bind<'run, 's>(
@@ -1008,7 +1067,7 @@ fn check_warm_cpu_image<'a>(
     let Ok(input) = snap.compiler_input(CPU_REQUEST) else {
         return false;
     };
-    let key = Engine::Jit.input_key(engines.cache, ready, &input, opts);
+    let key = crate::engine::input_key(engines.cache, ready, &input, opts);
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
@@ -1312,6 +1371,7 @@ fn claim<'a>(
             claim,
             CompiledRegisters::Unused(registers),
             CompiledSeenStates::Unused(seen),
+            Default::default(),
         )
         .map_err(damaged)?;
     Ok(claim)

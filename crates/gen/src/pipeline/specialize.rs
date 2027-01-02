@@ -39,12 +39,16 @@ mod env;
 mod expansion;
 mod folds;
 mod guard;
+mod json;
 mod kinds;
+mod lazy;
 mod lexical;
+mod order;
 mod outcome;
 mod product;
 mod roots;
 mod sets;
+mod shown;
 mod sites;
 pub(crate) mod sorts;
 mod steps;
@@ -56,7 +60,7 @@ mod varying;
 
 use crate::pipeline::DeclineRule;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use outcome::{admission, decline, too_large, unsupported};
@@ -64,11 +68,11 @@ use product::kept_domains;
 use sites::Raising;
 use undo::{Changes, Trial};
 use varying::ModelTypes;
-use warpspec_abi::FaultStage;
+use warpspec_abi::{FaultStage, RunRegister};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, VarId};
-use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
 
 use super::admission::order_sensitive;
@@ -204,7 +208,10 @@ pub(crate) struct St<'a> {
 #[derive(Clone)]
 struct Assignment<'a> {
     value: CoreVal,
+    /// How many run-time loops are around it
+    loops: u32,
     facts: Binding<'a>,
+    order: order::WalkOrder,
 }
 
 #[derive(Clone)]
@@ -216,10 +223,12 @@ enum Binding<'a> {
 }
 
 impl<'a> Binding<'a> {
-    fn bind(&self, value: CoreVal) -> Assignment<'a> {
+    fn bind(&self, value: CoreVal, loops: u32) -> Assignment<'a> {
         Assignment {
             value,
+            loops,
             facts: self.clone(),
+            order: order::WalkOrder::Unknown,
         }
     }
 }
@@ -284,6 +293,7 @@ enum UnionOrder {
 }
 
 impl Assignment<'_> {
+<<<<<<< HEAD
     /// Whether the value is one TLC cannot list
     fn unlisted(&self) -> bool {
         matches!(self.facts, Binding::Unlisted(_))
@@ -301,12 +311,34 @@ impl Assignment<'_> {
             Binding::Unlisted(_) => {
                 return unsupported(DeclineRule::LazyValue, "a read of a set TLC cannot list");
             }
+||||||| 3e86a7b80
+    fn observe(&self) -> &CoreVal {
+        if let Binding::Witness(w) = &self.facts
+            && let Some(union) = &w.union
+        {
+            union.order.set(UnionOrder::Observed);
+=======
+    fn observe(&self) -> &CoreVal {
+        self.order.used();
+        if let Binding::Witness(w) = &self.facts
+            && let Some(union) = &w.union
+        {
+            union.order.set(UnionOrder::Observed);
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
         Ok(&self.value)
     }
 }
 
 type RegisterValue = Result<CanonValue, AdmissionError>;
+
+/// The registers Init's walk reads and writes as it goes
+#[derive(Clone, Debug, PartialEq)]
+struct InitRegisters {
+    values: BTreeMap<RunRegister, RegisterValue>,
+    /// Whether Init writes a register, so that a read means another value later in the walk
+    change: bool,
+}
 
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
@@ -342,6 +374,9 @@ pub(crate) struct Spec<'a> {
     fixed: HashMap<VarId, CanonValue>,
     /// Unprimed source while specializing a right operand.
     intermediate: Option<St<'a>>,
+    /// The states an action reads the levels of where the walk stands, none in the search for a
+    /// witness, which the check evaluates as often as it likes
+    action_levels: Option<action::ActionLevels>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -353,6 +388,12 @@ pub(crate) struct Spec<'a> {
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
+    /// The evaluations of names with effects that may come before this point
+    evaluations: lazy::Evaluations,
+    /// The loops around this point that share the effects written now, as [`super::core_ir::Loops`]
+    sharing: u64,
+    /// How many register writes the walk has written
+    register_writes: u32,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
     entries: entries::LazyListings,
@@ -379,9 +420,6 @@ pub(crate) struct Spec<'a> {
     order: OperandOrder,
     /// TLC leaves constructors in the target of a function application lazy
     target: FunctionTarget,
-    /// How many run-time loops enclose the current point, inside which an effect has no
-    /// number
-    loops: u32,
     /// Operator calls unfolded around the current point
     depth: u32,
     types: ModelTypes,
@@ -391,13 +429,30 @@ pub(crate) struct Spec<'a> {
     unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
-    regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
-    /// The registers that hold an integer once Init is done, which Next may read at run time:
-    /// Next writes only integers, so a read of one of these is an integer
-    int_registers: BTreeSet<StartupRegister>,
+    regs: Option<InitRegisters>,
+    /// What Init and startup left in each register they set. The search writes only integers, so
+    /// a register they left unset holds one once it is set
+    init_left: BTreeMap<RunRegister, LeftByInit>,
     /// Whether Init read a register, which a run replaying Init would have to read from the
     /// registers startup left
     init_reads: bool,
+}
+
+/// What a register holds when the search starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftByInit {
+    Integer,
+    /// A value the runtime's registers cannot hold
+    Other,
+}
+
+impl LeftByInit {
+    fn of(value: &RegisterValue) -> Self {
+        match value {
+            Ok(v) if matches!(v.node(), Node::Int(_)) => Self::Integer,
+            Ok(_) | Err(_) => Self::Other,
+        }
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -442,10 +497,14 @@ impl<'a> Spec<'a> {
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
             intermediate: None,
+            action_levels: Some(action::ActionLevels::NEXT),
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
+            evaluations: lazy::Evaluations::default(),
+            sharing: 0,
+            register_writes: 0,
             joined: 0,
             kept_domains: kept_domains(input),
             levels: Vec::new(),
@@ -461,14 +520,19 @@ impl<'a> Spec<'a> {
             branching: HashSet::new(),
             changing: false,
             in_method: false,
+<<<<<<< HEAD
             reaches_states: true,
             loops: 0,
+||||||| 3e86a7b80
+            loops: 0,
+=======
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             depth: 0,
             unlisted: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,
-            int_registers: BTreeSet::new(),
+            init_left: BTreeMap::new(),
             init_reads: false,
         };
         for v in &layout.schema.vars {
@@ -506,10 +570,16 @@ impl<'a> Spec<'a> {
             return false;
         }
         match mode {
-            Mode::Next | Mode::Step | Mode::Edge => true,
+            Mode::Next | Mode::Witness | Mode::Step | Mode::Edge if self.intermediate.is_some() => {
+                false
+            }
+            Mode::Next if self.phase != EffectPhase::State => true,
+            Mode::Step | Mode::Edge => true,
             Mode::Witness if self.phase == EffectPhase::Successor => true,
-            Mode::Witness if self.phase != EffectPhase::State => false,
-            Mode::State | Mode::Witness | Mode::Atom => {
+            Mode::Witness if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) => {
+                false
+            }
+            Mode::Next | Mode::State | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
                 self.raising == Raising::Liveness
                     || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
@@ -588,10 +658,28 @@ impl<'a> Spec<'a> {
         self.b.merge_scope();
     }
 
+    /// The results of two arms of which a run takes one, so neither follows the other's effects
+    fn either<T, U>(
+        &mut self,
+        first: impl FnOnce(&mut Self) -> R<T>,
+        second: impl FnOnce(&mut Self) -> R<U>,
+    ) -> R<(T, U)> {
+        let before = self.evaluations.clone();
+        let first = first(self)?;
+        let after = std::mem::replace(&mut self.evaluations, before);
+        let second = second(self)?;
+        self.evaluations.join(after);
+        Ok((first, second))
+    }
+
     /// Runs `f` where a run comes only under a condition known at run time
     fn conditional<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.guards += 1;
+        let before = self.collected().copied();
         let r = f(self);
+        if let (Some(met), Some(before)) = (self.collected(), before) {
+            *met = met.or(before);
+        }
         self.guards -= 1;
         r
     }
@@ -620,9 +708,14 @@ impl<'a> Spec<'a> {
 
     /// Runs `f` as the body of a loop over members known only at run time
     fn looped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.loops += 1;
-        let r = self.conditional(f);
-        self.loops -= 1;
+        self.frames.loops += 1;
+        let r = self.conditional(|s| {
+            if let Some(met) = s.collected() {
+                *met = met.or(action::Met::Yes);
+            }
+            f(s)
+        });
+        self.frames.loops -= 1;
         r
     }
 

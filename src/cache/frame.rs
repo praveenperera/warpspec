@@ -15,7 +15,7 @@ pub(super) const WARM_HEADER_LEN: usize = HEADER_LEN + 64;
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 pub(super) const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
 const META_FORMAT: u32 = 2;
-const WARM_FORMAT: u32 = 2;
+const WARM_FORMAT: u32 = 3;
 
 #[derive(Clone, Copy)]
 pub(super) enum Frame<'k> {

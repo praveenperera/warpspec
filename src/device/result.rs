@@ -1697,9 +1697,9 @@ fn successor(
         Candidate::Incomplete(words) => Failure::Check {
             check: ExpansionFault::SuccessorUnassigned {
                 occurrence: e.claim_occurrence(),
-                state: PartialState {
+                state: Some(PartialState {
                     words: words.clone(),
-                },
+                }),
             },
             bits: ERR_ENCODING,
         },

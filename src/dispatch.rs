@@ -12,34 +12,27 @@
 //!    [`policy::Policy::after_decline`] may also have it check the initial states alone
 //!
 //! Beside them tier 0's probe ([`tier0::Race`]) runs the interpreter with no effects while the
-//! check's own machine ([`CheckEffects`]) keeps them. A compiled search is denied every effect
-//! ([`COMPILED_EFFECTS`]), so a spec that prints as it searches is declined by the compiler and
-//! its probe is refused: the interpreter answers it under `auto`, and `jit` stops with no answer
-use crate::cache::{InputKey, WarmLookup, key::Key};
+//! check's own machine ([`CheckEffects`]) keeps them. A compiled search makes none either: it
+//! proposes what it printed and wrote to registers with its claim, and accepting the claim makes
+//! those happen once. An attempt that gives no answer drops them, so whatever answers instead
+//! starts from the effects of startup alone
+use crate::cache::InputKey;
 use crate::{
+    engine::{self, Prepared},
     progress, report,
     request::{Backend, Cpu, Mode, Request},
-    runner::{
-        TakeLine,
-        jit::{JitError, JitRun},
-        rustc,
-        storage::Storage,
-    },
     tlc::tool::UserOutput,
+    trap::Places,
 };
-use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
-use warpspec_abi::wire::claim::{
-    ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
-};
+use std::{num::NonZeroU64, process::ExitCode, sync::Arc};
+use warpspec_abi::wire::claim::{ExitClaim, Request as ClaimRequest, Stop as ClaimStop, TrapStage};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
-    self as interp, CompilerInput, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome,
-    Stop,
+    self as interp, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome, Stop,
 };
-use warpspec_lir::ir::InitReplay;
 use warpspec_value::canon::MadeStrings;
 
 mod build;
@@ -61,7 +54,6 @@ use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
 use report::{Fallback, FallbackKind, Route};
-use warpspec_abi::wire::claim::TrapStage;
 
 pub(crate) fn check(r: Request) -> ExitCode {
     let output = report::Output::new(&r);
@@ -263,76 +255,19 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     output.show(run, startup_prints, &effects)
 }
 
-/// What compiled code may do to the world in this command: nothing. A granted model prints
-/// through the runner's own host runtime, which writes to stdout as it searches and never asks
-/// the check's gate ([`CheckEffects`]). Its prints would stand beside an interpreter run that
-/// takes the check over, and a stopped report could not withhold them. So a spec whose search
-/// prints, writes registers or draws is declined before it has any effect, and the interpreter
-/// answers it where it may
-pub(crate) const COMPILED_EFFECTS: EffectGrant = EffectGrant::Denied;
+/// What a model compiled for the CPU may evaluate: `Print`, `TLCSet` and `TLCGet`, whose effects
+/// its claim proposes ([`warpspec_abi::wire::ProposedEffects`])
+pub(crate) const COMPILED_EFFECTS: EffectGrant = EffectGrant::Runtime;
 
 /// What every CPU search is compiled for: a verdict
 pub(crate) const CPU_REQUEST: CompileRequest =
     CompileRequest::verdict(CompileTarget::Cpu(COMPILED_EFFECTS));
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Engine {
-    Jit,
-    Rustc,
-}
-
-impl Engine {
-    pub(crate) fn compilation(self, options: CompileOptions) -> pipeline::CompilePlan {
-        let successor_sink = match self {
-            Self::Jit | Self::Rustc => pipeline::SuccessorSink::Streaming,
-        };
-        pipeline::CompilePlan {
-            options,
-            successor_sink,
-        }
-    }
-
-    /// The key `cache` files this engine's code for `input` under, none where it keeps none
-    fn input_key<'a>(
-        self,
-        cache: Option<&'a crate::cache::Store>,
-        ready: &ReadyRun<'_, LiveEffects>,
-        input: &CompilerInput<'_>,
-        opts: CompileOptions,
-    ) -> Option<InputKey<'a>> {
-        let store = cache.filter(|store| match self {
-            Self::Jit => store.keeps_images(),
-            Self::Rustc => store.keeps_runners(),
-        })?;
-        store.input_key(ready.source_deps(), input, self.compilation(opts))
-    }
-
-    /// The model and code `key` names, which only the JIT runs without compiling
-    fn warm(
-        self,
-        key: Option<&InputKey<'_>>,
-        input: &CompilerInput<'_>,
-        opts: CompileOptions,
-    ) -> WarmLookup {
-        match (self, key) {
-            (Self::Jit, Some(key)) => key.warm_jit(input, opts),
-            (Self::Jit, None) | (Self::Rustc, _) => WarmLookup::Miss,
-        }
-    }
-
-    /// The code image `key` names, which only the JIT runs
-    fn image(self, key: Option<&InputKey<'_>>) -> Option<Key> {
-        match self {
-            Self::Jit => key.map(|key| key.key().clone()),
-            Self::Rustc => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Jit => "JIT",
-            Self::Rustc => "rustc",
-        }
+/// How every CPU engine has a model compiled under `options`
+pub(crate) fn cpu_plan(options: CompileOptions) -> pipeline::CompilePlan {
+    pipeline::CompilePlan {
+        options,
+        successor_sink: pipeline::SuccessorSink::Streaming,
     }
 }
 
@@ -426,8 +361,16 @@ impl CpuEngine {
 
 #[derive(Clone)]
 pub(crate) enum Path {
+<<<<<<< HEAD
     Device(DeviceRun),
     Compiled(Engine),
+||||||| 3e86a7b80
+    Device(crate::device::Backend, String),
+    Compiled(Engine),
+=======
+    Device(crate::device::Backend, String),
+    Compiled,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     Interpreter,
     Fallback(report::Fallback),
     /// The interpreter checked the initial states alone, in place of a search the compiler
@@ -442,9 +385,20 @@ impl Path {
     pub(crate) fn search_starts(&self) {
         let (engine, reason) = match self {
             Self::Device(..) | Self::InitialStates(_) => return,
+<<<<<<< HEAD
             Self::Compiled(engine) => (CpuEngine::Compiled(*engine), None),
             Self::Interpreter => (CpuEngine::Interpreter, None),
             Self::Fallback(fallback) => (CpuEngine::Interpreter, Some(fallback.why.clone())),
+||||||| 3e86a7b80
+            Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
+            Self::Compiled(Engine::Rustc) => ("rustc runner", None),
+            Self::Interpreter => ("interpreter", None),
+            Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
+=======
+            Self::Compiled => (engine::SEARCH, None),
+            Self::Interpreter => ("interpreter", None),
+            Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         };
         progress::search_starts(progress::Search {
             engine: engine.name(),
@@ -514,12 +468,17 @@ enum ExecModel {
 }
 
 impl ExecModel {
-    fn init_replay(&self) -> InitReplay {
+    /// What this model says of the places a run of it can have stopped at
+    fn places(&self) -> Places<'_> {
         match self {
-            Self::Compiled(p) => p
-                .lir()
-                .map_or(InitReplay::LiveRegisters, |m| m.meta.init_replay),
-            Self::Cached(c) => c.init_replay,
+            Self::Compiled(p) => p.lir().map_or_else(Places::default, |m| Places {
+                traps: &m.meta.trap_places,
+                sites: &m.meta.sites,
+            }),
+            Self::Cached(c) => Places {
+                traps: &c.trap_places,
+                sites: &c.sites,
+            },
         }
     }
 
@@ -577,7 +536,7 @@ impl Source {
     }
 }
 
-/// Builds a [`Prepared::Jit`] from a validated warm-cached model and its `.wscode` artifact,
+/// Prepares a validated warm-cached model and its `.wscode` artifact to run,
 /// deferring `pipeline::compile` until a trace walk, overflow diagnostic, or pruned decoder needs
 /// the verified LIR module
 fn prepare_cached_jit(
@@ -609,6 +568,7 @@ fn prepare_cached_jit(
         }
         Ok(module)
     };
+<<<<<<< HEAD
     let jit_inputs = crate::runner::jit::CachedInputs {
         name: cached.name(),
         startup_id: cached.startup().id,
@@ -621,6 +581,23 @@ fn prepare_cached_jit(
     };
     let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;
     Ok(Prepared::Jit(Box::new(jit), Some(code)))
+||||||| 3e86a7b80
+    let jit_inputs = crate::runner::jit::CachedInputs {
+        name: cached.name(),
+        startup_id: cached.startup().id,
+        artifact_id: cached.artifact_id(),
+        meta: &cached.meta,
+        layout: &cached.layout,
+        intern: cached.intern.as_ref(),
+        init_stop: cached.init_stop.as_ref(),
+        unkeyed_init: &cached.unkeyed_init,
+        checks_liveness: cached.checks_liveness,
+    };
+    let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;
+    Ok(Prepared::Jit(Box::new(jit), Some(code)))
+=======
+    Prepared::cached(cached, artifact, code, request, lazy_module)
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 impl PackedModel for ExecModel {
@@ -684,52 +661,14 @@ pub(crate) enum Run {
     Declined(String),
     /// The runner ran and failed, or gave evidence that cannot be admitted
     Failed(String),
-    /// Nothing here can compile the runner
-    NoCargo,
-}
-
-impl From<JitError> for Run {
-    fn from(e: JitError) -> Self {
-        use crate::runner::native::Refusal;
-        match e {
-            JitError::Lowering(_) | JitError::Refused(Refusal::Width(_)) => {
-                Self::Declined(e.to_string())
-            }
-            JitError::Host(_)
-            | JitError::Compile(_)
-            | JitError::Probe
-            | JitError::Target(_)
-            | JitError::Refused(
-                Refusal::Request(_) | Refusal::Model { .. } | Refusal::Words { .. },
-            ) => Self::Failed(e.to_string()),
-        }
-    }
-}
-
-impl From<rustc::Refused> for Run {
-    fn from(e: rustc::Refused) -> Self {
-        match e {
-            rustc::Refused::Emit(_) => Self::Declined(e.to_string()),
-            rustc::Refused::Probe | rustc::Refused::Target(_) | rustc::Refused::Request(_) => {
-                Self::Failed(e.to_string())
-            }
-        }
-    }
 }
 
 /// A compiled image and the cache entry it came from
-type CachedImage = (warpspec_cranelift::wscode::Artifact, crate::cache::CodeUse);
+pub(crate) type CachedImage = (warpspec_cranelift::wscode::Artifact, crate::cache::CodeUse);
 
-/// A package and request `engine`'s runner admitted, before any of the model's code runs
-enum Prepared {
-    /// Native code, with the cache entry that holds it if any
-    Jit(Box<JitRun>, Option<crate::cache::CodeUse>),
-    Rustc(rustc::Source),
-}
-
-/// Where a JIT search finds the trace walks that order a row or rebuild a path
+/// Where a compiled search finds the trace walks that order a row or rebuild a path
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TraceWalks {
+pub(crate) enum TraceWalks {
     /// Compiled when a search first needs them
     OnDemand,
     /// In the cached code image, beside the search itself
@@ -737,6 +676,7 @@ enum TraceWalks {
 }
 
 /// A runner's exit, and where the cached image left the next search's trace walks
+<<<<<<< HEAD
 struct Ran {
     exit: HostExit,
     traces: TraceWalks,
@@ -856,6 +796,130 @@ fn run(
             run(&scratch.runner, &cwd).map_err(failed).map(ran)
         }
     }
+||||||| 3e86a7b80
+struct Ran {
+    exit: HostExit,
+    traces: TraceWalks,
+}
+
+/// `package` made ready for `request` on `engine`, its native code `warm`'s where the caller
+/// already read it from the cache, else from the cache entry `keyed` names when there is one,
+/// compiled and kept with what `traces` asks for
+fn prepare(
+    engine: Engine,
+    package: &CompiledPackage,
+    request: &ClaimRequest,
+    warm: Option<CachedImage>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
+    traces: TraceWalks,
+    output: &mut report::Output,
+) -> Result<Prepared, Run> {
+    let building = Instant::now();
+    match engine {
+        Engine::Jit => {
+            let mut used = None;
+            let image = || {
+                let (artifact, code) = warm.or_else(|| {
+                    let keyed = keyed?;
+                    match traces {
+                        TraceWalks::InImage => keyed.image_with_traced(),
+                        TraceWalks::OnDemand => keyed.image(),
+                    }
+                })?;
+                used = Some(code);
+                Some(artifact)
+            };
+            let jit = JitRun::with_image(package, request, image)?;
+            if !used.as_ref().is_some_and(|code| code.hit) {
+                output.spent_building(building.elapsed());
+            }
+            Ok(Prepared::Jit(Box::new(jit), used))
+        }
+        Engine::Rustc => Ok(Prepared::Rustc(rustc::prepare(package, request)?)),
+    }
+}
+
+/// The exit of `prepared`'s run on `storage`, decoded and bound to its request, with the
+/// rustc runner built under the cache entry `keyed` names when there is one
+fn run(
+    prepared: Prepared,
+    storage: &Storage,
+    cache: Option<&crate::cache::Store>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
+    output: &mut report::Output,
+) -> Result<Ran, Run> {
+    match prepared {
+        Prepared::Jit(jit, used) => {
+            output.start(Path::Compiled(Engine::Jit));
+            let had_traced = jit.has_traced();
+            if !had_traced && cache.is_some_and(crate::cache::Store::keeps_images) && used.is_some()
+            {
+                jit.capture_traced();
+            }
+            let drivers = progress::drivers();
+            let exit = jit
+                .search_with(storage)
+                .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
+            drop(drivers);
+            let internal_stop = matches!(
+                exit.claim().outcome(),
+                SearchExit::Stopped(warpspec_abi::wire::claim::EngineStop {
+                    reason: ClaimStop::Internal { .. },
+                    ..
+                })
+            );
+            let traces = if had_traced {
+                TraceWalks::InImage
+            } else if !internal_stop
+                && let Some(traced) = jit.take_built_traced()
+                && let (Some(store), Some(code)) = (cache, used.as_ref())
+                && store.persist_traced(&code.key, traced, keyed.map(crate::cache::Keyed::package))
+            {
+                TraceWalks::InImage
+            } else {
+                TraceWalks::OnDemand
+            };
+            output.cached(used);
+            Ok(Ran { exit, traces })
+        }
+        Prepared::Rustc(source) => {
+            output.start(Path::Compiled(Engine::Rustc));
+            let ran = |exit| Ran {
+                exit,
+                traces: TraceWalks::OnDemand,
+            };
+            let take = progress::active().then_some(progress::runner_line as TakeLine);
+            let run = |runner: &rustc::Runner, cwd: &std::path::Path| {
+                let exit = runner.run_watched(cwd, storage, take);
+                progress::pause();
+                exit
+            };
+            let failed = |e: color_eyre::Report| match e.is::<rustc::NoCargo>() {
+                true => Run::NoCargo,
+                false => Run::Failed(format!("the rustc runner failed: {e:#}")),
+            };
+            let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
+            if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
+                let building = Instant::now();
+                let held = keyed.runner(&source).map_err(failed)?;
+                if !held.code.hit {
+                    output.spent_building(building.elapsed());
+                }
+                let exit = run(&held.runner, &cwd).map_err(failed)?;
+                output.cached(Some(held.code.clone()));
+                return Ok(ran(exit));
+            }
+            let building = Instant::now();
+            let scratch = crate::cache::RunnerDir::build_scratch(cache, &source).map_err(failed)?;
+            output.spent_building(building.elapsed());
+            run(&scratch.runner, &cwd).map_err(failed).map(ran)
+        }
+    }
+=======
+pub(crate) struct Ran {
+    pub(crate) exit: HostExit,
+    pub(crate) traces: TraceWalks,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 #[cfg(test)]

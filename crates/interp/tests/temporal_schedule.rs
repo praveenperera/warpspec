@@ -154,10 +154,10 @@ fn passes(formula: &str) {
 
 fn stutters(formula: &str, at: i64) {
     let verdict = run(formula, 13, (3, 2), &[]);
-    let Verdict::LivenessViolated { property, lasso } = verdict else {
+    let Verdict::LivenessViolated { properties, lasso } = verdict else {
         panic!("{formula}: {verdict:?}");
     };
-    assert_eq!(property, "Prop");
+    assert_eq!(properties, "Prop");
     let stem = if at == 0 { vec![] } else { vec![json!(0)] };
     assert_eq!(xs(&lasso.json["stem"]), stem, "{formula}");
     assert_eq!(xs(&lasso.json["cycle"]), [json!(at)], "{formula}");
@@ -363,7 +363,7 @@ fn a_false_property_beside_a_cyclic_part_waits_for_the_whole_graph() {
             .run(13)
             .unwrap_or_else(|e| panic!("{formula}: {e:?}"));
         assert!(
-            matches!(&r.verdict, Verdict::LivenessViolated { property, .. } if property == "Prop"),
+            matches!(&r.verdict, Verdict::LivenessViolated { properties, .. } if properties == "Prop"),
             "{formula}: {:?}",
             r.verdict
         );
@@ -476,7 +476,7 @@ fn an_action_form_beside_a_property_that_folds_to_false_is_no_error() {
     .run(13)
     .unwrap();
     assert!(
-        matches!(&r.verdict, Verdict::LivenessViolated { property, .. } if property == "Prop"),
+        matches!(&r.verdict, Verdict::LivenessViolated { properties, .. } if properties == "Prop"),
         "{:?}",
         r.verdict
     );

@@ -2592,10 +2592,6 @@ P == [](ENABLED (x' = 1 /\ {action}) ~> x = 1)
             let (code, v) =
                 crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
             let at = format!("{action} on {backend}: {v}");
-            // explicit compiled backends have no operand plan for this Java method
-            if left_to_interpreter(&at, (backend, &[]), action.contains("SortSeq"), code, &v) {
-                continue;
-            }
             let Some(message) = want else {
                 assert_eq!(code, Some(0), "{at}");
                 assert_eq!(counts(&v), (2, 3, 2), "{at}");

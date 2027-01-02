@@ -20,11 +20,11 @@ use super::frontier::{BLOCK, Discovered, Packed};
 use super::lineage::Lineage;
 use super::orbits::{raises, scratch};
 use super::pool::Pool;
-use super::route::Quiet;
 use super::visited::{IndexStop, Room, Visited};
 use crate::check_order::eval_action_props;
 use crate::generated::{Fp128, GenSink, Spec};
 use crate::liveness::claim::{EdgeLayout, Found, Next, Prepared, Recorder, Steps};
+use crate::rt::Readings;
 
 /// Successors a worker looks up together
 const BATCH: usize = 64;
@@ -318,8 +318,24 @@ struct Shared<'a, P: Spec> {
     checks: Checks,
     /// Whether a liveness graph records every step
     live: bool,
+    /// What a model that reads the run may read on a worker
+    lent: Option<&'a Readings>,
     /// The first row found suspect so far, past which no work counts
     cut: &'a Apart<AtomicU32>,
+}
+
+/// `f` with no more of the run in reach than `lent`, for a model that reads it
+fn lend<T>(lent: Option<&Readings>, f: impl FnOnce() -> T) -> T {
+    match lent {
+        Some(readings) => readings.lend(f),
+        None => f(),
+    }
+}
+
+/// Whether the model asked for an effect, which only a row walked in order may have
+#[inline(always)]
+fn refused(lent: Option<&Readings>) -> bool {
+    lent.is_some() && crate::rt::refused()
 }
 
 /// Expands rows of a level on every worker
@@ -343,10 +359,9 @@ fn held<T>(slot: &mut Mutex<T>) -> &mut T {
 }
 
 impl<P: Spec> Spans<P> {
-    /// Rows past a stop may be expanded, and rows before it out of order, which only a `Quiet`
-    /// model allows. Worker buffers and the claims table are allocated lazily on the first
-    /// parallel span so bitmap and serial-direct searches pay nothing for them
-    pub(crate) fn new(workers: usize, visited: &Visited, sizes: Option<Sizes>, _: Quiet) -> Result<Self> {
+    /// Worker buffers and the claims table are allocated lazily on the first parallel span so
+    /// bitmap and serial-direct searches pay nothing for them
+    pub(crate) fn new(workers: usize, visited: &Visited, sizes: Option<Sizes>) -> Result<Self> {
         let fixed = sizes.is_some();
         let sizes = sizes.unwrap_or_else(|| Sizes::new(workers, size_of::<Candidate<P::St>>(), visited.budget()));
         Ok(Self {
@@ -423,12 +438,15 @@ impl<P: Spec> Spans<P> {
     }
 
     /// Settles rows from the front of `rows`, states of the level being expanded. `fanout` is
-    /// how many successors a row makes on average
+    /// how many successors a row makes on average. Rows past a stop may be expanded, and rows
+    /// before it out of order, so a model that reads the run gets only what it is `lent`: a row
+    /// that asks for more, as one that prints does, is suspect and settles nothing
     pub(crate) fn settle(
         &mut self,
         pool: &mut Pool<'_, '_>,
         on: Progress<'_, P>,
         rows: Range<usize>,
+        lent: Option<&Readings>,
         fanout: usize,
         checks: Checks,
     ) -> Result<Settled<P::St>, IndexStop> {
@@ -442,7 +460,9 @@ impl<P: Spec> Spans<P> {
         let work = rows.len().saturating_mul(fanout);
         let alone = work <= self.sizes.small || (self.max_workers == 1 && on.visited.is_bitmap());
         if alone && on.live.is_none() && on.visited.enters() {
-            let settled = self.direct.settle(pool, on.states, on.visited, on.lineage, rows, checks)?;
+            let settled = lend(lent, || {
+                self.direct.settle(pool, on.states, on.visited, on.lineage, rows, lent.is_some(), checks)
+            })?;
             self.observe_fanout(settled.rows, settled.counts.generated);
             return Ok(settled);
         }
@@ -450,7 +470,7 @@ impl<P: Spec> Spans<P> {
         let rows = rows.start..rows.end.min(rows.start + most);
         let span_work = rows.len().saturating_mul(fanout);
         let workers = work.div_ceil(self.sizes.small.max(1)).clamp(1, self.max_workers);
-        self.span(pool, workers, span_work, fanout, on, rows, checks)
+        self.span(pool, workers, span_work, fanout, on, rows, lent, checks)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -462,6 +482,7 @@ impl<P: Spec> Spans<P> {
         fanout: usize,
         on: Progress<'_, P>,
         rows: Range<usize>,
+        lent: Option<&Readings>,
         checks: Checks,
     ) -> Result<Settled<P::St>, IndexStop> {
         let Progress { states, visited, lineage, live } = on;
@@ -482,7 +503,7 @@ impl<P: Spec> Spans<P> {
         loop {
             cut.0.store(NONE, Ordering::Relaxed);
             let claims = self.claims.as_ref().expect("claims prepared above");
-            let shared = Shared::<P> { parents: &parents, visited, claims, checks, live: live.is_some(), cut: &cut };
+            let shared = Shared::<P> { parents: &parents, visited, claims, checks, live: live.is_some(), lent, cut: &cut };
             self.generate(pool, most, &shared, &pieces);
             full = false;
             for worker in &mut self.workers {
@@ -552,7 +573,7 @@ impl<P: Spec> Spans<P> {
             if !active.is_empty() {
                 let confirmed = pool.map(most.min(active.len()), active.len(), &|_, idx| {
                     let (owner, piece) = &made[active[idx]];
-                    Self::confirm(claims, &found[*owner][piece.found.clone()], checks, recorded, &cut.0)
+                    lend(lent, || Self::confirm(claims, &found[*owner][piece.found.clone()], checks, recorded, lent, &cut.0))
                 });
                 for (idx, item) in active.into_iter().zip(confirmed) {
                     won[idx] = item;
@@ -731,7 +752,7 @@ impl<P: Spec> Spans<P> {
                     }
                     worker.suspect = NONE;
                 }
-                match worker.expand(shared, index, first, ids.clone()) {
+                match lend(shared.lent, || worker.expand(shared, index, first, ids.clone())) {
                     Ok(expanded) => {
                         if expanded {
                             took.set(true);
@@ -764,7 +785,7 @@ impl<P: Spec> Spans<P> {
         // a worker's own list may be long and another's empty, so none is tied to its thread
         let _ = pool.map(most.min(active.len()), active.len(), &|_, idx| {
             let mut worker = workers[active[idx]].lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(e) = worker.resolve(shared) {
+            if let Err(e) = lend(shared.lent, || worker.resolve(shared)) {
                 worker.failed.get_or_insert(e);
             }
         });
@@ -773,7 +794,14 @@ impl<P: Spec> Spans<P> {
     /// The candidates of a piece that won their keys, with the checks that only the state one
     /// worker keeps decides: one of its class under a VIEW or SYMMETRY. Those past a suspect
     /// row are listed unchecked, for their claims to be cleared
-    fn confirm(claims: &SpanClaims, found: &[Candidate<P::St>], checks: Checks, live: bool, cut: &AtomicU32) -> Won {
+    fn confirm(
+        claims: &SpanClaims,
+        found: &[Candidate<P::St>],
+        checks: Checks,
+        live: bool,
+        lent: Option<&Readings>,
+        cut: &AtomicU32,
+    ) -> Won {
         let mut won = Won::default();
         for (i, c) in found.iter().enumerate() {
             if let Some(ahead) = found.get(i + AHEAD) {
@@ -786,7 +814,7 @@ impl<P: Spec> Spans<P> {
             if c.at.row() >= cut.load(Ordering::Relaxed) {
                 continue;
             }
-            if !checks.plain && P::invariants_hold(&c.state) != 0 {
+            if !checks.plain && (P::invariants_hold(&c.state) != 0 || refused(lent)) {
                 cut.fetch_min(c.at.row(), Ordering::Relaxed);
             }
             if live {
@@ -1038,10 +1066,20 @@ impl<P: Spec> Worker<P> {
                 self.sources.push(*parent);
                 self.steps.push::<P>(parent, parent);
             }
+<<<<<<< HEAD
             let suspect = shared.checks.orbits && raises::<P>(parent, parent, &mut self.bits);
             let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect };
+||||||| 3e86a7b80
+            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect: false };
+=======
+            if shared.lent.is_some() {
+                crate::rt::expand_begin();
+            }
+            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect: false };
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             let n = P::successors(parent, false, &mut sink);
-            let (kept, generated, suspect) = (sink.kept, sink.generated, sink.suspect);
+            let (kept, generated) = (sink.kept, sink.generated);
+            let suspect = sink.suspect || refused(shared.lent);
             if suspect || self.steps.raised() || (shared.checks.deadlock && (n == 0 || generated == 0)) {
                 self.suspect(shared, row);
             }
@@ -1084,7 +1122,10 @@ impl<P: Spec> Worker<P> {
         if shared.checks.plain {
             for c in &self.found {
                 let row = c.at.row();
-                if row < shared.cut.0.load(Ordering::Relaxed) && shared.claims.winner(c.slot) == Some(c.at) && P::invariants_hold(&c.state) != 0 {
+                if row < shared.cut.0.load(Ordering::Relaxed)
+                    && shared.claims.winner(c.slot) == Some(c.at)
+                    && (P::invariants_hold(&c.state) != 0 || refused(shared.lent))
+                {
                     shared.cut.0.fetch_min(row, Ordering::Relaxed);
                 }
             }
@@ -1128,7 +1169,7 @@ impl<P: Spec> Worker<P> {
             let (key, (at, state)) = (batch.keys[i], &batch.states[i]);
             let slot = match shared.claims.claim(key, *at) {
                 Claim::First(slot) => {
-                    if !filed && shared.checks.plain && P::invariants_hold(state) != 0 {
+                    if !filed && shared.checks.plain && (P::invariants_hold(state) != 0 || refused(shared.lent)) {
                         self.suspect(shared, at.row());
                     }
                     self.found.push(Candidate { at: *at, slot, key, state: *state });
@@ -1173,6 +1214,8 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
     fn emit(&mut self, s: &P::St) {
         let at = Pos::new(self.row, self.kept);
         self.kept += 1;
+        // a full batch is checked below, whose states earlier rows may have made
+        self.suspect |= refused(self.shared.lent);
         let Some(at) = at.filter(|_| !self.suspect) else {
             self.suspect = true;
             return;
@@ -1187,6 +1230,10 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
             return;
         }
         let key = self.shared.visited.key::<P>(s);
+        if refused(self.shared.lent) {
+            self.suspect = true;
+            return;
+        }
         if self.shared.live {
             // the graph keeps every step, the repeated ones too
             self.worker.steps.push::<P>(self.parent, s);
@@ -1232,6 +1279,7 @@ mod tests {
     };
     use crate::search::{Discoveries, InitEvidence, Properties, run_sized};
     use crate::storage::{Storage, Table};
+    use crate::Memory;
     use crate::trace::PrunedChecks;
 
     /// Level 1 has rows 1..=64; row 1 produces a failing state (setting `limit == 0`), while rows
@@ -1442,15 +1490,16 @@ mod tests {
         // which fits the initial table (and 0 new states from limit == 0) but would spill
         // (peak 192 KiB >= 128 KiB) if the ~4000 speculative candidates from rows 2..=64 triggered
         // reserve before `limit` was applied. Using a regular file path as the spill directory
-        // ensures any spill attempt fails immediately with an I/O error
+        // ensures any spill attempt fails immediately with an I/O error. `resolve` would refuse
+        // that path before the search
         let sentinel = std::env::temp_dir().join(format!("warpspec-no-spill-{}", std::process::id()));
         std::fs::write(&sentinel, b"not-a-dir").unwrap();
         let storage = Storage {
             table: Table::Exact,
             workers: NonZeroUsize::new(2),
-            spill: Some((sentinel.clone(), 256 * 1024)),
+            memory: Memory::Spill { dir: sentinel.clone(), ram: Some(256 * 1024) },
             ..Default::default()
-        };
+        }.resolve_with(warpspec_store::memory::MemorySnapshot::capture()).unwrap();
         let request = Request {
             startup: StartupId::fresh(),
             execution: ExecutionId::fresh(),
@@ -1463,7 +1512,7 @@ mod tests {
             search: Search::Bfs,
         };
         let sizes = Sizes { claims: 1 << 14, successors: 1 << 13, small: 0 };
-        let mut seen = Discoveries::<SpeculativeFail>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen = Discoveries::<SpeculativeFail>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, Some(sizes)).unwrap();
         let _ = std::fs::remove_file(&sentinel);
         assert!(
@@ -1669,7 +1718,7 @@ mod tests {
     #[test]
     fn commit_seals_blocks_at_frontier_block_size() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<WidePiece>::new(None).unwrap();
         let mut visited = Visited::new::<WidePiece>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -1682,10 +1731,17 @@ mod tests {
                 lineage.push(0, x - 1).unwrap();
             }
         }
-        let quiet = Quiet::of::<WidePiece>().unwrap();
         let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
+<<<<<<< HEAD
         let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes), quiet).unwrap();
         let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
+||||||| 3e86a7b80
+        let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes), quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+=======
+        let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes)).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             let settled = spans
@@ -1693,6 +1749,7 @@ mod tests {
                     &mut pool,
                     Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
                     1..3,
+                    None,
                     300,
                     checks,
                 )
@@ -1930,13 +1987,14 @@ mod tests {
     #[test]
     fn a_full_claim_table_stops_probes_but_keeps_counting_the_row() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let visited = Visited::new::<FanSpike>(&Storage::default(), super::super::visited::Numbering::KeysAlone).unwrap();
+        let visited = Visited::new::<FanSpike>(&Storage::default().resolve().unwrap(), super::super::visited::Numbering::KeysAlone).unwrap();
         let shared = Shared {
             parents: &Parents::Loaded(0, vec![[301]]),
             visited: &visited,
             claims: &SpanClaims::new(2, false).unwrap(),
             checks: Checks { deadlock: false, actions: false, plain: true, orbits: false },
             live: false,
+            lent: None,
             cut: &Apart(AtomicU32::new(NONE)),
         };
         let mut worker = Spans::<FanSpike>::new_worker().into_inner().unwrap();
@@ -1956,7 +2014,7 @@ mod tests {
         FAN_SPIKE_ORDERED.store(0, Ordering::Relaxed);
 
         // Exercise Spans::span directly with unfixed default sizes (initial MIN_CLAIMS = 2048)
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<FanSpike>::new(None).unwrap();
         let mut visited = Visited::new::<FanSpike>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -1969,9 +2027,18 @@ mod tests {
                 lineage.push(0, x - 1).unwrap();
             }
         }
+<<<<<<< HEAD
         let quiet = Quiet::of::<FanSpike>().unwrap();
         let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
         let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
+||||||| 3e86a7b80
+        let quiet = Quiet::of::<FanSpike>().unwrap();
+        let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+=======
+        let mut spans = Spans::<FanSpike>::new(2, &visited, None).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             // Call span() directly with low span_work=301 so initial SpanClaims starts at 2048
@@ -1984,6 +2051,7 @@ mod tests {
                     1,
                     Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
                     1..302,
+                    None,
                     checks,
                 )
                 .unwrap();
@@ -2012,7 +2080,7 @@ mod tests {
             seen_states: false,
             search: Search::Bfs,
         };
-        let mut seen = Discoveries::<FanSpike>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen = Discoveries::<FanSpike>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, None).unwrap();
         match exit {
             SearchExit::Bfs(BfsExit::Finished { totals, roots }) => {
@@ -2331,7 +2399,7 @@ mod tests {
         HIGH_FANOUT_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         HIGH_FANOUT_WAIT_FOR.store(4, Ordering::Relaxed);
 
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<HighFanout>::new(None).unwrap();
         let mut visited = Visited::new::<HighFanout>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2344,10 +2412,17 @@ mod tests {
                 lineage.push(0, x - 1).unwrap();
             }
         }
-        let quiet = Quiet::of::<HighFanout>().unwrap();
         let sizes = Sizes { claims: 1 << 16, successors: 1 << 15, small: 1 << 11 };
+<<<<<<< HEAD
         let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
         let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
+||||||| 3e86a7b80
+        let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+=======
+        let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes)).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans
@@ -2355,6 +2430,7 @@ mod tests {
                     &mut pool,
                     Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
                     1..285,
+                    None,
                     120,
                     checks,
                 )
@@ -2388,21 +2464,21 @@ mod tests {
             seen_states: true,
             search: Search::Bfs,
         };
-        let mut seen1 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen1 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit1 = run_sized(
             &mut seen1,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             None,
         )
         .unwrap();
-        let mut seen4 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen4 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit4 = run_sized(
             &mut seen4,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             None,
@@ -2445,14 +2521,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let expected: Vec<_> = (0..=284).chain(10_000..13_950).chain([9_000_040]).map(|x| vec![x]).collect();
         let mut reference = None;
-        for (table, slots, spill) in [
-            (Table::Exact, None, None),
-            (Table::Exact, std::num::NonZeroU64::new(4235), None),
-            (Table::Compact(1024.try_into().unwrap()), std::num::NonZeroU64::new(3950), None),
-            (Table::Exact, std::num::NonZeroU64::new(4235), Some((dir.clone(), 0))),
+        for (table, slots, memory) in [
+            (Table::Exact, None, Memory::Automatic),
+            (Table::Exact, std::num::NonZeroU64::new(4235), Memory::Automatic),
+            (Table::Compact(1024.try_into().unwrap()), std::num::NonZeroU64::new(3950), Memory::Automatic),
+            (Table::Exact, std::num::NonZeroU64::new(4235), Memory::Spill { dir: dir.clone(), ram: Some(0) }),
         ] {
             for threads in [1, 4] {
-                let storage = Storage { table, slots, workers: NonZeroUsize::new(threads), spill: spill.clone(), ..Default::default() };
+                let storage = Storage { table, slots, workers: NonZeroUsize::new(threads), memory: memory.clone(), ..Default::default() }.resolve().unwrap();
                 let mut seen = Discoveries::<HighFanout>::new(&storage).unwrap();
                 let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, Some(sizes)).unwrap();
                 let SearchExit::Bfs(BfsExit::ExpansionStop(stop)) = exit else { panic!("{storage:?}: {exit:?}") };
@@ -2471,7 +2547,7 @@ mod tests {
     #[test]
     fn single_piece_span_reports_single_worker_on_four_worker_pool() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<WidePiece>::new(None).unwrap();
         let mut visited = Visited::new::<WidePiece>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2484,9 +2560,8 @@ mod tests {
                 lineage.push(0, 0).unwrap();
             }
         }
-        let quiet = Quiet::of::<WidePiece>().unwrap();
         let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
-        let mut spans = Spans::<WidePiece>::new(4, &visited, Some(sizes), quiet).unwrap();
+        let mut spans = Spans::<WidePiece>::new(4, &visited, Some(sizes)).unwrap();
         // non-plain forces confirm() as well as generate() and commit()
         let checks = Checks { deadlock: false, actions: false, plain: false, orbits: false };
         let (settled, ran, batches) = std::thread::scope(|scope| {
@@ -2496,6 +2571,7 @@ mod tests {
                     &mut pool,
                     Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
                     1..2,
+                    None,
                     600,
                     checks,
                 )
@@ -2733,7 +2809,7 @@ mod tests {
 
         WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         WIDE_LOW_WAIT_FOR.store(4, Ordering::Relaxed);
-        let storage4 = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let storage4 = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap();
         let mut states = Discovered::<WideLowFanout>::new(None).unwrap();
         let mut visited = Visited::new::<WideLowFanout>(&storage4, super::super::visited::Numbering::KeysAlone).unwrap();
         let mut lineage = Lineage::new(None).unwrap();
@@ -2746,9 +2822,18 @@ mod tests {
                 lineage.push(0, x - 1).unwrap();
             }
         }
+<<<<<<< HEAD
         let quiet = Quiet::of::<WideLowFanout>().unwrap();
         let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
         let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
+||||||| 3e86a7b80
+        let quiet = Quiet::of::<WideLowFanout>().unwrap();
+        let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+=======
+        let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes)).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans
@@ -2756,6 +2841,7 @@ mod tests {
                     &mut pool,
                     Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
                     1..8_193,
+                    None,
                     1,
                     checks,
                 )
@@ -2788,11 +2874,11 @@ mod tests {
             seen_states: true,
             search: Search::Bfs,
         };
-        let mut seen1 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen1 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit1 = run_sized(
             &mut seen1,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             Some(sizes),
@@ -2801,11 +2887,11 @@ mod tests {
 
         WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         WIDE_LOW_WAIT_FOR.store(4, Ordering::Relaxed);
-        let mut seen4 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let mut seen4 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }.resolve().unwrap()).unwrap();
         let exit4 = run_sized(
             &mut seen4,
             &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() },
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() }.resolve().unwrap(),
             Properties::Checked,
             InitEvidence::Strict,
             Some(sizes),

@@ -4,6 +4,7 @@ use std::process::Command;
 use warpspec_abi::{BuildOutcome, MULT_MAX};
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget, compile};
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::{
     RustOptions, VerifiedModule, emit_rust_with,
     ir::Int,
@@ -41,7 +42,7 @@ fn packed_counts() -> VerifiedModule {
     };
     let counts = [0, 1, MULT_MAX, MULT_MAX + 1, u32::MAX];
     let mut m = warpspec_gen::fixtures::width(counts.len() as u64).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
     let u = Ty::Int(Int::U32);
     b.func("build", u.clone(), false, |f| {
@@ -307,6 +308,53 @@ fn fault_before_wide_guard() {
             (&s[5..], 10, 2),
         ],
     );
+}
+
+/// Every emitter's walk leaves the number of the value that did not fit and the limit it was past
+#[test]
+fn numbered_misfits() {
+    use warpspec_lir::ir::MisfitKind;
+
+    let m = fixture("NumberedMisfit");
+    let it = Interp::new(&m).unwrap();
+    let mut stops = Vec::new();
+    let values = [
+        ("0", "x", MisfitKind::Int),
+        ("1", "y", MisfitKind::Int),
+        ("2", "z", MisfitKind::Int),
+        ("3", "z", MisfitKind::SeqLen),
+        ("4", "w", MisfitKind::Int),
+    ];
+    for (slot, at, kind) in values {
+        let mut s = m.meta.init.clone();
+        let (lines, n) = loop {
+            let (lines, n) = walk(&it, &s, TraceWalk::Full, 10);
+            if lines.contains("O ") {
+                break (lines, n);
+            }
+            let kept = lines.lines().find(|l| l.starts_with(&format!("K {slot} ")));
+            let state = kept
+                .expect("the slot has a successor")
+                .split_once('[')
+                .unwrap()
+                .1;
+            s = state
+                .trim_end_matches(']')
+                .split(", ")
+                .map(|w| w.parse().unwrap())
+                .collect();
+        };
+        let stop = lines.lines().find(|l| l.starts_with("O ")).unwrap();
+        let mut fields = stop.split(' ').skip(1);
+        assert_eq!(fields.next(), Some(slot), "{stop}");
+        let site = warpspec_abi::classify_site(fields.next().unwrap().parse().unwrap());
+        let misfit = m.meta.misfit(site);
+        let named = misfit.map(|v| (v.at.as_str(), v.kind));
+        assert_eq!(named, Some((at, kind)), "{stop}");
+        stops.push((s, n));
+    }
+    let inputs: Vec<_> = stops.iter().map(|(s, n)| (s.as_slice(), 10, *n)).collect();
+    compare(&m, &inputs);
 }
 
 #[test]

@@ -1,13 +1,40 @@
 //! The operators a resolved program's search reaches
 
-use warpspec_sema::hir::{self, BuiltinId, Expr, ExprKind, OpId, VarId};
+use warpspec_sema::hir::{self, Around, BuiltinId, Expr, ExprKind, OpId, VarId};
 use warpspec_sema::plan::StartupStep;
 use warpspec_sema::startup::CompilerInput;
 
+/// An expression the search evaluates, in the scopes startup froze around it, outermost first
+pub(crate) struct Root<'p> {
+    pub expr: &'p Expr,
+    pub around: Vec<Around<'p>>,
+}
+
+impl<'p> From<&'p Expr> for Root<'p> {
+    fn from(expr: &'p Expr) -> Self {
+        Self {
+            expr,
+            around: Vec::new(),
+        }
+    }
+}
+
+impl<'p> Root<'p> {
+    /// The expression with the definitions of the scopes around it
+    fn written(&self) -> impl Iterator<Item = &'p Expr> {
+        let defs = self.around.iter().flat_map(|scope| match *scope {
+            Around::Definitions(group) => group.defs.as_slice(),
+            Around::Values => &[],
+        });
+        std::iter::once(self.expr).chain(defs.map(|d| &d.body))
+    }
+}
+
 /// What the search evaluates
 pub(crate) struct CallGraph<'p> {
-    /// The executable roots, including definitions from captured frames
-    pub roots: Vec<&'p Expr>,
+    pub roots: Vec<Root<'p>>,
+    /// The roots, with the definitions of the scopes around them
+    pub written: Vec<&'p Expr>,
     /// Whether the search evaluates the operator, by [`OpId`]
     pub reachable: Vec<bool>,
 }
@@ -111,9 +138,14 @@ pub(crate) fn private_union<'a>(input: &'a CompilerInput<'_>, source: &Expr) -> 
 
 impl<'p> CallGraph<'p> {
     /// What a search of `roots` evaluates, where a value startup kept is read and never computed
-    pub fn new(input: &CompilerInput<'_>, roots: Vec<&'p Expr>) -> Self {
+    pub fn new(input: &CompilerInput<'_>, roots: Vec<Root<'p>>) -> Self {
         let ops = input.program.ops.as_slice();
-        let reachable = hir::reachable(ops, roots.iter().copied(), |id| !kept(input, id));
-        Self { roots, reachable }
+        let written: Vec<_> = roots.iter().flat_map(Root::written).collect();
+        let reachable = hir::reachable(ops, written.iter().copied(), |id| !kept(input, id));
+        Self {
+            roots,
+            written,
+            reachable,
+        }
     }
 }

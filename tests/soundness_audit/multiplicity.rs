@@ -545,12 +545,6 @@ const INIT_COPIES: [(&str, &str, (u64, u64, u64)); 8] = [
     ),
 ];
 
-/// `_Possible` counts its witnesses in registers, and passes a read of one as an argument that
-/// TLC evaluates at each use, which the compiled search does not reproduce
-const POSSIBLE_COUNTS: Decline = Decline::Generation(
-    "unsupported effect: an argument with effects, which TLC evaluates at each use",
-);
-
 #[test]
 fn init_forks_copies_only_until_every_variable_is_assigned() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -574,15 +568,6 @@ fn init_forks_copies_only_until_every_variable_is_assigned() {
                 "--json",
             ]);
             let v = json(&out);
-            if forced(b) {
-                assert_declined(
-                    &format!("{b} {init}"),
-                    out.status.code(),
-                    &v,
-                    POSSIBLE_COUNTS,
-                );
-                continue;
-            }
             Answer::new(11, *totals)
                 .prints(&[counts])
                 .trace(&["x = 0"])
@@ -640,18 +625,9 @@ C == PrintT(_Counts)
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_declined(
-                &format!("{b} CountVerdict"),
-                out.status.code(),
-                &v,
-                POSSIBLE_COUNTS,
-            );
-        } else {
-            let at = format!("{b} CountVerdict");
-            Answer::new(10, (1, 5, 1)).assert(&at, out.status.code(), &v);
-            assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
-        }
+        let at = format!("{b} CountVerdict");
+        Answer::new(10, (1, 5, 1)).assert(&at, out.status.code(), &v);
+        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
 
         let out = run(&[
             "check",
@@ -665,15 +641,6 @@ C == PrintT(_Counts)
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_declined(
-                &format!("{b} InitialBranchCount"),
-                out.status.code(),
-                &v,
-                POSSIBLE_COUNTS,
-            );
-            continue;
-        }
         let answer = Answer::new(0, (1, 5, 1)).prints(&["[P |-> 5]"]);
         answer.assert(&format!("{b} InitialBranchCount"), out.status.code(), &v);
         assert_eq!(
@@ -705,13 +672,6 @@ fn default_successor_overflow_keeps_the_module_exit_and_trace() {
                 "--json",
             ]);
             let v = json(&out);
-            if cfg == "Level" && forced(backend) {
-                // Level picks its branch by TLCGet("level"), which no compiled search reads
-                let why =
-                    Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
-                assert_declined(&format!("{backend} {cfg}"), out.status.code(), &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
             assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
             assert_eq!(v["error"]["computing"], computing, "{v}");

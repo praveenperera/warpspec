@@ -37,8 +37,6 @@ pub enum Decline {
     JavaMethod(&'static str),
     /// A Java method the message does not name
     UnnamedJavaMethod,
-    /// A print, a register write or IO during the search
-    Effects,
 }
 
 impl Decline {
@@ -74,7 +72,6 @@ impl Decline {
                 ))
             }
             Decline::UnnamedJavaMethod => one(": a Java method without a proven operand plan"),
-            Decline::Effects => one("the compilation is granted no effects"),
         }
     }
 }
@@ -304,6 +301,15 @@ pub fn assert_verdict_declined(what: &str, tla: &str, cfg: &str, why: Decline, w
     }
 }
 
+/// Asserts `tla` with `cfg` gives TLC's whole `want` on every backend and storage mode
+pub fn assert_every_mode(what: &str, tla: &str, cfg: &str, want: Answer) {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            assert_answer(&format!("{what} on {mode}"), code, &v, &want);
+        }
+    }
+}
+
 /// Checks `tla` with `cfg` as [`check_all_modes`] does, asserting TLC's `want` on the default
 /// backend, while the forced compiled backends decline for `why` in every storage mode.
 /// Returns the default backend's report
@@ -394,10 +400,10 @@ fn breadth_first_past(
 
 #[test]
 fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
-    for (body, init, copies, writes) in [
-        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"Write /\ x = 0", 2, true),
-        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"x = 0 /\ Write", 1, true),
-        (r"TRUE \/ TRUE", r"Write /\ x = 0", 1, false),
+    for (body, init, copies) in [
+        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"Write /\ x = 0", 2),
+        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"x = 0 /\ Write", 1),
+        (r"TRUE \/ TRUE", r"Write /\ x = 0", 1),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nWrite == {body}\nInit == {init}\nNext == UNCHANGED x\n====\n"
@@ -412,17 +418,13 @@ fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
             assert_eq!(v["stats"]["depth"], 1);
             assert!(v["trace"].is_null());
         };
-        breadth_first_past(&tla, cfg, &[], writes.then_some(Decline::Effects), passed);
+        breadth_first_past(&tla, cfg, &[], None, passed);
         let dir = tempfile::tempdir().unwrap();
         let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for flags in modes(dir.path(), backend).into_iter().skip(1) {
                 let (code, v) = check(&p, &f, backend, &flags);
-                if writes {
-                    assert_declined(backend, code, &v, Decline::Effects);
-                } else {
-                    passed(&v, code);
-                }
+                passed(&v, code);
             }
         }
     }

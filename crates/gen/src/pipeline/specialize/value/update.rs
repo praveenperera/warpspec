@@ -88,11 +88,12 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         ups: &'a [(Vec<PathEl>, Expr)],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
+<<<<<<< HEAD
         let receiver = if kind.is_built() || kind == FuncKind::LazyListed {
             Receiver::Value
         } else if let Some(c) = self.updated_constructor(f, env, st) {
@@ -100,6 +101,51 @@ impl<'a> Spec<'a> {
                 .iter()
                 .any(|b| self.facts.effects.at(b.set.id()).any())
             {
+||||||| 3e86a7b80
+        let domain = if kind.is_built()
+            || kind == FuncKind::LazyListed
+            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+                || self.form_scope(st).takes_whole_key(self.input, f, env))
+                && self.constructor(f, env).is_none())
+        {
+            None
+        } else {
+            let Some(c) = self.constructor(f, env) else {
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT on a possibly unconverted lazy function",
+                );
+            };
+            let [b] = c.binds else {
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT on a multi-bound lazy function",
+                );
+            };
+            if self.facts.effects.at(b.set.id()).any() {
+=======
+        let domain = if kind.is_built()
+            || kind == FuncKind::LazyListed
+            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+                || self.form_scope(st).takes_whole_key(self.input, f, env))
+                && self.constructor(f, env).is_none())
+        {
+            None
+        } else {
+            let Some(c) = self.constructor(f, env) else {
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT on a possibly unconverted lazy function",
+                );
+            };
+            let [b] = c.binds else {
+                return unsupported(
+                    DeclineRule::LazyValue,
+                    "EXCEPT on a multi-bound lazy function",
+                );
+            };
+            if self.effects_of(&b.set, &c.env).any() {
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 self.require_effects()?;
                 return unsupported(
                     DeclineRule::EffectPlacement,
@@ -270,7 +316,7 @@ impl<'a> Spec<'a> {
         clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let x = clause.value;

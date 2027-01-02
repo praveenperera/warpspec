@@ -2,16 +2,17 @@
 
 use warpspec_abi::InitEffect;
 use warpspec_lir::build::{BuildResult, ModuleBuilder, StagedVal};
-use warpspec_lir::ir::{HostFn, Int, RecoveryEffects, Ty};
-use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
+use warpspec_lir::ir::{HostFn, Int, Particle, RecoveryEffects, Revisits, Tableau, Ty};
+use warpspec_sema::startup::CompilerInput;
+use warpspec_value::canon::{CanonValue, Node, Reader, write_tlc};
 
 use super::super::core_ir::{
-    CoreProgram, Effect, InitAction, Stmt, each_search_stmt, needs_runtime,
+    CoreProgram, Effect, InitAction, Shown, ShownPart, Stmt, action_needs_runtime,
+    checks_with_effects, each_search_stmt, needs_runtime, run_register,
 };
 use super::super::types::{DeclineReason, DeclineRule};
-use super::init;
 use super::walk::write_text;
+use super::{init, temporal_plan};
 
 /// What the program does with the checker's runtime: Init's effects `rt_start` does again,
 /// each at its place in Init's order, and how the search must run
@@ -26,6 +27,20 @@ pub(in crate::pipeline) struct RuntimePlan {
 enum StartEffect {
     Set(i64, i64),
     Print(Vec<String>),
+}
+
+/// What TLC writes an operand of a print of Init as
+fn printed(shown: &Shown<CanonValue>) -> String {
+    let mut out = String::new();
+    for part in shown.parts() {
+        match part {
+            ShownPart::Text(text) => out.push_str(text),
+            ShownPart::Value(v) => {
+                write_tlc(&Reader, v, &mut out).expect("writing to a String never fails");
+            }
+        }
+    }
+    out
 }
 
 /// The runtime the program calls, or none when it calls none. `through` holds the last
@@ -49,10 +64,6 @@ pub(in crate::pipeline) fn runtime_plan(
         | Node::Rec(_)
         | Node::Fun(_) => None,
     };
-    let index = |k: &StartupRegister| match k {
-        StartupRegister::Index(i) => Some(*i),
-        StartupRegister::Named(_) => None,
-    };
     // the search starts from the registers startup left; one holding no integer is never
     // read as the search runs (the specializer declines that read), so it is left out
     let mut start: Vec<(InitEffect, StartEffect)> = input
@@ -61,7 +72,10 @@ pub(in crate::pipeline) fn runtime_plan(
         .iter()
         .filter_map(|(k, v)| {
             let v = v.as_ref().ok().and_then(int)?;
-            Some((InitEffect::Own(0), StartEffect::Set(index(k)?, v)))
+            Some((
+                InitEffect::Own(0),
+                StartEffect::Set(run_register(k)?.key(), v),
+            ))
         })
         .collect();
     let seeds = start.len();
@@ -69,9 +83,9 @@ pub(in crate::pipeline) fn runtime_plan(
         start.push((
             *at,
             match e {
-                InitAction::WriteRegister { key: k, value: v } => match (index(k), int(v)) {
-                    (Some(i), Some(v)) => StartEffect::Set(i, v),
-                    (Some(_) | None, Some(_) | None) => {
+                InitAction::WriteRegister { key, value } => match int(value) {
+                    Some(v) => StartEffect::Set(key.key(), v),
+                    None => {
                         return Err(DeclineReason::UnsupportedEffect {
                             op: None,
                             why: "an Init that sets a register to no integer, which the run \
@@ -80,13 +94,10 @@ pub(in crate::pipeline) fn runtime_plan(
                         });
                     }
                 },
-                InitAction::Print { label, value } => StartEffect::Print(vec![
-                    to_tlc_string(&Reader, label),
-                    to_tlc_string(&Reader, value),
-                ]),
-                InitAction::PrintT { value } => {
-                    StartEffect::Print(vec![to_tlc_string(&Reader, value)])
+                InitAction::Print { label, value } => {
+                    StartEffect::Print(vec![printed(label), printed(value)])
                 }
+                InitAction::PrintT { value } => StartEffect::Print(vec![printed(value)]),
             },
         ));
     }
@@ -130,8 +141,40 @@ pub(in crate::pipeline) fn runtime_plan(
             // the specializer declines an Init that reads a register when the run replays it
             init_reads: false,
             through,
+            checks: checks_with_effects(program),
+            revisits: revisits(program, input),
         },
     }))
+}
+
+/// What decides the states TLC expands again, where Next or a constraint shows it
+fn revisits(program: &CoreProgram, input: &CompilerInput<'_>) -> Option<Revisits> {
+    if !program.next.iter().any(|s| action_needs_runtime(&s.body)) {
+        return None;
+    }
+    let schedule = temporal_plan(input)?.schedule;
+    let tableaux: Vec<Tableau> = (schedule.solutions)
+        .iter()
+        .filter(|s| !s.particles.is_empty())
+        .map(|s| Tableau {
+            init: s.init_particles,
+            safety: s.safety,
+            particles: s
+                .particles
+                .iter()
+                .map(|p| Particle {
+                    literals: p.literals.clone(),
+                    blocked: p.blocked,
+                    next: p.next.clone(),
+                    accepting: p.accepting,
+                })
+                .collect(),
+        })
+        .collect();
+    (!tableaux.is_empty()).then(|| Revisits {
+        counters: schedule.counters.clone(),
+        tableaux,
+    })
 }
 
 /// `rt_start`: Init's effects in Init's order, each numbered by its place there
@@ -149,6 +192,7 @@ pub(in crate::pipeline) fn rt_start(
                     vec![
                         on(),
                         StagedVal::u64(at.number()),
+                        StagedVal::u64(0),
                         StagedVal::i64(*i),
                         StagedVal::i64(*v),
                     ],
@@ -156,7 +200,10 @@ pub(in crate::pipeline) fn rt_start(
                 StartEffect::Print(parts) => {
                     let tok = b.let_val(
                         "tok",
-                        StagedVal::host(HostFn::PrBegin, vec![on(), StagedVal::u64(at.number())])?,
+                        StagedVal::host(
+                            HostFn::PrBegin,
+                            vec![on(), StagedVal::u64(at.number()), StagedVal::u64(0)],
+                        )?,
                     )?;
                     for (k, part) in parts.iter().enumerate() {
                         if k > 0 {

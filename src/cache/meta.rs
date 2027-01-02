@@ -6,12 +6,24 @@ use super::{
     key::Key,
     lease::SharedLayout,
 };
+use crate::dispatch::CPU_REQUEST;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+<<<<<<< HEAD
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     types::GenerationLimit,
 };
+||||||| 3e86a7b80
+use warpspec_abi::wire::claim::UnkeyedInit;
+use warpspec_gen::pipeline::{
+    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    types::GenerationLimit,
+};
+=======
+use warpspec_abi::wire::claim::UnkeyedInit;
+use warpspec_gen::pipeline::{CompileOptions, CompiledPackage, types::GenerationLimit};
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_lir::{
     cpu::lower_cpu_module,
     ir::{InitStop, Intern},
@@ -19,11 +31,6 @@ use warpspec_lir::{
 };
 use warpspec_trace::Layout;
 use warpspec_value::canon::MadeStrings;
-
-/// The one request a code image is kept for: a CPU verdict that grants no effect
-pub(super) fn cached_request() -> CompileRequest {
-    CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied))
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "MadeStrings")]
@@ -53,7 +60,7 @@ impl JitMeta {
     /// The metadata of `package` compiled to the encoded `image`, none when a warm check could
     /// not use it
     pub(super) fn of(package: &CompiledPackage, image: &[u8]) -> Option<Self> {
-        if package.request() != cached_request() {
+        if package.request() != CPU_REQUEST {
             return None;
         }
         let m = package.lir()?;

@@ -70,9 +70,9 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, LazyState, Name
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
-use crate::load::FrozenProgram;
+use crate::load::{FrozenProgram, Program};
 use crate::par::{decode_value, encode_value};
-use crate::reach::{Reached, searched_exprs};
+use crate::reach::{CheckUses, Reached, Reader, searched_exprs};
 use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
@@ -85,7 +85,7 @@ pub enum CompileDecline {
     InternOrder,
     /// A cfg value or register holds a lazy function or filter that lives in one machine's arena,
     /// or a search worker would read a definition that does
-    OpaqueValue,
+    OpaqueValue(OpaqueHolder),
     /// A register holds an unbuilt union a constant definition shares, whose sharing a copy
     /// would lose
     SharedUnionInRegister,
@@ -110,6 +110,69 @@ pub enum CompileDecline {
     Permutation(Decline),
 }
 
+/// What startup keeps a lazy function or filter in
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpaqueHolder {
+    /// A constant the cfg gives a value
+    Constant(String),
+    Definition {
+        name: String,
+        /// The first code that reads the definition's value whole, rather than applying the
+        /// function to keys. None where every use applies it, so the function is inside the
+        /// value or its domain
+        reader: Option<WholeReader>,
+    },
+    Register(StartupRegister),
+}
+
+/// The code that reads a definition's value whole, which makes a function it holds one that
+/// other code can see
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WholeReader {
+    /// TLC itself, for a finalizer or a constant the cfg replaces
+    Tlc,
+    /// Init, Next or a check the cfg names
+    Check,
+    Definition(String),
+}
+
+impl OpaqueHolder {
+    fn definition(prog: &Program, op: usize) -> Self {
+        // a recursive function's helper goes by the name of the function the spec wrote
+        let name = |id: OpId| {
+            let written = prog.hir.ops[id].rec_dom_owner.unwrap_or(id);
+            prog.hir.ops[written].name.clone()
+        };
+        Self::Definition {
+            name: name(OpId::from_index(op)),
+            reader: prog.cache_plan[op].whole_reader.map(|reader| match reader {
+                Reader::Tlc => WholeReader::Tlc,
+                Reader::Check => WholeReader::Check,
+                Reader::Definition(id) => WholeReader::Definition(name(id)),
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for OpaqueHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, reader) = match self {
+            Self::Constant(name) => return write!(f, "the constant {name}"),
+            Self::Register(StartupRegister::Index(i)) => return write!(f, "TLC register {i}"),
+            Self::Register(StartupRegister::Named(name)) => {
+                return write!(f, "TLC register {name:?}");
+            }
+            Self::Definition { name, reader } => (name, reader),
+        };
+        match reader {
+            None => f.write_str(name),
+            Some(WholeReader::Tlc) => write!(f, "{name}, whose value the cfg takes whole"),
+            Some(WholeReader::Check) => write!(f, "{name}, which a check reads whole"),
+            Some(WholeReader::Definition(by)) => write!(f, "{name}, which {by} reads whole"),
+        }
+    }
+}
+
 impl std::fmt::Display for CompileDecline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -117,8 +180,11 @@ impl std::fmt::Display for CompileDecline {
                 "startup interned strings in an order the interpreter cannot carry to another \
                  machine"
             }
-            Self::OpaqueValue => {
-                "startup kept a lazy function or filter, which lives in one machine"
+            Self::OpaqueValue(holder) => {
+                return write!(
+                    f,
+                    "startup kept a lazy function or filter, which lives in one machine, in {holder}"
+                );
             }
             Self::SharedUnionInRegister => {
                 "a register holds a union a constant definition shares, which lives in one \
@@ -248,8 +314,11 @@ pub(crate) enum Holding<'a> {
     Reached(&'a Reached),
     /// Those the check and its finalizers can use, every one where that is unknown, for a
     /// compiler. It compiles a closure's definition, or declines it, where the check uses it
-    Compiled(Option<&'a Reached>),
+    Compiled(Option<&'a CheckUses>),
 }
+
+/// A value no store can copy, which a reader of the store uses
+struct Opaque;
 
 /// What a store does with values startup kept
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,8 +331,9 @@ enum Custody {
     /// lambda stays one, as a graph alone loses the distinction between its stored keys and the
     /// domain in the compiler's definition
     Opaque,
-    /// Cannot be made ([`CompileDecline::OpaqueValue`]): a machine reads the values, and one is
-    /// a closure of this one
+    /// Leaves the definition to each use, which evaluates it as TLC tests the filter it keeps
+    Retested,
+    /// Cannot be made ([`Opaque`]): a machine reads the values, and one is a closure of this one
     Declined,
 }
 
@@ -283,12 +353,22 @@ impl Holding<'_> {
         match self {
             Self::Reached(reached) if !reached.holds(op) => match Custody::read(values) {
                 Custody::Copied => Custody::Copied,
-                Custody::Withheld | Custody::Opaque | Custody::Declined => Custody::Withheld,
+                Custody::Withheld | Custody::Opaque | Custody::Retested | Custody::Declined => {
+                    Custody::Withheld
+                }
             },
-            Self::Compiled(Some(reached)) if !reached.holds(op) => Custody::Withheld,
+            Self::Compiled(Some(uses)) if !uses.reached.holds(op) => Custody::Withheld,
+            Self::Compiled(Some(uses)) if uses.retested.holds(op) => match Custody::read(values) {
+                Custody::Copied => Custody::Copied,
+                Custody::Withheld | Custody::Opaque | Custody::Retested | Custody::Declined => {
+                    Custody::Retested
+                }
+            },
             Self::Compiled(_) => match Custody::read(values) {
                 Custody::Copied => Custody::Copied,
-                Custody::Withheld | Custody::Opaque | Custody::Declined => Custody::Opaque,
+                Custody::Withheld | Custody::Opaque | Custody::Retested | Custody::Declined => {
+                    Custody::Opaque
+                }
             },
             Self::Reached(_) => Custody::read(values),
         }
@@ -302,7 +382,7 @@ impl Holding<'_> {
         values: impl FnOnce(&T) -> &[Value],
         copy: impl FnOnce(&T) -> U,
         opaque: impl FnOnce(&T) -> U,
-    ) -> Result<Fold<U>, CompileDecline> {
+    ) -> Result<Fold<U>, Opaque> {
         Ok(match kept {
             Fold::Pending => Fold::Pending,
             Fold::Unfolded => Fold::Unfolded,
@@ -311,7 +391,8 @@ impl Holding<'_> {
                 Custody::Copied => Fold::Folded(copy(kept)),
                 Custody::Withheld => Fold::Withheld,
                 Custody::Opaque => Fold::Folded(opaque(kept)),
-                Custody::Declined => return Err(CompileDecline::OpaqueValue),
+                Custody::Retested => Fold::Unfolded,
+                Custody::Declined => return Err(Opaque),
             },
         })
     }
@@ -353,20 +434,28 @@ impl FrozenSemanticStore {
         // every reader of the store may read a cfg value or a register
         let transferable = |v: &Value| match Custody::read([v]) {
             Custody::Copied => Ok(()),
-            Custody::Withheld | Custody::Opaque | Custody::Declined => {
-                Err(CompileDecline::OpaqueValue)
+            Custody::Withheld | Custody::Opaque | Custody::Retested | Custody::Declined => {
+                Err(Opaque)
             }
         };
         let cfg = prog
             .consts
             .iter()
-            .map(|v| transferable(v).map(|()| encode(&mut buf, v)))
+            .zip(&prog.hir.consts)
+            .map(|(v, name)| match transferable(v) {
+                Ok(()) => Ok(encode(&mut buf, v)),
+                Err(Opaque) => Err(CompileDecline::OpaqueValue(OpaqueHolder::Constant(
+                    name.clone(),
+                ))),
+            })
             .collect::<Result<_, _>>()?;
         let mut shared_cups = Vec::new();
         let mut memos = Vec::with_capacity(prog.caches.len());
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
+            let declined =
+                |Opaque| CompileDecline::OpaqueValue(OpaqueHolder::definition(prog, idx));
             let memo = op.memo.borrow();
             let copy = |v: &Value| {
                 let hits = shared_in(v);
@@ -379,14 +468,16 @@ impl FrozenSemanticStore {
                 Encoded::Copy(encode(&mut buf, v))
             };
             let lazy = |v: &Value| Encoded::Lazy(m.lazy_state(v));
-            memos.push(holding.store(idx, &memo, std::slice::from_ref, copy, lazy)?);
+            let memo = holding.store(idx, &memo, std::slice::from_ref, copy, lazy);
+            memos.push(memo.map_err(declined)?);
             roots.push(match &*op.root.borrow() {
                 RootEntry::Withheld => FrozenRoot::Withheld,
                 RootEntry::Definition => FrozenRoot::Definition,
                 RootEntry::Function => FrozenRoot::Function,
                 RootEntry::Value(v) => match holding.custody(idx, std::slice::from_ref(v)) {
                     Custody::Withheld | Custody::Opaque => FrozenRoot::Withheld,
-                    Custody::Declined => return Err(CompileDecline::OpaqueValue),
+                    Custody::Retested => FrozenRoot::Definition,
+                    Custody::Declined => return Err(declined(Opaque)),
                     Custody::Copied => {
                         let range = encode(&mut buf, v);
                         match memos.last() {
@@ -427,7 +518,8 @@ impl FrozenSemanticStore {
             };
             let lazy =
                 |sets: &Vec<Value>| (sets.iter().map(|v| Encoded::Lazy(m.lazy_state(v)))).collect();
-            rec_doms.push(holding.store(idx, &rec_dom, Vec::as_slice, copy, lazy)?);
+            let rec_dom = holding.store(idx, &rec_dom, Vec::as_slice, copy, lazy);
+            rec_doms.push(rec_dom.map_err(declined)?);
         }
         let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -446,7 +538,9 @@ impl FrozenSemanticStore {
             if !shared_in(v).is_empty() {
                 return Err(CompileDecline::SharedUnionInRegister);
             }
-            transferable(v)?;
+            if let Err(Opaque) = transferable(v) {
+                return Err(CompileDecline::OpaqueValue(OpaqueHolder::Register(k)));
+            }
             registers.push((k, encode(&mut buf, v)));
         }
         match holding {
@@ -749,8 +843,8 @@ impl StartupSnapshot {
         if reaches_detached_eval(m) {
             return Err(CompileDecline::DetachedEval);
         }
-        let reached = Reached::by_check(m);
-        let holding = Holding::Compiled(reached.as_ref());
+        let uses = CheckUses::of(m);
+        let holding = Holding::Compiled(uses.as_ref());
         let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let symmetry = freeze_symmetry(started.perms.group(), store.names())?;
@@ -775,10 +869,7 @@ impl StartupSnapshot {
                 },
                 integers: prog.integers,
                 after_assigned: prog.after_assigned,
-                workers: prog.tlc_workers,
-                fp: prog.fp,
-                seed: prog.seed,
-                check_deadlock: prog.check_deadlock,
+                run: m.run_settings(),
                 max_set_size: prog.max_set_size,
             },
             output,
@@ -879,7 +970,7 @@ unsafe impl StartupSource for StartupSnapshot {
 mod tests {
     use std::sync::Arc;
 
-    use super::{FrozenSemanticStore, Holding};
+    use super::{CompileDecline, FrozenSemanticStore, Holding, OpaqueHolder, WholeReader};
     use crate::error::{Fault, R};
     use crate::eval::{Ctx, Machine, RootEntry, St, stack_for};
     use crate::load::{LoadMode, Options, Program, load};
@@ -1009,5 +1100,84 @@ mod tests {
         assert_eq!(held(&t, "Reads"), (None, "definition".into(), false));
         assert!(matches!(read_at_3(&t, "Reads"), Err(Fault::Internal(_))));
         assert_eq!(read_at_3(&m, "Reads").expect("the coordinator reads"), "4");
+    }
+
+    /// Why no store can be made for the workers of the search
+    fn worker_decline(name: &str, body: &str, cfg: &str) -> Option<CompileDecline> {
+        let text = format!("---- MODULE M ----\n{body}\n====\n");
+        let prog = program(name, &[("M.tla", &text), ("M.cfg", cfg)], &Options::default());
+        let m = machine(&prog);
+        run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
+        FrozenSemanticStore::freeze(&m, Holding::Reached(&Reached::by_search(&m))).err()
+    }
+
+    fn held_by_g(reader: &str) -> Option<CompileDecline> {
+        Some(CompileDecline::OpaqueValue(OpaqueHolder::Definition {
+            name: "G".into(),
+            reader: Some(WholeReader::Definition(reader.into())),
+        }))
+    }
+
+    /// A store for workers names the function it cannot hold and what reads it whole
+    #[test]
+    fn a_declined_store_names_the_shared_function() {
+        let body = r"EXTENDS Naturals
+VARIABLE n
+D == {0, 1} \X {0, 1} \X {0, 1}
+G == [k \in D |-> k[1] + 1]
+H == IF n = 0 THEN G ELSE [k \in D |-> n]
+Init == n = 0
+Next == n' = (n + 1) % 2
+Applied == G[n % 2, 1, 1] = n + 1
+Shared == H[0, 0, 0] = 1";
+        for (name, checks, declined) in [
+            ("unread", "", None),
+            ("invariant", "INVARIANT Shared\n", held_by_g("H")),
+            ("constraint", "CONSTRAINT Shared\n", held_by_g("H")),
+            ("action", "ACTION_CONSTRAINT Shared\n", held_by_g("H")),
+            ("property", "PROPERTY Shared\n", held_by_g("H")),
+        ] {
+            let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied\n{checks}");
+            assert_eq!(worker_decline(name, body, &cfg), declined, "{name}");
+        }
+    }
+
+    /// Startup computes only definitions without parameters at constant level, so any other
+    /// counts as a reader of a function just where something that runs uses it
+    #[test]
+    fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
+        for (name, by, reader, shared) in [
+            ("none", None, "", "G[0, 0, 0] = 1 + 0 * n"),
+            (
+                "parameters",
+                Some("K"),
+                "K(y) == [G EXCEPT ![<<0, 0, 0>>] = y]",
+                "K(1)[0, 0, 0] = 1 + 0 * n",
+            ),
+            (
+                "recursive",
+                Some("R"),
+                "RECURSIVE R(_)\nR(y) == IF y = 0 THEN G ELSE R(y - 1)",
+                "R(1)[0, 0, 0] = 1 + 0 * n",
+            ),
+            (
+                "function",
+                Some("F"),
+                "F[y \\in 0..n] == IF y = 0 THEN G ELSE F[y - 1]",
+                "F[0][0, 0, 0] = 1 + 0 * n",
+            ),
+        ] {
+            let body = format!(
+                "EXTENDS Naturals\nVARIABLE n\nD == {{0, 1}} \\X {{0, 1}} \\X {{0, 1}}\n\
+                 G == [k \\in D |-> k[1] + 1]\n{reader}\nInit == n = 0\n\
+                 Next == n' = (n + 1) % 2\nApplied == G[n % 2, 1, 1] = n + 1\nShared == {shared}"
+            );
+            let declined = |tag: &str, more: &str| {
+                let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied {more}\n");
+                worker_decline(&format!("runs_{name}_{tag}"), &body, &cfg)
+            };
+            assert_eq!(declined("unread", ""), None, "{name}");
+            assert_eq!(declined("read", "Shared"), by.and_then(held_by_g), "{name}");
+        }
     }
 }

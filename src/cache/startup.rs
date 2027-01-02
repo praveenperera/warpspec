@@ -8,11 +8,10 @@ use super::{
     key::{self, Key},
     lease::{Published, SharedLayout},
     lookup::{WarmLookup, load_warm_jit},
-    meta::cached_request,
     model::WarmJit,
     policy, resolve,
 };
-use crate::{install::Pinned, request::Cache};
+use crate::{dispatch::CPU_REQUEST, install::Pinned, request::Cache};
 use color_eyre::eyre::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,8 +42,17 @@ pub(crate) struct WarmStartupMeta {
     pub(crate) bounded_by_slots: bool,
     pub(crate) deadlock: bool,
     pub(crate) liveness: bool,
-    pub(crate) walk_actions: Option<u32>,
+    pub(crate) walk: Option<WarmWalk>,
     pub(crate) init_generated: u64,
+}
+
+/// What only random walks report or request beyond the model
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct WarmWalk {
+    /// How many actions of Next a step draws from
+    pub(crate) actions: u32,
+    /// Temporal checks made on each completed behavior
+    pub(crate) temporal_checks: usize,
 }
 
 /// A validated pre-startup warm entry together with its loaded JIT image and metadata
@@ -164,7 +172,7 @@ pub(crate) fn load_warm_startup(
         id: StartupId::fresh(),
         name: warm.name.clone(),
     };
-    let WarmLookup::Hit(jit) = load_warm_jit(&layout, &code_key, startup, cached_request(), flags)
+    let WarmLookup::Hit(jit) = load_warm_jit(&layout, &code_key, startup, CPU_REQUEST, flags)
     else {
         return None;
     };

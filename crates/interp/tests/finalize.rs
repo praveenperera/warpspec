@@ -211,7 +211,7 @@ fn a_lassos_last_state_steps_back_to_the_cycles_first() {
     .expect("a report");
     assert!(matches!(
         &r.report.verdict,
-        Verdict::LivenessViolated { property, lasso } if property == "Live" && lasso.stem == 0 && lasso.cycle == 2
+        Verdict::LivenessViolated { properties, lasso } if properties == "Live" && lasso.stem == 0 && lasso.cycle == 2
     ));
     assert_eq!(
         rows(&r),
@@ -1653,7 +1653,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
             }
             let report = r.unwrap().report;
             assert!(
-                matches!(report.verdict,Verdict::LivenessViolated{property,lasso} if property=="Live" && lasso.cycle==2 && lasso.stem==0 && lasso.json["back_to"]["state"]==1)
+                matches!(report.verdict,Verdict::LivenessViolated{properties,lasso} if properties=="Live" && lasso.cycle==2 && lasso.stem==0 && lasso.json["back_to"]["state"]==1)
             );
             assert_eq!((report.stats.generated, report.stats.distinct), (3, 2));
         }
@@ -1797,7 +1797,7 @@ Show == [n |-> x]"#,
             if change == "valid" {
                 let r = r.unwrap();
                 assert!(
-                    matches!(r.report.verdict,Verdict::LivenessViolated{ref property,ref lasso} if property=="Live" && lasso.stem==0 && lasso.cycle==1)
+                    matches!(r.report.verdict,Verdict::LivenessViolated{ref properties,ref lasso} if properties=="Live" && lasso.stem==0 && lasso.cycle==1)
                 );
                 assert_eq!(rows(&r), ["n = 0"]);
             } else {
@@ -2010,13 +2010,13 @@ Show == [n |-> x]"#,
                     let occurrence = history.rows[0].emissions.remove(0).occurrence;
                     let failure = ExpansionFault::SuccessorUnassigned {
                         occurrence,
-                        state: PartialState {
+                        state: Some(PartialState {
                             words: if valid {
                                 vec![Some(1), None]
                             } else {
                                 vec![None, Some(1)]
                             },
-                        },
+                        }),
                     };
                     SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
                         history,

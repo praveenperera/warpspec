@@ -59,7 +59,7 @@ impl<'a> Spec<'a> {
         method: FoldMethod,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         site: ExprId,
     ) -> R<Evaluated> {
         let id = Some(site);
@@ -178,7 +178,7 @@ impl<'a> Spec<'a> {
             && (matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
                 || matches!(&shape, Sort::Record(_) if sorts::has_dynamic(&sorts::apply(&shape)))
                 || matches!(&shape, Sort::Tuple(parts) if parts.windows(2).any(|p| p[0] != p[1]))
-                || self.facts.effects.at(body.id()).any())
+                || self.effects_under(body, 1, &step.outer).any())
         {
             let mut keys = self.set_members(d, id)?.to_vec();
             if method.reverse() {
@@ -337,7 +337,7 @@ impl<'a> Spec<'a> {
     fn fold_call(
         &mut self,
         step: &FoldBody<'a>,
-        st: &St,
+        st: &St<'a>,
         acc: Evaluated,
         item: CoreVal,
     ) -> R<Evaluated> {

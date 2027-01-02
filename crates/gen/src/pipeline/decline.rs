@@ -23,8 +23,6 @@ pub enum DeclineRule {
     UnsupportedSyntax,
     /// An action-level operator appears in an unsupported entry position such as Init
     UnsupportedActionEntry,
-    /// Action composition is combined with action constraints or `[][A]_v` properties
-    ActionCompositionWithOuterChecks,
     /// A temporal property reached compilation without a startup liveness plan
     MissingLivenessPlan,
     /// A SYMMETRY group is invalid or its permutation image table exceeds the compiled limit
@@ -81,7 +79,6 @@ impl DeclineRule {
         Self::DeferredCapture,
         Self::UnsupportedSyntax,
         Self::UnsupportedActionEntry,
-        Self::ActionCompositionWithOuterChecks,
         Self::MissingLivenessPlan,
         Self::SymmetryUnsupported,
         Self::SymmetryTypedModelIntern,
@@ -115,7 +112,6 @@ impl DeclineRule {
             Self::DeferredCapture => "deferred-capture",
             Self::UnsupportedSyntax => "unsupported-syntax",
             Self::UnsupportedActionEntry => "unsupported-action-entry",
-            Self::ActionCompositionWithOuterChecks => "action-composition-with-outer-checks",
             Self::MissingLivenessPlan => "missing-liveness-plan",
             Self::SymmetryUnsupported => "symmetry-unsupported",
             Self::SymmetryTypedModelIntern => "symmetry-typed-model-intern",
@@ -150,9 +146,6 @@ impl DeclineRule {
             Self::DeferredCapture => "a captured binding is deferred",
             Self::UnsupportedSyntax => "a TLA+ construct not lowered by the compiled pipeline",
             Self::UnsupportedActionEntry => "an unsupported action entry",
-            Self::ActionCompositionWithOuterChecks => {
-                "action composition with checks on the outer step"
-            }
             Self::MissingLivenessPlan => "a temporal property without a startup liveness plan",
             Self::SymmetryUnsupported => "an unsupported SYMMETRY group or image table",
             Self::SymmetryTypedModelIntern => "SYMMETRY over typed or non-model values",

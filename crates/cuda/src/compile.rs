@@ -400,7 +400,7 @@ mod tests {
         use warpspec_lir::ir::{Int, Pass, Ty};
 
         let mut m = warpspec_gen::fixtures::width(1).into_module();
-        let mut checks = ModuleBuilder::new();
+        let mut checks = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
         checks
             .func("invariants_hold", Ty::Int(Int::U32), false, |f| {
                 let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
@@ -457,7 +457,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(ir.meta.pruned_checks && ir.meta.pruned_lowered);
+        assert!(ir.meta.checks.pruned_codes().is_some());
         cuda_model("pruned", ir.clone())
     }
 
@@ -752,25 +752,16 @@ mod tests {
 
     #[test]
     fn agrees_and_nvrtc_preserve_refusal_kinds() {
-        use serde_json::json;
         use warpspec_lir::gpu::Kind;
-        use warpspec_lir::meta::{ModelMeta, Pruned};
+        use warpspec_lir::meta::ModelMeta;
+        use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks};
 
-        let base_meta = ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata");
-        let ir = warpspec_lir::ir::Meta {
-            words: 1,
-            ..warpspec_lir::ir::Meta::default()
-        };
+        let base_meta = ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None);
+        let ir = warpspec_gen::fixtures::width(1).meta.clone();
         assert!(agrees(&ir, &base_meta).is_ok());
 
         let mut skipped = base_meta.clone();
-        skipped.pruned = Pruned::Skipped;
+        skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
         let err = agrees(&ir, &skipped).expect_err("skipped pruned checks must be refused");
         assert_eq!(err.kind, Kind::PrunedChecks);
         assert_eq!(
@@ -784,7 +775,8 @@ mod tests {
         ));
 
         let mut dropped = base_meta;
-        dropped.dropped_checks = true;
+        dropped.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
         let err = agrees(&ir, &dropped).expect_err("dropped checks must be refused");
         assert_eq!(err.kind, Kind::UnsupportedConstruct);
         assert_eq!(

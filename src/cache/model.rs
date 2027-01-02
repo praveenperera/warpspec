@@ -7,8 +7,8 @@ use warpspec_cranelift::wscode::Artifact;
 use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
 use warpspec_interp::PackedModel;
 use warpspec_lir::{
-    ir::{InitReplay, InitStop, Intern, LayoutId},
-    meta::{Liveness, ModelMeta, Pruned},
+    ir::{FaultSite, InitStop, Intern, LayoutId, TrapPlaces},
+    meta::{Liveness, ModelMeta},
 };
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
@@ -25,7 +25,17 @@ pub(crate) struct CachedModel {
     pub(crate) layout: Layout,
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
+<<<<<<< HEAD
     pub(crate) init_replay: InitReplay,
+||||||| 3e86a7b80
+    pub(crate) init_replay: InitReplay,
+    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
+=======
+    /// Where each trap of the model can have stopped a run
+    pub(crate) trap_places: Vec<TrapPlaces>,
+    pub(crate) sites: Vec<FaultSite>,
+    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
     slot_famw: Option<u64>,
@@ -69,7 +79,16 @@ impl CachedModel {
             layout: meta.layout,
             intern: meta.intern,
             init_stop: meta.init_stop,
+<<<<<<< HEAD
             init_replay: artifact.model.meta().init_replay,
+||||||| 3e86a7b80
+            init_replay: artifact.model.meta().init_replay,
+            unkeyed_init: meta.unkeyed_init,
+=======
+            trap_places: artifact.model.meta().trap_places.clone(),
+            sites: artifact.model.meta().sites.clone(),
+            unkeyed_init: meta.unkeyed_init,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             checks_liveness: meta.checks_liveness,
             module_digest: meta.module_digest,
             slot_famw: meta.slot_famw,
@@ -124,23 +143,14 @@ fn is_consistent(meta: &JitMeta, startup: &StartupIdentity) -> bool {
         && (!meta.layout.uses_intern() || meta.intern.is_some())
         && model.inv_eval_error == warpspec_abi::INV_EVAL_ERROR
         && model.inv_overflow == warpspec_abi::INV_OVERFLOW
-        && !model.dropped_checks
-        && !matches!(model.pruned, Pruned::Skipped)
+        && model.checks.verdict().is_ok()
         && model.runtime.is_none()
 }
 
 /// Whether `meta` and the metadata `artifact` carries describe the same model
 fn is_same_model(meta: &JitMeta, artifact: &Artifact) -> bool {
     let (model, image) = (&meta.meta, artifact.model.meta());
-    let codes = model.pruned.codes();
-    let same_pruned_checks = image.pruned_checks == codes.is_some()
-        && codes.is_none_or(|codes| {
-            image.pruned_lowered
-                && image.init_pruned == codes.init
-                && image.pruned_property == codes.property
-                && image.pruned_truncated == codes.truncated
-        });
-    same_pruned_checks
+    image.checks == model.checks
         && image.words as usize == model.words
         && image.check_deadlock == model.check_deadlock
         && image.view == model.view

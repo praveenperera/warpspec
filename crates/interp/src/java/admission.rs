@@ -46,6 +46,9 @@ impl Machine<'_> {
                 Reach::Read | Reach::Registers | Reach::State | Reach::Random,
                 Effects::Deferred(Deferral::Recount),
             ) => {}
+            // a rehearsal runs on the registers of the row it repeats
+            (Reach::Registers, Effects::Rehearsed) => {}
+            (_, Effects::Rehearsed) => return refused(Deferral::Verification.site()),
             (_, Effects::Deferred(at)) => return refused(at.site()),
         }
         match reach {

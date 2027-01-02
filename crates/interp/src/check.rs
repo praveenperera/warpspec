@@ -40,7 +40,7 @@ pub use stop::{NumeralSite, SpecError, Stop};
 pub use verdict::{
     CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
     InvariantErrorAt, Lasso, NextCause, NonBooleanInit, PropertyKind, Pruner, Replay, StateCheck,
-    Verdict,
+    Verdict, ViolatedProperties,
 };
 pub use warpspec_sema::startup::UnderSymmetry;
 
@@ -55,12 +55,13 @@ pub(crate) use symmetry::{
 };
 pub(crate) use verdict::CheckRaised;
 pub(crate) use witness::claim::{
-    BoundEvidence, ClaimedOrbits, GraphEvidence, Lookups, MatchedClaim, SeenInput, WireReplay,
+    BoundEvidence, ClaimedOrbits, ClaimedRow, ClaimedRows, GraphEvidence, Lookups, MatchedClaim,
+    SearchedEffects, SeenInput, WireReplay,
 };
 pub use witness::claim::{DumpedSets, GraphWritten};
 pub(crate) use witness::cursor::Cursor;
-pub(crate) use witness::mismatch;
 pub(crate) use witness::words::{StateWords, replay_matches};
+pub(crate) use witness::{WitnessMismatch, mismatch};
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
 pub(crate) fn run<'p, F: FnMut(Progress)>(

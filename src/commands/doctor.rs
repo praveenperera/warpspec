@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 //! `warpspec doctor`: whether this machine can check specs, and what to fix when it cannot
 //!
 //! The search engines are built in, so only a cache that cannot be used and an invalid cache
@@ -17,6 +18,17 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
+||||||| 3e86a7b80
+use crate::{cache, runner::runtime::Tree};
+use color_eyre::eyre::{Result, ensure};
+use serde_json::json;
+use std::{path::PathBuf, process::Command};
+=======
+use crate::cache;
+use color_eyre::eyre::{Result, ensure};
+use serde_json::json;
+use std::path::PathBuf;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_cranelift::wscode::{Artifact, Compatibility};
 
 #[derive(clap::Args)]
@@ -28,6 +40,7 @@ pub(crate) struct Doctor {
     #[arg(long)]
     cache_dir: Option<PathBuf>,
 }
+<<<<<<< HEAD
 
 #[derive(Serialize)]
 struct Report {
@@ -113,9 +126,104 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) fn run(args: Doctor) -> ExitCode {
     let report = Report::new(args.cache_dir);
+||||||| 3e86a7b80
+fn version(tool: &str) -> Option<String> {
+    let output = Command::new(tool).arg("--version").output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+pub(crate) fn run(args: Doctor) -> Result<()> {
+    let root = cache::root(args.cache_dir)?;
+    cache::Limits::environment()?;
+    let mut corrupt = vec![];
+    let mut other_target = vec![];
+    for entry in cache::eviction::scan(&root)? {
+        if !entry.old
+            && let Some(key) = entry.key
+        {
+            match cache::read(&root, &key).and_then(|bytes| {
+                Artifact::inspect(&bytes, key.bytes()).map_err(|e| color_eyre::eyre::eyre!(e))
+            }) {
+                Ok(Compatibility::Native) => {}
+                Ok(Compatibility::OtherTarget) => other_target.push(entry.path),
+                Err(_) => corrupt.push(entry.path),
+            }
+        }
+    }
+    let cargo = version("cargo");
+    let rustc = version("rustc");
+    let jit = warpspec_cranelift::target_id();
+    let ok = jit.is_ok() && corrupt.is_empty();
+=======
+pub(crate) fn run(args: Doctor) -> Result<()> {
+    let root = cache::root(args.cache_dir)?;
+    cache::Limits::environment()?;
+    let mut corrupt = vec![];
+    let mut other_target = vec![];
+    for entry in cache::eviction::scan(&root)? {
+        if !entry.old
+            && let Some(key) = entry.key
+        {
+            match cache::read(&root, &key).and_then(|bytes| {
+                Artifact::inspect(&bytes, key.bytes()).map_err(|e| color_eyre::eyre::eyre!(e))
+            }) {
+                Ok(Compatibility::Native) => {}
+                Ok(Compatibility::OtherTarget) => other_target.push(entry.path),
+                Err(_) => corrupt.push(entry.path),
+            }
+        }
+    }
+    let jit = warpspec_cranelift::target_id();
+    let ok = jit.is_ok() && corrupt.is_empty();
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     if args.json {
+<<<<<<< HEAD
         if let Err(e) = print_json(&report) {
             return super::finish(Err(e));
+||||||| 3e86a7b80
+        println!(
+            "{}",
+            json!({
+                "ok":ok,
+                "jit":{"available":jit.is_ok(),"error":jit.err().map(|e|e.to_string())},
+                "runtime":{"hash":Tree::hash(),"available":Tree::embedded()},
+                "rust":{"cargo":cargo,"rustc":rustc,"optional":true,"available":cargo.is_some() && rustc.is_some() && Tree::embedded()},
+                "cache":{"cache_dir":root,"corrupt":corrupt,"other_target":other_target}
+            })
+        );
+    } else {
+        println!("CPU JIT: {}", jit.unwrap_or_else(|e| e.to_string()));
+        println!("Optional --cpu-backend rustc:");
+        println!(
+            "Runtime: {}",
+            if Tree::embedded() {
+                Tree::hash()
+            } else {
+                "not embedded"
+            }
+        );
+        println!("Cargo: {}", cargo.as_deref().unwrap_or("not found"));
+        println!("Rust: {}", rustc.as_deref().unwrap_or("not found"));
+        println!("Cache: {}", root.display());
+        for path in other_target {
+            println!("Skipped other target: {}", path.display());
+=======
+        println!(
+            "{}",
+            json!({
+                "ok":ok,
+                "jit":{"available":jit.is_ok(),"error":jit.err().map(|e|e.to_string())},
+                "cache":{"cache_dir":root,"corrupt":corrupt,"other_target":other_target}
+            })
+        );
+    } else {
+        println!("CPU JIT: {}", jit.unwrap_or_else(|e| e.to_string()));
+        println!("Cache: {}", root.display());
+        for path in other_target {
+            println!("Skipped other target: {}", path.display());
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     } else {
         report.print();

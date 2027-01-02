@@ -351,6 +351,7 @@ fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
         (out, v)
     };
     for flags in [&[][..], &["--no-auto-widen"]] {
+<<<<<<< HEAD
         // without the flag a forced compiled check can search again with more room
         let fixed: &[_] = if flags.is_empty() {
             &[]
@@ -358,6 +359,11 @@ fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
             &["jit", "rustc"]
         };
         for backend in crate::harness::active_backends(fixed) {
+||||||| 3e86a7b80
+        for backend in ["jit", "rustc"] {
+=======
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             let (out, v) = check("OpenIntLimit", backend, "off", flags);
             assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
             assert_eq!(v["result"], "stopped", "{backend}: {v}");

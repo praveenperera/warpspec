@@ -69,6 +69,9 @@ impl<'a, 'v> Forms<'a, 'v> {
         if let Some((body, inner)) = self.follow(e, frames) {
             return self.through_alias(e, body, frames, |s| s.settled(body, &inner, next));
         }
+        if self.asked == Asked::EnumMembers && !chosen(e) {
+            return self.settled_parts(e, frames, next);
+        }
         let of = |x: &'a Expr| self.settled(x, frames, next);
         let all = |xs: &'a [Expr]| xs.iter().all(&of);
         let tuples = self.asked == Asked::Tuples;
@@ -77,8 +80,16 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.receiver(e, frames, next);
         }
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
+<<<<<<< HEAD
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = matches!(self.asked, Asked::NonInterval | Asked::Alike);
+||||||| 3e86a7b80
+        let enum_sets = self.asked == Asked::EnumSets;
+        let non_interval = self.asked == Asked::NonInterval;
+=======
+        let enum_sets = matches!(self.asked, Asked::EnumSets | Asked::EnumMembers);
+        let non_interval = self.asked == Asked::NonInterval;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::EvalError(_)
@@ -124,9 +135,17 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
                     Asked::Tuples => false,
                     Asked::Listed | Asked::Records => props.listed,
+<<<<<<< HEAD
                     Asked::EnumSets => props.enum_sets,
                     // startup captures no function TLC keeps unbuilt
                     Asked::NonInterval | Asked::Alike => props.non_interval,
+||||||| 3e86a7b80
+                    Asked::EnumSets => props.enum_sets,
+                    Asked::NonInterval => props.non_interval,
+=======
+                    Asked::EnumSets | Asked::EnumMembers => props.enum_sets,
+                    Asked::NonInterval => props.non_interval,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 },
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
                 Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
@@ -197,7 +216,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 | Asked::WholeKey
                 | Asked::Listed
                 | Asked::Records
-                | Asked::EnumSets => false,
+                | Asked::EnumSets
+                | Asked::EnumMembers => false,
             },
             ExprKind::Choose(b, _) => self.settled_parts(&b.set, frames, next),
             ExprKind::SetFilter(b, _) => {
@@ -230,7 +250,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                             .all(|b| self.settled_as(Asked::Unique, &b.set, frames, next)),
                     },
                     Asked::EmptyReduced => false,
-                    Asked::Computed | Asked::EnumSets => true,
+                    Asked::Computed | Asked::EnumSets | Asked::EnumMembers => true,
                     // eager construction uses the actual domain members. A later
                     // application can instead give the body an equal argument
                     Asked::Graph | Asked::WholeKey | Asked::Built => {
@@ -348,16 +368,28 @@ impl<'a, 'v> Forms<'a, 'v> {
                     | Asked::Built
                     | Asked::Listed
                     | Asked::EnumSets
+<<<<<<< HEAD
                     | Asked::NonInterval
                     | Asked::Alike => self.settled_parts(&args[0], frames, next),
+||||||| 3e86a7b80
+                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
+=======
+                    | Asked::EnumMembers
+                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 },
                 // the definition's own body gives a bag operation's result
                 B::BagMethod(_) if built => all(&args[..args.len() - 1]),
                 B::BagMethod(_) => args.last().is_some_and(of),
-                B::Nat | B::IntSet | B::Strings | B::Real | B::ToString | B::JavaTime if built => {
-                    true
-                }
+                B::ToString => true,
+                B::Nat | B::IntSet | B::Strings | B::Real | B::JavaTime if built => true,
                 B::Permutations | B::TlcEval if built => all(args),
+                // it lists any set TLC can enumerate, an interval too
+                B::TlcEval if enum_sets || non_interval => args.iter().all(|x| {
+                    of(x)
+                        || self.class(e, frames, next) == SetClass::Enumerated
+                            && self.settled_parts(x, frames, next)
+                }),
                 B::Print if built => args.last().is_some_and(of),
                 B::RandomElement if built => self.settled_parts(&args[0], frames, next),
                 // UNION keeps the repeats of every set it lists, not of one
@@ -413,6 +445,15 @@ impl<'a> Forms<'a, '_> {
         if let Some((body, inner)) = self.follow(e, frames) {
             return self.through_alias(e, body, frames, |s| s.settled_parts(body, &inner, next));
         }
+        match self.asked {
+            Asked::EnumMembers => {
+                return self.query_as(Asked::EnumSets, |s| s.settled_parts(e, frames, next));
+            }
+            Asked::EnumSets if chosen(e) => {
+                return self.settled_as(Asked::EnumMembers, e, frames, next);
+            }
+            _ => {}
+        }
         let of = |x: &'a Expr| self.settled_parts(x, frames, next);
         if matches!(self.asked, Asked::Graph | Asked::WholeKey)
             && !matches!(
@@ -456,7 +497,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::EmptyReduced => false,
                     // each function in it is built on the distinct members of the domain
                     Asked::Unique | Asked::FewRepeats => of(d),
-                    Asked::Computed | Asked::EnumSets => true,
+                    Asked::Computed | Asked::EnumSets | Asked::EnumMembers => true,
                     Asked::Keyed | Asked::Built => of(d),
                     Asked::Graph | Asked::WholeKey => return true,
                     Asked::Tuples => self.no_sequence(d),
@@ -494,4 +535,18 @@ impl<'a> Forms<'a, '_> {
             _ => self.settled(e, frames, next),
         }
     }
+}
+
+/// Whether `e` gives a value made elsewhere, by a name or from one of its branches
+fn chosen(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Var(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::Prime(_)
+            | ExprKind::Local(_)
+            | ExprKind::If(..)
+            | ExprKind::Case(..)
+    )
 }

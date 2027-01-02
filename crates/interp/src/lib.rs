@@ -85,7 +85,7 @@ pub use check::{
     Limits, MemoryLimit, NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER,
     PossibleRegisters, PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner,
     RecoveredTrace, Replay, Report, SpecError, StateCheck, Stats, Stop, Trace, UnderSymmetry,
-    Unshown, Verdict,
+    Unshown, Verdict, ViolatedProperties,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -95,6 +95,7 @@ pub use diag::{
     TraceDump, TraceFormat,
 };
 pub use diagnostic::{DiagnosticStack, EvaluationDiagnostic};
+pub use error::RecoveryGap;
 pub use eval::Draws;
 pub use finalize::{
     AliasedTrace, DisplayKind, DisplayRow, Finalized, FinalizerDef, FoldEvidence,
@@ -114,10 +115,11 @@ pub use run::{
     RunRegisters, RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport,
     UnusedProof, VerifiedSearchExit, startup, startup_walk,
 };
-pub use simulate::{SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
+pub use simulate::{Resume, SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
 pub use snapshot::{
     CanonStartup, CheckerOptions, CompileDecline, CompileRequest, CompileTarget, CompilerInput,
-    EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
+    EffectGrant, OpaqueHolder, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
+    WholeReader,
 };
 use warpspec_sema::hir::IdSpace;
 pub use warpspec_sema::plan::{ConfigError, ConfigFault, Uncounted};

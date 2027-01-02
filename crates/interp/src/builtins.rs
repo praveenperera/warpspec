@@ -230,13 +230,17 @@ impl<'p> Machine<'p> {
         let (replay, at) = match (bi.facts().replay(), self.effects()) {
             (_, Effects::Run | Effects::Deferred(Deferral::Recount))
             | (Replay::Direct | Replay::Native, _)
-            | (
-                Replay::ReadRegister,
-                Effects::Deferred(Deferral::FixedRegisters | Deferral::Reading),
-            ) => return Ok(()),
+            | (Replay::ReadRegister, Effects::Deferred(Deferral::Reading))
+            | (Replay::ReadRegister | Replay::WriteRegister, Effects::Rehearsed) => return Ok(()),
+            (Replay::Effect, Effects::Rehearsed)
+                if matches!(bi, BuiltinId::Print | BuiltinId::PrintT) =>
+            {
+                return Ok(());
+            }
+            (replay, Effects::Rehearsed) => (replay, Deferral::Verification),
             (replay, Effects::Deferred(at)) => (replay, at),
         };
-        if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
+        if at == Deferral::Verification {
             if replay == Replay::ReadRegister {
                 self.tlc_get_key(args, env, cx)?;
             } else {
@@ -282,19 +286,22 @@ mod tests {
             Default::default(),
             stack_for(None),
         );
-        for at in [Deferral::Verification, Deferral::FixedRegisters] {
-            let _deferred = m.defer_as(at);
-            for (builtin, args) in [
-                (BuiltinId::PrintT, args.as_slice()),
-                (BuiltinId::Print, nested.as_slice()),
-            ] {
-                assert!(matches!(
-                    m.builtin((&call, builtin), args, &None, &Ctx::CONSTANT),
-                    Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
-                ));
-            }
-            assert_eq!(m.output.prints.len(), 0);
+        let _deferred = m.defer_as(Deferral::Verification);
+        for (builtin, args) in [
+            (BuiltinId::PrintT, args.as_slice()),
+            (BuiltinId::Print, nested.as_slice()),
+        ] {
+            assert!(matches!(
+                m.builtin((&call, builtin), args, &None, &Ctx::CONSTANT),
+                Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
+            ));
         }
+        m.set_effects(Effects::Rehearsed);
+        assert!(matches!(
+            m.builtin((&call, BuiltinId::Print), &nested, &None, &Ctx::CONSTANT),
+            Ok(Value::Int(2))
+        ));
+        assert_eq!(m.output.prints.len(), 0);
     }
 
     #[test]

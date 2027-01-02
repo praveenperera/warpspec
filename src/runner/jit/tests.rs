@@ -1,6 +1,7 @@
 use super::*;
 use warpspec_cranelift::Arena;
 use warpspec_intern::{Handle, Unanswered, gm};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::ir::Intern;
 use warpspec_lir::verify;
 use warpspec_trace::layout::{Lay, Map, Pos, Ty, Var};
@@ -215,6 +216,7 @@ fn run_spec_with_storage(
                     claim.clone(),
                     CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                     CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                    Default::default(),
                 )
                 .and_then(|bound| ready.accept_claim(bound))
                 .and_then(|(searched, verified)| searched.finish(verified))
@@ -459,8 +461,8 @@ Spec == Init /\\ [][Next]_x
     assert!(
         matches!(
             &report.verdict,
-            Verdict::LivenessViolated { property, lasso }
-                if property == "Live" && lasso.cycle > 0
+            Verdict::LivenessViolated { properties, lasso }
+                if properties == "Live" && lasso.cycle > 0
         ),
         "unexpected liveness verdict: {:?}",
         report.verdict
@@ -582,6 +584,8 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
                 requested: NonZeroU64::new(16).unwrap(),
                 selected_walk: None,
                 actions: 1,
+                refuse_draws: false,
+                keep_behaviors: false,
             });
             let run = JitRun::new(&package, &request).unwrap();
             assert!(run.model.traced.get().is_none());
@@ -633,7 +637,7 @@ fn lazy_traced_compile_error_never_panics_or_passes_silently() {
 
     // build a verified module with entry points but no slot functions, so
     // `TracedModel::compile_with` returns `Err` when triggered lazily
-    let mut builder = ModuleBuilder::new();
+    let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     builder.set_init(1, vec![0], 1);
     let word = IrTy::Int(Int::U64);
     let count_ty = IrTy::Int(Int::U32);

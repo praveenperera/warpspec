@@ -14,7 +14,10 @@
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{check, stop_totals, write_spec};
+
+/// How a compiled search stops where a step reaches `TLCSet("exit", b)`
+const REACHED_EXIT: Decline = Decline::Runner("unsupported construct in compiled model");
 
 /// The cases both forced compiled backends must answer, so a new refusal cannot hide behind
 /// [`compiled_stop`]. A backend that learns another case only adds to this list
@@ -83,15 +86,15 @@ fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
     assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }
 
-/// TLC's exit on the spec at `tla`, where `WARPSPEC_LIVE_TLC` asks for the pinned jar
+/// Checks that TLC exits with `code` on the spec at `tla`
 fn tlc_exits(tla: &std::path::Path, code: i32) {
-    if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
+    let Some(jar) = crate::support::live_tlc::jar() else {
         return;
-    }
+    };
     let out = std::process::Command::new("java")
         .current_dir(tla.parent().expect("a directory"))
         .arg("-cp")
-        .arg(crate::harness::repo().join("tools/tla2tools.jar"))
+        .arg(jar)
         .args(["tlc2.TLC", "-workers", "1", "-cleanup", "-noGenerateSpecTE"])
         .arg(tla.file_stem().expect("a module name"))
         .output()
@@ -1406,14 +1409,8 @@ Prune == x # 0
             write,
         ),
         ("Init", "Exit", "", Exit, exit_register),
-        ("Init", "Guarded", "", Assert, exit_register),
-        (
-            "Init",
-            "Skip",
-            "INVARIANT Unreached",
-            Complete,
-            exit_register,
-        ),
+        ("Init", "Guarded", "", Assert, Some(REACHED_EXIT)),
+        ("Init", "Skip", "INVARIANT Unreached", Complete, None),
     ] {
         let cfg = format!("INIT {init}\nNEXT {next}\n{rest}\n");
         let (spec, conf) = write_spec(dir.path(), "Effects", tla, &cfg);
@@ -1565,13 +1562,8 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
             let at = format!("{invs} {extra:?} on {backend}: {v}");
             assert_eq!(std::fs::read(&csv).unwrap(), b"1\n", "{at}");
             std::fs::remove_file(&csv).unwrap();
-            if forces_compiled(backend) {
-                assert_declined(
-                    &at,
-                    out.status.code(),
-                    &v,
-                    Decline::Generation("continued checks with properties or runtime effects"),
-                );
+            if forces_compiled(backend) && invs != "NoQuit Late" {
+                assert_declined(&at, out.status.code(), &v, REACHED_EXIT);
                 for field in [
                     "compiled_bfs",
                     "invariants_before_stop",
@@ -1687,26 +1679,21 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
         ("NextShared", "", Error("assert", [4, 1], &[0, 1, 2])),
     ] {
         let (p, c) = model(next, inv);
-        // only the interpreter performs TLCSet("exit"), so a forced compiled backend refuses
-        // the check before its search
-        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-            let (code, v) = check(&p, &c, backend, &opts);
-            assert_eq!(code, Some(1), "{next} {inv} {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{next} {inv} {backend}: {v}");
-            assert_eq!(
-                v["error"]["message"],
-                "continued checks with properties or runtime effects require the interpreter",
-                "{next} {inv} {backend}: {v}"
-            );
-            assert!(v["compiled_bfs"].is_null(), "{next} {inv} {backend}: {v}");
-        }
-        for trace in [true, false] {
+        for (backend, trace) in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"])
+            .into_iter()
+            .flat_map(|b| [(b, true), (b, false)])
+        {
             let mut args = opts.to_vec();
             if !trace {
                 args.push("--no-trace".into());
             }
-            let (code, v) = check(&p, &c, AUTO_COLD, &args);
-            let at = format!("{next} {inv} {trace}: {v}");
+            let (code, v) = check(&p, &c, backend, &args);
+            let at = format!("{next} {inv} {backend} {trace}: {v}");
+            // a compiled search that reaches the exit request first stops without an answer
+            if forces_compiled(backend) && matches!(answer, Exit(..)) {
+                assert_declined(&at, code, &v, REACHED_EXIT);
+                continue;
+            }
             let (totals, generated, distinct, queue) = match answer {
                 Exit(generated, distinct) => {
                     assert_eq!(code, Some(0), "{at}");
@@ -1735,7 +1722,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
                     for k in ["stats", "postcondition"] {
                         assert!(v[k].is_null(), "{k}: {at}");
                     }
-                    (&v["stopped_bfs"], total, total, queue)
+                    (stop_totals(&v), total, total, queue)
                 }
             };
             assert_eq!(totals["depth"], distinct, "{at}");
@@ -1849,13 +1836,8 @@ Start == x # 0 \/ TLCSet("exit", TRUE)
             let extra = if compiled { &spilled[..] } else { &opts[..] };
             let (code, v) = check(&p, &c, backend, extra);
             let at = format!("{next} {inv} {backend}");
-            if compiled && (next != "Next" || inv != "Late") {
-                assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Decline::Generation("continued checks with properties or runtime effects"),
-                );
+            if compiled && inv != "Late" {
+                assert_declined(&at, code, &v, REACHED_EXIT);
                 for field in [
                     "runner",
                     "violations",

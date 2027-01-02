@@ -12,14 +12,17 @@ use warpspec_abi::wire::claim::{
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, UnkeyedInit, WalkEnd, WalkInit,
 };
 
+use warpspec_abi::wire::envelope::WalkFound;
+
 use super::evidence::{damaged, full, stopped};
 use super::lineage::Lineage;
 use super::orbits::OrbitSteps;
 use super::roots::Occurrences;
 use super::row::{Rows, initial_property, numbered, raised_atom, violations};
 use super::visited::{Admitted, Visited};
-use super::{Discoveries, InitEvidence, is_walk};
+use super::{Discoveries, InitEvidence};
 use crate::check_order::Item;
+use crate::check_order::walk::hand_over_init;
 use crate::generated::{Fp128, InitStop, Spec, claim_refusal as refusal};
 use crate::init_order::{ClaimRoot, claim_progress, claim_roots};
 use crate::liveness::claim::{Recorder, initial_atom};
@@ -68,7 +71,10 @@ pub(super) fn admit<P: Spec>(
     let meta = P::meta();
     let mode = rows.mode;
     let batch = mode.init_batch() == InitBatch::Whole;
-    let walk = is_walk(request);
+    let walk = match &request.search {
+        Search::Simulate(w) | Search::Generate(w) => Some(w),
+        Search::Bfs | Search::Dfid { .. } | Search::Continue => None,
+    };
     let allow_omitted = evidence == InitEvidence::AllowOmittedPruned && P::unkeyed_init().is_empty();
     let exits = |exit: Result<SearchExit>| exit.map(Some);
     let init_failure = |checked: Occurrences, earlier: Vec<Event>, failure: InitFault| -> Result<SearchExit> {
@@ -97,7 +103,7 @@ pub(super) fn admit<P: Spec>(
         let ordinal = u64::from(at);
         // histories require every root, but a walk names the failing state by its
         // original place in the batch, including any passing pruned states before it
-        if !walk {
+        if walk.is_none() {
             let listed = roots.len();
             if ordinal < listed {
                 return Ok(Some(damaged("duplicate or out-of-order Init occurrence")));
@@ -115,6 +121,9 @@ pub(super) fn admit<P: Spec>(
         }
         let (state, init_index, fate) = match item {
             ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Some(index), Fate::Kept),
+            ClaimRoot::Listed(Item::Pruned(_)) if let Some(w) = walk => {
+                return Ok(Some(hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walks)));
+            }
             ClaimRoot::Listed(Item::Pruned(_)) => return Ok(Some(refusal(
                 "missing pruned Init state",
                 claim_progress::<P>(mode, roots.len(), seen.states.len()),
@@ -155,7 +164,13 @@ pub(super) fn admit<P: Spec>(
                 }))));
             }
         };
+<<<<<<< HEAD
         if !walk && fate == Fate::Kept {
+||||||| 3e86a7b80
+        let pending = if !walk && fate == Fate::Kept {
+=======
+        let pending = if walk.is_none() && fate == Fate::Kept {
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             table.start_row(seen.states.len());
             let admitted = match seen.admit(table, mode, state) {
                 Ok(admitted) => admitted,
@@ -204,7 +219,7 @@ pub(super) fn admit<P: Spec>(
         let checks = match violations::<P>(mode, true, &state) {
             Ok(checks) => checks,
             Err(stop) => {
-                let progress = if walk {
+                let progress = if walk.is_some() {
                     Progress::Unavailable
                 } else {
                     claim_progress::<P>(mode, ordinal + 1, seen.states.len())
@@ -224,8 +239,8 @@ pub(super) fn admit<P: Spec>(
                     return Ok(Some(refusal("missing initial invariant evidence", claim_progress::<P>(mode, ordinal + 1, seen.states.len()))));
                 }
                 // a walk's replay reads only a false invariant
-                Search::Generate(_) | Search::Simulate(_) if predicate == (Predicate::Unclassified {}) => {
-                    return Ok(Some(refusal("missing initial invariant evidence", Progress::Unavailable)));
+                Search::Generate(ref w) | Search::Simulate(ref w) if predicate == (Predicate::Unclassified {}) => {
+                    return Ok(Some(hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walks)));
                 }
                 Search::Continue if predicate == (Predicate::Violated {}) => {
                     rows.events.push(Event::Initial { ordinal, failure });
@@ -251,6 +266,10 @@ pub(super) fn admit<P: Spec>(
                 }
             }
         }
+        // a walk checks them on the kept states once every initial state passed its invariants
+        if walk.is_some() {
+            continue;
+        }
         match initial_property::<P>(rows.properties, &state, fate, &mut rows.bits) {
             Ok(None) => {}
             Ok(Some(failure)) => return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Check(failure))),
@@ -267,7 +286,7 @@ pub(super) fn admit<P: Spec>(
         }
         return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Generation(fault)));
     }
-    if !walk && allow_omitted && meta.init_error.is_none() {
+    if walk.is_none() && allow_omitted && meta.init_error.is_none() {
         roots.omit_to(meta.init_generated);
     }
     Ok(None)

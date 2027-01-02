@@ -468,7 +468,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         let cur = *path.last().expect("a behavior starts with its initial state");
         ex.expand(&cur);
         // TLC's level of `cur`, which Init's states start at 1
-        crate::rt::set_thread_level(Some(path.len() as u64));
+        crate::rt::set_level(path.len() as u64);
         if writes {
             regs.push(crate::rt::snapshot());
         }
@@ -944,7 +944,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
     // the bound is read once, as every behavior's product is small and checked many times
-    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
+    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::standalone(None)?) } else { None };
     let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws, generate };
     let traced = !args.trace.no_trace;
     let start = Instant::now();
@@ -972,7 +972,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     };
 
     let mode = if generate { CheckMode::Generate } else { CheckMode::Simulate };
-    crate::rt::set_thread_level(Some(0));
+    crate::rt::set_level(0);
     let item_end = |item: crate::init_order::Item| match item {
         crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
@@ -1014,14 +1014,6 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
         bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
     }
-    // TLC checks every concrete initial state before LiveCheck.checkTrace uses
-    // symmetry fingerprints. Our behavior checker compares concrete states
-    if plan.live.is_some() && P::meta().symmetry {
-        return Err(Report::new(crate::HostStop::need_skip_liveness(
-            "simulation with temporal PROPERTIES and SYMMETRY is not supported: TLC fingerprints the trace under symmetry",
-        )));
-    }
-
     let walked = match sim.replay {
         Some(id) => replay::<P>(plan, id)?,
         None => run_walks::<P>(plan, threads),
@@ -1059,7 +1051,6 @@ fn ends_pruned_at<P: Spec>(mut path: trace::Path<P::St>, code: u32, ord: usize) 
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     // the saved expansion records this level, which a stale thread level would replace
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(path.states.len() as u64);
     crate::rt::expand_begin();
     P::traced_pruned(last, &mut |k, c, it| {

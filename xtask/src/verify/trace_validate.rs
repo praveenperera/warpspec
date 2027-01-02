@@ -559,6 +559,20 @@ pub fn tools_dir(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     Ok(own)
 }
 
+/// The program that checks on rustc beside the `warpspec` binary it is compared with: the two
+/// are built from one checkout into one directory
+pub fn reference_bin(warpspec: &Path) -> Result<PathBuf> {
+    let name = format!("warpspec-reference{}", std::env::consts::EXE_SUFFIX);
+    let bin = warpspec.with_file_name(name);
+    if !bin.is_file() {
+        bail!(
+            "{} is missing; build it beside warpspec with `cargo build --release -p warpspec -p warpspec-reference`",
+            bin.display()
+        );
+    }
+    Ok(bin)
+}
+
 /// The warpspec binary: `explicit`, else `$CARGO_TARGET_DIR/release/warpspec`, else
 /// `<root>/target/release/warpspec`
 pub fn warpspec_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {

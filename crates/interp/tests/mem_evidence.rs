@@ -135,7 +135,14 @@ fn confirm(
             );
             let seen = CompiledSeenStates::Unused(ready.prove_unused().expect("no seen reads"));
             let exit = match &model {
-                Some(model) => ready.bind_packed_claim(&bound, model, claim, registers, seen)?,
+                Some(model) => ready.bind_packed_claim(
+                    &bound,
+                    model,
+                    claim,
+                    registers,
+                    seen,
+                    Default::default(),
+                )?,
                 None => ready.bind_claim(&bound, claim, registers, seen)?,
             };
             let (searched, verified) = ready.accept_claim(exit)?;
@@ -538,7 +545,7 @@ fn stop_path_verifies_finite_temporal_and_lasso_exits() {
     let r = confirm(text, "PROPERTY Live", None, None, lasso_exit).expect("verified lasso");
     assert!(matches!(
         &r.report.verdict,
-        Verdict::LivenessViolated { property, .. } if property == "Live"
+        Verdict::LivenessViolated { properties, .. } if properties == "Live"
     ));
 
     // finite temporal exit backed by StopPath (nested temporal safety property violated at 0 -> 1)
@@ -662,7 +669,7 @@ fn a_claimed_walk_of_views_closes_only_where_a_later_turn_repeats() {
     let r = run("TRUE", "VIEW V", turns([0, 1])).expect("a cycle that repeats");
     assert!(matches!(
         &r.report.verdict,
-        Verdict::LivenessViolated { property, .. } if property == "Live"
+        Verdict::LivenessViolated { properties, .. } if properties == "Live"
     ));
     let refused = run("n < 200", "VIEW V", turns([0, 1])).map(|_| ());
     assert!(

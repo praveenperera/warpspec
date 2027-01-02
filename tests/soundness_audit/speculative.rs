@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{json, stdout, warpspec};
 use crate::support::{arg, write_spec};
 
@@ -102,8 +102,7 @@ fn command(dir: &Path, spec: &Path, route: Route, backend: &str, json_out: bool)
 
 /// Runs `spec` on every route, CPU backend and output mode from files the spec has not yet
 /// written, asserting `verdict` of each JSON report, and that each run printed `prints` once
-/// and appended one row. A compiled search asked for by name reads no level, so it declines a
-/// check TLC passes, once startup has printed and written
+/// and appended one row
 fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
     let dir = tempfile::tempdir().expect("temp dir");
     let (spec, _) = write_spec(dir.path(), name, spec_tla, CFG);
@@ -121,10 +120,9 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
                 let _ = std::fs::remove_file(&rows);
                 let _ = std::fs::remove_file(&out_json);
                 let out = check(dir.path(), &spec, route, backend, json_out);
-                let declines = code != 10 && forced(backend);
                 assert_eq!(
                     out.status.code(),
-                    Some(if declines { 1 } else { code }),
+                    Some(code),
                     "{at}: {}\n{}",
                     stdout(&out),
                     String::from_utf8_lossy(&out.stderr)
@@ -137,18 +135,7 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
                 if json_out {
                     let v = json(&out);
                     assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
-                    if declines {
-                        let why = crate::evaluation_order::Decline::Generation(
-                            r#"the named TLC register "level""#,
-                        );
-                        crate::evaluation_order::assert_declined_after(
-                            &at,
-                            out.status.code(),
-                            &v,
-                            why,
-                            prints,
-                        );
-                    } else if code == 0 {
+                    if code == 0 {
                         let answer = Answer::new(0, (1, 2, 1)).prints(prints);
                         answer.assert(&at, out.status.code(), &v);
                         assert_eq!(v["result"], "ok", "{at}: {v}");
@@ -157,7 +144,7 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
                     if code == 0 && backend == "interp" {
                         assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
                         assert!(v["gpu_ineligible"].is_null(), "{at}: {v}");
-                    } else if code == 0 && !declines && !matches!(route, Route::NoGpu) {
+                    } else if code == 0 && !matches!(route, Route::NoGpu) {
                         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{at}: {v}");
                     }
                 } else {

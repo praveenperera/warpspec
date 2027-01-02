@@ -4,9 +4,17 @@
 //! a verdict, totals or an answer's trace
 use super::render::{Unread, text::heading};
 use super::transcript::StopTranscript;
+<<<<<<< HEAD
 use super::{Declined, Hint, Output, Stage, TraceDisplay, Unanswered};
 use crate::dispatch::{DeviceWork, Path};
 use crate::runner::rustc::NoCargo;
+||||||| 3e86a7b80
+use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use crate::runner::rustc::NoCargo;
+=======
+use super::{Declined, EncodingCause, Output, Stage, TraceDisplay, Unanswered};
+use crate::trap::LocatedTrap;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use std::process::ExitCode;
 use warpspec_abi::{
     stop::StopKind,
@@ -31,6 +39,8 @@ pub(crate) enum StopCause<'a> {
     NoEngine,
     /// SANY rejects the module TLC generates for the `_POSSIBLE` predicates
     GeneratedModule,
+    /// TLC's recovery of the counterexample may show something else
+    Recovery(warpspec_interp::RecoveryGap),
     /// This INVARIANT is a temporal formula
     InvariantLevel(&'a str),
     /// No behavior can violate the PROPERTYs
@@ -44,7 +54,7 @@ pub(crate) enum StopCause<'a> {
         warned: &'a [String],
     },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
-    RunnerEncoding(Option<warpspec_abi::TrapReason>),
+    RunnerEncoding(&'a EncodingCause),
     /// One of the `_POSSIBLE` predicates and POSTCONDITIONs stopped the check
     Checks(FinalChecks<'a>),
     /// How far a compiled search came and the path it reached
@@ -150,6 +160,7 @@ pub(super) fn fault(
     publish(output, tag, &error, None, startup, StopCause::Other)
 }
 
+<<<<<<< HEAD
 /// A rustc runner that cannot be compiled for want of cargo
 pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
     let tag = StopTag::Kind(StopKind::Build);
@@ -164,6 +175,23 @@ pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
     )
 }
 
+||||||| 3e86a7b80
+/// A rustc runner that cannot be compiled for want of cargo
+pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
+    let tag = StopTag::Kind(StopKind::Build);
+    let hint = Some(NoCargo::HINT);
+    publish(
+        output,
+        tag,
+        &NoCargo.to_string(),
+        hint,
+        startup,
+        StopCause::Other,
+    )
+}
+
+=======
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 /// The message of a check the interpreter cannot take over for `reason`, once the compiled
 /// pipeline stopped for `why`
 fn uncompiled(reason: &str, why: &str) -> String {
@@ -187,7 +215,7 @@ pub(super) fn runner_encoding(
     output: &Output,
     startup: &[Vec<String>],
     message: &str,
-    reason: Option<warpspec_abi::TrapReason>,
+    cause: &EncodingCause,
 ) -> ExitCode {
     let tag = StopTag::Kind(StopKind::EncodingOverflow);
     publish(
@@ -196,7 +224,7 @@ pub(super) fn runner_encoding(
         message,
         None,
         startup,
-        StopCause::RunnerEncoding(reason),
+        StopCause::RunnerEncoding(cause),
     )
 }
 
@@ -270,9 +298,17 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             hint = why;
             (tag, StopCause::Other)
         }
+<<<<<<< HEAD
         Stop::UncountedPossible(by) => {
             hint = Some(Hint::UncountedPossible(*by).to_string());
             (unsupported(output).0, StopCause::Other)
+||||||| 3e86a7b80
+=======
+        Stop::Recovery { gap, .. } => {
+            let (tag, why) = unsupported(output);
+            hint = why;
+            (tag, StopCause::Recovery(*gap))
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
         Stop::MaybeEval(_) => (
             StopTag::Reason(StopDisposition::Unsettled),
@@ -313,7 +349,7 @@ pub(crate) struct Overflow {
 pub(super) enum OverflowCause {
     Invariant {
         name: String,
-        reason: Option<warpspec_abi::TrapReason>,
+        trap: Option<LocatedTrap>,
         stats: Box<warpspec_interp::Stats>,
     },
     Fork,
@@ -368,7 +404,7 @@ pub(crate) enum OverflowEnd<'a> {
 pub(crate) fn overflow(
     package: &warpspec_gen::pipeline::CompiledPackage,
     which: &warpspec_abi::wire::claim::Check,
-    reason: Option<warpspec_abi::TrapReason>,
+    trap: Option<LocatedTrap>,
     path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
@@ -414,21 +450,26 @@ pub(crate) fn overflow(
     Ok(super::Completion::Overflow(Overflow {
         cause: OverflowCause::Invariant {
             name,
-            reason,
+            trap,
             stats: Box::new(stats),
         },
         path: rendered,
     }))
 }
 
+/// Says that the invariant `name` left the compiled encoding at `trap`, where the run gave one
+pub(crate) fn invariant_overflow(name: &str, trap: Option<&LocatedTrap>) -> String {
+    match trap {
+        Some(trap) => format!("Encoding overflow evaluating invariant {name} ({trap})"),
+        None => format!("Encoding overflow evaluating invariant {name}"),
+    }
+}
+
 impl Overflow {
     pub(super) fn publish(&self, output: &Output, startup: &[Vec<String>]) -> ExitCode {
         let message = match &self.cause {
             OverflowCause::Fork => "Successor multiplicity exceeds the compiled encoding".into(),
-            OverflowCause::Invariant { name, reason, .. } => match reason {
-                Some(trap) => format!("Encoding overflow evaluating invariant {name} ({trap})"),
-                None => format!("Encoding overflow evaluating invariant {name}"),
-            },
+            OverflowCause::Invariant { name, trap, .. } => invariant_overflow(name, trap.as_ref()),
         };
         let tag = StopTag::Kind(StopKind::EncodingOverflow);
         let cause = StopCause::Overflow(self);
@@ -457,16 +498,29 @@ mod tests {
                 Ok(Completion::RunnerFault("failed runner".into())),
                 Ok(Completion::RunnerEncoding {
                     message: "a value left the JIT runner's encoding (capacity)".into(),
-                    reason: Some(warpspec_abi::TrapReason::Capacity),
+                    cause: EncodingCause::Trap(warpspec_abi::TrapReason::Capacity),
                 }),
                 Ok(Completion::RunnerEncoding {
                     message: "a value left the JIT runner's encoding".into(),
-                    reason: None,
+                    cause: EncodingCause::Unnamed,
+                }),
+                Ok(Completion::RunnerEncoding {
+                    message: "a value left the JIT runner's encoding: a sequence in q".into(),
+                    cause: EncodingCause::Misfit(warpspec_lir::ir::Misfit {
+                        kind: warpspec_lir::ir::MisfitKind::SeqLen,
+                        at: "q".into(),
+                        detail: "at most 92 elements".into(),
+                        stored: Some(0),
+                    }),
                 }),
                 Ok(Completion::Overflow(Overflow {
                     cause: OverflowCause::Invariant {
                         name: "Inv".into(),
-                        reason: Some(warpspec_abi::TrapReason::Capacity),
+                        trap: Some(LocatedTrap::of(
+                            &[],
+                            warpspec_abi::TrapReason::Capacity,
+                            None,
+                        )),
                         stats: Default::default(),
                     },
                     path: warpspec_trace::Rendered {
@@ -507,7 +561,15 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
+<<<<<<< HEAD
         assert_eq!(errors.len(), 5, "{json}");
+||||||| 3e86a7b80
+        assert_eq!(errors.len(), 6, "{json}");
+        assert_eq!(errors[3]["cause"]["kind"], "limit");
+        assert_eq!(errors[3]["cause"]["at"], "capacity");
+=======
+        assert_eq!(errors.len(), 6, "{json}");
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert_eq!(errors[2]["cause"]["kind"], "limit");
         assert_eq!(errors[2]["cause"]["at"], "capacity");
         assert_eq!(
@@ -515,9 +577,24 @@ mod tests {
             warpspec_abi::TrapReason::Capacity.description()
         );
         assert!(errors[3]["cause"].is_null());
+<<<<<<< HEAD
         assert_eq!(errors[4]["invariant"], "Inv");
         assert_eq!(errors[4]["cause"]["kind"], "limit");
         assert_eq!(errors[4]["cause"]["at"], "capacity");
+||||||| 3e86a7b80
+        assert!(errors[4]["cause"].is_null());
+        assert_eq!(errors[5]["invariant"], "Inv");
+        assert_eq!(errors[5]["cause"]["kind"], "limit");
+        assert_eq!(errors[5]["cause"]["at"], "capacity");
+=======
+        assert_eq!(
+            errors[4]["cause"],
+            json!({"kind":"seq_len","at":"q","detail":"at most 92 elements"})
+        );
+        assert_eq!(errors[5]["invariant"], "Inv");
+        assert_eq!(errors[5]["cause"]["kind"], "limit");
+        assert_eq!(errors[5]["cause"]["at"], "capacity");
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert_eq!(
             errors[4]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
@@ -555,7 +632,7 @@ mod tests {
             let run = Ok(Completion::Overflow(Overflow {
                 cause: OverflowCause::Invariant {
                     name: "Inv".into(),
-                    reason: None,
+                    trap: None,
                     stats: Default::default(),
                 },
                 path: warpspec_trace::Rendered {

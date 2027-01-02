@@ -36,8 +36,9 @@ use warpspec_host::model_abi::{
     ABI_VERSION, EmitBuild, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Extras, Fairness,
     KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions, LivenessCheck,
     LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable,
-    PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
-    StrRef, SuccessorChunk, TableauNode, U32Slice, ValueVisitor, WriteBytes,
+    PRUNED_TRUNCATED, ParticleAbi, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW,
+    SUCC_PRUNED, StrRef, SuccessorChunk, TableauAbi, TableauNode, U32Slice, ValueVisitor,
+    WriteBytes,
 };
 use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_lir::cpu::{CpuLowered, RuntimeHooks, lower_cpu_module};
@@ -907,8 +908,8 @@ impl Tables {
                 reason: format!("a {m}-word state layout for {}-word states", meta.words),
             }));
         }
-        let pruned = match &meta.pruned {
-            warpspec_lir::meta::Pruned::Checked(codes) => {
+        let pruned = match meta.checks.verdict() {
+            Ok(warpspec_lir::PrunedChecks::Lowered(codes)) => {
                 let init_codes = h.u32s(&codes.init);
                 h.one(ModelPruned {
                     init_codes,
@@ -917,18 +918,46 @@ impl Tables {
                     decode_init_var: Some(decode_init_pruned_var),
                 })
             }
-            warpspec_lir::meta::Pruned::None => std::ptr::null(),
-            // the lowering refuses it, as a verdict search over it would pass a pruned violation
-            warpspec_lir::meta::Pruned::Skipped => {
+            Ok(warpspec_lir::PrunedChecks::NotNeeded) => std::ptr::null(),
+            // a verdict image holds every check, so its metadata names none missing
+            Err(_) => {
                 return Err(JitError::Lowering(Blocker::construct(
                     "Cranelift",
-                    "the module skips the checks TLC makes on pruned states",
+                    "the module left out a check TLC makes",
                 )));
             }
         };
         let runtime = match &meta.runtime {
             Some(rt) => {
                 let recovery_through = h.u32s(rt.recovery.as_ref().map_or(&[], |r| &r.through));
+                let revisits = rt.recovery.as_ref().and_then(|r| r.revisits.as_ref());
+                let checks = (rt.recovery.as_ref()).map_or_else(Default::default, |r| r.checks);
+                let tableaux: Vec<TableauAbi> = revisits
+                    .map_or(&[][..], |r| &r.tableaux)
+                    .iter()
+                    .map(|t| {
+                        let particles: Vec<ParticleAbi> = t
+                            .particles
+                            .iter()
+                            .map(|p| ParticleAbi {
+                                literals: h.u32s(&p.literals),
+                                next: h.u32s(&p.next),
+                                blocked: p.blocked,
+                                accepting: p.accepting,
+                            })
+                            .collect();
+                        let (particles, n_particles) = h.slice(particles);
+                        TableauAbi {
+                            particles,
+                            n_particles,
+                            init: t.init,
+                            safety: t.safety,
+                        }
+                    })
+                    .collect();
+                let (revisits_tableaux, n_revisits_tableaux) = h.slice(tableaux);
+                let (revisits_counters, n_revisits_counters) =
+                    h.slice(revisits.map_or_else(Vec::new, |r| r.counters.clone()));
                 h.one(ModelRuntime {
                     install: Some(rt_install),
                     start: Some(rt_start),
@@ -938,6 +967,12 @@ impl Tables {
                     seeds: rt.recovery.as_ref().map_or(0, |r| r.seeds),
                     init_reads: rt.recovery.as_ref().is_some_and(|r| r.init_reads),
                     recovery_through,
+                    constraint_effects: checks.constraints,
+                    invariant_effects: checks.invariants,
+                    revisits_counters,
+                    n_revisits_counters,
+                    revisits_tableaux,
+                    n_revisits_tableaux,
                 })
             }
             None => std::ptr::null(),

@@ -233,6 +233,7 @@ impl<'a> Scan<'a, '_> {
                 Asked::FewRepeats,
                 Asked::EmptyReduced,
                 Asked::EnumSets,
+                Asked::EnumMembers,
                 Asked::NonInterval,
                 Asked::Alike,
                 Asked::Listed,
@@ -311,6 +312,7 @@ impl<'a> Scan<'a, '_> {
             Asked::Listed => &mut all.listed,
             Asked::Records => &mut all.records,
             Asked::EnumSets => &mut all.enum_sets,
+            Asked::EnumMembers => &mut all.enum_members,
             Asked::NonInterval => &mut all.non_interval,
             Asked::Alike => &mut all.alike,
         };

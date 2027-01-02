@@ -11,6 +11,7 @@
 # case = "RuntimePrint"
 # modes = ["jit"]  # none for an option list
 # reason = "why losing this answer is accepted for now"
+<<<<<<< HEAD
 #
 # A change of what gpu.json says of a case needs the new file's digest:
 #
@@ -42,3 +43,11 @@ reason = "Only a comment of the spec changed. TLC and v0.4.0 were asked again an
 case = "MapTupleModelTuple"
 row_sha256 = "5925b61c45028cf0e2ed6e588d1c12fb392b3737d8c1986f0548c765f56f15f0"
 reason = "Only a comment of the spec changed. TLC and v0.4.0 were asked again and gave the same answers"
+||||||| 3e86a7b80
+=======
+
+[[change]]
+case = "EncodingOverflow"
+row_sha256 = "3b42bd43fea0016d34ed022424c2d175aa561790f2393e87297979e790f2d697"
+reason = "only the comment in EncodingOverflow.tla changed: a search now gives x the six bits its guard proves, where the comment said five. TLC and v0.4.0 ran again on the new file and answered as before in every mode"
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f

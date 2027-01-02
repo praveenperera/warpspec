@@ -2,23 +2,43 @@
 use super::{
     Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals,
 };
+<<<<<<< HEAD
 use crate::report::answer::{Answer, CheckTrace, Publication, Resolved, has_counterexample};
+||||||| 3e86a7b80
+use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
+use crate::dispatch::Path;
+use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
+=======
+use crate::dispatch::Path;
+use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use crate::report::continued;
 use crate::report::ran::Ran;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
+<<<<<<< HEAD
 use crate::report::transcript::{
     Behavior, Failure, Item, Message, StopTranscript, TraceRow, diffed_failure,
 };
 use crate::report::{Output, Paused, TraceDisplay};
 use std::{num::NonZeroU32, process::ExitCode};
+||||||| 3e86a7b80
+use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
+use crate::report::{Output, TraceDisplay};
+use std::process::ExitCode;
+=======
+use crate::report::transcript::{Behavior, Failure, Item, Message, StopTranscript, TraceRow};
+use crate::report::{Output, TraceDisplay};
+use std::process::ExitCode;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_abi::check_order::ContinueExitPolicy;
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{
     ContinueFailure, ContinueKind, PostconditionHeld, PostconditionOutcome, Pruner, Simulation,
     Stats, Verdict,
 };
 
-pub(in crate::report) struct Text<'o>(pub(in crate::report) &'o Output);
+pub(in super::super) struct Text<'o>(pub(in super::super) &'o Output);
 
 impl Render for Text<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {
@@ -48,6 +68,7 @@ impl Render for Text<'_> {
         ExitCode::from(resolved.code)
     }
 
+<<<<<<< HEAD
     fn paused(&self, paused: &Paused, startup: &[Vec<String>]) -> ExitCode {
         heading(self.0, None);
         startup.iter().for_each(|p| print(p));
@@ -62,6 +83,12 @@ impl Render for Text<'_> {
             "{generated} states generated, {distinct} distinct states found so far, to depth {depth}."
         );
         println!("Resume with: --recover {}", paused.saved.dir.as_str());
+||||||| 3e86a7b80
+=======
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        prints.iter().for_each(|p| print(p));
+        println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         ExitCode::from(PAUSED)
     }
 
@@ -83,6 +110,7 @@ impl Render for Text<'_> {
             }
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::Recovery(_)
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
@@ -145,6 +173,13 @@ fn traced_answer(finished: &Finished<'_>) {
     let a = resolved.answer;
     alias_notices(a);
     let plain = tlc::PLAIN;
+    // the check names actions without their place in the spec
+    let unplaced = |row: &TraceRow<'_>| {
+        plain.row(&TraceRow {
+            source: None,
+            ..row.clone()
+        });
+    };
     // a simulation's error names no initial state, so the state is listed after it
     let mut unnamed = false;
     for item in finished.transcript.items() {
@@ -168,11 +203,11 @@ fn traced_answer(finished: &Finished<'_>) {
             }
             Item::Behavior(behavior) => plain.behavior(*behavior),
             Item::Row(row) if row.in_header && !unnamed => {}
-            Item::Row(row) => plain.row(&TraceRow {
-                // the check names actions without their place in the spec
-                source: None,
-                ..row.clone()
-            }),
+            Item::Row(row) => unplaced(row),
+            Item::Unprinted(rows) => {
+                plain.behavior(Behavior::Prefix);
+                rows.iter().for_each(unplaced);
+            }
             Item::Ending(ending) => plain.ending(ending),
             Item::Check(check) => plain.check(check),
             Item::Summary(stats) => println!("{}", totals(stats)),
@@ -254,6 +289,7 @@ impl Text<'_> {
             | Item::Deepening(_)
             | Item::Behavior(_)
             | Item::Row(_)
+            | Item::Unprinted(_)
             | Item::Ending(_)
             | Item::Coverage(_)
             | Item::Message(
@@ -332,6 +368,58 @@ impl Text<'_> {
         if self.0.quiet {
             return;
         }
+<<<<<<< HEAD
+||||||| 3e86a7b80
+        if let Some(r) = &self.0.request {
+            let file = |s: &str| {
+                std::path::Path::new(s)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            println!(
+                "simulating {} with {} on {}",
+                file(&r.spec),
+                file(&r.cfg),
+                match self.0.path.as_ref().map(|started| &started.path) {
+                    Some(Path::Device(_, name)) => name.as_str(),
+                    Some(
+                        Path::Compiled(_)
+                        | Path::Interpreter
+                        | Path::Fallback(_)
+                        | Path::InitialStates(_),
+                    )
+                    | None => "the CPU",
+                }
+            );
+        }
+=======
+        if let Some(r) = &self.0.request {
+            let file = |s: &str| {
+                std::path::Path::new(s)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            println!(
+                "simulating {} with {} on {}",
+                file(&r.spec),
+                file(&r.cfg),
+                match self.0.path.as_ref().map(|started| &started.path) {
+                    Some(Path::Device(_, name)) => name.as_str(),
+                    Some(
+                        Path::Compiled
+                        | Path::Interpreter
+                        | Path::Fallback(_)
+                        | Path::InitialStates(_),
+                    )
+                    | None => "the CPU",
+                }
+            );
+        }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         if code == 0 {
             println!(
                 "Simulation completed. No error has been found in {} behaviors of up to {} steps.",

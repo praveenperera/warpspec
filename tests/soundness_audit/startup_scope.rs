@@ -7,9 +7,8 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced, transcript};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, transcript};
 use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::startup_checks::assert_unsupported;
 use crate::support::{
     BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
     check_every_run, tlc, write_spec,
@@ -317,8 +316,7 @@ Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
 }
 
 /// An inline write runs after the checker starts. A numeric write fails to fold, so
-/// TLC retries its whole definition at each use, including preceding named writes. A compiled
-/// search declines an invariant that makes one
+/// TLC retries its whole definition at each use, including preceding named writes
 #[test]
 fn a_register_write_at_use_reaches_the_checker() {
     for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -337,13 +335,6 @@ Inv == Write
 ASSUME TLCGetOrDefault(1, 0) = 0";
         let violating = r"Write == TLCSet(1, 3)
 Inv == Write /\ FALSE";
-        if forced(backend) {
-            for body in [body, violating] {
-                let v = register_case(backend, body, INV_CFG, 1);
-                Decline::RegisterOutsideWalk.assert(&format!("{backend}: {body}"), Some(1), &v);
-            }
-            continue;
-        }
         let v = register_case(backend, body, INV_CFG, 0);
         Answer::new(0, (1, 2, 1)).assert(backend, Some(0), &v);
 
@@ -751,10 +742,6 @@ fn closed_node_memoization_preserves_assume_tlcset_and_print() {
             "--json",
         ]);
         let (code, v) = (out.status.code(), json(&out));
-        if forced(b) {
-            Decline::Effects.assert_after(b, code, &v, &["\"hi\"", "\"hi\""]);
-            continue;
-        }
         let answer = Answer::new(0, (2, 2, 2)).prints(&["\"hi\""; 4]);
         answer.assert(b, code, &v);
     }
@@ -968,7 +955,6 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
         "SPECIFICATION Spec\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let compiled = matches!(backend, "jit" | "rustc");
         for as_json in [true, false] {
             let mut args = vec![
                 "check",
@@ -983,20 +969,6 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
             }
             let out = run(&args);
             let text = String::from_utf8_lossy(&out.stdout);
-            if compiled {
-                if as_json {
-                    assert_unsupported(
-                        out.status.code(),
-                        &json(&out),
-                        "unsupported effect: the compilation is granted no effects",
-                        &[],
-                    );
-                } else {
-                    assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
-                    assert!(!text.contains("\"hello\""), "{backend}: {text}");
-                }
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
             if as_json {
                 assert_eq!(

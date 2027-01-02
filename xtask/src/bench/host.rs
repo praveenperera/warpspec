@@ -199,12 +199,6 @@ pub fn uptime() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Prints `uptime` to stdout
-pub fn print_uptime() -> Result<()> {
-    print!("{}", uptime()?);
-    Ok(())
-}
-
 /// This machine's host name, from `hostname` as the scripts printed it
 pub fn hostname() -> Result<String> {
     let out = Command::new("hostname")

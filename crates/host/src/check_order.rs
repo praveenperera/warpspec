@@ -662,13 +662,13 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     state_bits: &mut [u64],
 ) -> Option<InitialConformFail> {
     if check_state_atoms {
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         if let Some(failed) = temporal_init_error::<P>(state, state_bits) {
             return Some(InitialConformFail::TemporalAtom(failed - 1));
         }
     }
     if check_invariants {
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         let code = P::invariants_hold(state);
         if code != 0 {
             return Some(InitialConformFail::Invariant(code));
@@ -676,7 +676,7 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     }
     if check_state_atoms {
         state_bits.fill(0);
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         let failed = P::live_state(state, true, state_bits);
         for &(p, a) in init_props {
             if failed == a + 1 {
@@ -1318,7 +1318,6 @@ pub(crate) fn first_init_invariant_code<P: Spec>(checked: impl Fn(u32) -> bool) 
 /// Whether any initial state, kept or pruned, fails the invariant with `code`.
 pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
     exploring_again::<P, _>(threads, |_| {
-        crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
         let mut seen = HashSet::with_capacity(P::init().len());
         for (_, item) in replay_init::<P>(CheckMode::Continue) {
@@ -3251,7 +3250,8 @@ mod tests {
                 seen_states: false,
                 search,
             };
-            search::run::<P>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap()
+            let storage = crate::Storage::default().resolve().unwrap();
+            search::run::<P>(&mut Discoveries::new(&storage).unwrap(), &request, &storage).unwrap()
         }
 
         fn settle_with(builds: Vec<(u32, u32, BuildOutcome, u64)>, count: Count, search: Search, deadlock: bool) -> SearchExit {
@@ -3435,7 +3435,7 @@ mod tests {
             assert_eq!(damage(&settle(vec![(3, 1, KEPT, 1)])), "missing TLC action evidence");
         }
 
-        fn indexed_claim(storage: &crate::Storage, word: u64) -> SearchExit {
+        fn indexed_claim(storage: &crate::ResolvedStorage, word: u64) -> SearchExit {
             SCRIPT.with_borrow_mut(|s| *s = Script {
                 builds: vec![(0, 2, KEPT, word), (1, 1, KEPT, 9)], count: Count::Exact, malformed: false,
             });
@@ -3456,7 +3456,7 @@ mod tests {
         #[test]
         fn bitmap_returns_the_original_discovery() {
             let _runtime = crate::rt::test_support::runtime_alone();
-            let exit = indexed_claim(&Default::default(), 255);
+            let exit = indexed_claim(&crate::Storage::default().resolve().unwrap(), 255);
             let row = &expansion(&exit).path.last;
             assert_eq!(row.emissions[0].candidate.admission, Admission::New);
             assert_eq!(row.emissions[1].candidate.admission, Admission::Visited);
@@ -3466,11 +3466,11 @@ mod tests {
         #[test]
         fn wide_claims_keep_colliding_low_words_after_the_index_moves_to_disk() {
             let _runtime = crate::rt::test_support::runtime_alone();
-            use crate::{Storage, StorageTable};
+            use crate::{Memory, Storage, StorageTable};
             let dir = std::env::temp_dir().join(format!("warpspec-wide-{}", std::process::id()));
             // x = 256 has the same low hash as the root but a different high word
-            for spill in [None, Some((dir.clone(), 32))] {
-                let storage = Storage { table: StorageTable::Wide, spill, ..Default::default() };
+            for memory in [Memory::Automatic, Memory::Spill { dir: dir.clone(), ram: Some(32) }] {
+                let storage = Storage { table: StorageTable::Wide, memory, ..Default::default() }.resolve().unwrap();
                 let exit = indexed_claim(&storage, 256);
                 let row = &expansion(&exit).path.last;
                 assert_eq!(row.emissions[0].candidate.admission, Admission::New);
@@ -3613,8 +3613,9 @@ mod tests {
             for site in [warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_EVAL, site)), "invalid raised fault site");
             }
-            assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
-            assert_eq!(refusal(&failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
+            assert_eq!(damage(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "invalid unassigned variable site");
+            let exit = failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE);
+            assert_eq!(expansion(&exit).failure, ExpansionFault::SuccessorUnassigned { occurrence: at(0, 1), state: None });
             // a constraint raises on a successor TLC counted, which no emission lists
             for (stage, constraint) in [(FAULT_CONSTRAINT, ConstraintKind::State), (FAULT_ACTION_CONSTRAINT, ConstraintKind::Action)] {
                 for site in [0, 3, warpspec_abi::GENERATED_SITE] {
@@ -3736,7 +3737,8 @@ mod tests {
                 seen_states: false,
                 search: Search::Bfs,
             };
-            let exit = search::run::<Scripted>(&mut Discoveries::new(&Default::default()).unwrap(), &request, &Default::default()).unwrap();
+            let storage = crate::Storage::default().resolve().unwrap();
+            let exit = search::run::<Scripted>(&mut Discoveries::new(&storage).unwrap(), &request, &storage).unwrap();
             assert_eq!(damage(&exit), "malformed original build evidence");
         }
 

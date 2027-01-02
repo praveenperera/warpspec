@@ -25,7 +25,7 @@ use crate::action::Label;
 use crate::check::recovery::path::WalkFor;
 use crate::check::{PrintAt, PrintPhase};
 use crate::diag::RepeatedDisplay;
-use crate::error::{Fault, R, TlcError};
+use crate::error::{Fault, R, RecoveryGap, TlcError};
 use crate::finalize::{
     Finalized, Finalizers, LassoStates, PrefixStates, Printer, Rows, TraceSteps, Values,
 };
@@ -33,7 +33,7 @@ use crate::fingerprint::{state_error, text_error};
 use crate::list::List;
 use crate::value::Value;
 
-use crate::check::failure::{At, Failure, failure_end, recovery};
+use crate::check::failure::{At, Failure, failure_end, recovery, recovery_gap};
 use crate::check::judge::Breach;
 use crate::check::report::{RecoveredTrace, Unshown};
 use crate::check::search::Search;
@@ -580,13 +580,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     },
                     None => WitnessPlan::None,
                 };
-                // where no action gives the last step again, TLC's printer has no state to show,
-                // but the search's own path is still the counterexample
+                // where Init does not give the first state again or no action the last step,
+                // TLC's printer has no state to show, but the search's own path is still the
+                // counterexample
                 let interrupted = match &printed {
                     finalization::DisplayEnd::Interrupted(_, failure) => match failure {
-                        PrinterFailure::Recovery { kind, .. } => {
-                            *kind != tr::RecoveryFailureKind::NullSuccessor
-                        }
+                        PrinterFailure::Recovery { kind, .. } => !matches!(
+                            kind,
+                            tr::RecoveryFailureKind::NullSuccessor
+                                | tr::RecoveryFailureKind::NoMatchingInitialState
+                        ),
                         PrinterFailure::Row { .. } => false,
                     },
                     finalization::DisplayEnd::Unshown(..) => true,
@@ -724,6 +727,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         match decided.outcome() {
             TraceRecoveryOutcome::Succeeded => Ok(recovered(None)),
+            // TLC's printer raises before it shows a state and the verdict stands
+            TraceRecoveryOutcome::FailedLikeTlc(f)
+                if f.kind() == tr::RecoveryFailureKind::NoMatchingInitialState =>
+            {
+                Ok(recovered(None))
+            }
             TraceRecoveryOutcome::FailedLikeTlc(f)
                 if f.phase() == RecoveryPhase::FinalActionRebuild =>
             {
@@ -772,7 +781,7 @@ pub(super) fn expanded(states: usize) -> ExpandedState {
 fn recovered_fault(f: Fault) -> Fault {
     match f {
         u if u.is_refusal() => u,
-        _ => recovery("an error"),
+        _ => recovery_gap(RecoveryGap::Raised, "an error"),
     }
 }
 

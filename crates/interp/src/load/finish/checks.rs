@@ -159,7 +159,7 @@ impl<'a> Resolved<'a> {
             prop_locs,
             prop_call_names,
             notes,
-        } = self.properties(cfg, opts, &mut fields);
+        } = self.properties(cfg, opts, next.is_some(), &mut fields);
         let mut constraints = self.constraints(cfg, &mut fields, &mut check_locations);
         self.callbacks(cfg, &mut fields);
         let possible_checks = self.possible(cfg, opts, mode, &mut fields, &mut constraints);
@@ -177,12 +177,9 @@ impl<'a> Resolved<'a> {
             finalizer_roots,
         } = self.finalizers(cfg, opts, possible_checks.as_ref())?;
         let assumes = self.assumptions()?;
-        if next.is_none()
-            && (opts.skip_liveness || matches!(mode, LoadMode::Simulate { .. } | LoadMode::Conform))
-            && !self.loader.var_names.is_empty()
-        {
+        if next.is_none() && mode == LoadMode::Conform && !self.loader.var_names.is_empty() {
             fields.mode_error = Some(StartupError::Unsupported(
-                "a missing Next outside full breadth-first checking".into(),
+                "trace conformance without a Next".into(),
             ));
         }
         let Resolved {
@@ -563,7 +560,13 @@ impl<'a> Resolved<'a> {
         }
     }
 
-    fn properties(&self, cfg: &Config, opts: &Options, fields: &mut ConfigSteps) -> Properties {
+    fn properties(
+        &self,
+        cfg: &Config,
+        opts: &Options,
+        has_next: bool,
+        fields: &mut ConfigSteps,
+    ) -> Properties {
         let loader = &self.loader;
         let ops = &self.ops;
         let mut notes = Vec::new();
@@ -593,7 +596,12 @@ impl<'a> Resolved<'a> {
                     if parts.iter().any(|p| !matches!(p, Part::Always(..))) {
                         unchecked.push(n.name.clone());
                     }
-                    parts.retain(|p| matches!(p, Part::Always(..)));
+                    // without a Next, startup still has to refuse the conjuncts that need one
+                    parts.retain(|p| match p {
+                        Part::Always(..) => true,
+                        Part::Init(..) => false,
+                        Part::Action(..) | Part::Live(..) | Part::Opaque { .. } => !has_next,
+                    });
                     if parts.is_empty() {
                         return Ok(());
                     }
@@ -811,7 +819,7 @@ impl<'a> Resolved<'a> {
                 (tracking.action, &mut constraints.action),
             ] {
                 if source.tracks() {
-                    target.tracking(Expr::unsupported("the cfg's _POSSIBLE"));
+                    target.tracking("_POSSIBLE", None, Expr::unsupported("the cfg's _POSSIBLE"));
                 }
             }
             result.map(|_| None)

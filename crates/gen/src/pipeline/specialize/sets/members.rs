@@ -14,8 +14,9 @@ use super::super::{
     unsupported,
 };
 use super::SetVal;
+use super::arms::Tested;
 use super::filter::stmts_pure;
-use super::stream::Stream;
+use super::stream::{Members, Stream};
 use super::structure::RecordNames;
 use crate::pipeline::analysis::{FuncKind, Shape};
 use crate::pipeline::core_ir::{
@@ -33,13 +34,13 @@ impl<'a> Spec<'a> {
         left: &'a Expr,
         right: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let left_val = self.value(left, env, st)?;
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
-        let target = self.set_val(right, env, st)?;
+        let target = self.tested_set(right, env, st)?;
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let r = self.order_free(known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
@@ -58,7 +59,7 @@ impl<'a> Spec<'a> {
         x: CoreVal,
         target: &SetVal<'a>,
         x_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.raising(self.raising.source_demoted(), |s| {
@@ -71,7 +72,7 @@ impl<'a> Spec<'a> {
         left: CoreVal,
         target: &SetVal<'a>,
         elem_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         // TLC's `SetEnumValue.EmptySet.isSubsetEq(target)` tests zero members and returns TRUE
@@ -144,24 +145,30 @@ impl<'a> Spec<'a> {
         &mut self,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         match self.value(s, env, st)? {
             CoreVal::Static(c) => {
                 if let Some(n) = members(&c).map(|m| m.len()).filter(|&n| n > 12) {
+                    if self.runs_init(st) {
+                        let base = Box::new(SetVal::Value(CoreVal::Static(c)));
+                        return Ok(Stream::Walked(Members::Apart(SetVal::Subset(base))));
+                    }
                     return too_large("SUBSET of a set", Some(n), id);
                 }
                 let all = ops::subset::<_, OpError>(self.tree, &c);
                 let all = self.op(all, id)?;
-                Ok(Stream::Static(self.set_members(&all, id)?.to_vec()))
+                Ok(Stream::listed(self.set_members(&all, id)?.to_vec()))
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                 let sort = Sort::Set(Box::new(sorts::of(&v)));
                 self.produce(SetSource::Power(v), sort, id)
-                    .map(Stream::Dynamic)
+                    .map(|v| Stream::Walked(Members::Dynamic(v)))
             }
-            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id).map(Stream::Dynamic),
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self
+                .whole_power(v, id)
+                .map(|v| Stream::Walked(Members::Dynamic(v))),
             CoreVal::Dynamic(..) => unsupported(DeclineRule::OperandSort, "SUBSET of a non-set"),
         }
     }
@@ -174,10 +181,15 @@ impl<'a> Spec<'a> {
         x: &'a Expr,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
-        let xv = self.value(x, env, st)?;
-        self.value_member_of((x, xv), s, env, st)
+        let value = self.value(x, env, st)?;
+        let member = Tested {
+            expr: x,
+            env,
+            value,
+        };
+        self.member_by_arms(&member, s, env, st, true)
     }
 
     /// The condition and branches of an `IF` between sets TLC holds in forms that differ in how
@@ -186,7 +198,7 @@ impl<'a> Spec<'a> {
         &self,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Option<[&'a Expr; 3]> {
         if let ExprKind::Label(x) = &s.kind {
             return self.unsettled_choice(x, env, st);
@@ -198,31 +210,24 @@ impl<'a> Spec<'a> {
         (!settled).then_some([&**c, &**yes, &**no])
     }
 
-    /// [`Self::member_of`] for the value `xv` of `x`
-    fn value_member_of(
+    /// [`Self::member_of`] for a member already evaluated and a set no condition picks the form
+    /// of
+    pub(super) fn settled_member_of(
         &mut self,
-        (x, xv): (&'a Expr, CoreVal),
+        member: &Tested<'_, 'a>,
         s: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
+        fresh: bool,
     ) -> R<CoreVal> {
-        if let Some([c, yes, no]) = self.unsettled_choice(s, env, st) {
-            let c = self.truth(c, env, st, "an IF condition")?;
-            return self.cond(
-                c,
-                |sp| sp.value_member_of((x, xv.clone()), yes, env, st),
-                |sp| sp.value_member_of((x, xv.clone()), no, env, st),
-            );
-        }
         let id = Some(s.id());
-        let form = self.inspected(s, env, st);
-        let x_kind = self.func_kind(st, x, env);
+        let form = self.inspected(s, env, st, fresh);
         // a fresh enumeration has not been normalized. TLC evaluates all
         // elements, then tests them left to right until the first hit
         if let ExprKind::SetEnum(items) = &s.kind
             && items.len() <= MAX_UNROLL
-            && !super::super::value::contains_model(&sorts::of(&xv))
-            && !self.may_be_unlisted(st, x, env, &xv)
+            && !super::super::value::contains_model(&sorts::of(&member.value))
+            && !self.may_be_unlisted(st, member.expr, member.env, &member.value)
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
@@ -230,15 +235,33 @@ impl<'a> Spec<'a> {
             }
             let mut found = self.bool(false);
             for item in values {
-                found = self.short(false, found, |s| s.compare_value(xv.clone(), item, id))?;
+                found = self.short(false, found, |s| {
+                    s.compare_value(member.value.clone(), item, id)
+                })?;
             }
             return Ok(found);
         }
-        let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
-        let sv = self.form_val(form, st)?;
-        let unlisted = self.may_be_unlisted(st, x, env, &xv);
+        let tests_subsets = form.tests_subsets();
+        let set = self.form_val(form, st)?;
+        self.tested_in(member, &set, tests_subsets, st, id)
+    }
+
+    /// Whether `member` is in `set`, which the walk of a powerset in it may test in an order
+    /// of its own
+    pub(super) fn tested_in(
+        &mut self,
+        member: &Tested<'_, 'a>,
+        set: &SetVal<'a>,
+        tests_subsets: bool,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Tested { expr, env, value } = member;
+        let kind = self.func_kind(st, expr, env);
+        let known = !tests_subsets || self.computed_val(st, expr, env, value);
+        let unlisted = self.may_be_unlisted(st, expr, env, value);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
-        let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
+        let r = self.order_free(known, id, |s| s.member(value.clone(), set, kind, st, id));
         self.unlisted = outer;
         r
     }
@@ -249,7 +272,7 @@ impl<'a> Spec<'a> {
         &mut self,
         key: CoreVal,
         set: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<()> {
         let inside = self.member(key, set, FuncKind::Unknown, st, id)?;
@@ -261,7 +284,7 @@ impl<'a> Spec<'a> {
         x: CoreVal,
         s: &SetVal<'a>,
         x_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         // tests that distinguish strings from model values need the original kind
@@ -305,7 +328,7 @@ impl<'a> Spec<'a> {
         x: &CoreVal,
         set: &SetVal<'a>,
         kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
         let shape = self.shape(x);
@@ -335,7 +358,7 @@ impl<'a> Spec<'a> {
         x: CoreVal,
         s: &SetVal<'a>,
         x_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.charge(1)?;
@@ -832,7 +855,7 @@ impl<'a> Spec<'a> {
         &mut self,
         x: CoreVal,
         base: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (lo, hi) = (self.int(1)?, self.length(&x, id)?);
@@ -865,7 +888,7 @@ impl<'a> Spec<'a> {
         keys: Option<Vec<CanonValue>>,
         dom: CoreVal,
         range: &SetVal<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let Some(keys) = keys else {

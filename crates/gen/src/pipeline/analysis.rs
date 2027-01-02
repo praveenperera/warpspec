@@ -25,14 +25,23 @@ mod misguess;
 mod recursion;
 mod search;
 mod shape;
+mod shared;
+mod written;
 
 use std::collections::BTreeSet;
 use std::fmt;
 
+<<<<<<< HEAD
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
+||||||| 3e86a7b80
+use warpspec_sema::evaluation::Entry;
+=======
+use warpspec_abi::check_order::{Reductions, TemporalGraph};
+use warpspec_sema::evaluation::Entry;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
-use warpspec_sema::startup::{CompilerInput, TemporalPlan};
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput, TemporalPlan};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use self::callgraph::CallGraph;
@@ -51,11 +60,13 @@ pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrin
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};
+use self::written::WrittenRecords;
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{
     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
     Row, Shape, Span, joined,
 };
+use self::shared::SharedSets;
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::{GpuRefusal, RuntimeUse};
 use crate::pipeline::symmetry::Group;
@@ -446,11 +457,13 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) compilation: CompilePlan,
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
+    pub(super) shared: SharedSets,
     pub(super) recursion: RecursionPlans,
     pub(super) held_functions: HeldFunctions,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
+    written: WrittenRecords,
     symmetry: Option<Group>,
 }
 
@@ -475,6 +488,11 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         &self.constrained_sequences
     }
 
+    /// How the search builds records
+    pub(crate) fn written(&self) -> &WrittenRecords {
+        &self.written
+    }
+
     /// The group of the cfg's SYMMETRY
     pub(crate) fn symmetry(&self) -> Option<&Group> {
         self.symmetry.as_ref()
@@ -492,25 +510,16 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
+<<<<<<< HEAD
         let steps = prepared.steps();
         let composition = composes(input, &graph);
         let stepped = composition && composes(input, &CallGraph::new(input, steps.clone()));
+||||||| 3e86a7b80
+        let composition = composes(input, &graph);
+        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
+=======
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let search = prepared.admit()?;
-        if composition {
-            // A pure operand can be replayed to visit its paths in order. Include
-            // effects in actual arguments and captured definitions in this proof.
-            if effects.reached().any() {
-                return Err(DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: "effects during action composition".into(),
-                });
-            }
-            let checked =
-                !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
-            if stepped && checked {
-                return Err(DeclineRule::ActionCompositionWithOuterChecks.into_reason());
-            }
-        }
         let recursion = RecursionPlans::of(input);
         let kept = KeptFunctions::of(input);
         let (forms, frozen) = forms::variables(input, &recursion, &kept, &search);
@@ -520,11 +529,13 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
+            shared: SharedSets::of(input),
             recursion,
             held_functions,
             forms,
             frozen,
             constrained_sequences,
+            written: WrittenRecords::of(input, &graph),
             input,
             compilation,
             search,
@@ -556,8 +567,8 @@ fn constrained_sequences(input: &CompilerInput<'_>) -> BTreeSet<VarId> {
     }
     let mut out = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    for c in &input.checks.constraints {
-        walk(input, c.expr, &mut seen, &mut out);
+    for kept in (input.checks.constraints.iter()).filter_map(ActiveConstraint::kept_where) {
+        walk(input, kept, &mut seen, &mut out);
     }
     out
 }
@@ -770,7 +781,7 @@ fn each_reached<'p>(
         f(owner, e);
         e.each_child(&mut |c| walk(owner, c, f));
     }
-    for root in &graph.roots {
+    for root in &graph.written {
         walk(None, root, f);
     }
     for (id, op) in input.program.ops.iter() {
@@ -778,15 +789,6 @@ fn each_reached<'p>(
             walk(Some(id), &op.body, f);
         }
     }
-}
-
-/// Whether the check reaches an action composition from the roots of `graph`
-fn composes(input: &CompilerInput<'_>, graph: &CallGraph) -> bool {
-    let mut found = false;
-    each_reached(input, graph, &mut |_, e| {
-        found |= matches!(e.kind, ExprKind::Compose(..));
-    });
-    found
 }
 
 fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
@@ -951,12 +953,14 @@ fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
     })
 }
 
-/// The temporal checks startup prepared, none where the compiled search leaves them out: under
-/// both a VIEW and a SYMMETRY the liveness pass, which walks single states under a SYMMETRY,
-/// would have to tell apart states the VIEW merges
+/// The temporal checks startup prepared, none where no graph answers them under the cfg's VIEW
+/// and the permutations in effect
 pub(super) fn temporal_plan<'i, 's>(input: &'i CompilerInput<'s>) -> Option<&'i TemporalPlan<'s>> {
-    let merged = input.plan.view.is_some() && input.plan.symmetry.is_some();
-    input.temporal.as_ref().filter(|_| !merged)
+    let graph = TemporalGraph::select(Reductions {
+        view: input.plan.view.is_some(),
+        permutes: !input.symmetry.is_empty(),
+    });
+    input.temporal.as_ref().filter(|_| graph.is_ok())
 }
 
 /// Whether the compiled search evaluates any PROPERTY, which its liveness tables then state

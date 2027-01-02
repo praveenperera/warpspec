@@ -7,7 +7,14 @@ use super::{
     *,
 };
 use crate::{
+<<<<<<< HEAD
     device::{Backend, CudaCompiler, toolchain::KernelCache},
+||||||| 3e86a7b80
+    device::{CudaCompiler, cuda::KernelCache},
+=======
+    device::{CudaCompiler, cuda::KernelCache},
+    dispatch::CPU_REQUEST,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     request::{CacheLimit, CachePolicy},
     runner::runtime::Tree,
 };
@@ -19,7 +26,7 @@ use warpspec_cachefile::Replace;
 use warpspec_cranelift::wscode;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, SuccessorSink};
 use warpspec_interp::PackedModel;
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::{CheckCoverage, PrunedChecks};
 
 fn trim(root: &Path, max_bytes: u64) -> eviction::Trimmed {
     let layout = ExclusiveLayout::try_hold(root).unwrap().unwrap();
@@ -101,7 +108,38 @@ fn a_cache_file_names_a_key_in_one_spelling_only() {
     assert_eq!(named(&format!("{}.wscode", &key[1..])), None);
 }
 
+/// Writes what a release before 0.5.0 kept for its rustc runners: a runner, a build directory of
+/// `bytes`, and 0.4.0's runtime sources
+fn retired(root: &std::path::Path, bytes: u64) -> [std::path::PathBuf; 3] {
+    use entry::EntryTree::{Runner, Runtime, Target};
+    [
+        (Runner, "a".repeat(20), 100),
+        (Target, "b".repeat(16), bytes),
+        (Runtime, "b".repeat(16), 100),
+    ]
+    .map(|(tree, name, bytes)| {
+        let own = tree.entry(root, &name);
+        own.dir.create_dir().unwrap();
+        let dir = own.dir.path();
+        std::fs::write(dir.join(own.marker.file), &own.marker.text).unwrap();
+        let held = std::fs::File::create(dir.join("held")).unwrap();
+        held.set_len(bytes).unwrap();
+        dir
+    })
+}
+
+fn code_image(root: &std::path::Path, key: char) -> std::path::PathBuf {
+    let dir = EntryFile::Code.dir(root);
+    dir.ensure_dir().unwrap();
+    let path = dir
+        .path()
+        .join(format!("{}.wscode", key.to_string().repeat(64)));
+    std::fs::write(&path, [0; 100]).unwrap();
+    path
+}
+
 #[test]
+<<<<<<< HEAD
 fn only_a_limit_the_user_set_counts_shared_build_directories() {
     let dir = tempfile::tempdir().unwrap();
     let own = entry::EntryTree::Target.entry(dir.path(), Tree::hash());
@@ -112,12 +150,65 @@ fn only_a_limit_the_user_set_counts_shared_build_directories() {
     let object = std::fs::File::create(deps.join("libserde-1a2b.rlib")).unwrap();
     object.set_len((128 << 20) + 1).unwrap();
     let trim = |limit| {
+||||||| 3e86a7b80
+fn only_a_limit_the_user_set_counts_shared_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = entry::EntryTree::Target.entry(dir.path(), &"b".repeat(64));
+    own.dir.create_dir().unwrap();
+    std::fs::write(own.dir.path().join(own.marker.file), &own.marker.text).unwrap();
+    let object = std::fs::File::create(own.dir.path().join("object")).unwrap();
+    object.set_len((128 << 20) + 1).unwrap();
+    let trim = |limit| {
+=======
+fn the_default_limit_removes_what_old_releases_built_before_any_image() {
+    let trim = |bytes| {
+        let dir = tempfile::tempdir().unwrap();
+        let image = code_image(dir.path(), 'c');
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(&image).unwrap();
+        file.set_modified(old).unwrap();
+        // the old release wrote last, so age alone would remove the image first
+        let retired = retired(dir.path(), bytes);
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let layout = SharedLayout::hold(dir.path()).unwrap();
-        Limits::new(limit, None).trim(layout.release());
-        own.dir.path().exists()
+        Limits::new(None, None).trim(layout.release());
+        assert!(image.exists());
+        retired.map(|dir| dir.exists())
     };
-    assert!(trim(None));
-    assert!(!trim(Some(DEFAULT_LIMIT)));
+    assert_eq!(trim(1 << 20), [true; 3]);
+    assert!(!trim(128 << 20)[1]);
+}
+
+#[test]
+fn cleaning_removes_what_old_releases_built_except_a_runner_in_use() {
+    use eviction::{Limit, Removal};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let retired = retired(root, 1000);
+    // the lock a 0.5.0 preview's check holds on the runner it runs
+    let lease = warpspec_cachefile::CacheDir::root(&retired[0])
+        .lock_shared(".warpspec-lease")
+        .unwrap();
+    let clean = |removal: Removal<'_>| {
+        let trimmed = eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal).unwrap();
+        (trimmed.entries, trimmed.leased)
+    };
+    assert_eq!(clean(Removal::DryRun), (2, 1));
+    let alone = || ExclusiveLayout::try_hold(root).unwrap();
+    assert_eq!(clean(Removal::Under(&alone())), (2, 1));
+    assert_eq!(
+        retired.each_ref().map(|dir| dir.exists()),
+        [true, false, false]
+    );
+    drop(lease);
+    assert_eq!(clean(Removal::Under(&alone())), (1, 0));
+    assert!(!retired[0].exists());
+
+    // a directory without the marker is not warpspec's, whatever its name
+    let foreign = root.join("v1/models").join("a".repeat(20));
+    std::fs::create_dir_all(&foreign).unwrap();
+    assert_eq!(clean(Removal::Under(&alone())), (0, 0));
+    assert!(foreign.exists());
 }
 
 #[test]
@@ -244,8 +335,7 @@ fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
 
 #[test]
 fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -277,7 +367,7 @@ fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
             std::fs::write(&tla, later).unwrap();
             let sources = ready.source_deps();
             let snap = ready.snapshot().unwrap().clone();
-            let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+            let request = CPU_REQUEST;
             let input = snap.compiler_input(request).unwrap();
             let plan = CompilePlan::default();
             let streaming = CompilePlan {
@@ -306,8 +396,7 @@ fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
 
 #[test]
 fn has_cached_image_requires_a_valid_native_wscode_artifact() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -345,12 +434,8 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
             assert!(!key.has_cached_image(CompileOptions::default()));
@@ -385,8 +470,8 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
 #[test]
 fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
     use std::num::NonZeroU64;
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, types::GenerationLimit};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_gen::pipeline::types::GenerationLimit;
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -424,12 +509,8 @@ fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
             let key_hex = key.key().to_string();
@@ -486,8 +567,7 @@ fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
 
 #[test]
 fn warm_jit_validates_metadata_checksum_and_wscode_hash() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -537,12 +617,8 @@ Inv == x # 1
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
             let key_hex = key.key().to_string();
@@ -591,7 +667,8 @@ Inv == x # 1
             let good_meta = std::fs::read(&meta_path).unwrap();
             // a valid checksum does not prove the two files describe the same Init
             let mut altered = JitMeta::decode(key2.key(), &good_meta).unwrap();
-            let Pruned::Checked(codes) = &mut altered.meta.pruned else {
+            let CheckCoverage::Complete(PrunedChecks::Lowered(codes)) = &mut altered.meta.checks
+            else {
                 panic!("missing pruned checks");
             };
             assert_eq!(codes.init, [1]);
@@ -699,8 +776,7 @@ Inv == x # 1
 
 #[test]
 fn persist_traced_upgrades_cache_atomically_and_respects_budget_and_edits() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -747,12 +823,8 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
-            let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
+            let plan = crate::dispatch::cpu_plan(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let module = package.lir().expect("verdict LIR");
             let input_key = store.input_key(ready.source_deps(), &input, plan).unwrap();

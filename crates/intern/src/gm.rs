@@ -14,7 +14,9 @@
 use std::collections::HashMap;
 
 use crate::arena::InternArena;
-use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
+use warpspec_value::canon::{
+    Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop, to_tlc_string,
+};
 
 use crate::Decline;
 use crate::error::{Rt, RtError};
@@ -282,6 +284,19 @@ pub fn is_a_bag(a: &InternArena, x: u32) -> (bool, bool) {
         Ok(graph.is_some_and(|g| {
             (0..g.len()).all(|i| matches!(Read::node(a, g.val(a, i)), Node::Int(1..)))
         }))
+    })
+}
+
+/// What TLC writes `x` as, on one line
+pub fn written(a: &InternArena, x: u32) -> Option<String> {
+    lookup(a, x).map(|_| to_tlc_string(a, h(x)))
+}
+
+/// The string [`written`] gives, as `ToString(x)` is
+pub fn text(a: &InternArena, x: u32) -> (u32, bool) {
+    hon(a, [x], |[x]| {
+        let x = a.checked(x)?;
+        Ok(a.make_str(&to_tlc_string(a, x))?)
     })
 }
 

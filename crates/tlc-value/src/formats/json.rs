@@ -7,6 +7,7 @@ use super::record_fields::{materialized, record_fields};
 use crate::diagnostic::{Position, argument};
 use crate::{Budget, Interner, RecordForm, Value};
 use warpspec_value::error::{Fault, R};
+use warpspec_value::text::write_json_str;
 
 /// Json's ToJson: `v` as the Json module's `getNode` converts it, records and functions as
 /// objects (a function on 1..n as an array), sequences and sets as arrays, model values as
@@ -203,27 +204,7 @@ pub fn parse_nd_json(
 /// `s` as a JSON string, escaped as Gson escapes it
 fn json_string(o: &mut String, s: &str, b: Budget<'_>) -> R<()> {
     b.reserve_str(o, s.len().saturating_mul(6).saturating_add(2))?;
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            '\u{8}' => o.push_str("\\b"),
-            '\u{c}' => o.push_str("\\f"),
-            // Gson escapes the JavaScript line terminators too
-            '\u{2028}' | '\u{2029}' => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
+    write_json_str(o, s).expect("writing to a String never fails");
     Ok(())
 }
 

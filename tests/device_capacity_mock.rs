@@ -15,8 +15,16 @@ use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
 use warpspec_gpu::dense::plain_key;
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
+<<<<<<< HEAD
 use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchEnd, SearchError, Totals};
 use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
+||||||| 3e86a7b80
+use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchError, Totals};
+use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
+=======
+use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchError, Totals};
+use warpspec_lir::meta::{CheckCoverage, ModelMeta, PrunedChecks, PrunedCodes, Stop};
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_store::cset;
 use warpspec_store::dense::{AtomicBitmap, Insert};
 use warpspec_store::spill::{Config, Faults, Misses};
@@ -38,11 +46,7 @@ fn model() -> ModelMeta {
         runtime: None,
         uses_intern: false,
         invariant_failed: false,
-        pruned: Pruned::Checked(PrunedCodes {
-            init: vec![],
-            property: warpspec_abi::PRUNED_PROPERTY,
-            truncated: warpspec_abi::PRUNED_TRUNCATED,
-        }),
+        checks: CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(vec![]))),
         init_at: vec![],
         unkeyed_init: vec![],
         tlc_action_ids: vec![0, 1, 2],
@@ -53,7 +57,6 @@ fn model() -> ModelMeta {
         inv_one_code: true,
         dense_key_bits: 3,
         int_bits: 64,
-        dropped_checks: false,
     }
 }
 
@@ -317,7 +320,7 @@ fn lowered_liveness_can_size_the_graph() {
     )
     .unwrap();
     let mut m = model();
-    m.pruned = Pruned::None;
+    m.checks = CheckCoverage::UNPRUNED;
     m.liveness = live.meta().liveness.clone();
     assert!(m.live());
     let cfg = PlainConfig {

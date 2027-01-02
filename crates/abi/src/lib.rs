@@ -56,6 +56,7 @@ pub mod effect_gate;
 pub mod fault;
 pub mod finalization;
 pub mod hash;
+pub mod initial;
 #[cfg(kani)]
 mod kani_proofs;
 #[cfg(kani)]
@@ -69,7 +70,7 @@ pub mod walk;
 pub mod wire;
 
 pub use check_order::{InitPropCheck, check_init_props};
-pub use effect::{CHECK_EFFECT, DeniedEffect, InitEffect};
+pub use effect::{CHECK_EFFECT, DeniedEffect, InitEffect, RunRegister};
 pub use effect_gate::{
     AfterSearch, EffectGate, EffectGateError, FirstOwner, LiveExecutionPhase, ProbeLedger,
     ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupPhase,
@@ -484,6 +485,19 @@ mod tests {
         assert_eq!(classify_site(FORK_SITE), SiteRef::Fork);
         assert_eq!(classify_site(TRUNCATED_SITE), SiteRef::Truncated);
         assert_eq!(classify_site(NO_SITE), SiteRef::None);
+        for site in [
+            0,
+            1,
+            u32::MAX.into(),
+            GENERATED_SITE,
+            COMPOSED_SITE,
+            INCOMPLETE_SITE,
+            FORK_SITE,
+            TRUNCATED_SITE,
+            NO_SITE,
+        ] {
+            assert_eq!(classify_site(site).word(), site);
+        }
 
         for kind in [
             StopKind::Usage,

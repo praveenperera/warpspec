@@ -1,16 +1,25 @@
 //! The same message must pass or fail on either side of a process boundary
 #[path = "../src/runner.rs"]
 pub mod runner;
+#[allow(dead_code)]
+#[path = "../crates/reference/src/rustc/mod.rs"]
+mod rustc;
 
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::process::Command;
 use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, InitPrefix, WalkStats};
+use warpspec_abi::wire::ProposedEffects;
 use warpspec_abi::wire::claim::{
     Completion, DfidExit, EngineStop, ExitClaim, Progress, Request, Search, SearchExit,
     SimulationExit, Stop, VERSION as CLAIM_VERSION, WalkEnd, WalkRequest,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
+
+#[cfg(unix)]
+fn child(request: &Request, command: &mut Command) -> color_eyre::eyre::Result<HostExit> {
+    rustc::child::child_pausable(request, command, false, None)
+}
 
 fn request(search: Search) -> Request {
     Request {
@@ -34,6 +43,8 @@ fn walks() -> HostExit {
         requested: 3.try_into().unwrap(),
         selected_walk: None,
         actions: 1,
+        refuse_draws: false,
+        keep_behaviors: false,
     }));
     let outcome = SearchExit::Simulate(SimulationExit {
         stats: WalkStats {
@@ -47,9 +58,10 @@ fn walks() -> HostExit {
     });
     HostExit::admit(
         ExitClaim::new(request, outcome).unwrap(),
-        Registers::Recorded {
-            entries: vec![(7, -9), (11, 42)],
-        },
+        Registers::Recorded(ProposedEffects {
+            registers: vec![(7, -9), (11, 42)],
+            ..Default::default()
+        }),
         SeenStates::NotTracked {},
     )
     .unwrap()
@@ -74,16 +86,13 @@ fn both(original: HostExit) {
         original
     );
     #[cfg(unix)]
-    assert_eq!(
-        runner::child(expected, &mut output(&bytes, 0)).unwrap(),
-        original
-    );
+    assert_eq!(child(expected, &mut output(&bytes, 0)).unwrap(), original);
 }
 
 fn reject(request: &Request, bytes: &[u8]) {
     assert!(runner::in_process(request, |_| Ok(bytes.to_vec())).is_err());
     #[cfg(unix)]
-    assert!(runner::child(request, &mut output(bytes, 0)).is_err());
+    assert!(child(request, &mut output(bytes, 0)).is_err());
 }
 
 #[test]
@@ -189,7 +198,7 @@ fn both_transports_reject_corruption_and_noncanonical_options() {
     wrong.deadlock = true;
     reject(&wrong, &bytes);
     #[cfg(unix)]
-    assert!(runner::child(expected, &mut output(&bytes, 1)).is_err());
+    assert!(child(expected, &mut output(&bytes, 1)).is_err());
 }
 
 /// serde reads an internally tagged enum from an array whose first element is the tag, a

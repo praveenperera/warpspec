@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use warpspec_sema::hir::{self, ExprId};
 use warpspec_sema::startup::{
     ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
-    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, StartupAction,
-    TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
+    CapturedScope, CheckerOptions, CompileRequest, CompilerView, ConstraintUse, DeferredBinding,
+    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
 };
 use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
@@ -49,7 +49,11 @@ pub fn feed_compiler_input(
     key.bytes(identity.name.as_bytes());
     key.tag(u8::from(jvm.cdot_disabled().is_some()));
     key.startup(startup, names, made_models);
-    key.options(config, *request, plan);
+    key.options(
+        &cache_config(config, input.reads_settings()),
+        *request,
+        plan,
+    );
     key.checks(checks);
     key.list(actions, InputEncoder::action);
     key.symmetry(symmetry, *under_symmetry);
@@ -119,7 +123,7 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 
     fn options(&mut self, config: &CheckerOptions, request: CompileRequest, plan: CompilePlan) {
-        self.bytes(format!("{:?}", cache_config(config)).as_bytes());
+        self.bytes(format!("{config:?}").as_bytes());
         self.bytes(format!("{request:?}").as_bytes());
         self.bytes(format!("{:?}", plan.cache_projection()).as_bytes());
     }
@@ -236,16 +240,6 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
 
     fn num(&mut self, n: u64) {
         (self.sink)(&n.to_le_bytes());
-    }
-
-    fn opt_str(&mut self, s: Option<&str>) {
-        match s {
-            None => self.tag(0),
-            Some(s) => {
-                self.tag(1);
-                self.bytes(s.as_bytes());
-            }
-        }
     }
 
     fn canon_name(&mut self, name: &warpspec_value::canon::Name) {
@@ -378,7 +372,18 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 
     fn active_constraint(&mut self, c: &ActiveConstraint<'_>) {
-        self.opt_str(c.name);
+        self.bytes(c.name.as_bytes());
+        match c.asks {
+            ConstraintUse::Prunes => self.tag(0),
+            ConstraintUse::Counts {
+                place,
+                predicate: _,
+            } => {
+                self.tag(1);
+                self.num(u64::from(place));
+            }
+            ConstraintUse::Tracks => self.tag(2),
+        }
         self.expr(c.expr);
     }
 
@@ -676,12 +681,16 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 }
 
-/// Only the scheduler's worker count can vary between runs of the same code.
-/// Expansion policy stays part of the key. Any worker count the model observed
-/// is already in the startup values and registers serialized separately
-fn cache_config(config: &CheckerOptions) -> CheckerOptions {
+/// How a run was started can vary between runs of the same code, unless the search reads it.
+/// Expansion policy stays part of the key. What startup read of it is already in the startup
+/// values and registers serialized separately
+fn cache_config(config: &CheckerOptions, reads_settings: bool) -> CheckerOptions {
+    let run = match reads_settings {
+        true => config.run.clone(),
+        false => config.run.unread(),
+    };
     CheckerOptions {
-        workers: 1,
+        run,
         ..config.clone()
     }
 }

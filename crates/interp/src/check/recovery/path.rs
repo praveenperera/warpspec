@@ -6,7 +6,7 @@ use warpspec_abi::trace_recovery::{self as tr, PassEvidence, RecoveryPhase, Step
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
-use crate::error::{Fault, R, TlcError};
+use crate::error::{Fault, R, RecoveryGap, TlcError};
 use crate::eval::Deferral;
 use crate::finalize::Printer;
 use crate::fingerprint::{self, text_error};
@@ -14,7 +14,7 @@ use crate::list::List;
 use crate::regenerated::Rebuilt;
 use crate::value::{self, Budget, Items, Value};
 
-use crate::check::failure::{At, recovery};
+use crate::check::failure::{At, recovery, recovery_gap};
 use crate::check::recovery::Step;
 use crate::check::recovery::{PrintedPrefix, RecoveryNotes, recovered_fault};
 use crate::check::report::Unshown;
@@ -144,11 +144,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // TLC fingerprints each state it generates recovering one, but only once it built
         // them all, an action at a time, so where the VIEW writes a register as the walk
         // keys one, the writes come in another order than TLC's, which -continue keeps
-        let keyed = |t: &List<Value>, level: u64, problem: &mut Option<&'static str>| {
+        let keyed = |t: &List<Value>, level: u64, problem: &mut Option<Fault>| {
             let before = m.registers.writes.get();
             let key = self.key_and_state(t, level);
             if m.registers.writes.get() != before {
-                *problem = Some("a VIEW that writes a register");
+                *problem = Some(recovery("a VIEW that writes a register"));
             }
             key
         };
@@ -156,7 +156,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             m.set_rng_state(self.init_rng);
             let want = stored(first);
             let want_state = &first.0;
-            let mut problem: Option<&'static str> = None;
+            let mut problem: Option<Fault> = None;
             let mut found = false;
             let res = {
                 let (problem, found, alike) = (&mut problem, &mut found, &mut alike);
@@ -182,7 +182,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             *found = true;
                             return Ok(true);
                         }
-                        *problem = Some("an earlier initial state that fingerprints alike");
+                        *problem = Some(recovery_gap(
+                            RecoveryGap::EarlierTwin,
+                            "an earlier initial state that fingerprints alike",
+                        ));
                         return Ok(false);
                     }
                     *found = true;
@@ -197,7 +200,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 return Err(recovered_fault(f.fault));
             }
             if let Some(p) = problem {
-                return Err(recovery(p));
+                return Err(p);
             }
             if found {
                 evidence.prefix = StepEvidence::Clean;
@@ -327,14 +330,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         .as_ref()
                         .is_some_and(|l| l.name == act.name && l.args == act.args);
                     if !same_state {
-                        *problem = Some("an earlier successor that fingerprints alike");
+                        *problem = Some(recovery_gap(
+                            RecoveryGap::EarlierTwin,
+                            "an earlier successor that fingerprints alike",
+                        ));
                         return Ok(false);
                     }
                     if !named
                         && (prog.plan.alias.is_some()
                             || (counterexample.is_some() && !prog.plan.postconditions.is_empty()))
                     {
-                        *problem = Some("another action visible in the recovered trace");
+                        *problem = Some(recovery("another action visible in the recovered trace"));
                         return Ok(false);
                     }
                     if !named && counterexample.is_none() {
@@ -358,7 +364,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             if over_cap {
                 if !final_action || problem.is_some() {
-                    return Err(recovery(
+                    return Err(recovery_gap(
+                        RecoveryGap::MaxSetSize,
                         "an action generating more than -maxSetSize successors",
                     ));
                 }
@@ -387,7 +394,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Err(f) => return Err(recovered_fault(f.fault)),
             }
             if let Some(p) = problem {
-                return Err(recovery(p));
+                return Err(p);
             }
             let step = if held {
                 &mut evidence.final_step

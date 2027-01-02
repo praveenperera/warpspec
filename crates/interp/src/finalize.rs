@@ -581,6 +581,12 @@ impl Finalizers {
         configured.has_alias() || configured.has_checks()
     }
 
+    /// Whether evaluating the cfg's ALIAS may write a register, or its name has no definition yet
+    pub(crate) fn alias_may_write_registers(prog: &Program) -> bool {
+        let writes = |id| prog.uses.op(id).any_of(Uses::WRITES_REGISTERS);
+        (prog.plan.alias.as_ref()).is_some_and(|alias| alias.op().is_none_or(writes))
+    }
+
     fn configured(prog: &Program) -> Self {
         let commands = |named| {
             (prog.command_checks.iter()).any(move |c: &ProgramCheck| c.op().is_some() == named)

@@ -17,7 +17,7 @@
 
 use serde_json::Value;
 
-use crate::gen_error_class::{forced, transcript};
+use crate::gen_error_class::forced;
 use crate::harness::counts;
 use crate::support::{
     BACKENDS, Verdict, assert_verdict, assert_verdict_past, check, modes, stopped_counts, tlc,
@@ -157,18 +157,8 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
         assert_eq!(interp_exit(tla, cfg), Some(want_interp), "{name} on interp");
         // a stop without an answer prints nothing first
         for b in BACKENDS.iter().copied().chain(["interp"]) {
-            // the filter could print, though none does: a compiled search asked for by name
-            // leaves TLC's output to the interpreter
             let never_listed = *name == "PrintsNeverListed";
-            let args = ["-config", "M.cfg", "M.tla"];
-            let answer = if never_listed {
-                transcript(dir.path(), b, &args)
-            } else {
-                Some(tlc(dir.path(), b, &args))
-            };
-            let Some((code, text)) = answer else {
-                continue;
-            };
+            let (code, text) = tlc(dir.path(), b, &["-config", "M.cfg", "M.tla"]);
             let expected = if never_listed || !forced(b) {
                 want_interp
             } else {

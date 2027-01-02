@@ -4,16 +4,18 @@
 use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
-use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, LocalSlot, VarId};
 
+use super::super::builtin::effects::outside_the_search;
 use super::super::entries::Evaluated;
 use super::super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
 };
+use super::super::order::WalkOrder;
 use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use super::Demand;
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
-use crate::pipeline::types::{DeclineReason, TrapReason};
+use crate::pipeline::types::DeclineReason;
 
 /// A form whose value is that of the arm or body it enters, under the same demand
 pub(super) enum Entered<'a> {
@@ -27,7 +29,7 @@ pub(super) enum Entered<'a> {
 }
 
 impl<'a> Entered<'a> {
-    pub(super) fn of(e: &'a Expr, st: &St) -> Option<Self> {
+    pub(super) fn of(e: &'a Expr, st: &St<'a>) -> Option<Self> {
         Some(match &e.kind {
             ExprKind::Label(x) => Self::Body(x),
             ExprKind::Let(g, body) => Self::Let(g, body),
@@ -96,8 +98,10 @@ enum EnabledState {
     ActionSource,
     /// The least image of a stored state under SYMMETRY, which is not the state itself
     LeastImage,
-    /// A state still being assigned, a successor the search has not stored, or the second
-    /// state of a step
+    /// The state an evaluation of Init or a constraint assigned so far, which the search has not
+    /// stored. Reading a variable it has yet to assign is TLC's error
+    Assigned,
+    /// The second state of a step
     NotStored,
 }
 
@@ -107,12 +111,8 @@ impl EnabledState {
             Mode::View if symmetry => Self::LeastImage,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
             Mode::Next | Mode::Witness => Self::ActionSource,
-            Mode::Init
-            | Mode::Candidate
-            | Mode::Step
-            | Mode::Primed
-            | Mode::WitnessPrime
-            | Mode::Post => Self::NotStored,
+            Mode::Init | Mode::Candidate => Self::Assigned,
+            Mode::Step | Mode::Primed | Mode::WitnessPrime | Mode::Post => Self::NotStored,
         }
     }
 }
@@ -125,7 +125,7 @@ impl<'a> Spec<'a> {
         entered: Entered<'a>,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         match entered {
@@ -142,19 +142,30 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn primed_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
+    fn primed_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St<'a>, d: Demand) -> R<Evaluated> {
         let next = st.successor()?;
         self.evaluated(x, env, &next, d)
     }
 
-    pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
             EnabledState::Stored => return self.enabled(a, None, env),
             EnabledState::ActionSource => {
-                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() {
+                if self.effects_of(a, env).any() {
+                    return Err(outside_the_search());
+                }
+                if self.intermediate.is_none() {
                     return self.enabled(a, None, env);
                 }
                 "an ENABLED outside a predicate over a stored state"
+            }
+            EnabledState::Assigned => {
+                let outer = self.intermediate.replace(st.clone());
+                let names = std::mem::take(&mut self.names);
+                let enabled = self.enabled(a, None, env);
+                self.names = names;
+                self.intermediate = outer;
+                return enabled;
             }
             EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
             EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
@@ -167,7 +178,7 @@ impl<'a> Spec<'a> {
         &mut self,
         frame: FrameId,
         idx: u32,
-        st: &St,
+        st: &St<'a>,
         demand: Demand,
     ) -> Option<Evaluated> {
         let ctx = LookupCtx {
@@ -193,11 +204,23 @@ impl<'a> Spec<'a> {
         Some(hit.result.clone())
     }
 
+    /// The value a name stands for, which every use of the name shares and may sort
     pub(super) fn local(
         &mut self,
         slot: LocalSlot,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let shared = self.named_value(slot, env, st, d)?;
+        Ok(shared.walked_as(WalkOrder::Unknown))
+    }
+
+    fn named_value(
+        &mut self,
+        slot: LocalSlot,
+        env: &Env<'a>,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         let Some((b, at)) = lookup(env, slot) else {
@@ -208,8 +231,16 @@ impl<'a> Spec<'a> {
         };
         if let Bound::Val(v) = b {
             return match d {
+<<<<<<< HEAD
                 Demand::Value | Demand::Assignment => Ok(v),
                 Demand::Truth(_) | Demand::Injectivity(_) => {
+||||||| 3e86a7b80
+                Demand::Value | Demand::Assignment => Ok(v),
+                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+=======
+                Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
+                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
@@ -219,12 +250,37 @@ impl<'a> Spec<'a> {
         {
             arg.read(self, st)?;
         }
+        let effects = self.effects_bound(&b, &at);
+        if effects.any()
+            && let Some(frame) = &at
+        {
+            let scoped = match &b {
+                Bound::Lazy(arg) => (arg.expr, &arg.env),
+                Bound::Let(def) if def.params.is_empty() => (&def.body, &at),
+                Bound::Let(_) | Bound::Op(_) | Bound::Val(_) => {
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "an operator used as a value",
+                    );
+                }
+            };
+            return self.effectful_name((frame, slot.idx), scoped, effects, st, d);
+        }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
+<<<<<<< HEAD
             (Demand::Value | Demand::Truth(_), Some(frame)) => Some(frame),
+||||||| 3e86a7b80
+            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
+=======
+            (
+                Demand::Value | Demand::Listed | Demand::Truth(_) | Demand::Invariant,
+                Some(frame),
+            ) => Some(frame),
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)
@@ -235,7 +291,6 @@ impl<'a> Spec<'a> {
             Bound::Val(_) => unreachable!("handled above"),
             Bound::Lazy(scoped) => s.evaluated(scoped.expr, &scoped.env, st, d),
             Bound::Let(def) if def.params.is_empty() => {
-                s.no_let_effects(def)?;
                 s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
             Bound::Let(_) | Bound::Op(_) => unsupported(
@@ -270,37 +325,19 @@ impl<'a> Spec<'a> {
         Ok(v)
     }
 
-    /// Declines a LET definition with effects: whether TLC runs them at each use or once is
-    /// a matter of how its lazy values cache, which this pass does not follow
-    pub(in crate::pipeline::specialize) fn no_let_effects(
-        &self,
-        def: &'a warpspec_sema::hir::LetDef,
-    ) -> R<()> {
-        if self.facts.effects.at(def.body.id()).any() {
-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: format!("the LET definition {} has effects", def.name),
-            }));
-        }
-        Ok(())
-    }
-
     pub(super) fn call_local(
         &mut self,
         slot: LocalSlot,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         match lookup(env, slot) {
             Some((Bound::Let(def), _)) if def.params.is_empty() && args.is_empty() => {
                 self.local(slot, env, st, d)
             }
-            Some((Bound::Let(def), at)) => {
-                self.no_let_effects(def)?;
-                self.call(&Callable::Let(def, at), args, env, st, d)
-            }
+            Some((Bound::Let(def), at)) => self.call(&Callable::Let(def, at), args, env, st, d),
             Some((Bound::Op(c), _)) => self.call(&c, args, env, st, d),
             Some((Bound::Lazy(..) | Bound::Val(_), _)) if args.is_empty() => {
                 self.local(slot, env, st, d)
@@ -329,13 +366,28 @@ impl<'a> Spec<'a> {
         })
     }
 
-    pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+    pub(super) fn read_var(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         match st.mode {
+<<<<<<< HEAD
             Mode::Next if let Some(mid) = &self.intermediate => mid.primed[v.index()]
                 .as_ref()
                 .expect("complete intermediate")
                 .observe()
                 .cloned(),
+||||||| 3e86a7b80
+            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
+                .as_ref()
+                .expect("complete intermediate")
+                .observe()
+                .clone()),
+=======
+            Mode::Next | Mode::Witness | Mode::Step | Mode::Edge
+                if let Some(mid) = &self.intermediate =>
+            {
+                let now = mid.primed[v.index()].as_ref().map(|b| b.observe().clone());
+                now.map_or_else(|| self.undefined(v, Some(e.id())), Ok)
+            }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -357,18 +409,27 @@ impl<'a> Spec<'a> {
         }
     }
 
-    pub(super) fn read_primed(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+    /// TLC's error for a variable the state it reads gives no value
+    pub(in crate::pipeline::specialize) fn undefined(
+        &mut self,
+        v: VarId,
+        site: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.fail(
+            FaultCause::UndefinedIdent,
+            format!(
+                "In evaluation, the identifier {} is either undefined or not an operator",
+                self.input.program.var_name(v)
+            ),
+            site,
+        )
+    }
+
+    pub(super) fn read_primed(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
-            Mode::Candidate => self.fail(
-                FaultCause::UndefinedIdent,
-                format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    self.input.program.var_name(v)
-                ),
-                Some(e.id()),
-            ),
+            Mode::Candidate => self.undefined(v, Some(e.id())),
             Mode::Edge => Ok(self.read_post(v)),
             Mode::Primed | Mode::WitnessPrime | Mode::Post => unsupported(
                 DeclineRule::UnsupportedActionEntry,
@@ -382,7 +443,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
-    pub(super) fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+    pub(super) fn assigned(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         if let Some(reads) = self.primed_reads.last_mut() {
             reads.record_slot(v.index());
             if matches!(st.primed.get(v.index()), Some(None) | None) {
@@ -473,16 +534,7 @@ impl<'a> Spec<'a> {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
             }
-            if self.facts.effects.at(a.id()).any() {
-                return Err(Halt::Decline(crate::pipeline::admission::Decline::path(
-                    TrapReason::Unsupported,
-                    DeclineReason::UnsupportedEffect {
-                        op: None,
-                        why: "an argument with effects, which TLC evaluates at each use".into(),
-                    },
-                )));
-            }
-            out.push(Bound::Lazy(LazyArgument::new(a, env, self.loops)));
+            out.push(Bound::Lazy(LazyArgument::new(a, env, self.frames.loops)));
         }
         Ok(out)
     }
@@ -520,7 +572,7 @@ impl<'a> Spec<'a> {
         c: &Callable<'a>,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         self.called(c, args, env, st, |s, body, env| {
@@ -554,7 +606,7 @@ impl<'a> Spec<'a> {
         &mut self,
         x: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let next = st.successor()?;
         let mut parts = Vec::new();

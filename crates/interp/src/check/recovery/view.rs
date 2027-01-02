@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, RecoveryGap};
 use crate::eval::Deferral;
 use crate::list::List;
 use crate::live;
@@ -14,7 +14,7 @@ use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::regenerated::Rebuilt;
 use crate::value::{Items, Value};
 
-use crate::check::failure::recovery;
+use crate::check::failure::{recovery, recovery_gap};
 use crate::check::recovery::Step;
 use crate::check::recovery::recovered_fault;
 use crate::check::search::Search;
@@ -49,7 +49,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let r = {
             let _deferred = m.defer_as(Deferral::Liveness);
             m.with_levels(level, None, || {
-                self.first_of_view_in(from, to, level, WalkOf::Checker)
+                self.first_of_view_in(from, &self.replay_key(to), level, WalkOf::Checker)
             })
         };
         m.output.prints.truncate(prints);
@@ -67,17 +67,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let (prints, regs) = (m.output.prints.len(), m.registers.values.borrow().clone());
         let r = {
             let _deferred = m.defer_as(Deferral::Liveness);
-            self.first_initial_of_view_in(to, WalkOf::Checker)
+            self.first_initial_of_view_in(&self.replay_key(to), WalkOf::Checker)
         };
         m.output.prints.truncate(prints);
         *m.registers.values.borrow_mut() = regs;
         r
     }
 
-    /// [`Self::first_initial_of_view`]'s walk over Init's states, counted as `by` says
-    fn first_initial_of_view_in(&self, to: u32, by: WalkOf) -> R<List<Value>> {
+    /// [`Self::first_initial_of_view`]'s walk over Init's states, to the first of key `want`,
+    /// counted as `by` says
+    fn first_initial_of_view_in(&self, want: &Value, by: WalkOf) -> R<List<Value>> {
         let (m, prog) = (self.m, self.prog);
-        let want = self.replay_key(to);
         let mut buf = vec![None; prog.hir.vars.len()];
         let mut found: Option<List<Value>> = None;
         let res = {
@@ -93,7 +93,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let t = t.to_list();
                 let (key, norm_t) = self.key_and_state(&t, 1)?;
                 let t = norm_t.unwrap_or(t);
-                if key == want {
+                if key == *want {
                     *found = Some(t);
                 }
                 Ok(true)
@@ -118,24 +118,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         })
     }
 
-    /// [`Self::first_of_view`]'s walk over the successors of `from` at TLC level `level`, which
-    /// leaves the machine's level there for the caller to restore, and counts what it gives as
-    /// `by` says
+    /// [`Self::first_of_view`]'s walk over the successors of `from` at TLC level `level`, to the
+    /// first of key `want`, which leaves the machine's level there for the caller to restore,
+    /// and counts what it gives as `by` says
     fn first_of_view_in(
         &self,
         from: &List<Value>,
-        to: u32,
+        want: &Value,
         level: u64,
         by: WalkOf,
     ) -> R<Option<(Label, List<Value>)>> {
         let (m, prog) = (self.m, self.prog);
-        let want = self.replay_key(to);
         let cap = prog.max_set_size;
         let mut buf = vec![None; prog.hir.vars.len()];
         // the match and the action it is in, once found
         let mut matched: Option<(u64, Label, List<Value>)> = None;
         let mut rebuilt = Rebuilt::new(m, by == WalkOf::Tlc);
-        let mut problem: Option<&'static str> = None;
+        let mut problem: Option<Fault> = None;
         let _level = m.at_level(level);
         // set once an action matched or passed the cap: TLC finishes that action and enters
         // no other
@@ -149,7 +148,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     return Ok(false);
                 }
                 if rebuilt.next(act) > cap {
-                    *problem = Some("an action generating more than -maxSetSize successors");
+                    *problem = Some(recovery_gap(
+                        RecoveryGap::MaxSetSize,
+                        "an action generating more than -maxSetSize successors",
+                    ));
                     done.set(true);
                     return Ok(false);
                 }
@@ -164,7 +166,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 let (key, norm_t) = key_res?;
                 let t = norm_t.unwrap_or(t);
-                if key == want {
+                if key == *want {
                     *matched = Some((split, act.label(), t));
                     done.set(true);
                 }
@@ -200,9 +202,30 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Err(f) => return Err(recovered_fault(f.fault)),
         }
         if let Some(p) = problem {
-            return Err(recovery(p));
+            return Err(p);
         }
         Ok(matched.map(|(_, l, t)| (l, t)))
+    }
+
+    /// The state of key `want` as TLC recovers it, with the effects of doing so: by Init where
+    /// `from` is None, else by Next from state `from` at depth `level`
+    fn recover_to(&self, from: Option<&List<Value>>, want: &Value, level: u64) -> R<List<Value>> {
+        self.m.with_levels(0, None, || match from {
+            None => self.first_initial_of_view_in(want, WalkOf::Tlc),
+            Some(from) => self
+                .first_of_view_in(from, want, level, WalkOf::Tlc)?
+                .map(|(_, state)| state)
+                .ok_or_else(|| recovery("a lasso step Next does not give again")),
+        })
+    }
+
+    /// The step back from a lasso's last state `from`, at depth `level`, to the one of key
+    /// `want`, as TLC recovers it
+    fn close_at(&self, from: &List<Value>, want: &Value, level: u64) -> R<()> {
+        self.m
+            .with_levels(level, None, || self.first_of_view_in(from, want, level, WalkOf::Tlc))?
+            .ok_or_else(|| recovery("a missing lasso closing action"))?;
+        Ok(())
     }
 
     /// Every successor of `from`, in the order Next generates them, with its action's split,
@@ -404,27 +427,46 @@ impl<'s, 'm, 'p, E: Evidence> ViewReplay<'s, 'm, 'p, E> {
     }
 }
 
-impl<E: Evidence> live::Replay for ViewReplay<'_, '_, '_, E> {
+impl<E: Evidence> live::RecoverSteps for ViewReplay<'_, '_, '_, E> {
     fn recover_step(&self, from: Option<&List<Value>>, to: u32, level: u64) -> R<List<Value>> {
-        let s = self.search;
-        s.m.with_levels(0, None, || match from {
-            None => s.first_initial_of_view_in(to, WalkOf::Tlc),
-            Some(from) => s
-                .first_of_view_in(from, to, level, WalkOf::Tlc)?
-                .map(|(_, state)| state)
-                .ok_or_else(|| recovery("a lasso step Next does not give again")),
-        })
+        self.search
+            .recover_to(from, &self.search.replay_key(to), level)
     }
 
     fn close_cycle(&self, from: &List<Value>, to: u32, level: u64) -> R<()> {
-        let s = self.search;
-        s.m.with_levels(level, None, || {
-            s.first_of_view_in(from, to, level, WalkOf::Tlc)
-        })?
-        .ok_or_else(|| recovery("a missing lasso closing action"))?;
-        Ok(())
+        self.search
+            .close_at(from, &self.search.replay_key(to), level)
+    }
+}
+
+/// TLC's recovery of a counterexample over states a search need not have kept, with no VIEW
+/// and no SYMMETRY, so a state is its own key
+pub(in crate::check) struct StateReplay<'s, 'm, 'p, E> {
+    pub(in crate::check) search: &'s Search<'m, 'p, E>,
+    pub(in crate::check) states: &'s [List<Value>],
+}
+
+impl<E: Evidence> StateReplay<'_, '_, '_, E> {
+    fn key(&self, to: u32) -> R<Value> {
+        let state = self
+            .states
+            .get(to as usize)
+            .ok_or_else(|| recovery("a state outside the counterexample"))?;
+        Ok(Value::tuple(Items::small_shared(state.clone())))
+    }
+}
+
+impl<E: Evidence> live::RecoverSteps for StateReplay<'_, '_, '_, E> {
+    fn recover_step(&self, from: Option<&List<Value>>, to: u32, level: u64) -> R<List<Value>> {
+        self.search.recover_to(from, &self.key(to)?, level)
     }
 
+    fn close_cycle(&self, from: &List<Value>, to: u32, level: u64) -> R<()> {
+        self.search.close_at(from, &self.key(to)?, level)
+    }
+}
+
+impl<E: Evidence> live::Replay for ViewReplay<'_, '_, '_, E> {
     fn number(&self, s: &List<Value>) -> R<u32> {
         let h = Value::seq_hash(s.iter());
         let gate = &self.search.m.limits.memory;
@@ -490,7 +532,8 @@ impl<E: Evidence> live::Replay for ViewReplay<'_, '_, '_, E> {
                     }
                 };
                 if count > cap {
-                    return Err(recovery(
+                    return Err(recovery_gap(
+                        RecoveryGap::MaxSetSize,
                         "an action generating more than -maxSetSize successors",
                     ));
                 }

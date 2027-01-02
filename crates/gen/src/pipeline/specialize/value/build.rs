@@ -10,6 +10,7 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
+use super::super::order::WalkOrder;
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
@@ -19,7 +20,7 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -28,22 +29,24 @@ impl<'a> Spec<'a> {
         &mut self,
         xs: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let vs = self.each_value(xs, env, st)?;
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
+        let order = WalkOrder::written(vs.as_slice().into(), self.frames.loops);
         let set = self.make_set(vs, id)?;
-        self.demanded(Evaluated::new(set, raw).reducible(true), d, id)
+        let built = Evaluated::new(set, raw).reducible(true).walked_as(order);
+        self.demanded(built, d, id)
     }
 
     pub(super) fn record(
         &mut self,
         fs: &'a [(Name, Expr)],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let vs = fs
@@ -167,7 +170,7 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         binds: &'a [Bind],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<Evaluated> {
         let id = Some(e.id());
@@ -181,7 +184,7 @@ impl<'a> Spec<'a> {
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
         let Some(statics) = all_static(&sets) else {
-            let counted = exact && sets.len() == 1 && !self.facts.effects.at(body.id()).any();
+            let counted = exact && sets.len() == 1 && !self.effects_under(body, 1, env).any();
             let plan = self.materialization(charge, counted, id)?;
             let first = self.b.sites().len();
             let result = self.collect_set(map, (binds, sets.clone()), body, env, st, id)?;
@@ -225,7 +228,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -246,6 +249,7 @@ impl<'a> Spec<'a> {
         let raising = if builds {
             self.raising.source_demoted()
         } else {
+            self.read_later(body, 1, env)?;
             self.raising.entry()
         };
         if let [bind] = binds
@@ -316,7 +320,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         statics: &[CanonValue],
         (width, raising): (TupleWidth, super::super::Raising),
     ) -> R<CoreVal> {
@@ -343,7 +347,7 @@ impl<'a> Spec<'a> {
 
     /// The entry `body` of a function whole. TLC may leave the function unbuilt, or build it
     /// later, so an error here stops the run instead ([`super::super::Raising::Entry`])
-    fn built_entry(&mut self, body: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    fn built_entry(&mut self, body: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         self.raising(self.raising.entry(), |s| s.value(body, env, st))
     }
 
@@ -356,7 +360,7 @@ impl<'a> Spec<'a> {
         domain: CoreVal,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         if self.input.request.target().is_gpu() {
@@ -411,7 +415,7 @@ impl<'a> Spec<'a> {
         sets: Vec<CoreVal>,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         let id = Some(at);
@@ -482,7 +486,7 @@ impl<'a> Spec<'a> {
         bind: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<CanonValue>> {
         let ExprKind::FuncSet(dom, rng) = &bind.set.kind else {
             return Ok(None);
@@ -582,7 +586,7 @@ impl<'a> Spec<'a> {
         r: &'a Expr,
         id: Option<ExprId>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         normalize: bool,
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
@@ -637,10 +641,17 @@ impl<'a> Spec<'a> {
                 .checked_mul(rs.len())
                 .is_some_and(|n| n <= FUNC_SET_CASES)
         }) else {
-            return unsupported(
-                DeclineRule::RuntimeOperand,
-                "a set of functions over a set known only at run time",
-            );
+            let CoreVal::Static(dom) = &dom else {
+                return unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "a set of functions over a set known only at run time",
+                );
+            };
+            let keys = self.set_members(dom, id)?.to_vec();
+            let range = self.factor(rng, r, env, st);
+            return self.dynamic_product(vec![range; keys.len()], id, move |s, members| {
+                s.make_function(keys.into_iter().zip(members).collect(), id)
+            });
         };
         let mut pairs = Vec::with_capacity(ds.len() * rs.len());
         for di in &ds {
@@ -658,7 +669,7 @@ impl<'a> Spec<'a> {
         fs: &'a [(warpspec_sema::hir::Name, Expr)],
         id: Option<ExprId>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
@@ -700,7 +711,7 @@ impl<'a> Spec<'a> {
         xs: &'a [Expr],
         id: Option<ExprId>,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());
@@ -747,9 +758,9 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
+        let most = match self.regs {
+            Some(_) => INIT_LISTED,
+            None => super::super::MAX_UNROLL,
         };
         let rows = ops::product_rows(factors, most, what);
         let rows = self.op(rows, id)?;
@@ -880,7 +891,7 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
 }
 
 /// The set `domain` is when its members are known at compile time
-pub(super) fn static_domain(domain: &Domain) -> Option<CanonValue> {
+pub(in crate::pipeline::specialize) fn static_domain(domain: &Domain) -> Option<CanonValue> {
     match domain {
         Domain::Set(CoreVal::Static(set)) => Some(set.clone()),
         Domain::Set(CoreVal::Dynamic(..)) | Domain::Interval { .. } => None,

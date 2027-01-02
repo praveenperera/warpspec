@@ -1431,10 +1431,10 @@ Prop == <>[][ToString(DOMAIN f') = "2..2"]_b
             (r.stats.generated, r.stats.distinct, r.stats.queue),
             (160, 80, 0)
         );
-        let Verdict::LivenessViolated { property, lasso } = r.verdict else {
+        let Verdict::LivenessViolated { properties, lasso } = r.verdict else {
             panic!("ParLiveDom with {workers} workers: {:?}", r.verdict);
         };
-        assert_eq!(property, "Prop");
+        assert_eq!(properties, "Prop");
         assert_eq!((lasso.stem, lasso.cycle), (0, 2));
         for (i, b) in [false, true].into_iter().enumerate() {
             assert_eq!(

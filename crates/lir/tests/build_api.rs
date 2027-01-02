@@ -18,8 +18,9 @@ use std::process::Command;
 
 use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Liveness, Pass, Table, Ty};
+use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Liveness, Pass, SinkProtocol, Table, Ty};
 use warpspec_lir::opt::optimize;
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 use warpspec_lir::{
     Dialect, GpuModule, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe,
 };
@@ -41,7 +42,7 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let mask_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
 
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1)
         .set_check_deadlock(true)
         .set_invariants(vec!["InBounds".into()], true);
@@ -387,7 +388,7 @@ fn direct_built_model_matches_across_interp_c_and_rust_emit() {
         },
     )
     .expect("emit_rust");
-    assert!(emitted.features.uses_sink);
+    assert!(emitted.features.sinks.contains(&SinkProtocol::Search));
     assert!(emitted.features.uses_live);
 
     let harness = format!(
@@ -448,7 +449,7 @@ fn main() {{
 
 #[test]
 fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1).set_check_deadlock(false);
     mb.add_u64_const("W", 1).unwrap();
     mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
@@ -954,7 +955,7 @@ fn main() {{
 
 #[test]
 fn builder_rejects_all_malformed_constructs() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
 
     // Invalid identifiers (empty, digit prefix, Rust 2024 keyword `gen`, `match`).
     for bad in ["", "123abc", "gen", "match", "a-b"] {
@@ -984,7 +985,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     // Undefined forward declaration caught on `finish()`.
-    let mut mb_undef = ModuleBuilder::new();
+    let mut mb_undef = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_undef
         .declare_func("missing", vec![], Ty::Unit, false)
         .unwrap();
@@ -1197,7 +1198,7 @@ fn builder_rejects_all_malformed_constructs() {
     // is rejected, and `Interp::new` also refuses duplicate safety/liveness names.
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-    let mut mb_dup_live = ModuleBuilder::new();
+    let mut mb_dup_live = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_dup_live
         .set_init(1, vec![0], 1)
         .set_check_deadlock(false);
@@ -1230,7 +1231,7 @@ fn builder_rejects_all_malformed_constructs() {
         })
         .unwrap();
     // Missing `live_step` or wrong `live_state` signature in `build_live` is rejected.
-    let mut mb_missing_step = ModuleBuilder::new();
+    let mut mb_missing_step = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_missing_step.set_init(1, vec![0], 1);
     assert!(matches!(
         mb_missing_step.build_live(0, 0, ok_tables.clone(), |lb| {
@@ -1243,7 +1244,7 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::InvalidLiveness(_))
     ));
-    let mut mb_bad_sig = ModuleBuilder::new();
+    let mut mb_bad_sig = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_sig.set_init(1, vec![0], 1);
     assert!(matches!(
         mb_bad_sig.build_live(0, 0, ok_tables.clone(), |lb| {
@@ -1257,7 +1258,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidLiveness(_))
     ));
     // Out-of-range parameter local in a raw `Live` passed via `set_liveness` returns `Err`, not panic.
-    let mut mb_bad_local = ModuleBuilder::new();
+    let mut mb_bad_local = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_local.set_init(1, vec![0], 1);
     let mut bad_live = match mb_dup_live.clone().finish().unwrap().live {
         warpspec_lir::ir::Liveness::Lowered(l) => l,
@@ -1270,7 +1271,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidLiveness(_))
     ));
     // Non-unit function that can fall through without returning is rejected at build time.
-    let mut mb_fallthrough = ModuleBuilder::new();
+    let mut mb_fallthrough = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     assert!(matches!(
         mb_fallthrough.func("no_ret", Ty::Int(Int::U32), false, |_fb| Ok(())),
         Err(BuildError::MissingReturn { ref func, .. }) if func == "no_ret"
@@ -1339,16 +1340,8 @@ fn builder_rejects_all_malformed_constructs() {
         Err(VerifyError::Malformed { item, .. }) if item == "live_dup_helper"
     ));
 
-    // `meta.init_pruned` without `pruned_checks && pruned_lowered` is rejected by `finish`.
-    let mut mb_bad_pruned = ModuleBuilder::new();
-    mb_bad_pruned.set_init(1, vec![0], 1);
-    mb_bad_pruned.meta_mut().init_pruned = vec![1];
-    assert!(matches!(
-        mb_bad_pruned.finish(),
-        Err(BuildError::InvalidMeta(_))
-    ));
-    // Inline `sink_pruned` without `pruned_checks && pruned_lowered` is also rejected by `finish`.
-    let mut mb_unmarked_pruned = ModuleBuilder::new();
+    // Inline `sink_pruned` without lowered checks on pruned states is rejected by `finish`.
+    let mut mb_unmarked_pruned = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_unmarked_pruned.set_init(1, vec![0], 1);
     mb_unmarked_pruned
         .func("successors", Ty::Int(Int::U32), true, |fb| {
@@ -1361,12 +1354,11 @@ fn builder_rejects_all_malformed_constructs() {
         mb_unmarked_pruned.finish(),
         Err(BuildError::InvalidMeta(_))
     ));
-    // Explicit `HAS_PRUNED_CHECKS = false` disagreeing with `meta.pruned_checks = true` is rejected.
-    let mut mb_bad_hpc = ModuleBuilder::new();
+    // Explicit `HAS_PRUNED_CHECKS = false` disagreeing with the checks the module holds is rejected.
+    let mut mb_bad_hpc = ModuleBuilder::new(CheckCoverage::Complete(PrunedChecks::Lowered(
+        PrunedCodes::canonical(vec![1]),
+    )));
     mb_bad_hpc.set_init(1, vec![0], 1);
-    mb_bad_hpc.meta_mut().pruned_checks = true;
-    mb_bad_hpc.meta_mut().pruned_lowered = true;
-    mb_bad_hpc.meta_mut().init_pruned = vec![1];
     mb_bad_hpc
         .add_bool_const("HAS_PRUNED_CHECKS", false)
         .unwrap();
@@ -1376,9 +1368,9 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Foreign `ConstRef` from another `ModuleBuilder` (different type, missing, or even same
     // name and same type with a different value) is rejected with `BuildError::ForeignConst`.
-    let mut mb_const_a = ModuleBuilder::new();
+    let mut mb_const_a = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let foreign_k = mb_const_a.add_u32_const("K", 1).unwrap();
-    let mut mb_const_b = ModuleBuilder::new();
+    let mut mb_const_b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_const_b.add_u64_const("K", 0).unwrap();
     assert!(matches!(
         mb_const_b.func("bad_foreign_const", Ty::Int(Int::U64), false, |fb| {
@@ -1387,7 +1379,7 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::ForeignConst(_))
     ));
-    let mut mb_const_same_ty = ModuleBuilder::new();
+    let mut mb_const_same_ty = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_const_same_ty.add_u32_const("K", 2).unwrap();
     assert!(matches!(
         mb_const_same_ty.func("bad_foreign_same_ty", Ty::Int(Int::U32), false, |fb| {
@@ -1395,7 +1387,7 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::ForeignConst(_))
     ));
-    let mut mb_const_c = ModuleBuilder::new();
+    let mut mb_const_c = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     assert!(matches!(
         mb_const_c.func("bad_missing_const", Ty::Int(Int::U32), false, |fb| {
             fb.body().ret(foreign_k.val())
@@ -1403,7 +1395,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::ForeignConst(_))
     ));
     // Cloned `ModuleBuilder` gets a fresh `mod_id`, and `BlockBuilder::const_val` carries it too.
-    let mut mb_orig = ModuleBuilder::new();
+    let mut mb_orig = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut mb_cloned = mb_orig.clone();
     let orig_k = mb_orig.add_u32_const("K", 1).unwrap();
     mb_cloned.add_u32_const("K", 2).unwrap();
@@ -1429,7 +1421,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Aliased `&mut` + `&` call arguments (`helper(&mut x, &x)`) are rejected at build time so
     // C++/CUDA/MSL and `Interp` can never disagree on aliasing.
-    let mut mb_alias = ModuleBuilder::new();
+    let mut mb_alias = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_alias
         .func("helper", Ty::Int(Int::U32), false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1455,7 +1447,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidPass { .. })
     ));
 
-    let mut mb_mismatch = ModuleBuilder::new();
+    let mut mb_mismatch = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_mismatch.set_check_deadlock(true);
     mb_mismatch.add_bool_const("CHECK_DEADLOCK", false).unwrap();
     assert!(matches!(
@@ -1464,7 +1456,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     // Non-canonical `W` type (e.g. `u32` instead of `u64`/`usize`) is rejected by `finish`.
-    let mut mb_bad_w_ty = ModuleBuilder::new();
+    let mut mb_bad_w_ty = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_w_ty.set_init(1, vec![0], 1);
     mb_bad_w_ty.add_u32_const("W", 1).unwrap();
     assert!(matches!(
@@ -1472,7 +1464,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "W"
     ));
     // Non-canonical `INIT` element type (`[[u32; 1]; 1]` instead of `[[u64; 1]; 1]`) is rejected.
-    let mut mb_bad_init_ty = ModuleBuilder::new();
+    let mut mb_bad_init_ty = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_init_ty.set_init(1, vec![0], 1);
     mb_bad_init_ty
         .add_const(
@@ -1487,7 +1479,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Even an explicit `INIT` constant whose type and values match `meta.init` is rejected
     // because `INIT` is owned exclusively by `Meta`.
-    let mut mb_matching_init = ModuleBuilder::new();
+    let mut mb_matching_init = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_matching_init.set_init(1, vec![0], 1);
     mb_matching_init
         .add_const(
@@ -1501,7 +1493,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
     // `sink_emit` with the wrong word count (`[u64; 1]` when `W = 2`) is rejected.
-    let mut mb_bad_emit_w = ModuleBuilder::new();
+    let mut mb_bad_emit_w = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_emit_w.set_init(2, vec![0, 0], 1);
     assert!(matches!(
         mb_bad_emit_w.func("successors", Ty::Int(Int::U32), true, |fb| {
@@ -1518,7 +1510,7 @@ fn builder_rejects_all_malformed_constructs() {
         })
     ));
     // Also rejected in `finish()` if `set_init(2, ...)` is called AFTER defining `successors`.
-    let mut mb_bad_emit_late = ModuleBuilder::new();
+    let mut mb_bad_emit_late = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_emit_late
         .func("successors", Ty::Int(Int::U32), true, |fb| {
             let mut b = fb.body();
@@ -1539,14 +1531,14 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Partial initial-state rows (`meta.init.len()` not a multiple of `meta.words`) are rejected
     // even when no explicit `INIT` constant is declared.
-    let mut mb_partial_init = ModuleBuilder::new();
+    let mut mb_partial_init = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_partial_init.set_init(2, vec![7], 1);
     assert!(matches!(
         mb_partial_init.finish(),
         Err(BuildError::InvalidMeta(_))
     ));
     // Foreign label handle saved from function A's `labeled` block cannot exit function B's block.
-    let mut mb_lbl = ModuleBuilder::new();
+    let mut mb_lbl = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut leaked_lbl = None;
     mb_lbl
         .func("lbl_a", Ty::Unit, false, |fb| {
@@ -1579,7 +1571,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::SignatureMismatch { ref func, .. }) if func == "late_param"
     ));
 
-    let mut mb_init_gen = ModuleBuilder::new();
+    let mut mb_init_gen = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_init_gen.set_init(1, vec![0], 5);
     mb_init_gen.add_u64_const("INIT_GENERATED", 1).unwrap();
     assert!(matches!(
@@ -1587,7 +1579,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT_GENERATED"
     ));
 
-    let mut mb_init_states = ModuleBuilder::new();
+    let mut mb_init_states = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_init_states.set_init(1, vec![0], 1);
     mb_init_states
         .add_const(
@@ -1600,7 +1592,7 @@ fn builder_rejects_all_malformed_constructs() {
         mb_init_states.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
-    let mut mb_init_at = ModuleBuilder::new();
+    let mut mb_init_at = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_init_at.set_init(1, vec![0], 1);
     mb_init_at.meta_mut().init_at = vec![0];
     mb_init_at.add_u32_table("INIT_AT", &[0]).unwrap();
@@ -1614,7 +1606,7 @@ fn builder_rejects_all_malformed_constructs() {
         "INIT_EVAL_ERROR",
         "INIT_CONSTRAINT_ERROR",
     ] {
-        let mut mb_res = ModuleBuilder::new();
+        let mut mb_res = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         mb_res.add_u32_const(reserved_meta_const, 0).unwrap();
         assert!(matches!(
             mb_res.finish(),
@@ -1623,7 +1615,7 @@ fn builder_rejects_all_malformed_constructs() {
     }
 
     // LiveBuilder rejects colliding mapped names (`live_state` + `state`) and live constant names (`ON`).
-    let mut mb_live_col = ModuleBuilder::new();
+    let mut mb_live_col = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut empty_tables = BTreeMap::new();
     empty_tables.insert("atom_names".into(), Table::List(vec![]));
     empty_tables.insert("fair".into(), Table::List(vec![]));
@@ -1660,7 +1652,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidIdent(_))
     ));
     // Top-level function colliding with reserved metadata item `INVARIANT_NAMES` is rejected.
-    let mut mb_fn_meta = ModuleBuilder::new();
+    let mut mb_fn_meta = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     assert!(matches!(
         mb_fn_meta.func("INVARIANT_NAMES", Ty::Unit, false, |fb| fb
             .body()
@@ -1669,7 +1661,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     // Local handles captured from one function cannot be used in another function.
-    let mut mb_foreign = ModuleBuilder::new();
+    let mut mb_foreign = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let mut stolen_local = None;
     let mut stolen_typed = None;
     mb_foreign
@@ -1709,7 +1701,7 @@ fn builder_rejects_all_malformed_constructs() {
 
 #[test]
 fn abi_helpers_evaluate_effectful_operands_once() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     // Increments `counter` and returns its pre-increment value.
     mb.func("tick", Ty::Int(Int::U32), false, |fb| {
         let counter = fb.param_typed::<u32>("counter", Pass::RefMut)?;
@@ -1812,7 +1804,7 @@ fn main() {{
 
 #[test]
 fn c_emitter_hoists_nested_blocks_without_lambdas_for_msl_and_cuda() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0u64], 1);
     mb.set_check_deadlock(false);
     mb.add_abi_model_consts().unwrap();
@@ -2388,8 +2380,8 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
     use warpspec_lir::gpu::Kind;
     use warpspec_lir::{lower_cpu_module, lower_module};
 
-    let build_base = |pruned_checks: bool, pruned_lowered: bool| {
-        let mut mb = ModuleBuilder::new();
+    let build_base = |checks: CheckCoverage| {
+        let mut mb = ModuleBuilder::new(checks);
         mb.set_init(1, vec![0u64], 1);
         mb.set_check_deadlock(false);
         mb.add_abi_model_consts().unwrap();
@@ -2430,14 +2422,11 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
             fb.body().ret(cur)
         })
         .unwrap();
-        let mut m = mb.finish().unwrap();
-        m.meta.pruned_checks = pruned_checks;
-        m.meta.pruned_lowered = pruned_lowered;
-        m
+        mb.finish().unwrap()
     };
 
     // Valid module lowers directly to Metal, CUDA, and CPU without Rust re-parsing.
-    let ok_mod = verify(build_base(false, false)).expect("a verdict module");
+    let ok_mod = verify(build_base(CheckCoverage::UNPRUNED)).expect("a verdict module");
     for d in [Dialect::Msl, Dialect::Cuda] {
         let low = lower_module(ok_mod.clone(), "direct_ok", d).expect("direct GPU lower");
         assert_eq!(low.meta().name, "direct_ok");
@@ -2449,7 +2438,7 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
 
     // Soundness guard: a module that omits pruned checks never becomes a verdict module, the
     // only kind the CPU and GPU lowerings take, and its blocker says why
-    let skipped = build_base(true, false);
+    let skipped = build_base(CheckCoverage::Incomplete(MissingChecks::Pruned));
     let err = verify(skipped.clone()).unwrap_err();
     assert_eq!(err, VerifyError::DroppedPrunedChecks);
     assert_eq!(warpspec_lir::Blocker::from(err).kind, Kind::PrunedChecks);
@@ -2472,7 +2461,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     use warpspec_lir::ir::{Block, Expr, ExprKind, Label, Stmt};
 
     // the first index captures k before the second index writes it
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0u64], 1);
     mb.set_check_deadlock(false);
     mb.add_abi_model_consts().unwrap();
@@ -2541,7 +2530,7 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
 
     // 2. Non-clashing nested array indexing with a block index + unit-typed ExprKind::Block
     //    exiting with a `void` call must emit cleanly in MSL and CUDA C++ and match `interp`.
-    let mut mb2 = ModuleBuilder::new();
+    let mut mb2 = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb2.set_init(1, vec![0u64], 1);
     mb2.set_check_deadlock(false);
     mb2.add_abi_model_consts().unwrap();
@@ -2722,7 +2711,7 @@ fn wire_preserves_one_initial_stop_and_rejects_conflicts() {
         Some(InitStop::eval("eval").unwrap()),
         Some(InitStop::constraint("constraint").unwrap()),
     ] {
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         builder.set_init(1, vec![0], 1);
         builder.meta_mut().view = true;
         builder.meta_mut().init_stop = stop.clone();

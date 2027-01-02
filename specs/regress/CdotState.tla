@@ -13,4 +13,8 @@ LevelNext == /\ x < 4
              /\ (x' = x + 1 /\ KeepsLevel) \cdot (x' = x + 1 /\ KeepsLevel)
              /\ TLCGet("level") = (x + 3) \div 2
 AtZero == x = 0
+\* the search of ENABLED goes on from a state that leaves y unassigned, until y is read
+PartialEnabled == ENABLED ((x' = 5) \cdot (x' = x + 1 /\ y' = 3) /\ y' = 3)
+PartialRead == ENABLED ((x' = 5) \cdot (x' = x + 1 /\ y' = y))
+PartialUnchanged == ENABLED ((x' = 5) \cdot (x' = x + 1 /\ UNCHANGED y))
 ====

@@ -277,6 +277,18 @@ impl<'a> Spec<'a> {
                 Err(_) => Err(DeclineReason::IntegerWidth.into()),
             },
             Err(f) if f.is_refusal() => Err(DeclineReason::IntegerWidth.into()),
+<<<<<<< HEAD
+||||||| 3e86a7b80
+            Err(Fault::Overflow(_)) if self.phase == EffectPhase::State => {
+                Err(DeclineReason::StateArithmetic.into())
+            }
+=======
+            Err(Fault::Overflow(_))
+                if matches!(self.phase, EffectPhase::State | EffectPhase::Step) =>
+            {
+                Err(DeclineReason::StateArithmetic.into())
+            }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Err(f) => match f.class() {
                 FaultClass::Internal => {
                     unreachable!("pure integer operations have no engine state")

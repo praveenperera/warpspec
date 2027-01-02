@@ -35,7 +35,7 @@
     },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],
-      "description": "What ran a CPU check: jit, rustc or the interpreter (interp). The value c is retained for schema v1 compatibility with pre-v0.3 reports."
+      "description": "What ran a CPU check: jit or the interpreter (interp). The values c and rustc are retained for schema v1 compatibility with the reports of releases before 0.3.0 and 0.5.0."
     },
     "threads": { "type": ["integer", "null"], "minimum": 1, "description": "The CPU threads that searched. The interpreter searches on one, whatever --threads asks, where a spec needs TLC's order on one worker" },
     "workers_ran": { "type": "integer", "minimum": 1, "description": "Most workers that took work in the same search batch, or one for serial execution. Absent when not measured" },
@@ -63,8 +63,8 @@
       "description": "The counterexample of an invariant violation, deadlock, action property or evaluation error"
     },
     "trace_rebuild": {
-      "enum": ["assert", "error", "module", "undefined", "unknown", "too_many_next_states", "null_successor", "recovered_null"],
-      "description": "What TLC encountered rebuilding the final trace step, omitted on success"
+      "enum": ["assert", "error", "module", "undefined", "unknown", "too_many_next_states", "null_successor", "recovered_null", "no_initial_state"],
+      "description": "What TLC encountered recovering the initial state or rebuilding the final trace step, omitted on success"
     },
     "also_violated": {
       "type": "string",
@@ -103,7 +103,7 @@
         "outcome": { "enum": ["not_attempted", "compiled", "routed", "declined", "trapped", "limit", "encoding", "unsupported", "unsettled"] },
         "reason": {
           "description": "Stable route, compiler decline or trap identifier when recorded.",
-          "enum": [null, "graph", "continue", "tlc_runtime", "behavior_files", "stateless", "interpreter",
+          "enum": [null, "graph", "continue", "tlc_runtime", "stateless", "interpreter",
             "deadline", "table_full", "frontier_full", "compact_set_full", "frontier_overflow", "candidate_overflow",
             "intern_order", "opaque_value", "shared_union_in_register", "shared_names", "cache_filled", "detached_eval", "queue_stopped", "runtime_effects_denied", "action_split", "unresolved_check", "permutation",
             "expansion", "budget", "initial_evaluation", "integer_width", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
@@ -442,7 +442,7 @@
           "type": "object",
           "required": ["outcome"],
           "properties": {
-            "outcome": { "enum": ["answered", "declined", "encoding_overflow", "fault", "no_cargo", "paused", "stopped"] },
+            "outcome": { "enum": ["answered", "declined", "encoding_overflow", "fault", "paused", "stopped"] },
             "verdict": { "type": "string" },
             "counts": { "$ref": "#/$defs/compare_counts" }
           }
@@ -556,10 +556,17 @@
         {
           "description": "A temporal PROPERTY, with its lasso's dimensions",
           "type": "object",
-          "required": ["kind", "property", "lasso"],
+          "required": ["kind", "property", "properties", "lasso"],
           "properties": {
             "kind": { "const": "temporal" },
-            "property": { "type": "string" },
+            "property": { "type": "string", "description": "The first of `properties`" },
+            "properties": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string" },
+              "description": "Every temporal PROPERTY the lasso violates, in the cfg's order"
+            },
             "lasso": {
               "oneOf": [
                 { "type": "null" },
@@ -672,7 +679,7 @@
       "properties": {
         "kind": {
           "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level", "runtime_effect", "invariant_effect"],
-          "description": "With limit, at gives the recorded encoding trap code and detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
+          "description": "In v0.5.0, int, seq_len and set_cap mark an integer, sequence or set that Next made and its place cannot hold. The value kind marks any other value that Next made and its place cannot hold. The at field names the variable (or \"VIEW\" for a VIEW layout stop), or the operator that made the value. With limit, at gives the recorded encoding trap code. In each case detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
         },
         "at": { "type": "string" },
         "detail": { "type": "string" }
@@ -695,6 +702,7 @@
       "required": ["kind", "message", "hint"],
       "properties": {
         "reason": { "enum": ["unsupported", "unsettled", "init_encoding", "fault"], "description": "Why this backend could not give an answer, independent of the diagnostic message" },
+        "recovery": { "enum": ["earlier_twin", "max_set_size", "raised"], "description": "What leaves TLC's recovery of the counterexample unknown, where that is what stopped the check. earlier_twin: a state TLC generates first fingerprints alike; max_set_size: an action gives more than -maxSetSize successors; raised: regenerating a state raises an error" },
         "kind": {
           "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"],
           "description": "generation: startup or the compiler refused the spec before any search ran; runner: the engine that searched stopped it"
@@ -762,12 +770,13 @@
     },
     "checkpoint": {
       "type": "object",
-      "required": ["dir", "saves", "save_s", "depth", "mode", "recovered_from", "recovered_depth", "seconds_total"],
+      "required": ["dir", "saves", "save_s", "depth", "resumable", "mode", "recovered_from", "recovered_depth", "seconds_total"],
       "properties": {
         "dir": { "type": "string" },
         "saves": { "$ref": "#/$defs/count" },
         "save_s": { "$ref": "#/$defs/seconds" },
         "depth": { "type": ["integer", "null"], "minimum": 0 },
+        "resumable": { "type": "boolean", "description": "Whether --recover takes this checkpoint. False for a model that calls TLCSet, whose registers a checkpoint does not hold" },
         "mode": { "type": "string" },
         "recovered_from": { "type": ["string", "null"] },
         "recovered_depth": { "type": ["integer", "null"], "minimum": 0 },

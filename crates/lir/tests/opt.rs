@@ -10,6 +10,7 @@ pub mod fixtures;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Block, Expr, ExprKind, Int, Liveness, Module, Stmt};
 use warpspec_lir::opt::{optimize, simplify};
@@ -418,7 +419,7 @@ fn shared_chains(depth: usize) -> Module {
         build::{ModuleBuilder, StagedArg, StagedVal as V},
         ir::{Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.func("leaf", Ty::Bool, false, |f| {
         let x = f.param("x", Ty::Bool, Pass::Value)?;
         f.body().ret(x.get())
@@ -518,7 +519,7 @@ fn masked_tests_keep_the_meaning() {
         build::{ModuleBuilder, StagedVal as V},
         ir::{Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let u = Ty::Int(Int::U64);
     let field = |x: V, shift, mask| x.shift_right(V::u32(shift))?.bit_and(V::u64(mask));
     for name in [
@@ -609,7 +610,7 @@ fn traps() -> warpspec_lir::VerifiedModule {
         build::{ModuleBuilder, StagedVal as V},
         ir::{Int, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let ty = Ty::Int(Int::U64);
     for name in [
         "dead_oob",

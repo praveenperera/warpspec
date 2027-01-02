@@ -12,6 +12,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::{ConstId, Expr, ExprId, LetGroup};
 use crate::plan::{CheckPlan, ResolvedProgram};
+use crate::run_settings::RunSettings;
 use crate::symmetry::SymmetryGroup;
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
@@ -247,14 +248,8 @@ pub struct CheckerOptions {
     pub integers: IntegerPolicy,
     /// How Next enters predicates after every variable is assigned
     pub after_assigned: crate::evaluation::AfterAssigned,
-    /// TLC's `-workers`
-    pub workers: u32,
-    /// TLC's `-fp`, none where the run picks the polynomial
-    pub fp: Option<u8>,
-    /// TLC's `-seed`
-    pub seed: Option<u64>,
-    /// Whether the check reports deadlocks
-    pub check_deadlock: bool,
+    /// What the spec can read of them, with whether the check reports deadlocks
+    pub run: RunSettings,
     /// TLC's `-maxSetSize`
     pub max_set_size: u64,
 }
@@ -303,7 +298,14 @@ impl<'s> CompilerInput<'s> {
     /// Names of the active state and action constraints in the order they are asked, `None`
     /// for one that tracks a `_POSSIBLE` predicate
     pub fn constraint_names(&self) -> (Vec<Option<&str>>, Vec<Option<&str>>) {
-        let names = |cs: &[ActiveConstraint<'s>]| cs.iter().map(|c| c.name).collect();
+        let names = |cs: &[ActiveConstraint<'s>]| {
+            cs.iter()
+                .map(|c| match c.asks {
+                    ConstraintUse::Prunes => Some(c.name),
+                    ConstraintUse::Counts { .. } | ConstraintUse::Tracks => None,
+                })
+                .collect()
+        };
         (
             names(&self.checks.constraints),
             names(&self.checks.action_constraints),
@@ -529,10 +531,45 @@ pub struct ActiveCheck<'s> {
 /// One constraint startup left as a definition. TLC drops one its startup replaced with TRUE
 #[derive(Clone, Copy, Debug)]
 pub struct ActiveConstraint<'s> {
-    /// The cfg's name for it, none for one that tracks a `_POSSIBLE` predicate
-    pub name: Option<&'s str>,
-    /// The predicate to ask
+    /// The cfg's name for it or for the `_POSSIBLE` predicate it tracks
+    pub name: &'s str,
+    /// The expression TLC asks
     pub expr: &'s Expr,
+    pub asks: ConstraintUse<'s>,
+}
+
+/// What TLC asks a constraint for
+#[derive(Clone, Copy, Debug)]
+pub enum ConstraintUse<'s> {
+    /// Whether to keep the state or step
+    Prunes,
+    /// TLC's `_Possible!_Track` as its module writes it, which keeps every state and step and
+    /// counts those where `predicate` held
+    Counts {
+        /// The predicate's place among the cfg's `_POSSIBLE` names
+        place: u32,
+        predicate: &'s Expr,
+    },
+    /// `_Possible!_Track` where the cfg binds a name its module reads to something else
+    Tracks,
+}
+
+impl<'s> ActiveConstraint<'s> {
+    /// The expression of the spec that TLC evaluates, without the counting of what it gives
+    pub fn asked(&self) -> &'s Expr {
+        match self.asks {
+            ConstraintUse::Counts { predicate, .. } => predicate,
+            ConstraintUse::Prunes | ConstraintUse::Tracks => self.expr,
+        }
+    }
+
+    /// The expression that holds on every state or step kept, none where it tells nothing
+    pub fn kept_where(&self) -> Option<&'s Expr> {
+        match self.asks {
+            ConstraintUse::Prunes => Some(self.expr),
+            ConstraintUse::Counts { .. } | ConstraintUse::Tracks => None,
+        }
+    }
 }
 
 /// The checks startup made active, each set in TLC's order (`SpecProcessor.processConfigProps`):
@@ -688,6 +725,26 @@ pub struct TemporalSolution {
     pub init_nodes: usize,
     /// Ordered state literals per node (polarity in the low bit)
     pub nodes: Vec<Vec<u32>>,
+    /// The particles of TLC's tableau graph in its order, which decide the states it expands
+    /// again
+    pub particles: Vec<TemporalParticle>,
+    /// Number of initial particles at the front of the list
+    pub init_particles: usize,
+    /// Whether reaching an accepting particle violates a check
+    pub safety: bool,
+}
+
+/// One particle of TLC's tableau graph
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemporalParticle {
+    /// Ordered state literals (polarity in the low bit)
+    pub literals: Vec<u32>,
+    /// Whether a constant FALSE follows the literals, so no state is consistent with it
+    pub blocked: bool,
+    /// The particles it may step to, in TLC's order
+    pub next: Vec<u32>,
+    /// Whether it accepts every behavior from here on
+    pub accepting: bool,
 }
 
 /// A formula over the atom numbering of its check or replay
@@ -760,6 +817,9 @@ pub struct TemporalSchedule {
     pub source_atoms: Vec<usize>,
     /// TLC's evaluation schedule
     pub solutions: Vec<TemporalSolution>,
+    /// Numbered registers the search uses only as counters, whose bumps give one value in
+    /// every order
+    pub counters: Vec<i64>,
     /// State atom number of the first compound
     pub first_compound: usize,
     /// Compound predicates in dependency order

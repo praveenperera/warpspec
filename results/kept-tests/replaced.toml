@@ -22,8 +22,8 @@ reason = "A worker that panics or gives up while starting still ends the start o
 [[replaced]]
 test = "warpspec/warpspec::cache::lease::tests::a_lease_outlives_the_layout_hold_it_was_taken_under"
 change = "deleted"
-protected_by = ["warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released"]
-reason = "Takes the layout alone while the lease lives, which keeps its runner, and reclaims the runner once the lease is released"
+protected_by = ["warpspec/warpspec::cache::tests::cleaning_removes_what_old_releases_built_except_a_runner_in_use"]
+reason = "Takes the layout alone while another check holds the lease of an older release's runner, which keeps that runner, and removes it once the lease is released. The product makes no runner now"
 
 [[replaced]]
 test = "warpspec-gen/lib::pipeline::lower::rep::capacity::tests::val_info_and_layout_handle_function_repr_with_tuple_sort"
@@ -3654,6 +3654,7 @@ protected_by = ["xtask/release_corpus::release_record_reuses_only_complete_uncha
 reason = "It makes each check it made. Threads moved under the settings, and a stop after a baseline timeout is now refused by name before the checksum is read, as is one after a memory stop"
 
 [[replaced]]
+<<<<<<< HEAD
 test = "warpspec-abi/lib::trace_recovery::tests::a_printer_exception_preempts_successor_error_replay"
 change = "deleted"
 protected_by = ["warpspec-abi/lib::trace_recovery::tests::a_printer_exception_leaves_the_successor_error_to_its_replay"]
@@ -5605,3 +5606,535 @@ protected_by = [
     "warpspec/soundness_audit::startup::substituted_invariant_definition_evaluates_on_states",
 ]
 reason = "The compiled engines refused these invariants. They must now give the error TLC gives, as the interpreter does"
+||||||| 3e86a7b80
+=======
+test = "warpspec-host/lib::search::visited::tests::automatic_storage_stays_in_memory_and_takes_the_key_the_model_allows"
+change = "deleted"
+protected_by = ["warpspec-host/lib::search::visited::tests::automatic_storage_starts_in_memory_and_takes_the_key_the_model_allows"]
+reason = "Makes the same two checks of the bitmap and of the 64-bit table, on storage resolved as a run resolves it"
+
+[[replaced]]
+test = "warpspec-host/lib::storage::tests::automatic_budget_is_one_snapshot_for_all_consumers"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::storage::tests::a_growing_table_shares_half_the_memory_with_its_graph",
+    "warpspec-host/lib::storage::tests::every_store_has_the_graph_s_directory_for_every_request",
+]
+reason = "The first has the same budgets of every store and the bound of half the memory. The second has the graph's budget, its directory and the override for every request"
+
+[[replaced]]
+test = "warpspec-host/lib::storage::tests::fixed_and_explicit_limits_do_not_probe_automatic_memory"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::storage::tests::a_fixed_table_spills_only_where_the_user_says",
+    "warpspec-host/lib::storage::tests::every_store_has_the_graph_s_directory_for_every_request",
+]
+reason = "The first refuses automatic memory for a fixed table, which spills nothing unless asked. The second has the budgets of an explicit limit"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_zero_cache_limit_keeps_no_rustc_build_or_runner"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::a_zero_cache_limit_keeps_no_jit_code"]
+reason = "The JIT is the compiled engine, and a limit of 0 keeps none of its code"
+
+[[replaced]]
+test = "warpspec/cache_eviction::racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt"
+change = "deleted"
+protected_by = [
+    "warpspec/warm_traced_cache::cache_corruption_truncation_and_concurrent_writes_stay_safe",
+    "warpspec/code_cache::rebuilds_corruption_and_keys_imports_flags_and_checks",
+]
+reason = "The first races cold checks for one JIT entry, and both rebuild a damaged one"
+
+[[replaced]]
+test = "warpspec/check::a_build_with_the_cache_off_never_claims_a_rustc_runner"
+change = "deleted"
+protected_by = ["warpspec/check::a_build_with_the_cache_off_compiles_the_model"]
+reason = "A build with the cache off still compiles on the JIT, and no runner can be asked for"
+
+[[replaced]]
+test = "warpspec/check::a_pruned_runtime_tree_is_rewritten"
+change = "deleted"
+protected_by = ["warpspec/code_cache::what_removed_rustc_runners_left_is_counted_and_evicted"]
+reason = "No check unpacks runtime sources. The trees older releases left are counted and evicted"
+
+[[replaced]]
+test = "warpspec/check::cargo_build_target_config_still_runs_this_spec"
+change = "deleted"
+protected_by = ["warpspec/check::a_cargo_build_target_still_runs_this_spec_on_the_reference"]
+reason = "The same cargo configuration and spec on the reference, whose builds it also keeps apart"
+
+[[replaced]]
+test = "warpspec/check::checks_run_without_cargo_on_path"
+change = { weakened = "309184ee37c4ca0f2f5c23b4917d93435a85a5c45a1bf2e5fe8ade37e7c0c9b5" }
+protected_by = ["warpspec/removed_cpu_backend::every_spelling_of_the_flag_is_refused_by_name_in_every_command"]
+reason = "No engine needs cargo, so none stops for want of it. Asking for the removed one is refused by name"
+
+[[replaced]]
+test = "warpspec/code_cache::failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry"
+change = "deleted"
+protected_by = ["warpspec/code_cache::what_removed_rustc_runners_left_is_counted_and_evicted"]
+reason = "A check builds nothing with cargo. The builds older releases left are counted, cleaned and evicted"
+
+[[replaced]]
+test = "warpspec/conform::rustc_runners_follow_the_cache_policy"
+change = "deleted"
+protected_by = ["warpspec/conform::compiled_matchers_follow_the_cache_policy"]
+reason = "The same log and limits on the JIT: one image for two runs and none with a limit of 0"
+
+[[replaced]]
+test = "warpspec/dispatch_faults::a_failed_runner_build_is_not_a_refusal"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::engine::tests::a_probe_offered_as_a_runner_is_a_failure_and_no_decline",
+    "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy",
+]
+reason = "Nothing is built by another process. A failure of the JIT or of its claim is still a failure and no refusal"
+
+[[replaced]]
+test = "warpspec/dispatch_soundness::automatic_integer_overflow_reuses_startup_but_respects_explicit_limits"
+change = "deleted"
+protected_by = ["warpspec/dispatch_soundness::automatic_integer_overflow_reuses_startup"]
+reason = "The same prints, writes and totals. An automatic check whose explicit --int-bits is outgrown now goes on to TLC's answer on the interpreter, which the test requires"
+
+[[replaced]]
+test = "warpspec/dispatch_soundness::automatic_search_can_leave_a_default_layout_but_never_a_requested_limit"
+change = "deleted"
+protected_by = [
+    "warpspec/dispatch_soundness::automatic_search_leaves_a_layout_that_an_open_bound_outgrows",
+    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
+]
+reason = "An automatic check gives TLC's answer whoever chose the room, and a forced engine or compiled storage still stops. The specs of the old test have proven bounds, which now keep their room"
+
+[[replaced]]
+test = "warpspec/eval_errors::an_encoding_overflow_names_the_limit_a_value_passed"
+change = "deleted"
+protected_by = [
+    "warpspec/eval_errors::an_encoding_overflow_stops_only_a_forced_compiled_check",
+    "warpspec/trap_reasons::a_value_that_does_not_fit_is_named_with_its_limit",
+]
+reason = "The old spec's bound is proven, so every engine now gives TLC's 41 states. The first has the stop on an open bound, and the second the name and limit a stop gives"
+
+[[replaced]]
+test = "warpspec/everystate_cli_parity::lncheck_off_is_refused_and_checking_at_the_end_answers"
+change = "deleted"
+protected_by = [
+    "warpspec/everystate_cli_parity::lncheck_final_searches_for_the_cycles_that_off_leaves_out",
+    "warpspec/everystate_cli_parity::lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties",
+]
+reason = "The same specs with -lncheck final. With -lncheck off both now require TLC's answers in place of a refusal"
+
+[[replaced]]
+test = "warpspec/handles::signals_pause_rustc_runner_and_recover_uninterrupted_result"
+change = "deleted"
+protected_by = ["warpspec/handles::signals_pause_a_compiled_search_and_recover_the_uninterrupted_result"]
+reason = "Pauses a JIT search and a reference search by SIGTERM and SIGINT, and resumes each to the uninterrupted totals"
+
+[[replaced]]
+test = "warpspec/rustc_package::the_runtime_extracts_outside_the_checkout_and_refuses_a_changed_tree"
+change = "deleted"
+protected_by = ["warpspec/single_binary::single_binary_without_cargo_or_path_checks_all_modes"]
+reason = "The binary unpacks no sources. Copied alone to an empty directory it answers in every mode"
+
+[[replaced]]
+test = "warpspec/single_binary::single_binary_without_cargo_or_path_checks_all_modes"
+change = { weakened = "68cc6434c13bc4c5bc07adaa46430b13a14205065ee97ab3683a67fbd8d6b2f5" }
+protected_by = ["warpspec/cache_doctor::detects_corrupt_images_and_blank_directories"]
+reason = "doctor reports no cargo and no unpacked sources, as nothing uses them. The other test requires both fields to be absent"
+
+[[replaced]]
+test = "warpspec/soundness_audit::same_level::an_overflow_no_layout_holds_beside_a_violation_stops_the_check"
+change = { weakened = "ee8302d59f09ea304968308b743fefc057c287c23d6fcc50ed9d24efe95d2366" }
+protected_by = ["warpspec/widen::an_open_bound_has_the_room_of_its_own_flag"]
+reason = "--no-auto-widen no longer ends the build before the compiler declines this model, so the test requires one refusal in every mode. The other test requires an encoding stop to carry no part of an answer"
+
+[[replaced]]
+test = "warpspec/sparse_limits::explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer"
+change = "deleted"
+protected_by = [
+    "warpspec/sparse_limits::a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer",
+    "warpspec/sparse_limits::pruned_trace_holds_all_members_independently_of_the_kept_limit",
+]
+reason = "The first has the same stop where nothing proves the capacity. The second requires TLC's answer for the old spec and flags, whose capacity is proven"
+
+[[replaced]]
+test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp"
+change = "deleted"
+protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_interp"]
+reason = "The same fixtures, all with TLC's exit code. The two that were refused now answer"
+
+[[replaced]]
+test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_the_interpreter_s_refusal_under_auto"
+change = "deleted"
+protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_auto"]
+reason = "The same fixtures, all with TLC's exit code. The two that were refused now answer"
+
+[[replaced]]
+test = "warpspec/tlc::help_separates_the_options_it_runs_from_those_it_refuses"
+change = "deleted"
+protected_by = ["warpspec/tlc::help_lists_the_options_it_runs"]
+reason = "No recognized option is refused any more, so the help has one list, with -lncheck off in it"
+
+[[replaced]]
+test = "warpspec/tool_frames::compare_with_local_tlc_when_available"
+change = "deleted"
+protected_by = ["warpspec/tool_frames::the_fixtures_frames_are_tlcs"]
+reason = "The same comparison under a new name, with the jar from the one place that finds it"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::gpu_report::tests::an_encoding_hint_stays_within_its_flag"
+change = "deleted"
+code_gone = ["LimitSource"]
+reason = "The compiler no longer declines a model for a selected limit, so there is no such hint"
+
+[[replaced]]
+test = "warpspec/warpspec::dispatch::tests::internal_failures_cannot_enter_the_retry_policy"
+change = { weakened = "e6886e2f1722dc001fa264a0eca682146d374d97444366e1364a50403830624a" }
+protected_by = ["warpspec/trap_reasons::a_stop_names_its_check_only_where_the_model_has_no_other_for_it"]
+reason = "The test makes the same checks on the one engine left, and adds that an unknown check number is a fault. A full table is still a stop, and now keeps the prints that came before it. The other test has the stop's text in a whole check"
+
+[[replaced]]
+test = "warpspec/widen::locked_layout_names_the_first_field_before_search"
+change = "deleted"
+protected_by = [
+    "warpspec/widen::an_open_bound_has_the_room_of_its_own_flag",
+    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
+]
+reason = "The first has the same empty stop for each kind of limit. The second requires TLC's answer for the old specs, whose bounds are proven"
+
+[[replaced]]
+test = "warpspec/widen::only_the_constrained_length_gets_an_extra_slot"
+change = "deleted"
+protected_by = ["warpspec/widen::a_constrained_length_keeps_its_successor_with_or_without_cap_room"]
+reason = "The same spec and flags, with TLC's violation where two of the three cases stopped"
+
+[[replaced]]
+test = "xtask/lib::fuzz::oracle::tests::a_created_model_stays_while_another_check_holds_the_cache"
+change = "deleted"
+code_gone = ["CreatedModels"]
+reason = "The fuzzer leaves no runner in a cache of the product. The reference trims its own store"
+
+[[replaced]]
+test = "xtask/lib::fuzz::oracle::tests::a_run_owns_only_a_model_it_created"
+change = "deleted"
+protected_by = ["xtask/lib::fuzz::oracle::tests::each_backend_runs_its_own_program"]
+reason = "Has the same three states of the cache. A run names no directory to remove"
+
+[[replaced]]
+test = "xtask/lib::fuzz::oracle::tests::warpspec_reports"
+change = { weakened = "97c10d4cf8efff7432c4c78a6ab64a2f1b73575bf7881d2b735caef56cfbb36c" }
+protected_by = ["xtask/lib::fuzz::oracle::tests::each_backend_runs_its_own_program"]
+reason = "A run names no directory to remove. The other test reads the rest of the cache's report"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::runner::tests::a_failed_publication_leaves_no_entry_and_never_takes_a_foreign_directory"
+change = "deleted"
+code_gone = ["RunnerEntry"]
+reason = "The product writes no runner, so it has none to publish or to find incomplete"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::runner::tests::a_runner_is_complete_only_while_its_stamp_names_its_bytes"
+change = "deleted"
+code_gone = ["RunnerEntry"]
+reason = "The product writes no runner, so it has none to publish or to find incomplete"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released"
+change = "deleted"
+protected_by = ["warpspec/warpspec::cache::tests::cleaning_removes_what_old_releases_built_except_a_runner_in_use"]
+reason = "The same eviction beside a lease, of the runners older releases left"
+
+[[replaced]]
+test = "warpspec/duplicate_init::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/duplicate_init::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/duplicate_init::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/fp128::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/fp128::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/fp128::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/generate_mode::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/generate_mode::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/generate_mode::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/native_package::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/native_package::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/native_package::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/runner_wire::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/runner_wire::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/runner_wire::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/rustc_package::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/rustc_package::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/rustc_package::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/warpspec::runner::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::child::lifecycle_tests::progress_filter_preserves_diagnostics_and_propagates_pipe_errors"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/warpspec::runner::pause::tests::forwarded_signal_survives_before_handler_install"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::pause::tests::forwarded_signal_survives_before_handler_install"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec/warpspec::runner::rustc::tests::identical_source_keeps_installed_models_separate"
+change = "deleted"
+protected_by = ["warpspec-reference/units::rustc::tests::identical_source_keeps_installed_models_separate"]
+reason = "The same test, in the reference that now holds the code"
+
+[[replaced]]
+test = "warpspec-gen/analysis_models::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/checkpoint_coordination::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/context_matrix::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/corpus_coverage::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/finite_domains::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/hostile_text::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/jit_perf_parity::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/layout_register_forms::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/let_provenance::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/maps::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_builtins::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_fast_symmetry::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_lost_jit_limits::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_packed_queues::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_set_counting::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_shared_reads::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_small_shapes::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_startup_consts::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_tagged_scalar_compare::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/perf_temp_set_masks::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_analysis::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_liveness::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_parity::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/set_builtins::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/set_vectors::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec-gen/symmetry::parity::Decline::from"
+change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
+protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
+reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec/check::a_pruned_successor_past_its_cap_passes_or_names_what_overflowed"
+change = "deleted"
+protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes", "warpspec/trap_reasons::each_value_that_outgrows_its_room_is_named"]
+reason = "The same models in the same modes. The wide one now passes with TLC's totals where it stopped, as its bound is proven. A sequence past an open bound still stops and is named"
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f

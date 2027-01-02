@@ -2,8 +2,8 @@
 
 The arena compiled checks keep their dynamic values in. Equal TLA+ values get one 32-bit
 handle, so a state holds handles in fixed-width words and compares by them. The canonical
-values, their order and their operators are `warpspec-value`'s. Every runner a check compiles
-embeds both crates.
+values, their order and their operators are `warpspec-value`'s. Both the JIT's
+search drivers and the runners of `crates/reference` link both crates.
 
 ## Ownership
 

@@ -7,11 +7,18 @@ use super::Route;
 use crate::device::{SearchOptions, Spill, TraceLimit, Visited};
 use crate::request::settings::{GraphBudget, LiveSpillRam};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
-use crate::runner::storage::{self, Memory, Storage, Table as Keys};
+use crate::runner::storage::{Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::types::GenerationLimit;
+<<<<<<< HEAD
 use warpspec_interp::{LiveEffects, ReadyRun, Stop};
+||||||| 3e86a7b80
+use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
+=======
+use warpspec_host::Memory;
+use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 /// Options that no search takes together, and why
 pub(super) struct Refusal(String);
@@ -137,23 +144,38 @@ pub(super) struct Plan {
     pub(super) storage: Storage,
     pub(super) depth: Option<NonZeroU32>,
     /// The option that bars the interpreter whatever the spec
+<<<<<<< HEAD
     barred: Option<NeedsCompiled>,
     live_spill_ram: LiveSpillRam,
     /// Whether the command names the interpreter as its engine
     asks_interpreter: bool,
     /// The breadth-first search a GPU runs for these options
     pub(super) gpu: SearchOptions,
+||||||| 3e86a7b80
+    barred: Option<NeedsCompiled>,
+    live_spill_ram: Option<u64>,
+=======
+    pub(super) barred: Option<NeedsCompiled>,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
     pub(super) graph: Option<&'static str>,
+<<<<<<< HEAD
+||||||| 3e86a7b80
+    /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
+    draws_graph: bool,
+=======
+    /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
+    pub(super) draws_graph: bool,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     /// Whether an effect-free run of the interpreter beside this check can answer in its place
     pub(super) probes: bool,
     /// Whether a CPU engine may answer
-    admits_cpu: bool,
+    pub(super) admits_cpu: bool,
     /// Whether TLC's message stream takes its runtime events from the interpreter at once,
     /// where a compiled engine was not asked for
-    streams_from_interpreter: bool,
+    pub(super) streams_from_interpreter: bool,
 }
 
 /// A [`Plan`] joined with the spec that loaded, which settles who may search for the check
@@ -201,6 +223,7 @@ impl Plan {
     /// Whether a spec that builds a temporal graph, as `has_liveness` says, builds it under
     /// `WARPSPEC_LIVE_SPILL_RAM`, a budget only the compiled CPU search can spill past
     pub(super) fn spills_graph(&self, has_liveness: bool) -> bool {
+<<<<<<< HEAD
         has_liveness && !matches!(self.live_spill_ram, LiveSpillRam::Unset)
     }
 
@@ -220,11 +243,26 @@ impl Plan {
         !self.asks_interpreter
             && self.storage.spill.is_some()
             && !matches!(self.storage.table, Keys::Compact(_))
+||||||| 3e86a7b80
+        has_liveness && self.live_spill_ram.is_some()
+=======
+        has_liveness && self.storage.live_ram.is_some()
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 
     /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
     pub(super) fn refuses_view(&self, has_view: bool) -> bool {
         has_view && matches!(self.storage.table, Keys::Compact(_))
+    }
+
+    /// The storage a breadth-first search of this check runs on. A fixed table bounds only the
+    /// search TLC would bound, as `bounded_by_slots` says of the spec's checks
+    pub(super) fn search_storage(&self, bounded_by_slots: bool) -> Storage {
+        let compact = matches!(self.storage.table, Keys::Compact(_));
+        Storage {
+            slots: self.storage.slots.filter(|_| compact || bounded_by_slots),
+            ..self.storage.clone()
+        }
     }
 
     /// This plan for the spec `ready` loaded, or why no engine can check it under these options
@@ -288,7 +326,7 @@ impl DispatchPlan<'_> {
             return Some(Route::Stateless);
         }
         // the TLC protocol needs the run's own events, not just a compiled verdict
-        (streams && self.options.streams_from_interpreter && ready.needs_tlc_runtime())
+        (streams && self.options.streams_from_interpreter && ready.transcript_needs_interpreter())
             .then_some(Route::TlcRuntime)
     }
 }
@@ -397,6 +435,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             "checkpoint recovery is not supported with simulation".into(),
         ));
     }
+<<<<<<< HEAD
     let storage = storage::policy(
         Storage {
             table,
@@ -415,13 +454,46 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
                 LiveSpillRam::Unset | LiveSpillRam::Invalid(_) => None,
             },
         },
+||||||| 3e86a7b80
+    let storage = storage::policy(
+        Storage {
+            table,
+            slots: slots.and_then(NonZeroU64::new),
+            frontier: frontier.and_then(NonZeroU64::new),
+            workers: NonZeroUsize::new(workers as usize),
+            spill: None,
+            checkpoint,
+            graph: graph.is_some(),
+            live_dir: None,
+        },
+=======
+    let storage = Storage {
+        table,
+        slots: slots.and_then(NonZeroU64::new),
+        frontier: frontier.and_then(NonZeroU64::new),
+        workers: NonZeroUsize::new(workers as usize),
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         memory,
+<<<<<<< HEAD
     )
     .map_err(|e| Refusal(e.to_string()))?;
+||||||| 3e86a7b80
+    )
+    .map_err(|e| Refusal::Storage(e.to_string()))?;
+=======
+        live_ram: r.storage.live_spill_ram,
+        cache: crate::cache::root(r.storage.cache_dir.clone()).ok(),
+        checkpoint,
+        graph: graph.is_some(),
+    }
+    .admit()
+    .map_err(|e| Refusal::Storage(e.to_string()))?;
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     Ok(Plan {
         storage,
         depth,
         barred: needs_compiled(&r.asked()),
+<<<<<<< HEAD
         live_spill_ram: r.storage.live_spill_ram.clone(),
         asks_interpreter: matches!(
             r.backend,
@@ -431,6 +503,10 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             } | Backend::Cpu(Cpu::Interp)
         ),
         gpu,
+||||||| 3e86a7b80
+        live_spill_ram: r.storage.live_spill_ram,
+=======
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         cpu_only,
         graph,
         probes: Unprobed::of(&r.asked()).is_none(),
@@ -439,6 +515,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             Backend::Gpu { .. } => false,
         },
         streams_from_interpreter: !matches!(r.mode, Mode::Continue)
+<<<<<<< HEAD
             && (matches!(
                 r.backend,
                 Backend::Cpu(Cpu::Auto | Cpu::Interp)
@@ -447,6 +524,14 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
                         ..
                     }
             ) || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+||||||| 3e86a7b80
+            && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
+                || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
+=======
+            && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
+                || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     })
 }
 

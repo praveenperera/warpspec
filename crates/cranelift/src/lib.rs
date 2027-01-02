@@ -62,6 +62,7 @@ use crate::image::{Code, Export, Image, Loaded};
 pub mod bfs;
 mod exec;
 mod image;
+pub mod initial;
 mod intern;
 mod live;
 mod lower;
@@ -872,7 +873,7 @@ macro_rules! searchable {
             }
 
             fn init_pruned(&self) -> &[u32] {
-                &self.loaded.meta.init_pruned
+                (self.loaded.meta.checks.pruned_codes()).map_or(&[], |codes| &codes.init)
             }
 
             fn init_at(&self) -> &[u32] {

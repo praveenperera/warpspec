@@ -1,8 +1,16 @@
 //! TLC distinguishes the way equal sets were constructed at each occurrence
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
+<<<<<<< HEAD
 use harness::{AUTO_COLD, below_heading, repo, stdout, warpspec};
+||||||| 3e86a7b80
+use harness::{AUTO_COLD, repo, stdout, warpspec};
+=======
+use harness::{AUTO_COLD, stdout, warpspec};
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -30,11 +38,11 @@ fn check(dir: &Path, backend: &str, extra: &[&str]) -> Output {
 }
 
 fn oracle(dir: &Path, flags: &[&str], code: i32) -> Option<String> {
-    std::env::var_os("WARPSPEC_LIVE_TLC")?;
+    let jar = live_tlc::jar()?;
     let out = Command::new("java")
         .current_dir(dir)
         .arg("-cp")
-        .arg(repo().join("tools/tla2tools.jar"))
+        .arg(jar)
         .args([
             "tlc2.TLC",
             "-workers",
@@ -87,9 +95,7 @@ fn frames(text: &str) -> Vec<String> {
 #[derive(Clone, Copy)]
 enum Decline {
     SetOrder,
-    ToString,
     PrintSet,
-    Effects,
 }
 
 fn stopped(out: &Output, backend: &str, why: Decline) {
@@ -99,20 +105,10 @@ fn stopped(out: &Output, backend: &str, why: Decline) {
             "unsettled",
             "result depends on TLC's Java set enumeration order",
         ),
-        Decline::ToString => (
-            "runner",
-            "unsupported",
-            "unsupported builtin in compiled model",
-        ),
         Decline::PrintSet => (
             "generation",
             "unsupported",
-            "a print of a value holding a set, which TLC prints in its Java form",
-        ),
-        Decline::Effects => (
-            "generation",
-            "unsupported",
-            "the compilation is granted no effects",
+            "a print of a set that TLC may hold, and print, as an interval",
         ),
     };
     let v = harness::json(out);
@@ -442,12 +438,15 @@ fn interval_and_enumeration_matrix() {
                 );
                 for backend in BACKENDS {
                     let out = check(dir, backend, &["--json"]);
-                    if effects && matches!(backend, "jit" | "rustc") {
-                        let why = match step {
-                            Plain => Decline::Effects,
-                            SetChange => Decline::PrintSet,
-                            Advance => Decline::SetOrder,
-                        };
+                    let declines = match step {
+                        Plain => None,
+                        SetChange => Some(Decline::PrintSet),
+                        Advance => Some(Decline::SetOrder),
+                    };
+                    if let Some(why) = declines
+                        && effects
+                        && matches!(backend, "jit" | "rustc")
+                    {
                         stopped(&out, backend, why);
                         continue;
                     }
@@ -800,12 +799,12 @@ fn direct_assignments_and_stored_forms() {
 
 #[test]
 fn text_can_determine_the_verdict_and_endpoints() {
-    for (expr, code) in [("1..2", 12), ("{1, 2}", 0)] {
+    for (expr, decline, code) in [("1..2", Some(Decline::PrintSet), 12), ("{1, 2}", None, 0)] {
         let body = format!(
             "Init == x = {{}} /\\ y = 0\nNext == y = 0 /\\ x' = {expr} /\\ y' = 1\nInv == y = 0 \\/ ToString(x) = \"{{1, 2}}\"\n{SHOW}"
         );
         compare_control(
-            Some(Decline::ToString),
+            decline,
             &body,
             "CHECK_DEADLOCK FALSE",
             code,
@@ -848,7 +847,7 @@ fn postcondition_reads_the_witness_record() {
             "E == [i \\in {domain} |-> y]\nInit == x = {tuple} /\\ y = 0\nNext == {EFFECTS} /\\ y' = 1\nInv == y = 0\nShow == [x |-> DOMAIN x, text |-> ToString(DOMAIN x)]\n{POST}"
         );
         compare_control(
-            Some(Decline::Effects),
+            None,
             &body,
             "POSTCONDITION Post",
             12,

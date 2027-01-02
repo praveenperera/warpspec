@@ -39,16 +39,27 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
+pub(crate) use stop::{
+    OverflowEnd, OverflowPath, fork_overflow, invariant_overflow, overflow, usage,
+};
 use transcript::OrderedTranscript;
 use warpspec_abi::{
+    CapacityKind,
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
+<<<<<<< HEAD
 use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
 use warpspec_interp::{
     IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stats, Stop, Verdict,
 };
+||||||| 3e86a7b80
+use warpspec_gen::pipeline::CompiledPackage;
+use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+=======
+use warpspec_gen::pipeline::CompiledPackage;
+use warpspec_interp::{LiveEffects, PostconditionHeld, PrintLog, ReadyRun, Stop};
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -70,20 +81,38 @@ pub(crate) struct Paused {
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
+<<<<<<< HEAD
     /// The search was saved here before it ended
     Paused(Box<Paused>),
+||||||| 3e86a7b80
+    /// The search was saved here before it ended
+    Paused(CheckpointReport),
+=======
+    /// The search was saved here before it ended, and the check had printed these lines
+    Paused {
+        saved: CheckpointReport,
+        prints: PrintLog,
+    },
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     RunnerFault(String),
-    /// The rustc runner cannot be compiled for want of cargo
-    NoCargo,
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding {
         message: String,
-        reason: Option<warpspec_abi::TrapReason>,
+        cause: EncodingCause,
     },
     /// The compiler declined the spec and nothing else could answer
     Declined(Declined),
+}
+
+/// What a compiled runner says of the value that left its encoding
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EncodingCause {
+    /// Nothing that names one value
+    Unnamed,
+    Trap(warpspec_abi::TrapReason),
+    Misfit(warpspec_lir::ir::Misfit),
 }
 
 /// Why no engine answered a spec the compiler declined
@@ -193,7 +222,7 @@ enum Answerer {
 
 enum CompileStop {
     Cause(FallbackKind),
-    Capacity(warpspec_abi::CapacityKind),
+    Capacity(CapacityKind),
 }
 
 #[derive(Default)]
@@ -432,7 +461,7 @@ impl Output {
             )
             | (
                 Some(Started {
-                    path: Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_),
+                    path: Path::Compiled | Path::Device(..) | Path::InitialStates(_),
                     ..
                 })
                 | None,
@@ -503,6 +532,7 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
+<<<<<<< HEAD
     /// Records why the compiler declined the spec, and what would let its model compile
     pub(crate) fn record_decline(&mut self, reason: &DeclineReason) {
         self.record_fallback(reason.into());
@@ -514,9 +544,32 @@ impl Output {
         &mut self,
         limit: warpspec_abi::CapacityKind,
         storage: &Storage,
+||||||| 3e86a7b80
+    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+=======
+    /// The stop of a search that ran out of `limit`, where `full` is the one of a full table
+    pub(crate) fn capacity_stop(
+        &mut self,
+        limit: CapacityKind,
+        full: impl FnOnce() -> Stop,
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
+<<<<<<< HEAD
         self.hint = Hint::of_capacity(limit, storage);
+||||||| 3e86a7b80
+=======
+        match limit {
+            // a full table's hint depends on whether it could grow, which the caller knows
+            CapacityKind::TableFull => return full(),
+            CapacityKind::CompactSetFull => self.hint = Some("Increase --compact"),
+            CapacityKind::FrontierFull
+            | CapacityKind::FrontierOverflow
+            | CapacityKind::CandidateOverflow => {
+                self.hint = Some("Increase --frontier or leave it out");
+            }
+        }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
@@ -662,8 +715,7 @@ impl Output {
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
             Cpu::Interp => "interp",
-            Cpu::Jit => "jit",
-            Cpu::Rustc => "rustc",
+            Cpu::Jit => crate::engine::NAME,
         };
         let requested = match r.backend {
             Backend::Automatic { cpu, .. } => format!("auto (CPU: {})", cpu_name(cpu)),
@@ -729,15 +781,31 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
+<<<<<<< HEAD
             Ok(Completion::Paused(paused)) => self.renderer().paused(&paused, &startup),
+||||||| 3e86a7b80
+            Ok(Completion::Paused(saved)) => {
+                if self.json {
+                    println!("{}", draft::paused(&self, &saved, 3, &startup));
+                } else {
+                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
+                }
+                ExitCode::from(3)
+            }
+=======
+            Ok(Completion::Paused { saved, prints }) => {
+                let code = self.renderer().paused(&saved, &prints.into_values());
+                self.saved(&saved);
+                code
+            }
+>>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
-            Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
             }
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
-            Ok(Completion::RunnerEncoding { message, reason }) => {
-                stop::runner_encoding(&self, &startup, &message, reason)
+            Ok(Completion::RunnerEncoding { message, cause }) => {
+                stop::runner_encoding(&self, &startup, &message, &cause)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
             Err(stop) => stop::show(&self, &stop, &startup),
@@ -803,7 +871,7 @@ impl Output {
             Ok(dump) => dump,
             Err(error) => return stop::fault(self, error, startup),
         };
-        self.renderer().answer(&Finished {
+        let code = self.renderer().answer(&Finished {
             transcript: &transcript,
             display: self.trace_display(answer.trace_states()),
             diagnostics: Diagnostics {
@@ -813,7 +881,27 @@ impl Output {
             },
             resolved: &resolved,
             evidence,
-        })
+        });
+        if let Some(saved) = &evidence.checkpoint {
+            self.saved(saved);
+        }
+        code
+    }
+
+    /// Tells the checkpoint `saved` of a search whose lines are on standard output that they are,
+    /// so the run that recovers it prints only what follows, and the reader where none can
+    fn saved(&self, saved: &CheckpointReport) {
+        if let Err(e) = warpspec_host::lines_shown(saved) {
+            eprintln!(
+                "warpspec: recovering {} will print its lines again: {e}",
+                saved.dir.as_str()
+            );
+        }
+        if !self.json
+            && let Some(why) = cannot_resume(saved)
+        {
+            eprintln!("{why}");
+        }
     }
 
     /// The one renderer of this check's report
@@ -824,6 +912,16 @@ impl Output {
             None => Box::new(Text(self)),
         }
     }
+}
+
+/// Why no later check can resume from `saved`, where it cannot
+fn cannot_resume(saved: &CheckpointReport) -> Option<String> {
+    (!saved.resumable).then(|| {
+        format!(
+            "No check can resume from the checkpoint in {}: it does not hold the registers the model sets with TLCSet",
+            saved.dir.as_str()
+        )
+    })
 }
 
 impl Completion {
@@ -1006,10 +1104,10 @@ mod tests {
                 let why = "the probe passed its limit".into();
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
-            let path = Path::Fallback(Fallback {
-                kind: FallbackKind::Declined(Decline::Runner),
-                why: "no compiler".into(),
-            });
+            let path = Path::Fallback(Fallback::new(
+                FallbackKind::Declined(Decline::Runner),
+                "no compiler".into(),
+            ));
             if name == "adopted" {
                 // stands until the check adopts the probe's answer, and must not outlive that
                 let why = "the check could not adopt the probe's answer".into();

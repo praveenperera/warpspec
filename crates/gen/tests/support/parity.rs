@@ -130,7 +130,9 @@ impl From<&Verdict> for End {
             Verdict::Violated { invariant } => Self::Violated(invariant.clone()),
             Verdict::InvariantError { invariant, .. } => Self::InvariantError(invariant.clone()),
             Verdict::PropertyViolated { property, .. } => Self::PropertyViolated(property.clone()),
-            Verdict::LivenessViolated { property, .. } => Self::LivenessViolated(property.clone()),
+            Verdict::LivenessViolated { properties, .. } => {
+                Self::LivenessViolated(properties.first().to_string())
+            }
             Verdict::InitError { .. } => Self::InitError,
             Verdict::NextError { .. } => Self::NextError,
             Verdict::Assumption { .. } => Self::AssumeFailed,
@@ -1099,7 +1101,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
 fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
     let kept = || m.meta.init.chunks_exact(m.meta.words as usize);
     if !m.meta.view_init_error()
-        || !m.meta.init_pruned.is_empty()
+        || (m.meta.checks.pruned_codes()).is_some_and(|codes| !codes.init.is_empty())
         || kept().any(|s| jit.invariants_hold(s) != 0)
     {
         return None;
@@ -1202,8 +1204,8 @@ impl Sink for Collect<'_> {
 struct TestRuntime {
     starting: bool,
     regs: BTreeMap<i64, i64>,
-    done: HashSet<u64>,
-    reads: BTreeMap<u64, Option<i64>>,
+    done: HashSet<(u64, u64)>,
+    reads: BTreeMap<(u64, u64), Option<i64>>,
     on: bool,
     parts: Vec<String>,
     cur: Vec<u8>,
@@ -1211,33 +1213,33 @@ struct TestRuntime {
 }
 
 impl TestRuntime {
-    fn fresh(&mut self, fx: u64) -> bool {
-        self.starting || fx == 0 || self.done.insert(fx)
+    fn fresh(&mut self, fx: u64, at: u64) -> bool {
+        self.starting || fx == 0 || self.done.insert((fx, at))
     }
 
-    fn read(&mut self, fx: u64, i: i64) -> Option<i64> {
+    fn read(&mut self, fx: u64, at: u64, i: i64) -> Option<i64> {
         let now = self.regs.get(&i).copied();
         if fx == 0 {
             return now;
         }
-        *self.reads.entry(fx).or_insert(now)
+        *self.reads.entry((fx, at)).or_insert(now)
     }
 
     fn call(&mut self, f: HostFn, args: &[Value]) -> Value {
         let a = |i: usize| args[i].bits().expect("a scalar argument") as u64;
         match f {
-            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1) as i64).is_some()),
+            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1), a(2) as i64).is_some()),
             HostFn::RegGet => {
-                let v = self.read(a(0), a(1) as i64).unwrap_or(0);
+                let v = self.read(a(0), a(1), a(2) as i64).unwrap_or(0);
                 return Value::int(Int::I64, v.into());
             }
             HostFn::RegSet => {
-                if a(0) != 0 && self.fresh(a(1)) {
-                    self.regs.insert(a(2) as i64, a(3) as i64);
+                if a(0) != 0 && self.fresh(a(1), a(2)) {
+                    self.regs.insert(a(3) as i64, a(4) as i64);
                 }
             }
             HostFn::PrBegin => {
-                self.on = a(0) != 0 && self.fresh(a(1));
+                self.on = a(0) != 0 && self.fresh(a(1), a(2));
                 self.parts.clear();
                 self.cur.clear();
             }
@@ -1335,10 +1337,10 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
         };
     }
     entry!(level, Level, i64,);
-    entry!(has, RegHas, u8, x: u64, i: i64);
-    entry!(get, RegGet, i64, x: u64, i: i64);
-    entry!(set, RegSet, u64, on: u8, x: u64, i: i64, v: i64);
-    entry!(begin, PrBegin, u64, on: u8, x: u64);
+    entry!(has, RegHas, u8, x: u64, at: u64, i: i64);
+    entry!(get, RegGet, i64, x: u64, at: u64, i: i64);
+    entry!(set, RegSet, u64, on: u8, x: u64, at: u64, i: i64, v: i64);
+    entry!(begin, PrBegin, u64, on: u8, x: u64, at: u64);
     entry!(text, PrText, u64, t: u64, on: u8, w: u64, n: u32);
     entry!(int, PrInt, u64, t: u64, on: u8, v: i64);
     entry!(next, PrNext, u64, t: u64, on: u8);

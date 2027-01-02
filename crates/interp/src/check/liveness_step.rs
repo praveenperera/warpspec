@@ -34,7 +34,7 @@ use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Pool, Seen, node_id};
 use crate::check::symmetry::Permutations;
-use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
+use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict, ViolatedProperties};
 use crate::check::witness::SearchTotals;
 use crate::check::witness::{Evidence, Live};
 use crate::regenerated::OrbitWalk;
@@ -52,7 +52,7 @@ pub(super) enum Unrecorded<'p> {
 /// PROPERTIES
 pub(super) enum Unreduced {
     /// A cycle that violates the PROPERTY, and the states of its lasso
-    Lasso(String, Lasso, LassoStates),
+    Lasso(ViolatedProperties, Lasso, LassoStates),
     /// A finite path that violates the safety part of one, with its verdict
     Prefix(Verdict, Option<Trace>, PrefixStates),
     /// A temporal predicate raised on a state or step no orbit's state stood for, with the trace
@@ -168,11 +168,12 @@ pub(super) fn unreduced_liveness<'p>(
     drop(s);
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
-    let found = live::check_finished(m, &g, None, &exec).map_err(stop)?;
-    if let Some(found) = &found {
-        regenerate(m, init, found.states.recovered(), None).map_err(stop)?;
-    }
-    Ok(found.map(|f| Unreduced::Lasso(f.property, f.lasso, f.states)))
+    let Some(found) = live::check_finished(m, &g, None, &exec).map_err(stop)? else {
+        return Ok(None);
+    };
+    regenerate(m, init, found.states.recovered(), None).map_err(stop)?;
+    let properties = found.name(m, &g.plan).map_err(stop)?;
+    Ok(Some(Unreduced::Lasso(properties, found.lasso, found.states)))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -258,7 +259,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let rp = ViewReplay::new(self);
         let mut walked;
         let recovery: &mut dyn LivenessRecovery = if replayed {
-            walked = WalkReplay::safety(m, g, &rp, path);
+            walked = WalkReplay::safety(m, g.walked(), &rp, path);
             &mut walked
         } else {
             let trace = Recovered {
@@ -508,7 +509,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if !path.windows(2).all(found) {
             return false;
         }
-        let _effects = self.m.defer(self.exec.verification());
+        let _effects = self.m.defer(crate::eval::Deferral::Verification);
         let states: Vec<&[Value]> = (path.iter())
             .map(|&id| &*self.nodes[id as usize].state)
             .collect();

@@ -13,7 +13,7 @@ npm i -g warpspec                      # or install the command
 
 The packages cover Linux x64 and arm64 (glibc 2.28 or newer), macOS on Apple silicon and Intel, and Windows x64.
 
-- **CPU:** cold checks of small specs run in-process on the interpreter, and larger models compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain. The default backend never starts `rustc`; `--cpu-backend rustc` needs a stable Rust toolchain from [rustup.rs](https://rustup.rs).
+- **CPU:** cold checks of small specs run in-process on the interpreter, and larger models compile in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain.
 - **Apple silicon:** on macOS 15 or later, checks run on the GPU through Metal, safety and liveness, with no Rust toolchain or Xcode.
 - **NVIDIA (Linux and Windows):** warpspec writes the kernels as PTX itself (`--simulate` included on `sm_70` and newer), so a check needs only the NVIDIA driver. An older GPU, or a model the PTX emitter refuses, needs NVIDIA's NVRTC: warpspec uses an installed one, or downloads it only with `--install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1` or a yes at its prompt, and otherwise checks on the CPU. `WARPSPEC_CUDA_BACKEND=nvrtc` compiles every model with it.
 

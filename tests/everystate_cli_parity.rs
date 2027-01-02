@@ -4,12 +4,14 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use harness::{AUTO_COLD, SelectCpu, cache_dir, json, repo};
+use harness::{AUTO_COLD, SelectCpu, cache_dir, json};
 
 const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
     all: &[AUTO_COLD, "jit", "rustc"],
@@ -105,34 +107,6 @@ fn assert_strict_tool_frames(text: &str) {
     assert!(frames > 0, "no -tool frames found:\n{text}");
 }
 
-/// Resolves a repository-relative path in this checkout or its shared git worktree root
-fn repo_checkout(rel: &str) -> Option<PathBuf> {
-    let local = repo().join(rel);
-    if local.exists() {
-        return Some(local);
-    }
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(repo())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    let candidate = common.parent()?.join(rel);
-    candidate.exists().then_some(candidate)
-}
-
-/// Locates `tla2tools.jar` if present on this machine for side-by-side TLC verification
-fn tla2tools_jar() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
-}
-
 /// Checks that a forced compiled engine left a walk to the interpreter with no part of an answer
 fn assert_declined(out: &Output, why: &str) {
     let text = stdout(out);
@@ -159,16 +133,8 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
 
-    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        let out_dir = tempfile::tempdir().expect("out_dir");
-        let sim_opt = format!("num=3,file={}", out_dir.path().join("sim").display());
-        let args = ["-workers", "1", "-simulate", &sim_opt, "TwoVar"];
-        let out = tlc_on(backend, dir.path(), &args);
-        assert_declined(&out, "compiled walks do not emit behavior trace files");
-        let files = std::fs::read_dir(out_dir.path()).expect("out_dir").count();
-        assert_eq!(files, 0, "{backend}: a refused walk wrote a trace file");
-    }
-    for backend in ["interp", AUTO_COLD] {
+    let mut interpreted = Vec::new();
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("sim");
         let sim_opt = format!("num=3,file={}", prefix.display());
@@ -198,6 +164,10 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
             let file = out_dir.path().join(format!("sim_0_{i}"));
             assert!(file.is_file(), "{backend}: missing {}", file.display());
             let body = std::fs::read_to_string(&file).expect("read trace file");
+            if backend == "interp" {
+                interpreted.push(body.clone());
+            }
+            assert_eq!(body, interpreted[i], "{backend}: {}", file.display());
             assert!(
                 body.contains(&format!("MODULE sim_0_{i}")),
                 "{backend}: {body}"
@@ -288,48 +258,106 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         "---- MODULE Stut ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == PrintT(\"step\") /\\ x' = x\n====\n",
     );
     write_file(dir.path(), "Stut.cfg", "INIT Init\nNEXT Next\n");
-    let stut_dir = tempfile::tempdir().expect("stut_dir");
-    let stut_opt = format!("num=1,file={}", stut_dir.path().join("stut").display());
-    let stut_out = tlc_on(
-        "interp",
-        dir.path(),
-        &[
-            "-tool",
-            "-workers",
-            "2",
-            "-simulate",
-            &stut_opt,
-            "-depth",
-            "3",
-            "Stut",
-        ],
-    );
-    let stut_text = stdout(&stut_out);
-    assert_eq!(stut_out.status.code(), Some(0), "{stut_text}");
-    // In TLC `-tool`, `PrintT` lines are unframed user output; every other line must be framed,
-    // and file replay must NOT emit extra `PrintT` calls (2 workers * 3 steps = 6 prints total)
-    assert_eq!(
-        stut_text.lines().filter(|&l| l == "\"step\"").count(),
-        6,
-        "file replay must not re-emit PrintT:\n{stut_text}"
-    );
-    let framed_only: String = stut_text
-        .lines()
-        .filter(|&l| l != "\"step\"")
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_strict_tool_frames(&framed_only);
-    for worker in 0..2 {
-        let f = stut_dir.path().join(format!("stut_{worker}_0"));
-        assert!(f.is_file(), "missing {}", f.display());
-        let body = std::fs::read_to_string(&f).expect("read stut file");
-        assert!(body.contains("STATE_1 == "), "{body}");
-        assert!(
-            !body.contains("STATE_2 == "),
-            "consecutive stuttering states should be collapsed:\n{body}"
+    for backend in crate::harness::active_backends(&["interp", "jit"]) {
+        let stut_dir = tempfile::tempdir().expect("stut_dir");
+        let stut_opt = format!("num=1,file={}", stut_dir.path().join("stut").display());
+        let stut_out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-tool",
+                "-workers",
+                "2",
+                "-simulate",
+                &stut_opt,
+                "-depth",
+                "3",
+                "Stut",
+            ],
         );
+        let stut_text = stdout(&stut_out);
+        assert_eq!(stut_out.status.code(), Some(0), "{backend}: {stut_text}");
+        // In TLC `-tool`, `PrintT` lines are unframed user output; every other line must be framed,
+        // and file replay must NOT emit extra `PrintT` calls (2 workers * 3 steps = 6 prints total)
+        assert_eq!(
+            stut_text.lines().filter(|&l| l == "\"step\"").count(),
+            6,
+            "file replay must not re-emit PrintT on {backend}:\n{stut_text}"
+        );
+        let framed_only: String = stut_text
+            .lines()
+            .filter(|&l| l != "\"step\"")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_strict_tool_frames(&framed_only);
+        for worker in 0..2 {
+            let f = stut_dir.path().join(format!("stut_{worker}_0"));
+            assert!(f.is_file(), "missing {}", f.display());
+            let body = std::fs::read_to_string(&f).expect("read stut file");
+            assert!(body.contains("STATE_1 == "), "{body}");
+            assert!(
+                !body.contains("STATE_2 == "),
+                "consecutive stuttering states should be collapsed:\n{body}"
+            );
+        }
+        assert!(!stut_dir.path().join("stut_0_1").exists());
     }
-    assert!(!stut_dir.path().join("stut_0_1").exists());
+}
+
+/// A compiled walk leaves a failed `[][A]_v` conjunct to the interpreter, which reports it
+/// after the files of the behaviors before it. `log` grows, so its values live in an arena
+#[test]
+fn a_late_failure_keeps_the_trace_files_before_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "LateStep.tla",
+        "---- MODULE LateStep ----\nEXTENDS Naturals, Sequences\nVARIABLES x, log\nInit == x \\in 0..15 /\\ log = <<>>\nNext == UNCHANGED x /\\ log' = Append(log, x)\nP == [][x # 15]_log\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "LateStep.cfg",
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+    );
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
+        // the first behavior fails in one run of 16
+        let wrote = (0..8).any(|_| {
+            let out_dir = tempfile::tempdir().expect("out_dir");
+            let opt = format!("num=600,file={}", out_dir.path().join("late").display());
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &[
+                    "-workers",
+                    "1",
+                    "-simulate",
+                    &opt,
+                    "-depth",
+                    "3",
+                    "LateStep",
+                ],
+            );
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+            let files = std::fs::read_dir(out_dir.path()).expect("out_dir").count();
+            for i in 0..files {
+                let path = out_dir.path().join(format!("late_0_{i}"));
+                let body = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{backend}: {}: {e}", path.display()));
+                let x = body
+                    .lines()
+                    .find_map(|line| line.strip_prefix("/\\ x = "))
+                    .unwrap_or_else(|| panic!("{backend}: {body}"));
+                assert_ne!(x, "15", "{backend}: {body}");
+                assert!(
+                    body.contains(&format!("/\\ log = <<{x}, {x}, {x}>>")),
+                    "{backend}: {body}"
+                );
+            }
+            files > 0
+        });
+        assert!(wrote, "{backend}: no run wrote a trace file");
+    }
 }
 
 #[test]
@@ -615,7 +643,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
 
     // In `warpspec tlc`, `-aril 7` emits no ignored-flag warning and prints `and aril 7`
     let out = tlc_on(
-        "interp",
+        "jit",
         dir.path(),
         &[
             "-workers",
@@ -645,12 +673,12 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
             dir.path(),
             &["-simulate", "num=2", "-seed", "42", "-aril", "7", "DetAril"],
         );
-        assert_declined(&out, NEEDS_INTERPRETER);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {}", stdout(&out));
     }
 
     // TLC ignores `-aril` without `-seed` and treats negative `-aril` as 0
     let no_seed = tlc_on(
-        "interp",
+        "jit",
         dir.path(),
         &[
             "-workers",
@@ -672,7 +700,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
     );
 
     let neg = tlc_on(
-        "interp",
+        "jit",
         dir.path(),
         &[
             "-workers",
@@ -1788,9 +1816,9 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
         );
     }
 
-    // When `tla2tools.jar` + `java` are available, verify both produce the same core symbol set
-    if let Some(jar) = tla2tools_jar()
-        && let Ok(tlc_xml) = Command::new("java")
+    // both produce the same core symbol set
+    if let Some(jar) = live_tlc::jar() {
+        let tlc_xml = Command::new("java")
             .args([
                 "-cp",
                 jar.to_str().expect("utf-8"),
@@ -1801,8 +1829,8 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
                 spec.to_str().expect("utf-8"),
             ])
             .output()
-        && tlc_xml.status.success()
-    {
+            .expect("run java");
+        assert!(tlc_xml.status.success(), "{tlc_xml:?}");
         let tlc_text = stdout(&tlc_xml);
         for sym in ["XmlSample", "N", "x", "Inc", "Init", "Next", "a"] {
             let tag = format!("<uniquename>{sym}</uniquename>");

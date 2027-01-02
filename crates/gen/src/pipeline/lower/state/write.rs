@@ -8,7 +8,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::compare::eq;
 use super::super::mask;
 use super::super::mask::Bits;
-use super::super::rep::{MAX_UNIVERSE, Rep, Universes, bit_mask, graph, index};
+use super::super::rep::{Keys, MAX_UNIVERSE, Rep, Universes, bit_mask, graph, index};
 use super::super::stop::{LR, carry};
 use super::super::walk::u64v;
 use super::Field;
@@ -76,11 +76,7 @@ impl Field {
                 all
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                let mut want = 0u64;
-                for x in keys {
-                    want |= 1 << key_position(u, *k, x)?;
-                }
-                let mut all = v.clone().field(0)?.eq(StagedVal::u64(want))?;
+                let mut all = v.clone().field(0)?.eq(u64v(key_bits(keys, *k, u)?))?;
                 for (key, f) in keys.iter().zip(range) {
                     let g = key_position(u, *k, key)? as u64;
                     let at = v.clone().field(1)?.index(StagedVal::u64(g))?;
@@ -489,6 +485,15 @@ impl Field {
             }
         }
     }
+}
+
+/// The bits the register form of a function of exactly `keys` has for them
+pub(super) fn key_bits(keys: &[CanonValue], k: Keys, u: &Universes) -> LR<u64> {
+    let mut bits = 0u64;
+    for x in keys {
+        bits |= 1 << key_position(u, k, x)?;
+    }
+    Ok(bits)
 }
 
 /// Whether every part holds its register form, as [`Field::fits_rep`] answers

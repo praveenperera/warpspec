@@ -129,7 +129,7 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
     assert_eq!(m.meta.tlc_action_ids, [0, 0, 1, 1]);
     assert_eq!(p.layout().slot_names(), ["Next", "Next", "Next", "Next"]);
     assert!(m.meta.optimized);
-    assert!(!m.meta.dropped_checks);
+    assert!(m.meta.checks.verdict().is_ok());
     assert!(m.meta.sites.iter().any(|s| s.fault
         == warpspec_abi::FaultKind::ConstraintError(warpspec_abi::FaultCause::AssertFalse)));
     let mut broken = m.clone().into_module();
@@ -137,6 +137,12 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
     assert!(matches!(
         verify(broken),
         Err(VerifyError::Metadata(MetaFault::FaultSiteOutOfPlace))
+    ));
+    let mut unnamed = m.clone().into_module();
+    unnamed.meta.sites[0].fault = warpspec_abi::FaultKind::EncodingLimit;
+    assert!(matches!(
+        verify(unnamed),
+        Err(VerifyError::Metadata(MetaFault::FaultSiteMisfit))
     ));
     let optimized = optimize(&m.clone().into_module());
     assert_eq!(optimized.meta.sites, m.meta.sites);
@@ -178,7 +184,7 @@ Sym == Permutations({a, b})
     let CompiledArtifact::Probe(m) = p.artifact() else {
         panic!("expected probe")
     };
-    assert!(m.meta.optimized && m.meta.dropped_checks);
+    assert!(m.meta.optimized && m.meta.checks.verdict().is_err());
     assert_eq!(m.meta.layout, Some(LayoutId::of(p.layout())));
     assert_eq!(
         verify(m.clone().into_module()).err(),
