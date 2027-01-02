@@ -43,6 +43,7 @@ impl<'a> Spec<'a> {
                 key,
                 body,
             } => self.kept_value((op, owner), (key, body), env, st, d, id),
+            Application::Operator(OperatorCall::Global(op, [])) => self.defined(op, st, d),
             Application::Operator(OperatorCall::Global(op, args)) => {
                 self.call(&Callable::Global(op), args, env, st, d)
             }

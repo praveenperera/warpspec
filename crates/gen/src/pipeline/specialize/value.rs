@@ -37,6 +37,7 @@ use crate::pipeline::types::DeclineReason;
 pub(super) use access::SEQ_ROOM;
 pub(super) use build::{all_static, static_domains};
 pub(super) use compare::{comparable, contains_model, mixed};
+pub(super) use names::Constant;
 pub(super) use quantify::INIT_LISTED;
 
 /// What a function has at a key

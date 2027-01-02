@@ -35,7 +35,9 @@ use warpspec_sema::hir::{
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
-use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
+use super::env::{
+    Bound, Callable, Env, FrameAlloc, LazyArgument, NameId, Scoped, let_frame, lookup, push,
+};
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
@@ -868,7 +870,7 @@ impl<'a> Spec<'a> {
         // the formula requires a Boolean even when the first use accepted any value
         let Some(result) = at
             .and_then(|f| f.id())
-            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
+            .and_then(|frame| self.cached_name(NameId::Local(frame, slot.idx), &st, Demand::Value))
         else {
             if self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);

@@ -7,10 +7,11 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use warpspec_abi::FaultStage;
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
 use super::super::admission::Decline;
-use super::super::analysis::ExceptUpdate;
+use super::super::analysis::{ExceptUpdate, FuncKind};
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::entries::Evaluated;
@@ -439,25 +440,34 @@ impl PrimedReads {
     }
 }
 
-/// Complete evaluation context that governs a cached local's value and error behavior
+/// What a name used as a value stands for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NameId {
+    /// The slot of a tracked frame
+    Local(FrameId, u32),
+    /// A global definition without parameters
+    Global(OpId),
+}
+
+/// Complete evaluation context that governs a cached name's value and error behavior
 #[derive(Clone, Debug)]
 pub(super) struct NamedKey {
-    pub frame: FrameId,
-    pub idx: u32,
+    pub name: NameId,
     pub mode: Mode,
     pub demand: Demand,
+    pub target: FunctionTarget,
     pub raising: Raising,
     pub stage: FaultStage,
     pub phase: EffectPhase,
     pub primed: PrimedDeps,
 }
 
-/// Context at a local lookup site, matched against a cached [`Named`] entry
+/// Context where a name is used, matched against a cached [`Named`] entry
 pub(super) struct LookupCtx<'a> {
-    pub frame: FrameId,
-    pub idx: u32,
+    pub name: NameId,
     pub mode: Mode,
     pub demand: Demand,
+    pub target: FunctionTarget,
     pub raising: Raising,
     pub stage: FaultStage,
     pub phase: EffectPhase,
@@ -476,44 +486,67 @@ impl Named {
     /// Whether this dominating cached evaluation satisfies a later lookup under `ctx`
     pub(super) fn matches(&self, ctx: &LookupCtx<'_>) -> bool {
         let NamedKey {
-            frame,
-            idx,
+            name,
             mode,
             demand,
+            target,
             raising,
             stage,
             phase,
             primed,
         } = &self.key;
         let LookupCtx {
-            frame: want_frame,
-            idx: want_idx,
+            name: want_name,
             mode: want_mode,
             demand: want_demand,
+            target: want_target,
             raising: want_raising,
             stage: want_stage,
             phase: want_phase,
             changing,
             st,
         } = *ctx;
-        *frame == want_frame
-            && *idx == want_idx
+        *name == want_name
             && *mode == want_mode
             && *stage == want_stage
             && *phase == want_phase
+            && (*target == want_target || self.built_alike(want_target))
             && raising.satisfies(want_raising)
             && demand.satisfies(&self.result.value, want_demand)
             && primed.matches(st, changing)
+    }
+
+    /// Whether what is known of how TLC holds this value, which a use that builds functions
+    /// gave, is also true as the target of an application, which leaves them unbuilt
+    fn built_alike(&self, target: FunctionTarget) -> bool {
+        match target {
+            // entries the application did not select may still fail
+            FunctionTarget::Reduce => false,
+            FunctionTarget::KeepLazy => match self.result.func {
+                FuncKind::NotFunction | FuncKind::Tuple | FuncKind::Record | FuncKind::Unknown => {
+                    true
+                }
+                FuncKind::Listed
+                | FuncKind::Interval
+                | FuncKind::BuiltNonInterval
+                | FuncKind::Built
+                | FuncKind::LazyListed
+                | FuncKind::LazyInterval
+                | FuncKind::Lazy
+                | FuncKind::NonInterval => false,
+            },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use warpspec_abi::FaultStage;
+    use warpspec_sema::evaluation::FunctionTarget;
     use warpspec_value::canon::{NameTable, Tree};
 
     use super::{
-        FrameAlloc, FrameId, LookupCtx, Named, NamedKey, PrimedDeps, PrimedReads, push,
+        FrameAlloc, FrameId, LookupCtx, NameId, Named, NamedKey, PrimedDeps, PrimedReads, push,
         push_untracked, track_env,
     };
     use crate::pipeline::core_ir::{EffectPhase, TempId};
@@ -576,10 +609,10 @@ mod tests {
 
         let entry = Named {
             key: NamedKey {
-                frame: f0,
-                idx: 0,
+                name: NameId::Local(f0, 0),
                 mode: Mode::Next,
                 demand: Demand::Value,
+                target: FunctionTarget::Reduce,
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
@@ -591,10 +624,10 @@ mod tests {
             result: dyn_val.into(),
         };
         let base_ctx = LookupCtx {
-            frame: f0,
-            idx: 0,
+            name: NameId::Local(f0, 0),
             mode: Mode::Next,
             demand: Demand::Value,
+            target: FunctionTarget::Reduce,
             raising: Raising::Entry,
             stage: FaultStage::Next,
             phase: EffectPhase::Successor,
@@ -605,10 +638,13 @@ mod tests {
 
         // each field mutated individually must reject the match
         assert!(!entry.matches(&LookupCtx {
-            frame: f1,
+            name: NameId::Local(f1, 0),
             ..base_ctx
         }));
-        assert!(!entry.matches(&LookupCtx { idx: 1, ..base_ctx }));
+        assert!(!entry.matches(&LookupCtx {
+            name: NameId::Local(f0, 1),
+            ..base_ctx
+        }));
         assert!(!entry.matches(&LookupCtx {
             mode: Mode::Primed,
             st: &st_primed_mode,
@@ -740,10 +776,10 @@ mod tests {
             changing: bool,
         ) -> LookupCtx<'a> {
             LookupCtx {
-                frame,
-                idx: 0,
+                name: NameId::Local(frame, 0),
                 mode: st.mode,
                 demand,
+                target: FunctionTarget::Reduce,
                 raising,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
@@ -756,10 +792,10 @@ mod tests {
         // Demand::Value, and inner Entry/Unordered raising
         let unprimed_bool = Named {
             key: NamedKey {
-                frame: f0,
-                idx: 0,
+                name: NameId::Local(f0, 0),
                 mode: Mode::Next,
                 demand: Demand::Truth("a conjunct"),
+                target: FunctionTarget::Reduce,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
@@ -799,10 +835,10 @@ mod tests {
         // Entry entry never leaks outward to Own or Unordered
         let entry_cached = Named {
             key: NamedKey {
-                frame: f0,
-                idx: 0,
+                name: NameId::Local(f0, 0),
                 mode: Mode::Next,
                 demand: Demand::Value,
+                target: FunctionTarget::Reduce,
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
@@ -835,10 +871,10 @@ mod tests {
         // non-boolean Demand::Value entry is NOT reused for Demand::Truth or Demand::Invariant
         let non_bool = Named {
             key: NamedKey {
-                frame: f0,
-                idx: 0,
+                name: NameId::Local(f0, 0),
                 mode: Mode::Next,
                 demand: Demand::Value,
+                target: FunctionTarget::Reduce,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
@@ -872,10 +908,10 @@ mod tests {
         // and invalidates when slot 0 differs
         let primed_slot0 = Named {
             key: NamedKey {
-                frame: f0,
-                idx: 0,
+                name: NameId::Local(f0, 0),
                 mode: Mode::Next,
                 demand: Demand::Value,
+                target: FunctionTarget::Reduce,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
@@ -912,10 +948,10 @@ mod tests {
         // primed entry that observed an unassigned slot also invalidates when changing flips
         let primed_unassigned = Named {
             key: NamedKey {
-                frame: f0,
-                idx: 0,
+                name: NameId::Local(f0, 0),
                 mode: Mode::Next,
                 demand: Demand::Value,
+                target: FunctionTarget::Reduce,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,

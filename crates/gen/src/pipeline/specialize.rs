@@ -65,7 +65,7 @@ use varying::ModelTypes;
 use warpspec_abi::FaultStage;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
-use warpspec_sema::hir::{Expr, ExprId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, OpId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
 
@@ -326,6 +326,8 @@ pub(crate) struct Spec<'a> {
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
+    /// The values of the definitions that read no variable, by what else decides them
+    constants: HashMap<OpId, Vec<value::Constant>>,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
     entries: entries::LazyListings,
@@ -419,6 +421,7 @@ impl<'a> Spec<'a> {
             names: vec![Vec::new()],
             joined: 0,
             kept_domains: kept_domains(input),
+            constants: HashMap::new(),
             levels: Vec::new(),
             entries: entries::LazyListings::default(),
             guards: 0,

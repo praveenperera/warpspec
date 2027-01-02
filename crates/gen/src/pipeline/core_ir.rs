@@ -1109,6 +1109,11 @@ impl CoreBuilder {
         }
     }
 
+    /// Whether no temporary, site or effect was written since `mark`
+    pub fn wrote_nothing(&self, mark: Mark) -> bool {
+        (self.temps.len(), self.sites.len(), self.effects) == (mark.temps, mark.sites, mark.effects)
+    }
+
     /// Takes back every temporary, site and effect number written since `mark`, whose nested
     /// scopes the caller has closed and dropped
     pub fn rewind(&mut self, mark: Mark) {

@@ -1,17 +1,18 @@
 //! What a name stands for: state variables, LET definitions, arguments and operator calls, each
 //! with the values earlier reads on the same path left
 
-use warpspec_abi::FaultCause;
+use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
-use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, VarId};
+use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, OpId, VarId};
 
-use super::super::entries::Evaluated;
+use super::super::entries::{Evaluated, LazyListings};
 use super::super::env::{
-    Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
+    Bound, Callable, Env, LazyArgument, LookupCtx, NameId, Named, NamedKey, lookup,
 };
+use super::super::sites::Raising;
 use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use super::Demand;
-use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
+use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, EffectPhase, Seek, Stmt};
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
 /// A form whose value is that of the arm or body it enters, under the same demand
@@ -83,6 +84,25 @@ impl<'a> Entered<'a> {
             | ExprKind::Temporal(..) => return None,
         })
     }
+}
+
+/// Everything but its body that a value of a definition which reads no variable depends on
+type Context = (
+    Mode,
+    Demand,
+    FunctionTarget,
+    Raising,
+    FaultStage,
+    EffectPhase,
+);
+
+/// What the body of a definition that reads no variable gave, which no run has to compute
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) struct Constant {
+    context: Context,
+    value: Evaluated,
+    /// The largest listing its evaluation left to a later enumeration
+    entries: LazyListings,
 }
 
 /// The state an `ENABLED` met in each [`Mode`] searches for a successor of
@@ -162,18 +182,17 @@ impl<'a> Spec<'a> {
     }
 
     /// A dominating value with the same evaluation context and primed reads
-    pub(in crate::pipeline::specialize) fn cached_local(
+    pub(in crate::pipeline::specialize) fn cached_name(
         &mut self,
-        frame: FrameId,
-        idx: u32,
+        name: NameId,
         st: &St,
         demand: Demand,
     ) -> Option<Evaluated> {
         let ctx = LookupCtx {
-            frame,
-            idx,
+            name,
             mode: st.mode,
             demand,
+            target: self.target,
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
@@ -216,17 +235,11 @@ impl<'a> Spec<'a> {
             arg.read(self, st)?;
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
-            _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
             (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
         };
-        if let Some(frame) = cache_frame
-            && let Some(value) = self.cached_local(frame, slot.idx, st, d)
-        {
-            return Ok(value);
-        }
         let eval = |s: &mut Self| match b {
             Bound::Val(_) => unreachable!("handled above"),
             Bound::Lazy(scoped) => s.evaluated(scoped.expr, &scoped.env, st, d),
@@ -236,19 +249,35 @@ impl<'a> Spec<'a> {
             }
             Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
         };
-        // the name stands for one value on the rest of this path wherever its context and any
-        // primed variables it actually read still match
-        let Some(frame) = cache_frame.filter(|_| !self.names.is_empty()) else {
+        match cache_frame {
+            Some(frame) => self.named(NameId::Local(frame, slot.idx), st, d, eval),
+            None => eval(self),
+        }
+    }
+
+    /// The value of `name`, which `eval` gives: the one it has on the rest of this path
+    /// wherever its context and any primed variables it actually read still match
+    fn named(
+        &mut self,
+        name: NameId,
+        st: &St,
+        d: Demand,
+        eval: impl FnOnce(&mut Self) -> R<Evaluated>,
+    ) -> R<Evaluated> {
+        if let Some(value) = self.cached_name(name, st, d) {
+            return Ok(value);
+        }
+        if self.names.is_empty() {
             return eval(self);
-        };
+        }
         let (res, reads) = self.track_primed_reads(eval);
         let v = res?;
         let primed = reads.into_deps(st, self.changing);
         let key = NamedKey {
-            frame,
-            idx: slot.idx,
+            name,
             mode: st.mode,
             demand: d,
+            target: self.target,
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
@@ -276,6 +305,55 @@ impl<'a> Spec<'a> {
             }));
         }
         Ok(())
+    }
+
+    /// The value of the global definition `op`, which takes no argument
+    ///
+    /// A body that reads no variable has one value. Where it came out known, with nothing
+    /// written that a run has to do first, it is the value of every use in the same context,
+    /// as it is for TLC, which computes such a definition once. One that reads the state has
+    /// one value on the rest of a path, like a local name
+    pub(super) fn defined(&mut self, op: OpId, st: &St, d: Demand) -> R<Evaluated> {
+        let def = &self.input.program.ops[op];
+        let body = |s: &mut Self| s.call(&Callable::Global(op), &[], &None, st, d);
+        // how a set is written decides the members an assignment walks
+        let one_value = matches!(d, Demand::Value | Demand::Truth(_))
+            && !def.startup_reads_state
+            && !self.in_method
+            && !self.unlisted
+            && !self.facts.effects.op(op).any();
+        if !one_value {
+            return body(self);
+        }
+        if !def.constant {
+            return self.named(NameId::Global(op), st, d, body);
+        }
+        let target = self.target;
+        let context = (st.mode, d, target, self.raising, self.stage, self.phase);
+        let known = self.constants.get(&op).into_iter().flatten();
+        if let Some(known) = known.into_iter().find(|known| known.context == context) {
+            let Constant { value, entries, .. } = known.clone();
+            self.charge(1)?;
+            self.entries.join(entries);
+            return Ok(value);
+        }
+        let (mark, joined) = (self.b.mark(), self.joined);
+        let before = std::mem::take(&mut self.entries);
+        let made = body(self);
+        let entries = std::mem::replace(&mut self.entries, before);
+        self.entries.join(entries);
+        let value = made?;
+        if matches!(value.value, CoreVal::Static(_))
+            && self.b.wrote_nothing(mark)
+            && self.joined == joined
+        {
+            self.constants.entry(op).or_default().push(Constant {
+                context,
+                value: value.clone(),
+                entries,
+            });
+        }
+        Ok(value)
     }
 
     pub(super) fn call_local(
