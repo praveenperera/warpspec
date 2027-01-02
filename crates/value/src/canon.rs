@@ -35,6 +35,7 @@ pub mod ops;
 mod order;
 mod ranked;
 pub mod sort;
+mod told;
 mod tree;
 
 use std::cmp::Ordering;
@@ -48,6 +49,7 @@ pub use name::{MadeStrings, Name, NameTable, TableId};
 pub use order::{Compared, Fcn, Key, cmp, compare, eq};
 pub use ranked::{Lockstep, Pair, RankError, RankedFields, WalkEnd};
 pub use sort::{FcnClass, FcnSort, Sort, SortId, Sorts};
+pub use told::Told;
 pub use tree::{CanonValue, Reader, Tree};
 
 pub use crate::error::ResourceStop;
@@ -142,7 +144,8 @@ pub trait Store: Read {
     /// Whether `s` is a string or field name of this store, which ranks it
     fn owns_str(&self, s: &Self::Str) -> bool;
 
-    /// Which classes TLC may hold the store's functions in
+    /// Which classes TLC may hold the functions of an operation's operands in, as far as the
+    /// store knows. [`Told`] is a store that was told more
     fn held(&self) -> Held {
         Held::ANY
     }

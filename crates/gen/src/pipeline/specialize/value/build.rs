@@ -34,7 +34,11 @@ impl<'a> Spec<'a> {
         let vs = self.each_value(xs, env, st)?;
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
-        let set = self.make_set(vs, id)?;
+        let sort = sorts::join_all(vs.iter().map(sorts::of));
+        let set = match comparable(&sort, &sort, self.types) {
+            true => self.make_set(vs, id)?,
+            false => self.holding(xs, env, st, |s| s.make_set(vs, id))?,
+        };
         self.demanded(Evaluated::new(set, raw).reducible(true), d, id)
     }
 
@@ -62,7 +66,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(cs) = all_static(&vs) {
-            return self.op(self.tree.set(cs), id).map(CoreVal::Static);
+            return self.op(ops::set::<_, OpError>(&self.told(), cs), id).map(CoreVal::Static);
         }
         if (self.order == super::super::OperandOrder::OnDemand || vs.len() < 2)
             && self.needs_arena(&vs.iter().collect::<Vec<_>>())
@@ -215,7 +219,13 @@ impl<'a> Spec<'a> {
         self.compared(&sort, &sort, id, |s| {
             !s.computed(st, body, &member_frames(binds, env))
         })?;
-        Ok(Evaluated::bounded(self.make_set(vs, id)?, listed))
+        let set = match comparable(&sort, &sort, self.types) {
+            true => self.make_set(vs, id)?,
+            false => self.holding([body], &member_frames(binds, env), st, |s| {
+                s.make_set(vs, id)
+            })?,
+        };
+        Ok(Evaluated::bounded(set, listed))
     }
 
     /// `[x \in S |-> e]` built whole: its domains, then the body at each context in order

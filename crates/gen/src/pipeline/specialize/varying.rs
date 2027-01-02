@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
-use warpspec_value::canon::{CanonValue, Node, Tree};
+use warpspec_value::canon::{CanonValue, Held, Node, Tree};
 
 use super::{R, Spec, sorts, unsupported};
 use crate::pipeline::core_ir::{
@@ -260,7 +260,7 @@ impl Spec<'_> {
         if super::members(&models).is_some_and(|xs| xs.is_empty()) {
             return Ok(self.bool(false));
         }
-        self.on_arena(ArenaOp::In, [x.clone(), CoreVal::Static(models)], id)
+        self.on_arena(ArenaOp::In { held: Held::ANY }, [x.clone(), CoreVal::Static(models)], id)
     }
 
     /// Whether `x` passes `test`, which no model value does

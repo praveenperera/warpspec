@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_sema::hir::{BuiltinId, VarId};
-use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
+use warpspec_value::canon::{self, CanonValue, Node, OpError, Told, Tree, ops};
 
 use super::{Spec, sorts};
 use crate::pipeline::analysis::{
@@ -608,6 +608,11 @@ impl Spec<'_> {
         compared(&self.shapes, a, b)
     }
 
+    /// The tree, for operations on the values compared now
+    pub(super) fn told(&self) -> Told<'_, Tree> {
+        Told::new(self.tree, self.functions)
+    }
+
     /// Whether `v` is and holds no set TLC fails to sort. Only a value held whole may
     pub(super) fn always_sorted(&mut self, v: &CoreVal) -> bool {
         if !sorts::has_dynamic(&sorts::of(v)) {
@@ -624,11 +629,14 @@ impl Spec<'_> {
         id: Option<warpspec_sema::hir::ExprId>,
     ) -> super::R<CoreVal> {
         if let [CoreVal::Static(a), CoreVal::Static(b)] = &xs {
-            let equal = self.op(self.tree.eq(a, b), id)?;
+            let equal = self.op(canon::eq(&self.told(), a, b), id)?;
             return Ok(self.bool(equal));
         }
         let reflexive = xs.iter().any(|x| self.always_sorted(x));
-        self.on_arena(ArenaOp::Eq { reflexive }, xs, id)
+        self.on_arena(ArenaOp::Eq {
+                reflexive,
+                held: self.functions,
+            }, xs, id)
     }
 
     /// Whether two temporaries are equal exactly where their registers are: they have one form,
@@ -692,7 +700,7 @@ impl Spec<'_> {
         let xs: Vec<ProvenShape> = args.iter().map(|x| self.shape(x)).collect();
         let b = match op {
             ArenaOp::Eq { .. }
-            | ArenaOp::In
+            | ArenaOp::In { .. }
             | ArenaOp::SubsetEq
             | ArenaOp::IsEmptySet
             | ArenaOp::InNatSeq

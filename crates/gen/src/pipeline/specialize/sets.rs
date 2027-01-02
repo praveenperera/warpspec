@@ -31,7 +31,7 @@ use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, RankedFields, Reader, ops};
+use warpspec_value::canon::{CanonValue, Held, Node, RankedFields, Reader, ops};
 
 use super::builtin::holds_set;
 use super::env::{
@@ -132,6 +132,26 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
         self.origin(slot)
     }
+
+    fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        if let Some((Bound::Val(v), _)) = lookup(self, slot)
+            && functionless(&sorts::of(&v.value))
+        {
+            return Origin::Functionless;
+        }
+        let mut at = self;
+        for _ in 0..slot.depth {
+            let Some(f) = at else { return Origin::Unknown };
+            at = &f.next;
+        }
+        match at.as_ref().map(|frame| &frame.from) {
+            Some(Source::PartOf(update, outer)) => Origin::PartOf(*update, outer.clone()),
+            Some(Source::MemberOf(scoped)) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Some(Source::Startup) => Origin::Settled,
+            Some(Source::Unknown) | None => Origin::Unknown,
+        }
+    }
+
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         let mut at = self;
         for _ in 0..slot.depth {
@@ -276,6 +296,33 @@ impl<'a> Spec<'a> {
         )
     }
 
+    /// `f` on values of the expressions `es`, which alone it compares
+    pub(super) fn holding<T>(
+        &mut self,
+        es: impl IntoIterator<Item = &'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let none = Held::from_bits(0);
+        let held = (es.into_iter())
+            .map(|e| self.form_scope(st).held(self.input, e, env))
+            .fold(none, Held::join);
+        self.told_of(held, f)
+    }
+
+    /// `f` on values of other expressions than those compared now
+    pub(super) fn holding_any<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.told_of(Held::ANY, f)
+    }
+
+    fn told_of<T>(&mut self, held: Held, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.functions, held);
+        let r = f(self);
+        self.functions = outer;
+        r
+    }
+
     /// How TLC represents the function `e` evaluates to
     pub(super) fn func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
         func_kind(
@@ -405,7 +452,11 @@ impl<'a> Spec<'a> {
         if capacity as usize > MAX_UNROLL {
             return too_large("a set temporary", Some(capacity as usize), id);
         }
-        Ok(self.bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))
+        Ok(self.bind(CoreExpr::Set(Box::new(SetExpr {
+                capacity,
+                source,
+                held: self.functions,
+            })), sort))
     }
 
     /// Evaluate the comprehension in a fresh scope for each live context

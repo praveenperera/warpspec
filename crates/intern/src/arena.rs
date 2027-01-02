@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use warpspec_value::canon::{
-    Build, Decline, MadeStrings, ResourceStop, SortId, Sorts, model_type, ops,
+    Build, Decline, Held, MadeStrings, ResourceStop, SortId, Sorts, Told, model_type, ops,
 };
 
 use crate::error::{Rt, RtError, Unanswered};
@@ -720,11 +720,16 @@ impl InternArena {
     /// The set of `xs`, sorted in TLC's order and deduplicated; declined when two members are
     /// not proven comparable
     pub fn intern_set(&self, xs: Vec<Handle>) -> Rt<Handle> {
+        self.intern_set_as(xs, Held::ANY)
+    }
+
+    /// [`InternArena::intern_set`] on values `held` is true of
+    pub fn intern_set_as(&self, xs: Vec<Handle>, held: Held) -> Rt<Handle> {
         // a mixed-sort diagnostic can print the entire set, including later operands
         for &x in &xs {
             self.checked(x)?;
         }
-        ops::set(self, xs)
+        ops::set(&Told::new(self, held), xs)
     }
 
     /// The sequence (or tuple) `<<xs[0], xs[1], ...>>`

@@ -3,7 +3,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Name};
-use warpspec_value::canon::{Node, OpError, ops};
+use warpspec_value::canon::{Held, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::entries::Evaluated;
@@ -597,7 +597,7 @@ impl<'a> Spec<'a> {
             }
             GraphKeys::Record if ks != Sort::Str => {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena(ArenaOp::In, [k.clone(), dom], id);
+                return self.on_arena(ArenaOp::In { held: Held::ANY }, [k.clone(), dom], id);
             }
             GraphKeys::Listed => {
                 if ks == Sort::Model
@@ -650,7 +650,7 @@ impl<'a> Spec<'a> {
                 if f_kind == GraphKeys::Listed && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
+                return self.on_arena_or_trap(ArenaOp::In { held: Held::ANY }, [k.clone(), dom], id);
             }
             Sort::Dynamic
                 if matches!(
@@ -659,7 +659,7 @@ impl<'a> Spec<'a> {
                 ) && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
+                return self.on_arena_or_trap(ArenaOp::In { held: Held::ANY }, [k.clone(), dom], id);
             }
             Sort::Dynamic if ks == Sort::Int && self.has_arena() => {
                 // a history stored whole has no element sort in its register. Check

@@ -1532,6 +1532,7 @@ mod tests {
         };
         let expr = CoreExpr::Set(Box::new(SetExpr {
             capacity: 1,
+            held: warpspec_value::canon::Held::ANY,
             source: SetSource::Comprehension {
                 kind: Collect::Map,
                 plan: IterPlan {

@@ -3,7 +3,7 @@
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage, TrapReason};
 use warpspec_sema::hir::{ExprId, VarId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Held};
 
 use super::{Block, IterPlan};
 use crate::pipeline::schema::Sort;
@@ -173,6 +173,8 @@ pub struct SetExpr {
     pub capacity: u32,
     /// The computation, before normalization
     pub source: SetSource,
+    /// Which classes TLC may hold the members' functions in
+    pub held: Held,
 }
 
 /// ANF expression node over [`CoreVal`] operands
@@ -228,6 +230,7 @@ pub enum ArenaOp {
     /// that a value may fail to equal itself, as one holding a set TLC cannot sort does
     Eq {
         reflexive: bool,
+        held: Held,
     },
     /// Test the graph directly when the receiver or its counts vary in kind
     IsABag,
@@ -238,7 +241,9 @@ pub enum ArenaOp {
     /// Whether a record update has a string key, before checking its domain
     RecordKey,
     /// Membership of the first operand in the second
-    In,
+    In {
+        held: Held,
+    },
     SubsetEq,
     Combine(SetOp),
     Flatten,
@@ -279,7 +284,7 @@ impl ArenaOp {
     pub fn sorts(self) -> (&'static [Sort], Sort) {
         const ANY: Sort = Sort::Dynamic;
         match self {
-            Self::Eq { .. } | Self::In | Self::SubsetEq | Self::IsEmptySet => {
+            Self::Eq { .. } | Self::In { .. } | Self::SubsetEq | Self::IsEmptySet => {
                 (&[ANY, ANY], Sort::Bool)
             }
             Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
@@ -309,7 +314,7 @@ impl ArenaOp {
         match self {
             Self::Eq { .. }
             | Self::IsABag
-            | Self::In
+            | Self::In { .. }
             | Self::SubsetEq
             | Self::IsEmptySet
             | Self::Combine(_)

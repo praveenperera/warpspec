@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use crate::arena::InternArena;
-use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
+use warpspec_value::canon::{Build, Fcn, Held, Node, OpErrorClass, OpFault, Read, ResourceStop};
 
 use crate::Decline;
 use crate::error::{Rt, RtError};
@@ -292,6 +292,13 @@ pub fn eq(a: &InternArena, x: u32, y: u32) -> (bool, bool) {
     on(a, [x, y], false, |[x, y]| a.rt_eq(x, y))
 }
 
+/// [`eq`] on values the bits of `held` are true of
+pub fn eq_as(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
+    on(a, [x, y], false, |[x, y]| {
+        a.rt_eq_as(x, y, Held::from_bits(held))
+    })
+}
+
 /// A literal built of `parts`, failing without noting when one of them is [`FAILED`]
 fn literal(
     a: &InternArena,
@@ -306,7 +313,14 @@ fn literal(
 
 /// The set of `xs`, sorted and deduplicated
 pub fn set_of(a: &InternArena, xs: &[u32]) -> (u32, bool) {
-    literal(a, handles(xs.iter().copied()), |xs| a.intern_set(xs))
+    set_of_as(a, xs, Held::ANY.bits())
+}
+
+/// [`set_of`] on values the bits of `held` are true of
+pub fn set_of_as(a: &InternArena, xs: &[u32], held: u32) -> (u32, bool) {
+    literal(a, handles(xs.iter().copied()), |xs| {
+        a.intern_set_as(xs, Held::from_bits(held))
+    })
 }
 
 /// The sequence (tuple) of `xs`
@@ -359,6 +373,13 @@ pub fn elems(a: &InternArena, s: u32) -> (&[u32], bool) {
 #[inline]
 pub fn mem(a: &InternArena, x: u32, s: u32) -> (bool, bool) {
     on(a, [x, s], false, |[x, s]| a.rt_mem(x, s))
+}
+
+/// [`mem`] on values the bits of `held` are true of
+pub fn mem_as(a: &InternArena, x: u32, s: u32, held: u32) -> (bool, bool) {
+    on(a, [x, s], false, |[x, s]| {
+        a.rt_mem_as(x, s, Held::from_bits(held))
+    })
 }
 
 pub fn union(a: &InternArena, x: u32, y: u32) -> (u32, bool) {

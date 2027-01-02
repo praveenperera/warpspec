@@ -196,6 +196,8 @@ tramps! {
     IsABag => is_a_bag |a, x, y, z| pack_b(a.is_a_bag(x as u32));
     Eq => eq [memo] |a, x, y, z| pack_b(a.eq(x as u32, y as u32));
     Mem => mem [memo] |a, x, y, z| pack_b(a.mem(x as u32, y as u32));
+    EqAs => eq_as [memo] |a, x, y, z| pack_b(a.eq_as(x as u32, y as u32, z as u32));
+    MemAs => mem_as [memo] |a, x, y, z| pack_b(a.mem_as(x as u32, y as u32, z as u32));
     Union => union |a, x, y, z| pack_h(a.union(x as u32, y as u32));
     Inter => inter |a, x, y, z| pack_h(a.inter(x as u32, y as u32));
     Diff => diff [memo] |a, x, y, z| pack_h(a.diff(x as u32, y as u32));
@@ -229,6 +231,7 @@ tramps! {
     VecPush => vec_push |a, x, y, z| { memo::push(x, Part::One(y as u32)); 0 };
     VecPush2 => vec_push2 |a, x, y, z| { memo::push(x, Part::Pair(y as u32, z as u32)); 0 };
     SetOfVec => set_of_vec |a, x, y, z| pack_h(Literal::Set.finish(a, x));
+    SetOfVecAs => set_of_vec_as |a, x, y, z| pack_h(Literal::SetAs(y as u32).finish(a, x));
     SeqOfVec => seq_of_vec |a, x, y, z| pack_h(Literal::Sequence.finish(a, x));
     RecOfVec => rec_of_vec |a, x, y, z| pack_h(Literal::Record.finish(a, x));
     FunOfVec => fun_of_vec |a, x, y, z| pack_h(Literal::Function.finish(a, x));

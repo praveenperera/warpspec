@@ -754,7 +754,7 @@ impl<'m> Ctx<'m> {
                 self.operand_in(b, then_val, rep)?,
                 self.operand_in(b, else_val, rep)?,
             )?),
-            CoreExpr::Set(s) => self.set(b, &s.source, rep),
+            CoreExpr::Set(s) => self.set(b, s, rep),
             CoreExpr::First(domain) => self.first_member(b, domain, rep),
             CoreExpr::MakeSeq(vs) => self.make_seq(b, vs, rep),
             CoreExpr::MakeRecord(fs) => self.make_record(b, fs, rep),

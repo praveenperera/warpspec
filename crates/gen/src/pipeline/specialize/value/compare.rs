@@ -3,7 +3,7 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
@@ -266,31 +266,13 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        if sorts::of(&y).is_function() && self.func_kind(st, a, env) == FuncKind::Record {
-            match self.func_kind(st, b, env).converts_empty_to_record() {
-                Some(true) => {}
-                converts => match self.empty_function(&y) {
-                    Some(false) => {}
-                    Some(true) if converts == Some(false) => {
-                        return self.fail(
-                            FaultCause::EvalError,
-                            "Cannot compare a record with an interval function".into(),
-                            id,
-                        );
-                    }
-                    _ => {
-                        return mixed(
-                            id,
-                            "record comparison with a possibly empty interval function".into(),
-                        );
-                    }
-                },
-            }
-        }
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
             s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)
         })?;
-        self.eq(x, y, id)
+        if comparable(&sorts::of(&x), &sorts::of(&y), self.types) {
+            return self.eq(x, y, id);
+        }
+        self.holding([a, b], env, st, |s| s.eq(x, y, id))
     }
 
     /// What `SUBSET x` and `SUBSET y` are powersets of. TLC compares two powersets by these
@@ -313,7 +295,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let equal = self.op(self.tree.eq(x, y), id)?;
+            let equal = self.op(canon::eq(&self.told(), x, y), id)?;
             return Ok(self.bool(equal));
         }
         match self.compares(&a, &b) {
@@ -440,7 +422,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(a), CoreVal::Static(b)) = (&x, &set) {
-            let r = ops::mem::<_, OpError>(self.tree, a, b);
+            let r = ops::mem::<_, OpError>(&self.told(), a, b);
             let r = self.op(r, id)?;
             return Ok(self.bool(r));
         }
@@ -457,7 +439,7 @@ impl<'a> Spec<'a> {
             && (ss == Sort::Dynamic
                 || matches!(&ss, Sort::Set(e) if !comparable(&sorts::of(&x), e, self.types)))
         {
-            return self.on_arena(ArenaOp::In, [x, set], id);
+            return self.on_arena(ArenaOp::In { held: self.functions }, [x, set], id);
         }
         if !matches!(ss, Sort::Set(_)) {
             return unsupported("membership in a value whose sort is no set");

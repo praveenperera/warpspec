@@ -289,10 +289,11 @@ impl GraphDomain {
     }
 }
 
-/// Which classes hold the functions of one model, where a canonical value leaves more than one
+/// Which classes TLC may hold the functions of an operation's operands in, where a canonical
+/// value leaves more than one
 ///
-/// Each field starts at whatever TLC allows, and a caller that proves a model never builds a
-/// class takes it away
+/// Each field starts at whatever TLC allows, and a caller that proves the operands hold no
+/// function of a class takes it away
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Held {
     /// Whether a function on strings may be a `RecordValue`
@@ -301,6 +302,8 @@ pub struct Held {
     pub functions_on_strings: bool,
     /// Whether a function may be an `FcnRcdValue` on an interval, the empty one included
     pub functions_on_intervals: bool,
+    /// Whether a nonempty sequence may be an `FcnRcdValue`, on an interval or a listed domain
+    pub functions_on_indices: bool,
 }
 
 impl Held {
@@ -309,7 +312,32 @@ impl Held {
         records: true,
         functions_on_strings: true,
         functions_on_intervals: true,
+        functions_on_indices: true,
     };
+
+    /// The facts as the bits of a word, which [`Held::from_bits`] reads
+    pub const fn bits(self) -> u32 {
+        self.records as u32
+            | (self.functions_on_strings as u32) << 1
+            | (self.functions_on_intervals as u32) << 2
+            | (self.functions_on_indices as u32) << 3
+    }
+
+    /// The facts [`Held::bits`] gave as `bits`
+    pub const fn from_bits(bits: u32) -> Self {
+        Held {
+            records: bits & 1 != 0,
+            functions_on_strings: bits & 2 != 0,
+            functions_on_intervals: bits & 4 != 0,
+            functions_on_indices: bits & 8 != 0,
+        }
+    }
+
+    /// What holds of the operands these facts hold of and of those `o` does
+    #[must_use]
+    pub const fn join(self, o: Self) -> Self {
+        Self::from_bits(self.bits() | o.bits())
+    }
 
     /// Whether a function with this domain may be of class `kind`
     #[inline]
@@ -317,6 +345,10 @@ impl Held {
         match (kind, domain) {
             (FcnKind::Record, _) => self.records || !self.functions_on_strings,
             (FcnKind::DomainFcn, GraphDomain::Fields) => self.functions_on_strings,
+            (FcnKind::IntervalFcn, GraphDomain::Sequence) => {
+                self.functions_on_intervals && self.functions_on_indices
+            }
+            (FcnKind::DomainFcn, GraphDomain::Sequence) => self.functions_on_indices,
             (FcnKind::IntervalFcn, _) => self.functions_on_intervals,
             (FcnKind::Tuple | FcnKind::DomainFcn, _) => true,
         }

@@ -9,7 +9,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::recursion::constant;
 use super::class::{SetClass, bound};
 use super::scope::Slots;
-use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
+use super::{Asked, DEPTH, ExceptUpdate, Forms, HeldClass, Inside, LazyForm, Origin, ShapeFrames};
 
 /// How TLC represents a function's domain for `EXCEPT` key checks and `toRcd()` conversion
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -580,6 +580,114 @@ impl<'a, 'v> Forms<'a, 'v> {
             ) => true,
             _ => self.settled_as(Asked::Built, e, frames, next),
         }
+    }
+
+    /// Whether TLC holds no function it builds on a member of `keys` in `class`
+    pub(super) fn keeps_out_of<F: ShapeFrames<'a>>(
+        &self,
+        class: HeldClass,
+        keys: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        let of = |x: &'a Expr| self.keeps_out_of(class, x, frames, next);
+        let refuses = |key: &CanonValue| match class {
+            HeldClass::Record => true,
+            HeldClass::OnStrings => !matches!(key.node(), Node::Str(_)),
+            // a sequence has the key 1
+            HeldClass::OnIndices => !matches!(key.node(), Node::Int(1)),
+        };
+        if class == HeldClass::Record {
+            return true;
+        }
+        if let Some(keys) = constant(self.input, keys) {
+            return match keys.node() {
+                Node::Set(xs) | Node::Unsorted(xs) => xs.iter().all(refuses),
+                _ => true,
+            };
+        }
+        if let Some((body, inner)) = self.follow(keys, frames) {
+            return self.keeps_out_of(class, body, &inner, next);
+        }
+        let on_strings = class == HeldClass::OnStrings;
+        match &keys.kind {
+            ExprKind::SetEnum(xs) => xs.iter().all(|x| self.key_kept_out(class, x, frames)),
+            ExprKind::SetMap(body, binds) => {
+                self.key_kept_out(class, body, &bound(frames, binds))
+            }
+            ExprKind::SetFilter(b, _) => of(&b.set),
+            ExprKind::Product(_) | ExprKind::RecordSet(_) | ExprKind::FuncSet(..) => true,
+            ExprKind::If(_, a, b) => of(a) && of(b),
+            ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
+                (BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet, _) => on_strings,
+                (BuiltinId::Boolean | BuiltinId::Subset | BuiltinId::Seq, _) => true,
+                (BuiltinId::Union, [a, b]) => of(a) && of(b),
+                (BuiltinId::Intersect, [a, b]) => of(a) || of(b),
+                (BuiltinId::SetMinus, [a, _]) => of(a),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// [`Forms::keeps_out_of`] for the function on the one key `key`
+    pub(super) fn key_kept_out<F: ShapeFrames<'a>>(
+        &self,
+        class: HeldClass,
+        key: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        if class == HeldClass::Record {
+            return true;
+        }
+        let Some((key, _)) = self.resolve(key, frames) else {
+            return false;
+        };
+        match &key.kind {
+            ExprKind::Lit(Literal::Str(_)) => class != HeldClass::OnStrings,
+            ExprKind::Lit(Literal::Int(i)) => class != HeldClass::OnIndices || *i != 1,
+            ExprKind::Lit(Literal::Bool(_))
+            | ExprKind::Tuple(_)
+            | ExprKind::Record(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::FuncCons(..) => true,
+            ExprKind::Builtin(
+                BuiltinId::Plus
+                | BuiltinId::Minus
+                | BuiltinId::Times
+                | BuiltinId::Div
+                | BuiltinId::Mod
+                | BuiltinId::Neg
+                | BuiltinId::Len
+                | BuiltinId::Cardinality,
+                _,
+            ) => class == HeldClass::OnStrings,
+            ExprKind::Const(c) => (self.input.startup.cfg.get(c.index()))
+                .and_then(|v| v.as_ref().ok())
+                .is_some_and(|v| match v.node() {
+                    Node::Str(_) => class != HeldClass::OnStrings,
+                    Node::Int(1) => class != HeldClass::OnIndices,
+                    _ => true,
+                }),
+            _ => false,
+        }
+    }
+
+    /// The expression the names and calls of `e` stand for
+    fn resolve<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F) -> Option<(&'a Expr, F)> {
+        let mut at = (e, frames.clone());
+        for _ in 0..DEPTH {
+            match self.follow(at.0, &at.1) {
+                Some(next) => at = next,
+                None => return Some(at),
+            }
+        }
+        None
     }
 
     /// Whether no function on `keys` is one TLA+ calls a sequence

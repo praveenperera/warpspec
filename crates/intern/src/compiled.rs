@@ -165,6 +165,16 @@ impl CompiledArena {
         gm::eq(self.get(), x, y)
     }
 
+    /// [`CompiledArena::eq`] on values the bits of `held` are true of
+    pub fn eq_as(&self, x: u32, y: u32, held: u32) -> (bool, bool) {
+        gm::eq_as(self.get(), x, y, held)
+    }
+
+    /// [`CompiledArena::mem`] on values the bits of `held` are true of
+    pub fn mem_as(&self, x: u32, s: u32, held: u32) -> (bool, bool) {
+        gm::mem_as(self.get(), x, s, held)
+    }
+
     pub fn mem(&self, x: u32, s: u32) -> (bool, bool) {
         gm::mem(self.get(), x, s)
     }
@@ -334,6 +344,11 @@ impl CompiledArena {
     /// The set of buffer `v`'s handles, consuming it
     pub fn set_of_vec(&self, v: u64) -> (u32, bool) {
         Bufs::consume(v, |b| gm::set_of(self.get(), &b.one))
+    }
+
+    /// [`CompiledArena::set_of_vec`] on values the bits of `held` are true of
+    pub fn set_of_vec_as(&self, v: u64, held: u32) -> (u32, bool) {
+        Bufs::consume(v, |b| gm::set_of_as(self.get(), &b.one, held))
     }
 
     /// The sequence of buffer `v`'s handles, consuming it

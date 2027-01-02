@@ -12,7 +12,7 @@ use super::super::callgraph::kept;
 use super::class::{SetClass, bound};
 use super::scope::Slots;
 use super::variables::Given;
-use super::{Asked, DEPTH, ExceptUpdate, Forms, MAX_REPEATS, Origin, STEPS, ShapeFrames};
+use super::{Asked, DEPTH, ExceptUpdate, Forms, HeldClass, MAX_REPEATS, Origin, STEPS, ShapeFrames};
 
 impl<'a, 'v> Forms<'a, 'v> {
     /// Whether every set and function inside `e` satisfies `asked`
@@ -79,6 +79,11 @@ impl<'a, 'v> Forms<'a, 'v> {
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
+        let class = match self.asked {
+            Asked::Without(class) => Some(class),
+            _ => None,
+        };
+        let no_record = class == Some(HeldClass::Record);
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::EvalError(_)
@@ -103,6 +108,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         | Asked::Computed
                         | Asked::Keyed
                         | Asked::Tuples
+                        | Asked::Without(_)
                 ),
                 ConstantForm::Unknown => {
                     matches!(self.asked, Asked::Computed | Asked::Keyed | Asked::Tuples)
@@ -110,19 +116,24 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             ExprKind::Local(slot) => match if built {
                 frames.graph_origin(*slot)
+            } else if class.is_some() || non_interval {
+                frames.source(*slot)
             } else {
                 frames.origin(*slot)
             } {
                 Origin::Unknown => false,
                 // startup keeps the value alone, not how TLC holds a sequence or interval in it
                 Origin::Functionless => true,
-                Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
+                Origin::Settled => {
+                    !(built || tuples || listed || enum_sets || non_interval || class.is_some())
+                }
                 Origin::Constant(props) => match self.asked {
                     Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
                     Asked::Computed | Asked::Keyed => true,
                     // a captured scalar cannot contain a lambda
                     Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
                     Asked::Tuples => false,
+                    Asked::Without(_) => props.listed,
                     Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
                     Asked::NonInterval => props.non_interval,
@@ -168,21 +179,28 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }) && all(xs)
             }
             ExprKind::Tuple(xs) => !listed && all(xs),
-            ExprKind::Record(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
+            ExprKind::Record(fs) => {
+                self.asked != Asked::Listed && !no_record && fs.iter().all(|(_, x)| of(x))
+            }
             // TLC lists none of these when it builds one
             ExprKind::Product(xs) => match self.asked {
                 // each of a part's repeats is walked with every member of the others
                 Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
                 Asked::Unique => all(xs),
+                Asked::Without(_) => all(xs),
                 _ => (built || tuples || non_interval) && all(xs),
             },
             ExprKind::RecordSet(fs) => match self.asked {
                 Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
                 Asked::Unique => fs.iter().all(|(_, x)| of(x)),
+                Asked::Without(_) => !no_record && fs.iter().all(|(_, x)| of(x)),
                 _ => (built || tuples || non_interval) && fs.iter().all(|(_, x)| of(x)),
             },
             ExprKind::FuncSet(d, r) => match self.asked {
                 Asked::Tuples => self.no_sequence(d) && of(r),
+                Asked::Without(class) => {
+                    self.keeps_out_of(class, d, frames, next) && of(d) && of(r)
+                }
                 Asked::NonInterval => {
                     self.class(d, frames, next) == SetClass::Enumerated && of(d) && of(r)
                 }
@@ -203,7 +221,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 if listed || enum_sets {
                     self.class(&b.set, frames, next).reduces() == Some(true)
                         && self.settled_parts(&b.set, frames, next)
-                } else if non_interval {
+                } else if non_interval || class.is_some() {
                     self.settled_parts(&b.set, frames, next)
                 } else {
                     of(&b.set)
@@ -242,6 +260,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                         matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && computed(b))
                     }
                     Asked::Tuples => binds.len() > 1 || self.no_sequence(&binds[0].set),
+                    Asked::Without(class) => {
+                        // the keys of several names are tuples
+                        (matches!(binds.as_slice(), [b] if b.tuple) || binds.len() > 1 || {
+                            self.keeps_out_of(class, &binds[0].set, frames, next)
+                        }) && binds.iter().all(|b| of(&b.set))
+                    }
                     Asked::Records => false,
                     Asked::Listed => {
                         self.func_cons_builds(e, binds, frames, next)
@@ -257,7 +281,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                             ) && of(&binds[0].set)
                     }
                 };
-                let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
+                // an entry may be the key, whose form is the domain's
+                let inner = match class {
+                    Some(_) => bound(frames, binds),
+                    None => binds.iter().fold(frames.clone(), |f, _| f.values()),
+                };
                 keys && self.settled(body, &inner, next)
             }
             // application sets KeepLazy for the entire receiver, even inside a
@@ -300,21 +328,26 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Union => {
                     if listed || enum_sets {
                         self.class(e, frames, next) == SetClass::Enumerated && all(args)
-                    } else if non_interval {
+                    } else if non_interval || class.is_some() {
                         all(args)
                     } else {
                         (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
                 }
                 B::Intersect | B::SetMinus => {
-                    if listed || enum_sets || non_interval {
-                        (non_interval || self.class(e, frames, next) == SetClass::Enumerated)
+                    if listed || enum_sets || non_interval || class.is_some() {
+                        (non_interval || class.is_some() || self.class(e, frames, next) == SetClass::Enumerated)
                             && self.settled_parts(e, frames, next)
                     } else {
                         (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
+                B::ColonGt if let Some(class) = class => {
+                    self.key_kept_out(class, &args[0], frames) && all(args)
+                }
+                // it makes an `FcnRcdValue` of a tuple or a record
+                B::AtAt if class.is_some() => no_record && all(args),
                 B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
                 B::Domain if counted => of(&args[0]),
                 B::Domain if self.asked == Asked::EmptyReduced => false,
@@ -322,7 +355,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
                             && of(&args[0])
-                    } else if built || listed || non_interval {
+                    } else if built || listed || non_interval || class.is_some() {
                         of(&args[0])
                     } else {
                         !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
@@ -333,6 +366,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Records => false,
                     Asked::Graph | Asked::WholeKey => true,
                     Asked::Tuples => self.no_sequence(&args[0]) && of(&args[0]),
+                    Asked::Without(class) => {
+                        self.keeps_out_of(class, &args[0], frames, next)
+                            && self.settled_parts(&args[0], frames, next)
+                    }
                     Asked::Unique
                     | Asked::FewRepeats
                     | Asked::EmptyReduced
@@ -360,16 +397,27 @@ impl<'a, 'v> Forms<'a, 'v> {
                     (built
                         || tuples
                         || non_interval
+                        || class.is_some()
                         || self.enumerates_sets(&args[0], frames, next))
                         && of(&args[0])
                 }
                 B::Permutations if self.asked == Asked::Records => false,
+                B::Permutations if let Some(class) = class => {
+                    self.keeps_out_of(class, &args[0], frames, next) && of(&args[0])
+                }
+                B::TlcEval | B::Print if class.is_some() => args.last().is_some_and(of),
+                B::RandomElement if class.is_some() => self.settled_parts(&args[0], frames, next),
+                B::Nat | B::IntSet | B::Strings | B::Real | B::ToString | B::JavaTime
+                    if class.is_some() =>
+                {
+                    true
+                }
                 B::Permutations if non_interval || listed || enum_sets => args
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
                 B::Subset if counted || self.asked == Asked::EmptyReduced => of(&args[0]),
                 B::Subset | B::Seq | B::SelectSeq => {
-                    (built || tuples || non_interval) && of(&args[0])
+                    (built || tuples || non_interval || class.is_some()) && of(&args[0])
                 }
                 _ => false,
             },
@@ -452,6 +500,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::Keyed | Asked::Built => of(d),
                     Asked::Graph | Asked::WholeKey => return true,
                     Asked::Tuples => self.no_sequence(d),
+                    Asked::Without(class) => self.keeps_out_of(class, d, frames, next) && of(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
                     Asked::Records => false,
                     Asked::NonInterval => {
@@ -463,7 +512,12 @@ impl<'a> Forms<'a, '_> {
                 };
                 keys && of(r)
             }
-            ExprKind::RecordSet(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
+            ExprKind::RecordSet(fs) => {
+                !matches!(
+                    self.asked,
+                    Asked::Listed | Asked::Without(HeldClass::Record)
+                ) && fs.iter().all(|(_, x)| of(x))
+            }
             ExprKind::Product(xs) => {
                 !matches!(self.asked, Asked::Listed | Asked::Records) && xs.iter().all(of)
             }

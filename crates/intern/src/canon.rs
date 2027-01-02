@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::fmt::{self, Write};
 
 use warpspec_value::canon::{
-    self, Build, Node, Read, ResourceStop, Sealed, SortId, Sorts, Store, ops,
+    self, Build, Held, Node, Read, ResourceStop, Sealed, SortId, Sorts, Store, Told, ops,
 };
 
 use crate::arena::{InternArena, Scalar};
@@ -286,6 +286,18 @@ impl InternArena {
     /// `x \in s`
     pub fn rt_mem(&self, x: Handle, s: Handle) -> Rt<bool> {
         ops::mem(self, self.checked(x)?, self.checked(s)?)
+    }
+
+    /// [`InternArena::rt_eq`] on values `held` is true of
+    pub fn rt_eq_as(&self, a: Handle, b: Handle, held: Held) -> Rt<bool> {
+        let (a, b) = (self.checked(a)?, self.checked(b)?);
+        Ok(canon::eq(&Told::new(self, held), a, b)?)
+    }
+
+    /// [`InternArena::rt_mem`] on values `held` is true of
+    pub fn rt_mem_as(&self, x: Handle, s: Handle, held: Held) -> Rt<bool> {
+        let (x, s) = (self.checked(x)?, self.checked(s)?);
+        ops::mem(&Told::new(self, held), x, s)
     }
 
     /// `a \cup b`

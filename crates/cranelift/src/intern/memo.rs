@@ -83,6 +83,8 @@ pub(super) enum Part {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Literal {
     Set,
+    /// A set of values the bits are true of
+    SetAs(u32),
     Sequence,
     Record,
     Function,
@@ -124,6 +126,7 @@ impl Literal {
         let a = arena.get();
         match self {
             Self::Set => gm::set_of(a, &parts.one),
+            Self::SetAs(held) => gm::set_of_as(a, &parts.one, held),
             Self::Sequence => gm::seq_of(a, &parts.one),
             Self::Record => gm::rec_of(a, &parts.two),
             Self::Function => gm::fun_of(a, &parts.two),
@@ -145,9 +148,19 @@ impl Literal {
         })
     }
 
+    fn tag(self) -> u64 {
+        match self {
+            Self::Set => 1,
+            Self::Sequence => 2,
+            Self::Record => 3,
+            Self::Function => 4,
+            Self::SetAs(held) => 5 + u64::from(held),
+        }
+    }
+
     fn lookup(self, arena: &Owner, parts: &Parts) -> (u32, bool) {
         Cache::for_arena(arena, |cache| {
-            let mut hash = (self as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+            let mut hash = self.tag().wrapping_mul(0x9e3779b97f4a7c15);
             for word in parts.one.iter().copied().map(u64::from).chain(
                 parts
                     .two

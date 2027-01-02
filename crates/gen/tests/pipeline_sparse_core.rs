@@ -228,7 +228,11 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
 }
 
 fn producer(capacity: u32, source: SetSource) -> CoreExpr {
-    CoreExpr::Set(Box::new(SetExpr { capacity, source }))
+    CoreExpr::Set(Box::new(SetExpr {
+        capacity,
+        source,
+        held: warpspec_value::canon::Held::ANY,
+    }))
 }
 
 #[test]

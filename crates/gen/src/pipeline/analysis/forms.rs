@@ -247,6 +247,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         self.origin(slot)
     }
+    /// [`ShapeFrames::origin`], for a question only a value without functions settles
+    fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        self.origin(slot)
+    }
     /// How TLC represents the function `slot` was given, where evaluating it proved that
     fn func_kind(&self, _slot: LocalSlot) -> Option<FuncKind> {
         None
@@ -310,9 +314,22 @@ enum Asked {
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set), regardless of
     /// tuples or functions inside
     EnumSets,
+    /// TLC holds no function in it, in a key or in an entry, in this class
+    Without(HeldClass),
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
+}
+
+/// A class TLC may hold a function in, which the values do not tell from another
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldClass {
+    /// A `RecordValue`
+    Record,
+    /// An `FcnRcdValue` on strings
+    OnStrings,
+    /// An `FcnRcdValue` on `1..n`
+    OnIndices,
 }
 
 /// What the assignments of the search say of each variable, or of a single witness value
@@ -331,6 +348,9 @@ pub(crate) struct VarForms<T = Holders> {
     records: T,
     enum_sets: T,
     non_interval: T,
+    no_record: T,
+    not_on_strings: T,
+    not_on_indices: T,
 }
 
 impl<T> VarForms<T> {
@@ -349,6 +369,9 @@ impl<T> VarForms<T> {
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
+            no_record: f(Asked::Without(HeldClass::Record)),
+            not_on_strings: f(Asked::Without(HeldClass::OnStrings)),
+            not_on_indices: f(Asked::Without(HeldClass::OnIndices)),
         }
     }
 
@@ -367,6 +390,9 @@ impl<T> VarForms<T> {
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
+            Asked::Without(HeldClass::Record) => &self.no_record,
+            Asked::Without(HeldClass::OnStrings) => &self.not_on_strings,
+            Asked::Without(HeldClass::OnIndices) => &self.not_on_indices,
         }
     }
 }

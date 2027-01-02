@@ -16,7 +16,7 @@ use super::super::{Capture, SearchPlan};
 use super::class::{bound, keyed};
 use super::frozen::{ConstProps, collect_top_init_eqs};
 use super::scope::{FormScope, Holders, Layer, Scope};
-use super::{Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, Origin, ShapeFrames, VarForms};
+use super::{Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, HeldClass, Origin, ShapeFrames, VarForms};
 
 /// What an assignment gives a variable
 #[derive(Clone, Copy)]
@@ -238,6 +238,9 @@ impl<'a> Scan<'a, '_> {
                 Asked::WholeKey,
                 Asked::Computed,
                 Asked::Tuples,
+                Asked::Without(HeldClass::Record),
+                Asked::Without(HeldClass::OnStrings),
+                Asked::Without(HeldClass::OnIndices),
             ] {
                 changed |= self.refine(asked, &mut forms);
             }
@@ -307,6 +310,9 @@ impl<'a> Scan<'a, '_> {
             Asked::Records => &mut all.records,
             Asked::EnumSets => &mut all.enum_sets,
             Asked::NonInterval => &mut all.non_interval,
+            Asked::Without(HeldClass::Record) => &mut all.no_record,
+            Asked::Without(HeldClass::OnStrings) => &mut all.not_on_strings,
+            Asked::Without(HeldClass::OnIndices) => &mut all.not_on_indices,
         };
         vars.iter().for_each(|v| held.vars[v.index()] = false);
         held.lost.extend(lost);

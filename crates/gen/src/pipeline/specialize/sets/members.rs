@@ -214,6 +214,7 @@ impl<'a> Spec<'a> {
             );
         }
         let id = Some(s.id());
+        let set = s;
         let form = self.inspected(s, env, st);
         let x_kind = self.func_kind(st, x, env);
         // a fresh enumeration has not been normalized. TLC evaluates all
@@ -229,7 +230,9 @@ impl<'a> Spec<'a> {
             }
             let mut found = self.bool(false);
             for item in values {
-                found = self.short(false, found, |s| s.compare_value(xv.clone(), item, id))?;
+                found = self.short(false, found, |sp| {
+                    sp.holding([x, s], env, st, |sp| sp.compare_value(xv.clone(), item, id))
+                })?;
             }
             return Ok(found);
         }
@@ -237,7 +240,9 @@ impl<'a> Spec<'a> {
         let sv = self.form_val(form, st)?;
         let unlisted = self.may_be_unlisted(st, x, env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
-        let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
+        let r = self.order_free(known, id, |s| {
+            s.holding([x, set], env, st, |s| s.member(xv, &sv, x_kind, st, id))
+        });
         self.unlisted = outer;
         r
     }
@@ -806,7 +811,7 @@ impl<'a> Spec<'a> {
                     let inside = s.member(x.clone(), base, x_kind, st, id)?;
                     s.short(true, inside, |s| {
                         let benv = s.push_env(env, vec![Bound::value(x)]);
-                        s.truth(pred, &benv, st, "a set filter's predicate")
+                        s.holding_any(|s| s.truth(pred, &benv, st, "a set filter's predicate"))
                     })
                 })
             }
