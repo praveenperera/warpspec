@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{device::CudaCompiler, runner::runtime::Tree};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry as Slot},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -365,7 +365,10 @@ fn kernel_role(dir: &CacheDir, name: &str) -> Option<Role> {
     // accept 64-digit keys and 20-digit legacy or liveness keys; ownership still requires the header
     let is_key = matches!(key.len(), 20 | 64) && key.bytes().all(|b| b.is_ascii_hexdigit());
     let head = head_of(dir, name, KERNEL_HEAD as usize)?;
-    (is_key && is_kernel_head(cubin, &head, staged.is_some())).then(|| match staged {
+    if !is_key || !is_kernel_head(cubin, &head, staged.is_some()) {
+        return None;
+    }
+    Some(match staged {
         Some(_) => Role::Leftover,
         None => Role::Whole,
     })
@@ -474,8 +477,7 @@ pub(crate) fn trim(entries: Vec<Entry>, limit: Limit, removal: Removal<'_>) -> T
 /// wrote them is gone by then
 pub(crate) const OLD_GRACE: Duration = Duration::from_secs(7 * 86_400);
 
-/// Removes what releases before the layout wrote and nothing changed for [`OLD_GRACE`]. Ages
-/// are read under the locks those releases write under
+/// Removes what releases before the layout wrote and nothing changed for [`OLD_GRACE`]
 pub(super) fn sweep_old(layout: &ExclusiveLayout) {
     if let Ok(entries) = scan_for(layout.root(), Scan::Old) {
         trim(entries, Limit::Age(OLD_GRACE), Removal::Under(layout));
@@ -587,11 +589,15 @@ impl<'l> Eviction<'l> {
             Removal::Under(layout) => layout,
         };
         if let Some(locks) = entry.older_locks() {
-            if !self.older.contains_key(&locks) {
-                let hold = layout.try_hold_older(locks)?;
-                self.older.insert(locks, hold);
+            let hold = match self.older.entry(locks) {
+                Slot::Occupied(held) => held.into_mut(),
+                Slot::Vacant(slot) => slot.insert(layout.try_hold_older(locks)?),
+            };
+            if hold.is_none() {
+                return Ok(Some(Kept::OlderBusy));
             }
-            if self.older[&locks].is_none() {
+            // the scan took no such lock, so an older release may have written this since
+            if measure(&entry.path)?.used != entry.used {
                 return Ok(Some(Kept::OlderBusy));
             }
         }

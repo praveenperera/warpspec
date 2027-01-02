@@ -11,6 +11,10 @@ use crate::{
     request::{CacheLimit, CachePolicy},
     runner::runtime::Tree,
 };
+use std::{
+    fs::{self, File},
+    time::SystemTime,
+};
 use warpspec_cachefile::Replace;
 use warpspec_cranelift::wscode;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, SuccessorSink};
@@ -845,4 +849,37 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
         },
     )
     .unwrap();
+}
+
+/// An older release may write an entry between the scan that found it expired and the trim that
+/// takes that release's locks. The entry is in use then, whatever the scan saw
+#[test]
+fn an_old_entry_written_after_the_scan_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("ptx")).unwrap();
+    let kernel = |digit: &str| {
+        let path = root.join("ptx").join(format!("{}.ptx", digit.repeat(20)));
+        fs::write(&path, "// warpspec-ptx-v1\n.version 8.0\n").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - 2 * eviction::OLD_GRACE)
+            .unwrap();
+        path
+    };
+    for limit in [
+        eviction::Limit::Age(eviction::OLD_GRACE),
+        eviction::Limit::Bytes(0),
+        eviction::Limit::Clean,
+    ] {
+        let (unused, rebuilt) = (kernel("a"), kernel("b"));
+        let layout = ExclusiveLayout::try_hold(root).unwrap().unwrap();
+        let entries = eviction::scan_for(root, eviction::Scan::Old).unwrap();
+        assert_eq!(entries.len(), 2);
+        let file = File::options().write(true).open(&rebuilt).unwrap();
+        file.set_modified(SystemTime::now()).unwrap();
+        let trimmed = eviction::trim(entries, limit, Removal::Under(&layout));
+        assert_eq!(trimmed.older_busy, 1);
+        assert!(trimmed.failed.is_empty());
+        assert!(!unused.exists() && rebuilt.exists());
+    }
 }
