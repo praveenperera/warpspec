@@ -43,7 +43,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let m = self.m;
         let _deferred = m.defer(Deferral::Verification);
-        let same = m.fast_tool(|| compare_held_state(kept, generated, m.budget()));
+        // comparing a function builds it, and TLC replays the step on a kept one it never built
+        let built = |state: &List<Value>| {
+            let parts = state.iter().map(|v| v.graph_copy(m.budget()));
+            parts.collect::<R<Vec<_>>>().map(List::from)
+        };
+        let same =
+            m.fast_tool(|| compare_held_state(&built(kept)?, &built(generated)?, m.budget()));
         Ok(matches!(
             same.map_err(recovered_fault)?,
             HeldComparison::Equal
