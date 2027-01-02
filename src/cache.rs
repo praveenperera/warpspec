@@ -94,14 +94,29 @@ pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
 fn resolve(dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir = match dir {
         Some(dir) => dir,
-        None => env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::home_dir().map(|p| p.join(".cache")))
-            .ok_or_else(|| eyre!("no cache directory"))?
-            .join("warpspec"),
+        None => os_root(cfg!(windows), &|key| env::var_os(key), env::home_dir())
+            .ok_or_else(|| eyre!("no cache directory"))?,
     };
     Ok(dir.components().collect())
+}
+
+/// Where the cache is when nobody says: `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec`, or
+/// `%LOCALAPPDATA%\warpspec` on Windows, which stays on the machine rather than roaming with the
+/// profile. `warpspec_host::liveness::default_spill_root` follows the same rule
+fn os_root(
+    windows: bool,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let var = |key| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let parent = var("XDG_CACHE_HOME").or_else(|| {
+        if windows {
+            var("LOCALAPPDATA")
+        } else {
+            home.map(|home| home.join(".cache"))
+        }
+    })?;
+    Some(parent.join("warpspec"))
 }
 
 /// The encoded code image the cache at `root` holds under `key`

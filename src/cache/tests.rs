@@ -24,6 +24,28 @@ fn trim(root: &Path, max_bytes: u64) -> eviction::Trimmed {
     eviction::trim(entries, limit, Removal::Under(&layout))
 }
 
+#[test]
+fn the_default_root_is_the_platforms_own() {
+    let root = |windows, vars: &[(&str, &str)], home: Option<&str>| {
+        let var = |key: &str| {
+            let found = vars.iter().find(|(name, _)| *name == key);
+            found.map(|(_, value)| value.into())
+        };
+        os_root(windows, &var, home.map(PathBuf::from))
+    };
+    let local = ("LOCALAPPDATA", "local");
+    let at = |parent: &str| Some(Path::new(parent).join("warpspec"));
+    assert_eq!(root(true, &[local], Some("home")), at("local"));
+    assert_eq!(root(false, &[local], Some("home")), at("home/.cache"));
+    for windows in [true, false] {
+        let set = [local, ("XDG_CACHE_HOME", "xdg")];
+        assert_eq!(root(windows, &set, Some("home")), at("xdg"));
+        let empty = [local, ("XDG_CACHE_HOME", "")];
+        assert_ne!(root(windows, &empty, Some("home")), at(""));
+        assert_eq!(root(windows, &[], None), None);
+    }
+}
+
 /// On Windows the last spelling mixes separators
 #[test]
 fn every_spelling_of_a_cache_directory_gives_an_entry_one_path() {
