@@ -103,26 +103,7 @@ impl Case {
                 }
                 s.default(|_| Ok(V::bool(false)))
             })?,
-            Form::SwitchInLoop => {
-                let x = block.let_val("x", masked)?;
-                block.expr_block(Ty::Bool, |body, label| {
-                    let i = body.let_val("i", V::u64(0))?;
-                    body.while_loop(i.get().lt(V::u64(2))?, |step| {
-                        step.if_then(i.get().eq(V::u64(1))?, |last| {
-                            last.switch(x.get(), |s| {
-                                for v in accepted {
-                                    s.arm(&[i128::from(v)], |arm| {
-                                        arm.exit_val(label, V::bool(true))
-                                    })?;
-                                }
-                                s.default(|arm| arm.exit_val(label, V::bool(false)))
-                            })
-                        })?;
-                        step.assign_local(&i, i.get().wrapping_add(V::u64(1))?)
-                    })?;
-                    body.exit_val(label, V::bool(false))
-                })?
-            }
+            Form::SwitchInLoop => switch_in_loop(block, masked, accepted)?,
             Form::Array => {
                 let x = block.let_val("x", V::array(word.clone(), vec![masked])?)?;
                 any(accepted.map(|v| x.get().eq(V::array(word.clone(), vec![V::u64(v)])?)))?
@@ -142,6 +123,26 @@ impl Case {
         };
         block.ret(hit)
     }
+}
+
+/// Whether a switch in a loop's second pass finds `masked` among `accepted`
+fn switch_in_loop(block: &mut BlockBuilder<'_, '_>, masked: V, accepted: [u64; 3]) -> R<V> {
+    let x = block.let_val("x", masked)?;
+    block.expr_block(Ty::Bool, |body, label| {
+        let i = body.let_val("i", V::u64(0))?;
+        body.while_loop(i.get().lt(V::u64(2))?, |step| {
+            step.if_then(i.get().eq(V::u64(1))?, |last| {
+                last.switch(x.get(), |s| {
+                    for v in accepted {
+                        s.arm(&[i128::from(v)], |arm| arm.exit_val(label, V::bool(true)))?;
+                    }
+                    s.default(|arm| arm.exit_val(label, V::bool(false)))
+                })
+            })?;
+            step.assign_local(&i, i.get().wrapping_add(V::u64(1))?)
+        })?;
+        body.exit_val(label, V::bool(false))
+    })
 }
 
 /// Every form of test, over masks that end on each side of the word's middle and top
