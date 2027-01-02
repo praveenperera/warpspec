@@ -5,6 +5,8 @@ The tests come from `--list`, so a new test runs without being named here. Each 
 report that its one test passed and that it filtered out every other.
 """
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
