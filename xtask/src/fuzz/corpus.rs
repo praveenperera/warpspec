@@ -24,6 +24,8 @@ use super::{Tools, archive_dir};
 use crate::util::{self, Waited};
 
 /// A checker's verdict, as FuzzTLA records it
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
@@ -35,12 +37,7 @@ pub enum Verdict {
 
 impl Verdict {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Counterexample => "counterexample",
-            Self::Fail => "fail",
-            Self::Crashed => "crashed",
-        }
+        self.into()
     }
 }
 
@@ -147,6 +144,8 @@ pub enum Class {
 }
 
 /// What an agreement rests on
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Basis {
     /// Both searches completed with the same distinct-state count
@@ -168,13 +167,7 @@ pub enum Basis {
 
 impl Basis {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::States => "states",
-            Self::Code => "code",
-            Self::FailureClass => "failure_class",
-            Self::Category => "category",
-            Self::IntegerLimit => "integer_limit",
-        }
+        self.into()
     }
 }
 
@@ -248,6 +241,8 @@ impl Class {
 }
 
 /// A disagreement's known cause
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Triage {
     /// TLC rejects an invariant that is constantly FALSE (code 150) before the search, where
@@ -275,17 +270,7 @@ pub enum Triage {
 
 impl Triage {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::TlcRejectsFalseInvariant => "tlc_rejects_false_invariant",
-            Self::TlcRejectsFalseProperty => "tlc_rejects_false_property",
-            Self::TlcIntegerLimit => "tlc_integer_limit",
-            Self::FailureKind => "failure_kind",
-            Self::FailureCode => "failure_code",
-            Self::EncodingStop => "encoding_stop",
-            Self::Verdict => "verdict",
-            Self::StateCount => "state_count",
-            Self::ViolationKind => "violation_kind",
-        }
+        self.into()
     }
 }
 
