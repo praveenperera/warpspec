@@ -418,3 +418,41 @@ fn forced_jit_keeps_widened_violations_and_errors() {
         );
     }
 }
+
+#[test]
+fn dfid_and_continue_keep_widened_answers() {
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        for (name, property, totals, xs) in [
+            ("WidenFirstInCfg", "A", (2, 3, 2), [0, 100]),
+            ("WidenSameLevel", "Inv", (3, 3, 2), [0, 1]),
+            ("WidenDfidAfter", "Inv", (2, 2, 2), [0, 1]),
+        ] {
+            let v = check(name, backend, &["--dfid", "10"], 12);
+            assert_eq!(counts(&v), totals, "{name} {backend}: {v}");
+            assert_eq!(
+                v["violation"]["property"], property,
+                "{name} {backend}: {v}"
+            );
+            assert_eq!(trace_of(&v, "x"), xs, "{name} {backend}: {v}");
+        }
+
+        let v = check("WidenCount", backend, &["--dfid", "200"], 0);
+        assert_eq!(counts(&v), (101, 5151, 101), "{backend}: {v}");
+        assert!(
+            v["error"].is_null() && v["trace"].is_null(),
+            "{backend}: {v}"
+        );
+
+        for extra in [&["--continue"][..], &["--continue", "--int-bits", "10"]] {
+            let v = check("WidenFirstInCfg", backend, extra, 12);
+            assert_eq!(counts(&v), (5, 5, 3), "{backend} {extra:?}: {v}");
+            let names: Vec<&str> = v["violations"]
+                .as_array()
+                .expect("violations")
+                .iter()
+                .filter_map(|f| f["name"].as_str())
+                .collect();
+            assert_eq!(names, ["A", "B"], "{backend} {extra:?}: {v}");
+        }
+    }
+}

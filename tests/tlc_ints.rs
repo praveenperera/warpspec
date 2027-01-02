@@ -543,3 +543,17 @@ fn wide_fallback_keeps_tlc_counts_on_jit() {
         }
     }
 }
+
+#[test]
+fn no_trace_keeps_add_and_inv_later_verdicts_on_jit() {
+    for name in ["Add", "InvLater"] {
+        let c = CASES.iter().find(|c| c.cfg == name).unwrap();
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            assert_check(c, backend, &["--no-trace"]);
+            if backend == "jit" {
+                let v = json(&check(c, backend, &["--no-trace"]));
+                assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+            }
+        }
+    }
+}
