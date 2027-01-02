@@ -2,7 +2,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Read};
 use std::marker::PhantomData;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use color_eyre::eyre::{Result, ensure};
 use serde::Deserialize;
@@ -157,24 +157,14 @@ pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
 
 enum Running {
     Tracked(proc::Group),
-    Checkpoint {
-        child: Child,
-        _signals: pause::Guard,
-    },
+    Checkpointing(Box<pause::PausableChild>),
 }
 
 impl Running {
     fn spawn(command: &mut Command, checkpointing: bool) -> std::io::Result<Self> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         if checkpointing {
-            let signals = pause::hold();
-            pause::own_group(command);
-            let child = command.spawn()?;
-            signals.forward_to(child.id());
-            Ok(Self::Checkpoint {
-                child,
-                _signals: signals,
-            })
+            pause::PausableChild::spawn(command).map(|child| Self::Checkpointing(Box::new(child)))
         } else {
             proc::Group::spawn(command).map(Self::Tracked)
         }
@@ -183,7 +173,7 @@ impl Running {
     fn finish(mut self, take: Option<TakeLine>) -> Result<Vec<u8>> {
         let (stdout, stderr) = match &mut self {
             Self::Tracked(group) => (group.take_stdout(), group.take_stderr()),
-            Self::Checkpoint { child, .. } => (child.stdout.take(), child.stderr.take()),
+            Self::Checkpointing(child) => (child.take_stdout(), child.take_stderr()),
         };
         let mut stdout = stdout.ok_or_else(|| std::io::Error::other("missing runner stdout"))?;
         let stderr = stderr.ok_or_else(|| std::io::Error::other("missing runner stderr"))?;
@@ -195,7 +185,7 @@ impl Running {
             stdout.read_to_end(&mut bytes)?;
             let status = match &mut running {
                 Self::Tracked(group) => group.wait()?,
-                Self::Checkpoint { child, .. } => child.wait()?,
+                Self::Checkpointing(child) => child.wait()?,
             };
             let stderr = log
                 .join()
@@ -207,17 +197,6 @@ impl Running {
             );
             Ok(bytes)
         })
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Self::Checkpoint { child, .. } = self
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 

@@ -28,9 +28,9 @@ fn reports<'a>(
     let text = format!("---- MODULE {name} ----\n{body}\n====\n");
     std::fs::write(&spec, text).unwrap();
     std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
-    engines
-        .iter()
-        .map(|&backend| {
+    crate::harness::active_backends(engines)
+        .into_iter()
+        .map(|backend| {
             let mut args = vec!["check", spec.to_str().unwrap(), "--cpu", "--json"];
             args.extend(["--cpu-backend", backend]);
             args.extend(extra);
@@ -72,7 +72,7 @@ fn declined(name: &str, body: &str, cfg: &str, reason: &str) {
     std::fs::write(&spec, format!("---- MODULE {name} ----\n{body}\n====\n")).unwrap();
     std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
     let spec = spec.to_str().unwrap();
-    for backend in COMPILED {
+    for backend in crate::harness::active_backends(COMPILED) {
         let args = ["check", spec, "--cpu", "--json", "--cpu-backend", backend];
         let v = json(&run(&args));
         assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");

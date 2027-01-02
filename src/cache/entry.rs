@@ -1,12 +1,12 @@
-//! Where each cache entry lives, what marks it as warpspec's, and how a staged one is committed
+//! Where each cache entry lives, what marks it as warpspec's, and what may be stored as one
 
-use super::{key::Key, lease::Published, lease::SharedLayout};
+use super::{key::Key, lease::SharedLayout};
 use color_eyre::eyre::{Result, ensure};
 use std::{
     io::{self, Read},
     path::Path,
 };
-use warpspec_cachefile::{CacheDir, Replace, StagedFile, touch_if_stale};
+use warpspec_cachefile::{CacheDir, StagedFile, touch_if_stale};
 
 /// A kind of entry kept as one file per key
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +50,14 @@ impl EntryFile {
         }
     }
 
-    pub(super) fn admits(self, bytes: &[u8]) -> bool {
-        bytes.len() as u64 <= self.max_bytes()
+    /// `bytes` as the entry of this kind under `key`, which they were encoded for, none when
+    /// they are more than a reader takes
+    pub(super) fn encoded(self, key: &Key, bytes: Vec<u8>) -> Option<Encoded<'_>> {
+        (bytes.len() as u64 <= self.max_bytes()).then_some(Encoded {
+            file: self,
+            key,
+            bytes,
+        })
     }
 
     fn name(self, key: &Key) -> String {
@@ -69,7 +75,7 @@ impl EntryFile {
         let max = self.max_bytes();
         let mut bytes = vec![];
         file.take(max + 1).read_to_end(&mut bytes)?;
-        ensure!(self.admits(&bytes), "oversized cache entry {name}");
+        ensure!(bytes.len() as u64 <= max, "oversized cache entry {name}");
         Ok(bytes)
     }
 
@@ -83,60 +89,103 @@ impl EntryFile {
             touch_if_stale(&file);
         }
     }
+}
 
-    pub(super) fn stage(
-        self,
-        layout: &SharedLayout,
-        key: &Key,
-        bytes: &[u8],
-    ) -> io::Result<StagedFile> {
-        self.dir(layout.root()).stage(self.name(key), bytes)
+/// The bytes of one entry no reader refuses for their size, with where they belong
+pub(super) struct Encoded<'k> {
+    file: EntryFile,
+    key: &'k Key,
+    bytes: Vec<u8>,
+}
+
+impl Encoded<'_> {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Writes the bytes where no reader looks. Only [`super::lease`] calls this, for an entry
+    /// its permit then publishes
+    pub(super) fn stage(&self, root: &Path) -> io::Result<StagedFile> {
+        self.file
+            .dir(root)
+            .stage(self.file.name(self.key), &self.bytes)
     }
 }
 
-/// A whole entry written but not yet visible to any reader. Only
-/// [`PublishPermit::publish`](super::lease::PublishPermit::publish) makes it visible, and
-/// dropping it instead removes what was written
-#[must_use = "a staged entry is removed when dropped unpublished"]
-pub(crate) enum StagedEntry {
-    Image {
-        image: StagedFile,
-        /// None when the image has no metadata a warm check could use
-        meta: Option<StagedFile>,
-    },
-    Meta(StagedFile),
-    Warm(StagedFile),
-    Runner {
-        exe: StagedFile,
-        /// Names the bytes of `exe`, so a runner without its stamp is never run
-        stamp: StagedFile,
-    },
+/// A kind of entry kept as one directory per name, which a marker in it proves is warpspec's
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryTree {
+    /// A model's rustc runner, by its key
+    Runner,
+    /// A directory runners are built in, by the hash of the embedded runtime
+    Target,
+    /// An NVRTC install, by its version and platform
+    Nvrtc,
 }
 
-impl StagedEntry {
-    /// Renames each file into place, the one that completes the entry last. Each destination
-    /// sits in a directory of warpspec's own, where the name alone proves ownership
-    pub(super) fn commit(self) -> io::Result<Published> {
+impl EntryTree {
+    /// The directory under the cache root that holds the entries
+    pub(super) fn dir(self) -> &'static str {
         match self {
-            Self::Image { image, meta } => {
-                image.publish(Replace::Any)?;
-                // metadata names the image it describes, so an earlier image's is never used
-                Ok(match meta.map(|m| m.publish(Replace::Any)) {
-                    Some(Ok(())) => Published::Whole,
-                    Some(Err(_)) | None => Published::ImageOnly,
-                })
-            }
-            Self::Meta(file) | Self::Warm(file) => {
-                file.publish(Replace::Any)?;
-                Ok(Published::Whole)
-            }
-            Self::Runner { exe, stamp } => {
-                exe.publish(Replace::Any)?;
-                stamp.publish(Replace::Any)?;
-                Ok(Published::Whole)
+            Self::Runner => "v1/models",
+            Self::Target => "v1/targets",
+            Self::Nvrtc => "nvrtc",
+        }
+    }
+
+    pub(super) fn entry(self, root: &Path, name: &str) -> MarkedDir {
+        MarkedDir {
+            dir: CacheDir::under(root, Path::new(self.dir()).join(name)),
+            marker: self.marker(name),
+        }
+    }
+
+    fn marker(self, name: &str) -> Marker {
+        let (file, text) = match self {
+            Self::Runner => (".warpspec-model", format!("warpspec-model\n{name}\n")),
+            Self::Target => (
+                ".warpspec-target",
+                format!("warpspec-host-target\n{name}\n"),
+            ),
+            // the marker goes on to list the files of the install
+            Self::Nvrtc => (
+                ".warpspec-nvrtc",
+                format!("warpspec-tree-v1\nnvrtc {name}\n"),
+            ),
+        };
+        Marker { file, text }
+    }
+
+    /// Whether `dir`, named `name`, is warpspec's entry of this kind
+    pub(super) fn owns(self, name: &str, dir: &CacheDir) -> bool {
+        let is_hash =
+            || matches!(name.len(), 16 | 20 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+        let marker = self.marker(name);
+        match self {
+            Self::Runner | Self::Target => is_hash() && marker.marks(dir),
+            Self::Nvrtc => {
+                is_nvrtc_name(name)
+                    && marker
+                        .read(dir)
+                        .is_some_and(|text| text.starts_with(&marker.text))
             }
         }
     }
+}
+
+/// `<major>.<minor>.<patch>-<platform>`
+fn is_nvrtc_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(version, platform)| {
+        version.split('.').count() == 3
+            && version.split('.').all(|n| n.parse::<u32>().is_ok())
+            && !platform.is_empty()
+    })
+}
+
+/// Where one entry of an [`EntryTree`] belongs, with the marker that proves one there is it
+pub(super) struct MarkedDir {
+    pub(super) dir: CacheDir,
+    pub(super) marker: Marker,
 }
 
 /// The file in an entry directory that proves the directory is warpspec's
@@ -146,32 +195,8 @@ pub(super) struct Marker {
 }
 
 impl Marker {
-    /// Of the runner entry named `key`
-    pub(super) fn model(key: &str) -> Self {
-        Self {
-            file: ".warpspec-model",
-            text: format!("warpspec-model\n{key}\n"),
-        }
-    }
-
-    /// Of the shared build directory named `tree`
-    pub(super) fn target(tree: &str) -> Self {
-        Self {
-            file: ".warpspec-target",
-            text: format!("warpspec-host-target\n{tree}\n"),
-        }
-    }
-
-    /// Of the NVRTC tree named `name`, whose marker goes on to list its files
-    pub(super) fn nvrtc(name: &str) -> Self {
-        Self {
-            file: ".warpspec-nvrtc",
-            text: format!("warpspec-tree-v1\nnvrtc {name}\n"),
-        }
-    }
-
     /// The marker file's text in `dir`, none when it is missing, foreign or not text
-    pub(super) fn read(&self, dir: &CacheDir) -> Option<String> {
+    fn read(&self, dir: &CacheDir) -> Option<String> {
         let mut text = String::new();
         dir.open_regular(self.file)
             .ok()?

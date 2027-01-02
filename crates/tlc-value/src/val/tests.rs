@@ -14,6 +14,7 @@ use super::{Dom, Value};
 use crate::list::List;
 use crate::memory::Gate;
 use serde_json::json;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use warpspec_value::error::Fault;
@@ -1149,4 +1150,56 @@ fn a_kept_literal_is_its_sorted_set_and_shares_its_parts() {
     assert!(keep(&twice_the_subsets()).is_none());
     assert!(keep(&Value::Set(sorted.clone())).is_none());
     assert_eq!(shared.len(), 4);
+}
+
+#[test]
+fn sets_of_functions_of_different_sizes_are_ordered_without_listing_either() {
+    let functions = |domain: i64, range: i64| {
+        Value::Lazy(LazySet::new(Lazy::FunSet(
+            interval(1, domain),
+            interval(1, range),
+        )))
+    };
+    let listed = |v: &Value| Value::set_sorted(v.members(B).unwrap());
+    for (d, r) in (0..4).flat_map(|d| (0..4).map(move |r| (d, r))) {
+        for (e, s) in (0..4).flat_map(|e| (0..4).map(move |s| (e, s))) {
+            let expected = cmp(&listed(&functions(d, r)), &listed(&functions(e, s)), B);
+            let order = cmp(&functions(d, r), &functions(e, s), B);
+            assert_eq!(order, expected, "[1..{d} -> 1..{r}] and [1..{e} -> 1..{s}]");
+        }
+    }
+
+    let (ticks, expired) = (Cell::new(0), Cell::new(false));
+    let (cutoff, gate) = (
+        super::budget::Cutoff::default(),
+        Gate::new(crate::memory::MemoryLimit::default()),
+    );
+    let counted = Budget::new(
+        warpspec_sema::IntegerPolicy::Tlc32,
+        &cutoff,
+        &ticks,
+        &expired,
+        1_000_000,
+        &gate,
+    );
+    let (small, large) = (functions(9, 3), functions(8, 4));
+    assert_eq!(cmp(&small, &large, counted), Ok(Ordering::Less));
+    assert_eq!(cmp(&large, &small, counted), Ok(Ordering::Greater));
+    assert!(ticks.get() < 100, "{} steps", ticks.get());
+
+    // a listing TLC stops is still its error, whatever the other set's size
+    let mut ten = B;
+    ten.max_set_size = 10;
+    for (a, b) in [(2, 4), (4, 2)] {
+        let error = cmp(&functions(a, 2), &functions(b, 2), ten).unwrap_err();
+        assert!(
+            error.to_string().contains("too many elements (>10)"),
+            "{error:?}"
+        );
+    }
+    let mixed = Value::Lazy(LazySet::new(Lazy::FunSet(
+        interval(1, 2),
+        Value::enumeration(vec![Value::TRUE, Value::Int(1)], B).unwrap(),
+    )));
+    assert!(cmp(&mixed, &functions(1, 2), B).is_err());
 }

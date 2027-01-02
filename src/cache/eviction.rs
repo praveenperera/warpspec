@@ -5,7 +5,7 @@
 //! published or abandoned by a process that was killed, and it skips a runner that is leased
 
 use super::{
-    entry::{EntryFile, Marker},
+    entry::{EntryFile, EntryTree},
     frame::{META_MAGIC, WARM_HEADER_LEN, paired_code_key},
     kernel::kernel_dir,
     key::Key,
@@ -36,6 +36,8 @@ pub(crate) enum Area {
 pub(super) enum Role {
     /// Stands alone
     Whole,
+    /// The code image with this key
+    Image(Key),
     /// Warm metadata of the code image with this key, useless without it
     MetaOf(Key),
     /// A warm startup of the code image with this key, useless without it
@@ -50,18 +52,22 @@ pub(crate) struct Entry {
     pub old: bool,
     pub size: u64,
     pub used: SystemTime,
-    /// Only a native image can be inspected by the JIT
+    /// The key of a code image, which alone the JIT can inspect
     pub key: Option<Key>,
     pub(super) role: Role,
 }
 
 impl Entry {
-    /// A standalone entry at `path`, none when it is gone by now
-    fn measured(path: PathBuf, area: Area, old: bool) -> io::Result<Option<Self>> {
+    /// The entry at `path`, none when it is gone by now
+    fn measured(path: PathBuf, area: Area, old: bool, role: Role) -> io::Result<Option<Self>> {
         let (size, used) = match measure(&path) {
             Ok(measured) => measured,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
+        };
+        let key = match &role {
+            Role::Image(key) => Some(key.clone()),
+            Role::Whole | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => None,
         };
         Ok(Some(Self {
             path,
@@ -69,31 +75,43 @@ impl Entry {
             old,
             size,
             used,
-            key: None,
-            role: Role::Whole,
+            key,
+            role,
         }))
     }
 
     /// Whether the code cache limit counts this, as it does an image and all that belongs to it
     pub(super) fn is_jit(&self) -> bool {
-        self.key.is_some() || !matches!(self.role, Role::Whole)
-    }
-
-    /// Whether a program in this entry may be running
-    fn is_leased(&self) -> io::Result<bool> {
-        match self.area {
-            Area::Models => ArtifactLease::is_held(&CacheDir::root(&self.path)),
-            Area::Code | Area::Target | Area::Nvrtc => Ok(false),
+        match self.role {
+            Role::Image(_) | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => true,
+            Role::Whole => false,
         }
     }
 
-    /// Takes the exclusive hold, since a check may be reading the entry without it
-    fn remove(&self, _layout: &ExclusiveLayout) -> io::Result<()> {
-        match self.area {
-            Area::Code => fs::remove_file(&self.path),
-            Area::Models | Area::Target | Area::Nvrtc => fs::remove_dir_all(&self.path),
+    /// Removes the entry unless a program in it may be running. The only way an entry is removed
+    fn reclaim(&self, removal: Removal<'_>) -> io::Result<Reclaimed> {
+        let leased = match self.area {
+            Area::Models => ArtifactLease::is_held(&CacheDir::root(&self.path))?,
+            Area::Code | Area::Target | Area::Nvrtc => false,
+        };
+        if leased {
+            return Ok(Reclaimed::Leased);
         }
+        match (removal, self.area) {
+            (Removal::DryRun, _) => {}
+            (Removal::Under(layout), Area::Code) => layout.remove_file(&self.path)?,
+            (Removal::Under(layout), Area::Models | Area::Target | Area::Nvrtc) => {
+                layout.remove_tree(&self.path)?;
+            }
+        }
+        Ok(Reclaimed::Removed)
     }
+}
+
+enum Reclaimed {
+    /// Gone, or would be if this were no dry run
+    Removed,
+    Leased,
 }
 
 /// The old standalone build had no ownership stamp, so only status may see it
@@ -115,16 +133,16 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
         return Err(io::Error::other("cache root is not a directory"));
     }
     let mut entries = vec![];
-    for (dir, area, old) in [
-        ("v1/models", Area::Models, false),
-        ("models", Area::Models, true),
-        ("v1/targets", Area::Target, false),
-        ("targets", Area::Target, true),
-        ("v1/target", Area::Target, false),
-        ("target", Area::Target, true),
-        ("nvrtc", Area::Nvrtc, false),
+    for (dir, tree, old) in [
+        (EntryTree::Runner.dir(), EntryTree::Runner, false),
+        ("models", EntryTree::Runner, true),
+        (EntryTree::Target.dir(), EntryTree::Target, false),
+        ("targets", EntryTree::Target, true),
+        ("v1/target", EntryTree::Target, false),
+        ("target", EntryTree::Target, true),
+        (EntryTree::Nvrtc.dir(), EntryTree::Nvrtc, false),
     ] {
-        scan_trees(&CacheDir::under(root, dir), area, old, &mut entries)?;
+        scan_trees(&CacheDir::under(root, dir), tree, old, &mut entries)?;
     }
     scan_images(&EntryFile::Code.dir(root), false, &mut entries)?;
     scan_images(&CacheDir::under(root, "code"), true, &mut entries)?;
@@ -136,7 +154,7 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
     ] {
         for (name, path) in files_in(&dir)? {
             if owned_kernel(&dir, &name) {
-                entries.extend(Entry::measured(path, Area::Code, old)?);
+                entries.extend(Entry::measured(path, Area::Code, old, Role::Whole)?);
             }
         }
     }
@@ -149,10 +167,20 @@ pub(crate) fn scan(root: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn scan_trees(dir: &CacheDir, area: Area, old: bool, entries: &mut Vec<Entry>) -> io::Result<()> {
+fn scan_trees(
+    dir: &CacheDir,
+    tree: EntryTree,
+    old: bool,
+    entries: &mut Vec<Entry>,
+) -> io::Result<()> {
+    let area = match tree {
+        EntryTree::Runner => Area::Models,
+        EntryTree::Target => Area::Target,
+        EntryTree::Nvrtc => Area::Nvrtc,
+    };
     for (name, path, kind) in items_in(dir)? {
-        if kind.is_dir() && owned_tree(&path, area, &name) {
-            entries.extend(Entry::measured(path, area, old)?);
+        if kind.is_dir() && tree.owns(&name, &CacheDir::root(&path)) {
+            entries.extend(Entry::measured(path, area, old, Role::Whole)?);
         }
     }
     Ok(())
@@ -163,10 +191,7 @@ fn scan_images(dir: &CacheDir, old: bool, entries: &mut Vec<Entry>) -> io::Resul
         let Some(key) = EntryFile::Code.key_of(&name) else {
             continue;
         };
-        entries.extend(Entry::measured(path, Area::Code, old)?.map(|entry| Entry {
-            key: Some(key),
-            ..entry
-        }));
+        entries.extend(Entry::measured(path, Area::Code, old, Role::Image(key))?);
     }
     Ok(())
 }
@@ -177,8 +202,7 @@ fn scan_paired(root: &Path, file: EntryFile, entries: &mut Vec<Entry>) -> io::Re
         let Some(role) = paired_role(&dir, file, &name) else {
             continue;
         };
-        entries
-            .extend(Entry::measured(path, Area::Code, false)?.map(|entry| Entry { role, ..entry }));
+        entries.extend(Entry::measured(path, Area::Code, false, role)?);
     }
     Ok(())
 }
@@ -191,12 +215,7 @@ fn scan_abandoned(root: &Path, file: EntryFile, entries: &mut Vec<Entry>) -> io:
         {
             continue;
         }
-        entries.extend(
-            Entry::measured(path, Area::Code, false)?.map(|entry| Entry {
-                role: Role::Abandoned,
-                ..entry
-            }),
-        );
+        entries.extend(Entry::measured(path, Area::Code, false, Role::Abandoned)?);
     }
     Ok(())
 }
@@ -223,33 +242,6 @@ fn files_in(dir: &CacheDir) -> io::Result<Vec<(String, PathBuf)>> {
         .filter(|(_, _, kind)| kind.is_file())
         .map(|(name, path, _)| (name, path))
         .collect())
-}
-
-fn owned_tree(path: &Path, area: Area, name: &str) -> bool {
-    let dir = CacheDir::root(path);
-    let is_hash =
-        || matches!(name.len(), 16 | 20 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
-    match area {
-        Area::Models => is_hash() && Marker::model(name).marks(&dir),
-        Area::Target => is_hash() && Marker::target(name).marks(&dir),
-        Area::Nvrtc => {
-            let marker = Marker::nvrtc(name);
-            is_nvrtc_name(name)
-                && marker
-                    .read(&dir)
-                    .is_some_and(|text| text.starts_with(&marker.text))
-        }
-        Area::Code => false,
-    }
-}
-
-/// `<major>.<minor>.<patch>-<platform>`
-fn is_nvrtc_name(name: &str) -> bool {
-    name.split_once('-').is_some_and(|(version, platform)| {
-        version.split('.').count() == 3
-            && version.split('.').all(|n| n.parse::<u32>().is_ok())
-            && !platform.is_empty()
-    })
 }
 
 /// The code image the file `name` of `dir` belongs to, by its header, none when it is foreign
@@ -360,22 +352,22 @@ struct Eviction<'l> {
     /// Entries of `entries` already settled, as evicted or as leased
     settled: Vec<bool>,
     /// What belongs to each code image, by the image's key
-    paired: HashMap<String, Vec<usize>>,
+    paired: HashMap<Key, Vec<usize>>,
     left: u64,
     trimmed: Trimmed,
 }
 
 impl<'l> Eviction<'l> {
     fn new(mut entries: Vec<Entry>, removal: Removal<'l>) -> Self {
-        let images: HashMap<String, SystemTime> = entries
+        let images: HashMap<Key, SystemTime> = entries
             .iter()
-            .filter_map(|e| e.key.as_ref().map(|k| (k.to_string(), e.used)))
+            .filter_map(|e| e.key.clone().map(|key| (key, e.used)))
             .collect();
         entries.sort_by_cached_key(|e| (eviction_order(e, &images), e.path.clone()));
-        let mut paired: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut paired: HashMap<Key, Vec<usize>> = HashMap::new();
         for (at, entry) in entries.iter().enumerate() {
             if let Role::MetaOf(key) | Role::WarmOf(key) = &entry.role {
-                paired.entry(key.to_string()).or_default().push(at);
+                paired.entry(key.clone()).or_default().push(at);
             }
         }
         Self {
@@ -403,11 +395,10 @@ impl<'l> Eviction<'l> {
     /// Evicts the entry and, for a code image, all that belongs to it
     fn evict(&mut self, at: usize) -> io::Result<()> {
         self.evict_one(at)?;
-        let image = self.entries[at].key.as_ref().map(Key::to_string);
-        for at in image
-            .and_then(|key| self.paired.remove(&key))
-            .unwrap_or_default()
-        {
+        let Some(image) = &self.entries[at].key else {
+            return Ok(());
+        };
+        for at in self.paired.remove(image).unwrap_or_default() {
             self.evict_one(at)?;
         }
         Ok(())
@@ -418,31 +409,28 @@ impl<'l> Eviction<'l> {
             return Ok(());
         }
         let entry = &self.entries[at];
-        if entry.is_leased()? {
-            self.trimmed.leased += 1;
-            return Ok(());
+        match entry.reclaim(self.removal)? {
+            Reclaimed::Leased => self.trimmed.leased += 1,
+            Reclaimed::Removed => {
+                self.trimmed.entries += 1;
+                self.trimmed.bytes = self.trimmed.bytes.saturating_add(entry.size);
+                self.left = self.left.saturating_sub(entry.size);
+            }
         }
-        match self.removal {
-            Removal::DryRun => {}
-            Removal::Under(layout) => entry.remove(layout)?,
-        }
-        self.trimmed.entries += 1;
-        self.trimmed.bytes = self.trimmed.bytes.saturating_add(entry.size);
-        self.left = self.left.saturating_sub(entry.size);
         Ok(())
     }
 }
 
 /// The place [`trim`] gives `entry`, where `images` holds when each live code image was last
 /// used: its step, its time within the step, and its rank beside the image it belongs to
-fn eviction_order(entry: &Entry, images: &HashMap<String, SystemTime>) -> (u8, SystemTime, u8) {
+fn eviction_order(entry: &Entry, images: &HashMap<Key, SystemTime>) -> (u8, SystemTime, u8) {
     let (image, rank) = match &entry.role {
         Role::Abandoned => return (0, entry.used, 0),
-        Role::Whole => return (2, entry.used, 2),
+        Role::Whole | Role::Image(_) => return (2, entry.used, 2),
         Role::WarmOf(key) => (key, 0),
         Role::MetaOf(key) => (key, 1),
     };
-    match images.get(&image.to_string()) {
+    match images.get(image) {
         None => (1, entry.used, rank),
         Some(&image_used) => (2, entry.used.min(image_used), rank),
     }

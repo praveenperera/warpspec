@@ -3,7 +3,7 @@ use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print,
 use crate::dispatch::Path;
 use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
-use crate::report::stop::StopExtras;
+use crate::report::stop::StopCause;
 use crate::report::totals::Search;
 use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
 use crate::report::{Output, TraceDisplay};
@@ -45,8 +45,8 @@ impl Render for Text<'_> {
         let stop = &transcript.stop;
         let kind = stop.tag.kind();
         let code = ExitCode::from(kind.exit_code());
-        let omitted = match &transcript.allowed {
-            StopExtras::Overflow(overflow) => {
+        let omitted = match &stop.cause {
+            StopCause::Overflow(overflow) => {
                 let display = overflow.display(self.0);
                 if display == TraceDisplay::Shown {
                     eprint!("{}", overflow.path.text);
@@ -54,7 +54,16 @@ impl Render for Text<'_> {
                 }
                 display.omitted()
             }
-            StopExtras::None | StopExtras::Checks(_) | StopExtras::FullTable { .. } => None,
+            StopCause::Other
+            | StopCause::NoEngine
+            | StopCause::GeneratedModule
+            | StopCause::InvariantLevel(_)
+            | StopCause::Tautology { .. }
+            | StopCause::Config { .. }
+            | StopCause::Encoding { .. }
+            | StopCause::RunnerEncoding(_)
+            | StopCause::Checks(_)
+            | StopCause::FullTable(_) => None,
         };
         eprintln!("{}: {}", stop.tag.as_wire(), stop.message);
         if let Some(why) = omitted {
@@ -262,8 +271,13 @@ impl Text<'_> {
                 file(&r.cfg),
                 match self.0.path.as_ref().map(|started| &started.path) {
                     Some(Path::Device(_, name)) => name.as_str(),
-                    Some(Path::Compiled(_) | Path::Interpreter | Path::Fallback(_)) | None =>
-                        "the CPU",
+                    Some(
+                        Path::Compiled(_)
+                        | Path::Interpreter
+                        | Path::Fallback(_)
+                        | Path::InitialStates(_),
+                    )
+                    | None => "the CPU",
                 }
             );
         }

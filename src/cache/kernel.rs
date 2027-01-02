@@ -25,9 +25,7 @@ impl KernelCache for CudaSession<'_> {
     }
 
     fn written(self) {
-        // the trim needs the layout to itself
-        drop(self.layout);
-        self.store.limits.trim(&self.store.root);
+        self.store.limits.trim(self.layout.release());
     }
 }
 

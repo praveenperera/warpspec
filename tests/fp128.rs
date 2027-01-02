@@ -13,7 +13,10 @@ use harness::{AUTO_COLD, counts, json, run, target, warpspec};
 
 /// The compiled backends run the 128-bit table; a cold check runs tier 0 too, which compares
 /// whole states, so its answer must not move either
-const BACKENDS: &[&str] = &["jit", "rustc", AUTO_COLD];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", AUTO_COLD],
+    fast: &["jit", AUTO_COLD],
+};
 
 /// What must not move between the 64-bit and the 128-bit check
 fn answer(v: &Value) -> Vec<Value> {
@@ -135,10 +138,13 @@ fn fresh_dir(name: &str) -> PathBuf {
 #[test]
 fn a_checkpoint_resumes_only_at_the_width_it_was_saved_with() {
     // each compiled backend must hand --fp128 to its runner, or it saves 64-bit keys
-    for (backend, save, resume, how) in ["jit", "rustc"].into_iter().flat_map(|b| {
-        // the hint names the flag that makes this run match the checkpoint
-        [(b, true, false, "with"), (b, false, true, "without")]
-    }) {
+    for (backend, save, resume, how) in crate::harness::active_backends(&["jit", "rustc"])
+        .into_iter()
+        .flat_map(|b| {
+            // the hint names the flag that makes this run match the checkpoint
+            [(b, true, false, "with"), (b, false, true, "without")]
+        })
+    {
         let spec = [
             "check",
             "tests/specs/Jugs.tla",

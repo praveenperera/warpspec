@@ -1,5 +1,7 @@
 """Cancel unfinished pull_request runs for one closed or merged PR."""
 
+from __future__ import annotations
+
 import json
 import os
 from dataclasses import dataclass

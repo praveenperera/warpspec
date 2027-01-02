@@ -53,7 +53,10 @@ fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled
         Compiled::Answers => &["jit", "rustc"],
         Compiled::Declines(_) | Compiled::Hidden => &[],
     };
-    for backend in ["interp", AUTO_COLD].iter().chain(forced) {
+    for backend in ["interp", AUTO_COLD]
+        .into_iter()
+        .chain(crate::harness::active_backends(forced))
+    {
         let (code, text) = tlc(dir.path(), backend, &["-deadlock", "M"]);
         let at = format!("{what} on {backend}: {text}");
         match want {
@@ -79,7 +82,7 @@ fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled
     };
     let module = format!("---- MODULE M ----\n{module}\n====\n");
     let (p, c) = write_spec(dir.path(), "M", &module, cfg);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &[]);
         assert_unsupported(code, &v, reason, startup);
     }

@@ -1042,7 +1042,7 @@ Post == TLCGet(\"distinct\") >= 1 /\\ Cardinality({s \\in SUBSET (1..4) : s /= {
 ";
     let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
     write_spec(dir.path(), "PostMaxSetSize", tla, cfg);
-    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, text) = tlc(dir.path(), b, &["-maxSetSize", "5", "PostMaxSetSize"]);
         assert_eq!(code, Some(10), "{b}: {text}");
         assert!(

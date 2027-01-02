@@ -24,7 +24,8 @@ use super::rep::Universes;
 use super::state::Field;
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::core_ir::{InitAction, InitDecision, InitEvent, VerifiedProgram};
-use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
+use crate::pipeline::symmetry::Group;
+use crate::pipeline::types::{DeclineReason, DeclineRule, FaultSite, FaultSiteId};
 
 /// Init's states, packed, with how many TLC generates and how the walk ended
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +163,9 @@ struct Packer<'a> {
     fields: &'a [Field],
     u: &'a Universes,
     sites: &'a [FaultSite],
+    /// The group whose factors are taken apart in every kept state, where the layout does not
+    /// show that they may be
+    judge: Option<&'a Group>,
     out: InitStates,
 }
 
@@ -186,6 +190,9 @@ impl Packer<'_> {
                     .extend(checks.into_iter().map(|e| (InitEffect::Check(at), e)));
                 match decision {
                     InitDecision::Keep => {
+                        if let Some(group) = self.judge {
+                            group.judge(&values)?;
+                        }
                         let words =
                             self.pack(&values)?
                                 .map_err(|why| DeclineReason::LayoutLimit {
@@ -234,9 +241,8 @@ impl Packer<'_> {
     /// The state `vals` packed, or why the layout does not hold it
     fn pack(&self, vals: &[CanonValue]) -> Result<Result<Vec<u64>, String>, DeclineReason> {
         if vals.len() != self.fields.len() {
-            return Err(super::unsupported(
-                "an initial state of another number of variables than the layout's",
-            ));
+            return Err(DeclineRule::IncompatibleRegisterForm
+                .with_detail("an initial state of another number of variables than the layout's"));
         }
         let mut words = vec![0u64; self.out.state_words];
         for (f, v) in self.fields.iter().zip(vals) {
@@ -253,6 +259,7 @@ pub(crate) fn states(
     program: &VerifiedProgram,
     fields: &[Field],
     u: &Universes,
+    judge: Option<&Group>,
     state_words: usize,
     control: Polling<'_>,
 ) -> Result<InitStates, ControlledError> {
@@ -260,6 +267,7 @@ pub(crate) fn states(
         fields,
         u,
         sites: &program.program().sites,
+        judge,
         out: InitStates {
             words: Vec::new(),
             generated: 0,

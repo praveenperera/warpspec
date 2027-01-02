@@ -1,5 +1,6 @@
 //! Equality, order and inclusion of two values
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
@@ -99,7 +100,7 @@ impl<'a> Spec<'a> {
         }
         let value = self.value(e, env, st)?;
         if self.may_be_unlisted(st, e, env, &value) {
-            return unsupported("a comparison with an unlisted set");
+            return unsupported(DeclineRule::LazyValue, "a comparison with an unlisted set");
         }
         Ok(Comparison::Value(value))
     }
@@ -119,7 +120,10 @@ impl<'a> Spec<'a> {
                 Ok(self.bool(false))
             }
             Comparison::ModuleSet if matches!(sorts::of(&x), Sort::Dynamic | Sort::Symbol) => {
-                unsupported("a module set compared with a value of varying kind")
+                unsupported(
+                    DeclineRule::VaryingShape,
+                    "a module set compared with a value of varying kind",
+                )
             }
             Comparison::ModuleSet => self.fail(
                 FaultCause::EvalError,
@@ -160,6 +164,7 @@ impl<'a> Spec<'a> {
         }
         if c.binds.iter().any(|b| reduces(b).is_none()) {
             return unsupported(
+                DeclineRule::LazyValue,
                 "an initial predicate applying a function over a set TLC may not list",
             );
         }
@@ -247,10 +252,16 @@ impl<'a> Spec<'a> {
         let sets = self.bind_sets(c.binds, &c.env, st, id)?;
         let y = self.value(b, env, st)?;
         if !sorts::of(&y).is_function() {
-            return unsupported("a lazy function compared to a possible non-function");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a lazy function compared to a possible non-function",
+            );
         }
         let Some(keys) = all_static(&sets) else {
-            return unsupported("lazy function equality with varying domains");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "lazy function equality with varying domains",
+            );
         };
         let entry = (TupleWidth::AtLeast, self.raising);
         let x = self.function_entries(c.binds, c.body, &c.env, st, &keys, entry)?;
@@ -459,7 +470,10 @@ impl<'a> Spec<'a> {
             return self.on_arena(ArenaOp::In, [x, set], id);
         }
         if !matches!(ss, Sort::Set(_)) {
-            return unsupported("membership in a value whose sort is no set");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "membership in a value whose sort is no set",
+            );
         }
         if !comparable(&sorts::of(&x), &sorts::elem(&ss), self.types) {
             return mixed(
@@ -551,7 +565,12 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Concat
                 | CoreBinOp::Apply
                 | CoreBinOp::And
-                | CoreBinOp::Or => return unsupported("an integer comparison of another operator"),
+                | CoreBinOp::Or => {
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "an integer comparison of another operator",
+                    );
+                }
             };
             return Ok(self.bool(r));
         }
@@ -587,9 +606,10 @@ impl<'a> Spec<'a> {
                 let label = "A value that is no integer was used as an integer".to_owned();
                 Ok(self.of_kind(v, Sort::Int, (cause, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
-                unsupported("an arithmetic operand whose shape varies across states")
-            }
+            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => unsupported(
+                DeclineRule::VaryingShape,
+                "an arithmetic operand whose shape varies across states",
+            ),
             CoreVal::Dynamic(
                 _,
                 Sort::Bool

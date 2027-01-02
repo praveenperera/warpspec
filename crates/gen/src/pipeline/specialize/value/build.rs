@@ -1,11 +1,14 @@
 //! Building sets, sequences, records and functions, and the sets of them
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name};
 use warpspec_value::canon::ops::FunctionParts;
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree, ops};
 
-use super::super::entries::{Evaluated, RawEntries, Repeats, SetWalk};
+use super::super::entries::{
+    CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
+};
 use super::super::env::{Bound, Env};
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
@@ -171,45 +174,43 @@ impl<'a> Spec<'a> {
         let sets = self.bind_sets(binds, env, st, id)?;
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
-        let listed = self.listed_contexts(st, binds, &sets, env, id)?;
+        let charge = self.contexts_charge(st, binds, &sets, env, id)?;
+        let listed = charge.map(CardinalityCharge::entries);
         let map = (Collect::Map, TupleWidth::Exact);
         let exact = binds
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
-        let count = exact && listed.is_none_or(|n| n > self.vector_limit());
         let Some(statics) = all_static(&sets) else {
-            if count
-                && let [domain] = sets.as_slice()
-                && !self.facts.effects.at(body.id()).any()
-            {
-                let first = self.b.sites().len();
-                let result = self.collect_set(map, (binds, sets.clone()), body, env, st, id)?;
-                if self.b.sites().len() == first {
-                    // A total map appends once per input, including duplicates.
+            let counted = exact && sets.len() == 1 && !self.facts.effects.at(body.id()).any();
+            let plan = self.materialization(charge, counted, id)?;
+            let first = self.b.sites().len();
+            let result = self.collect_set(map, (binds, sets.clone()), body, env, st, id)?;
+            return match (plan, sets.as_slice()) {
+                // A total map appends once per input, including duplicates.
+                (SetMaterializationPlan::CountAppends(_), [domain])
+                    if self.b.sites().len() == first =>
+                {
                     let n = self.set_count(domain, id)?;
                     self.check_count(n.clone(), id)?;
-                    return Ok(Evaluated::new(
+                    Ok(Evaluated::new(
                         result,
                         RawEntries::Exact(n, Repeats::Unknown),
-                    ));
+                    ))
                 }
-                self.lists(listed, id)?;
-                return Ok(Evaluated::bounded(result, listed));
-            }
-            self.lists(listed, id)?;
-            let result = self.collect_set(map, (binds, sets), body, env, st, id)?;
-            return Ok(Evaluated::bounded(result, listed));
+                (SetMaterializationPlan::CountAppends(_) | SetMaterializationPlan::Fits, _) => {
+                    self.require_fit(plan, id)?;
+                    Ok(Evaluated::bounded(result, listed))
+                }
+            };
         };
         let ctxs = self.contexts(&statics)?;
-        if !count {
-            self.lists(listed, id)?;
-        }
+        let plan = self.materialization(charge, exact, id)?;
         let mut vs = Vec::with_capacity(ctxs.len());
         for ctx in ctxs {
             let benv = self.bind_context(binds, &ctx, env, id)?;
             vs.push(self.value(body, &benv, st)?);
             // ValueVec grows after evaluating the body, before deduplication.
-            self.check_listed(vs.len() as u64, id)?;
+            self.check_appended(plan, |s| s.int(vs.len()), id)?;
         }
         let sort = sorts::join_all(vs.iter().map(sorts::of));
         self.compared(&sort, &sort, id, |s| {
@@ -229,7 +230,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
-            return unsupported("a function constructor mixing a tuple bound with others");
+            return unsupported(
+                DeclineRule::UnsupportedSyntax,
+                "a function constructor mixing a tuple bound with others",
+            );
         }
         let constructor = self.construction(
             self.facts.recursion.recursive_function(e.id()),
@@ -255,10 +259,13 @@ impl<'a> Spec<'a> {
             let upper = self.integer(upper, FaultCause::EvalError, id)?;
             if matches!(upper, CoreVal::Static(_)) {
                 let Some(n) = static_int(&upper) else {
-                    return unsupported("a non-integer sequence length");
+                    return unsupported(DeclineRule::OperandSort, "a non-integer sequence length");
                 };
                 if n.max(0) as usize > super::super::MAX_UNROLL {
-                    return unsupported("a sequence constructor too large to unroll");
+                    return unsupported(
+                        DeclineRule::LoweringCapacityLimit,
+                        "a sequence constructor too large to unroll",
+                    );
                 }
                 let mut xs = Vec::new();
                 for j in 1..=n {
@@ -290,7 +297,10 @@ impl<'a> Spec<'a> {
                 }
             })
         {
-            return unsupported("a possibly empty multi-bound lazy function loses its arity");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a possibly empty multi-bound lazy function loses its arity",
+            );
         }
         let Some(statics) = all_static(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
@@ -350,7 +360,10 @@ impl<'a> Spec<'a> {
         (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
+            return Err(super::Halt::from(
+                crate::pipeline::types::DeclineRule::GpuTargetRefusal
+                    .with_detail("a GPU target: a function built a key at a time"),
+            ));
         }
         let id = Some(at);
         let shape = self.shape(&domain);
@@ -403,7 +416,10 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(at);
         if !self.has_arena() {
-            return unsupported("a function over a set no stored form lists");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a function over a set no stored form lists",
+            );
         }
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let seed = self.make_seq(Vec::new(), id)?;
@@ -430,13 +446,19 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let entry = sorts::function(dom.clone(), sorts::of(&v));
         if self.input.request.target().is_gpu() {
-            return unsupported("a GPU target: a function built a key at a time");
+            return Err(super::Halt::from(
+                crate::pipeline::types::DeclineRule::GpuTargetRefusal
+                    .with_detail("a GPU target: a function built a key at a time"),
+            ));
         }
         let sort = sorts::join(&sorts::of(&f), &entry);
         let (f, v) = if !sorts::has_dynamic(&sort) {
             (f, v)
         } else if !self.has_arena() {
-            return unsupported("a function whose values have different shapes");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a function whose values have different shapes",
+            );
         } else if let Sort::Function { range, .. } = &sort {
             (self.convert(f, &sort, None), self.convert(v, range, None))
         } else {
@@ -510,14 +532,20 @@ impl<'a> Spec<'a> {
         };
         let id = Some(bind.set.id());
         let CoreVal::Static(domain) = self.value(dom, env, st)? else {
-            return unsupported("a pointwise choice with a dynamic domain");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a pointwise choice with a dynamic domain",
+            );
         };
         let keys = self.set_members(&domain, id)?;
         if keys.is_empty() {
             return self.op(self.tree.seq(Vec::new()), id).map(Some);
         }
         let CoreVal::Static(base) = self.value(base, env, st)? else {
-            return unsupported("a pointwise choice with a dynamic range");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a pointwise choice with a dynamic range",
+            );
         };
         let width = self.set_members(&base, id)?.len();
         let count = width
@@ -539,7 +567,9 @@ impl<'a> Spec<'a> {
             match static_bool(&holds) {
                 Some(true) => return Ok(Some(candidate)),
                 Some(false) => {}
-                None => return unsupported("a dynamic pointwise choice"),
+                None => {
+                    return unsupported(DeclineRule::RuntimeOperand, "a dynamic pointwise choice");
+                }
             }
         }
         self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id)
@@ -581,8 +611,8 @@ impl<'a> Spec<'a> {
                     self.check_listed(count, id)?;
                 }
             }
-            let walk = self.set_walk(r, env, st);
-            let choices = vec![(rc.clone(), walk); keys.len()];
+            let range = self.factor(rc.clone(), r, env, st);
+            let choices = vec![range; keys.len()];
             return self
                 .build_static_product(keys, choices, "a set of functions", id)
                 .map(CoreVal::Static);
@@ -607,7 +637,10 @@ impl<'a> Spec<'a> {
                 .checked_mul(rs.len())
                 .is_some_and(|n| n <= FUNC_SET_CASES)
         }) else {
-            return unsupported("a set of functions over a set known only at run time");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "a set of functions over a set known only at run time",
+            );
         };
         let mut pairs = Vec::with_capacity(ds.len() * rs.len());
         for di in &ds {
@@ -615,8 +648,8 @@ impl<'a> Spec<'a> {
                 pairs.push((di.clone(), rj.clone()));
             }
         }
-        let walk = self.set_walk(r, env, st);
-        self.func_set_cases((&dom, &rng), walk, &pairs, id)
+        let range = self.factor(rng, r, env, st);
+        self.func_set_cases(&dom, &range, &pairs, id)
     }
 
     /// A set of records `[f1: S1, ...]`, evaluating each field set once in order
@@ -648,9 +681,9 @@ impl<'a> Spec<'a> {
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
-            vals.push((v, self.set_walk(x, env, st)));
+            vals.push(self.factor(v, x, env, st));
         }
-        if let Some(choices) = static_factors(&vals) {
+        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
             return self
                 .build_static_product(keys, choices, "a set of records", id)
                 .map(CoreVal::Static);
@@ -673,7 +706,10 @@ impl<'a> Spec<'a> {
         let mut raw = Vec::with_capacity(xs.len());
         for (i, x) in xs.iter().enumerate() {
             let Ok(i) = i32::try_from(i + 1) else {
-                return unsupported("a product of more sets than 32-bit indices");
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "a product of more sets than 32-bit indices",
+                );
             };
             keys.push(self.tree.int(i));
             raw.push(self.value(x, env, st)?);
@@ -687,9 +723,9 @@ impl<'a> Spec<'a> {
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
-            vals.push((v, self.set_walk(x, env, st)));
+            vals.push(self.factor(v, x, env, st));
         }
-        if let Some(choices) = static_factors(&vals) {
+        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
             return self
                 .build_static_product(keys, choices, "a product of sets", id)
                 .map(CoreVal::Static);
@@ -701,19 +737,16 @@ impl<'a> Spec<'a> {
     fn build_static_product(
         &mut self,
         keys: Vec<CanonValue>,
-        choices: Vec<(CanonValue, SetWalk)>,
+        choices: Vec<Factor<CanonValue>>,
         what: &'static str,
         id: Option<ExprId>,
     ) -> R<CanonValue> {
         let factors = choices
             .iter()
-            .map(|(set, _)| self.set_members(set, id))
+            .map(|choice| self.set_members(choice.set(), id))
             .collect::<R<Vec<_>>>()?;
-        let sizes = factors
-            .iter()
-            .zip(&choices)
-            .map(|(xs, (_, walk))| Some((u64::try_from(xs.len()).ok()?, *walk)));
-        self.lists_product(sizes, id)?;
+        let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
+        self.charge_product(choices.iter().zip(sizes), id)?;
         let most = match self.phase {
             EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
             EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
@@ -731,16 +764,17 @@ impl<'a> Spec<'a> {
     /// Builds a Cartesian product or record set whose factors include a dynamic set
     fn dynamic_product(
         &mut self,
-        vals: Vec<(CoreVal, SetWalk)>,
+        vals: Vec<Factor<CoreVal>>,
         id: Option<ExprId>,
         build: impl FnOnce(&mut Self, Vec<CoreVal>) -> R<CoreVal>,
     ) -> R<CoreVal> {
         let sizes: Vec<_> = vals
             .iter()
-            .map(|(v, walk)| Some((u64::from(self.most(v)?), *walk)))
+            .map(|factor| self.most(factor.set()).map(u64::from))
             .collect();
-        self.lists_product(sizes, id)?;
-        let (plan, members) = self.plan(vals.into_iter().map(|(v, _)| Domain::Set(v)).collect());
+        self.charge_product(vals.iter().zip(sizes), id)?;
+        let domains = vals.into_iter().map(|v| Domain::Set(v.into_set()));
+        let (plan, members) = self.plan(domains.collect());
         let body = self.looped(|s| {
             s.block(|s| {
                 let v = build(s, members)?;
@@ -754,7 +788,10 @@ impl<'a> Spec<'a> {
             End::Yield(v) if varies(v) => Sort::Dynamic,
             End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
             End::If { .. } | End::Raise(_) => {
-                return unsupported("a product set without a returning body");
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "a product set without a returning body",
+                );
             }
         };
         self.produce(
@@ -772,8 +809,8 @@ impl<'a> Spec<'a> {
     /// trapping if a run-time value lies outside the inferred shape
     fn func_set_cases(
         &mut self,
-        (dom, rng): (&CoreVal, &CoreVal),
-        walk: SetWalk,
+        dom: &CoreVal,
+        range: &Factor<CoreVal>,
         pairs: &[(CanonValue, CanonValue)],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
@@ -785,6 +822,7 @@ impl<'a> Spec<'a> {
             );
             return Err(Halt::Fails(Fails::Raise(site)));
         };
+        let rng = range.set();
         let hit = match (dom, rng) {
             (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
                 self.eq(dom.clone(), CoreVal::Static(di.clone()), id)?
@@ -804,11 +842,11 @@ impl<'a> Spec<'a> {
             hit,
             |s| {
                 let keys = s.set_members(di, id)?.to_vec();
-                let choices = vec![(rj.clone(), walk); keys.len()];
+                let choices = vec![range.known_as(rj.clone()); keys.len()];
                 s.build_static_product(keys, choices, "a set of functions", id)
                     .map(CoreVal::Static)
             },
-            |s| s.func_set_cases((dom, rng), walk, rest, id),
+            |s| s.func_set_cases(dom, range, rest, id),
         )
     }
 }
@@ -836,16 +874,6 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
     vs.iter()
         .map(|v| match v {
             CoreVal::Static(c) => Some(c.clone()),
-            CoreVal::Dynamic(..) => None,
-        })
-        .collect()
-}
-
-/// The sets of `vs` with how TLC walks each, when every one is known at compile time
-fn static_factors(vs: &[(CoreVal, SetWalk)]) -> Option<Vec<(CanonValue, SetWalk)>> {
-    vs.iter()
-        .map(|(v, walk)| match v {
-            CoreVal::Static(c) => Some((c.clone(), *walk)),
             CoreVal::Dynamic(..) => None,
         })
         .collect()

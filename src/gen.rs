@@ -1,7 +1,7 @@
 use crate::{
     cache,
     commands::generate::{Gen, Target},
-    dispatch::Engine,
+    dispatch::{COMPILED_EFFECTS, Engine},
 };
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::json;
@@ -12,9 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use warpspec_gen::pipeline::{
-    CompileOptions, CompilePlan, CompileRequest, CompileTarget, EffectGrant,
-};
+use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompileRequest, CompileTarget};
 use warpspec_interp::{Options, PackedModel, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{Dialect, wire};
 
@@ -135,7 +133,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                 Engine::Rustc
             };
             (
-                CompileTarget::Cpu(EffectGrant::Denied),
+                CompileTarget::Cpu(COMPILED_EFFECTS),
                 engine.compilation(flags),
             )
         };

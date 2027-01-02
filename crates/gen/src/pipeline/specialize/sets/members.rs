@@ -1,6 +1,7 @@
 //! Membership and inclusion, tested against the form of the set without building it where TLC
 //! builds none
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
@@ -161,7 +162,7 @@ impl<'a> Spec<'a> {
                     .map(Stream::Dynamic)
             }
             v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id).map(Stream::Dynamic),
-            CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
+            CoreVal::Dynamic(..) => unsupported(DeclineRule::OperandSort, "SUBSET of a non-set"),
         }
     }
 
@@ -378,9 +379,10 @@ impl<'a> Spec<'a> {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
                 },
-                Sort::Symbol | Sort::Dynamic => {
-                    unsupported("a STRING membership of a value of varying shape")
-                }
+                Sort::Symbol | Sort::Dynamic => unsupported(
+                    DeclineRule::VaryingShape,
+                    "a STRING membership of a value of varying shape",
+                ),
                 Sort::Bottom
                 | Sort::Bool
                 | Sort::Int
@@ -488,7 +490,10 @@ impl<'a> Spec<'a> {
                     );
                 }
                 if !matches!(sort, Sort::Seq(_) | Sort::Tuple(_)) {
-                    return unsupported("a Seq membership test on a value without a sequence sort");
+                    return unsupported(
+                        DeclineRule::OperandSort,
+                        "a Seq membership test on a value without a sequence sort",
+                    );
                 }
                 let domain = self.domain(x.clone(), id)?;
                 let (bound, i) = self.bound(Domain::Set(domain));
@@ -514,9 +519,10 @@ impl<'a> Spec<'a> {
                 (_, Sort::Set(_) | Sort::Dynamic) | (CoreVal::Static(_), _) => {
                     self.all_members(x, base, FuncKind::Unknown, st, id)
                 }
-                (CoreVal::Dynamic(..), _) => {
-                    unsupported("membership in a powerset of a value that may be no set")
-                }
+                (CoreVal::Dynamic(..), _) => unsupported(
+                    DeclineRule::OperandSort,
+                    "membership in a powerset of a value that may be no set",
+                ),
             },
             SetVal::FuncSet(d, r) => {
                 let dom = match &**d {
@@ -539,7 +545,10 @@ impl<'a> Spec<'a> {
                     | SetVal::RecordSet(_)
                     | SetVal::Filter { .. }
                     | SetVal::Sourced(_) => {
-                        return unsupported("a function set over a domain TLC keeps lazily");
+                        return unsupported(
+                            DeclineRule::LazyValue,
+                            "a function set over a domain TLC keeps lazily",
+                        );
                     }
                 };
                 let keys = match &dom {
@@ -658,6 +667,7 @@ impl<'a> Spec<'a> {
                                 return self.whole_record(&x, x_kind, product, st, id);
                             }
                             return unsupported(
+                                DeclineRule::RuntimeOperand,
                                 "record-set membership without a known record form",
                             );
                         }
@@ -682,9 +692,10 @@ impl<'a> Spec<'a> {
                         let have = self.domain(x.clone(), id)?;
                         self.record_rows(&x, &have, rows, product, st, id)
                     }
-                    RecordNames::Unknown => {
-                        unsupported("record-set membership without a known record form")
-                    }
+                    RecordNames::Unknown => unsupported(
+                        DeclineRule::RuntimeOperand,
+                        "record-set membership without a known record form",
+                    ),
                 }
             }
             SetVal::Product(factors) => match (&x, sorts::of(&x)) {
@@ -759,9 +770,10 @@ impl<'a> Spec<'a> {
                         Ok(acc)
                     })
                 }
-                (CoreVal::Dynamic(..), Sort::Symbol) => {
-                    unsupported("a product membership of a value of varying shape")
-                }
+                (CoreVal::Dynamic(..), Sort::Symbol) => unsupported(
+                    DeclineRule::VaryingShape,
+                    "a product membership of a value of varying shape",
+                ),
                 (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.types.typed()) {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
@@ -780,9 +792,10 @@ impl<'a> Spec<'a> {
                     }
                     Ok(acc)
                 }
-                (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => {
-                    unsupported("membership of a function or dynamic value in a Cartesian product")
-                }
+                (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "membership of a function or dynamic value in a Cartesian product",
+                ),
                 (
                     CoreVal::Dynamic(..),
                     Sort::Bottom
@@ -883,9 +896,10 @@ impl<'a> Spec<'a> {
                 Some(false) => Ok(None),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Symbol | Sort::Dynamic => {
-                unsupported("an integer membership of a value of varying shape")
-            }
+            Sort::Symbol | Sort::Dynamic => unsupported(
+                DeclineRule::VaryingShape,
+                "an integer membership of a value of varying shape",
+            ),
             Sort::Bottom
             | Sort::Bool
             | Sort::Str
@@ -916,9 +930,10 @@ impl<'a> Spec<'a> {
                 ),
                 id,
             ),
-            CoreVal::Dynamic(..) => {
-                unsupported("a model value that may be typed, compared with another kind")
-            }
+            CoreVal::Dynamic(..) => unsupported(
+                DeclineRule::IncomparableOperands,
+                "a model value that may be typed, compared with another kind",
+            ),
         }
     }
 }

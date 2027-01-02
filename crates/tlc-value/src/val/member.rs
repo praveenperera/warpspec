@@ -47,7 +47,7 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             crate::stdlib::search_permutations(x, base, budget)
                 .map_err(budget.on_source(Fault::wrapped))
         }
-        Value::Lazy(l) => l.receive_member(x, budget, || match l.sorted_literal() {
+        Value::Lazy(l) => l.receive(budget, || match l.sorted_literal() {
             Some(xs) => Ok(member(x, &Value::Set(xs.clone()), budget)?),
             None => lazy_member(x, l, s, budget),
         }),

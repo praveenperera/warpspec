@@ -182,8 +182,7 @@ fn a_filtered_record_set_init_fails_on_the_first_state_tlc_lists() {
 #[test]
 fn a_filter_predicate_error_on_a_later_member_stops_where_tlc_stops() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let why =
-        Decline::Generation("unsupported feature: a large initial filter with non-scalar work");
+    let why = Decline::MemberOrder;
     for (cfg, check_inv) in [
         (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",

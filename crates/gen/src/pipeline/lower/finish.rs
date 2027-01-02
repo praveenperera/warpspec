@@ -7,7 +7,9 @@ use warpspec_value::canon::Tree;
 
 use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::VerifiedCore;
-use super::super::types::{CompiledArtifact, DeclineReason, ModelPurpose, StateSchema};
+use super::super::types::{
+    CompiledArtifact, DeclineReason, DeclineRule, ModelPurpose, StateSchema,
+};
 use super::stop::LowerError;
 use super::weight::Weight;
 use super::{build_raw, ranked};
@@ -78,9 +80,8 @@ pub(in crate::pipeline) fn optimized(
 /// leaves out a check TLC makes. A GPU target never runs a module with fewer checks than its
 /// purpose needs, so what the GPU refuses is declined here rather than dropped
 pub(in crate::pipeline) fn gpu_admitted(artifact: &CompiledArtifact) -> Result<(), DeclineReason> {
-    let refused = |why: String| DeclineReason::UnsupportedFeature {
-        why: format!("a GPU target: {why}"),
-    };
+    let refused =
+        |why: String| DeclineRule::GpuTargetRefusal.with_detail(format!("a GPU target: {why}"));
     let blocker = |b: warpspec_lir::Blocker| {
         if b.kind == warpspec_lir::gpu::Kind::InternedHandle {
             DeclineReason::InternedHandle { variable: None }
@@ -106,9 +107,8 @@ fn gpu_checks<P: warpspec_lir::Purpose>(
     m: &warpspec_lir::GpuModule<P>,
 ) -> Result<(), DeclineReason> {
     use warpspec_lir::meta::ChecksRefusal;
-    let refused = |why: String| DeclineReason::UnsupportedFeature {
-        why: format!("a GPU target: {why}"),
-    };
+    let refused =
+        |why: String| DeclineRule::GpuTargetRefusal.with_detail(format!("a GPU target: {why}"));
     let live = warpspec_lir::meta::Liveness::of_module(&m.live);
     let meta = warpspec_lir::ModelMeta::new("model", m, live);
     if P::VERDICT {

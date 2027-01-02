@@ -376,6 +376,54 @@ impl ModuleSource {
     }
 }
 
+/// The native code of one model in one [`Hosts`], with liveness atoms exactly when the model's
+/// metadata has liveness tables for them
+struct LoadedCode {
+    model: warpspec_cranelift::CompiledModel,
+    /// None until a trace walk compiles them, where the image held none
+    traced: Option<TracedModel>,
+    live: Option<LiveModel>,
+}
+
+impl LoadedCode {
+    fn of_image(
+        image: warpspec_cranelift::wscode::Artifact,
+        meta: &ModelMeta,
+        hosts: &Hosts,
+    ) -> Result<Self, JitError> {
+        let compile = JitError::Compile;
+        let traced = image.model.load_traced_in(hosts).transpose();
+        Self::of(
+            image.model.load_in(hosts).map_err(compile)?,
+            traced.map_err(compile)?,
+            image.live,
+            meta,
+            hosts,
+        )
+    }
+
+    fn of(
+        model: warpspec_cranelift::CompiledModel,
+        traced: Option<TracedModel>,
+        live: Option<LiveImage>,
+        meta: &ModelMeta,
+        hosts: &Hosts,
+    ) -> Result<Self, JitError> {
+        if live.is_some() != matches!(meta.liveness, Some(Liveness::Lowered(_))) {
+            return Err(JitError::Compile(warpspec_cranelift::Error {
+                item: "live".into(),
+                reason: "the liveness atoms and the model's liveness tables disagree".into(),
+            }));
+        }
+        let live = live.map(|live| live.load_in(hosts)).transpose();
+        Ok(Self {
+            model,
+            traced,
+            live: live.map_err(JitError::Compile)?,
+        })
+    }
+}
+
 /// What the callbacks reach through the table's context: the compiled code, all of it against
 /// one [`Hosts`], with what decodes the model's states
 struct JitModel {
@@ -483,47 +531,29 @@ impl JitModel {
         // one runtime and one arena for the search, its trace walks and its liveness atoms, so
         // a handle means the same value to each
         let hosts = Hosts::new(m, meta.runtime.is_some().then(runtime));
-        let (compiled, traced, live) = match image {
-            Some(image) => {
-                let compiled = image.model.load_in(&hosts).map_err(compile)?;
-                let traced = image
-                    .model
-                    .load_traced_in(&hosts)
-                    .transpose()
-                    .map_err(compile)?;
-                (compiled, traced, image.live)
-            }
-            None => (
+        let code = match image {
+            Some(image) => LoadedCode::of_image(image, meta, &hosts)?,
+            None => LoadedCode::of(
                 warpspec_cranelift::CompiledModel::compile_in(m, &hosts).map_err(compile)?,
                 None,
                 LiveImage::compile(m).map_err(compile)?,
-            ),
+                meta,
+                &hosts,
+            )?,
         };
-        let live = live
-            .map(|l| l.load_in(&hosts))
-            .transpose()
-            .map_err(compile)?;
-        if live.is_some() != matches!(meta.liveness, Some(Liveness::Lowered(_))) {
-            return Err(JitError::Compile(warpspec_cranelift::Error {
-                item: "live".into(),
-                reason: "the liveness atoms and the model's liveness tables disagree".into(),
-            }));
-        }
-        let traced_cell = OnceLock::new();
-        if let Some(traced) = traced {
-            let _ = traced_cell.set(Ok(traced));
-        }
         Ok(Self {
             words: meta.words,
-            entry: compiled.entry_points(),
-            _compiled: compiled,
+            entry: code.model.entry_points(),
+            _compiled: code.model,
             module: ModuleSource::Ready(m.clone()),
             has_runtime: m.meta.runtime,
-            traced: traced_cell,
+            traced: code
+                .traced
+                .map_or_else(OnceLock::new, |t| OnceLock::from(Ok(t))),
             built_traced: Mutex::new(None),
             capture_traced: AtomicBool::new(false),
             ordered_calls: AtomicUsize::new(0),
-            live,
+            live: code.live,
             layout,
             init: meta.init.clone(),
             init_stop: m.meta.init_stop.clone(),
@@ -554,42 +584,23 @@ impl JitModel {
         {
             return Err(JitError::Refused(Refusal::Request("arena layout")));
         }
-        let compile = JitError::Compile;
-        let compiled = artifact.model.load_in(&hosts).map_err(compile)?;
-        let traced_cell = OnceLock::new();
-        if let Some(traced) = artifact
-            .model
-            .load_traced_in(&hosts)
-            .transpose()
-            .map_err(compile)?
-        {
-            let _ = traced_cell.set(Ok(traced));
-        }
-        let live = artifact
-            .live
-            .map(|l| l.load_in(&hosts))
-            .transpose()
-            .map_err(compile)?;
-        if live.is_some() != matches!(meta.liveness, Some(Liveness::Lowered(_))) {
-            return Err(JitError::Compile(warpspec_cranelift::Error {
-                item: "live".into(),
-                reason: "the liveness atoms and the model's liveness tables disagree".into(),
-            }));
-        }
+        let code = LoadedCode::of_image(artifact, meta, &hosts)?;
         Ok(Self {
             words: meta.words,
-            entry: compiled.entry_points(),
-            _compiled: compiled,
+            entry: code.model.entry_points(),
+            _compiled: code.model,
             module: ModuleSource::Lazy {
                 compile: Mutex::new(Some(Box::new(lazy_module))),
                 cell: OnceLock::new(),
             },
             has_runtime: meta.runtime.is_some(),
-            traced: traced_cell,
+            traced: code
+                .traced
+                .map_or_else(OnceLock::new, |t| OnceLock::from(Ok(t))),
             built_traced: Mutex::new(None),
             capture_traced: AtomicBool::new(false),
             ordered_calls: AtomicUsize::new(0),
-            live,
+            live: code.live,
             layout,
             init: meta.init.clone(),
             init_stop,

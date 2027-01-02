@@ -3,13 +3,13 @@
 use super::{
     Store,
     entry::EntryFile,
-    image::{ImageEntry, StoredImage, TraceCode, VerdictPackage},
+    image::{CacheOutcome, ImageEntry, StoredImage, TraceCode, VerdictPackage},
     key::{self, Key},
     lease::SharedLayout,
-    meta::{JitMeta, cached_request},
+    meta::cached_request,
     model::{CachedModel, WarmJit},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use warpspec_abi::wire::claim::StartupId;
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_gen::pipeline::{
@@ -26,6 +26,17 @@ pub(crate) struct CodeUse {
     pub(crate) hit: bool,
     /// The code image area for a JIT image, or a runner's own entry directory
     pub(crate) dir: PathBuf,
+}
+
+impl CodeUse {
+    /// The image under `key` of the cache at `root`
+    fn image(root: &Path, key: &Key, hit: bool) -> Self {
+        Self {
+            key: key.clone(),
+            hit,
+            dir: EntryFile::Code.dir(root).path(),
+        }
+    }
 }
 
 /// One check's pre-compile cache key, computed once from the sources its startup loaded and
@@ -103,7 +114,7 @@ impl<'s> InputKey<'s> {
     /// that fits within `opts` (with no `max_code_bytes` limit, and when `opts.max_temps` is set,
     /// with paired validated `.wsmeta` proving the cached temporary count fits the budget)
     pub(crate) fn has_cached_image(&self, opts: CompileOptions) -> bool {
-        if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
+        if !self.store.limits.serves_images(opts) {
             return false;
         }
         let Ok(layout) = SharedLayout::hold(&self.store.root) else {
@@ -115,8 +126,9 @@ impl<'s> InputKey<'s> {
         };
         // an image whose temporary count is unproven keeps tier 0 alive
         opts.max_temps.is_none()
-            || JitMeta::read(layout.root(), &self.key)
-                .is_some_and(|m| m.describes(image.bytes()) && !m.exceeds_temp_budget(opts))
+            || image
+                .meta()
+                .is_some_and(|meta| !meta.exceeds_temp_budget(opts))
     }
 
     /// Loads a validated warm JIT `.wscode` image and its paired metadata for `input`, returning
@@ -125,8 +137,7 @@ impl<'s> InputKey<'s> {
     /// the caller cleanly falls back to compiling
     pub(crate) fn warm_jit(&self, input: &CompilerInput<'_>, opts: CompileOptions) -> WarmLookup {
         let jit_plan = crate::dispatch::Engine::Jit.compilation(opts);
-        if !self.store.limits.keeps_images()
-            || opts.max_code_bytes.is_some()
+        if !self.store.limits.serves_images(opts)
             || self.successor_sink != jit_plan.successor_sink
             || input.identity.id != self.startup
             || input.request != cached_request()
@@ -179,8 +190,10 @@ pub(super) fn load_warm_jit(
     request: CompileRequest,
     opts: CompileOptions,
 ) -> WarmLookup {
-    let pair = StoredImage::read(layout, key).zip(JitMeta::read(layout.root(), key));
-    let Some((image, meta)) = pair.filter(|(image, meta)| meta.describes(image.bytes())) else {
+    let Some(image) = StoredImage::read(layout, key) else {
+        return WarmLookup::Miss;
+    };
+    let Some(meta) = image.meta() else {
         return WarmLookup::Miss;
     };
     if meta.exceeds_temp_budget(opts) {
@@ -192,16 +205,12 @@ pub(super) fn load_warm_jit(
     let Some(model) = CachedModel::of_pair(meta, &artifact, startup, request) else {
         return WarmLookup::Miss;
     };
-    EntryFile::Code.touch(layout, key);
-    EntryFile::Meta.touch(layout, key);
+    image.touch();
+    image.touch_meta();
     WarmLookup::Hit(Box::new(WarmJit {
         artifact,
         model,
-        code: CodeUse {
-            key: key.clone(),
-            hit: true,
-            dir: EntryFile::Code.dir(layout.root()).path(),
-        },
+        code: CodeUse::image(layout.root(), key, true),
     }))
 }
 
@@ -259,7 +268,14 @@ impl Keyed<'_> {
         if !self.store.keeps_images() {
             return None;
         }
-        let (artifact, hit) = self.entry().cached_or_compiled(trace).ok()?;
+        let (artifact, outcome) = self.entry().cached_or_compiled(trace).ok()?;
+        let hit = match outcome {
+            CacheOutcome::Hit => true,
+            CacheOutcome::Published
+            | CacheOutcome::LostRace
+            | CacheOutcome::TooLarge
+            | CacheOutcome::Disabled => false,
+        };
         Some((artifact, self.image_use(hit)))
     }
 
@@ -273,10 +289,6 @@ impl Keyed<'_> {
     }
 
     fn image_use(&self, hit: bool) -> CodeUse {
-        CodeUse {
-            key: self.code_key.clone(),
-            hit,
-            dir: EntryFile::Code.dir(&self.store.root).path(),
-        }
+        CodeUse::image(&self.store.root, &self.code_key, hit)
     }
 }

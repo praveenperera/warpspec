@@ -448,7 +448,7 @@ Inv == ~(Cardinality(seen) = 3 /\ msg.type = "two" /\ msg.from = owner) /\ Cardi
             "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY Sym\n\
              INVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 if i > 0 && backend == "interp" {
                     continue;

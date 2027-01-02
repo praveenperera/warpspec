@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::driver::Driver;
+use super::driver::{self, Driver, PrintedRun};
 use super::report::{
     self, Action, Closing, Counterexample, PrefixKind, PropertyPrefix, Step, Witness,
 };
@@ -76,6 +76,32 @@ impl Oracle {
         self.validate(&Model { spec, cfg }, Claim::try_from(cx)?, work)
     }
 
+    /// Runs the model under TLC and captures what it prints. `library` adds module
+    /// directories after the oracle's own
+    pub(crate) fn printed_run(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        library: &[PathBuf],
+    ) -> color_eyre::Result<PrintedRun> {
+        driver::printed_run(self, &Model { spec, cfg }, library)
+    }
+
+    /// Runs the model under TLC with `flags`, one worker and `-tool` output
+    pub(crate) fn tool_run(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        flags: &[String],
+    ) -> color_eyre::Result<ToolRun> {
+        driver::tool_run(self, &Model { spec, cfg }, flags)
+    }
+
+    /// Runs TLC in `dir` with exactly `args`, outside the cache, since they may write files
+    pub(crate) fn run_in(&self, dir: &Path, args: &[String]) -> color_eyre::Result<ToolRun> {
+        driver::run_in(self, dir, args)
+    }
+
     pub(super) fn validate(&self, model: &Model<'_>, claim: Claim, work: &Path) -> Verdict {
         let unavailable =
             |e: color_eyre::Report| Failure::Unavailable(Reason::Driver(format!("{e:#}")));
@@ -90,6 +116,14 @@ impl Oracle {
         }
         decide(&claim, driver.search(&claim).map_err(unavailable)?, walk)
     }
+}
+
+/// How a run of TLC with `-tool` output ended
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ToolRun {
+    Exited { exit: i32, stdout: String },
+    TimedOut,
+    Killed,
 }
 
 pub(super) struct Model<'a> {

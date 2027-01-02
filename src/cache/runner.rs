@@ -3,10 +3,11 @@
 
 use super::{
     Store,
-    entry::{Marker, StagedEntry},
+    entry::{EntryTree, MarkedDir},
     key::Key,
-    lease::{ArtifactLease, SharedLayout},
+    lease::{ArtifactLease, RunnerFiles, SharedLayout},
     lookup::{CodeUse, Keyed},
+    policy::Limits,
 };
 use crate::runner::{
     runtime::Tree,
@@ -44,9 +45,9 @@ struct ClaimedDir<'d> {
 }
 
 impl<'d> ClaimedDir<'d> {
-    /// Creates and marks `dir`, or confirms that the one there carries `marker`. The caller
-    /// holds the lock that keeps others from claiming it at once
-    fn open(dir: &'d CacheDir, marker: &Marker) -> Result<Self> {
+    /// Creates and marks the directory `own` belongs in, or confirms that the one there carries
+    /// its marker. The caller holds the lock that keeps others from claiming it at once
+    fn open(MarkedDir { dir, marker }: &'d MarkedDir) -> Result<Self> {
         let claimed = Self {
             dir,
             abandoned: dir.create_dir()?,
@@ -73,11 +74,10 @@ impl Drop for ClaimedDir<'_> {
 }
 
 /// What stands where a runner's entry belongs
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EntryState {
+enum EntryState<'e> {
     Absent,
     /// Marked as this key's, with a stamp naming exactly the runner's bytes
-    Complete,
+    Complete(CompleteRunner<'e>),
     /// Marked as this key's, but the runner is missing, cut short or damaged
     Incomplete,
     /// Not a directory warpspec marked for this key
@@ -90,36 +90,55 @@ struct RunnerEntry<'a> {
     layout: &'a SharedLayout,
     key: &'a Key,
     label: &'a str,
-    dir: CacheDir,
-    marker: Marker,
+    own: MarkedDir,
+}
+
+/// An entry found or published whole while the layout is held. Only this is run or leased
+pub(super) struct CompleteRunner<'e> {
+    entry: &'e RunnerEntry<'e>,
+}
+
+impl CompleteRunner<'_> {
+    pub(super) fn layout(&self) -> &SharedLayout {
+        self.entry.layout
+    }
+
+    pub(super) fn dir(&self) -> &CacheDir {
+        &self.entry.own.dir
+    }
+
+    fn executable(&self) -> PathBuf {
+        self.dir().path().join(executable_name())
+    }
+
+    /// Marks the runner as used
+    fn touch(&self) {
+        if let Ok(exe) = self.dir().open_regular(executable_name()) {
+            touch_if_stale(&exe);
+        }
+    }
 }
 
 impl<'a> RunnerEntry<'a> {
     fn of(layout: &'a SharedLayout, key: &'a Key, label: &'a str) -> Self {
-        let name = key.to_string();
         Self {
             layout,
             key,
             label,
-            dir: CacheDir::under(layout.root(), Path::new("v1/models").join(&name)),
-            marker: Marker::model(&name),
+            own: EntryTree::Runner.entry(layout.root(), &key.to_string()),
         }
     }
 
-    fn executable(&self) -> PathBuf {
-        self.dir.path().join(executable_name())
-    }
-
-    fn state(&self) -> Result<EntryState> {
-        match self.dir.probe()? {
+    fn state(&self) -> Result<EntryState<'_>> {
+        match self.own.dir.probe()? {
             ExistingDir::Absent => return Ok(EntryState::Absent),
             ExistingDir::Foreign => return Ok(EntryState::Foreign),
             ExistingDir::Real => {}
         }
-        Ok(if !self.marker.marks(&self.dir) {
+        Ok(if !self.own.marker.marks(&self.own.dir) {
             EntryState::Foreign
         } else if self.is_stamped() {
-            EntryState::Complete
+            EntryState::Complete(CompleteRunner { entry: self })
         } else {
             EntryState::Incomplete
         })
@@ -128,7 +147,8 @@ impl<'a> RunnerEntry<'a> {
     fn is_stamped(&self) -> bool {
         let read = |name: &str| {
             let mut bytes = vec![];
-            self.dir
+            self.own
+                .dir
                 .open_regular(name)
                 .and_then(|mut file| file.read_to_end(&mut bytes))
                 .ok()
@@ -149,39 +169,23 @@ impl<'a> RunnerEntry<'a> {
         format!("warpspec-runner\n{:x}\n", hash.finalize())
     }
 
-    fn touch(&self) {
-        if let Ok(exe) = self.dir.open_regular(executable_name()) {
-            touch_if_stale(&exe);
-        }
-    }
-
     /// Publishes the runner cargo wrote at `built`, claiming the directory only now, so a
     /// failed build leaves no entry. The caller holds the build lock
-    fn publish(&self, built: &Path) -> Result<()> {
+    fn publish(&self, built: &Path) -> Result<CompleteRunner<'_>> {
         let bytes = std::fs::read(built).wrap_err("read the built runner")?;
         let like = std::fs::metadata(built).wrap_err("read the built runner")?;
-        let claimed = ClaimedDir::open(&self.dir, &self.marker)?;
-        let entry = StagedEntry::Runner {
-            exe: self.dir.stage_like(executable_name(), &bytes, &like)?,
-            stamp: self
-                .dir
-                .stage(RUNNER_STAMP, self.stamp(&bytes).as_bytes())?,
+        let claimed = ClaimedDir::open(&self.own)?;
+        let dir = &self.own.dir;
+        let files = RunnerFiles {
+            exe: dir.stage_like(executable_name(), &bytes, &like)?,
+            stamp: dir.stage(RUNNER_STAMP, self.stamp(&bytes).as_bytes())?,
         };
-        self.layout.publish_permit()?.publish(entry)?;
+        self.layout
+            .publish_permit()?
+            .stage_runner(files)
+            .publish()?;
         claimed.keep();
-        Ok(())
-    }
-
-    fn lease(&self) -> Result<ArtifactLease> {
-        ArtifactLease::take(self.layout, &self.dir)
-    }
-
-    fn code(&self, hit: bool) -> CodeUse {
-        CodeUse {
-            key: self.key.clone(),
-            hit,
-            dir: self.dir.path(),
-        }
+        Ok(CompleteRunner { entry: self })
     }
 }
 
@@ -189,18 +193,13 @@ impl Keyed<'_> {
     /// The runner of `source`, from the cache or built under the cache's shared target
     /// directory and kept in the entry. The entry is leased until the runner is dropped, so no
     /// trim removes it while it runs
-    pub(crate) fn runner(&self, source: &Source) -> Result<HeldRunner<'_>> {
+    pub(crate) fn runner(&self, source: &Source) -> Result<HeldRunner> {
         let store = self.store;
         let layout = SharedLayout::hold(&store.root)?;
         let entry = RunnerEntry::of(&layout, &self.runner_key, source.label());
-        if entry.state()? == EntryState::Complete {
-            entry.touch();
-            return Ok(HeldRunner {
-                runner: source.runner_at(entry.executable()),
-                code: entry.code(true),
-                written: None,
-                lease: Some(entry.lease()?),
-            });
+        if let EntryState::Complete(found) = entry.state()? {
+            found.touch();
+            return HeldRunner::reused(source, &found);
         }
         let work = RunnerDir::open(Some(store))?;
         // every check building this key shares the build lock, which spans looking at the entry,
@@ -209,44 +208,64 @@ impl Keyed<'_> {
         let built = source.build_or_reuse(
             work.path(),
             || match entry.state()? {
-                EntryState::Complete => Ok(Some(entry.executable())),
+                EntryState::Complete(found) => Ok(Some(found)),
                 EntryState::Absent | EntryState::Incomplete => Ok(None),
-                EntryState::Foreign => Err(eyre!(foreign(&entry.dir))),
+                EntryState::Foreign => Err(eyre!(foreign(&entry.own.dir))),
             },
-            |built, _| {
-                entry.publish(built)?;
-                Ok(entry.executable())
-            },
+            |built, _| entry.publish(built),
         )?;
-        let (runner, hit) = match built {
-            Built::Reused(runner) => (runner, true),
-            Built::Compiled(runner) => (runner, false),
-        };
-        Ok(HeldRunner {
-            runner,
-            code: entry.code(hit),
-            written: (!hit).then_some(store),
-            lease: Some(entry.lease()?),
-        })
+        match built {
+            Built::Reused(found) => HeldRunner::reused(source, &found),
+            Built::Compiled(made) => HeldRunner::written(source, &made, store.limits),
+        }
     }
 }
 
 /// A rustc runner a check runs from the cache, which leases the runner's entry until dropped
 /// and then trims the cache when the check wrote it
-pub(crate) struct HeldRunner<'s> {
+pub(crate) struct HeldRunner {
     pub(crate) runner: rustc::Runner,
     pub(crate) code: CodeUse,
-    /// The store to trim once the runner is done, when this check wrote it
-    written: Option<&'s Store>,
-    lease: Option<ArtifactLease>,
+    hold: RunnerHold,
 }
 
-impl Drop for HeldRunner<'_> {
+enum RunnerHold {
+    Reused(ArtifactLease),
+    /// This check wrote the entry, so it trims the cache to these limits once it is done
+    Written(ArtifactLease, Limits),
+    Released,
+}
+
+impl HeldRunner {
+    fn reused(source: &Source, runner: &CompleteRunner<'_>) -> Result<Self> {
+        let hold = RunnerHold::Reused(ArtifactLease::take(runner)?);
+        Ok(Self::of(source, runner, true, hold))
+    }
+
+    fn written(source: &Source, runner: &CompleteRunner<'_>, limits: Limits) -> Result<Self> {
+        let hold = RunnerHold::Written(ArtifactLease::take(runner)?, limits);
+        Ok(Self::of(source, runner, false, hold))
+    }
+
+    fn of(source: &Source, runner: &CompleteRunner<'_>, hit: bool, hold: RunnerHold) -> Self {
+        Self {
+            runner: source.runner_at(runner.executable()),
+            code: CodeUse {
+                key: runner.entry.key.clone(),
+                hit,
+                dir: runner.dir().path(),
+            },
+            hold,
+        }
+    }
+}
+
+impl Drop for HeldRunner {
     fn drop(&mut self) {
-        // a trim skips a leased entry, so it must see this one released
-        drop(self.lease.take());
-        if let Some(store) = self.written {
-            store.limits.trim(&store.root);
+        match std::mem::replace(&mut self.hold, RunnerHold::Released) {
+            RunnerHold::Written(lease, limits) => limits.trim(lease.release()),
+            RunnerHold::Reused(lease) => drop(lease),
+            RunnerHold::Released => {}
         }
     }
 }
@@ -268,14 +287,15 @@ impl RunnerDir {
             return Ok(Self::Temporary(tempfile::tempdir()?));
         };
         let layout = SharedLayout::hold(&store.root)?;
-        let name = Tree::hash();
-        let dir = CacheDir::under(&store.root, Path::new("v1/targets").join(name));
-        // creating the directory and marking it is one step to every other check, so none
-        // finds it created but not yet marked and refuses it as not warpspec's
-        let _creating = CacheDir::under(&store.root, "v1").lock_exclusive("targets.lock")?;
-        ClaimedDir::open(&dir, &Marker::target(name))?.keep();
+        let own = EntryTree::Target.entry(layout.root(), Tree::hash());
+        {
+            // creating the directory and marking it is one step to every other check, so none
+            // finds it created but not yet marked and refuses it as not warpspec's
+            let _creating = layout.creating_target()?;
+            ClaimedDir::open(&own)?.keep();
+        }
         Ok(Self::Managed {
-            path: dir.path(),
+            path: own.dir.path(),
             _layout: layout,
         })
     }
@@ -323,10 +343,19 @@ mod tests {
     }
 
     /// Publishes `bytes` as the built runner of `entry`
-    fn publish(entry: &RunnerEntry<'_>, bytes: &[u8]) -> Result<()> {
+    fn publish<'e>(entry: &'e RunnerEntry<'_>, bytes: &[u8]) -> Result<CompleteRunner<'e>> {
         let built = entry.layout.root().join("built");
         std::fs::write(&built, bytes).unwrap();
         entry.publish(&built)
+    }
+
+    fn state(entry: &RunnerEntry<'_>) -> &'static str {
+        match entry.state().unwrap() {
+            EntryState::Absent => "absent",
+            EntryState::Complete(_) => "complete",
+            EntryState::Incomplete => "incomplete",
+            EntryState::Foreign => "foreign",
+        }
     }
 
     #[test]
@@ -335,22 +364,21 @@ mod tests {
         let key = key();
         let layout = SharedLayout::hold(t.path()).unwrap();
         let entry = RunnerEntry::of(&layout, &key, "A:1");
-        assert_eq!(entry.state().unwrap(), EntryState::Absent);
-        assert!(!entry.dir.path().exists());
+        assert_eq!(state(&entry), "absent");
+        assert!(!entry.own.dir.path().exists());
 
-        publish(&entry, b"runner").unwrap();
-        assert_eq!(entry.state().unwrap(), EntryState::Complete);
-        assert_eq!(std::fs::read(entry.executable()).unwrap(), b"runner");
+        let exe = publish(&entry, b"runner").unwrap().executable();
+        assert_eq!(state(&entry), "complete");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"runner");
         // the same bytes under another model's label are another runner
-        let other = RunnerEntry::of(&layout, &key, "B:1");
-        assert_eq!(other.state().unwrap(), EntryState::Incomplete);
+        assert_eq!(state(&RunnerEntry::of(&layout, &key, "B:1")), "incomplete");
 
-        std::fs::write(entry.executable(), b"runne").unwrap();
-        assert_eq!(entry.state().unwrap(), EntryState::Incomplete);
+        std::fs::write(&exe, b"runne").unwrap();
+        assert_eq!(state(&entry), "incomplete");
         publish(&entry, b"runner").unwrap();
-        assert_eq!(entry.state().unwrap(), EntryState::Complete);
-        std::fs::remove_file(entry.dir.path().join(RUNNER_STAMP)).unwrap();
-        assert_eq!(entry.state().unwrap(), EntryState::Incomplete);
+        assert_eq!(state(&entry), "complete");
+        std::fs::remove_file(entry.own.dir.path().join(RUNNER_STAMP)).unwrap();
+        assert_eq!(state(&entry), "incomplete");
     }
 
     #[test]
@@ -360,19 +388,20 @@ mod tests {
         let layout = SharedLayout::hold(t.path()).unwrap();
         let entry = RunnerEntry::of(&layout, &key, "A:1");
         assert!(entry.publish(&t.path().join("missing")).is_err());
-        assert_eq!(entry.state().unwrap(), EntryState::Absent);
+        assert_eq!(state(&entry), "absent");
 
-        let claimed = ClaimedDir::open(&entry.dir, &entry.marker).unwrap();
-        assert_eq!(entry.state().unwrap(), EntryState::Incomplete);
+        let claimed = ClaimedDir::open(&entry.own).unwrap();
+        assert_eq!(state(&entry), "incomplete");
         drop(claimed);
-        assert_eq!(entry.state().unwrap(), EntryState::Absent);
+        assert_eq!(state(&entry), "absent");
 
-        std::fs::create_dir_all(entry.dir.path()).unwrap();
-        std::fs::write(entry.dir.path().join("notes"), "mine").unwrap();
-        assert_eq!(entry.state().unwrap(), EntryState::Foreign);
-        let refused = publish(&entry, b"runner").unwrap_err();
-        assert_eq!(refused.to_string(), foreign(&entry.dir));
-        let kept: Vec<_> = std::fs::read_dir(entry.dir.path())
+        let dir = entry.own.dir.path();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes"), "mine").unwrap();
+        assert_eq!(state(&entry), "foreign");
+        let refused = publish(&entry, b"runner").err().unwrap();
+        assert_eq!(refused.to_string(), foreign(&entry.own.dir));
+        let kept: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
@@ -385,30 +414,30 @@ mod tests {
         let root = t.path();
         let (used, unused) = (key(), Key::parse(&"b".repeat(64)).unwrap());
         let hold = || SharedLayout::hold(root).unwrap();
-        let state = |key: &Key, label: &str| RunnerEntry::of(&hold(), key, label).state().unwrap();
+        let state_of = |key: &Key, label: &str| state(&RunnerEntry::of(&hold(), key, label));
         let lease = {
             let layout = hold();
             publish(&RunnerEntry::of(&layout, &unused, "B:1"), b"free").unwrap();
-            let leased = RunnerEntry::of(&layout, &used, "A:1");
-            publish(&leased, b"leased").unwrap();
-            leased.lease().unwrap()
+            let entry = RunnerEntry::of(&layout, &used, "A:1");
+            ArtifactLease::take(&publish(&entry, b"leased").unwrap()).unwrap()
         };
         let clean = |removal: Removal<'_>| {
             let trimmed =
                 eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal).unwrap();
             (trimmed.entries, trimmed.leased)
         };
+        // the lease outlives the layout hold it was taken under, which others may then take
         let clean_alone = || clean(Removal::Under(&ExclusiveLayout::try_hold(root).unwrap()));
 
         assert_eq!(clean(Removal::DryRun), (1, 1));
-        assert_eq!(state(&unused, "B:1"), EntryState::Complete);
+        assert_eq!(state_of(&unused, "B:1"), "complete");
 
         assert_eq!(clean_alone(), (1, 1));
-        assert_eq!(state(&used, "A:1"), EntryState::Complete);
-        assert_eq!(state(&unused, "B:1"), EntryState::Absent);
+        assert_eq!(state_of(&used, "A:1"), "complete");
+        assert_eq!(state_of(&unused, "B:1"), "absent");
 
-        drop(lease);
+        assert_eq!(lease.release().root(), root);
         assert_eq!(clean_alone(), (1, 0));
-        assert_eq!(state(&used, "A:1"), EntryState::Absent);
+        assert_eq!(state_of(&used, "A:1"), "absent");
     }
 }

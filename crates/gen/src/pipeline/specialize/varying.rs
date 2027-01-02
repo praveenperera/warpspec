@@ -5,6 +5,7 @@
 //! TLC answers by how its heap holds a value. A value goes from a register to the arena and back
 //! only by a conversion, which a run stops at where the sort asked for has no such value
 
+use crate::pipeline::DeclineRule;
 use std::collections::BTreeSet;
 
 use warpspec_abi::FaultCause;
@@ -169,7 +170,10 @@ impl Spec<'_> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if !self.has_arena() {
-            return unsupported(format!("{op:?} of values of varying shape on this target"));
+            return unsupported(
+                DeclineRule::VaryingShape,
+                format!("{op:?} of values of varying shape on this target"),
+            );
         }
         let (wants, result) = op.sorts();
         let args: Vec<CoreVal> = args
@@ -248,10 +252,14 @@ impl Spec<'_> {
     /// fails to compare it
     fn is_model(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         if self.types.typed() {
-            return unsupported("a value of varying shape that may be a typed model value");
+            return unsupported(
+                DeclineRule::IncomparableOperands,
+                "a value of varying shape that may be a typed model value",
+            );
         }
         let Some(models) = self.models.clone() else {
             return unsupported(
+                DeclineRule::IncomparableOperands,
                 "a value of varying shape where some constant has no canonical form",
             );
         };
@@ -317,7 +325,7 @@ impl Spec<'_> {
     pub(super) fn int(&self, n: usize) -> R<CoreVal> {
         i32::try_from(n)
             .map(|n| CoreVal::Static(self.tree.int(n)))
-            .or_else(|_| unsupported("a count past 32 bits"))
+            .or_else(|_| unsupported(DeclineRule::LoweringCapacityLimit, "a count past 32 bits"))
     }
 }
 

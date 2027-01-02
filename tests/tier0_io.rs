@@ -76,7 +76,7 @@ Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
     std::fs::write(d.join("Lenient.cfg"), "INIT Init NEXT Next INVARIANT Inv").unwrap();
     std::fs::write(d.join("single"), "{a: 'x', b: 1}").unwrap();
     std::fs::write(d.join("many"), "{a: 'x', b: 1}\r\n\r\n'a\\'\"b'\n").unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let out = check(d, "Lenient", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
@@ -177,11 +177,14 @@ ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FAL
 
 #[test]
 fn a_compiled_check_starts_from_startup_s_one_run_of_its_effects() {
-    for (more, engine) in [
-        (&["--json"][..], "jit"),
-        (&["--json", "--cpu-backend", "jit"], "jit"),
-        (&["--json", "--cpu-backend", "rustc"], "rustc"),
-    ] {
+    for (more, engine) in crate::harness::active_rows(
+        [
+            (&["--json"][..], "jit"),
+            (&["--json", "--cpu-backend", "jit"], "jit"),
+            (&["--json", "--cpu-backend", "rustc"], "rustc"),
+        ],
+        |row| row.1,
+    ) {
         let d = workdir(TIER0, "IoWrites", |_| {});
         let out = check(d.path(), "IoWrites", &[], more);
         let v = json(&out);
@@ -707,7 +710,7 @@ Inv == (x = 0 /\ TLCGet(1) = 0) \/ (x = 1 /\ TLCGet(1) = 5)
             ),
         )
         .unwrap();
-        for backend in ["interp", "jit", "rustc", "auto"] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
             let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(75), "{backend} {seed}: {v}");
@@ -777,7 +780,7 @@ Inv == (x = 0 /\ TLCGet(1) = 4) \/ (x = 1 /\ TLCGet(1) = 5)
 "#,
     )
     .unwrap();
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
         if backend == "auto" {

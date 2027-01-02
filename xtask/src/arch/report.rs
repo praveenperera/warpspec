@@ -79,6 +79,30 @@ pub enum RuleKind {
     },
     /// An integration test can pass without the binary it is meant to run
     OptionalTestBinary(OptionalBinary),
+    /// A test of another package builds or starts [`CLI`]
+    CliRunOutsidePackage,
+    /// A test runs the `rustc` backend, in a list or alone, or builds its runner, past
+    /// [`TEST_GATE`]
+    UngatedRustcRun,
+    /// A test returns, and so passes, where `rustc` is left out
+    RustcTestReturns,
+    /// A test of [`RUSTC_TESTS`](super::rules::RUSTC_TESTS) is gone or names no run of its own
+    StaleRustcTest {
+        /// The function the exception names
+        test: &'static str,
+    },
+    /// A required product capability or mandatory regression suite is missing
+    MissingCapability {
+        /// The capability or suite name
+        name: &'static str,
+    },
+    /// Production code reads environment variables through `std::env` outside [`ENV_VAR_OWNERS`]
+    UnownedEnvRead,
+    /// A soundness, dispatch, or admission policy type derives `Default` silently
+    ForbiddenDefaultDerive {
+        /// The struct or enum name
+        type_name: &'static str,
+    },
     /// A source root or module file a rule reads is missing or unreadable
     MissingSource,
     /// A source file a rule reads does not parse as Rust

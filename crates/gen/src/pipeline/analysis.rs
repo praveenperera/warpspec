@@ -58,7 +58,8 @@ use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, EffectGrant, ModelPurpose, Sort,
+    BitOp, Bounds, CompileOptions, CompilePlan, CompileTarget, DeclineReason, DeclineRule,
+    EffectGrant, ModelPurpose, Sort,
 };
 
 impl Sort {
@@ -189,7 +190,7 @@ impl<'a> BagCall<'a> {
 
     /// Keep the call and the failed operand together without changing the kind of refusal
     pub(super) fn operand_declined(&self, reason: &mut DeclineReason) {
-        if let DeclineReason::UnsupportedFeature { why }
+        if let DeclineReason::UnsupportedFeature { why, .. }
         | DeclineReason::IdentitySensitive { why, .. } = reason
         {
             *why = format!("{} ({why})", unplanned(self.method));
@@ -303,7 +304,6 @@ pub(crate) fn application<'p>(
     e: &'p Expr,
     entry: Entry,
 ) -> Result<Application<'p>, DeclineReason> {
-    let gap = |why: &str| Err(DeclineReason::UnsupportedFeature { why: why.into() });
     if matches!(entry, Entry::BoundInit | Entry::BoundNext) {
         return Ok(Application::Predicate);
     }
@@ -324,7 +324,9 @@ pub(crate) fn application<'p>(
             }
             if let Some(owner) = ops.saved_domain_owner(*id) {
                 let (Some(body), [key]) = (op.body.function_result(), args.as_slice()) else {
-                    return gap("a recursive function without one key and one guarded result");
+                    return Err(DeclineRule::UnsupportedSyntax.with_detail(
+                        "a recursive function without one key and one guarded result",
+                    ));
                 };
                 return Ok(Application::KeptDomain {
                     op: *id,
@@ -391,17 +393,14 @@ pub(crate) fn application<'p>(
         ExprKind::AngleAct(..) => match entry {
             Entry::PartialNext | Entry::EnumerateNext => Ok(Application::Walk),
             Entry::Value | Entry::BoundInit | Entry::BoundNext => Ok(Application::Value),
-            Entry::Init => gap("an unsupported action entry"),
+            Entry::Init => Err(DeclineRule::UnsupportedActionEntry.into_reason()),
         },
         ExprKind::Compose(..) if entry == Entry::PartialNext => Ok(Application::Walk),
-        ExprKind::Enabled(_)
-        | ExprKind::Compose(..)
-        | ExprKind::Temporal(..)
-        | ExprKind::Fresh(_) => {
+        ExprKind::Compose(..) | ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
             if entry.evaluates_value() {
                 Ok(Application::Value)
             } else {
-                gap("an unsupported action entry")
+                Err(DeclineRule::UnsupportedActionEntry.into_reason())
             }
         }
         ExprKind::Lit(_)
@@ -413,6 +412,7 @@ pub(crate) fn application<'p>(
         | ExprKind::Prime(_)
         | ExprKind::Lambda(_)
         | ExprKind::OpRef(_)
+        | ExprKind::Enabled(_)
         | ExprKind::Not(_)
         | ExprKind::Equiv(..)
         | ExprKind::Neq(..)
@@ -504,9 +504,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             let checked =
                 !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
             if stepped && checked {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: "action composition with checks on the outer step".into(),
-                });
+                return Err(DeclineRule::ActionCompositionWithOuterChecks.into_reason());
             }
         }
         let recursion = RecursionPlans::of(input);
@@ -780,7 +778,7 @@ fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decli
         }
     });
     match found {
-        Some(why) => Err(DeclineReason::UnsupportedFeature { why }),
+        Some(why) => Err(DeclineRule::UnsupportedSyntax.with_detail(why)),
         None => Ok(()),
     }
 }
@@ -910,12 +908,13 @@ fn admission(
 
 /// Declines effects the target cannot perform
 fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
-    let target = program.input.request.target();
-    let why = match (target.is_gpu(), target.effects()) {
-        _ if !program.effects.reached().any() => return Ok(()),
-        (true, _) => "a GPU target performs no print, register or random effect",
-        (false, EffectGrant::Denied) => "the compilation is granted no effects",
-        (false, EffectGrant::Runtime) => return Ok(()),
+    if !program.effects.reached().any() {
+        return Ok(());
+    }
+    let why = match program.input.request.target() {
+        CompileTarget::Gpu => "a GPU target performs no print, register or random effect",
+        CompileTarget::Cpu(EffectGrant::Denied) => "the compilation is granted no effects",
+        CompileTarget::Cpu(EffectGrant::Runtime) => return Ok(()),
     };
     let ops = &program.input.program.ops;
     Err(DeclineReason::UnsupportedEffect {
@@ -953,9 +952,9 @@ pub(super) fn uncompiled(input: &CompilerInput<'_>) -> impl Iterator<Item = Decl
         if merged {
             DeclineReason::UncompiledTemporal { name }
         } else {
-            DeclineReason::UnsupportedFeature {
-                why: format!("the temporal property {name}, which startup gave no liveness plan"),
-            }
+            DeclineRule::MissingLivenessPlan.with_detail(format!(
+                "the temporal property {name}, which startup gave no liveness plan"
+            ))
         }
     })
 }

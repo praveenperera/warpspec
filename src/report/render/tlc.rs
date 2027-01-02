@@ -717,16 +717,9 @@ impl Render for Tlc<'_> {
             | StopCause::InvariantLevel(_)
             | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
-                if stop.tag.kind() == StopKind::Config =>
-            {
-                self.startup(BAD_CONFIG, stop, &prints, &[])
-            }
-            StopCause::Other
-            | StopCause::NoEngine
-            | StopCause::GeneratedModule
-            | StopCause::InvariantLevel(_)
-            | StopCause::Encoding { .. }
-            | StopCause::RunnerEncoding(_) => self.stopped(stop, &prints),
+            | StopCause::Checks(_)
+            | StopCause::Overflow(_)
+            | StopCause::FullTable(_) => self.stopped(stop, &prints),
         }
     }
 

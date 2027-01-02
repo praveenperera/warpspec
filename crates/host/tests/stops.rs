@@ -3,14 +3,17 @@
 //! what TLC meets first with one worker, or with no answer where a table fills before that;
 //! `--no-deadlock` drops deadlocks without a rebuild
 
-use std::path::PathBuf;
-use std::process::Command;
+#[path = "support/runner.rs"]
+mod runner;
 
+use std::path::PathBuf;
+
+use runner::warpspec_host;
 use serde_json::Value;
 
 /// The host's exit, stdout and stderr for `args`
 fn host(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
+    let out = warpspec_host().args(args).output().expect("run warpspec-host");
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -239,7 +242,7 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
     };
     let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &Default::default())
         .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+    let child = warpspec_host()
         .env(
             warpspec_host::EXIT_REQUEST_ENV,
             serde_json::to_string(&request).unwrap(),
@@ -294,7 +297,7 @@ fn a_named_installed_model_only_answers_its_own_requests() {
         search: Search::Bfs,
     };
     let run = |model: &str, request: &Request| {
-        Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        warpspec_host()
             .env(
                 warpspec_host::EXIT_REQUEST_ENV,
                 serde_json::to_string(request).unwrap(),

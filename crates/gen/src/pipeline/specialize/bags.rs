@@ -1,5 +1,6 @@
 //! TLC's Java bag queries inspect the function graph independently of the definition of Nat
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::{FaultCause, TrapReason};
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
@@ -54,7 +55,10 @@ impl<'a> Spec<'a> {
         let (ls, rs) = (sorts::elem(&sorts::of(&l)), sorts::elem(&sorts::of(&r)));
         if !comparable(&ls, &rs, self.types) {
             let Some(models) = self.models.clone().filter(|_| !self.types.clash()) else {
-                return unsupported("bag arithmetic with incomparable keys");
+                return unsupported(
+                    DeclineRule::IncomparableOperands,
+                    "bag arithmetic with incomparable keys",
+                );
             };
             for domain in [&l, &r] {
                 let safe = self.on_arena_or_trap(
@@ -171,11 +175,17 @@ impl<'a> Spec<'a> {
                 let mut sort = Sort::Bottom;
                 for (k, v) in entries {
                     let CoreVal::Static(k) = operand(s, k)? else {
-                        return unsupported("BagCardinality with varying merge keys");
+                        return unsupported(
+                            DeclineRule::IncomparableOperands,
+                            "BagCardinality with varying merge keys",
+                        );
                     };
                     sort = sorts::join(&sort, &sorts::of_value(&k));
                     if !comparable(&sort, &sort, s.types) || sort.is_function() {
-                        return unsupported("BagCardinality with ambiguous merge keys");
+                        return unsupported(
+                            DeclineRule::IncomparableOperands,
+                            "BagCardinality with ambiguous merge keys",
+                        );
                     }
                     let count = operand(s, v)?;
                     if keys.insert(k) {

@@ -64,8 +64,10 @@ pub use classify::{
 };
 pub use closure::{FilterFailure, LazyEval, LazyFilterId, LazyFunId};
 pub use compare::{cmp, eq, model_type, same};
+pub use convert::{
+    IntervalNarrow, fun_sorted, materialize, narrow_interval_pair, subset_at, to_set_enum,
+};
 pub(crate) use convert::{Listing, fun_in_order};
-pub use convert::{fun_sorted, materialize, subset_at, to_set_enum};
 pub(crate) use graph::IntervalCheck;
 pub(crate) use identity::interval_len;
 pub use items::Items;
@@ -241,6 +243,24 @@ impl Value {
                 v
             ))),
         }
+    }
+
+    /// [`Self::enumeration`] of the sets a `UNION` walks in turn. TLC lists a set of functions
+    /// there only to order it among the others, which their sizes alone decide where no two are
+    /// equal, so those sets stay unlisted
+    pub fn union_operand(xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
+        let sizes = (xs.iter())
+            .map(|x| compare::listed_len(x, budget))
+            .collect::<Option<Vec<_>>>();
+        if let Some(mut sizes) = sizes {
+            sizes.sort_unstable();
+            if sizes.windows(2).all(|w| w[0] < w[1])
+                && xs.iter().any(|x| matches!(x, Value::Lazy(_)))
+            {
+                return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
+            }
+        }
+        Self::enumeration(xs, budget)
     }
 
     /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,

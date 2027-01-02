@@ -415,17 +415,10 @@ impl Machine<'_> {
         result
     }
 
-    pub(crate) fn initial_invariant<T>(&self, run: impl FnOnce() -> T) -> T {
-        if self.in_diagnostic() {
-            run()
-        } else {
-            self.with_sources(ValueSources::InitialInvariant, run)
-        }
-    }
-
-    /// FastTool sees the original exception when it fingerprints initial states or
-    /// checks liveness atoms. Only the diagnostic Init pass wraps errors in values
-    /// it built with a source
+    /// Runs `run` as TLC's `FastTool`, which gives no value a source, so no value's handler
+    /// replaces an exception and its class is the one it was raised with. TLC checks and
+    /// fingerprints initial states this way, and liveness atoms. Only the diagnostic Init pass
+    /// wraps errors in values it built with a source
     pub(crate) fn fast_tool<T>(&self, run: impl FnOnce() -> T) -> T {
         match self.calls.pass.get() {
             Some(DiagnosticPass::Init) => run(),
@@ -610,9 +603,7 @@ impl Machine<'_> {
     /// holds, whose own source an error can leave through
     pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
         match self.value_sources() {
-            ValueSources::Tracked | ValueSources::InitialInvariant => {
-                ValueSource::Built(BuildSite(e.id()))
-            }
+            ValueSources::Tracked => ValueSource::Built(BuildSite(e.id())),
             ValueSources::Inherited => ValueSource::Unknown,
             ValueSources::None => ValueSource::Unsourced,
         }
@@ -871,7 +862,7 @@ impl Machine<'_> {
                 Fault::Sourced(_),
             ) => match self.value_sources() {
                 // the value itself knew it holds a source
-                ValueSources::Tracked | ValueSources::InitialInvariant => Receiver::Sourced(None),
+                ValueSources::Tracked => Receiver::Sourced(None),
                 // a value raises as if it held one here, built by the VIEW or read from the state
                 ValueSources::Inherited => Receiver::Unknown,
                 ValueSources::None => Receiver::Unsourced,

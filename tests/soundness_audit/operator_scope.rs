@@ -5,28 +5,14 @@
 
 use serde_json::json;
 
-use crate::harness::counts;
 use crate::support::{
-    Expect, Tlc, Verdict, assert_every_run, assert_verdict, assert_verdict_past, check_modes,
+    Expect, Tlc, Verdict, assert_every_run, assert_run, assert_verdict, check_modes,
 };
 
 fn assert_all_backends(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {
     assert_verdict(what, tla, cfg, others, want);
     for (at, (code, v)) in check_modes(tla, cfg, others, "interp") {
-        let at = format!("{what} on {at}");
-        match want {
-            Verdict::Ok(distinct, generated) => {
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(v["result"], "ok", "{at}: {v}");
-                let (d, g, _) = counts(&v);
-                assert_eq!((d, g), (distinct, generated), "{at}: {v}");
-            }
-            Verdict::Error(exit) => {
-                assert_eq!(code, Some(exit), "{at}: {v}");
-                assert_eq!(v["violation"], serde_json::Value::Null, "{at}: {v}");
-            }
-            _ => unreachable!("unexpected verdict kind for assert_all_backends"),
-        }
+        assert_run(&format!("{what} on {at}"), code, &v, want);
     }
 }
 
@@ -402,13 +388,12 @@ NextLetB == (LET B == UNCHANGED I!vars IN ENABLED B) /\ x' = x
             Verdict::Error(75),
         );
     }
-    assert_verdict_past(
+    assert_all_backends(
         "Next == (LET B == UNCHANGED I!vars IN ENABLED B) /\\ x' = x",
         indirect,
         "INIT Init\nNEXT NextLetB\n",
         &[("L", leaf)],
-        Verdict::Refused,
-        Verdict::Error(75),
+        Verdict::ErrorTrace(75, "x", &["0"]),
     );
 }
 
@@ -637,5 +622,39 @@ fn unchanged_deep_alias_and_nested_tuple_chains_match_tlc() {
         cfg,
         &[],
         Verdict::Ok(1, 2),
+    );
+}
+
+/// SANY keeps the first of two definitions with one name and arity and warns of the other, so
+/// an operator the root repeats before a bare INSTANCE is the one both modules call (TLC: 4
+/// distinct, 5 generated)
+#[test]
+fn an_operator_repeated_through_a_bare_instance_is_one_operator() {
+    let counter = "---- MODULE Counter ----
+EXTENDS Naturals, Sequences
+CONSTANT Most
+VARIABLE x
+Step(n) == n + 1
+Last(s) == s[Len(s)]
+Init == x = Last(<<5, 0>>)
+Next == x' = IF x < Most THEN Step(x) ELSE x
+Inv == x \\in 0..Most
+====
+";
+    let tla = "---- MODULE M ----
+EXTENDS Naturals, Sequences
+CONSTANT Most
+VARIABLE x
+Step(n) == n + 1
+Last(s) == s[Len(s)]
+INSTANCE Counter
+====
+";
+    assert_all_backends(
+        "an operator repeated through a bare INSTANCE",
+        tla,
+        "CONSTANT Most = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[("Counter", counter)],
+        Verdict::Ok(4, 5),
     );
 }

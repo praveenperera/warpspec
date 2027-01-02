@@ -2,7 +2,6 @@
 
 use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
-use warpspec_tlc_value::val::ValueSources;
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
 
 use crate::diagnostic::ValueSource;
@@ -48,9 +47,8 @@ impl<'p> Machine<'p> {
                         state,
                         ..
                     }) => {
-                        let v = self.function_body(|| {
-                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))
-                        })?;
+                        let v =
+                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                         self.lazy.built_early.set(true);
                         memo.put(cx, &v);
                         return Ok(v);
@@ -77,9 +75,8 @@ impl<'p> Machine<'p> {
                             state,
                             ..
                         }) => {
-                            let v = self.function_body(|| {
-                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))
-                            })?;
+                            let v =
+                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                             // TLC evaluates one an action walks again, under the control of this use
                             if from.in_tlc_context() {
                                 self.lazy.built_early.set(true);
@@ -91,11 +88,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 let fenv = self.let_env(d, *from, frame);
-                let v = if matches!(d.body.kind, ExprKind::FuncCons(..)) {
-                    self.function_body(|| self.eval(&d.body, &fenv, cx))
-                } else {
-                    self.eval(&d.body, &fenv, cx)
-                }?;
+                let v = self.eval(&d.body, &fenv, cx)?;
                 if keep {
                     memo.put(cx, &v);
                 }
@@ -107,16 +100,6 @@ impl<'p> Machine<'p> {
                 }
                 _ => Err(Fault::unsupported("an operator used as a value")),
             },
-        }
-    }
-
-    fn function_body(&self, build: impl FnOnce() -> R<Value>) -> R<Value> {
-        // A lambda's body raises directly when FastTool builds its entries.
-        // The first initial invariant pass otherwise tracks sources for value operations.
-        if self.value_sources() == ValueSources::InitialInvariant {
-            self.fast_tool(build)
-        } else {
-            build()
         }
     }
 

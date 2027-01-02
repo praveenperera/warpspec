@@ -181,21 +181,23 @@ fn a_listed_domain_builds_every_entry() {
 }
 
 #[test]
-fn the_rustc_runner_raises_and_refuses_as_the_jit_does() {
-    check_on(
-        &["rustc"],
-        "RustcParameter",
-        r"H(p, T) == [t \in T |-> t \div n]",
-        "H(7, {1, 2}) # <<>>",
-        Want::DivisionByZero,
-    );
-    check_on(
-        &["rustc"],
-        "RustcUnlisted",
-        r"H(p, T) == [t \in T |-> 1 \div n]",
-        "DOMAIN H(7, SUBSET {1}) # {}",
-        Want::PassedUnbuilt,
-    );
+fn raises_and_refuses_as_the_jit_does_on_rustc() {
+    for backend in crate::harness::active_backends(&["rustc"]) {
+        check_on(
+            &[backend],
+            "RustcParameter",
+            r"H(p, T) == [t \in T |-> t \div n]",
+            "H(7, {1, 2}) # <<>>",
+            Want::DivisionByZero,
+        );
+        check_on(
+            &[backend],
+            "RustcUnlisted",
+            r"H(p, T) == [t \in T |-> 1 \div n]",
+            "DOMAIN H(7, SUBSET {1}) # {}",
+            Want::PassedUnbuilt,
+        );
+    }
 }
 
 /// A domain written as something other than the set it comes to is listed where its value is

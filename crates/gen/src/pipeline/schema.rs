@@ -20,7 +20,9 @@ mod decision;
 mod placement;
 mod repr;
 mod sort;
+mod stored;
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::MAX_WORDS;
 use warpspec_sema::hir::{Expr, VarId};
 use warpspec_sema::projection::ViewProjection;
@@ -32,6 +34,9 @@ pub use self::placement::{Placement, Position};
 pub use self::repr::OPEN_LEN;
 pub(crate) use self::sort::INT_SET;
 pub use self::sort::{Bounds, Sort, VarRepr, Width};
+pub(crate) use self::stored::{
+    AtomCounts, SetForm, Stored, StoredForm, StoredLayout, WORD_MEMBERS,
+};
 use crate::pipeline::admission::DeclineReason;
 use crate::pipeline::analysis::{BoundProof, Hint, Maps, PipelineFacts, ProgramFacts, Projection};
 use crate::pipeline::options::CompileOptions;
@@ -74,9 +79,9 @@ impl<'i, 's> Layout<'i, 's> {
     /// Why no search can run the layout, unless Init fails before it generates a state
     pub(super) fn no_state(&self) -> Option<DeclineReason> {
         let name = self.valueless.as_ref()?;
-        Some(DeclineReason::UnsupportedFeature {
-            why: format!("no state the search generates gives variable {name} a value"),
-        })
+        Some(DeclineRule::ValuelessVariable.with_detail(format!(
+            "no state the search generates gives variable {name} a value"
+        )))
     }
 }
 
@@ -110,9 +115,8 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     let (program, hints) = facts.into_parts();
     let input = program.input();
     if input.program.vars.is_empty() {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "a check of no variables, from which TLC generates no initial state".into(),
-        });
+        return Err(DeclineRule::ValuelessVariable
+            .with_detail("a check of no variables, from which TLC generates no initial state"));
     }
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut valueless = None;
@@ -150,9 +154,8 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     }
     let view = match view.flatten() {
         Some(hint) if repr::holds_map(&hint.bounds) => {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: "a VIEW of a function whose domain changes".into(),
-            });
+            return Err(DeclineRule::ViewOfChangingDomain
+                .with_detail("a VIEW of a function whose domain changes"));
         }
         // the VIEW's value occupies one slot past the state's variables
         Some(hint) => {

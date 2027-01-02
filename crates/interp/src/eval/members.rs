@@ -19,7 +19,8 @@ use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
 pub(crate) enum Members {
     Interval(i64, u128),
     /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
-    /// at a limit never lists them all
+    /// at a limit never lists them all. Its count stops at the largest `u128`, which no walk
+    /// reaches
     Subset(Items<Value>, u128),
     /// `[D -> R]` with non-empty sorted `dom` and non-empty `rng`, enumerated lazily without
     /// materializing all `|R|^|D|` functions (last domain key changes fastest). Preserves
@@ -173,10 +174,11 @@ impl Members {
                     // `SubsetValue.elementsNormalized` lists its base with `toSetEnum`, whose
                     // growing vector -maxSetSize bounds
                     let base = s.members(budget).map_err(|f| l.caught(f, budget))?;
-                    if base.len() < 63 {
-                        let len = 1u128 << base.len();
-                        return Ok(Self::Subset(base, len));
-                    }
+                    let len = u32::try_from(base.len())
+                        .ok()
+                        .and_then(|n| 1u128.checked_shl(n))
+                        .unwrap_or(u128::MAX);
+                    return Ok(Self::Subset(base, len));
                 }
                 Lazy::FunSet(d, r) => {
                     // Check `isEmpty()` first (`SetOfFcnsValue.elements()` checks domain then range,
@@ -566,7 +568,7 @@ impl Members {
     pub(crate) fn get(&self, i: u128, budget: value::Budget<'_>) -> R<Value> {
         Ok(match self {
             Self::Interval(a, _) => Value::Int(a + i as i64),
-            Self::Subset(base, _) => value::subset_at(base, i as u64),
+            Self::Subset(base, _) => value::subset_at(base, i),
             Self::FunSet {
                 dom, dom_form, rng, ..
             } => {

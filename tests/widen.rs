@@ -44,7 +44,7 @@ fn lengths(v: &Value, var: &str) -> Vec<usize> {
 
 #[test]
 fn a_proved_width_is_selected_before_search() {
-    for backend in [AUTO_COLD, "jit", "rustc", "interp"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
         let v = check("WidenCount", backend, &["--int-bits", "1"], 0);
         assert_eq!(counts(&v), (101, 101, 101));
         assert!(v["error"].is_null() && v["trace"].is_null());
@@ -68,7 +68,7 @@ fn locked_layout_names_the_first_field_before_search() {
         ("DropAppendFull", &["--seq-words", "1"], "seq_len", "s"),
     ] {
         let flags = [flags, &["--no-auto-widen"]].concat();
-        for backend in [AUTO_COLD, "auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "auto", "jit", "rustc"]) {
             let v = check(name, backend, &flags, 1);
             validator.validate(&v).unwrap();
             assert_eq!(v["result"], "stopped");
@@ -102,7 +102,7 @@ fn the_first_violation_in_tlc_order_wins() {
         ("WidenAfterViolation", (2, 2, 2), "B", &[0, 1]),
         ("WidenDfidAfter", (2, 2, 2), "Inv", &[0, 1]),
     ] {
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let v = check(name, backend, &["--int-bits", "1"], 12);
             assert_eq!(counts(&v), totals);
             assert_eq!(v["violation"]["property"], property);
@@ -118,7 +118,7 @@ fn the_first_violation_in_tlc_order_wins() {
 
 #[test]
 fn intermediate_sequences_and_pruned_successors_keep_every_element() {
-    for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
         let narrow = ["--seq-words", "1", "--int-bits", "1"];
         let v = check("AutoDropsStep", backend, &narrow, 11);
         assert_eq!(counts(&v), (3, 3, 3));

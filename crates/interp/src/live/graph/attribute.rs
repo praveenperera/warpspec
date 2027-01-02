@@ -4,7 +4,7 @@
 use super::atoms::{
     AtomFault, eval_state_body, eval_state_raw, eval_step_body, state_atom, step_atom,
 };
-use crate::check::Raised;
+use crate::check::CheckRaised;
 use crate::error::{Fault, R};
 use crate::eval::{Env, Machine};
 use crate::list::List;
@@ -56,7 +56,7 @@ impl<'p> Plan<'p> {
         let step =
             (self.step.iter().filter(|a| a.label == name)).map(|a| step_atom(m, a, from, to).err());
         for fault in state.chain(step).flatten() {
-            if Raised::of(fault.fault()).and_then(Raised::claimed) == Some(kind) {
+            if CheckRaised::of(fault.fault()).and_then(CheckRaised::claimed) == Some(kind) {
                 return Ok(Some(fault));
             }
             if !fault.fault().is_tlc_error() {

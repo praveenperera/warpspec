@@ -1,20 +1,19 @@
 //! Collect the same typed records that release verification consumes
 
 use super::*;
-use crate::verify::conformance::Engine;
 use crate::{
     audit_shards::{self, Shard},
     util::{self, Waited},
+    verify::kept_tests::listing::Listing,
 };
 use color_eyre::eyre::{Report, ensure, eyre};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{
-    env,
-    process::{Command, Stdio},
-    time::Duration,
+use std::{env, process::Stdio, time::Duration};
+use summaries::{
+    Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
+    WitnessCheck,
 };
-use summaries::{Backend, CorpusConfig, LegacyReport, Origin, Side, Witness, WitnessCheck};
 
 #[path = "corpus.rs"]
 mod corpus;
@@ -58,13 +57,13 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(output(Command::new("git").current_dir(dir).args(args))?
         .trim_end()
         .to_owned())
 }
 
-fn revision(dir: &Path) -> Result<CommitSha> {
+pub(crate) fn revision(dir: &Path) -> Result<CommitSha> {
     ensure!(
         Path::new(&git(dir, &["rev-parse", "--show-toplevel"])?).canonicalize()?
             == dir.canonicalize()?,
@@ -102,33 +101,200 @@ fn inventory_of(names: &[&str]) -> Result<AuditTests> {
     })
 }
 
-fn suite(root: &Path, name: &str) -> Command {
-    let mut cmd = util::cargo();
-    cmd.current_dir(root)
-        .args(["test", "--locked", "-p", "warpspec", "--test", name, "--"]);
-    cmd
+/// What `scripts/ci_tests.py` writes beside the test binaries it prebuilt
+#[derive(Deserialize)]
+struct PrebuiltManifest {
+    /// The commit the binaries were built from
+    commit_sha: CommitSha,
+    warpspec: PathBuf,
+    suites: BTreeMap<String, PathBuf>,
 }
 
-fn list(root: &Path, name: &str) -> Result<String> {
-    output(suite(root, name).args(["--list", "--format", "terse"]))
+/// Where the `soundness_audit` and `cross_product` test binaries come from: built here from the
+/// checkout, or prebuilt from the commit in question
+struct Suites {
+    prebuilt: Option<PrebuiltManifest>,
+    profile: Option<String>,
 }
+
+impl Suites {
+    fn from_env(head: &CommitSha) -> Result<Self> {
+        let manifest = env::var_os("WARPSPEC_PREBUILT_MANIFEST").filter(|p| !p.is_empty());
+        let profile = env::var("WARPSPEC_CARGO_PROFILE").ok();
+        Self::new(manifest.as_deref().map(Path::new), profile, head)
+    }
+
+    fn new(manifest: Option<&Path>, profile: Option<String>, head: &CommitSha) -> Result<Self> {
+        let prebuilt = manifest.map(read::<PrebuiltManifest>).transpose()?;
+        if let Some(PrebuiltManifest {
+            commit_sha: built, ..
+        }) = &prebuilt
+        {
+            ensure!(
+                built == head,
+                "WARPSPEC_PREBUILT_MANIFEST names binaries of {built}, not of {head}"
+            );
+        }
+        Ok(Self {
+            prebuilt,
+            profile: profile
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+        })
+    }
+
+    fn command(&self, root: &Path, name: &str) -> Result<Command> {
+        if let Some((manifest, bin)) = self
+            .prebuilt
+            .as_ref()
+            .and_then(|m| Some((m, m.suites.get(name)?)))
+        {
+            let (bin, cli) = (root.join(bin), root.join(&manifest.warpspec));
+            for path in [&bin, &cli] {
+                ensure!(path.is_file(), "missing prebuilt {}", path.display());
+            }
+            let mut cmd = Command::new(bin);
+            cmd.current_dir(root).env("CARGO_BIN_EXE_warpspec", cli);
+            return Ok(cmd);
+        }
+        let mut cmd = util::cargo();
+        cmd.current_dir(root).args(["test", "--locked"]);
+        if let Some(profile) = &self.profile {
+            cmd.args(["--profile", profile]);
+        }
+        cmd.args(["-p", "warpspec", "--test", name, "--"]);
+        Ok(cmd)
+    }
+
+    fn list(&self, root: &Path, name: &str) -> Result<String> {
+        output(
+            self.command(root, name)?
+                .args(["--list", "--format", "terse"]),
+        )
+    }
+
+    /// Runs a suite's tests, comparing every engine, and gives its output with the engines its
+    /// evidence has to record
+    fn run<'a>(
+        &self,
+        root: &Path,
+        name: &str,
+        args: impl IntoIterator<Item = &'a &'a str>,
+    ) -> Result<(String, SuiteEngines)> {
+        let engines = SuiteEngines::EVERY;
+        let mut cmd = self.command(root, name)?;
+        engines.require(&mut cmd);
+        Ok((output(cmd.args(args))?, engines))
+    }
+}
+
+const INVENTORY: &str = "results/release-inventory.json";
 
 fn inventory(root: &Path) -> Result<TestInventory> {
-    let mut inv: TestInventory = read(&root.join("results/release-inventory.json"))?;
-    inv.cross_product = audit_shards::listed(&list(root, "cross_product")?)?
+    let mut inv: TestInventory = read(&root.join(INVENTORY))?;
+    let head = git(root, &["rev-parse", "HEAD"])?
+        .parse()
+        .map_err(Report::msg)?;
+    let suites = Suites::from_env(&head)?;
+    inv.cross_product = audit_shards::listed(&suites.list(root, "cross_product")?)?
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let text = list(root, "soundness_audit")?;
+    let text = suites.list(root, "soundness_audit")?;
     let names = audit_shards::listed(&text)?;
-    let current = match platform()? {
-        Platform::Linux => &mut inv.audits.linux,
-        Platform::Macos => &mut inv.audits.macos,
-    };
-    for (i, slot) in current.iter_mut().enumerate() {
-        *slot = inventory_of(&selected(&names, u32::try_from(i + 1)?))?;
-    }
+    *inv.audits.on(platform()?) = audit_of(&names)?;
     Ok(inv)
+}
+
+impl PlatformAudits {
+    fn on(&mut self, platform: Platform) -> &mut Audit {
+        match platform {
+            Platform::Linux => &mut self.linux,
+            Platform::Macos => &mut self.macos,
+        }
+    }
+}
+
+fn audit_of(names: &[&str]) -> Result<Audit> {
+    let shards = (1..=AUDIT_SHARDS)
+        .map(|index| inventory_of(&selected(names, index)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(shards
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one list for each shard")))
+}
+
+/// The inventory of the checkout's sources on both platforms, which takes no build. The lists the
+/// test binaries print still decide: `release-evidence --inventory` reads those
+fn inventory_from_source(root: &Path) -> Result<TestInventory> {
+    let listing = Listing::of_checkout(root, &["cross_product", "soundness_audit"])?;
+    let audit = |platform| {
+        let names = listing.names("soundness_audit", platform)?;
+        audit_of(&names.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let cross_product = listing.names("cross_product", Platform::Linux)?;
+    ensure!(
+        cross_product == listing.names("cross_product", Platform::Macos)?,
+        "{INVENTORY} holds one cross_product list, and its tests differ by platform"
+    );
+    Ok(TestInventory {
+        cross_product,
+        audits: PlatformAudits {
+            macos: audit(Platform::Macos)?,
+            linux: audit(Platform::Linux)?,
+        },
+    })
+}
+
+/// Where the tracked inventory differs from the sources, one line each
+fn stale(tracked: &TestInventory, source: &TestInventory) -> Vec<String> {
+    let missing = |from: &[String], than: &[String], what: &str| -> Vec<String> {
+        (from.iter().filter(|name| !than.contains(name)))
+            .map(|name| format!("cross_product::{name} {what}"))
+            .collect()
+    };
+    let (old, new) = (&tracked.cross_product, &source.cross_product);
+    let mut found = missing(new, old, "is not in the inventory");
+    found.extend(missing(old, new, "is not in the source"));
+    if found.is_empty() && old != new {
+        found.push("the cross_product tests are not in order".to_owned());
+    }
+    let count = |audit: &Audit| audit.iter().map(|shard| shard.passed).sum::<u64>();
+    for (platform, old, new) in [
+        ("Linux", &tracked.audits.linux, &source.audits.linux),
+        ("macOS", &tracked.audits.macos, &source.audits.macos),
+    ] {
+        if old != new {
+            let (old, new) = (count(old), count(new));
+            found.push(if old == new {
+                format!("soundness_audit on {platform}: {new} tests, with other names or shards")
+            } else {
+                format!("soundness_audit on {platform}: {new} tests, and {old} in the inventory")
+            });
+        }
+    }
+    found
+}
+
+/// Compares the tracked inventory with the checkout's sources, or writes it from them
+pub(crate) fn check_inventory(root: &Path, write: bool) -> Result<bool> {
+    let source = inventory_from_source(root)?;
+    let path = root.join(INVENTORY);
+    if write {
+        fs::write(&path, serde_json::to_string_pretty(&source)? + "\n")?;
+        println!("wrote {INVENTORY}");
+        return Ok(true);
+    }
+    let found = stale(&read(&path)?, &source);
+    if found.is_empty() {
+        println!("{INVENTORY} names the tests of the sources");
+        return Ok(true);
+    }
+    for line in &found {
+        println!("{line}");
+    }
+    println!("{INVENTORY} is stale: cargo xtask verify release-inventory --write");
+    Ok(false)
 }
 
 fn selected<'a>(names: &'a [&'a str], index: u32) -> Vec<&'a str> {
@@ -160,52 +326,52 @@ fn check_tests(log: &str, expected: &[&str], filtered: usize) -> Result<()> {
     Ok(())
 }
 
-fn test_result(root: &Path, head: CommitSha, index: Option<u32>) -> Result<Value> {
-    if let Some(index) = index {
-        ensure!(
-            (1..=AUDIT_SHARDS).contains(&index),
-            "unknown audit shard {index}"
-        );
-        let text = list(root, "soundness_audit")?;
-        let names = audit_shards::listed(&text)?;
-        let mine = selected(&names, index);
-        let tests = inventory_of(&mine)?;
-        let log = output(
-            suite(root, "soundness_audit")
-                .args(["--exact", "--test-threads=2", "--color", "never"])
-                .args(&mine),
-        )?;
-        check_tests(&log, &mine, names.len() - mine.len())?;
-        Ok(json!(ShardResult {
-            commit_sha: head,
-            index,
-            platform: platform()?,
-            tests_sha256: tests.tests_sha256,
-            passed: tests.passed,
-            failed: 0,
-            status: ShardStatus::Passed
-        }))
-    } else {
-        let jar = env::var_os("TLA2TOOLS_JAR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "tools/tla2tools.jar".into());
-        ensure!(
-            root.join(jar).is_file(),
-            "cross-product requires the TLC jar"
-        );
-        util::run_checked(Command::new("java").arg("-version"))?;
-        let text = list(root, "cross_product")?;
-        let names = audit_shards::listed(&text)?;
-        check_tests(
-            &output(suite(root, "cross_product").args(["--color", "never"]))?,
-            &names,
-            0,
-        )?;
-        Ok(json!(CrossProduct {
-            commit_sha: head,
-            tests: names.into_iter().map(str::to_owned).collect()
-        }))
-    }
+fn audit_shard(root: &Path, suites: &Suites, head: CommitSha, index: u32) -> Result<ShardResult> {
+    ensure!(
+        (1..=AUDIT_SHARDS).contains(&index),
+        "unknown audit shard {index}"
+    );
+    let text = suites.list(root, "soundness_audit")?;
+    let names = audit_shards::listed(&text)?;
+    let mine = selected(&names, index);
+    let tests = inventory_of(&mine)?;
+    let args = ["--exact", "--test-threads=2", "--color", "never"];
+    let (log, engines) = suites.run(root, "soundness_audit", args.iter().chain(&mine))?;
+    check_tests(&log, &mine, names.len() - mine.len())?;
+    Ok(ShardResult {
+        commit_sha: head,
+        index,
+        platform: platform()?,
+        tests_sha256: tests.tests_sha256,
+        engines,
+        passed: tests.passed,
+        failed: 0,
+        status: ShardStatus::Passed,
+    })
+}
+
+/// Fails unless the jar and the `java` that `cross_product` compares its answers with are here
+fn require_tlc(root: &Path) -> Result<()> {
+    let jar = env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "tools/tla2tools.jar".into());
+    ensure!(
+        root.join(jar).is_file(),
+        "cross-product requires the TLC jar"
+    );
+    util::run_checked(Command::new("java").arg("-version"))
+}
+
+fn cross_product(root: &Path, suites: &Suites, head: CommitSha) -> Result<CrossProduct> {
+    let text = suites.list(root, "cross_product")?;
+    let names = audit_shards::listed(&text)?;
+    let (log, engines) = suites.run(root, "cross_product", &["--color", "never"])?;
+    check_tests(&log, &names, 0)?;
+    Ok(CrossProduct {
+        commit_sha: head,
+        engines,
+        tests: names.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -253,7 +419,7 @@ fn campaign(path: &Path, commit_sha: CommitSha) -> Result<Campaign> {
     })
 }
 
-fn build(root: &Path) -> Result<PathBuf> {
+pub(crate) fn build(root: &Path) -> Result<PathBuf> {
     let target = root.join("target/release-evidence");
     util::run_checked(
         util::cargo()
@@ -328,8 +494,15 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
     cmd.current_dir(root);
     let result = match suite {
         Capture::Corpus => return corpus::capture(root, &head, work.path(), &path),
-        Capture::CrossProduct => test_result(root, head.clone(), None)?,
-        Capture::Audit(index) => test_result(root, head.clone(), Some(index))?,
+        Capture::CrossProduct => {
+            let suites = Suites::from_env(&head)?;
+            require_tlc(root)?;
+            json!(cross_product(root, &suites, head.clone())?)
+        }
+        Capture::Audit(index) => {
+            let suites = Suites::from_env(&head)?;
+            json!(audit_shard(root, &suites, head.clone(), index)?)
+        }
         Capture::TlcSuite => {
             let tsv = work.path().join("tlc-suite.tsv");
             util::run_checked(
@@ -453,10 +626,12 @@ fn backend(
     })
 }
 
-/// Replays counterexamples with TLC, as `verify validate-traces` does; without TLC every
-/// replay is unavailable, so only an identical counterexample can stand
+/// Replays counterexamples with TLC, as `verify validate-traces` does, and captures what TLC
+/// prints; without TLC both are unavailable, so only an identical counterexample or output
+/// can stand
 pub(super) struct Witnesses {
     oracle: Option<crate::verify::trace_validate::oracle::Oracle>,
+    library: [PathBuf; 2],
     work: PathBuf,
     next: std::sync::atomic::AtomicUsize,
 }
@@ -470,9 +645,60 @@ impl Witnesses {
             .ok();
         Ok(Self {
             oracle,
+            // the libraries the Examples oracle's TLC runs use
+            library: ["CommunityModules", "tlapm"].map(|lib| root.join("crates/modules").join(lib)),
             work,
             next: Default::default(),
         })
+    }
+
+    /// What TLC prints on the model, asked only where the two runs differ in nothing else
+    fn differing_prints(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        baseline: &Outcome,
+        candidate: &Outcome,
+    ) -> Option<TlcPrints> {
+        match candidate {
+            Outcome::Answer(answer) if Pair::needs_tlc_prints(baseline, candidate) => {
+                Some(self.prints(spec, cfg, answer))
+            }
+            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout => None,
+        }
+    }
+
+    /// What TLC prints on the model, if its run gives `answer`'s exit code and state counts.
+    /// TLC always counts the states of a pass, but not those of a failure in an initial state
+    fn prints(&self, spec: &Path, cfg: &Path, answer: &Answer) -> TlcPrints {
+        let Some(oracle) = &self.oracle else {
+            return TlcPrints::Unavailable;
+        };
+        let printed = || -> Result<Sha256Digest> {
+            let run = oracle.printed_run(spec, cfg, &self.library)?;
+            let agrees = match &answer.totals {
+                Totals::Counts(counts) => match (run.distinct, run.generated) {
+                    (None, None) => run.exit != 0,
+                    counted => counted == (Some(counts.distinct), Some(counts.generated)),
+                },
+                Totals::Unreported => true,
+            };
+            ensure!(
+                run.exit == answer.exit_code && agrees,
+                "TLC gave another answer: exit {}, {:?} distinct, {:?} generated",
+                run.exit,
+                run.distinct,
+                run.generated
+            );
+            digest(&run.lines)
+        };
+        match printed() {
+            Ok(sha256) => TlcPrints::Printed { sha256 },
+            Err(e) => {
+                eprintln!("note: no prints from TLC for {}: {e:#}", cfg.display());
+                TlcPrints::Unavailable
+            }
+        }
     }
 
     fn check(&self, spec: &Path, cfg: &Path, report: &Value) -> WitnessCheck {
@@ -492,6 +718,11 @@ impl Witnesses {
 
 fn digest(value: &impl Serialize) -> Result<Sha256Digest> {
     Ok(Sha256Digest::of(Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+/// The identity of what failed: a violation without its lasso, and an error's identity fields
+pub(super) fn failure_digest(violation: &Value, error: &Value) -> Result<Sha256Digest> {
+    digest(&[violation, error])
 }
 
 /// The run a report describes, with its counterexample replayed by `witness`
@@ -558,7 +789,6 @@ fn answer(
             backend,
         });
     }
-    ensure!(backend.is_some() || startup, "missing search backend");
     let totals = match stats {
         None => Totals::Unreported,
         Some(Stats {
@@ -571,12 +801,18 @@ fn answer(
             depth,
         }),
     };
-    let origin = if backend.is_none() {
-        Origin::Startup
-    } else if backend == Some(Backend::Interp) && report.error["kind"] == "init_evaluation" {
-        Origin::InitFault
-    } else {
-        Origin::Check
+    let origin = match backend {
+        None if startup => Origin::Startup,
+        // only reports from 0.5 on leave out the backend of a pass with nothing to search
+        None if legacy.is_none()
+            && report.result == WarpspecResult::Ok
+            && totals == Totals::Counts(Counts::ZERO) =>
+        {
+            Origin::NoStates
+        }
+        None => bail!("missing search backend"),
+        Some(Backend::Interp) if report.error["kind"] == "init_evaluation" => Origin::InitFault,
+        Some(_) => Origin::Check,
     };
     if let Some(error) = report.error.as_object_mut() {
         error.retain(|key, _| matches!(key.as_str(), "kind" | "invariant" | "exception"));
@@ -605,7 +841,7 @@ fn answer(
             backend,
             origin,
             totals,
-            failure_sha256: digest(&[&report.violation, &report.error])?,
+            failure_sha256: failure_digest(&report.violation, &report.error)?,
             witness,
             prints_sha256: digest(&version.prints(report.prints, &report.postcondition)?)?,
         },
@@ -673,7 +909,7 @@ fn check(
     )
 }
 
-fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
+pub(crate) fn isolated(root: &Path, sha: &CommitSha, dir: &Path) -> Result<PathBuf> {
     fs::create_dir(dir)?;
     let archive = dir.join("source.tar");
     util::run_checked(
@@ -740,6 +976,30 @@ struct Metadata {
     workflows: WorkflowRuns,
 }
 
+/// Holds a recorded workflow run to GitHub's REST report of it, whose latest attempt must be
+/// the recorded one. `gh run view --json` cannot be used, as gh 2.46 has no `attempt` field
+fn check_run(recorded: &WorkflowRun, report: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Actual {
+        id: NonZeroU64,
+        name: Label,
+        run_attempt: NonZeroU32,
+        head_sha: CommitSha,
+        conclusion: Option<Conclusion>,
+    }
+    let actual: Actual = serde_json::from_str(report)
+        .wrap_err_with(|| format!("reading workflow run {}", recorded.run_id))?;
+    ensure!(
+        actual.id == recorded.run_id
+            && actual.name == recorded.name
+            && actual.run_attempt == recorded.attempt
+            && actual.head_sha == recorded.head_sha
+            && actual.conclusion == Some(Conclusion::Success),
+        "wrong FuzzTLA workflow attempt"
+    );
+    Ok(())
+}
+
 fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvidence> {
     let head = revision(root)?;
     let reused = reuse
@@ -782,20 +1042,14 @@ fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvide
         .iter()
         .find(|r| r.name.as_str() == "FuzzTLA stock matrix")
         .ok_or_else(|| eyre!("missing stock matrix"))?;
+    check_run(
+        run,
+        &output(Command::new("gh").current_dir(root).arg("api").arg(format!(
+            "repos/{{owner}}/{{repo}}/actions/runs/{}",
+            run.run_id
+        )))?,
+    )?;
     let id = run.run_id.to_string();
-    let actual: Value =
-        serde_json::from_str(&output(Command::new("gh").current_dir(root).args([
-            "run",
-            "view",
-            &id,
-            "--json",
-            "headSha,attempt,conclusion,workflowName",
-        ]))?)?;
-    ensure!(
-        actual
-            == json!({"headSha":run.head_sha,"attempt":run.attempt,"conclusion":"success","workflowName":run.name}),
-        "wrong FuzzTLA workflow attempt"
-    );
     let work = tempfile::tempdir_in(dir)?;
     util::run_checked(
         Command::new("gh")
@@ -855,6 +1109,10 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod inventory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -880,6 +1138,229 @@ mod tests {
         );
         assert_eq!(origin(report("interp", "next_evaluation")), Origin::Check);
         assert_eq!(origin(report("jit", "init_evaluation")), Origin::Check);
+    }
+
+    /// The fields v0.5.0's report of an ASSUME-only model has
+    fn no_states() -> Value {
+        json!({
+            "tool": "warpspec", "version": "0.5.0", "result": "ok", "exit_code": 0,
+            "backend": null, "cpu_backend": null,
+            "stats": {"distinct": 0, "generated": 0, "depth": 0},
+            "stopped_bfs": null, "compiled_bfs": null, "violation": null, "trace": null,
+            "lasso_trace": null, "error": null, "prints": ["<<1, 3, 9, 27>>"],
+        })
+    }
+
+    #[test]
+    fn a_pass_without_states_needs_no_backend_in_any_configuration() {
+        let run = answer(Side::Candidate, no_states(), Some(0), |_| unreachable!()).unwrap();
+        let Outcome::Answer(got) = run.outcome() else {
+            panic!("an answer")
+        };
+        assert_eq!((got.origin, got.backend), (Origin::NoStates, None));
+        assert_eq!(got.totals, Totals::Counts(Counts::ZERO));
+        let saved = serde_json::to_value(&run).unwrap();
+        let restored: corpus::Run = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.outcome(), run.outcome());
+        for config in CorpusConfig::ALL {
+            assert_eq!(
+                run.outcome().inconsistency(config, Side::Candidate),
+                None,
+                "{config:?}"
+            );
+        }
+        // a search that found nothing still names its engine, and is an ordinary check
+        let mut searched = no_states();
+        searched["backend"] = json!("cpu");
+        searched["cpu_backend"] = json!("jit");
+        let run = answer(Side::Candidate, searched, Some(0), |_| unreachable!()).unwrap();
+        assert!(matches!(
+            run.outcome(),
+            Outcome::Answer(a) if a.origin == Origin::Check && a.backend == Some(Backend::Jit)
+        ));
+    }
+
+    #[test]
+    fn a_pass_that_explored_states_needs_its_backend() {
+        let refused = |raw: Value, exit: i32| {
+            answer(Side::Baseline, raw, Some(exit), |_| unreachable!())
+                .err()
+                .expect("no backend")
+                .to_string()
+        };
+        for field in ["distinct", "generated", "depth"] {
+            let mut raw = no_states();
+            raw["stats"][field] = json!(1);
+            assert_eq!(refused(raw, 0), "missing search backend", "{field}");
+        }
+        let mut uncounted = no_states();
+        uncounted["stats"] = Value::Null;
+        assert_eq!(refused(uncounted, 0), "missing search backend");
+        let mut old = no_states();
+        old["version"] = json!("0.4.0");
+        assert_eq!(refused(old, 0), "missing search backend");
+        for (result, exit) in [("violation", 12), ("deadlock", 11), ("error", 75)] {
+            let mut raw = no_states();
+            raw["result"] = json!(result);
+            raw["exit_code"] = json!(exit);
+            assert_eq!(refused(raw, exit), "missing search backend", "{result}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_run_must_match_githubs_report_of_its_latest_attempt() {
+        let recorded: WorkflowRun = serde_json::from_value(json!({
+            "name": "FuzzTLA stock matrix", "run_id": 42, "attempt": 2,
+            "head_sha": "a".repeat(40), "conclusion": "success",
+        }))
+        .unwrap();
+        // the REST fields of `gh api repos/{owner}/{repo}/actions/runs/42`, and others
+        let report = json!({
+            "id": 42, "name": "FuzzTLA stock matrix", "run_attempt": 2, "run_number": 9,
+            "head_sha": "a".repeat(40), "status": "completed", "conclusion": "success",
+        });
+        check_run(&recorded, &report.to_string()).unwrap();
+        for (field, bad) in [
+            ("id", json!(43)),
+            ("name", json!("CI")),
+            ("run_attempt", json!(3)),
+            ("head_sha", json!("b".repeat(40))),
+            ("conclusion", json!("failure")),
+            ("conclusion", Value::Null),
+        ] {
+            let mut report = report.clone();
+            report[field] = bad.clone();
+            let error = check_run(&recorded, &report.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "wrong FuzzTLA workflow attempt",
+                "{field} {bad}"
+            );
+        }
+        let mut report = report;
+        report.as_object_mut().unwrap().remove("run_attempt");
+        assert!(check_run(&recorded, &report.to_string()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires pinned TLC"]
+    fn tlc_decides_between_two_releases_prints() {
+        const RECORD: &str = r#"[game |-> "baseball", player |-> "McGuire", homers |-> 70]"#;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let witnesses = Witnesses::new(root, dir.path().join("work")).unwrap();
+        let model = |name: &str, body: &str, cfg: &str| {
+            let spec = dir.path().join(format!("{name}.tla"));
+            fs::write(
+                &spec,
+                format!("---- MODULE {name} ----\nEXTENDS TLC\n{body}\n====\n"),
+            )
+            .unwrap();
+            fs::write(spec.with_extension("cfg"), cfg).unwrap();
+            spec
+        };
+        let wide = format!(r#"<<"Here is a record: ", {RECORD}>>"#);
+        let print = model("Wide", &format!("ASSUME Print({wide}, TRUE)"), "");
+        // TLC writes this one to a -userFile on one line, unlike what it shows
+        let print_t = model("WideT", &format!("ASSUME PrintT({wide})"), "");
+        let violation = model(
+            "Bad",
+            &format!("VARIABLE x\nInit == x = 0 /\\ PrintT({wide})\nNext == x' = x\nInv == x = 1"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let zero = Counts::ZERO;
+        let one = Counts {
+            distinct: 1,
+            generated: 1,
+            depth: 1,
+        };
+        for (spec, end, result, exit, counts) in [
+            (&print, "  TRUE", "ok", 0, &zero),
+            (&print_t, "", "ok", 0, &zero),
+            (&violation, "", "violation", 12, &one),
+        ] {
+            let cfg = spec.with_extension("cfg");
+            let run = |lines: Vec<String>| {
+                let mut raw = no_states();
+                raw["prints"] = json!(lines);
+                raw["result"] = json!(result);
+                raw["exit_code"] = json!(exit);
+                raw["backend"] = json!("cpu");
+                raw["cpu_backend"] = json!("jit");
+                raw["stats"] = json!(counts);
+                answer(Side::Candidate, raw, Some(exit), |_| unreachable!())
+                    .unwrap()
+                    .outcome()
+            };
+            let one_line = run(vec![format!("{wide}{end}")]);
+            let wrapped = run(vec![
+                r#"<< "Here is a record: ","#.into(),
+                format!("   {RECORD} >>{end}"),
+            ]);
+            let ask = |a: &Outcome, b: &Outcome| witnesses.differing_prints(spec, &cfg, a, b);
+            let judge = |baseline: &Outcome, candidate: &Outcome| {
+                let pair = Pair {
+                    baseline: baseline.clone(),
+                    candidate: candidate.clone(),
+                    tlc_prints: ask(baseline, candidate),
+                };
+                summaries::judge_pair("model", CorpusConfig::Jit, &pair, None)
+            };
+            assert_eq!(judge(&one_line, &wrapped), Ok(false), "{spec:?}");
+            assert_eq!(
+                judge(&wrapped, &one_line),
+                Err("the prints changed, and TLC does not print the candidate's".into()),
+                "{spec:?}"
+            );
+            assert_eq!(ask(&wrapped, &wrapped), None);
+            // a run of TLC that gives another answer says nothing about this one's prints
+            let Outcome::Answer(mut other) = wrapped else {
+                unreachable!()
+            };
+            if exit == 0 {
+                other.totals = Totals::Counts(one.clone());
+            } else {
+                other.exit_code = 13;
+            }
+            assert_eq!(witnesses.prints(spec, &cfg, &other), TlcPrints::Unavailable);
+        }
+    }
+
+    #[test]
+    fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
+        use summaries::judge_pair;
+        // the fields of both releases' reports of the model
+        let baseline = json!({
+            "tool": "warpspec", "version": "0.4.0", "result": "violation", "exit_code": 13,
+            "backend": "cpu", "cpu_backend": "interp",
+            "stats": {"distinct": 37, "generated": 271, "depth": 4},
+            "violation": {"kind": "temporal", "property": "InSync", "lasso": {"stem": 1, "cycle": 3}},
+            "trace": null, "lasso_trace": {"stem": [], "cycle": []}, "error": null, "prints": [],
+        });
+        let candidate = json!({
+            "tool": "warpspec", "version": "0.5.0", "result": "stopped", "exit_code": 1,
+            "backend": "cpu", "cpu_backend": "interp", "stats": null, "violation": null,
+            "trace": null, "lasso_trace": null, "prints": [],
+            "error": {"kind": "generation", "reason": "unsupported", "message": "no concrete cycle"},
+        });
+        let judge = |baseline: &Value| {
+            let run = |side, raw: &Value, exit| {
+                answer(side, raw.clone(), Some(exit), |_| WitnessCheck::Unavailable)
+                    .unwrap()
+                    .outcome()
+            };
+            let pair = Pair {
+                baseline: run(Side::Baseline, baseline, 13),
+                candidate: run(Side::Candidate, &candidate, 1),
+                tlc_prints: None,
+            };
+            let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
+            judge_pair(model, CorpusConfig::Cpu, &pair, None)
+        };
+        assert_eq!(judge(&baseline), Ok(false));
+        let mut other = baseline;
+        other["violation"]["property"] = json!("AllExtending");
+        assert!(judge(&other).is_err());
     }
 
     #[test]
@@ -922,7 +1403,6 @@ mod tests {
 
     #[test]
     fn an_old_releases_cpu_without_an_engine_is_only_a_stop_or_startup_error() {
-        use summaries::Outcome;
         let report = |result: &str, exit: i32| {
             json!({
                 "tool": "warpspec", "version": "0.4.0", "exit_code": exit, "result": result,
@@ -974,7 +1454,6 @@ mod tests {
 
     #[test]
     fn legacy_shapes_require_an_old_baseline() {
-        use summaries::Outcome;
         for (kind, gpu, exit) in [
             ("violation", true, 12),
             ("encoding_overflow", true, 1),
@@ -1277,5 +1756,136 @@ mod tests {
                 "{config:?} args mismatch: {args:?}"
             );
         }
+    }
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Writes a manifest of two prebuilt files to `root`, `extra` merged over it
+    fn manifest(root: &Path, extra: &Value) -> PathBuf {
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for name in ["warpspec", "cross_product"] {
+            fs::write(root.join("bin").join(name), b"").unwrap();
+        }
+        let mut data = json!({
+            "warpspec": "bin/warpspec",
+            "suites": { "cross_product": "bin/cross_product" }
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        let path = root.join("prebuilt-manifest.json");
+        fs::write(&path, data.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn suite_honors_prebuilt_manifest_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let head: CommitSha = HEAD.parse().unwrap();
+        let path = manifest(root, &json!({"commit_sha": HEAD}));
+        let profile = Some("ci-test".to_owned());
+        let suites = Suites::new(Some(&path), profile, &head).unwrap();
+
+        let direct = suites.command(root, "cross_product").unwrap();
+        assert_eq!(
+            direct.get_program(),
+            root.join("bin/cross_product").as_os_str()
+        );
+        let cli = root.join("bin/warpspec");
+        assert!(
+            direct
+                .get_envs()
+                .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(cli.as_os_str()))
+        );
+
+        let fallback = suites.command(root, "soundness_audit").unwrap();
+        let args: Vec<_> = fallback.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "test",
+                "--locked",
+                "--profile",
+                "ci-test",
+                "-p",
+                "warpspec",
+                "--test",
+                "soundness_audit",
+                "--"
+            ]
+        );
+
+        fs::remove_file(cli).unwrap();
+        let missing = suites.command(root, "cross_product").unwrap_err();
+        assert!(missing.to_string().starts_with("missing prebuilt "));
+    }
+
+    #[test]
+    fn prebuilt_binaries_of_another_commit_are_no_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let head: CommitSha = HEAD.parse().unwrap();
+        for (extra, accepted) in [
+            (json!({"commit_sha": HEAD}), true),
+            (json!({"commit_sha": "b".repeat(40)}), false),
+            (json!({"commit_sha": "HEAD"}), false),
+            (json!({}), false),
+        ] {
+            let path = manifest(dir.path(), &extra);
+            let suites = Suites::new(Some(&path), None, &head);
+            assert_eq!(suites.is_ok(), accepted, "{extra}");
+        }
+        let missing = dir.path().join("none.json");
+        assert!(Suites::new(Some(&missing), None, &head).is_err());
+        assert!(Suites::new(None, None, &head).is_ok());
+    }
+
+    /// Stand-ins for the two test binaries, whose only test passes when it covers the rustc runner
+    #[cfg(unix)]
+    fn suites_that_need_rustc(root: &Path) -> Suites {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = manifest(
+            root,
+            &json!({
+                "commit_sha": HEAD,
+                "suites": {"soundness_audit": "bin/suite", "cross_product": "bin/suite"},
+            }),
+        );
+        let bin = root.join("bin/suite");
+        fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = --list ]; then echo 'a::b: test'; exit; fi\n\
+             [ \"$WARPSPEC_TEST_RUSTC\" = 1 ] || exit 1\n\
+             echo 'test a::b ... ok'\n\
+             echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        Suites::new(Some(&path), None, &HEAD.parse().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audit_shard_covers_every_engine_it_records() {
+        if !matches!(env::consts::OS, "linux" | "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let shard = audit_shard(dir.path(), &suites, HEAD.parse().unwrap(), 1).unwrap();
+        assert_eq!(shard.passed, 1);
+        assert_eq!(json!(shard)["engines"], json!(["interp", "jit", "rustc"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_product_covers_every_engine_it_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let cells = cross_product(dir.path(), &suites, HEAD.parse().unwrap()).unwrap();
+        assert_eq!(cells.tests, ["a::b"]);
+        assert_eq!(json!(cells)["engines"], json!(["interp", "jit", "rustc"]));
     }
 }

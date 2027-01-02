@@ -17,7 +17,7 @@ thread_local! {
 #[derive(Default)]
 struct Cache {
     owner: Weak<CompiledArena>,
-    calls: Vec<Option<(Call, u64)>>,
+    calls: Vec<Answer>,
     literals: Vec<Option<(Literal, Parts, u32)>>,
 }
 
@@ -28,7 +28,7 @@ impl Cache {
             if cache.owner.as_ptr() != Arc::as_ptr(arena) {
                 cache.owner = Arc::downgrade(arena);
                 cache.calls.clear();
-                cache.calls.resize(4096, None);
+                cache.calls.resize(4096, Answer::NONE);
                 cache.literals.clear();
                 cache.literals.resize(1024, None);
             }
@@ -37,30 +37,40 @@ impl Cache {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Call {
-    op: ArenaFn,
+/// The last answer one slot kept: a word with [`ArenaFn::OK_BIT`] set, or 0 before any
+#[derive(Clone, Copy)]
+struct Answer {
     args: [u64; 3],
+    op: ArenaFn,
+    word: u64,
+}
+
+impl Answer {
+    const NONE: Self = Answer {
+        args: [0; 3],
+        op: ArenaFn::Int,
+        word: 0,
+    };
 }
 
 #[inline]
 pub(super) fn call(arena: &Owner, op: ArenaFn, args: [u64; 3], run: impl FnOnce() -> u64) -> u64 {
     Cache::for_arena(arena, |cache| {
-        let key = Call { op, args };
         let [x, y, z] = args;
         let hash = x ^ y.rotate_left(17) ^ z.rotate_left(37) ^ (op as u64).rotate_left(9);
         let index = hash.wrapping_mul(0x9e3779b97f4a7c15) >> 52;
         let slot = &mut cache.calls[index as usize];
-        if let Some((known, result)) = *slot
-            && known == key
-        {
-            return result;
+        // each word is compared where it lies: a copy of the key would be read back wider than
+        // it was written, which stalls
+        let [a, b, c] = &slot.args;
+        if slot.word != 0 && slot.op == op && ((a ^ x) | (b ^ y) | (c ^ z)) == 0 {
+            return slot.word;
         }
-        let result = run();
-        if result >> ArenaFn::OK_BIT == 1 {
-            *slot = Some((key, result));
+        let word = run();
+        if word >> ArenaFn::OK_BIT == 1 {
+            *slot = Answer { args, op, word };
         }
-        result
+        word
     })
 }
 
@@ -186,6 +196,51 @@ mod tests {
         assert_eq!(call(&a, ArenaFn::Field, key, || good + 1), good + 1);
         assert_eq!(call(&a, ArenaFn::Apply, [2, 1, 0], || good + 2), good + 2);
         assert_eq!(call(&b, ArenaFn::Apply, key, || good + 3), good + 3);
+    }
+
+    /// Every call runs or is answered as a direct-mapped table of whole keys would have it
+    #[test]
+    fn calls_hit_and_miss_as_a_table_of_whole_keys() {
+        const OPS: [ArenaFn; 3] = [ArenaFn::Eq, ArenaFn::Mem, ArenaFn::Except];
+        let arena = Arc::new(CompiledArena::new(Seed::default()));
+        let mut table = vec![None; 4096];
+        let (mut hits, mut evicted) = (0, 0);
+        let mut seed = 1u64;
+        for i in 0..200_000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let op = OPS[(seed % 3) as usize];
+            let args = [seed >> 8 & 63, seed >> 16 & 63, seed >> 24 & 1];
+            let [x, y, z] = args;
+            let hash = x ^ y.rotate_left(17) ^ z.rotate_left(37) ^ (op as u64).rotate_left(9);
+            let at = (hash.wrapping_mul(0x9e3779b97f4a7c15) >> 52) as usize;
+            // one call in four fails, which no slot may keep
+            let answer = u64::from(i % 4 != 0) << ArenaFn::OK_BIT | i;
+            let want = match table[at] {
+                Some((key, kept)) if key == (op, args) => {
+                    hits += 1;
+                    (kept, false)
+                }
+                held => {
+                    if i % 4 != 0 {
+                        evicted += u32::from(held.is_some());
+                        table[at] = Some(((op, args), answer));
+                    }
+                    (answer, true)
+                }
+            };
+            let mut ran = false;
+            let got = call(&arena, op, args, || {
+                ran = true;
+                answer
+            });
+            assert_eq!((got, ran), want, "call {i}");
+        }
+        assert!(
+            hits > 1_000 && evicted > 1_000,
+            "{hits} hits, {evicted} evicted"
+        );
     }
 
     #[test]

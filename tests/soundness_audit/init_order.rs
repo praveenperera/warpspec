@@ -234,8 +234,8 @@ B == x # 0
 
 /// x = 0, which the CONSTRAINT prunes, fails First before kept x = 1 divides by zero in
 /// Bad. TLC `-continue` (2026.11.28, `-workers 1`) reports First at x = 0, then stops in Init on
-/// Bad with exit 75: 2 generated, 1 distinct, 1 left on the queue, depth 1. Without
-/// `-continue` it stops on First at x = 0 (exit 12)
+/// Bad with exit 75, naming no state: 2 generated, 1 distinct, 1 left on the queue, depth 1.
+/// Without `-continue` it stops on First at x = 0 (exit 12)
 #[test]
 fn a_pruned_failure_before_a_kept_error_keeps_init_order() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -257,7 +257,7 @@ Late == x # 2
         let (code, v) = check(dir.path(), "MixedInit", tla, cfg, b, &["--continue"]);
         assert_eq!(code, Some(75), "{b} --continue: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{b} --continue: {v}");
-        let found: Vec<(&str, u64, Vec<i64>)> = v["violations"]
+        let found: Vec<(&str, u64, Option<Vec<i64>>)> = v["violations"]
             .as_array()
             .unwrap_or_else(|| panic!("violations: {v}"))
             .iter()
@@ -265,13 +265,13 @@ Late == x # 2
                 (
                     f["name"].as_str().expect("name"),
                     f["states"].as_u64().expect("states"),
-                    xs(f),
+                    (!f["trace"].is_null()).then(|| xs(f)),
                 )
             })
             .collect();
         assert_eq!(
             found,
-            vec![("First", 1, vec![0]), ("Bad", 1, vec![1])],
+            vec![("First", 1, Some(vec![0])), ("Bad", 1, None)],
             "{b} --continue: {v}"
         );
 
@@ -585,7 +585,7 @@ fn duplicate_initial_emissions_preserve_tlc_counts_and_cutoffs() {
     let spill = dir.path().join("spill");
     std::fs::create_dir_all(&spill).expect("spill dir");
 
-    // DuplicateFatal: TLC -continue exits 75 with 3 generated, 2 distinct, depth 1
+    // DuplicateFatal: TLC -continue exits 75 with 3 generated, 2 distinct, depth 1, naming no state
     let dup_fatal = "---- MODULE DuplicateFatal ----
 EXTENDS Integers
 VARIABLE x
@@ -609,7 +609,7 @@ Inv == IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE
         );
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(counts(&v), (2, 3, 1), "{b}: {v}");
-        assert_eq!(xs(&v), vec![1], "{b}: {v}");
+        assert!(v["trace"].is_null(), "{b}: {v}");
 
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
@@ -1600,29 +1600,31 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
     // a Boolean on both branches lets the compiled model reach the same failed VIEW
     let compiled = view_tla.replace("ELSE x", "ELSE TRUE");
     let view_tla = compiled.as_str();
-    for extra in [&[][..], &["--slots", "16"][..]] {
-        let (code, v) = check(
-            dir.path(),
-            "PrunedBeforeViewError",
-            view_tla,
-            view_cfg,
-            "rustc",
-            extra,
-        );
-        assert_eq!(code, Some(75), "view {extra:?}: {v}");
-        assert_eq!(
-            *crate::harness::continued_stop(&v),
-            stopped(2),
-            "view {extra:?}: {v}"
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for extra in [&[][..], &["--slots", "16"][..]] {
+            let (code, v) = check(
+                dir.path(),
+                "PrunedBeforeViewError",
+                view_tla,
+                view_cfg,
+                backend,
+                extra,
+            );
+            assert_eq!(code, Some(75), "view {backend} {extra:?}: {v}");
+            assert_eq!(
+                *crate::harness::continued_stop(&v),
+                stopped(2),
+                "view {backend} {extra:?}: {v}"
+            );
+        }
+        let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
+        let (code, text) = tlc(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(75), "view tlc {backend}:\n{text}");
+        assert!(
+            text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
+            "view tlc {backend}:\n{text}"
         );
     }
-    let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
-    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
-    assert_eq!(code, Some(75), "view tlc:\n{text}");
-    assert!(
-        text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
-        "view tlc:\n{text}"
-    );
 }
 
 /// When an initial temporal atom error triggers TLC's second Init pass and
@@ -1887,16 +1889,18 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     }
 
     let (spec, conf) = write_spec(dir.path(), "ViewReplay", tla, cfg);
-    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
-    assert_eq!(code, Some(255), "tlc:\n{text}");
-    assert!(
-        text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
-        "tlc:\n{text}"
-    );
-    assert!(
-        text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
-        "tlc:\n{text}"
-    );
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        let (code, text) = tlc(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(255), "tlc {backend}:\n{text}");
+        assert!(
+            text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
+            "tlc {backend}:\n{text}"
+        );
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
+            "tlc {backend}:\n{text}"
+        );
+    }
 }
 
 /// A fixed table (`--slots`) must dispatch initial-state PROPERTY checks just like a growing
@@ -1951,7 +1955,7 @@ Inv == x # 1
     let err_stopped =
         serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null});
 
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let run_case = |name: &str, tla: &str, cfg: &str, extra: &[&str]| {
             let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
             let mut args = vec![

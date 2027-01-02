@@ -14,7 +14,10 @@ use crate::harness::AUTO_COLD;
 use crate::support::{check, check_all_modes, stopped_counts, tlc, write_spec};
 
 /// Every mode runs on both forced compilers, the interpreter and a cold automatic check
-const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 /// The modes a case is checked in, in the order its [`Case::tlc`] and [`Case::declines`] name
 /// them, as `warpspec check` takes them; `-continue` goes through `warpspec tlc`, which
@@ -74,6 +77,9 @@ enum Tlc {
     /// The exit code of an error whose message holds this text, and the values of `x` along
     /// the trace
     Error(i32, &'static str, &'static [i64]),
+    /// An error checking an initial state, whose message holds this text, and the value of `x`
+    /// in that state where TLC names it
+    InitError(&'static str, &'static [i64]),
     /// The exit code alone, of `warpspec tlc`, whose output this does not read
     Exit(i32),
 }
@@ -82,6 +88,7 @@ impl Tlc {
     fn code(self) -> i32 {
         match self {
             Self::Ok => 0,
+            Self::InitError(..) => 75,
             Self::Violated(code, ..) | Self::Error(code, ..) | Self::Exit(code) => code,
         }
     }
@@ -161,8 +168,8 @@ crate::support::case_tests! {
         defs: "Inv == x # 0\nC == Assert(FALSE, \"C-ERR\")",
         cfg: "INVARIANT Inv\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(75, "C-ERR", &[]),
-            Tlc::Error(75, "C-ERR", &[]),
+            Tlc::InitError("C-ERR", &[]),
+            Tlc::InitError("C-ERR", &[0]),
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Exit(75),
@@ -563,15 +570,20 @@ fn assert_tlc(at: &str, mode: Mode, want: Tlc, case: &Case, code: Option<i32>, v
                     assert_eq!(v["error"]["property"], "Prop", "{at}: {v}");
                     "action_property_assert"
                 }
-                _ if xs.is_empty() => "init_evaluation",
                 _ => "assert",
             };
             assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
             let message = v["error"]["message"].as_str().unwrap_or("");
             assert!(message.contains(needle), "{at}: {v}");
-            if xs.is_empty() {
-                assert!(message.contains("Assert"), "{at}: {v}");
-            }
+            assert_trace(at, v, xs);
+        }
+        Tlc::InitError(needle, xs) => {
+            assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("Assert") && message.contains(needle),
+                "{at}: {v}"
+            );
             assert_trace(at, v, xs);
         }
         Tlc::Exit(_) => unreachable!("{at}: `warpspec check` gives a report to read"),

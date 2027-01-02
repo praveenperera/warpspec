@@ -295,7 +295,7 @@ fn an_empty_lazy_domain_still_tests_the_except_key() {
         let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
         assert_answer(backend, code, &v, &delayed);
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let spill = dir.path().join(backend);
         for flags in [
             vec!["--compact", "8192"],
@@ -386,7 +386,13 @@ fn function_domains_survive_the_switch_to_compiled_search() {
         let inv = format!(r"x < 5000 \/ ({test})");
         let tla = shared_model(name, "", "x = 0", r"x < 5000 /\ x' = x + 1", &inv);
         let (spec, cfg) = write_spec(dir.path(), name, &tla, SHARED_CFG);
-        for backend in [crate::harness::AUTO_COLD, "auto", "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[
+            crate::harness::AUTO_COLD,
+            "auto",
+            "interp",
+            "jit",
+            "rustc",
+        ]) {
             let spill = dir.path().join(format!("{name}-{backend}"));
             let mut modes = vec![vec![]];
             if forces_compiled(backend) {
@@ -1462,13 +1468,14 @@ Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
     }
 }
 
+/// TLC names the initial state for members of two kinds but not for module sets
 #[test]
 fn cardinality_forces_mixed_literals_in_invariants() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for predicate in [
-        r#"LET S == {1, "a"} IN Cardinality(S) = 2"#,
-        r#"Cardinality({2, 1, "a"}) = 3"#,
-        "Cardinality({Nat, STRING}) = 2",
+    for (predicate, names_state) in [
+        (r#"LET S == {1, "a"} IN Cardinality(S) = 2"#, true),
+        (r#"Cardinality({2, 1, "a"}) = 3"#, true),
+        ("Cardinality({Nat, STRING}) = 2", false),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {predicate}\n====\n"
@@ -1484,7 +1491,11 @@ fn cardinality_forces_mixed_literals_in_invariants() {
             if v["cpu_backend"] == "interp" {
                 assert_eq!(v["error"]["kind"], "evaluation", "{case}");
                 assert_eq!(v["error"]["invariant"], "Inv", "{case}");
-                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+                if names_state {
+                    assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+                } else {
+                    assert!(v["trace"].is_null(), "{case}");
+                }
             } else {
                 assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
                 assert!(v["trace"].is_null(), "{case}");

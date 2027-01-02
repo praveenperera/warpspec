@@ -28,8 +28,9 @@ use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
 use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
 use crate::pipeline::core_ir::Sort;
+use crate::pipeline::schema::{AtomCounts, WORD_MEMBERS};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, DeclineRule};
 
 pub(super) use crate::pipeline::core_ir::visit::Seen;
 pub use collect::{ints, tested_sets};
@@ -39,7 +40,7 @@ pub(super) use packed::bit_mask;
 pub use packed::{PackLayout, PackedElem, SeqPack};
 
 /// The most keys a represented function may have, or atoms a one-word set: one mask word
-pub const MAX_UNIVERSE: usize = 64;
+pub const MAX_UNIVERSE: usize = WORD_MEMBERS;
 
 /// Index into [`Universes::packed_seqs`] naming one bit-packed sequence layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,7 +50,7 @@ fn check_universe(len: usize) -> Result<(), DeclineReason> {
     if len <= MAX_UNIVERSE {
         Ok(())
     } else {
-        Err(unsupported(format!(
+        Err(DeclineRule::FunctionDomainLimit.with_detail(format!(
             "a function over more than {MAX_UNIVERSE} values of one kind"
         )))
     }
@@ -234,6 +235,14 @@ impl Universes {
             Kind::Str => &self.strs,
             Kind::Model => &self.models,
             Kind::Symbol => &self.symbols,
+        }
+    }
+
+    /// How many strings and model values a one-word set must have a bit for
+    fn atoms(&self) -> AtomCounts {
+        AtomCounts {
+            strs: self.strs.len(),
+            models: self.models.len(),
         }
     }
 
@@ -460,7 +469,7 @@ impl Rep {
                 let mut cap = u.rooms.set_cap(sort);
                 match Kind::of(e) {
                     Some(Kind::Int) => cap = cap.max(u.domain_seq_cap),
-                    Some(k) if u.values(k).len() <= MAX_UNIVERSE => return Ok(Rep::Set(k)),
+                    Some(k) if u.atoms().fit_word(e) => return Ok(Rep::Set(k)),
                     Some(_) | None => {}
                 }
                 if let Some(at) = u.listed.iter().position(|x| x.sort() == &**e) {
@@ -469,7 +478,8 @@ impl Rep {
                     return Ok(Rep::Mask(UniverseId(at as u32)));
                 }
                 if cap > 4096 {
-                    return Err(unsupported(format!("a set temporary of {cap} members")));
+                    return Err(DeclineRule::LoweringCapacityLimit
+                        .with_detail(format!("a set temporary of {cap} members")));
                 }
                 let count = copies.saturating_mul(u64::from(cap.max(1)));
                 let capacity = if **e == Sort::Bottom { 0 } else { cap.max(1) };
@@ -503,9 +513,10 @@ impl Rep {
                     .collect::<Result<_, DeclineReason>>()?,
             ),
             Sort::Function { dom, range } => {
-                let k = u
-                    .keys_of(dom)
-                    .ok_or_else(|| unsupported(format!("a function on values of sort {dom:?}")))?;
+                let k = u.keys_of(dom).ok_or_else(|| {
+                    DeclineRule::UnsupportedFunctionDomainSort
+                        .with_detail(format!("a function on values of sort {dom:?}"))
+                })?;
                 check_universe(u.keys(k).len())?;
                 match k {
                     Keys::Scalar(_) => {}
@@ -534,7 +545,8 @@ impl Rep {
             }
             Sort::Bottom => Rep::Bool,
             other @ Sort::Tuple(_) | other @ Sort::Record(_) => {
-                return Err(unsupported(format!("a value of sort {other:?}")));
+                return Err(DeclineRule::IncompatibleRegisterForm
+                    .with_detail(format!("a value of sort {other:?}")));
             }
         })
     }
@@ -691,10 +703,6 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
         }
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
     }
-}
-
-fn unsupported(why: String) -> DeclineReason {
-    DeclineReason::UnsupportedFeature { why }
 }
 
 #[cfg(test)]

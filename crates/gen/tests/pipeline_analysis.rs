@@ -1,11 +1,14 @@
 //! What the analysis and the layout decide on real specs: that no guess of theirs gives a wrong
 //! answer, and the storage they choose
 
+#[path = "support/each.rs"]
+mod each;
 #[path = "support/parity.rs"]
 mod parity;
 
 use std::path::Path;
 
+use each::each;
 use parity::{Case, Decline, End, Outcome, on_checker_stack};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
@@ -150,27 +153,60 @@ fn a_compiled_answer_is_tlcs_or_none() {
 fn no_wrong_hint_gives_a_wrong_answer() {
     let specs = records().map(Pinned::read);
     let specs: Vec<_> = specs.filter(|s| s.compiles).collect();
-    on_checker_stack(|| {
-        let (mut agreed, mut stopped, mut wrong) = (0, 0, Vec::new());
-        for spec in &specs {
+    let references = each(&specs, |spec| {
+        on_checker_stack(|| {
             let case = Case::new(spec.name, spec.body, spec.cfg);
             let reference = case.run().reference;
-            for seed in 0..12 {
-                match case.misguessed(&reference, seed) {
-                    Outcome::Agrees => agreed += 1,
-                    Outcome::Stopped => stopped += 1,
-                    Outcome::Declined(_) => {}
-                    Outcome::Wrong(why) => wrong.push(format!("{} {seed}: {why}", spec.name)),
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        // the seeds reach models that still answer and models that stop
-        assert!(
-            agreed > 300 && stopped > 300,
-            "{agreed} agreed, {stopped} stopped"
-        );
+            (case, reference)
+        })
     });
+    let (mut agreed, mut stopped, mut wrong) = (0, 0, Vec::new());
+    let mut guesses = Vec::new();
+    for (spec, found) in specs.iter().zip(&references) {
+        match found {
+            Ok((case, reference)) => {
+                guesses.extend((0..12).map(|seed| (spec.name, case, reference, seed)));
+            }
+            Err(panic) => wrong.push(format!("{}: {panic}", spec.name)),
+        }
+    }
+    // one guess at a time, as one spec takes half the time of them all
+    let tried = each(&guesses, |&(_, case, reference, seed)| {
+        on_checker_stack(|| case.misguessed(reference, seed))
+    });
+    for ((name, .., seed), outcome) in guesses.iter().zip(tried) {
+        match outcome {
+            Ok(Outcome::Agrees) => agreed += 1,
+            Ok(Outcome::Stopped) => stopped += 1,
+            Ok(Outcome::Declined(_)) => {}
+            Ok(Outcome::Wrong(why)) | Err(why) => wrong.push(format!("{name} {seed}: {why}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // the seeds reach models that still answer and models that stop
+    assert!(
+        agreed > 300 && stopped > 300,
+        "{agreed} agreed, {stopped} stopped"
+    );
+}
+
+#[test]
+fn every_failing_item_is_named_in_order() {
+    let found = each(&[1, 2, 3, 4, 5], |n| {
+        assert!(n % 2 == 1, "{n} is even");
+        n * 10
+    });
+    let wrong = |why: &str| Err(why.to_owned());
+    assert_eq!(
+        found,
+        [
+            Ok(10),
+            wrong("2 is even"),
+            Ok(30),
+            wrong("4 is even"),
+            Ok(50)
+        ]
+    );
 }
 
 fn plan_of(name: &str, body: &str, cfg: &str) -> LayoutPlan {

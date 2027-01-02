@@ -789,7 +789,7 @@ Next == x' \in 0..31 /\ y' = y /\ z' = (z + 1) % 5",
             &tla,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
             for threads in ["1", "4"] {
                 let out = run(&[
                     "check",

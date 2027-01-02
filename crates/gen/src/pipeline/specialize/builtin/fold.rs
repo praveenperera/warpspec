@@ -1,5 +1,6 @@
 //! Folds over sets, sequences and bags, with the proof that their order does not matter
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_value::canon::Node;
@@ -63,7 +64,7 @@ impl<'a> Spec<'a> {
     ) -> R<Evaluated> {
         let id = Some(site);
         let [op, rest @ ..] = args else {
-            return unsupported("a fold without an operator");
+            return unsupported(DeclineRule::UnprovenOperation, "a fold without an operator");
         };
         let values = rest
             .iter()
@@ -72,7 +73,7 @@ impl<'a> Spec<'a> {
         let (Some((base, input, keys)), Some((_, source, _))) =
             (method.operands(&values), method.operands(rest))
         else {
-            return unsupported("invalid fold arity");
+            return unsupported(DeclineRule::UnprovenOperation, "invalid fold arity");
         };
         let (seed, input, keys) = (&base.value, &input.value, keys.map(|k| &k.value));
         let c = self.callable(op, env)?;
@@ -189,7 +190,10 @@ impl<'a> Spec<'a> {
                 if method == FoldMethod::Bag {
                     let count = self.bag_count(input, &k, id)?;
                     let Some(n) = static_int(&count) else {
-                        return unsupported("a bag without a static multiplicity");
+                        return unsupported(
+                            DeclineRule::RuntimeOperand,
+                            "a bag without a static multiplicity",
+                        );
                     };
                     if n < 1 {
                         return self.fail(
@@ -405,7 +409,10 @@ impl<'a> Spec<'a> {
                 };
             let wider = sorts::join(&held.sort, &given);
             if sorts::has_dynamic(&wider) && !self.has_arena() {
-                return unsupported("a fold whose accumulator has values of different shapes");
+                return unsupported(
+                    DeclineRule::VaryingShape,
+                    "a fold whose accumulator has values of different shapes",
+                );
             }
             let joined = self.shapes.join(held.shape, shape);
             let grown = joined != held.shape || wider != held.sort;
@@ -454,7 +461,10 @@ impl<'a> Spec<'a> {
         if let End::Yield(v) = &body.end
             && (sorts::join(&sorts::of(v), &sort) != sort || !kept)
         {
-            return unsupported("a fold body wider than its accumulator");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a fold body wider than its accumulator",
+            );
         }
         self.b.push(Stmt::Fold {
             acc,

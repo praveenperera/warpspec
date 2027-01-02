@@ -22,7 +22,7 @@ use crate::check::recovery::render::Head;
 use crate::check::recovery::{RecoverFrom, replay_stack};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
-use crate::check::verdict::{Raised, Replay};
+use crate::check::verdict::{CheckRaised, Replay};
 use crate::check::witness::{Evidence, RowStanding, VerifiedFailure, require};
 
 /// The stopped worker and the diagnostic input it left behind
@@ -59,7 +59,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let expected = match &**failure {
             Failure::Next(b) => Some(b.cause.raised()),
             Failure::ActionPropertyError { raised, .. } => raised.kind(),
-            _ => None,
+            Failure::Deadlock(_)
+            | Failure::Invariant(..)
+            | Failure::Property(..)
+            | Failure::InitPropertyError { .. }
+            | Failure::Liveness { .. } => None,
         };
         if let Some(kind) = expected
             && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
@@ -156,7 +160,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let built = crate::action::diagnostic_action(m, s, buf, index, &mut collect);
                 buf.fill(None);
                 if let Err(f) = built {
-                    let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
                         return Err(f.fault);
                     };
                     break 'actions Replay::Raised {
@@ -223,7 +227,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Option<Replay>> {
         // constraints and fingerprinting (including VIEW and symmetry) are
         // part of admitting a successor, before any invariant is evaluated
-        let admission_error = |f: Fault| match Raised::of(&f).and_then(Raised::kind) {
+        let admission_error = |f: Fault| match CheckRaised::of(&f).and_then(CheckRaised::kind) {
             Some(kind) => Ok(Some(Replay::Raised {
                 check: ReplayCheck::Next,
                 kind: Some(kind),

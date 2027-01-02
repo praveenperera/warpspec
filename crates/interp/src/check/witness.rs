@@ -24,7 +24,7 @@ use crate::value::Value;
 use crate::check::failure::Failure;
 use crate::check::initial::InitAtomError;
 use crate::check::search::Search;
-use crate::check::verdict::{Raised, Verdict};
+use crate::check::verdict::{CheckRaised, Verdict};
 pub(super) use claimed::{ReplayDepth, SearchTotals};
 
 const MISMATCH_PREFIX: &str = "compiled evidence differs from the started interpreter";
@@ -184,6 +184,10 @@ pub(crate) enum WitnessMismatch {
     ExpectedInitialGenerationFault,
     InitialConstraintMismatch {
         index: usize,
+    },
+    InitialClassMismatch {
+        expected_raised: RaisedKind,
+        actual_raised: Option<RaisedKind>,
     },
     InitialGenerationFaultMismatch {
         site: u64,
@@ -562,6 +566,13 @@ impl fmt::Display for WitnessMismatch {
                 f,
                 "initial constraint {index} did not match the claimed fault"
             ),
+            Self::InitialClassMismatch {
+                expected_raised,
+                actual_raised,
+            } => write!(
+                f,
+                "initial check class mismatch (expected {expected_raised:?}, got {actual_raised:?})"
+            ),
             Self::ExpectedInitialGenerationFault => {
                 write!(f, "expected initial generation fault terminal")
             }
@@ -906,7 +917,7 @@ pub(super) trait Evidence: Sized {
         m: &Machine<'_>,
         state: State<'_>,
         index: usize,
-        raised: Raised,
+        raised: CheckRaised,
     ) -> R<()>;
 
     /// Checks that invariant `index` is the next one the search went past
@@ -945,6 +956,10 @@ pub(super) trait Evidence: Sized {
     /// Checks what stopped Init's first pass at an initial state: `failure`, or an error of the
     /// VIEW or a constraint where there is none
     fn initial_check(s: &Search<'_, '_, Self>, failure: Option<Failure>) -> R<()>;
+
+    /// Checks the class `raised` that Init's second pass repeated the error of
+    /// [`Self::initial_check`] with, once values have the sources that decide it
+    fn initial_class(s: &Search<'_, '_, Self>, raised: CheckRaised) -> R<()>;
 
     /// Checks the failure the search stopped at, after which its effects may run
     fn accept(s: &Search<'_, '_, Self>, failure: Failure) -> R<VerifiedFailure>;
@@ -1011,7 +1026,13 @@ impl Evidence for Live {
         Ok(())
     }
 
-    fn failed_constraint(&mut self, _: &Machine<'_>, _: State<'_>, _: usize, _: Raised) -> R<()> {
+    fn failed_constraint(
+        &mut self,
+        _: &Machine<'_>,
+        _: State<'_>,
+        _: usize,
+        _: CheckRaised,
+    ) -> R<()> {
         Ok(())
     }
 
@@ -1057,6 +1078,11 @@ impl Evidence for Live {
 
     #[inline]
     fn initial_check(_: &Search<'_, '_, Self>, _: Option<Failure>) -> R<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn initial_class(_: &Search<'_, '_, Self>, _: CheckRaised) -> R<()> {
         Ok(())
     }
 

@@ -52,8 +52,8 @@ pub struct Step {
     pub number: usize,
     /// Its `name:`, when it has one
     pub name: Option<String>,
-    /// Its normalized `if:` condition, when conditional
-    pub condition: Option<String>,
+    /// Its `if:` condition, when conditional
+    pub condition: Option<Condition>,
     /// What it does
     pub action: StepAction,
 }
@@ -1157,19 +1157,60 @@ fn string_field(node: &Yaml, key: &str, at: &str) -> Result<Option<String>> {
     }
 }
 
-fn normalize_condition(raw: Option<String>) -> Option<String> {
-    let s = raw?;
-    let trimmed = s.trim();
-    let inner = trimmed
-        .strip_prefix("${{")
-        .and_then(|rest| rest.strip_suffix("}}"))
-        .map_or(trimmed, str::trim);
-    let collapsed: String = inner.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() || matches!(collapsed.as_str(), "true" | "always()" | "success()") {
-        None
-    } else {
-        Some(collapsed)
+/// An `if:` expression, as the terms that must all hold for the step to run
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Condition {
+    terms: Vec<String>,
+}
+
+impl Condition {
+    /// None for a condition that always holds
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix("${{")
+            .and_then(|rest| rest.strip_suffix("}}"))
+            .map_or(trimmed, str::trim);
+        let text = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || matches!(text.as_str(), "true" | "always()" | "success()") {
+            return None;
+        }
+        Some(Self {
+            terms: conjuncts(&text).unwrap_or_else(|| vec![text]),
+        })
     }
+
+    /// Whether `other` holds whenever this does, because each of its terms is one of these
+    fn implies(&self, other: &Self) -> bool {
+        other.terms.iter().all(|term| self.terms.contains(term))
+    }
+}
+
+/// The terms of a chain of `&&` outside parentheses and quotes; None for any other expression
+fn conjuncts(text: &str) -> Option<Vec<String>> {
+    // GitHub reads text around `${{ }}` as a string, which is always true
+    if text.contains("${{") || text.contains("}}") {
+        return None;
+    }
+    let (mut depth, mut quoted, mut start) = (0_usize, false, 0);
+    let mut terms = Vec::new();
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'\'' => quoted = !quoted,
+            _ if quoted => {}
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.checked_sub(1)?,
+            _ if depth > 0 => {}
+            b'|' if text[at..].starts_with("||") => return None,
+            b'&' if at >= start && text[at..].starts_with("&&") => {
+                terms.push(text[start..at].trim().to_owned());
+                start = at + 2;
+            }
+            _ => {}
+        }
+    }
+    terms.push(text[start..].trim().to_owned());
+    (!quoted && depth == 0).then_some(terms)
 }
 
 fn parse_step(node: &Yaml, number: usize, at: &str) -> Result<Step> {
@@ -1178,7 +1219,7 @@ fn parse_step(node: &Yaml, number: usize, at: &str) -> Result<Step> {
         bail!("{at} is not a mapping");
     }
     let name = string_field(node, "name", &at)?;
-    let condition = normalize_condition(string_field(node, "if", &at)?);
+    let condition = string_field(node, "if", &at)?.and_then(|raw| Condition::parse(&raw));
     let action = match (
         string_field(node, "uses", &at)?,
         string_field(node, "run", &at)?,
@@ -1334,15 +1375,15 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
             StepAction::Uses(a) => a.installs_toolchain(),
             StepAction::Run(r) => r.installs_toolchain(),
         };
-        let covers = |install_cond: Option<&str>, target_cond: Option<&str>| {
-            install_cond.is_none() || install_cond == target_cond
+        let covers = |install: Option<&Condition>, step: Option<&Condition>| {
+            install.is_none_or(|needed| step.is_some_and(|held| held.implies(needed)))
         };
         let mut installed_always = false;
-        let mut installed_if = std::collections::BTreeSet::<String>::new();
+        let mut installed_if = Vec::<Condition>::new();
         for (i, step) in steps.iter().enumerate() {
-            let step_cond = step.condition.as_deref();
-            let covered_here = |always: bool, conds: &std::collections::BTreeSet<String>| {
-                always || step_cond.is_some_and(|c| conds.contains(c))
+            let step_cond = step.condition.as_ref();
+            let covered_here = |always: bool, conds: &[Condition]| {
+                always || conds.iter().any(|needed| covers(Some(needed), step_cond))
             };
             match &step.action {
                 StepAction::Uses(a) => {
@@ -1358,7 +1399,7 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
                         match step_cond {
                             None => installed_always = true,
                             Some(c) => {
-                                installed_if.insert(c.to_string());
+                                installed_if.push(c.clone());
                             }
                         }
                     }
@@ -1371,7 +1412,7 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
                             RustCommand::InstallToolchain => match step_cond {
                                 None => installed_always = true,
                                 Some(c) => {
-                                    installed_if.insert(c.to_string());
+                                    installed_if.push(c.clone());
                                 }
                             },
                             RustCommand::Cargo
@@ -1391,7 +1432,7 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
                                             .iter()
                                             .find(|s| {
                                                 installs(s)
-                                                    && covers(s.condition.as_deref(), step_cond)
+                                                    && covers(s.condition.as_ref(), step_cond)
                                             })
                                             .map(Step::label)
                                     },
@@ -1993,6 +2034,59 @@ jobs:
 "#
         );
         assert_eq!(violations(&mismatched).len(), 1);
+    }
+
+    #[test]
+    fn a_step_that_also_needs_the_condition_of_the_install_is_covered() {
+        let install =
+            format!("      - uses: dtolnay/rust-toolchain@{SHA}\n        if: needed == 'true'\n");
+        let cargo = |condition: &str| format!("      - run: cargo test\n        if: {condition}\n");
+        let job = |steps: &[&str]| format!("jobs:\n  build:\n    steps:\n{}", steps.concat());
+
+        for covered in [
+            "needed == 'true' && github.event_name == 'push'",
+            "${{ !cancelled() && steps.a.outcome == 'success' && needed == 'true' }}",
+            "${{ (a || b) && needed  ==  'true' }}",
+            "needed == 'true' && name == 'a || b'",
+        ] {
+            assert_eq!(
+                violations(&job(&[&install, &cargo(covered)])),
+                vec![],
+                "{covered}"
+            );
+        }
+        for uncovered in [
+            "needed == 'true' || github.event_name == 'push'",
+            "needed == 'true' && a || b",
+            "${{ !cancelled() && (needed == 'true' || b) }}",
+            "${{ !(needed == 'true') && a }}",
+            "${{ !needed == 'true' && a }}",
+            "needed != 'true' && a",
+            "needed == 'false' && a",
+            "also.needed == 'true' && a",
+            "name == 'x && needed == ''true'' && y' && a",
+            "${{ a }} && needed == 'true' && ${{ b }}",
+            "github.event_name == 'push'",
+        ] {
+            let found = violations(&job(&[&install, &cargo(uncovered)]));
+            assert!(
+                matches!(
+                    &found[..],
+                    [Violation::CargoWithoutToolchain {
+                        installed_later: None,
+                        ..
+                    }]
+                ),
+                "{uncovered}: {found:#?}"
+            );
+        }
+
+        let late = violations(&job(&[&cargo("needed == 'true' && a"), &install]));
+        assert!(
+            matches!(&late[..], [Violation::CargoWithoutToolchain { installed_later: Some(step), .. }]
+                if step.ends_with("(step 2)")),
+            "{late:#?}"
+        );
     }
 
     #[test]

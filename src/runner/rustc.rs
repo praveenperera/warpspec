@@ -187,19 +187,20 @@ impl Source {
         keep: impl FnOnce(&Path, &Path) -> Result<PathBuf>,
     ) -> Result<Runner> {
         match self.build_or_reuse(work, || Ok(None), keep)? {
-            Built::Reused(runner) | Built::Compiled(runner) => Ok(runner),
+            Built::Reused(exe) | Built::Compiled(exe) => Ok(self.runner_at(exe)),
         }
     }
 
-    /// [`Self::build_into`], but first asks `reuse`, under the build lock, for a runner
-    /// another build already kept, and builds nothing when there is one; the lock spans
-    /// `reuse`, the build and `keep`, so no other build under `work` runs between them
-    pub fn build_or_reuse(
+    /// As [`Self::build_into`], giving what `keep` made of the binary, but first asks `reuse`,
+    /// under the build lock, for what another build already kept, and builds nothing when there
+    /// is one; the lock spans `reuse`, the build and `keep`, so no other build under `work` runs
+    /// between them
+    pub fn build_or_reuse<K>(
         &self,
         work: &Path,
-        reuse: impl FnOnce() -> Result<Option<PathBuf>>,
-        keep: impl FnOnce(&Path, &Path) -> Result<PathBuf>,
-    ) -> Result<Built> {
+        reuse: impl FnOnce() -> Result<Option<K>>,
+        keep: impl FnOnce(&Path, &Path) -> Result<K>,
+    ) -> Result<Built<K>> {
         let work = std::path::absolute(work).wrap_err("resolve the work directory")?;
         let tree = Tree::extract(&work)?;
         let target = work.join("target");
@@ -215,8 +216,8 @@ impl Source {
             .open(target.join(".warpspec-runner.lock"))
             .wrap_err("open the build lock")?;
         lock.lock().wrap_err("take the build lock")?;
-        if let Some(exe) = reuse()? {
-            return Ok(Built::Reused(self.runner_at(exe)));
+        if let Some(kept) = reuse()? {
+            return Ok(Built::Reused(kept));
         }
         let model_dir = work.join("models").join(&self.label);
         fs::create_dir_all(&model_dir)
@@ -276,19 +277,19 @@ impl Source {
         }
         let built = built_executable(&String::from_utf8_lossy(&out.stdout), "warpspec-host")
             .ok_or_else(|| eyre!("cargo reported no warpspec-host executable"))?;
-        let exe = keep(&built, &model_dir)?;
+        let kept = keep(&built, &model_dir)?;
         drop(lock);
-        Ok(Built::Compiled(self.runner_at(exe)))
+        Ok(Built::Compiled(kept))
     }
 }
 
 /// How [`Source::build_or_reuse`] came by its runner
 #[derive(Debug)]
-pub enum Built {
+pub enum Built<K> {
     /// Another build had already kept it, so cargo never ran
-    Reused(Runner),
+    Reused(K),
     /// Cargo built it and `keep` kept it
-    Compiled(Runner),
+    Compiled(K),
 }
 
 /// A built runner, which answers only the request it was prepared for

@@ -1,23 +1,25 @@
 //! Who may read, publish, run and remove cache entries, each right held as a value
 //!
-//! - [`SharedLayout`]: entries may be read and staged, and nothing is removed meanwhile
-//! - [`PublishPermit`]: one staged entry may be published, and nobody else publishes meanwhile
-//! - [`ArtifactLease`]: one entry directory stays in place while a program in it runs, though
-//!   the layout is free for others to trim
+//! - [`SharedLayout`]: entries may be read, and nothing is removed meanwhile
+//! - [`PublishPermit`]: one entry may be staged, and nobody else publishes meanwhile
+//! - [`StagedEntry`]: that entry is written, unseen, and may be published
+//! - [`ArtifactLease`]: a complete runner entry stays in place while it runs, though the layout
+//!   is free for others to trim
+//! - [`Released`]: a writer gave up its hold, so the cache it wrote to may be trimmed
 //! - [`ExclusiveLayout`]: entries may be removed, except a leased one
 
-use super::entry::StagedEntry;
+use super::{entry::Encoded, runner::CompleteRunner};
 use color_eyre::eyre::{Result, eyre};
 use std::{
     io,
-    marker::PhantomData,
     path::{Path, PathBuf},
 };
-use warpspec_cachefile::{CacheDir, ExclusiveLock, SharedLock};
+use warpspec_cachefile::{CacheDir, ExclusiveLock, Replace, SharedLock, StagedFile};
 
 const LAYOUT: &str = "v1";
 const LAYOUT_LOCK: &str = "cache.lock";
 const PUBLISH_LOCK: &str = "publish.lock";
+const TARGETS_LOCK: &str = "targets.lock";
 /// The file in an entry's own directory whose shared lock is the lease
 const LEASE: &str = ".warpspec-lease";
 
@@ -43,48 +45,143 @@ impl SharedLayout {
 
     /// Waits for every other publication to finish. An entry seen before this must be looked at
     /// again under the permit, since another check may have published it meanwhile
-    pub(crate) fn publish_permit(&self) -> Result<PublishPermit<'_>> {
+    pub(super) fn publish_permit(&self) -> Result<PublishPermit<'_>> {
         Ok(PublishPermit {
             _hold: CacheDir::under(&self.root, LAYOUT).lock_exclusive(PUBLISH_LOCK)?,
-            _layout: PhantomData,
+            layout: self,
         })
+    }
+
+    /// Waits for every other check that is creating a build directory, and keeps them waiting
+    pub(super) fn creating_target(&self) -> Result<ExclusiveLock> {
+        Ok(CacheDir::under(&self.root, LAYOUT).lock_exclusive(TARGETS_LOCK)?)
+    }
+
+    pub(super) fn release(self) -> Released {
+        let Self { root, _hold } = self;
+        drop(_hold);
+        Released { root }
     }
 }
 
-/// The right to publish one entry, consumed by doing so. Dropped unused, on a failed compile or
-/// a lost race, it publishes nothing and lets the next writer in
-#[must_use = "a permit publishes nothing until it is spent"]
-pub(crate) struct PublishPermit<'l> {
+/// The right to publish one entry, consumed by staging it. Dropped unused, on a failed compile
+/// or a lost race, it publishes nothing and lets the next writer in
+#[must_use = "a permit publishes nothing until an entry is staged with it"]
+pub(super) struct PublishPermit<'l> {
     _hold: ExclusiveLock,
-    _layout: PhantomData<&'l SharedLayout>,
+    layout: &'l SharedLayout,
+}
+
+impl<'l> PublishPermit<'l> {
+    /// Writes an entry that is one file
+    pub(super) fn stage(self, entry: &Encoded<'_>) -> io::Result<StagedEntry<'l>> {
+        Ok(StagedEntry {
+            files: StagedFiles::One(entry.stage(&self.layout.root)?),
+            permit: self,
+        })
+    }
+
+    /// Writes a code image and the metadata a warm check uses it by, if it has any. The image
+    /// is staged alone when its metadata cannot be written
+    pub(super) fn stage_image(
+        self,
+        image: &Encoded<'_>,
+        meta: Option<&Encoded<'_>>,
+    ) -> io::Result<StagedEntry<'l>> {
+        let root = &self.layout.root;
+        Ok(StagedEntry {
+            files: StagedFiles::Image {
+                image: image.stage(root)?,
+                meta: meta.and_then(|meta| meta.stage(root).ok()),
+            },
+            permit: self,
+        })
+    }
+
+    /// Takes the files of a runner entry, already written beside where they belong
+    pub(super) fn stage_runner(self, files: RunnerFiles) -> StagedEntry<'l> {
+        StagedEntry {
+            files: StagedFiles::Runner(files),
+            permit: self,
+        }
+    }
+}
+
+pub(super) struct RunnerFiles {
+    pub(super) exe: StagedFile,
+    /// Names the bytes of `exe`, so a runner without its stamp is never run
+    pub(super) stamp: StagedFile,
+}
+
+enum StagedFiles {
+    One(StagedFile),
+    Image {
+        image: StagedFile,
+        meta: Option<StagedFile>,
+    },
+    Runner(RunnerFiles),
+}
+
+/// A whole entry written but not yet visible to any reader, with the permit to publish it.
+/// Dropping it instead removes what was written and then lets the next writer in
+#[must_use = "a staged entry is removed when dropped unpublished"]
+pub(super) struct StagedEntry<'l> {
+    files: StagedFiles,
+    permit: PublishPermit<'l>,
 }
 
 /// How much of a staged entry a publication made visible
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Published {
+pub(super) enum Published {
     Whole,
     /// The code image alone, which every reader checks without its metadata
     ImageOnly,
 }
 
-impl PublishPermit<'_> {
-    pub(crate) fn publish(self, entry: StagedEntry) -> io::Result<Published> {
-        entry.commit()
+impl StagedEntry<'_> {
+    /// Renames each file into place, the one that completes the entry last. Each destination
+    /// sits in a directory of warpspec's own, where the name alone proves ownership
+    pub(super) fn publish(self) -> io::Result<Published> {
+        let Self {
+            files,
+            permit: _permit,
+        } = self;
+        match files {
+            StagedFiles::One(file) => {
+                file.publish(Replace::Any)?;
+                Ok(Published::Whole)
+            }
+            StagedFiles::Image { image, meta } => {
+                image.publish(Replace::Any)?;
+                // metadata names the image it describes, so an earlier image's is never used
+                Ok(match meta.map(|m| m.publish(Replace::Any)) {
+                    Some(Ok(())) => Published::Whole,
+                    Some(Err(_)) | None => Published::ImageOnly,
+                })
+            }
+            StagedFiles::Runner(RunnerFiles { exe, stamp }) => {
+                exe.publish(Replace::Any)?;
+                stamp.publish(Replace::Any)?;
+                Ok(Published::Whole)
+            }
+        }
     }
 }
 
-/// A hold on one entry directory, kept while a program in it runs. Eviction skips the entry
-/// until every lease on it is dropped
+/// A hold on one runner entry, kept while the runner runs. Eviction skips the entry until every
+/// lease on it is released or dropped
 pub(crate) struct ArtifactLease {
+    root: PathBuf,
     _hold: SharedLock,
 }
 
 impl ArtifactLease {
-    /// Leases `entry`, a complete one seen under `layout`: the layout hold keeps eviction from
-    /// removing the entry between that look and the lease, and may be dropped after
-    pub(crate) fn take(_layout: &SharedLayout, entry: &CacheDir) -> Result<Self> {
+    /// `runner` borrows the layout hold it was found complete under, which keeps eviction from
+    /// removing it before the lease, and may be dropped after
+    pub(super) fn take(runner: &CompleteRunner<'_>) -> Result<Self> {
         Ok(Self {
-            _hold: entry.lock_shared(LEASE)?,
+            root: runner.layout().root.clone(),
+            _hold: runner.dir().lock_shared(LEASE)?,
         })
     }
 
@@ -92,11 +189,31 @@ impl ArtifactLease {
     pub(super) fn is_held(entry: &CacheDir) -> io::Result<bool> {
         entry.is_locked(LEASE)
     }
+
+    pub(super) fn release(self) -> Released {
+        let Self { root, _hold } = self;
+        drop(_hold);
+        Released { root }
+    }
+}
+
+/// A cache this check wrote to and now holds nothing of, which is what a trim needs: it skips a
+/// leased entry, and the whole cache while anyone holds the layout
+#[must_use = "a cache that was written to is trimmed"]
+pub(super) struct Released {
+    root: PathBuf,
+}
+
+impl Released {
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 /// The only hold on the cache layout: nobody reads or writes entries until it is dropped, so a
 /// staged file found under it was abandoned
 pub(crate) struct ExclusiveLayout {
+    root: PathBuf,
     _hold: ExclusiveLock,
 }
 
@@ -106,7 +223,25 @@ impl ExclusiveLayout {
         let hold = CacheDir::under(root, LAYOUT)
             .try_lock_exclusive(LAYOUT_LOCK)?
             .ok_or_else(|| eyre!("the cache {} is in use", root.display()))?;
-        Ok(Self { _hold: hold })
+        Ok(Self {
+            root: root.to_owned(),
+            _hold: hold,
+        })
+    }
+
+    /// The cache root this holds
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Removes an entry that is one file
+    pub(super) fn remove_file(&self, entry: &Path) -> io::Result<()> {
+        std::fs::remove_file(entry)
+    }
+
+    /// Removes an entry that is a directory
+    pub(super) fn remove_tree(&self, entry: &Path) -> io::Result<()> {
+        std::fs::remove_dir_all(entry)
     }
 }
 
@@ -115,26 +250,23 @@ mod tests {
     use super::*;
     use crate::cache::{entry::EntryFile, key::Key};
 
-    fn staged(layout: &SharedLayout, key: &Key) -> StagedEntry {
-        StagedEntry::Warm(EntryFile::Warm.stage(layout, key, b"entry").unwrap())
-    }
-
     #[test]
     fn a_dropped_permit_publishes_nothing_and_lets_the_next_writer_in() {
         let t = tempfile::tempdir().unwrap();
         let key = Key::parse(&"a".repeat(64)).unwrap();
+        let encoded = EntryFile::Warm.encoded(&key, b"entry".to_vec()).unwrap();
         let layout = SharedLayout::hold(t.path()).unwrap();
         let warm = t.path().join("v1/warm");
 
-        let permit = layout.publish_permit().unwrap();
-        let entry = staged(&layout, &key);
+        drop(layout.publish_permit().unwrap());
+        let staged = layout.publish_permit().unwrap().stage(&encoded).unwrap();
+        assert_eq!(std::fs::read_dir(&warm).unwrap().count(), 1);
         assert!(EntryFile::Warm.read(t.path(), &key).is_err());
-        drop((permit, entry));
+        drop(staged);
         assert_eq!(std::fs::read_dir(&warm).unwrap().count(), 0);
 
-        let permit = layout.publish_permit().unwrap();
-        let published = permit.publish(staged(&layout, &key)).unwrap();
-        assert_eq!(published, Published::Whole);
+        let staged = layout.publish_permit().unwrap().stage(&encoded).unwrap();
+        assert_eq!(staged.publish().unwrap(), Published::Whole);
         assert_eq!(EntryFile::Warm.read(t.path(), &key).unwrap(), b"entry");
         assert_eq!(std::fs::read_dir(&warm).unwrap().count(), 1);
     }
@@ -152,21 +284,5 @@ mod tests {
         );
         drop(second);
         assert!(ExclusiveLayout::try_hold(t.path()).is_ok());
-    }
-
-    #[test]
-    fn a_lease_outlives_the_layout_hold_it_was_taken_under() {
-        let t = tempfile::tempdir().unwrap();
-        let entry = CacheDir::under(t.path(), "v1/models/entry");
-        assert!(!ArtifactLease::is_held(&entry).unwrap());
-        assert!(!entry.path().exists());
-
-        let layout = SharedLayout::hold(t.path()).unwrap();
-        let lease = ArtifactLease::take(&layout, &entry).unwrap();
-        drop(layout);
-        let _exclusive = ExclusiveLayout::try_hold(t.path()).unwrap();
-        assert!(ArtifactLease::is_held(&entry).unwrap());
-        drop(lease);
-        assert!(!ArtifactLease::is_held(&entry).unwrap());
     }
 }

@@ -29,6 +29,11 @@ impl NodeBudget {
         self.used += cost;
         Ok(())
     }
+
+    /// The work done since `earlier`, a snapshot of the same budget
+    pub fn since(&self, earlier: Self) -> u64 {
+        self.used.saturating_sub(earlier.used)
+    }
 }
 
 #[cfg(kani)]

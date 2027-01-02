@@ -1,0 +1,9144 @@
+# The models whose answers must be kept. `cargo xtask verify kept-answers capture` writes the
+# row of each new case under cases/. Every mode runs on every case
+tlc = "faafd1753"
+
+[baseline]
+version = "0.4.0"
+archive_sha256 = "ef6fe7338a276a4936b3f1e4e0f47a827a7a6c0215e137bdb3c5d51cc1b9c81d"
+
+[[case]]
+id = "PrintBeforeViolation"
+spec = "specs/effects/PrintBeforeViolation.tla"
+cfg = "PrintBeforeViolation"
+
+[[case]]
+id = "PrintBesideOverflow"
+spec = "specs/effects/PrintBesideOverflow.tla"
+cfg = "PrintBesideOverflow"
+
+[[case]]
+id = "PrintEveryPlace"
+spec = "specs/effects/PrintEveryPlace.tla"
+cfg = "PrintEveryPlace"
+
+[[case]]
+id = "PrintOnceInManyStates"
+spec = "specs/effects/PrintOnceInManyStates.tla"
+cfg = "PrintOnceInManyStates"
+
+[[case]]
+id = "PrintReplacesImportedInit"
+spec = "specs/effects/PrintReplacesImportedInit.tla"
+cfg = "PrintReplacesImportedInit"
+
+[[case]]
+id = "PrintThenWiden"
+spec = "specs/effects/PrintThenWiden.tla"
+cfg = "PrintThenWiden"
+
+[[case]]
+id = "RegisterCountsEveryCheck"
+spec = "specs/effects/RegisterCountsEveryCheck.tla"
+cfg = "RegisterCountsEveryCheck"
+
+[[case]]
+id = "RuntimeAssertEq"
+spec = "specs/regress/RuntimeAssertEq.tla"
+cfg = "RuntimeAssertEq"
+
+[[case]]
+id = "RuntimeAssumeRegister"
+spec = "specs/regress/RuntimeAssumeRegister.tla"
+cfg = "RuntimeAssumeRegister"
+
+[[case]]
+id = "RuntimeConstPrint"
+spec = "specs/regress/RuntimeConstPrint.tla"
+cfg = "RuntimeConstPrint"
+
+[[case]]
+id = "RuntimeConstraintGuard"
+spec = "specs/regress/RuntimeConstraintGuard.tla"
+cfg = "RuntimeConstraintGuard"
+
+[[case]]
+id = "RuntimeConstraintOrder"
+spec = "specs/regress/RuntimeConstraintOrder.tla"
+cfg = "RuntimeConstraintOrder"
+
+[[case]]
+id = "RuntimeConstraintRead"
+spec = "specs/regress/RuntimeConstraintRead.tla"
+cfg = "RuntimeConstraintRead"
+
+[[case]]
+id = "RuntimeCounter"
+spec = "specs/regress/RuntimeCounter.tla"
+cfg = "RuntimeCounter"
+
+[[case]]
+id = "RuntimeEffectBeforeFalse"
+spec = "specs/regress/RuntimeEffectBeforeFalse.tla"
+cfg = "RuntimeEffectBeforeFalse"
+
+[[case]]
+id = "RuntimeErrorLevel"
+spec = "specs/regress/RuntimeErrorLevel.tla"
+cfg = "RuntimeErrorLevel"
+
+[[case]]
+id = "RuntimeErrorPrint"
+spec = "specs/regress/RuntimeErrorPrint.tla"
+cfg = "RuntimeErrorPrint"
+
+[[case]]
+id = "RuntimeFalseBranchWrite"
+spec = "specs/regress/RuntimeFalseBranchWrite.tla"
+cfg = "RuntimeFalseBranchWrite"
+
+[[case]]
+id = "RuntimeFcn"
+spec = "specs/regress/RuntimeFcn.tla"
+cfg = "RuntimeFcn"
+
+[[case]]
+id = "RuntimeFcnTrace"
+spec = "specs/regress/RuntimeFcn.tla"
+cfg = "RuntimeFcnTrace"
+
+[[case]]
+id = "RuntimeFirstViolation"
+spec = "specs/regress/RuntimeFirstViolation.tla"
+cfg = "RuntimeFirstViolation"
+
+[[case]]
+id = "RuntimeInitFalseWrite"
+spec = "specs/regress/RuntimeInitFalseWrite.tla"
+cfg = "RuntimeInitFalseWrite"
+
+[[case]]
+id = "RuntimeInitRegister"
+spec = "specs/regress/RuntimeInitRegister.tla"
+cfg = "RuntimeInitRegister"
+
+[[case]]
+id = "RuntimeInitSet"
+spec = "specs/regress/RuntimeInitSet.tla"
+cfg = "RuntimeInitSet"
+
+[[case]]
+id = "RuntimeIntervalPrint"
+spec = "specs/regress/RuntimeIntervalPrint.tla"
+cfg = "RuntimeIntervalPrint"
+
+[[case]]
+id = "RuntimeLevel"
+spec = "specs/regress/RuntimeLevel.tla"
+cfg = "RuntimeLevel"
+
+[[case]]
+id = "RuntimeLevelBound"
+spec = "specs/regress/RuntimeLevelBound.tla"
+cfg = "RuntimeLevelBound"
+
+[[case]]
+id = "RuntimeLevelBoundCon"
+spec = "specs/regress/RuntimeLevelBound.tla"
+cfg = "RuntimeLevelBoundCon"
+
+[[case]]
+id = "RuntimeLevelPrimed"
+spec = "specs/regress/RuntimeLevelPrimed.tla"
+cfg = "RuntimeLevelPrimed"
+
+[[case]]
+id = "RuntimePrint"
+spec = "specs/regress/RuntimePrint.tla"
+cfg = "RuntimePrint"
+
+[[case]]
+id = "RuntimePrintOrder"
+spec = "specs/regress/RuntimePrintOrder.tla"
+cfg = "RuntimePrintOrder"
+
+[[case]]
+id = "RuntimePrintPruned"
+spec = "specs/regress/RuntimePrintPruned.tla"
+cfg = "RuntimePrintPruned"
+
+[[case]]
+id = "RuntimePrintPrunedFamily"
+spec = "specs/regress/RuntimePrintPrunedFamily.tla"
+cfg = "RuntimePrintPrunedFamily"
+
+[[case]]
+id = "RuntimeRegisterIf"
+spec = "specs/regress/RuntimeRegisterIf.tla"
+cfg = "RuntimeRegisterIf"
+
+[[case]]
+id = "RuntimeRegisterNegative"
+spec = "specs/regress/RuntimeRegisterNegative.tla"
+cfg = "RuntimeRegisterNegative"
+
+[[case]]
+id = "RuntimeRegisterTrace"
+spec = "specs/regress/RuntimeRegisterTrace.tla"
+cfg = "RuntimeRegisterTrace"
+
+[[case]]
+id = "RuntimeRegisters"
+spec = "specs/regress/RuntimeRegisters.tla"
+cfg = "RuntimeRegisters"
+
+[[case]]
+id = "RuntimeStopAtViolation"
+spec = "specs/regress/RuntimeStopAtViolation.tla"
+cfg = "RuntimeStopAtViolation"
+
+[[case]]
+id = "RuntimeTraceSibling"
+spec = "specs/regress/RuntimeTraceSibling.tla"
+cfg = "RuntimeTraceSibling"
+
+[[case]]
+id = "RuntimeTupleModelKey"
+spec = "specs/regress/RuntimeTupleModelKey.tla"
+cfg = "RuntimeTupleModelKey"
+
+[[case]]
+id = "RuntimeViolationFirst"
+spec = "specs/regress/RuntimeViolationFirst.tla"
+cfg = "RuntimeViolationFirst"
+
+[[case]]
+id = "RuntimeActionConstraintSet"
+spec = "tests/specs/RuntimeActionConstraintSet.tla"
+cfg = "RuntimeActionConstraintSet"
+
+[[case]]
+id = "RuntimeBoundInvariantSet"
+spec = "tests/specs/RuntimeBoundInvariantSet.tla"
+cfg = "RuntimeBoundInvariantSet"
+
+[[case]]
+id = "RuntimeChunks"
+spec = "tests/specs/RuntimeChunks.tla"
+cfg = "RuntimeChunks"
+
+[[case]]
+id = "RuntimeConstraintPrunedCheck"
+spec = "tests/specs/RuntimeConstraintPrunedCheck.tla"
+cfg = "RuntimeConstraintPrunedCheck"
+
+[[case]]
+id = "RuntimeInitConRegister"
+spec = "tests/specs/RuntimeInitConRegister.tla"
+cfg = "RuntimeInitConRegister"
+
+[[case]]
+id = "RuntimeInitExists"
+spec = "tests/specs/RuntimeInitExists.tla"
+cfg = "RuntimeInitExists"
+
+[[case]]
+id = "RuntimeInitInvRegister"
+spec = "tests/specs/RuntimeInitInvRegister.tla"
+cfg = "RuntimeInitInvRegister"
+
+[[case]]
+id = "RuntimeInitKeptInvSet"
+spec = "tests/specs/RuntimeInitKeptInvSet.tla"
+cfg = "RuntimeInitKeptInvSet"
+
+[[case]]
+id = "RuntimeInitPruned"
+spec = "tests/specs/RuntimeInitPruned.tla"
+cfg = "RuntimeInitPruned"
+
+[[case]]
+id = "RuntimePrunedInvariant"
+spec = "tests/specs/RuntimePrunedInvariant.tla"
+cfg = "RuntimePrunedInvariant"
+
+[[case]]
+id = "NextNoWitness"
+spec = "results/kept-answers/specs/action-witness/SquareWitness.tla"
+cfg = "NextNoWitness"
+
+[[case]]
+id = "NextWitness"
+spec = "results/kept-answers/specs/action-witness/SquareWitness.tla"
+cfg = "NextWitness"
+
+[[case]]
+id = "depth-first-order-A"
+spec = "results/kept-answers/specs/depth-first-order/A.tla"
+cfg = "A"
+
+[[case]]
+id = "depth-first-order-B"
+spec = "results/kept-answers/specs/depth-first-order/B.tla"
+cfg = "B"
+
+[[case]]
+id = "depth-first-order-C"
+spec = "results/kept-answers/specs/depth-first-order/C.tla"
+cfg = "C"
+
+[[case]]
+id = "depth-first-order-D"
+spec = "results/kept-answers/specs/depth-first-order/D.tla"
+cfg = "D"
+
+[[case]]
+id = "F01"
+spec = "results/kept-answers/specs/evaluation/F01.tla"
+cfg = "F01"
+
+[[case]]
+id = "F02"
+spec = "results/kept-answers/specs/evaluation/F02.tla"
+cfg = "F02"
+
+[[case]]
+id = "F03"
+spec = "results/kept-answers/specs/evaluation/F03.tla"
+cfg = "F03"
+
+[[case]]
+id = "F04"
+spec = "results/kept-answers/specs/evaluation/F04.tla"
+cfg = "F04"
+
+[[case]]
+id = "F05"
+spec = "results/kept-answers/specs/evaluation/F05.tla"
+cfg = "F05"
+
+[[case]]
+id = "F06"
+spec = "results/kept-answers/specs/evaluation/F06.tla"
+cfg = "F06"
+
+[[case]]
+id = "F07"
+spec = "results/kept-answers/specs/evaluation/F07.tla"
+cfg = "F07"
+
+[[case]]
+id = "F07b"
+spec = "results/kept-answers/specs/evaluation/F07.tla"
+cfg = "F07b"
+
+[[case]]
+id = "F08"
+spec = "results/kept-answers/specs/evaluation/F08.tla"
+cfg = "F08"
+
+[[case]]
+id = "F09"
+spec = "results/kept-answers/specs/evaluation/F09.tla"
+cfg = "F09"
+
+[[case]]
+id = "F10"
+spec = "results/kept-answers/specs/evaluation/F10.tla"
+cfg = "F10"
+
+[[case]]
+id = "F11"
+spec = "results/kept-answers/specs/evaluation/F11.tla"
+cfg = "F11"
+
+[[case]]
+id = "F12"
+spec = "results/kept-answers/specs/evaluation/F12.tla"
+cfg = "F12"
+
+[[case]]
+id = "F13"
+spec = "results/kept-answers/specs/evaluation/F13.tla"
+cfg = "F13"
+
+[[case]]
+id = "F14"
+spec = "results/kept-answers/specs/evaluation/F14.tla"
+cfg = "F14"
+
+[[case]]
+id = "F15"
+spec = "results/kept-answers/specs/evaluation/F15.tla"
+cfg = "F15"
+
+[[case]]
+id = "F17"
+spec = "results/kept-answers/specs/evaluation/F17.tla"
+cfg = "F17"
+
+[[case]]
+id = "F18"
+spec = "results/kept-answers/specs/evaluation/F18.tla"
+cfg = "F18"
+
+[[case]]
+id = "F19"
+spec = "results/kept-answers/specs/evaluation/F19.tla"
+cfg = "F19"
+
+[[case]]
+id = "F20"
+spec = "results/kept-answers/specs/evaluation/F20.tla"
+cfg = "F20"
+
+[[case]]
+id = "F21"
+spec = "results/kept-answers/specs/evaluation/F21.tla"
+cfg = "F21"
+
+[[case]]
+id = "F21b"
+spec = "results/kept-answers/specs/evaluation/F21.tla"
+cfg = "F21b"
+
+[[case]]
+id = "F22"
+spec = "results/kept-answers/specs/evaluation/F22.tla"
+cfg = "F22"
+
+[[case]]
+id = "F23"
+spec = "results/kept-answers/specs/evaluation/F23.tla"
+cfg = "F23"
+
+[[case]]
+id = "X03"
+spec = "results/kept-answers/specs/evaluation/X03.tla"
+cfg = "X03"
+
+[[case]]
+id = "X04"
+spec = "results/kept-answers/specs/evaluation/X04.tla"
+cfg = "X04"
+
+[[case]]
+id = "X06"
+spec = "results/kept-answers/specs/evaluation/X06.tla"
+cfg = "X06"
+
+[[case]]
+id = "X07after"
+spec = "results/kept-answers/specs/evaluation/X07after.tla"
+cfg = "X07after"
+
+[[case]]
+id = "X07eqtrue"
+spec = "results/kept-answers/specs/evaluation/X07eqtrue.tla"
+cfg = "X07eqtrue"
+
+[[case]]
+id = "X07if"
+spec = "results/kept-answers/specs/evaluation/X07if.tla"
+cfg = "X07if"
+
+[[case]]
+id = "X07inline"
+spec = "results/kept-answers/specs/evaluation/X07inline.tla"
+cfg = "X07inline"
+
+[[case]]
+id = "X07inv"
+spec = "results/kept-answers/specs/evaluation/X07inv.tla"
+cfg = "X07inv"
+
+[[case]]
+id = "X07neg"
+spec = "results/kept-answers/specs/evaluation/X07neg.tla"
+cfg = "X07neg"
+
+[[case]]
+id = "X07nodead"
+spec = "results/kept-answers/specs/evaluation/X07nodead.tla"
+cfg = "X07nodead"
+
+[[case]]
+id = "X07noguard"
+spec = "results/kept-answers/specs/evaluation/X07noguard.tla"
+cfg = "X07noguard"
+
+[[case]]
+id = "X07none"
+spec = "results/kept-answers/specs/evaluation/X07none.tla"
+cfg = "X07none"
+
+[[case]]
+id = "X07other"
+spec = "results/kept-answers/specs/evaluation/X07other.tla"
+cfg = "X07other"
+
+[[case]]
+id = "X07safety"
+spec = "results/kept-answers/specs/evaluation/X07safety.tla"
+cfg = "X07safety"
+
+[[case]]
+id = "X07solo"
+spec = "results/kept-answers/specs/evaluation/X07solo.tla"
+cfg = "X07solo"
+
+[[case]]
+id = "X09"
+spec = "results/kept-answers/specs/evaluation/X09.tla"
+cfg = "X09"
+
+[[case]]
+id = "X17nosub"
+spec = "results/kept-answers/specs/evaluation/X17nosub.tla"
+cfg = "X17nosub"
+
+[[case]]
+id = "X18eq"
+spec = "results/kept-answers/specs/evaluation/X18eq.tla"
+cfg = "X18eq"
+
+[[case]]
+id = "X18nosub"
+spec = "results/kept-answers/specs/evaluation/X18nosub.tla"
+cfg = "X18nosub"
+
+[[case]]
+id = "X18small"
+spec = "results/kept-answers/specs/evaluation/X18small.tla"
+cfg = "X18small"
+
+[[case]]
+id = "X301"
+spec = "results/kept-answers/specs/evaluation/X301.tla"
+cfg = "X301"
+
+[[case]]
+id = "X301c"
+spec = "results/kept-answers/specs/evaluation/X301.tla"
+cfg = "X301c"
+
+[[case]]
+id = "X302"
+spec = "results/kept-answers/specs/evaluation/X302.tla"
+cfg = "X302"
+
+[[case]]
+id = "X302c"
+spec = "results/kept-answers/specs/evaluation/X302.tla"
+cfg = "X302c"
+
+[[case]]
+id = "X303"
+spec = "results/kept-answers/specs/evaluation/X303.tla"
+cfg = "X303"
+
+[[case]]
+id = "X303c"
+spec = "results/kept-answers/specs/evaluation/X303.tla"
+cfg = "X303c"
+
+[[case]]
+id = "X304"
+spec = "results/kept-answers/specs/evaluation/X304.tla"
+cfg = "X304"
+
+[[case]]
+id = "X304c"
+spec = "results/kept-answers/specs/evaluation/X304.tla"
+cfg = "X304c"
+
+[[case]]
+id = "X305"
+spec = "results/kept-answers/specs/evaluation/X305.tla"
+cfg = "X305"
+
+[[case]]
+id = "X305c"
+spec = "results/kept-answers/specs/evaluation/X305.tla"
+cfg = "X305c"
+
+[[case]]
+id = "X306"
+spec = "results/kept-answers/specs/evaluation/X306.tla"
+cfg = "X306"
+
+[[case]]
+id = "X306c"
+spec = "results/kept-answers/specs/evaluation/X306.tla"
+cfg = "X306c"
+
+[[case]]
+id = "X307"
+spec = "results/kept-answers/specs/evaluation/X307.tla"
+cfg = "X307"
+
+[[case]]
+id = "X307c"
+spec = "results/kept-answers/specs/evaluation/X307.tla"
+cfg = "X307c"
+
+[[case]]
+id = "X308"
+spec = "results/kept-answers/specs/evaluation/X308.tla"
+cfg = "X308"
+
+[[case]]
+id = "X308c"
+spec = "results/kept-answers/specs/evaluation/X308.tla"
+cfg = "X308c"
+
+[[case]]
+id = "X309"
+spec = "results/kept-answers/specs/evaluation/X309.tla"
+cfg = "X309"
+
+[[case]]
+id = "X309c"
+spec = "results/kept-answers/specs/evaluation/X309.tla"
+cfg = "X309c"
+
+[[case]]
+id = "X310"
+spec = "results/kept-answers/specs/evaluation/X310.tla"
+cfg = "X310"
+
+[[case]]
+id = "X310c"
+spec = "results/kept-answers/specs/evaluation/X310.tla"
+cfg = "X310c"
+
+[[case]]
+id = "X311"
+spec = "results/kept-answers/specs/evaluation/X311.tla"
+cfg = "X311"
+
+[[case]]
+id = "X311c"
+spec = "results/kept-answers/specs/evaluation/X311.tla"
+cfg = "X311c"
+
+[[case]]
+id = "X312"
+spec = "results/kept-answers/specs/evaluation/X312.tla"
+cfg = "X312"
+
+[[case]]
+id = "X312c"
+spec = "results/kept-answers/specs/evaluation/X312.tla"
+cfg = "X312c"
+
+[[case]]
+id = "X313"
+spec = "results/kept-answers/specs/evaluation/X313.tla"
+cfg = "X313"
+
+[[case]]
+id = "X313c"
+spec = "results/kept-answers/specs/evaluation/X313.tla"
+cfg = "X313c"
+
+[[case]]
+id = "X314"
+spec = "results/kept-answers/specs/evaluation/X314.tla"
+cfg = "X314"
+
+[[case]]
+id = "X314c"
+spec = "results/kept-answers/specs/evaluation/X314.tla"
+cfg = "X314c"
+
+[[case]]
+id = "X315"
+spec = "results/kept-answers/specs/evaluation/X315.tla"
+cfg = "X315"
+
+[[case]]
+id = "X315c"
+spec = "results/kept-answers/specs/evaluation/X315.tla"
+cfg = "X315c"
+
+[[case]]
+id = "X316"
+spec = "results/kept-answers/specs/evaluation/X316.tla"
+cfg = "X316"
+
+[[case]]
+id = "X316c"
+spec = "results/kept-answers/specs/evaluation/X316.tla"
+cfg = "X316c"
+
+[[case]]
+id = "CountReg"
+spec = "results/kept-answers/specs/init-reads-run-state/CountReg.tla"
+cfg = "CountReg"
+
+[[case]]
+id = "PrintInit"
+spec = "results/kept-answers/specs/init-reads-run-state/PrintInit.tla"
+cfg = "PrintInit"
+
+[[case]]
+id = "ReadReg"
+spec = "results/kept-answers/specs/init-reads-run-state/ReadReg.tla"
+cfg = "ReadReg"
+
+[[case]]
+id = "InitFilter"
+spec = "results/kept-answers/specs/large-known-sets/InitFilter.tla"
+cfg = "InitFilter"
+
+[[case]]
+id = "InitMap"
+spec = "results/kept-answers/specs/large-known-sets/InitMap.tla"
+cfg = "InitMap"
+
+[[case]]
+id = "InitRange"
+spec = "results/kept-answers/specs/large-known-sets/InitRange.tla"
+cfg = "InitRange"
+
+[[case]]
+id = "InvMember"
+spec = "results/kept-answers/specs/large-known-sets/InvMember.tla"
+cfg = "InvMember"
+
+[[case]]
+id = "InvRange"
+spec = "results/kept-answers/specs/large-known-sets/InvRange.tla"
+cfg = "InvRange"
+
+[[case]]
+id = "NextExists"
+spec = "results/kept-answers/specs/large-known-sets/NextExists.tla"
+cfg = "NextExists"
+
+[[case]]
+id = "NextFilter"
+spec = "results/kept-answers/specs/large-known-sets/NextFilter.tla"
+cfg = "NextFilter"
+
+[[case]]
+id = "NextMap"
+spec = "results/kept-answers/specs/large-known-sets/NextMap.tla"
+cfg = "NextMap"
+
+[[case]]
+id = "NextRange"
+spec = "results/kept-answers/specs/large-known-sets/NextRange.tla"
+cfg = "NextRange"
+
+[[case]]
+id = "Listed"
+spec = "results/kept-answers/specs/listed-sets/Listed.tla"
+cfg = "Listed"
+
+[[case]]
+id = "ListedMap"
+spec = "results/kept-answers/specs/listed-sets/ListedMap.tla"
+cfg = "ListedMap"
+
+[[case]]
+id = "MapOk"
+spec = "results/kept-answers/specs/listed-sets/MapOk.tla"
+cfg = "MapOk"
+
+[[case]]
+id = "MapPlain"
+spec = "results/kept-answers/specs/listed-sets/MapPlain.tla"
+cfg = "MapPlain"
+
+[[case]]
+id = "MapSmall"
+spec = "results/kept-answers/specs/listed-sets/MapSmall.tla"
+cfg = "MapSmall"
+
+[[case]]
+id = "liveness-prints-N"
+spec = "results/kept-answers/specs/liveness-prints/N.tla"
+cfg = "N"
+
+[[case]]
+id = "liveness-prints-tGone"
+spec = "results/kept-answers/specs/liveness-prints/T.tla"
+cfg = "tGone"
+
+[[case]]
+id = "repeated-operator-override-M_over_M"
+spec = "results/kept-answers/specs/repeated-operator-override/M.tla"
+cfg = "M_over_M"
+
+[[case]]
+id = "repeated-operator-override-M_over_Z"
+spec = "results/kept-answers/specs/repeated-operator-override/M.tla"
+cfg = "M_over_Z"
+
+[[case]]
+id = "repeated-operator-override-P_over_P"
+spec = "results/kept-answers/specs/repeated-operator-override/P.tla"
+cfg = "P_over_P"
+
+[[case]]
+id = "repeated-operator-override-P_over_Z"
+spec = "results/kept-answers/specs/repeated-operator-override/P.tla"
+cfg = "P_over_Z"
+
+[[case]]
+id = "view-stored-recursive-K1"
+spec = "results/kept-answers/specs/view-stored-recursive/K1.tla"
+cfg = "K1"
+
+[[case]]
+id = "view-stored-recursive-K5"
+spec = "results/kept-answers/specs/view-stored-recursive/K5.tla"
+cfg = "K5"
+
+[[case]]
+id = "view-stored-recursive-K7"
+spec = "results/kept-answers/specs/view-stored-recursive/K7.tla"
+cfg = "K7"
+
+[[case]]
+id = "F22-tlc-ints"
+spec = "results/kept-answers/specs/evaluation/F22.tla"
+cfg = "F22"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "MCEcho"
+spec = "corpus/examples/specifications/echo/MCEcho.tla"
+cfg = "MCEcho"
+
+[[case]]
+id = "RegisterBreaksInvariant"
+spec = "results/kept-answers/specs/registers/RegisterBreaksInvariant.tla"
+cfg = "RegisterBreaksInvariant"
+
+[[case]]
+id = "RegisterValues"
+spec = "results/kept-answers/specs/registers/RegisterValues.tla"
+cfg = "RegisterValues"
+
+[[case]]
+id = "MCLeastCircularSubstringSmall"
+spec = "corpus/examples/specifications/LeastCircularSubstring/MCLeastCircularSubstring.tla"
+cfg = "MCLeastCircularSubstringSmall"
+
+[[case]]
+id = "MCBinarySearch"
+spec = "corpus/examples/specifications/LoopInvariance/MCBinarySearch.tla"
+cfg = "MCBinarySearch"
+
+[[case]]
+id = "SDP_Attack"
+spec = "corpus/examples/specifications/SDP_Verification/SDP_Attack_Spec/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "SDP_Attack_New_Solution"
+spec = "corpus/examples/specifications/SDP_Verification/SDP_Attack_New_Solution_Spec/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "AcCdot"
+spec = "specs/regress/AcCdot.tla"
+cfg = "AcCdot"
+
+[[case]]
+id = "AcCdotMemo"
+spec = "specs/regress/AcCdotMemo.tla"
+cfg = "AcCdotMemo"
+
+[[case]]
+id = "AnyToString"
+spec = "specs/regress/AnyToString.tla"
+cfg = "AnyToString"
+
+[[case]]
+id = "BundledExt"
+spec = "specs/regress/BundledExt.tla"
+cfg = "BundledExt"
+
+[[case]]
+id = "ChooseOrderMixed"
+spec = "specs/regress/ChooseOrderMixed.tla"
+cfg = "ChooseOrderMixed"
+
+[[case]]
+id = "ChooseOrderSets"
+spec = "specs/regress/ChooseOrderSets.tla"
+cfg = "ChooseOrderSets"
+
+[[case]]
+id = "ChooseOrderVar"
+spec = "specs/regress/ChooseOrderVar.tla"
+cfg = "ChooseOrderVar"
+
+[[case]]
+id = "CrossTypeShortCircuit"
+spec = "specs/regress/CrossTypeShortCircuit.tla"
+cfg = "CrossTypeShortCircuit"
+
+[[case]]
+id = "DeepRecursion"
+spec = "specs/regress/DeepRecursion.tla"
+cfg = "DeepRecursion"
+
+[[case]]
+id = "DyadicMsgs"
+spec = "specs/regress/DyadicMsgs.tla"
+cfg = "DyadicMsgs"
+
+[[case]]
+id = "EmptyDomainOrderCycle"
+spec = "specs/regress/EmptyDomainOrderCycle.tla"
+cfg = "EmptyDomainOrderCycle"
+
+[[case]]
+id = "EmptyExcept"
+spec = "specs/regress/EmptyExcept.tla"
+cfg = "EmptyExcept"
+
+[[case]]
+id = "EmptySelect"
+spec = "specs/regress/EmptySelect.tla"
+cfg = "EmptySelect"
+
+[[case]]
+id = "EnumExceptIndexEffect"
+spec = "specs/regress/EnumExceptIndexEffect.tla"
+cfg = "EnumExceptIndexEffect"
+
+[[case]]
+id = "EnumExceptKinds"
+spec = "specs/regress/EnumExceptKinds.tla"
+cfg = "EnumExceptKinds"
+
+[[case]]
+id = "ExceptNullableNestedKey"
+spec = "specs/regress/ExceptNullableNestedKey.tla"
+cfg = "ExceptNullableNestedKey"
+
+[[case]]
+id = "FairScopeArgs"
+spec = "specs/regress/FairScope.tla"
+cfg = "FairScopeArgs"
+
+[[case]]
+id = "FieldImport"
+spec = "specs/regress/FieldImport.tla"
+cfg = "FieldImport"
+
+[[case]]
+id = "FieldOrderReverse"
+spec = "specs/regress/FieldOrderReverse.tla"
+cfg = "FieldOrderReverse"
+
+[[case]]
+id = "FoldMixedNested"
+spec = "specs/regress/FoldMixedNested.tla"
+cfg = "FoldMixedNested"
+
+[[case]]
+id = "FoldMixedSet"
+spec = "specs/regress/FoldMixedSet.tla"
+cfg = "FoldMixedSet"
+
+[[case]]
+id = "FoldOverrideEffects"
+spec = "specs/regress/FoldOverrideEffects.tla"
+cfg = "FoldOverrideEffects"
+
+[[case]]
+id = "FoldRegisterOrder"
+spec = "specs/regress/FoldRegisterOrder.tla"
+cfg = "FoldRegisterOrder"
+
+[[case]]
+id = "FunKeyLater"
+spec = "specs/regress/FunKeyLater.tla"
+cfg = "FunKeyLater"
+
+[[case]]
+id = "FunctionDomainsPass"
+spec = "specs/regress/FunctionDomainsPass.tla"
+cfg = "FunctionDomainsPass"
+
+[[case]]
+id = "GuardedCase"
+spec = "specs/regress/GuardedCase.tla"
+cfg = "GuardedCase"
+
+[[case]]
+id = "IntOverflow"
+spec = "specs/regress/IntOverflow.tla"
+cfg = "IntOverflow"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "InternActionError"
+spec = "specs/regress/InternActionError.tla"
+cfg = "InternActionError"
+
+[[case]]
+id = "InternActionExists"
+spec = "specs/regress/InternActionExists.tla"
+cfg = "InternActionExists"
+
+[[case]]
+id = "InternActionNest"
+spec = "specs/regress/InternActionNest.tla"
+cfg = "InternActionNest"
+
+[[case]]
+id = "InternActionRecords"
+spec = "specs/regress/InternActionRecords.tla"
+cfg = "InternActionRecords"
+
+[[case]]
+id = "InternChooseStrings"
+spec = "specs/regress/InternChooseStrings.tla"
+cfg = "InternChooseStrings"
+
+[[case]]
+id = "InternDomainKinds"
+spec = "specs/regress/InternDomainKinds.tla"
+cfg = "InternDomainKinds"
+
+[[case]]
+id = "InternFunDomain"
+spec = "specs/regress/InternFunDomain.tla"
+cfg = "InternFunDomain"
+
+[[case]]
+id = "InternLazyDomain"
+spec = "specs/regress/InternLazyDomain.tla"
+cfg = "InternLazyDomain"
+
+[[case]]
+id = "InternLazyKind"
+spec = "specs/regress/InternLazyKind.tla"
+cfg = "InternLazyKind"
+
+[[case]]
+id = "InternLazyProduct"
+spec = "specs/regress/InternLazyProduct.tla"
+cfg = "InternLazyProduct"
+
+[[case]]
+id = "InternLive"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLive"
+
+[[case]]
+id = "InternLoopBool"
+spec = "specs/regress/InternLoopBool.tla"
+cfg = "InternLoopBool"
+
+[[case]]
+id = "InternLoopEffects"
+spec = "specs/regress/InternLoopEffects.tla"
+cfg = "InternLoopEffects"
+
+[[case]]
+id = "InternLoopOrder"
+spec = "specs/regress/InternLoopOrder.tla"
+cfg = "InternLoopOrder"
+
+[[case]]
+id = "InternModelNat"
+spec = "specs/regress/InternModelNat.tla"
+cfg = "InternModelNat"
+
+[[case]]
+id = "InternNewNames"
+spec = "specs/regress/InternNewNames.tla"
+cfg = "InternNewNames"
+
+[[case]]
+id = "InternProdStop"
+spec = "specs/regress/InternProdStop.tla"
+cfg = "InternProdStop"
+
+[[case]]
+id = "InternRecFieldOrder"
+spec = "specs/regress/InternRecFieldOrder.tla"
+cfg = "InternRecFieldOrder"
+
+[[case]]
+id = "InternRecFieldOrderRev"
+spec = "specs/regress/InternRecFieldOrderRev.tla"
+cfg = "InternRecFieldOrderRev"
+
+[[case]]
+id = "InternSetOfSets"
+spec = "specs/regress/InternSetOfSets.tla"
+cfg = "InternSetOfSets"
+
+[[case]]
+id = "InternShapes"
+spec = "specs/regress/InternShapes.tla"
+cfg = "InternShapes"
+
+[[case]]
+id = "InternSkippedMemo"
+spec = "specs/regress/InternSkippedMemo.tla"
+cfg = "InternSkippedMemo"
+
+[[case]]
+id = "InternSkippedMemoNest"
+spec = "specs/regress/InternSkippedMemoNest.tla"
+cfg = "InternSkippedMemoNest"
+
+[[case]]
+id = "InternSkippedNames"
+spec = "specs/regress/InternSkippedNames.tla"
+cfg = "InternSkippedNames"
+
+[[case]]
+id = "InternSym"
+spec = "specs/regress/InternSym.tla"
+cfg = "InternSym"
+
+[[case]]
+id = "InternSymSeqs"
+spec = "specs/regress/InternSymSeqs.tla"
+cfg = "InternSymSeqs"
+
+[[case]]
+id = "InternSymTrace"
+spec = "specs/regress/InternSym.tla"
+cfg = "InternSymTrace"
+
+[[case]]
+id = "InternTemps"
+spec = "specs/regress/InternTemps.tla"
+cfg = "InternTemps"
+
+[[case]]
+id = "InternTupleBind"
+spec = "specs/regress/InternTupleBind.tla"
+cfg = "InternTupleBind"
+
+[[case]]
+id = "InvBoundCon"
+spec = "specs/regress/InvBoundCon.tla"
+cfg = "InvBoundCon"
+
+[[case]]
+id = "InvBoundConViol"
+spec = "specs/regress/InvBoundConViol.tla"
+cfg = "InvBoundConViol"
+
+[[case]]
+id = "InvBoundIn"
+spec = "specs/regress/InvBoundIn.tla"
+cfg = "InvBoundIn"
+
+[[case]]
+id = "InvBoundInit"
+spec = "specs/regress/InvBoundInit.tla"
+cfg = "InvBoundInit"
+
+[[case]]
+id = "InvBoundKept"
+spec = "specs/regress/InvBoundKept.tla"
+cfg = "InvBoundKept"
+
+[[case]]
+id = "InvBoundLe"
+spec = "specs/regress/InvBoundLe.tla"
+cfg = "InvBoundLe"
+
+[[case]]
+id = "InvBoundLt"
+spec = "specs/regress/InvBoundLt.tla"
+cfg = "InvBoundLt"
+
+[[case]]
+id = "InvBoundNat"
+spec = "specs/regress/InvBoundNat.tla"
+cfg = "InvBoundNat"
+
+[[case]]
+id = "InvBoundSeen"
+spec = "specs/regress/InvBoundSeen.tla"
+cfg = "InvBoundSeen"
+
+[[case]]
+id = "InvKindClashTyped"
+spec = "specs/regress/InvKindClashTyped.tla"
+cfg = "InvKindClashTyped"
+
+[[case]]
+id = "InvNotBoolean"
+spec = "specs/regress/InvNotBoolean.tla"
+cfg = "InvNotBoolean"
+
+[[case]]
+id = "InvRuntimeNotBoolean"
+spec = "specs/regress/InvRuntimeNotBoolean.tla"
+cfg = "InvRuntimeNotBoolean"
+
+[[case]]
+id = "JavaEffects"
+spec = "specs/regress/JavaEffects.tla"
+cfg = "JavaEffects"
+
+[[case]]
+id = "LargeConst"
+spec = "specs/regress/LargeConst.tla"
+cfg = "LargeConst"
+
+[[case]]
+id = "LazyAlias"
+spec = "specs/regress/LazyAlias.tla"
+cfg = "LazyAlias"
+
+[[case]]
+id = "LazyApply"
+spec = "specs/regress/LazyApply.tla"
+cfg = "LazyApply"
+
+[[case]]
+id = "LcpSeq"
+spec = "specs/regress/LcpSeq.tla"
+cfg = "LcpSeq"
+
+[[case]]
+id = "LiveActionOrder"
+spec = "specs/regress/LiveActionOrder.tla"
+cfg = "LiveActionOrder"
+
+[[case]]
+id = "LiveCounter"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounter"
+
+[[case]]
+id = "LiveIdle"
+spec = "specs/regress/LiveIdle.tla"
+cfg = "LiveIdle"
+
+[[case]]
+id = "LiveLoop"
+spec = "specs/regress/LiveLoop.tla"
+cfg = "LiveLoop"
+
+[[case]]
+id = "LiveStepEvalArena"
+spec = "specs/regress/LiveStepEvalArena.tla"
+cfg = "LiveStepEvalArena"
+
+[[case]]
+id = "LiveStrong"
+spec = "specs/regress/LiveStrong.tla"
+cfg = "LiveStrong"
+
+[[case]]
+id = "LiveTerm"
+spec = "specs/regress/LiveTerm.tla"
+cfg = "LiveTerm"
+
+[[case]]
+id = "MapApplyInv"
+spec = "specs/regress/MapApplyInv.tla"
+cfg = "MapApplyInv"
+
+[[case]]
+id = "MapClashCmpBool"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashCmpBool"
+
+[[case]]
+id = "MapClashCmpKeys"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashCmpKeys"
+
+[[case]]
+id = "MapClashCmpModel"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashCmpModel"
+
+[[case]]
+id = "MapClashCmpValues"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashCmpValues"
+
+[[case]]
+id = "MapClashExceptKey"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashExceptKey"
+
+[[case]]
+id = "MapClashSortValues"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashSortValues"
+
+[[case]]
+id = "MapCmpErrCmpInt"
+spec = "specs/regress/MapCmpErr.tla"
+cfg = "MapCmpErrCmpInt"
+
+[[case]]
+id = "MapCmpErrInSeq"
+spec = "specs/regress/MapCmpErr.tla"
+cfg = "MapCmpErrInSeq"
+
+[[case]]
+id = "MapDomainEqHolds"
+spec = "specs/regress/MapDomainEq.tla"
+cfg = "MapDomainEqHolds"
+
+[[case]]
+id = "MapEnumStore"
+spec = "specs/regress/MapEnumStore.tla"
+cfg = "MapEnumStore"
+
+[[case]]
+id = "MapExceptAbsentHolds"
+spec = "specs/regress/MapExceptAbsent.tla"
+cfg = "MapExceptAbsentHolds"
+
+[[case]]
+id = "MapExceptAbsentPresent"
+spec = "specs/regress/MapExceptAbsent.tla"
+cfg = "MapExceptAbsentPresent"
+
+[[case]]
+id = "MapExceptKeyHolds"
+spec = "specs/regress/MapExceptKey.tla"
+cfg = "MapExceptKeyHolds"
+
+[[case]]
+id = "MapExceptKeyInner"
+spec = "specs/regress/MapExceptKey.tla"
+cfg = "MapExceptKeyInner"
+
+[[case]]
+id = "MapLazyHolds"
+spec = "specs/regress/MapLazy.tla"
+cfg = "MapLazyHolds"
+
+[[case]]
+id = "MapMixedTrace"
+spec = "specs/regress/MapMixedTrace.tla"
+cfg = "MapMixedTrace"
+
+[[case]]
+id = "MapNestedClashHolds"
+spec = "specs/regress/MapNestedClash.tla"
+cfg = "MapNestedClashHolds"
+
+[[case]]
+id = "MapOrderHolds"
+spec = "specs/regress/MapOrder.tla"
+cfg = "MapOrderHolds"
+
+[[case]]
+id = "MapProductKeyInt"
+spec = "specs/regress/MapProductKey.tla"
+cfg = "MapProductKeyInt"
+
+[[case]]
+id = "MapProductKeyStr"
+spec = "specs/regress/MapProductKey.tla"
+cfg = "MapProductKeyStr"
+
+[[case]]
+id = "MapQuantErr"
+spec = "specs/regress/MapQuant.tla"
+cfg = "MapQuantErr"
+
+[[case]]
+id = "MapReachMixed"
+spec = "specs/regress/MapReach.tla"
+cfg = "MapReachMixed"
+
+[[case]]
+id = "MapReachReached"
+spec = "specs/regress/MapReach.tla"
+cfg = "MapReachReached"
+
+[[case]]
+id = "MapSeqConstraint"
+spec = "specs/regress/MapSeqConstraint.tla"
+cfg = "MapSeqConstraint"
+
+[[case]]
+id = "MapSmallTypeOK"
+spec = "specs/regress/MapSmallTypeOK.tla"
+cfg = "MapSmallTypeOK"
+
+[[case]]
+id = "MapToSeq"
+spec = "specs/regress/MapToSeq.tla"
+cfg = "MapToSeq"
+
+[[case]]
+id = "MapTupleKey"
+spec = "specs/regress/MapTupleKey.tla"
+cfg = "MapTupleKey"
+
+[[case]]
+id = "MapTypedSure"
+spec = "specs/regress/MapTypedSure.tla"
+cfg = "MapTypedSure"
+
+[[case]]
+id = "MapZSeq"
+spec = "specs/regress/MapZSeq.tla"
+cfg = "MapZSeq"
+
+[[case]]
+id = "MapZSeqTrace"
+spec = "specs/regress/MapZSeq.tla"
+cfg = "MapZSeqTrace"
+
+[[case]]
+id = "MemFilter"
+spec = "specs/regress/MemFilter.tla"
+cfg = "MemFilter"
+
+[[case]]
+id = "ModelKeyTuple"
+spec = "specs/regress/ModelKeyTuple.tla"
+cfg = "ModelKeyTuple"
+
+[[case]]
+id = "NonSetDomainExists"
+spec = "specs/regress/NonSetDomain.tla"
+cfg = "NonSetDomainExists"
+
+[[case]]
+id = "NonSetDomainIn"
+spec = "specs/regress/NonSetDomain.tla"
+cfg = "NonSetDomainIn"
+
+[[case]]
+id = "ParamAssume"
+spec = "specs/regress/ParamAssume.tla"
+cfg = "ParamAssume"
+
+[[case]]
+id = "ParamInst"
+spec = "specs/regress/ParamInst.tla"
+cfg = "ParamInst"
+
+[[case]]
+id = "ParamNest"
+spec = "specs/regress/ParamNest.tla"
+cfg = "ParamNest"
+
+[[case]]
+id = "ParamPassOp"
+spec = "specs/regress/ParamPassOp.tla"
+cfg = "ParamPassOp"
+
+[[case]]
+id = "ParamStateInst"
+spec = "specs/regress/ParamStateInst.tla"
+cfg = "ParamStateInst"
+
+[[case]]
+id = "ParamStateLive"
+spec = "specs/regress/ParamStateLive.tla"
+cfg = "ParamStateLive"
+
+[[case]]
+id = "ParamVarWith"
+spec = "specs/regress/ParamVarWith.tla"
+cfg = "ParamVarWith"
+
+[[case]]
+id = "PrunedChecksOrder"
+spec = "specs/regress/PrunedChecksOrder.tla"
+cfg = "PrunedChecksOrder"
+
+[[case]]
+id = "PrunedInit"
+spec = "specs/regress/PrunedInit.tla"
+cfg = "PrunedInit"
+
+[[case]]
+id = "PrunedKeptTrace"
+spec = "specs/regress/PrunedKeptTrace.tla"
+cfg = "PrunedKeptTrace"
+
+[[case]]
+id = "PrunedUnshown"
+spec = "specs/regress/PrunedUnshown.tla"
+cfg = "PrunedUnshown"
+
+[[case]]
+id = "PrunedVariant"
+spec = "specs/regress/PrunedVariant.tla"
+cfg = "PrunedVariant"
+
+[[case]]
+id = "RecAccumLoop"
+spec = "specs/regress/RecAccumLoop.tla"
+cfg = "RecAccumLoop"
+
+[[case]]
+id = "RecCacheGuard"
+spec = "specs/regress/RecCacheGuard.tla"
+cfg = "RecCacheGuard"
+
+[[case]]
+id = "RecDataWalk"
+spec = "specs/regress/RecDataWalk.tla"
+cfg = "RecDataWalk"
+
+[[case]]
+id = "RecRunaway"
+spec = "specs/regress/RecRunaway.tla"
+cfg = "RecRunaway"
+
+[[case]]
+id = "RecTreeSplit"
+spec = "specs/regress/RecTreeSplit.tla"
+cfg = "RecTreeSplit"
+
+[[case]]
+id = "ScopedValue"
+spec = "specs/regress/ScopedValue.tla"
+cfg = "ScopedValue"
+
+[[case]]
+id = "SearchOrder"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrder"
+
+[[case]]
+id = "SeqMember"
+spec = "specs/regress/SeqMember.tla"
+cfg = "SeqMember"
+
+[[case]]
+id = "SeqRecordEq"
+spec = "specs/regress/SeqRecordEq.tla"
+cfg = "SeqRecordEq"
+
+[[case]]
+id = "SeqRecordLeft"
+spec = "specs/regress/SeqRecordLeft.tla"
+cfg = "SeqRecordLeft"
+
+[[case]]
+id = "SetEqModelsHolds"
+spec = "specs/regress/SetEqModels.tla"
+cfg = "SetEqModelsHolds"
+
+[[case]]
+id = "SetInternOrder"
+spec = "specs/regress/SetInternOrder.tla"
+cfg = "SetInternOrder"
+
+[[case]]
+id = "SetInternOrderReverse"
+spec = "specs/regress/SetInternOrderReverse.tla"
+cfg = "SetInternOrderReverse"
+
+[[case]]
+id = "SetMapCard"
+spec = "specs/regress/SetMapCard.tla"
+cfg = "SetMapCard"
+
+[[case]]
+id = "SetOrderPass"
+spec = "specs/regress/SetOrderPass.tla"
+cfg = "SetOrderPass"
+
+[[case]]
+id = "SetSortSizes"
+spec = "specs/regress/SetSortSizes.tla"
+cfg = "SetSortSizes"
+
+[[case]]
+id = "SetSortStop"
+spec = "specs/regress/SetSortStop.tla"
+cfg = "SetSortStop"
+
+[[case]]
+id = "SetSortSymbolic"
+spec = "specs/regress/SetSortSymbolic.tla"
+cfg = "SetSortSymbolic"
+
+[[case]]
+id = "SetSortTupleRecord"
+spec = "specs/regress/SetSortTupleRecord.tla"
+cfg = "SetSortTupleRecord"
+
+[[case]]
+id = "SetSymbolOrder"
+spec = "specs/regress/SetSymbolOrder.tla"
+cfg = "SetSymbolOrder"
+
+[[case]]
+id = "SetSymbolOrderStop"
+spec = "specs/regress/SetSymbolOrderStop.tla"
+cfg = "SetSymbolOrderStop"
+
+[[case]]
+id = "SetToSeqStrings"
+spec = "specs/regress/SetToSeqStrings.tla"
+cfg = "SetToSeqStrings"
+
+[[case]]
+id = "SnapshotFold"
+spec = "specs/regress/SnapshotFold.tla"
+cfg = "SnapshotFold"
+
+[[case]]
+id = "SnapshotFoldUnfair"
+spec = "specs/regress/SnapshotFold.tla"
+cfg = "SnapshotFoldUnfair"
+
+[[case]]
+id = "SparseBitsetUnion"
+spec = "specs/regress/SparseBitsetUnion.tla"
+cfg = "SparseBitsetUnion"
+
+[[case]]
+id = "SparseClashMiss"
+spec = "specs/regress/SparseClashMiss.tla"
+cfg = "SparseClashMiss"
+
+[[case]]
+id = "SparseEmptyEq"
+spec = "specs/regress/SparseEmptyEq.tla"
+cfg = "SparseEmptyEq"
+
+[[case]]
+id = "SparseEqClass"
+spec = "specs/regress/SparseEqClass.tla"
+cfg = "SparseEqClass"
+
+[[case]]
+id = "SparseEqMay"
+spec = "specs/regress/SparseEqMay.tla"
+cfg = "SparseEqMay"
+
+[[case]]
+id = "SparseEqSize"
+spec = "specs/regress/SparseEqSize.tla"
+cfg = "SparseEqSize"
+
+[[case]]
+id = "SparseEqSizeKind"
+spec = "specs/regress/SparseEqSizeKind.tla"
+cfg = "SparseEqSizeKind"
+
+[[case]]
+id = "SparseFnKeyClash"
+spec = "specs/regress/SparseFnKeyClash.tla"
+cfg = "SparseFnKeyClash"
+
+[[case]]
+id = "SparseJoinMiss"
+spec = "specs/regress/SparseJoinMiss.tla"
+cfg = "SparseJoinMiss"
+
+[[case]]
+id = "SparseNestedCap"
+spec = "specs/regress/SparseNestedCap.tla"
+cfg = "SparseNestedCap"
+
+[[case]]
+id = "SparseNestedElems"
+spec = "specs/regress/SparseNestedElems.tla"
+cfg = "SparseNestedElems"
+
+[[case]]
+id = "SparseNestedElemsMiss"
+spec = "specs/regress/SparseNestedElemsMiss.tla"
+cfg = "SparseNestedElemsMiss"
+
+[[case]]
+id = "SparseNestedMiss"
+spec = "specs/regress/SparseNestedMiss.tla"
+cfg = "SparseNestedMiss"
+
+[[case]]
+id = "SparseNestedSet"
+spec = "specs/regress/SparseNestedSet.tla"
+cfg = "SparseNestedSet"
+
+[[case]]
+id = "SparseRecClash"
+spec = "specs/regress/SparseRecClash.tla"
+cfg = "SparseRecClash"
+
+[[case]]
+id = "SparseSetField"
+spec = "specs/regress/SparseSetField.tla"
+cfg = "SparseSetField"
+
+[[case]]
+id = "SparseSetFieldMiss"
+spec = "specs/regress/SparseSetFieldMiss.tla"
+cfg = "SparseSetFieldMiss"
+
+[[case]]
+id = "SparseSubsetCap"
+spec = "specs/regress/SparseSubsetCap.tla"
+cfg = "SparseSubsetCap"
+
+[[case]]
+id = "SparseSubsetStop"
+spec = "specs/regress/SparseSubsetStop.tla"
+cfg = "SparseSubsetStop"
+
+[[case]]
+id = "SparseTupClash"
+spec = "specs/regress/SparseTupClash.tla"
+cfg = "SparseTupClash"
+
+[[case]]
+id = "SparseVarClash"
+spec = "specs/regress/SparseVarClash.tla"
+cfg = "SparseVarClash"
+
+[[case]]
+id = "SparseVarMiss"
+spec = "specs/regress/SparseVarMiss.tla"
+cfg = "SparseVarMiss"
+
+[[case]]
+id = "StaticMemo"
+spec = "specs/regress/StaticMemo.tla"
+cfg = "StaticMemo"
+
+[[case]]
+id = "SubsetFilter"
+spec = "specs/regress/SubsetFilter.tla"
+cfg = "SubsetFilter"
+
+[[case]]
+id = "SubsetFilterEqual"
+spec = "specs/regress/SubsetFilterEqual.tla"
+cfg = "SubsetFilterEqual"
+
+[[case]]
+id = "SubsetFilterForms"
+spec = "specs/regress/SubsetFilterForms.tla"
+cfg = "SubsetFilterForms"
+
+[[case]]
+id = "SubstScope"
+spec = "specs/regress/SubstScope.tla"
+cfg = "SubstScope"
+
+[[case]]
+id = "SymAcross"
+spec = "specs/regress/SymAcross.tla"
+cfg = "SymAcross"
+
+[[case]]
+id = "SymActError"
+spec = "specs/regress/SymActError.tla"
+cfg = "SymActError"
+
+[[case]]
+id = "SymConstraint"
+spec = "specs/regress/SymConstraint.tla"
+cfg = "SymConstraint"
+
+[[case]]
+id = "SymEdges"
+spec = "specs/regress/SymEdges.tla"
+cfg = "SymEdges"
+
+[[case]]
+id = "SymEmptySeq"
+spec = "specs/regress/SymEmptySeq.tla"
+cfg = "SymEmptySeq"
+
+[[case]]
+id = "SymFactor"
+spec = "specs/regress/SymFactor.tla"
+cfg = "SymFactor"
+
+[[case]]
+id = "SymFactorCoupled"
+spec = "specs/regress/SymFactorCoupled.tla"
+cfg = "SymFactorCoupled"
+
+[[case]]
+id = "SymFairExit"
+spec = "specs/regress/SymFairExit.tla"
+cfg = "SymFairExit"
+
+[[case]]
+id = "SymInitError"
+spec = "specs/regress/SymInitError.tla"
+cfg = "SymInitError"
+
+[[case]]
+id = "SymMapBag"
+spec = "specs/regress/SymMapBag.tla"
+cfg = "SymMapBag"
+
+[[case]]
+id = "SymMixed"
+spec = "specs/regress/SymMixed.tla"
+cfg = "SymMixed"
+
+[[case]]
+id = "SymNested"
+spec = "specs/regress/SymNested.tla"
+cfg = "SymNested"
+
+[[case]]
+id = "SymRecOrder"
+spec = "specs/regress/SymRecOrder.tla"
+cfg = "SymRecOrder"
+
+[[case]]
+id = "SymReplay"
+spec = "specs/regress/SymReplay.tla"
+cfg = "SymReplay"
+
+[[case]]
+id = "SymSeedOrder"
+spec = "specs/regress/SymSeedOrder.tla"
+cfg = "SymSeedOrder"
+
+[[case]]
+id = "SymSeqRec"
+spec = "specs/regress/SymSeqRec.tla"
+cfg = "SymSeqRec"
+
+[[case]]
+id = "SymShapeSet"
+spec = "specs/regress/SymShapeSet.tla"
+cfg = "SymShapeSet"
+
+[[case]]
+id = "SymShapes"
+spec = "specs/regress/SymShapes.tla"
+cfg = "SymShapes"
+
+[[case]]
+id = "SymSingleton"
+spec = "specs/regress/SymSingleton.tla"
+cfg = "SymSingleton"
+
+[[case]]
+id = "SymSparse"
+spec = "specs/regress/SymSparse.tla"
+cfg = "SymSparse"
+
+[[case]]
+id = "SymSubset"
+spec = "specs/regress/SymSubset.tla"
+cfg = "SymSubset"
+
+[[case]]
+id = "SymTableau"
+spec = "specs/regress/SymTableau.tla"
+cfg = "SymTableau"
+
+[[case]]
+id = "SymTwist"
+spec = "specs/regress/SymTwist.tla"
+cfg = "SymTwist"
+
+[[case]]
+id = "SymVariant"
+spec = "specs/regress/SymVariant.tla"
+cfg = "SymVariant"
+
+[[case]]
+id = "SymWideSeq"
+spec = "specs/regress/SymWideSeq.tla"
+cfg = "SymWideSeq"
+
+[[case]]
+id = "SymWideSplit"
+spec = "specs/regress/SymWideSplit.tla"
+cfg = "SymWideSplit"
+
+[[case]]
+id = "SymZeroWidth"
+spec = "specs/regress/SymZeroWidth.tla"
+cfg = "SymZeroWidth"
+
+[[case]]
+id = "TraceActionNames"
+spec = "specs/regress/TraceActionNames.tla"
+cfg = "TraceActionNames"
+
+[[case]]
+id = "TraceDeadlock"
+spec = "specs/regress/TraceDeadlock.tla"
+cfg = "TraceDeadlock"
+
+[[case]]
+id = "TraceInvDepths"
+spec = "specs/regress/TraceInvDepths.tla"
+cfg = "TraceInvDepths"
+
+[[case]]
+id = "TraceOverflow"
+spec = "specs/regress/TraceOverflow.tla"
+cfg = "TraceOverflow"
+
+[[case]]
+id = "TracePruned"
+spec = "specs/regress/TracePruned.tla"
+cfg = "TracePruned"
+
+[[case]]
+id = "TraceRich"
+spec = "specs/regress/TraceRich.tla"
+cfg = "TraceRich"
+
+[[case]]
+id = "TraceValues"
+spec = "specs/regress/TraceValues.tla"
+cfg = "TraceValues"
+
+[[case]]
+id = "TupleRecordEq"
+spec = "specs/regress/TupleRecordEq.tla"
+cfg = "TupleRecordEq"
+
+[[case]]
+id = "TupleRecordSizes"
+spec = "specs/regress/TupleRecordSizes.tla"
+cfg = "TupleRecordSizes"
+
+[[case]]
+id = "VarExceptDynamicKey"
+spec = "specs/regress/VarExceptDynamicKey.tla"
+cfg = "VarExceptDynamicKey"
+
+[[case]]
+id = "VarMapCoerce"
+spec = "specs/regress/VarMapCoerce.tla"
+cfg = "VarMapCoerce"
+
+[[case]]
+id = "VarModelSelect"
+spec = "specs/regress/VarModelSelect.tla"
+cfg = "VarModelSelect"
+
+[[case]]
+id = "VarNullFunEq"
+spec = "specs/regress/VarNullFunEq.tla"
+cfg = "VarNullFunEq"
+
+[[case]]
+id = "VarPackedTuple"
+spec = "specs/regress/VarPackedTuple.tla"
+cfg = "VarPackedTuple"
+
+[[case]]
+id = "VarPackedTupleLeftStop"
+spec = "specs/regress/VarPackedTupleLeftStop.tla"
+cfg = "VarPackedTupleLeftStop"
+
+[[case]]
+id = "VarPackedTupleRight"
+spec = "specs/regress/VarPackedTupleRight.tla"
+cfg = "VarPackedTupleRight"
+
+[[case]]
+id = "VarPackedTupleStop"
+spec = "specs/regress/VarPackedTupleStop.tla"
+cfg = "VarPackedTupleStop"
+
+[[case]]
+id = "VarRecordDomain"
+spec = "specs/regress/VarRecordDomain.tla"
+cfg = "VarRecordDomain"
+
+[[case]]
+id = "VarRecordTuple"
+spec = "specs/regress/VarRecordTuple.tla"
+cfg = "VarRecordTuple"
+
+[[case]]
+id = "VarRuntimeTuple"
+spec = "specs/regress/VarRuntimeTuple.tla"
+cfg = "VarRuntimeTuple"
+
+[[case]]
+id = "VarRuntimeTupleEq"
+spec = "specs/regress/VarRuntimeTupleEq.tla"
+cfg = "VarRuntimeTupleEq"
+
+[[case]]
+id = "VarRuntimeTupleEqRight"
+spec = "specs/regress/VarRuntimeTupleEqRight.tla"
+cfg = "VarRuntimeTupleEqRight"
+
+[[case]]
+id = "VarRuntimeTupleRight"
+spec = "specs/regress/VarRuntimeTupleRight.tla"
+cfg = "VarRuntimeTupleRight"
+
+[[case]]
+id = "VarSelectProduct"
+spec = "specs/regress/VarSelectProduct.tla"
+cfg = "VarSelectProduct"
+
+[[case]]
+id = "VarTupleEq"
+spec = "specs/regress/VarTupleEq.tla"
+cfg = "VarTupleEq"
+
+[[case]]
+id = "VariantMsgs"
+spec = "specs/regress/VariantMsgs.tla"
+cfg = "VariantMsgs"
+
+[[case]]
+id = "VariantMsgsTrace"
+spec = "specs/regress/VariantMsgs.tla"
+cfg = "VariantMsgsTrace"
+
+[[case]]
+id = "VariantRecordEqStop"
+spec = "specs/regress/VariantRecordEqStop.tla"
+cfg = "VariantRecordEqStop"
+
+[[case]]
+id = "ViewAbi"
+spec = "specs/regress/ViewAbi.tla"
+cfg = "ViewAbi"
+
+[[case]]
+id = "ViewEdge"
+spec = "specs/regress/ViewEdge.tla"
+cfg = "ViewEdge"
+
+[[case]]
+id = "ViewEdgeOrder"
+spec = "specs/regress/ViewEdgeOrder.tla"
+cfg = "ViewEdgeOrder"
+
+[[case]]
+id = "ViewEvalError"
+spec = "specs/regress/ViewEvalError.tla"
+cfg = "ViewEvalError"
+
+[[case]]
+id = "ViewEvalErrorNat"
+spec = "specs/regress/ViewEvalError.tla"
+cfg = "ViewEvalErrorNat"
+
+[[case]]
+id = "ViewHistory"
+spec = "specs/regress/ViewHistory.tla"
+cfg = "ViewHistory"
+
+[[case]]
+id = "ViewInitCollapse"
+spec = "specs/regress/ViewInitCollapse.tla"
+cfg = "ViewInitCollapse"
+
+[[case]]
+id = "ViewLatePair"
+spec = "specs/regress/ViewLatePair.tla"
+cfg = "ViewLatePair"
+
+[[case]]
+id = "ViewLive"
+spec = "specs/regress/ViewLive.tla"
+cfg = "ViewLive"
+
+[[case]]
+id = "ViewLiveFail"
+spec = "specs/regress/ViewLive.tla"
+cfg = "ViewLiveFail"
+
+[[case]]
+id = "ViewMixedAtoms"
+spec = "specs/regress/ViewMixedAtoms.tla"
+cfg = "ViewMixedAtoms"
+
+[[case]]
+id = "ViewMixedAtomsRecurring"
+spec = "specs/regress/ViewMixedAtoms.tla"
+cfg = "ViewMixedAtomsRecurring"
+
+[[case]]
+id = "ViewOverride"
+spec = "specs/regress/ViewOverride.tla"
+cfg = "ViewOverride"
+
+[[case]]
+id = "ViewRecord"
+spec = "specs/regress/ViewRecord.tla"
+cfg = "ViewRecord"
+
+[[case]]
+id = "ViewTuple"
+spec = "specs/regress/ViewTuple.tla"
+cfg = "ViewTuple"
+
+[[case]]
+id = "ViewViolation"
+spec = "specs/regress/ViewViolation.tla"
+cfg = "ViewViolation"
+
+[[case]]
+id = "ActionFnOrder"
+spec = "specs/regress/ActionFnOrder.tla"
+cfg = "ActionFnOrder"
+
+[[case]]
+id = "CdotAFailEnabled"
+spec = "specs/regress/CdotAFail.tla"
+cfg = "CdotAFailEnabled"
+
+[[case]]
+id = "CdotAFailProp"
+spec = "specs/regress/CdotAFail.tla"
+cfg = "CdotAFailProp"
+
+[[case]]
+id = "CdotAssigned"
+spec = "specs/regress/CdotAssigned.tla"
+cfg = "CdotAssigned"
+
+[[case]]
+id = "CdotConstraint"
+spec = "specs/regress/CdotConstraint.tla"
+cfg = "CdotConstraint"
+
+[[case]]
+id = "CdotConstraintLevel"
+spec = "specs/regress/CdotConstraintLevel.tla"
+cfg = "CdotConstraintLevel"
+
+[[case]]
+id = "CdotNested"
+spec = "specs/regress/CdotNested.tla"
+cfg = "CdotNested"
+
+[[case]]
+id = "CdotNestedConstraint"
+spec = "specs/regress/CdotNested.tla"
+cfg = "CdotNestedConstraint"
+
+[[case]]
+id = "CdotPrimeLateEnabled"
+spec = "specs/regress/CdotPrimeLate.tla"
+cfg = "CdotPrimeLateEnabled"
+
+[[case]]
+id = "CdotPruned"
+spec = "specs/regress/CdotPruned.tla"
+cfg = "CdotPruned"
+
+[[case]]
+id = "CdotPrunedBad"
+spec = "specs/regress/CdotPruned.tla"
+cfg = "CdotPrunedBad"
+
+[[case]]
+id = "CdotStateEnabled"
+spec = "specs/regress/CdotState.tla"
+cfg = "CdotStateEnabled"
+
+[[case]]
+id = "CdotStateLevel"
+spec = "specs/regress/CdotState.tla"
+cfg = "CdotStateLevel"
+
+[[case]]
+id = "ForallRegister"
+spec = "specs/regress/ForallRegister.tla"
+cfg = "ForallRegister"
+
+[[case]]
+id = "ForallRegisterBefore"
+spec = "specs/regress/ForallRegister.tla"
+cfg = "ForallRegisterBefore"
+
+[[case]]
+id = "InternForallWalk"
+spec = "specs/regress/InternForallWalk.tla"
+cfg = "InternForallWalk"
+
+[[case]]
+id = "InvBoundConPred"
+spec = "specs/regress/InvBoundConPred.tla"
+cfg = "InvBoundConPred"
+
+[[case]]
+id = "LevelLive"
+spec = "specs/regress/LevelLive.tla"
+cfg = "LevelLive"
+
+[[case]]
+id = "LevelLiveViolated"
+spec = "specs/regress/LevelLive.tla"
+cfg = "LevelLiveViolated"
+
+[[case]]
+id = "LiveActionStops"
+spec = "specs/regress/LiveActionStops.tla"
+cfg = "LiveActionStops"
+
+[[case]]
+id = "LiveCdotFair"
+spec = "specs/regress/LiveCdotFair.tla"
+cfg = "LiveCdotFair"
+
+[[case]]
+id = "LiveCdotFairOn"
+spec = "specs/regress/LiveCdotFair.tla"
+cfg = "LiveCdotFairOn"
+
+[[case]]
+id = "LiveCdotFairOnBad"
+spec = "specs/regress/LiveCdotFair.tla"
+cfg = "LiveCdotFairOnBad"
+
+[[case]]
+id = "LiveChunkShared"
+spec = "specs/regress/LiveChunkShared.tla"
+cfg = "LiveChunkShared"
+
+[[case]]
+id = "LiveFairWalk"
+spec = "specs/regress/LiveFairWalk.tla"
+cfg = "LiveFairWalk"
+
+[[case]]
+id = "LiveFirst"
+spec = "specs/regress/LiveFirst.tla"
+cfg = "LiveFirst"
+
+[[case]]
+id = "LiveInitOrder"
+spec = "specs/regress/LiveInitOrder.tla"
+cfg = "LiveInitOrder"
+
+[[case]]
+id = "LiveInitPrint"
+spec = "specs/regress/LiveInitPrint.tla"
+cfg = "LiveInitPrint"
+
+[[case]]
+id = "LiveInitProp"
+spec = "specs/regress/LiveInitProp.tla"
+cfg = "LiveInitProp"
+
+[[case]]
+id = "LiveInitPropOrder"
+spec = "specs/regress/LiveInitPropOrder.tla"
+cfg = "LiveInitPropOrder"
+
+[[case]]
+id = "LiveInitPruneDiv"
+spec = "specs/regress/LiveInitPruneDiv.tla"
+cfg = "LiveInitPruneDiv"
+
+[[case]]
+id = "LiveInitReplay"
+spec = "specs/regress/LiveInitReplay.tla"
+cfg = "LiveInitReplay"
+
+[[case]]
+id = "LivePrunedOrder"
+spec = "specs/regress/LivePrunedOrder.tla"
+cfg = "LivePrunedOrder"
+
+[[case]]
+id = "LivePureOrder"
+spec = "specs/regress/LivePureOrder.tla"
+cfg = "LivePureOrder"
+
+[[case]]
+id = "LivePureOrderCdot"
+spec = "specs/regress/LivePureOrderCdot.tla"
+cfg = "LivePureOrderCdot"
+
+[[case]]
+id = "LiveRuntimeInit"
+spec = "specs/regress/LiveRuntimeInit.tla"
+cfg = "LiveRuntimeInit"
+
+[[case]]
+id = "LiveRuntimeReturn"
+spec = "specs/regress/LiveRuntimeReturn.tla"
+cfg = "LiveRuntimeReturn"
+
+[[case]]
+id = "LiveSafetyOrder"
+spec = "specs/regress/LiveSafetyOrder.tla"
+cfg = "LiveSafetyOrder"
+
+[[case]]
+id = "LiveSourceAtom"
+spec = "specs/regress/LiveSourceAtom.tla"
+cfg = "LiveSourceAtom"
+
+[[case]]
+id = "LiveSquareOrder"
+spec = "specs/regress/LiveSquareOrder.tla"
+cfg = "LiveSquareOrder"
+
+[[case]]
+id = "MapStopKeyOrder"
+spec = "specs/regress/MapStop.tla"
+cfg = "MapStopKeyOrder"
+
+[[case]]
+id = "MapStopUnion"
+spec = "specs/regress/MapStop.tla"
+cfg = "MapStopUnion"
+
+[[case]]
+id = "MapStopUnionStop"
+spec = "specs/regress/MapStop.tla"
+cfg = "MapStopUnionStop"
+
+[[case]]
+id = "ParamStoreModelKey"
+spec = "specs/regress/ParamStoreModelKey.tla"
+cfg = "ParamStoreModelKey"
+
+[[case]]
+id = "PermsOfRuntime"
+spec = "specs/regress/PermsOfRuntime.tla"
+cfg = "PermsOfRuntime"
+
+[[case]]
+id = "PowersetWalkOrder"
+spec = "specs/regress/PowersetWalkOrder.tla"
+cfg = "PowersetWalkOrder"
+
+[[case]]
+id = "PropIgnoreArg"
+spec = "specs/regress/PropIgnoreArg.tla"
+cfg = "PropIgnoreArg"
+
+[[case]]
+id = "PrunedSeqProp"
+spec = "specs/regress/PrunedSeqProp.tla"
+cfg = "PrunedSeqProp"
+
+[[case]]
+id = "SpecLevelsEnabled"
+spec = "specs/regress/SpecLevels.tla"
+cfg = "SpecLevelsEnabled"
+
+[[case]]
+id = "SpecPartsInitOnly"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsInitOnly"
+
+[[case]]
+id = "SpecPartsInitOnlyStarts"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsInitOnlyStarts"
+
+[[case]]
+id = "StringLoopTrace"
+spec = "specs/regress/StringLoopTrace.tla"
+cfg = "StringLoopTrace"
+
+[[case]]
+id = "StringPsetTrace"
+spec = "specs/regress/StringPsetTrace.tla"
+cfg = "StringPsetTrace"
+
+[[case]]
+id = "SubsetBaseCheck"
+spec = "specs/regress/SubsetBaseCheck.tla"
+cfg = "SubsetBaseCheck"
+
+[[case]]
+id = "SymBounds"
+spec = "specs/regress/SymBounds.tla"
+cfg = "SymBounds"
+
+[[case]]
+id = "SymQueue"
+spec = "specs/regress/SymQueue.tla"
+cfg = "SymQueue"
+
+[[case]]
+id = "SymQueueGrow"
+spec = "specs/regress/SymQueueGrow.tla"
+cfg = "SymQueueGrow"
+
+[[case]]
+id = "SymWalk"
+spec = "specs/regress/SymWalk.tla"
+cfg = "SymWalk"
+
+[[case]]
+id = "TraceConstraintFault"
+spec = "specs/regress/TraceConstraintFault.tla"
+cfg = "TraceConstraintFault"
+
+[[case]]
+id = "TraceTwoInv"
+spec = "specs/regress/TraceTwoInv.tla"
+cfg = "TraceTwoInv"
+
+[[case]]
+id = "TraceWideSeq"
+spec = "specs/regress/TraceWideSeq.tla"
+cfg = "TraceWideSeq"
+
+[[case]]
+id = "ViewAtomsBranch"
+spec = "specs/regress/ViewAtomsBranch.tla"
+cfg = "ViewAtomsBranch"
+
+[[case]]
+id = "ViewBoundsOrder"
+spec = "specs/regress/ViewBoundsOrder.tla"
+cfg = "ViewBoundsOrder"
+
+[[case]]
+id = "ViewBranch"
+spec = "specs/regress/ViewBranch.tla"
+cfg = "ViewBranch"
+
+[[case]]
+id = "ViewForallOrder"
+spec = "specs/regress/ViewForallOrder.tla"
+cfg = "ViewForallOrder"
+
+[[case]]
+id = "ViewInitUniqueStrings"
+spec = "specs/regress/ViewInitUniqueStrings.tla"
+cfg = "ViewInitUniqueStrings"
+
+[[case]]
+id = "ViewLasso"
+spec = "specs/regress/ViewLasso.tla"
+cfg = "ViewLasso"
+
+[[case]]
+id = "ViewPass"
+spec = "specs/regress/ViewPass.tla"
+cfg = "ViewPass"
+
+[[case]]
+id = "ViewPowersetOrder"
+spec = "specs/regress/ViewPowersetOrder.tla"
+cfg = "ViewPowersetOrder"
+
+[[case]]
+id = "ViewPrunedCycle"
+spec = "specs/regress/ViewPrunedCycle.tla"
+cfg = "ViewPrunedCycle"
+
+[[case]]
+id = "ViewPrunedInit"
+spec = "specs/regress/ViewPrunedInit.tla"
+cfg = "ViewPrunedInit"
+
+[[case]]
+id = "ViewPrunedInitAct"
+spec = "specs/regress/ViewPrunedInit.tla"
+cfg = "ViewPrunedInitAct"
+
+[[case]]
+id = "ViewPrunedSucc"
+spec = "specs/regress/ViewPrunedSucc.tla"
+cfg = "ViewPrunedSucc"
+
+[[case]]
+id = "ViewPrunedTrap"
+spec = "specs/regress/ViewPrunedTrap.tla"
+cfg = "ViewPrunedTrap"
+
+[[case]]
+id = "ViewReplayTrap"
+spec = "specs/regress/ViewReplayTrap.tla"
+cfg = "ViewReplayTrap"
+
+[[case]]
+id = "ViewSiblingReplay8"
+spec = "specs/regress/ViewSiblingReplay8.tla"
+cfg = "ViewSiblingReplay8"
+
+[[case]]
+id = "ViewSiblingsReverse"
+spec = "specs/regress/ViewSiblingsReverse.tla"
+cfg = "ViewSiblingsReverse"
+
+[[case]]
+id = "ViewSinkScc"
+spec = "specs/regress/ViewSinkScc.tla"
+cfg = "ViewSinkScc"
+
+[[case]]
+id = "ViewStemReplay"
+spec = "specs/regress/ViewStemReplay.tla"
+cfg = "ViewStemReplay"
+
+[[case]]
+id = "ViewStringOrder"
+spec = "specs/regress/ViewStringOrder.tla"
+cfg = "ViewStringOrder"
+
+[[case]]
+id = "SpillPrint"
+spec = "tests/specs/SpillPrint.tla"
+cfg = "SpillPrint"
+
+[[case]]
+id = "RegisterFan"
+spec = "tests/specs/RegisterFan.tla"
+cfg = "RegisterFan"
+
+[[case]]
+id = "LevelEndFan"
+spec = "tests/specs/LevelEndFan.tla"
+cfg = "LevelEndFan"
+
+[[case]]
+id = "WideFan"
+spec = "tests/specs/WideFan.tla"
+cfg = "WideFan"
+
+[[case]]
+id = "ViewPressure"
+spec = "tests/specs/ViewPressure.tla"
+cfg = "ViewPressure"
+
+[[case]]
+id = "WideTrace"
+spec = "tests/specs/WideTrace.tla"
+cfg = "WideTrace"
+flags = { int_bits = 32 }
+
+[[case]]
+id = "WideTraceOk"
+spec = "tests/specs/WideTrace.tla"
+cfg = "WideTraceOk"
+flags = { int_bits = 32 }
+
+[[case]]
+id = "WideMax"
+spec = "tests/specs/WideMax.tla"
+cfg = "WideMax"
+flags = { int_bits = 32 }
+
+[[case]]
+id = "WideMaxOk"
+spec = "tests/specs/WideMax.tla"
+cfg = "WideMaxOk"
+flags = { int_bits = 32 }
+
+[[case]]
+id = "Width"
+spec = "tests/specs/Width.tla"
+cfg = "Width"
+flags = { int_bits = 32 }
+
+[[case]]
+id = "SparseOverflow"
+spec = "tests/specs/SparseOverflow.tla"
+cfg = "SparseOverflow"
+
+[[case]]
+id = "SparseOverflowBounded"
+spec = "tests/specs/SparseOverflow.tla"
+cfg = "SparseOverflowBounded"
+flags = { set_cap = 16, no_auto_widen = true }
+
+[[case]]
+id = "InternActionBadDom"
+spec = "tests/specs/InternActionBadDom.tla"
+cfg = "InternActionBadDom"
+
+[[case]]
+id = "LiveAtomStateOverflow"
+spec = "tests/specs/LiveAtomErrors.tla"
+cfg = "LiveAtomStateOverflow"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "LiveAtomStepOverflow"
+spec = "tests/specs/LiveAtomErrors.tla"
+cfg = "LiveAtomStepOverflow"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "SubMembers"
+spec = "results/kept-answers/specs/inline/SubMembers.tla"
+cfg = "SubMembers"
+
+[[case]]
+id = "CcOk"
+spec = "results/kept-answers/specs/inline/Cc.tla"
+cfg = "CcOk"
+
+[[case]]
+id = "CcBad"
+spec = "results/kept-answers/specs/inline/Cc.tla"
+cfg = "CcBad"
+
+[[case]]
+id = "InternLiveFail"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLiveFail"
+
+[[case]]
+id = "CommunityIO"
+spec = "tests/specs/CommunityIO.tla"
+cfg = "CommunityIO"
+
+[[case]]
+id = "LaterSpan-slots-2"
+spec = "tests/specs/LaterSpan.tla"
+cfg = "LaterSpan"
+flags = { slots = 2 }
+
+[[case]]
+id = "LaterSpan-slots-4"
+spec = "tests/specs/LaterSpan.tla"
+cfg = "LaterSpan"
+flags = { slots = 4 }
+
+[[case]]
+id = "FullInitPruned-slots-2"
+spec = "tests/specs/FullInit.tla"
+cfg = "FullInitPruned"
+flags = { slots = 2 }
+
+[[case]]
+id = "ActProp"
+spec = "specs/regress/ActProp.tla"
+cfg = "ActProp"
+
+[[case]]
+id = "ActionCheckOrder"
+spec = "specs/regress/PrunedChecksOrder.tla"
+cfg = "ActionCheckOrder"
+
+[[case]]
+id = "ActionWitnessOrder"
+spec = "specs/regress/ActionWitnessOrder.tla"
+cfg = "ActionWitnessOrder"
+
+[[case]]
+id = "AliasLevel"
+spec = "specs/regress/AliasLevel.tla"
+cfg = "AliasLevel"
+
+[[case]]
+id = "AliasLevelNext"
+spec = "specs/regress/AliasLevel.tla"
+cfg = "AliasLevelNext"
+
+[[case]]
+id = "AngleShortCircuit"
+spec = "specs/regress/AngleShortCircuit.tla"
+cfg = "AngleShortCircuit"
+
+[[case]]
+id = "AngleWalk"
+spec = "specs/regress/AngleWalk.tla"
+cfg = "AngleWalk"
+
+[[case]]
+id = "AngleWitness"
+spec = "specs/regress/AngleWitness.tla"
+cfg = "AngleWitness"
+
+[[case]]
+id = "AnyEq"
+spec = "specs/regress/AnyEq.tla"
+cfg = "AnyEq"
+
+[[case]]
+id = "AssumeAssert"
+spec = "specs/regress/AssumeAssert.tla"
+cfg = "AssumeAssert"
+
+[[case]]
+id = "AssumeBase"
+spec = "specs/regress/AssumeBase.tla"
+cfg = "AssumeBase"
+
+[[case]]
+id = "AssumeFilter"
+spec = "specs/regress/AssumeFilter.tla"
+cfg = "AssumeFilter"
+
+[[case]]
+id = "AssumeLazy"
+spec = "specs/regress/AssumeLazy.tla"
+cfg = "AssumeLazy"
+
+[[case]]
+id = "AssumeNext"
+spec = "specs/regress/AssumeNext.tla"
+cfg = "AssumeNext"
+
+[[case]]
+id = "AssumeNonBool"
+spec = "specs/regress/AssumeNonBool.tla"
+cfg = "AssumeNonBool"
+
+[[case]]
+id = "AssumeOnly"
+spec = "specs/regress/AssumeOnly.tla"
+cfg = "AssumeOnly"
+
+[[case]]
+id = "AssumeOnlyFalse"
+spec = "specs/regress/AssumeOnly.tla"
+cfg = "AssumeOnlyFalse"
+
+[[case]]
+id = "BagNonFunction"
+spec = "specs/regress/BagNonFunction.tla"
+cfg = "BagNonFunction"
+
+[[case]]
+id = "BagRuntimeRecord"
+spec = "specs/regress/BagRuntime.tla"
+cfg = "BagRuntimeRecord"
+
+[[case]]
+id = "BagRuntimeRtFun"
+spec = "specs/regress/BagRuntime.tla"
+cfg = "BagRuntimeRtFun"
+
+[[case]]
+id = "BagRuntimeValue"
+spec = "specs/regress/BagRuntime.tla"
+cfg = "BagRuntimeValue"
+
+[[case]]
+id = "BagSparse"
+spec = "specs/regress/BagSparse.tla"
+cfg = "BagSparse"
+
+[[case]]
+id = "BagValue"
+spec = "specs/regress/BagValue.tla"
+cfg = "BagValue"
+
+[[case]]
+id = "BagVarRecord"
+spec = "specs/regress/BagVarRecord.tla"
+cfg = "BagVarRecord"
+
+[[case]]
+id = "BagVarRecordValue"
+spec = "specs/regress/BagVarRecord.tla"
+cfg = "BagVarRecordValue"
+
+[[case]]
+id = "BagsOverride"
+spec = "specs/regress/BagsOverride.tla"
+cfg = "BagsOverride"
+
+[[case]]
+id = "BitsFit"
+spec = "specs/regress/BitsFit.tla"
+cfg = "BitsFit"
+
+[[case]]
+id = "BoxEnabledShortCircuit"
+spec = "specs/regress/BoxEnabledShortCircuit.tla"
+cfg = "BoxEnabledShortCircuit"
+
+[[case]]
+id = "BoxFork"
+spec = "specs/regress/BoxFork.tla"
+cfg = "BoxFork"
+
+[[case]]
+id = "BoxForkFail"
+spec = "specs/regress/BoxFork.tla"
+cfg = "BoxForkFail"
+
+[[case]]
+id = "BoxShortCircuit"
+spec = "specs/regress/BoxShortCircuit.tla"
+cfg = "BoxShortCircuit"
+
+[[case]]
+id = "BranchError"
+spec = "specs/regress/BranchError.tla"
+cfg = "BranchError"
+
+[[case]]
+id = "CdotAssignedFork"
+spec = "specs/regress/CdotAssigned.tla"
+cfg = "CdotAssignedFork"
+
+[[case]]
+id = "CdotAssignedOr"
+spec = "specs/regress/CdotAssigned.tla"
+cfg = "CdotAssignedOr"
+
+[[case]]
+id = "CdotPrimeLateProp"
+spec = "specs/regress/CdotPrimeLate.tla"
+cfg = "CdotPrimeLateProp"
+
+[[case]]
+id = "CdotRest"
+spec = "specs/regress/CdotRest.tla"
+cfg = "CdotRest"
+
+[[case]]
+id = "CdotSeq"
+spec = "specs/regress/CdotSeq.tla"
+cfg = "CdotSeq"
+
+[[case]]
+id = "CdotSeqInv"
+spec = "specs/regress/CdotSeq.tla"
+cfg = "CdotSeqInv"
+
+[[case]]
+id = "CdotStatePrior"
+spec = "specs/regress/CdotState.tla"
+cfg = "CdotStatePrior"
+
+[[case]]
+id = "CfgConstOverride"
+spec = "specs/regress/CfgConstOverride.tla"
+cfg = "CfgConstOverride"
+
+[[case]]
+id = "CfgInvUndefined"
+spec = "specs/regress/CfgInvUndefined.tla"
+cfg = "CfgInvUndefined"
+
+[[case]]
+id = "CfgOverrideDefinedInv"
+spec = "specs/regress/CfgOverrideDefined.tla"
+cfg = "CfgOverrideDefinedInv"
+
+[[case]]
+id = "CfgOverrideDefinedProp"
+spec = "specs/regress/CfgOverrideDefined.tla"
+cfg = "CfgOverrideDefinedProp"
+
+[[case]]
+id = "ChooseNoneGuarded"
+spec = "specs/regress/ChooseNone.tla"
+cfg = "ChooseNoneGuarded"
+
+[[case]]
+id = "ChooseNoneInv"
+spec = "specs/regress/ChooseNone.tla"
+cfg = "ChooseNoneInv"
+
+[[case]]
+id = "ChooseNoneNext"
+spec = "specs/regress/ChooseNone.tla"
+cfg = "ChooseNoneNext"
+
+[[case]]
+id = "ChooseNoneRuntime"
+spec = "specs/regress/ChooseNone.tla"
+cfg = "ChooseNoneRuntime"
+
+[[case]]
+id = "ChooseNoneTuple"
+spec = "specs/regress/ChooseNone.tla"
+cfg = "ChooseNoneTuple"
+
+[[case]]
+id = "ChooseOrder"
+spec = "specs/regress/ChooseOrder.tla"
+cfg = "ChooseOrder"
+
+[[case]]
+id = "CodeLimit"
+spec = "specs/regress/CodeLimit.tla"
+cfg = "CodeLimit"
+
+[[case]]
+id = "Compose"
+spec = "specs/regress/Compose.tla"
+cfg = "Compose"
+
+[[case]]
+id = "ComposeGhost"
+spec = "specs/regress/ComposeGhost.tla"
+cfg = "ComposeGhost"
+
+[[case]]
+id = "ConcatCutCap"
+spec = "specs/regress/ConcatCutCap.tla"
+cfg = "ConcatCutCap"
+
+[[case]]
+id = "ConcatEnum"
+spec = "specs/regress/ConcatEnum.tla"
+cfg = "ConcatEnum"
+
+[[case]]
+id = "ConcatTwoPacked"
+spec = "specs/regress/ConcatTwoPacked.tla"
+cfg = "ConcatTwoPacked"
+
+[[case]]
+id = "ConcatWidenWord"
+spec = "specs/regress/ConcatWidenWord.tla"
+cfg = "ConcatWidenWord"
+
+[[case]]
+id = "ConstPropError"
+spec = "specs/regress/ConstPropError.tla"
+cfg = "ConstPropError"
+
+[[case]]
+id = "ConstraintBoundHidesField"
+spec = "specs/regress/ConstraintBoundHidesField.tla"
+cfg = "ConstraintBoundHidesField"
+
+[[case]]
+id = "ConstraintErrorOrder"
+spec = "specs/regress/ConstraintErrorOrder.tla"
+cfg = "ConstraintErrorOrder"
+
+[[case]]
+id = "ContinueAll"
+spec = "specs/regress/ContinueAll.tla"
+cfg = "ContinueAll"
+
+[[case]]
+id = "CopyBagRoom"
+spec = "specs/regress/CopyBagRoom.tla"
+cfg = "CopyBagRoom"
+
+[[case]]
+id = "CopyEnumSet"
+spec = "specs/regress/CopyEnumSet.tla"
+cfg = "CopyEnumSet"
+
+[[case]]
+id = "CopyEnumViolation"
+spec = "specs/regress/CopyEnumSet.tla"
+cfg = "CopyEnumViolation"
+
+[[case]]
+id = "CopySelect"
+spec = "specs/regress/CopySelect.tla"
+cfg = "CopySelect"
+
+[[case]]
+id = "CopyUnionRoom"
+spec = "specs/regress/CopyUnionRoom.tla"
+cfg = "CopyUnionRoom"
+
+[[case]]
+id = "CrossTypeEnumErr"
+spec = "specs/regress/CrossTypeEnumErr.tla"
+cfg = "CrossTypeEnumErr"
+
+[[case]]
+id = "CrossTypeEq"
+spec = "specs/regress/CrossTypeEq.tla"
+cfg = "CrossTypeEq"
+
+[[case]]
+id = "CrossTypeErrInv"
+spec = "specs/regress/CrossTypeErr.tla"
+cfg = "CrossTypeErrInv"
+
+[[case]]
+id = "CrossTypeErrNext"
+spec = "specs/regress/CrossTypeErr.tla"
+cfg = "CrossTypeErrNext"
+
+[[case]]
+id = "CupBitsetIntoEnum"
+spec = "specs/regress/CupBitsetIntoEnum.tla"
+cfg = "CupBitsetIntoEnum"
+
+[[case]]
+id = "CupModelOrSet"
+spec = "specs/regress/CupModelOrSet.tla"
+cfg = "CupModelOrSet"
+
+[[case]]
+id = "CupRuntimeIntoEnum"
+spec = "specs/regress/CupRuntimeIntoEnum.tla"
+cfg = "CupRuntimeIntoEnum"
+
+[[case]]
+id = "DeadBeforeInv"
+spec = "specs/regress/DeadBeforeInv.tla"
+cfg = "DeadBeforeInv"
+
+[[case]]
+id = "DeadErr"
+spec = "specs/regress/DeadErr.tla"
+cfg = "DeadErr"
+
+[[case]]
+id = "Deep3CycleReplay"
+spec = "specs/regress/Deep3CycleReplay.tla"
+cfg = "Deep3CycleReplay"
+
+[[case]]
+id = "DeepCycleReplay"
+spec = "specs/regress/DeepCycleReplay.tla"
+cfg = "DeepCycleReplay"
+
+[[case]]
+id = "EmptyDomainApply"
+spec = "specs/regress/EmptyDomainApply.tla"
+cfg = "EmptyDomainApply"
+
+[[case]]
+id = "EmptyDomainErrInvAll"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrInvAll"
+
+[[case]]
+id = "EmptyDomainErrInvChoose"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrInvChoose"
+
+[[case]]
+id = "EmptyDomainErrInvExists"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrInvExists"
+
+[[case]]
+id = "EmptyDomainErrInvFcn"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrInvFcn"
+
+[[case]]
+id = "EmptyDomainErrInvFilter"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrInvFilter"
+
+[[case]]
+id = "EmptyDomainErrInvMap"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrInvMap"
+
+[[case]]
+id = "EmptyDomainErrNextAll"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrNextAll"
+
+[[case]]
+id = "EmptyDomainErrNextCount"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrNextCount"
+
+[[case]]
+id = "EmptyDomainErrNextEnabled"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrNextEnabled"
+
+[[case]]
+id = "EmptyDomainErrNextExists"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrNextExists"
+
+[[case]]
+id = "EmptyDomainErrNextFilter"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrNextFilter"
+
+[[case]]
+id = "EmptyDomainErrNextIn"
+spec = "specs/regress/EmptyDomainErr.tla"
+cfg = "EmptyDomainErrNextIn"
+
+[[case]]
+id = "EmptyEnumCup"
+spec = "specs/regress/EmptyEnumCup.tla"
+cfg = "EmptyEnumCup"
+
+[[case]]
+id = "EmptyEnumOps"
+spec = "specs/regress/EmptyEnumOps.tla"
+cfg = "EmptyEnumOps"
+
+[[case]]
+id = "EmptyEnumOpsColors"
+spec = "specs/regress/EmptyEnumOps.tla"
+cfg = "EmptyEnumOpsColors"
+
+[[case]]
+id = "EmptyEnumOpsProcs"
+spec = "specs/regress/EmptyEnumOps.tla"
+cfg = "EmptyEnumOpsProcs"
+
+[[case]]
+id = "EmptyFunApply"
+spec = "specs/regress/EmptyFunApply.tla"
+cfg = "EmptyFunApply"
+
+[[case]]
+id = "EnabledErrGuarded"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrGuarded"
+
+[[case]]
+id = "EnabledErrInvAssigned"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrInvAssigned"
+
+[[case]]
+id = "EnabledErrInvBeforeGuard"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrInvBeforeGuard"
+
+[[case]]
+id = "EnabledErrInvFirst"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrInvFirst"
+
+[[case]]
+id = "EnabledErrInvIndex"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrInvIndex"
+
+[[case]]
+id = "EnabledErrInvOrder"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrInvOrder"
+
+[[case]]
+id = "EnabledErrNext"
+spec = "specs/regress/EnabledErr.tla"
+cfg = "EnabledErrNext"
+
+[[case]]
+id = "EnabledInstanceArgG"
+spec = "specs/regress/EnabledInstanceArg.tla"
+cfg = "EnabledInstanceArgG"
+
+[[case]]
+id = "EnabledInstanceArgH"
+spec = "specs/regress/EnabledInstanceArg.tla"
+cfg = "EnabledInstanceArgH"
+
+[[case]]
+id = "EnabledInstanceArgL"
+spec = "specs/regress/EnabledInstanceArg.tla"
+cfg = "EnabledInstanceArgL"
+
+[[case]]
+id = "EnabledInstanceTlc"
+spec = "specs/regress/EnabledInstanceTlc.tla"
+cfg = "EnabledInstanceTlc"
+
+[[case]]
+id = "EnabledLetScopeInside"
+spec = "specs/regress/EnabledLetScope.tla"
+cfg = "EnabledLetScopeInside"
+
+[[case]]
+id = "EnabledLetScopeMiss"
+spec = "specs/regress/EnabledLetScope.tla"
+cfg = "EnabledLetScopeMiss"
+
+[[case]]
+id = "EnabledLetScopeOutside"
+spec = "specs/regress/EnabledLetScope.tla"
+cfg = "EnabledLetScopeOutside"
+
+[[case]]
+id = "EnabledScope"
+spec = "specs/regress/EnabledScope.tla"
+cfg = "EnabledScope"
+
+[[case]]
+id = "EnabledUnassignedCase"
+spec = "specs/regress/EnabledUnassigned.tla"
+cfg = "EnabledUnassignedCase"
+
+[[case]]
+id = "EnabledUnassignedDom"
+spec = "specs/regress/EnabledUnassigned.tla"
+cfg = "EnabledUnassignedDom"
+
+[[case]]
+id = "EnabledUnassignedLoop"
+spec = "specs/regress/EnabledUnassigned.tla"
+cfg = "EnabledUnassignedLoop"
+
+[[case]]
+id = "EnabledUnassignedPlain"
+spec = "specs/regress/EnabledUnassigned.tla"
+cfg = "EnabledUnassignedPlain"
+
+[[case]]
+id = "EnumExceptDomain"
+spec = "specs/regress/EnumExceptDomain.tla"
+cfg = "EnumExceptDomain"
+
+[[case]]
+id = "EnumLargeSubset"
+spec = "specs/regress/EnumLargeSubset.tla"
+cfg = "EnumLargeSubset"
+
+[[case]]
+id = "EnumSelect"
+spec = "specs/regress/EnumSelect.tla"
+cfg = "EnumSelect"
+
+[[case]]
+id = "EnumSelectNone"
+spec = "specs/regress/EnumSelect.tla"
+cfg = "EnumSelectNone"
+
+[[case]]
+id = "EnumTupleKindError"
+spec = "specs/regress/EnumTupleKindError.tla"
+cfg = "EnumTupleKindError"
+
+[[case]]
+id = "ExceptAbsentReplacement"
+spec = "specs/regress/ExceptAbsentReplacement.tla"
+cfg = "ExceptAbsentReplacement"
+
+[[case]]
+id = "ExceptGuardedReplacement"
+spec = "specs/regress/ExceptGuardedReplacement.tla"
+cfg = "ExceptGuardedReplacement"
+
+[[case]]
+id = "ExceptMixedKey"
+spec = "specs/regress/ExceptMixedKey.tla"
+cfg = "ExceptMixedKey"
+
+[[case]]
+id = "ExceptNestedFailed"
+spec = "specs/regress/ExceptNestedFailed.tla"
+cfg = "ExceptNestedFailed"
+
+[[case]]
+id = "ExceptNestedKeyClash"
+spec = "specs/regress/ExceptNestedKeyClash.tla"
+cfg = "ExceptNestedKeyClash"
+
+[[case]]
+id = "ExceptOnlyBadReplacement"
+spec = "specs/regress/ExceptOnlyBadReplacement.tla"
+cfg = "ExceptOnlyBadReplacement"
+
+[[case]]
+id = "FairScope"
+spec = "specs/regress/FairScope.tla"
+cfg = "FairScope"
+
+[[case]]
+id = "FairScopeOwn"
+spec = "specs/regress/FairScope.tla"
+cfg = "FairScopeOwn"
+
+[[case]]
+id = "FamilyCut"
+spec = "specs/regress/FamilyCut.tla"
+cfg = "FamilyCut"
+
+[[case]]
+id = "FamilyLoops"
+spec = "specs/regress/FamilyLoops.tla"
+cfg = "FamilyLoops"
+
+[[case]]
+id = "FamilySeqErr"
+spec = "specs/regress/FamilySeqErr.tla"
+cfg = "FamilySeqErr"
+
+[[case]]
+id = "FieldImportReverse"
+spec = "specs/regress/FieldImportReverse.tla"
+cfg = "FieldImportReverse"
+
+[[case]]
+id = "FieldOrder"
+spec = "specs/regress/FieldOrder.tla"
+cfg = "FieldOrder"
+
+[[case]]
+id = "FloorDiv"
+spec = "specs/regress/FloorDiv.tla"
+cfg = "FloorDiv"
+
+[[case]]
+id = "FloorDivModErr"
+spec = "specs/regress/FloorDiv.tla"
+cfg = "FloorDivModErr"
+
+[[case]]
+id = "FoldBaseUnreached"
+spec = "specs/regress/FoldBaseUnreached.tla"
+cfg = "FoldBaseUnreached"
+
+[[case]]
+id = "FoldDisjointNested"
+spec = "specs/regress/FoldDisjointNested.tla"
+cfg = "FoldDisjointNested"
+
+[[case]]
+id = "FoldMixedNestedUnreached"
+spec = "specs/regress/FoldMixedNestedUnreached.tla"
+cfg = "FoldMixedNestedUnreached"
+
+[[case]]
+id = "FoldOverrideLazy"
+spec = "specs/regress/FoldOverrideLazy.tla"
+cfg = "FoldOverrideLazy"
+
+[[case]]
+id = "FoldPad"
+spec = "specs/regress/FoldPad.tla"
+cfg = "FoldPad"
+
+[[case]]
+id = "FoldSkippedCall"
+spec = "specs/regress/FoldSkippedCall.tla"
+cfg = "FoldSkippedCall"
+
+[[case]]
+id = "FunAsRecord"
+spec = "specs/regress/FunAsRecord.tla"
+cfg = "FunAsRecord"
+
+[[case]]
+id = "FunAsRecordTrace"
+spec = "specs/regress/FunAsRecord.tla"
+cfg = "FunAsRecordTrace"
+
+[[case]]
+id = "FunMerge"
+spec = "specs/regress/FunMerge.tla"
+cfg = "FunMerge"
+
+[[case]]
+id = "FunMergeOver"
+spec = "specs/regress/FunMergeOver.tla"
+cfg = "FunMergeOver"
+
+[[case]]
+id = "FuncLitRuntimeN"
+spec = "specs/regress/FuncLitRuntimeN.tla"
+cfg = "FuncLitRuntimeN"
+
+[[case]]
+id = "FuncLitRuntimeTyped"
+spec = "specs/regress/FuncLitRuntimeTyped.tla"
+cfg = "FuncLitRuntimeTyped"
+
+[[case]]
+id = "FuncLitWide"
+spec = "specs/regress/FuncLitWide.tla"
+cfg = "FuncLitWide"
+
+[[case]]
+id = "FuncSetDomain"
+spec = "specs/regress/FuncSetDomain.tla"
+cfg = "FuncSetDomain"
+
+[[case]]
+id = "FuncSetTooMany"
+spec = "specs/regress/FuncSetTooMany.tla"
+cfg = "FuncSetTooMany"
+
+[[case]]
+id = "GlobalPromotion"
+spec = "specs/regress/GlobalPromotion.tla"
+cfg = "GlobalPromotion"
+
+[[case]]
+id = "GrowFixpoint"
+spec = "specs/regress/GrowFixpoint.tla"
+cfg = "GrowFixpoint"
+
+[[case]]
+id = "GuardErr"
+spec = "specs/regress/GuardErr.tla"
+cfg = "GuardErr"
+
+[[case]]
+id = "GuardedCount"
+spec = "specs/regress/GuardedCount.tla"
+cfg = "GuardedCount"
+
+[[case]]
+id = "GuardedEnumCounter"
+spec = "specs/regress/GuardedEnumCounter.tla"
+cfg = "GuardedEnumCounter"
+
+[[case]]
+id = "GuardedOps"
+spec = "specs/regress/GuardedOps.tla"
+cfg = "GuardedOps"
+
+[[case]]
+id = "HeadTailUnreached"
+spec = "specs/regress/HeadTailUnreached.tla"
+cfg = "HeadTailUnreached"
+
+[[case]]
+id = "HostileText"
+spec = "specs/regress/HostileText.tla"
+cfg = "HostileText"
+
+[[case]]
+id = "IdentityInst"
+spec = "specs/regress/IdentityInst.tla"
+cfg = "IdentityInst"
+
+[[case]]
+id = "IfIntSingleton"
+spec = "specs/regress/IfIntSingleton.tla"
+cfg = "IfIntSingleton"
+
+[[case]]
+id = "IfRecordSingleton"
+spec = "specs/regress/IfRecordSingleton.tla"
+cfg = "IfRecordSingleton"
+
+[[case]]
+id = "InitAssertFails"
+spec = "specs/regress/InitAssertFails.tla"
+cfg = "InitAssertFails"
+
+[[case]]
+id = "InitFilterRuns"
+spec = "specs/regress/InitFilterRuns.tla"
+cfg = "InitFilterRuns"
+
+[[case]]
+id = "InitInvariantError"
+spec = "specs/regress/InitInvariantError.tla"
+cfg = "InitInvariantError"
+
+[[case]]
+id = "InitPastBound"
+spec = "specs/regress/InitPastBound.tla"
+cfg = "InitPastBound"
+
+[[case]]
+id = "InitPastBoundSeq"
+spec = "specs/regress/InitPastBound.tla"
+cfg = "InitPastBoundSeq"
+
+[[case]]
+id = "InitPropError"
+spec = "specs/regress/InitPropError.tla"
+cfg = "InitPropError"
+
+[[case]]
+id = "InitPropErrorPruned"
+spec = "specs/regress/InitPropError.tla"
+cfg = "InitPropErrorPruned"
+
+[[case]]
+id = "InitPrunedInvError"
+spec = "specs/regress/InitPrunedInvError.tla"
+cfg = "InitPrunedInvError"
+
+[[case]]
+id = "InitTailEmpty"
+spec = "specs/regress/InitTailEmpty.tla"
+cfg = "InitTailEmpty"
+
+[[case]]
+id = "InstStoreModelKey"
+spec = "specs/regress/InstStoreModelKey.tla"
+cfg = "InstStoreModelKey"
+
+[[case]]
+id = "IntBelowInit"
+spec = "specs/regress/IntBelowInit.tla"
+cfg = "IntBelowInit"
+
+[[case]]
+id = "IntBelowInitInv"
+spec = "specs/regress/IntBelowInitInv.tla"
+cfg = "IntBelowInitInv"
+
+[[case]]
+id = "IntPromoteUnreached"
+spec = "specs/regress/IntPromoteUnreached.tla"
+cfg = "IntPromoteUnreached"
+
+[[case]]
+id = "IntStatedLow"
+spec = "specs/regress/IntStatedLow.tla"
+cfg = "IntStatedLow"
+
+[[case]]
+id = "IntUnbounded"
+spec = "specs/regress/IntUnbounded.tla"
+cfg = "IntUnbounded"
+
+[[case]]
+id = "InternActionErrorNone"
+spec = "specs/regress/InternActionError.tla"
+cfg = "InternActionErrorNone"
+
+[[case]]
+id = "InternEnabledBad"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledBad"
+
+[[case]]
+id = "InternEnabledMerge"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledMerge"
+
+[[case]]
+id = "InternEnabledMergeSF"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledMergeSF"
+
+[[case]]
+id = "InternEnabledNone"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledNone"
+
+[[case]]
+id = "InternEnabledOr"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledOr"
+
+[[case]]
+id = "InternEnabledSome"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledSome"
+
+[[case]]
+id = "InternEnabledStay"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledStay"
+
+[[case]]
+id = "InternEnabledStrong"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledStrong"
+
+[[case]]
+id = "InternEnabledUnassigned"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledUnassigned"
+
+[[case]]
+id = "InternEnabledUnassignedFirst"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledUnassignedFirst"
+
+[[case]]
+id = "InternEnabledUnassignedPlain"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledUnassignedPlain"
+
+[[case]]
+id = "InternEnabledWeak"
+spec = "specs/regress/InternEnabled.tla"
+cfg = "InternEnabledWeak"
+
+[[case]]
+id = "InternLiveConstraint"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLiveConstraint"
+
+[[case]]
+id = "InternLiveDeadlock"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLiveDeadlock"
+
+[[case]]
+id = "InternLivePost"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLivePost"
+
+[[case]]
+id = "InternLivePruned"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLivePruned"
+
+[[case]]
+id = "InternLiveView"
+spec = "specs/regress/InternLive.tla"
+cfg = "InternLiveView"
+
+[[case]]
+id = "InternSetOfSetsTrace"
+spec = "specs/regress/InternSetOfSets.tla"
+cfg = "InternSetOfSetsTrace"
+
+[[case]]
+id = "InternSymSeqsTrace"
+spec = "specs/regress/InternSymSeqs.tla"
+cfg = "InternSymSeqsTrace"
+
+[[case]]
+id = "InvConstFalse"
+spec = "specs/regress/InvConstFalse.tla"
+cfg = "InvConstFalse"
+
+[[case]]
+id = "InvConstTrue"
+spec = "specs/regress/PropConstFalse.tla"
+cfg = "InvConstTrue"
+
+[[case]]
+id = "InvKindClash"
+spec = "specs/regress/InvKindClash.tla"
+cfg = "InvKindClash"
+
+[[case]]
+id = "InvKindClashLater"
+spec = "specs/regress/InvKindClashLater.tla"
+cfg = "InvKindClashLater"
+
+[[case]]
+id = "JavaBits"
+spec = "specs/regress/JavaBits.tla"
+cfg = "JavaBits"
+
+[[case]]
+id = "JavaBuiltins"
+spec = "specs/regress/JavaBuiltins.tla"
+cfg = "JavaBuiltins"
+
+[[case]]
+id = "KeySubset"
+spec = "specs/regress/KeySubset.tla"
+cfg = "KeySubset"
+
+[[case]]
+id = "KeyTyped"
+spec = "specs/regress/KeyTyped.tla"
+cfg = "KeyTyped"
+
+[[case]]
+id = "LazyApplyOut"
+spec = "specs/regress/LazyApplyOut.tla"
+cfg = "LazyApplyOut"
+
+[[case]]
+id = "LazyConstDom"
+spec = "specs/regress/LazyConstDom.tla"
+cfg = "LazyConstDom"
+
+[[case]]
+id = "LazyMemoCheck"
+spec = "specs/regress/LazyMemoCheck.tla"
+cfg = "LazyMemoCheck"
+
+[[case]]
+id = "LazyNamed"
+spec = "specs/regress/LazyNamed.tla"
+cfg = "LazyNamed"
+
+[[case]]
+id = "LazyOut"
+spec = "specs/regress/LazyOut.tla"
+cfg = "LazyOut"
+
+[[case]]
+id = "Lift"
+spec = "specs/regress/Lift.tla"
+cfg = "Lift"
+
+[[case]]
+id = "LiveBoxOrderConst"
+spec = "specs/regress/LiveBoxOrder.tla"
+cfg = "LiveBoxOrderConst"
+
+[[case]]
+id = "LiveBoxOrderLet"
+spec = "specs/regress/LiveBoxOrder.tla"
+cfg = "LiveBoxOrderLet"
+
+[[case]]
+id = "LiveBoxOrderSame"
+spec = "specs/regress/LiveBoxOrder.tla"
+cfg = "LiveBoxOrderSame"
+
+[[case]]
+id = "LiveBoxOrderStutter"
+spec = "specs/regress/LiveBoxOrder.tla"
+cfg = "LiveBoxOrderStutter"
+
+[[case]]
+id = "LiveBoxOrderSub"
+spec = "specs/regress/LiveBoxOrder.tla"
+cfg = "LiveBoxOrderSub"
+
+[[case]]
+id = "LiveCounterAction"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounterAction"
+
+[[case]]
+id = "LiveCounterInit"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounterInit"
+
+[[case]]
+id = "LiveCounterStaysLow"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounterStaysLow"
+
+[[case]]
+id = "LiveCounterUnfair"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounterUnfair"
+
+[[case]]
+id = "LiveCounterUnfairInf"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounterUnfairInf"
+
+[[case]]
+id = "LiveCounterUnfairLeads"
+spec = "specs/regress/LiveCounter.tla"
+cfg = "LiveCounterUnfairLeads"
+
+[[case]]
+id = "LiveFairWalkPass"
+spec = "specs/regress/LiveFairWalk.tla"
+cfg = "LiveFairWalkPass"
+
+[[case]]
+id = "LiveInitOrderError"
+spec = "specs/regress/LiveInitOrder.tla"
+cfg = "LiveInitOrderError"
+
+[[case]]
+id = "LiveInitOrderFalse"
+spec = "specs/regress/LiveInitOrder.tla"
+cfg = "LiveInitOrderFalse"
+
+[[case]]
+id = "LiveInitOrderKeptInv"
+spec = "specs/regress/LiveInitOrder.tla"
+cfg = "LiveInitOrderKeptInv"
+
+[[case]]
+id = "LiveInitOrderPruned"
+spec = "specs/regress/LiveInitOrder.tla"
+cfg = "LiveInitOrderPruned"
+
+[[case]]
+id = "LiveInitOrderPrunedInv"
+spec = "specs/regress/LiveInitOrder.tla"
+cfg = "LiveInitOrderPrunedInv"
+
+[[case]]
+id = "LiveReviewActionFirst"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewActionFirst"
+
+[[case]]
+id = "LiveReviewAngle"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewAngle"
+
+[[case]]
+id = "LiveReviewAngleStutter"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewAngleStutter"
+
+[[case]]
+id = "LiveReviewEnabled"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewEnabled"
+
+[[case]]
+id = "LiveReviewFairOrder"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewFairOrder"
+
+[[case]]
+id = "LiveReviewIf"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewIf"
+
+[[case]]
+id = "LiveReviewImpliedError"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewImpliedError"
+
+[[case]]
+id = "LiveReviewImpliedStutter"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewImpliedStutter"
+
+[[case]]
+id = "LiveReviewInitMany"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewInitMany"
+
+[[case]]
+id = "LiveReviewInitOnly"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewInitOnly"
+
+[[case]]
+id = "LiveReviewMixed"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewMixed"
+
+[[case]]
+id = "LiveReviewNamed"
+spec = "specs/regress/LiveReview.tla"
+cfg = "LiveReviewNamed"
+
+[[case]]
+id = "LiveRuntimeReturnTyped"
+spec = "specs/regress/LiveRuntimeReturn.tla"
+cfg = "LiveRuntimeReturnTyped"
+
+[[case]]
+id = "LiveSafetyOrderDead"
+spec = "specs/regress/LiveSafetyOrder.tla"
+cfg = "LiveSafetyOrderDead"
+
+[[case]]
+id = "LiveStepEvalAction"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalAction"
+
+[[case]]
+id = "LiveStepEvalArenaAction"
+spec = "specs/regress/LiveStepEvalArena.tla"
+cfg = "LiveStepEvalArenaAction"
+
+[[case]]
+id = "LiveStepEvalArenaBox"
+spec = "specs/regress/LiveStepEvalArena.tla"
+cfg = "LiveStepEvalArenaBox"
+
+[[case]]
+id = "LiveStepEvalBox"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalBox"
+
+[[case]]
+id = "LiveStepEvalExists"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalExists"
+
+[[case]]
+id = "LiveStepEvalForall"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalForall"
+
+[[case]]
+id = "LiveStepEvalFork"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalFork"
+
+[[case]]
+id = "LiveStepEvalOr"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalOr"
+
+[[case]]
+id = "LiveStepEvalReached"
+spec = "specs/regress/LiveStepEval.tla"
+cfg = "LiveStepEvalReached"
+
+[[case]]
+id = "LiveStrongOnly"
+spec = "specs/regress/LiveStrong.tla"
+cfg = "LiveStrongOnly"
+
+[[case]]
+id = "LiveTermEachDone"
+spec = "specs/regress/LiveTerm.tla"
+cfg = "LiveTermEachDone"
+
+[[case]]
+id = "LiveWeak"
+spec = "specs/regress/LiveStrong.tla"
+cfg = "LiveWeak"
+
+[[case]]
+id = "LocalEnabled"
+spec = "specs/regress/LocalEnabled.tla"
+cfg = "LocalEnabled"
+
+[[case]]
+id = "LocalInstance"
+spec = "specs/regress/LocalInstance.tla"
+cfg = "LocalInstance"
+
+[[case]]
+id = "LocalScope"
+spec = "specs/regress/LocalScope.tla"
+cfg = "LocalScope"
+
+[[case]]
+id = "LoopCounts"
+spec = "specs/regress/LoopCounts.tla"
+cfg = "LoopCounts"
+
+[[case]]
+id = "LoopMembers"
+spec = "specs/regress/LoopMembers.tla"
+cfg = "LoopMembers"
+
+[[case]]
+id = "LoopMembersUnfair"
+spec = "specs/regress/LoopMembers.tla"
+cfg = "LoopMembersUnfair"
+
+[[case]]
+id = "MapApplyErr"
+spec = "specs/regress/MapApplyErr.tla"
+cfg = "MapApplyErr"
+
+[[case]]
+id = "MapBag"
+spec = "specs/regress/MapBag.tla"
+cfg = "MapBag"
+
+[[case]]
+id = "MapBagArith"
+spec = "specs/regress/MapBagArith.tla"
+cfg = "MapBagArith"
+
+[[case]]
+id = "MapBagUnrelated"
+spec = "specs/regress/MapBagUnrelated.tla"
+cfg = "MapBagUnrelated"
+
+[[case]]
+id = "MapBound"
+spec = "specs/regress/MapBound.tla"
+cfg = "MapBound"
+
+[[case]]
+id = "MapClashInInt"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashInInt"
+
+[[case]]
+id = "MapClashInKeys"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashInKeys"
+
+[[case]]
+id = "MapClashInValues"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashInValues"
+
+[[case]]
+id = "MapClashTupleKeys"
+spec = "specs/regress/MapClash.tla"
+cfg = "MapClashTupleKeys"
+
+[[case]]
+id = "MapCmpErrInNat"
+spec = "specs/regress/MapCmpErr.tla"
+cfg = "MapCmpErrInNat"
+
+[[case]]
+id = "MapCmpErrInRec"
+spec = "specs/regress/MapCmpErr.tla"
+cfg = "MapCmpErrInRec"
+
+[[case]]
+id = "MapDomOther"
+spec = "specs/regress/MapDomOther.tla"
+cfg = "MapDomOther"
+
+[[case]]
+id = "MapDomRange"
+spec = "specs/regress/MapDomRange.tla"
+cfg = "MapDomRange"
+
+[[case]]
+id = "MapDomainEqClash"
+spec = "specs/regress/MapDomainEq.tla"
+cfg = "MapDomainEqClash"
+
+[[case]]
+id = "MapEmptyBag"
+spec = "specs/regress/MapEmptyBag.tla"
+cfg = "MapEmptyBag"
+
+[[case]]
+id = "MapExceptErr"
+spec = "specs/regress/MapExceptErr.tla"
+cfg = "MapExceptErr"
+
+[[case]]
+id = "MapExceptSetKey"
+spec = "specs/regress/MapExceptSetKey.tla"
+cfg = "MapExceptSetKey"
+
+[[case]]
+id = "MapIfSparse"
+spec = "specs/regress/MapIfSparse.tla"
+cfg = "MapIfSparse"
+
+[[case]]
+id = "MapLazyBad"
+spec = "specs/regress/MapLazy.tla"
+cfg = "MapLazyBad"
+
+[[case]]
+id = "MapLazyChecks"
+spec = "specs/regress/MapLazyChecks.tla"
+cfg = "MapLazyChecks"
+
+[[case]]
+id = "MapLazyOverflow"
+spec = "specs/regress/MapLazyOverflow.tla"
+cfg = "MapLazyOverflow"
+
+[[case]]
+id = "MapLazyRuntime"
+spec = "specs/regress/MapLazyRuntime.tla"
+cfg = "MapLazyRuntime"
+
+[[case]]
+id = "MapLazyWideBad"
+spec = "specs/regress/MapLazyWide.tla"
+cfg = "MapLazyWideBad"
+
+[[case]]
+id = "MapLazyWideHolds"
+spec = "specs/regress/MapLazyWide.tla"
+cfg = "MapLazyWideHolds"
+
+[[case]]
+id = "MapLiteralFirstHolds"
+spec = "specs/regress/MapLiteralFirst.tla"
+cfg = "MapLiteralFirstHolds"
+
+[[case]]
+id = "MapLiteralFirstLate"
+spec = "specs/regress/MapLiteralFirst.tla"
+cfg = "MapLiteralFirstLate"
+
+[[case]]
+id = "MapLiteralNestedHolds"
+spec = "specs/regress/MapLiteralNested.tla"
+cfg = "MapLiteralNestedHolds"
+
+[[case]]
+id = "MapLiteralNestedLate"
+spec = "specs/regress/MapLiteralNested.tla"
+cfg = "MapLiteralNestedLate"
+
+[[case]]
+id = "MapMember"
+spec = "specs/regress/MapMember.tla"
+cfg = "MapMember"
+
+[[case]]
+id = "MapNestedClashClash"
+spec = "specs/regress/MapNestedClash.tla"
+cfg = "MapNestedClashClash"
+
+[[case]]
+id = "MapPairSingle"
+spec = "specs/regress/MapPairSingle.tla"
+cfg = "MapPairSingle"
+
+[[case]]
+id = "MapQuantAll"
+spec = "specs/regress/MapQuant.tla"
+cfg = "MapQuantAll"
+
+[[case]]
+id = "MapQuantOrder"
+spec = "specs/regress/MapQuant.tla"
+cfg = "MapQuantOrder"
+
+[[case]]
+id = "MapQuantSome"
+spec = "specs/regress/MapQuant.tla"
+cfg = "MapQuantSome"
+
+[[case]]
+id = "MapSearchHolds"
+spec = "specs/regress/MapSearch.tla"
+cfg = "MapSearchHolds"
+
+[[case]]
+id = "MapSearchLiteralLate"
+spec = "specs/regress/MapSearch.tla"
+cfg = "MapSearchLiteralLate"
+
+[[case]]
+id = "MapSortIntervalInt"
+spec = "specs/regress/MapSortInterval.tla"
+cfg = "MapSortIntervalInt"
+
+[[case]]
+id = "MapSortIntervalModel"
+spec = "specs/regress/MapSortInterval.tla"
+cfg = "MapSortIntervalModel"
+
+[[case]]
+id = "MapSortShapesMixed"
+spec = "specs/regress/MapSortShapes.tla"
+cfg = "MapSortShapesMixed"
+
+[[case]]
+id = "MapSortShapesTuple"
+spec = "specs/regress/MapSortShapes.tla"
+cfg = "MapSortShapesTuple"
+
+[[case]]
+id = "MapStopExceptEmpty"
+spec = "specs/regress/MapStop.tla"
+cfg = "MapStopExceptEmpty"
+
+[[case]]
+id = "MapStopFieldOrder"
+spec = "specs/regress/MapStop.tla"
+cfg = "MapStopFieldOrder"
+
+[[case]]
+id = "MapStoreMixedBad"
+spec = "specs/regress/MapStoreMixed.tla"
+cfg = "MapStoreMixedBad"
+
+[[case]]
+id = "MapStoreMixedHolds"
+spec = "specs/regress/MapStoreMixed.tla"
+cfg = "MapStoreMixedHolds"
+
+[[case]]
+id = "MapTupleModelConst"
+spec = "specs/regress/MapTupleModel.tla"
+cfg = "MapTupleModelConst"
+
+[[case]]
+id = "MapTupleModelTuple"
+spec = "specs/regress/MapTupleModel.tla"
+cfg = "MapTupleModelTuple"
+
+[[case]]
+id = "MapTupleSourceInterval"
+spec = "specs/regress/MapTupleSource.tla"
+cfg = "MapTupleSourceInterval"
+
+[[case]]
+id = "MapTupleSourceSet"
+spec = "specs/regress/MapTupleSource.tla"
+cfg = "MapTupleSourceSet"
+
+[[case]]
+id = "MapTypedKeysOther"
+spec = "specs/regress/MapTypedKeys.tla"
+cfg = "MapTypedKeysOther"
+
+[[case]]
+id = "MapTypedKeysSame"
+spec = "specs/regress/MapTypedKeys.tla"
+cfg = "MapTypedKeysSame"
+
+[[case]]
+id = "MapVariantEq"
+spec = "specs/regress/MapVariantEq.tla"
+cfg = "MapVariantEq"
+
+[[case]]
+id = "MapZeroBit"
+spec = "specs/regress/MapZeroBit.tla"
+cfg = "MapZeroBit"
+
+[[case]]
+id = "MemberOrder"
+spec = "specs/regress/MemberOrder.tla"
+cfg = "MemberOrder"
+
+[[case]]
+id = "MemberOrderTrace"
+spec = "specs/regress/MemberOrder.tla"
+cfg = "MemberOrderTrace"
+
+[[case]]
+id = "MemberSuffix"
+spec = "specs/regress/MemberSuffix.tla"
+cfg = "MemberSuffix"
+
+[[case]]
+id = "MemberSuffixView"
+spec = "specs/regress/MemberSuffixView.tla"
+cfg = "MemberSuffixView"
+
+[[case]]
+id = "MemoChecks"
+spec = "specs/regress/MemoChecks.tla"
+cfg = "MemoChecks"
+
+[[case]]
+id = "MemoChecks2"
+spec = "specs/regress/MemoChecks.tla"
+cfg = "MemoChecks2"
+
+[[case]]
+id = "MemoEnabledInstance"
+spec = "specs/regress/MemoEnabledInstance.tla"
+cfg = "MemoEnabledInstance"
+
+[[case]]
+id = "MixedEnumBoolEq"
+spec = "specs/regress/MixedEnumBoolEq.tla"
+cfg = "MixedEnumBoolEq"
+
+[[case]]
+id = "MixedKindLeaf"
+spec = "specs/regress/MixedKindLeaf.tla"
+cfg = "MixedKindLeaf"
+
+[[case]]
+id = "MixedUniverseSet"
+spec = "specs/regress/MixedUniverseSet.tla"
+cfg = "MixedUniverseSet"
+
+[[case]]
+id = "NatDiff"
+spec = "specs/regress/NatDiff.tla"
+cfg = "NatDiff"
+
+[[case]]
+id = "NatSubsetKey"
+spec = "specs/regress/NatSubsetKey.tla"
+cfg = "NatSubsetKey"
+
+[[case]]
+id = "NatSubsetVariant"
+spec = "specs/regress/NatSubsetVariant.tla"
+cfg = "NatSubsetVariant"
+
+[[case]]
+id = "NegLiteral"
+spec = "specs/regress/NegLiteral.tla"
+cfg = "NegLiteral"
+
+[[case]]
+id = "NegLiteralExact"
+spec = "specs/regress/NegLiteral.tla"
+cfg = "NegLiteralExact"
+
+[[case]]
+id = "NestFwd"
+spec = "specs/regress/NestFwd.tla"
+cfg = "NestFwd"
+
+[[case]]
+id = "NestParam"
+spec = "specs/regress/NestParam.tla"
+cfg = "NestParam"
+
+[[case]]
+id = "NestedHandles"
+spec = "specs/regress/NestedHandles.tla"
+cfg = "NestedHandles"
+
+[[case]]
+id = "NestedPromotion"
+spec = "specs/regress/NestedPromotion.tla"
+cfg = "NestedPromotion"
+
+[[case]]
+id = "NonSetDomainRange"
+spec = "specs/regress/NonSetDomain.tla"
+cfg = "NonSetDomainRange"
+
+[[case]]
+id = "OneViewComponent"
+spec = "specs/regress/OneViewComponent.tla"
+cfg = "OneViewComponent"
+
+[[case]]
+id = "ParamAssumeFalse"
+spec = "specs/regress/ParamAssume.tla"
+cfg = "ParamAssumeFalse"
+
+[[case]]
+id = "ParamStateLiveBack"
+spec = "specs/regress/ParamStateLive.tla"
+cfg = "ParamStateLiveBack"
+
+[[case]]
+id = "ParamStateTrace"
+spec = "specs/regress/ParamStateInst.tla"
+cfg = "ParamStateTrace"
+
+[[case]]
+id = "PrimeOrderReached"
+spec = "specs/regress/PrimeOrder.tla"
+cfg = "PrimeOrderReached"
+
+[[case]]
+id = "PrimeOrderUnreached"
+spec = "specs/regress/PrimeOrder.tla"
+cfg = "PrimeOrderUnreached"
+
+[[case]]
+id = "PrimeUnguarded"
+spec = "specs/regress/PrimeUnguarded.tla"
+cfg = "PrimeUnguarded"
+
+[[case]]
+id = "PropConst"
+spec = "specs/regress/PropConst.tla"
+cfg = "PropConst"
+
+[[case]]
+id = "PropConstFalse"
+spec = "specs/regress/PropConstFalse.tla"
+cfg = "PropConstFalse"
+
+[[case]]
+id = "PropRuntimeNotBoolean"
+spec = "specs/regress/InvRuntimeNotBoolean.tla"
+cfg = "PropRuntimeNotBoolean"
+
+[[case]]
+id = "PrunedChecksAction"
+spec = "specs/regress/PrunedChecks.tla"
+cfg = "PrunedChecksAction"
+
+[[case]]
+id = "PrunedChecksBound"
+spec = "specs/regress/PrunedChecks.tla"
+cfg = "PrunedChecksBound"
+
+[[case]]
+id = "PrunedChecksOk"
+spec = "specs/regress/PrunedChecks.tla"
+cfg = "PrunedChecksOk"
+
+[[case]]
+id = "PrunedChecksProp"
+spec = "specs/regress/PrunedChecks.tla"
+cfg = "PrunedChecksProp"
+
+[[case]]
+id = "PrunedChecksResidual"
+spec = "specs/regress/PrunedChecks.tla"
+cfg = "PrunedChecksResidual"
+
+[[case]]
+id = "PrunedSeqGuardElem"
+spec = "specs/regress/PrunedSeqGuard.tla"
+cfg = "PrunedSeqGuardElem"
+
+[[case]]
+id = "PrunedSeqGuardFold"
+spec = "specs/regress/PrunedSeqGuard.tla"
+cfg = "PrunedSeqGuardFold"
+
+[[case]]
+id = "PrunedSeqGuardFork"
+spec = "specs/regress/PrunedSeqGuard.tla"
+cfg = "PrunedSeqGuardFork"
+
+[[case]]
+id = "PrunedStartInv"
+spec = "specs/regress/PrunedStart.tla"
+cfg = "PrunedStartInv"
+
+[[case]]
+id = "PrunedStartProp"
+spec = "specs/regress/PrunedStart.tla"
+cfg = "PrunedStartProp"
+
+[[case]]
+id = "QualNative"
+spec = "specs/regress/QualNative.tla"
+cfg = "QualNative"
+
+[[case]]
+id = "QualWrapper"
+spec = "specs/regress/QualWrapper.tla"
+cfg = "QualWrapper"
+
+[[case]]
+id = "QuantErr"
+spec = "specs/regress/QuantErr.tla"
+cfg = "QuantErr"
+
+[[case]]
+id = "RecAgeBound"
+spec = "specs/regress/RecAgeBound.tla"
+cfg = "RecAgeBound"
+
+[[case]]
+id = "RecFunLoop"
+spec = "specs/regress/RecFunLoop.tla"
+cfg = "RecFunLoop"
+
+[[case]]
+id = "RecGuardFork"
+spec = "specs/regress/RecGuardFork.tla"
+cfg = "RecGuardFork"
+
+[[case]]
+id = "RecLetAppendInit"
+spec = "specs/regress/RecLetAppendInit.tla"
+cfg = "RecLetAppendInit"
+
+[[case]]
+id = "RecLetShadow"
+spec = "specs/regress/RecLetShadow.tla"
+cfg = "RecLetShadow"
+
+[[case]]
+id = "RecShapeWiden"
+spec = "specs/regress/RecShapeWiden.tla"
+cfg = "RecShapeWiden"
+
+[[case]]
+id = "RecTailLoop"
+spec = "specs/regress/RecTailLoop.tla"
+cfg = "RecTailLoop"
+
+[[case]]
+id = "RecordFieldOrderEq"
+spec = "specs/regress/RecordFieldOrderEq.tla"
+cfg = "RecordFieldOrderEq"
+
+[[case]]
+id = "RecordFieldsBothError"
+spec = "specs/regress/RecordFieldsBothError.tla"
+cfg = "RecordFieldsBothError"
+
+[[case]]
+id = "RecordFieldsBothErrorNext"
+spec = "specs/regress/RecordFieldsBothErrorNext.tla"
+cfg = "RecordFieldsBothErrorNext"
+
+[[case]]
+id = "RecordFieldsNestedError"
+spec = "specs/regress/RecordFieldsNestedError.tla"
+cfg = "RecordFieldsNestedError"
+
+[[case]]
+id = "RecordInFunctionSubset"
+spec = "specs/regress/RecordInFunctionSubset.tla"
+cfg = "RecordInFunctionSubset"
+
+[[case]]
+id = "RecordKeyExcept"
+spec = "specs/regress/RecordKeyExcept.tla"
+cfg = "RecordKeyExcept"
+
+[[case]]
+id = "RecordKeyLater"
+spec = "specs/regress/RecordKeyLater.tla"
+cfg = "RecordKeyLater"
+
+[[case]]
+id = "RecordPackedSequenceKey"
+spec = "specs/regress/RecordPackedSequenceKey.tla"
+cfg = "RecordPackedSequenceKey"
+
+[[case]]
+id = "SameLevel"
+spec = "specs/regress/SameLevel.tla"
+cfg = "SameLevel"
+
+[[case]]
+id = "SanyFront"
+spec = "specs/regress/SanyFront.tla"
+cfg = "SanyFront"
+
+[[case]]
+id = "ScopedBoth"
+spec = "specs/regress/ScopedBoth.tla"
+cfg = "ScopedBoth"
+
+[[case]]
+id = "SearchOrderCaseFails"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderCaseFails"
+
+[[case]]
+id = "SearchOrderEmptyBound"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderEmptyBound"
+
+[[case]]
+id = "SearchOrderForallFails"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderForallFails"
+
+[[case]]
+id = "SearchOrderImpliesFails"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderImpliesFails"
+
+[[case]]
+id = "SearchOrderInitDup"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderInitDup"
+
+[[case]]
+id = "SearchOrderLiveFails"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderLiveFails"
+
+[[case]]
+id = "SearchOrderNextForall"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderNextForall"
+
+[[case]]
+id = "SearchOrderSetFails"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderSetFails"
+
+[[case]]
+id = "SearchOrderUnionFails"
+spec = "specs/regress/SearchOrder.tla"
+cfg = "SearchOrderUnionFails"
+
+[[case]]
+id = "SelArm"
+spec = "specs/regress/SelArm.tla"
+cfg = "SelArm"
+
+[[case]]
+id = "SelectSeqAbsent"
+spec = "specs/regress/SelectSeqAbsent.tla"
+cfg = "SelectSeqAbsent"
+
+[[case]]
+id = "SelectSeqRuntime"
+spec = "specs/regress/SelectSeqRuntime.tla"
+cfg = "SelectSeqRuntime"
+
+[[case]]
+id = "SelectSeqTuple"
+spec = "specs/regress/SelectSeqTuple.tla"
+cfg = "SelectSeqTuple"
+
+[[case]]
+id = "SelectorBadChain"
+spec = "specs/regress/SelectorBadChain.tla"
+cfg = "SelectorBadChain"
+
+[[case]]
+id = "SelectorChain"
+spec = "specs/regress/SelectorChain.tla"
+cfg = "SelectorChain"
+
+[[case]]
+id = "SelectorFn"
+spec = "specs/regress/SelectorFn.tla"
+cfg = "SelectorFn"
+
+[[case]]
+id = "SelectorLambda"
+spec = "specs/regress/SelectorLambda.tla"
+cfg = "SelectorLambda"
+
+[[case]]
+id = "Selectors"
+spec = "specs/regress/Selectors.tla"
+cfg = "Selectors"
+
+[[case]]
+id = "SelectorsViolated"
+spec = "specs/regress/SelectorsViolated.tla"
+cfg = "SelectorsViolated"
+
+[[case]]
+id = "SeqAbsentReplacement"
+spec = "specs/regress/SeqAbsentReplacement.tla"
+cfg = "SeqAbsentReplacement"
+
+[[case]]
+id = "SeqCapEnabled"
+spec = "specs/regress/SeqCapEnabled.tla"
+cfg = "SeqCapEnabled"
+
+[[case]]
+id = "SeqCons"
+spec = "specs/regress/SeqCons.tla"
+cfg = "SeqCons"
+
+[[case]]
+id = "SeqElemKindError"
+spec = "specs/regress/SeqElemKindError.tla"
+cfg = "SeqElemKindError"
+
+[[case]]
+id = "SeqFunctionModelKey"
+spec = "specs/regress/SeqFunctionModelKey.tla"
+cfg = "SeqFunctionModelKey"
+
+[[case]]
+id = "SeqInfer"
+spec = "specs/regress/SeqInfer.tla"
+cfg = "SeqInfer"
+
+[[case]]
+id = "SeqOfConstSet"
+spec = "specs/regress/SeqOfConstSet.tla"
+cfg = "SeqOfConstSet"
+
+[[case]]
+id = "SeqSelect"
+spec = "specs/regress/SeqSelect.tla"
+cfg = "SeqSelect"
+
+[[case]]
+id = "SeqSubset"
+spec = "specs/regress/SeqSubset.tla"
+cfg = "SeqSubset"
+
+[[case]]
+id = "SeqTailWord"
+spec = "specs/regress/SeqTailWord.tla"
+cfg = "SeqTailWord"
+
+[[case]]
+id = "SeqTupleInvDomain"
+spec = "specs/regress/SeqTupleInv.tla"
+cfg = "SeqTupleInvDomain"
+
+[[case]]
+id = "SeqTupleInvFirst"
+spec = "specs/regress/SeqTupleInv.tla"
+cfg = "SeqTupleInvFirst"
+
+[[case]]
+id = "SeqTupleInvLen"
+spec = "specs/regress/SeqTupleInv.tla"
+cfg = "SeqTupleInvLen"
+
+[[case]]
+id = "SetClashWide"
+spec = "specs/regress/SetClashWide.tla"
+cfg = "SetClashWide"
+
+[[case]]
+id = "SetElemKindError"
+spec = "specs/regress/SetElemKindError.tla"
+cfg = "SetElemKindError"
+
+[[case]]
+id = "SetEqModelsClash"
+spec = "specs/regress/SetEqModels.tla"
+cfg = "SetEqModelsClash"
+
+[[case]]
+id = "SetJoin"
+spec = "specs/regress/SetJoin.tla"
+cfg = "SetJoin"
+
+[[case]]
+id = "SetMapImages"
+spec = "specs/regress/SetMapImages.tla"
+cfg = "SetMapImages"
+
+[[case]]
+id = "SetMinusModel"
+spec = "specs/regress/SetMinusModel.tla"
+cfg = "SetMinusModel"
+
+[[case]]
+id = "SetOrderStop"
+spec = "specs/regress/SetOrderStop.tla"
+cfg = "SetOrderStop"
+
+[[case]]
+id = "SetRoom"
+spec = "specs/regress/SetRoom.tla"
+cfg = "SetRoom"
+
+[[case]]
+id = "SetRoomRounds"
+spec = "specs/regress/SetRoomRounds.tla"
+cfg = "SetRoomRounds"
+
+[[case]]
+id = "SetRuntimeLiteral"
+spec = "specs/regress/SetRuntimeLiteral.tla"
+cfg = "SetRuntimeLiteral"
+
+[[case]]
+id = "SetSortModel"
+spec = "specs/regress/SetSortModel.tla"
+cfg = "SetSortModel"
+
+[[case]]
+id = "SetTupleKindError"
+spec = "specs/regress/SetTupleKindError.tla"
+cfg = "SetTupleKindError"
+
+[[case]]
+id = "SetUnrelated"
+spec = "specs/regress/SetUnrelated.tla"
+cfg = "SetUnrelated"
+
+[[case]]
+id = "ShapeRecFields"
+spec = "specs/regress/ShapeRecFields.tla"
+cfg = "ShapeRecFields"
+
+[[case]]
+id = "ShapeTupAppend"
+spec = "specs/regress/ShapeTupAppend.tla"
+cfg = "ShapeTupAppend"
+
+[[case]]
+id = "ShapeTupBool"
+spec = "specs/regress/ShapeTupBool.tla"
+cfg = "ShapeTupBool"
+
+[[case]]
+id = "ShapeTupEmpty"
+spec = "specs/regress/ShapeTupEmpty.tla"
+cfg = "ShapeTupEmpty"
+
+[[case]]
+id = "ShapeTupLonger"
+spec = "specs/regress/ShapeTupLonger.tla"
+cfg = "ShapeTupLonger"
+
+[[case]]
+id = "ShapeTupShorter"
+spec = "specs/regress/ShapeTupShorter.tla"
+cfg = "ShapeTupShorter"
+
+[[case]]
+id = "SortSeqRuntime"
+spec = "specs/regress/SortSeqRuntime.tla"
+cfg = "SortSeqRuntime"
+
+[[case]]
+id = "SparseCap64"
+spec = "specs/regress/SparseCap64.tla"
+cfg = "SparseCap64"
+
+[[case]]
+id = "SparseComp"
+spec = "specs/regress/SparseComp.tla"
+cfg = "SparseComp"
+
+[[case]]
+id = "SparseCompTrace"
+spec = "specs/regress/SparseComp.tla"
+cfg = "SparseCompTrace"
+
+[[case]]
+id = "SparseConstraint"
+spec = "specs/regress/SparseConstraint.tla"
+cfg = "SparseConstraint"
+
+[[case]]
+id = "SparseDiffEmpty"
+spec = "specs/regress/SparseDiffEmpty.tla"
+cfg = "SparseDiffEmpty"
+
+[[case]]
+id = "SparseDiffKind"
+spec = "specs/regress/SparseDiffKind.tla"
+cfg = "SparseDiffKind"
+
+[[case]]
+id = "SparseEqClash"
+spec = "specs/regress/SparseEqClash.tla"
+cfg = "SparseEqClash"
+
+[[case]]
+id = "SparseGuardedCup"
+spec = "specs/regress/SparseGuardedCup.tla"
+cfg = "SparseGuardedCup"
+
+[[case]]
+id = "SparseHostile"
+spec = "specs/regress/SparseHostile.tla"
+cfg = "SparseHostile"
+
+[[case]]
+id = "SparseHugeBase"
+spec = "specs/regress/SparseHugeBase.tla"
+cfg = "SparseHugeBase"
+
+[[case]]
+id = "SparseInts"
+spec = "specs/regress/SparseInts.tla"
+cfg = "SparseInts"
+
+[[case]]
+id = "SparseJoinClash"
+spec = "specs/regress/SparseJoinClash.tla"
+cfg = "SparseJoinClash"
+
+[[case]]
+id = "SparseMem"
+spec = "specs/regress/SparseMem.tla"
+cfg = "SparseMem"
+
+[[case]]
+id = "SparseMemClass"
+spec = "specs/regress/SparseMemClass.tla"
+cfg = "SparseMemClass"
+
+[[case]]
+id = "SparseMemKind"
+spec = "specs/regress/SparseMemKind.tla"
+cfg = "SparseMemKind"
+
+[[case]]
+id = "SparseMemberOrder"
+spec = "specs/regress/SparseMemberOrder.tla"
+cfg = "SparseMemberOrder"
+
+[[case]]
+id = "SparseMemberOrderNoView"
+spec = "specs/regress/SparseMemberOrder.tla"
+cfg = "SparseMemberOrderNoView"
+
+[[case]]
+id = "SparseNatField"
+spec = "specs/regress/SparseNatField.tla"
+cfg = "SparseNatField"
+
+[[case]]
+id = "SparseNatFieldOverflow"
+spec = "specs/regress/SparseNatFieldOverflow.tla"
+cfg = "SparseNatFieldOverflow"
+
+[[case]]
+id = "SparseNested"
+spec = "specs/regress/SparseNested.tla"
+cfg = "SparseNested"
+
+[[case]]
+id = "SparseNestedTrace"
+spec = "specs/regress/SparseNested.tla"
+cfg = "SparseNestedTrace"
+
+[[case]]
+id = "SparseSet"
+spec = "specs/regress/SparseSet.tla"
+cfg = "SparseSet"
+
+[[case]]
+id = "SparseSetTrace"
+spec = "specs/regress/SparseSet.tla"
+cfg = "SparseSetTrace"
+
+[[case]]
+id = "SparseStoreWide"
+spec = "specs/regress/SparseStoreWide.tla"
+cfg = "SparseStoreWide"
+
+[[case]]
+id = "SparseSubsetAbsent"
+spec = "specs/regress/SparseSubsetAbsent.tla"
+cfg = "SparseSubsetAbsent"
+
+[[case]]
+id = "SparseSubsetKind"
+spec = "specs/regress/SparseSubsetKind.tla"
+cfg = "SparseSubsetKind"
+
+[[case]]
+id = "SparseUnion"
+spec = "specs/regress/SparseUnion.tla"
+cfg = "SparseUnion"
+
+[[case]]
+id = "SparseUnionNewBitset"
+spec = "specs/regress/SparseUnionNewBitset.tla"
+cfg = "SparseUnionNewBitset"
+
+[[case]]
+id = "SparseViewHold"
+spec = "specs/regress/SparseViewHold.tla"
+cfg = "SparseViewHold"
+
+[[case]]
+id = "SpecAction"
+spec = "specs/regress/SpecAction.tla"
+cfg = "SpecAction"
+
+[[case]]
+id = "SpecAlias"
+spec = "specs/regress/SpecAlias.tla"
+cfg = "SpecAlias"
+
+[[case]]
+id = "SpecCall"
+spec = "specs/regress/SpecCall.tla"
+cfg = "SpecCall"
+
+[[case]]
+id = "SpecCallDef"
+spec = "specs/regress/SpecCall.tla"
+cfg = "SpecCallDef"
+
+[[case]]
+id = "SpecCallState"
+spec = "specs/regress/SpecCall.tla"
+cfg = "SpecCallState"
+
+[[case]]
+id = "SpecLevelsAngle"
+spec = "specs/regress/SpecLevels.tla"
+cfg = "SpecLevelsAngle"
+
+[[case]]
+id = "SpecLevelsIgnore"
+spec = "specs/regress/SpecLevels.tla"
+cfg = "SpecLevelsIgnore"
+
+[[case]]
+id = "SpecPartsFalseConjunct"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsFalseConjunct"
+
+[[case]]
+id = "SpecPartsInitOnlyInv"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsInitOnlyInv"
+
+[[case]]
+id = "SpecPartsInitOnlyProp"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsInitOnlyProp"
+
+[[case]]
+id = "SpecPartsLetBoxed"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsLetBoxed"
+
+[[case]]
+id = "SpecPartsVarSpec"
+spec = "specs/regress/SpecParts.tla"
+cfg = "SpecPartsVarSpec"
+
+[[case]]
+id = "SpecWithoutInit"
+spec = "specs/regress/SpecWithoutInit.tla"
+cfg = "SpecWithoutInit"
+
+[[case]]
+id = "SpillAllPruned"
+spec = "specs/regress/SpillAllPruned.tla"
+cfg = "SpillAllPruned"
+
+[[case]]
+id = "SpillFullPruned"
+spec = "specs/regress/SpillFullPruned.tla"
+cfg = "SpillFullPruned"
+
+[[case]]
+id = "SplitPrime"
+spec = "specs/regress/SplitPrime.tla"
+cfg = "SplitPrime"
+
+[[case]]
+id = "StageMemo"
+spec = "specs/regress/StageMemo.tla"
+cfg = "StageMemo"
+
+[[case]]
+id = "StatelessInit"
+spec = "specs/regress/StatelessInit.tla"
+cfg = "StatelessInit"
+
+[[case]]
+id = "StatelessPropertyBox"
+spec = "specs/regress/StatelessProperty.tla"
+cfg = "StatelessPropertyBox"
+
+[[case]]
+id = "StatelessPropertyConst"
+spec = "specs/regress/StatelessProperty.tla"
+cfg = "StatelessPropertyConst"
+
+[[case]]
+id = "StatelessSpec"
+spec = "specs/regress/StatelessSpec.tla"
+cfg = "StatelessSpec"
+
+[[case]]
+id = "StatelessSpecDiv"
+spec = "specs/regress/StatelessSpecDiv.tla"
+cfg = "StatelessSpecDiv"
+
+[[case]]
+id = "StatelessSpecError"
+spec = "specs/regress/StatelessSpecError.tla"
+cfg = "StatelessSpecError"
+
+[[case]]
+id = "StatelessSpecErrorProp"
+spec = "specs/regress/StatelessSpecError.tla"
+cfg = "StatelessSpecErrorProp"
+
+[[case]]
+id = "StatelessSpecFalseProp"
+spec = "specs/regress/StatelessSpecValue.tla"
+cfg = "StatelessSpecFalseProp"
+
+[[case]]
+id = "StatelessSpecNumProp"
+spec = "specs/regress/StatelessSpecValue.tla"
+cfg = "StatelessSpecNumProp"
+
+[[case]]
+id = "StatelessSpecTrueProp"
+spec = "specs/regress/StatelessSpecValue.tla"
+cfg = "StatelessSpecTrueProp"
+
+[[case]]
+id = "StringSetOrderInit"
+spec = "specs/regress/StringSetOrder.tla"
+cfg = "StringSetOrderInit"
+
+[[case]]
+id = "StringSetOrderNext"
+spec = "specs/regress/StringSetOrder.tla"
+cfg = "StringSetOrderNext"
+
+[[case]]
+id = "StringTokenOrder"
+spec = "specs/regress/StringTokenOrder.tla"
+cfg = "StringTokenOrder"
+
+[[case]]
+id = "SubSeqConst"
+spec = "specs/regress/SubSeqConst.tla"
+cfg = "SubSeqConst"
+
+[[case]]
+id = "SubSeqFun"
+spec = "specs/regress/SubSeqFun.tla"
+cfg = "SubSeqFun"
+
+[[case]]
+id = "SubsetLazy"
+spec = "specs/regress/SubsetLazy.tla"
+cfg = "SubsetLazy"
+
+[[case]]
+id = "SubsetListedMember"
+spec = "specs/regress/SubsetListedMember.tla"
+cfg = "SubsetListedMember"
+
+[[case]]
+id = "SubsetNested"
+spec = "specs/regress/SubsetNested.tla"
+cfg = "SubsetNested"
+
+[[case]]
+id = "SubstBuiltin"
+spec = "specs/regress/SubstBuiltin.tla"
+cfg = "SubstBuiltin"
+
+[[case]]
+id = "SubstFalse"
+spec = "specs/regress/SubstFalse.tla"
+cfg = "SubstFalse"
+
+[[case]]
+id = "SubstFalseUnused"
+spec = "specs/regress/SubstFalseUnused.tla"
+cfg = "SubstFalseUnused"
+
+[[case]]
+id = "SymFactor3"
+spec = "specs/regress/SymFactor.tla"
+cfg = "SymFactor3"
+
+[[case]]
+id = "SymLiveFail"
+spec = "specs/regress/SymLive.tla"
+cfg = "SymLiveFail"
+
+[[case]]
+id = "SymLiveLive"
+spec = "specs/regress/SymLive.tla"
+cfg = "SymLiveLive"
+
+[[case]]
+id = "SymLiveSafety"
+spec = "specs/regress/SymLive.tla"
+cfg = "SymLiveSafety"
+
+[[case]]
+id = "SymMutexSFServed"
+spec = "specs/regress/SymMutex.tla"
+cfg = "SymMutexSFServed"
+
+[[case]]
+id = "SymMutexSFStarve"
+spec = "specs/regress/SymMutex.tla"
+cfg = "SymMutexSFStarve"
+
+[[case]]
+id = "SymMutexWFFreed"
+spec = "specs/regress/SymMutex.tla"
+cfg = "SymMutexWFFreed"
+
+[[case]]
+id = "SymMutexWFSome"
+spec = "specs/regress/SymMutex.tla"
+cfg = "SymMutexWFSome"
+
+[[case]]
+id = "SymMutexWFStarve"
+spec = "specs/regress/SymMutex.tla"
+cfg = "SymMutexWFStarve"
+
+[[case]]
+id = "TheoremTuple"
+spec = "specs/regress/TheoremTuple.tla"
+cfg = "TheoremTuple"
+
+[[case]]
+id = "TraceWideSeqAll"
+spec = "specs/regress/TraceWideSeq.tla"
+cfg = "TraceWideSeqAll"
+
+[[case]]
+id = "TupleToSeq"
+spec = "specs/regress/TupleToSeq.tla"
+cfg = "TupleToSeq"
+
+[[case]]
+id = "UnionOverflow"
+spec = "specs/regress/UnionOverflow.tla"
+cfg = "UnionOverflow"
+
+[[case]]
+id = "Unlift"
+spec = "specs/regress/Unlift.tla"
+cfg = "Unlift"
+
+[[case]]
+id = "UserLcp"
+spec = "specs/regress/UserLcp.tla"
+cfg = "UserLcp"
+
+[[case]]
+id = "VarCycleModelKey"
+spec = "specs/regress/VarCycleModelKey.tla"
+cfg = "VarCycleModelKey"
+
+[[case]]
+id = "VarFunctionSet"
+spec = "specs/regress/VarFunctionSet.tla"
+cfg = "VarFunctionSet"
+
+[[case]]
+id = "VarInternDomain"
+spec = "specs/regress/VarInternDomain.tla"
+cfg = "VarInternDomain"
+
+[[case]]
+id = "VarInternEq"
+spec = "specs/regress/VarInternEq.tla"
+cfg = "VarInternEq"
+
+[[case]]
+id = "VarMixedField"
+spec = "specs/regress/VarMixedField.tla"
+cfg = "VarMixedField"
+
+[[case]]
+id = "VarModelJoin"
+spec = "specs/regress/VarModelJoin.tla"
+cfg = "VarModelJoin"
+
+[[case]]
+id = "VarNullDomain"
+spec = "specs/regress/VarNullDomain.tla"
+cfg = "VarNullDomain"
+
+[[case]]
+id = "VarRecExceptKey"
+spec = "specs/regress/VarRecExceptKey.tla"
+cfg = "VarRecExceptKey"
+
+[[case]]
+id = "VarRecordDomainBad"
+spec = "specs/regress/VarRecordDomain.tla"
+cfg = "VarRecordDomainBad"
+
+[[case]]
+id = "VarTransferShape"
+spec = "specs/regress/VarTransferShape.tla"
+cfg = "VarTransferShape"
+
+[[case]]
+id = "VariantConstraintKey"
+spec = "specs/regress/VariantConstraintOrder.tla"
+cfg = "VariantConstraintKey"
+
+[[case]]
+id = "VariantConstraintLocal"
+spec = "specs/regress/VariantConstraintLocal.tla"
+cfg = "VariantConstraintLocal"
+
+[[case]]
+id = "VariantConstraintOrder"
+spec = "specs/regress/VariantConstraintOrder.tla"
+cfg = "VariantConstraintOrder"
+
+[[case]]
+id = "VariantConstraintParam"
+spec = "specs/regress/VariantConstraintOrder.tla"
+cfg = "VariantConstraintParam"
+
+[[case]]
+id = "VariantField"
+spec = "specs/regress/VariantField.tla"
+cfg = "VariantField"
+
+[[case]]
+id = "VariantFieldConstraint"
+spec = "specs/regress/VariantField.tla"
+cfg = "VariantFieldConstraint"
+
+[[case]]
+id = "VariantFieldExcept"
+spec = "specs/regress/VariantField.tla"
+cfg = "VariantFieldExcept"
+
+[[case]]
+id = "ViewAbiPlain"
+spec = "specs/regress/ViewAbi.tla"
+cfg = "ViewAbiPlain"
+
+[[case]]
+id = "ViewEdgeOrderFirst"
+spec = "specs/regress/ViewEdgeOrder.tla"
+cfg = "ViewEdgeOrderFirst"
+
+[[case]]
+id = "ViewEvalErrorInit"
+spec = "specs/regress/ViewEvalError.tla"
+cfg = "ViewEvalErrorInit"
+
+[[case]]
+id = "ViewEvalErrorInitInv"
+spec = "specs/regress/ViewEvalError.tla"
+cfg = "ViewEvalErrorInitInv"
+
+[[case]]
+id = "ViewForallOrderTrace"
+spec = "specs/regress/ViewForallOrder.tla"
+cfg = "ViewForallOrderTrace"
+
+[[case]]
+id = "ViewPrunedCycleAct"
+spec = "specs/regress/ViewPrunedCycle.tla"
+cfg = "ViewPrunedCycleAct"
+
+[[case]]
+id = "ViewPrunedSuccAct"
+spec = "specs/regress/ViewPrunedSucc.tla"
+cfg = "ViewPrunedSuccAct"
+
+[[case]]
+id = "ViewPrunedTrapAct"
+spec = "specs/regress/ViewPrunedTrap.tla"
+cfg = "ViewPrunedTrapAct"
+
+[[case]]
+id = "ViewTableauError"
+spec = "specs/regress/ViewTableau.tla"
+cfg = "ViewTableauError"
+
+[[case]]
+id = "ViewTableauReaches"
+spec = "specs/regress/ViewTableau.tla"
+cfg = "ViewTableauReaches"
+
+[[case]]
+id = "ViewTableauResponse"
+spec = "specs/regress/ViewTableau.tla"
+cfg = "ViewTableauResponse"
+
+[[case]]
+id = "WideEnum"
+spec = "specs/regress/WideEnum.tla"
+cfg = "WideEnum"
+
+[[case]]
+id = "WideHeld"
+spec = "specs/regress/WideHeld.tla"
+cfg = "WideHeld"
+
+[[case]]
+id = "WideSeq"
+spec = "specs/regress/WideSeq.tla"
+cfg = "WideSeq"
+
+[[case]]
+id = "WideSetRoom"
+spec = "specs/regress/WideSetRoom.tla"
+cfg = "WideSetRoom"
+
+[[case]]
+id = "WideThenDead"
+spec = "specs/regress/WideThenDead.tla"
+cfg = "WideThenDead"
+
+[[case]]
+id = "WideThenDeadInit"
+spec = "specs/regress/WideThenDead.tla"
+cfg = "WideThenDeadInit"
+
+[[case]]
+id = "WideThenDeadNext"
+spec = "specs/regress/WideThenDead.tla"
+cfg = "WideThenDeadNext"
+
+[[case]]
+id = "WitnessNestedErr"
+spec = "specs/regress/WitnessNested.tla"
+cfg = "WitnessNestedErr"
+
+[[case]]
+id = "WitnessNestedOk"
+spec = "specs/regress/WitnessNested.tla"
+cfg = "WitnessNestedOk"
+
+[[case]]
+id = "WitnessOrder"
+spec = "specs/regress/WitnessOrder.tla"
+cfg = "WitnessOrder"
+
+[[case]]
+id = "WitnessPowersetOrder"
+spec = "specs/regress/WitnessPowersetOrder.tla"
+cfg = "WitnessPowersetOrder"
+
+[[case]]
+id = "WitnessSuffixErr"
+spec = "specs/regress/WitnessSuffix.tla"
+cfg = "WitnessSuffixErr"
+
+[[case]]
+id = "WitnessSuffixOk"
+spec = "specs/regress/WitnessSuffix.tla"
+cfg = "WitnessSuffixOk"
+
+[[case]]
+id = "InitUniqueStringsTrace"
+spec = "specs/regress/ViewInitUniqueStrings.tla"
+cfg = "InitUniqueStringsTrace"
+
+[[case]]
+id = "StringOrderTrace"
+spec = "specs/regress/ViewStringOrder.tla"
+cfg = "StringOrderTrace"
+
+[[case]]
+id = "ViewBoundsTrace"
+spec = "specs/regress/ViewBoundsOrder.tla"
+cfg = "ViewBoundsTrace"
+
+[[case]]
+id = "ViewPowersetTrace"
+spec = "specs/regress/ViewPowersetOrder.tla"
+cfg = "ViewPowersetTrace"
+
+[[case]]
+id = "InternActionBadDomTup"
+spec = "tests/specs/InternActionBadDom.tla"
+cfg = "InternActionBadDomTup"
+
+[[case]]
+id = "SlidingPuzzles"
+spec = "corpus/examples/specifications/SlidingPuzzles/SlidingPuzzles.tla"
+cfg = "SlidingPuzzles"
+
+[[case]]
+id = "NoAutoWiden"
+spec = "results/kept-answers/specs/inline/BoundPastRoom.tla"
+cfg = "BoundPastRoom"
+flags = { no_auto_widen = true }
+
+[[case]]
+id = "ActFirst"
+spec = "tests/specs/ActFirst.tla"
+cfg = "ActFirst"
+
+[[case]]
+id = "ActionConstraintsInOrderJump"
+spec = "tests/specs/ActionConstraintsInOrder.tla"
+cfg = "ActionConstraintsInOrderJump"
+
+[[case]]
+id = "ActionConstraintsInOrderStep"
+spec = "tests/specs/ActionConstraintsInOrder.tla"
+cfg = "ActionConstraintsInOrderStep"
+
+[[case]]
+id = "ActionFail"
+spec = "tests/specs/ActionFail.tla"
+cfg = "ActionFail"
+
+[[case]]
+id = "AliasCfgEmptyVar"
+spec = "tests/specs/AliasCfg.tla"
+cfg = "AliasCfgEmptyVar"
+
+[[case]]
+id = "AliasCfgFromConstant"
+spec = "tests/specs/AliasCfg.tla"
+cfg = "AliasCfgFromConstant"
+
+[[case]]
+id = "AliasCfgToConstant"
+spec = "tests/specs/AliasCfg.tla"
+cfg = "AliasCfgToConstant"
+
+[[case]]
+id = "AliasCfgValued"
+spec = "tests/specs/AliasCfg.tla"
+cfg = "AliasCfgValued"
+
+[[case]]
+id = "AliasContinue"
+spec = "tests/specs/AliasContinue.tla"
+cfg = "AliasContinue"
+
+[[case]]
+id = "AliasLasso"
+spec = "tests/specs/AliasLasso.tla"
+cfg = "AliasLasso"
+
+[[case]]
+id = "AliasShapesAsserted"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesAsserted"
+
+[[case]]
+id = "AliasShapesCalled"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesCalled"
+
+[[case]]
+id = "AliasShapesCased"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesCased"
+
+[[case]]
+id = "AliasShapesCond"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesCond"
+
+[[case]]
+id = "AliasShapesEmptyFun"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesEmptyFun"
+
+[[case]]
+id = "AliasShapesEmptyTup"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesEmptyTup"
+
+[[case]]
+id = "AliasShapesEnabledAssert"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesEnabledAssert"
+
+[[case]]
+id = "AliasShapesEnabledErr"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesEnabledErr"
+
+[[case]]
+id = "AliasShapesFunOfRecs"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesFunOfRecs"
+
+[[case]]
+id = "AliasShapesGuardedFormat"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesGuardedFormat"
+
+[[case]]
+id = "AliasShapesHugeWidth"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesHugeWidth"
+
+[[case]]
+id = "AliasShapesLaterRefused"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesLaterRefused"
+
+[[case]]
+id = "AliasShapesLet"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesLet"
+
+[[case]]
+id = "AliasShapesMissing"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesMissing"
+
+[[case]]
+id = "AliasShapesNested"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesNested"
+
+[[case]]
+id = "AliasShapesNoArm"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesNoArm"
+
+[[case]]
+id = "AliasShapesOneLine"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesOneLine"
+
+[[case]]
+id = "AliasShapesPicked"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesPicked"
+
+[[case]]
+id = "AliasShapesRelative"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesRelative"
+
+[[case]]
+id = "AliasShapesSeqFun"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesSeqFun"
+
+[[case]]
+id = "AliasShapesSubst"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesSubst"
+
+[[case]]
+id = "AliasShapesZeroWidth"
+spec = "tests/specs/AliasShapes.tla"
+cfg = "AliasShapesZeroWidth"
+
+[[case]]
+id = "AliasTraceConstant"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceConstant"
+
+[[case]]
+id = "AliasTraceDerived"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceDerived"
+
+[[case]]
+id = "AliasTraceDistinct"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceDistinct"
+
+[[case]]
+id = "AliasTraceEnabled"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceEnabled"
+
+[[case]]
+id = "AliasTraceFailing"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceFailing"
+
+[[case]]
+id = "AliasTraceFormatted"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceFormatted"
+
+[[case]]
+id = "AliasTraceLen"
+spec = "tests/specs/AliasTraceLen.tla"
+cfg = "AliasTraceLen"
+
+[[case]]
+id = "AliasTraceNone"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceNone"
+
+[[case]]
+id = "AliasTraceNotRecord"
+spec = "tests/specs/AliasTrace.tla"
+cfg = "AliasTraceNotRecord"
+
+[[case]]
+id = "AppendCutFold"
+spec = "tests/specs/AppendCut.tla"
+cfg = "AppendCutFold"
+
+[[case]]
+id = "AppendCutFoldIf"
+spec = "tests/specs/AppendCut.tla"
+cfg = "AppendCutFoldIf"
+
+[[case]]
+id = "AppendCutFoldLet"
+spec = "tests/specs/AppendCut.tla"
+cfg = "AppendCutFoldLet"
+
+[[case]]
+id = "AppendCutFoldParam"
+spec = "tests/specs/AppendCut.tla"
+cfg = "AppendCutFoldParam"
+
+[[case]]
+id = "AppendCutPrune"
+spec = "tests/specs/AppendCut.tla"
+cfg = "AppendCutPrune"
+
+[[case]]
+id = "AppendCutReuse"
+spec = "tests/specs/AppendCut.tla"
+cfg = "AppendCutReuse"
+
+[[case]]
+id = "AssertAssume"
+spec = "tests/specs/AssertAssume.tla"
+cfg = "AssertAssume"
+
+[[case]]
+id = "AssumeUnevaluable"
+spec = "tests/specs/AssumeUnevaluable.tla"
+cfg = "AssumeUnevaluable"
+
+[[case]]
+id = "AutoDropsStep"
+spec = "tests/specs/AutoDropsStep.tla"
+cfg = "AutoDropsStep"
+
+[[case]]
+id = "CapRoomDropsBound"
+spec = "tests/specs/CapRoomDropsBound.tla"
+cfg = "CapRoomDropsBound"
+
+[[case]]
+id = "Wide17"
+spec = "tests/specs/CheckpointV021/Wide17.tla"
+cfg = "Wide17"
+
+[[case]]
+id = "CommunityCBOR"
+spec = "tests/specs/CommunityCBOR.tla"
+cfg = "CommunityCBOR"
+
+[[case]]
+id = "CommunityIOEdges"
+spec = "tests/specs/CommunityIOEdges.tla"
+cfg = "CommunityIOEdges"
+
+[[case]]
+id = "CommunityViz"
+spec = "tests/specs/CommunityViz.tla"
+cfg = "CommunityViz"
+
+[[case]]
+id = "CompactFull"
+spec = "tests/specs/CompactFull.tla"
+cfg = "CompactFull"
+
+[[case]]
+id = "CompactFullNoInv"
+spec = "tests/specs/CompactFull.tla"
+cfg = "CompactFullNoInv"
+
+[[case]]
+id = "ConcatToOther"
+spec = "tests/specs/ConcatToOther.tla"
+cfg = "ConcatToOther"
+
+[[case]]
+id = "ConformHidden"
+spec = "tests/specs/ConformHidden.tla"
+cfg = "ConformHidden"
+
+[[case]]
+id = "ConformInitError"
+spec = "tests/specs/ConformChecks.tla"
+cfg = "ConformInitError"
+
+[[case]]
+id = "ConformMerge"
+spec = "tests/specs/ConformChecks.tla"
+cfg = "ConformMerge"
+
+[[case]]
+id = "ConformTemporal"
+spec = "tests/specs/ConformChecks.tla"
+cfg = "ConformTemporal"
+
+[[case]]
+id = "ConstraintGuardOrder"
+spec = "tests/specs/ConstraintGuardOrder.tla"
+cfg = "ConstraintGuardOrder"
+
+[[case]]
+id = "ConstraintOrder"
+spec = "tests/specs/ConstraintOrder.tla"
+cfg = "ConstraintOrder"
+
+[[case]]
+id = "ConstraintOutOfRange"
+spec = "tests/specs/ConstraintOutOfRange.tla"
+cfg = "ConstraintOutOfRange"
+
+[[case]]
+id = "ConstraintsInOrder"
+spec = "tests/specs/ConstraintsInOrder.tla"
+cfg = "ConstraintsInOrder"
+
+[[case]]
+id = "ContinueAllEvalError"
+spec = "tests/specs/ContinueAllEvalError.tla"
+cfg = "ContinueAllEvalError"
+
+[[case]]
+id = "ContinueDeadlock"
+spec = "tests/specs/ContinueDeadlock.tla"
+cfg = "ContinueDeadlock"
+
+[[case]]
+id = "ContinueDeadlockOnly"
+spec = "tests/specs/ContinueDeadlock.tla"
+cfg = "ContinueDeadlockOnly"
+
+[[case]]
+id = "ContinueGrid"
+spec = "tests/specs/ContinueGrid.tla"
+cfg = "ContinueGrid"
+
+[[case]]
+id = "ContinueGridClean"
+spec = "tests/specs/ContinueGrid.tla"
+cfg = "ContinueGridClean"
+
+[[case]]
+id = "ContinueGridProperty"
+spec = "tests/specs/ContinueGrid.tla"
+cfg = "ContinueGridProperty"
+
+[[case]]
+id = "ContinuePruned"
+spec = "tests/specs/ContinuePruned.tla"
+cfg = "ContinuePruned"
+
+[[case]]
+id = "ContinueSpill"
+spec = "tests/specs/ContinueSpill.tla"
+cfg = "ContinueSpill"
+
+[[case]]
+id = "ContinueWide"
+spec = "tests/specs/ContinueWide.tla"
+cfg = "ContinueWide"
+
+[[case]]
+id = "Countdown"
+spec = "tests/specs/Countdown.tla"
+cfg = "Countdown"
+
+[[case]]
+id = "CountdownView"
+spec = "tests/specs/Countdown.tla"
+cfg = "CountdownView"
+
+[[case]]
+id = "CountdownViewLive"
+spec = "tests/specs/Countdown.tla"
+cfg = "CountdownViewLive"
+
+[[case]]
+id = "Coverage"
+spec = "tests/specs/Coverage.tla"
+cfg = "Coverage"
+
+[[case]]
+id = "CoverageDead"
+spec = "tests/specs/CoverageDead.tla"
+cfg = "CoverageDead"
+
+[[case]]
+id = "CutDiv"
+spec = "tests/specs/CutDiv.tla"
+cfg = "CutDiv"
+
+[[case]]
+id = "CutDivIndex"
+spec = "tests/specs/CutDivIndex.tla"
+cfg = "CutDivIndex"
+
+[[case]]
+id = "CutDynamicIndex"
+spec = "tests/specs/CutDynamicIndex.tla"
+cfg = "CutDynamicIndex"
+
+[[case]]
+id = "CutFirst"
+spec = "tests/specs/CutFirst.tla"
+cfg = "CutFirst"
+
+[[case]]
+id = "CutIndex"
+spec = "tests/specs/CutIndex.tla"
+cfg = "CutIndex"
+
+[[case]]
+id = "DeadlockOverflow"
+spec = "tests/specs/DeadlockOverflow.tla"
+cfg = "DeadlockOverflow"
+
+[[case]]
+id = "DenseSpill"
+spec = "tests/specs/DenseSpill.tla"
+cfg = "DenseSpill"
+
+[[case]]
+id = "AssertFirst"
+spec = "tests/specs/DfidFault/AssertFirst.tla"
+cfg = "AssertFirst"
+
+[[case]]
+id = "DeepCrash"
+spec = "tests/specs/DfidFault/DeepCrash.tla"
+cfg = "DeepCrash"
+
+[[case]]
+id = "NoAfter"
+spec = "tests/specs/DfidFault/NoAfter.tla"
+cfg = "NoAfter"
+
+[[case]]
+id = "PrunedBefore"
+spec = "tests/specs/DfidFault/PrunedBefore.tla"
+cfg = "PrunedBefore"
+
+[[case]]
+id = "TwoBefore"
+spec = "tests/specs/DfidFault/TwoBefore.tla"
+cfg = "TwoBefore"
+
+[[case]]
+id = "DivStep"
+spec = "tests/specs/DivStep.tla"
+cfg = "DivStep"
+
+[[case]]
+id = "DotLabels"
+spec = "tests/specs/DotLabels.tla"
+cfg = "DotLabels"
+
+[[case]]
+id = "DotLabelsSplit"
+spec = "tests/specs/DotLabelsSplit.tla"
+cfg = "DotLabelsSplit"
+
+[[case]]
+id = "DropAppendFull"
+spec = "tests/specs/DropAppendFull.tla"
+cfg = "DropAppendFull"
+
+[[case]]
+id = "EmptyLogs"
+spec = "tests/specs/EmptyLogs.tla"
+cfg = "EmptyLogs"
+
+[[case]]
+id = "EncodingOverflow"
+spec = "tests/specs/EncodingOverflow.tla"
+cfg = "EncodingOverflow"
+
+[[case]]
+id = "FailOrder"
+spec = "tests/specs/FailOrder.tla"
+cfg = "FailOrder"
+
+[[case]]
+id = "tests-FamilyCut"
+spec = "tests/specs/FamilyCut.tla"
+cfg = "FamilyCut"
+
+[[case]]
+id = "FanFill"
+spec = "tests/specs/FanFill.tla"
+cfg = "FanFill"
+
+[[case]]
+id = "FnSetAssumeFalse"
+spec = "tests/specs/FnSetAssumeFalse.tla"
+cfg = "FnSetAssumeFalse"
+
+[[case]]
+id = "FnSetAssumeNotFn"
+spec = "tests/specs/FnSetAssumeNotFn.tla"
+cfg = "FnSetAssumeNotFn"
+
+[[case]]
+id = "FullInitKept"
+spec = "tests/specs/FullInit.tla"
+cfg = "FullInitKept"
+
+[[case]]
+id = "FullSpan"
+spec = "tests/specs/FullSpan.tla"
+cfg = "FullSpan"
+
+[[case]]
+id = "GapLine"
+spec = "tests/specs/GapLine.tla"
+cfg = "GapLine"
+
+[[case]]
+id = "GpuReportBlocked"
+spec = "tests/specs/GpuReportBlocked.tla"
+cfg = "GpuReportBlocked"
+
+[[case]]
+id = "Grid"
+spec = "tests/specs/Grid.tla"
+cfg = "Grid"
+
+[[case]]
+id = "GuardCutDirect"
+spec = "tests/specs/GuardCut.tla"
+cfg = "GuardCutDirect"
+
+[[case]]
+id = "GuardCutMemo"
+spec = "tests/specs/GuardCut.tla"
+cfg = "GuardCutMemo"
+
+[[case]]
+id = "GuardCutUnread"
+spec = "tests/specs/GuardCut.tla"
+cfg = "GuardCutUnread"
+
+[[case]]
+id = "GuardedPacket"
+spec = "tests/specs/GuardedPacket.tla"
+cfg = "GuardedPacket"
+
+[[case]]
+id = "InitProp"
+spec = "tests/specs/InitProp.tla"
+cfg = "InitProp"
+
+[[case]]
+id = "InitRank"
+spec = "tests/specs/InitRank.tla"
+cfg = "InitRank"
+
+[[case]]
+id = "InitRankDead"
+spec = "tests/specs/InitRank.tla"
+cfg = "InitRankDead"
+
+[[case]]
+id = "IntShrinksSeq"
+spec = "tests/specs/IntShrinksSeq.tla"
+cfg = "IntShrinksSeq"
+
+[[case]]
+id = "InternActionEarlyInv"
+spec = "tests/specs/InternActionEarlyInv.tla"
+cfg = "InternActionEarlyInv"
+
+[[case]]
+id = "InternActionFork"
+spec = "tests/specs/InternActionFork.tla"
+cfg = "InternActionFork"
+
+[[case]]
+id = "InternActionRecKey"
+spec = "tests/specs/InternActionRecKey.tla"
+cfg = "InternActionRecKey"
+
+[[case]]
+id = "InternActionRecKeyGood"
+spec = "tests/specs/InternActionRecKey.tla"
+cfg = "InternActionRecKeyGood"
+
+[[case]]
+id = "tests-InvBoundInit"
+spec = "tests/specs/InvBoundInit.tla"
+cfg = "InvBoundInit"
+
+[[case]]
+id = "InvariantsInOrder"
+spec = "tests/specs/InvariantsInOrder.tla"
+cfg = "InvariantsInOrder"
+
+[[case]]
+id = "Jugs"
+spec = "tests/specs/Jugs.tla"
+cfg = "Jugs"
+
+[[case]]
+id = "JugsTypeOK"
+spec = "tests/specs/Jugs.tla"
+cfg = "JugsTypeOK"
+
+[[case]]
+id = "Ladder"
+spec = "tests/specs/Ladder.tla"
+cfg = "Ladder"
+
+[[case]]
+id = "LadderBad"
+spec = "tests/specs/Ladder.tla"
+cfg = "LadderBad"
+
+[[case]]
+id = "LadderStuck"
+spec = "tests/specs/Ladder.tla"
+cfg = "LadderStuck"
+
+[[case]]
+id = "LateFrontierInvariant"
+spec = "tests/specs/LateFrontierInvariant.tla"
+cfg = "LateFrontierInvariant"
+
+[[case]]
+id = "LaterKept"
+spec = "tests/specs/LaterKept.tla"
+cfg = "LaterKept"
+
+[[case]]
+id = "LevelEndSpill"
+spec = "tests/specs/LevelEndSpill.tla"
+cfg = "LevelEndSpill"
+
+[[case]]
+id = "LevelFailures"
+spec = "tests/specs/LevelFailures.tla"
+cfg = "LevelFailures"
+
+[[case]]
+id = "LevelFailuresDead"
+spec = "tests/specs/LevelFailures.tla"
+cfg = "LevelFailuresDead"
+
+[[case]]
+id = "LevelFailuresOrder"
+spec = "tests/specs/LevelFailures.tla"
+cfg = "LevelFailuresOrder"
+
+[[case]]
+id = "ListedSeqOps"
+spec = "tests/specs/ListedSeqOps.tla"
+cfg = "ListedSeqOps"
+
+[[case]]
+id = "ListedSubSeqAlwaysError"
+spec = "tests/specs/ListedSubSeqAlwaysError.tla"
+cfg = "ListedSubSeqAlwaysError"
+
+[[case]]
+id = "ListedSubSeqEdgeCases"
+spec = "tests/specs/ListedSubSeqEdgeCases.tla"
+cfg = "ListedSubSeqEdgeCases"
+
+[[case]]
+id = "ListedSubSeqError"
+spec = "tests/specs/ListedSubSeqError.tla"
+cfg = "ListedSubSeqError"
+
+[[case]]
+id = "LiveAssert"
+spec = "tests/specs/LiveAssert.tla"
+cfg = "LiveAssert"
+
+[[case]]
+id = "LiveAtomActionErr"
+spec = "tests/specs/LiveAtomErrors.tla"
+cfg = "LiveAtomActionErr"
+
+[[case]]
+id = "LiveAtomFairErr"
+spec = "tests/specs/LiveAtomErrors.tla"
+cfg = "LiveAtomFairErr"
+
+[[case]]
+id = "LiveAtomStateErr"
+spec = "tests/specs/LiveAtomErrors.tla"
+cfg = "LiveAtomStateErr"
+
+[[case]]
+id = "LiveAtomStepErr"
+spec = "tests/specs/LiveAtomErrors.tla"
+cfg = "LiveAtomStepErr"
+
+[[case]]
+id = "LiveDiv"
+spec = "tests/specs/LiveDiv.tla"
+cfg = "LiveDiv"
+
+[[case]]
+id = "LiveFrontier"
+spec = "tests/specs/LiveFrontier.tla"
+cfg = "LiveFrontier"
+
+[[case]]
+id = "LiveFrontierInit"
+spec = "tests/specs/LiveFrontier.tla"
+cfg = "LiveFrontierInit"
+
+[[case]]
+id = "LiveSlots"
+spec = "tests/specs/LiveSlots.tla"
+cfg = "LiveSlots"
+
+[[case]]
+id = "LiveStop"
+spec = "tests/specs/LiveStop.tla"
+cfg = "LiveStop"
+
+[[case]]
+id = "ManyChecks"
+spec = "tests/specs/ManyChecks.tla"
+cfg = "ManyChecks"
+
+[[case]]
+id = "ManyChecksFail"
+spec = "tests/specs/ManyChecks.tla"
+cfg = "ManyChecksFail"
+
+[[case]]
+id = "MiniLock"
+spec = "tests/specs/MiniLock.tla"
+cfg = "MiniLock"
+
+[[case]]
+id = "MiniLockWeak"
+spec = "tests/specs/MiniLock.tla"
+cfg = "MiniLockWeak"
+
+[[case]]
+id = "MissingAction"
+spec = "tests/specs/MissingAction.tla"
+cfg = "MissingAction"
+
+[[case]]
+id = "MultiLabel"
+spec = "tests/specs/MultiLabel.tla"
+cfg = "MultiLabel"
+
+[[case]]
+id = "MultiOverflow"
+spec = "tests/specs/MultiOverflow.tla"
+cfg = "MultiOverflow"
+
+[[case]]
+id = "MultiOverflowInv"
+spec = "tests/specs/MultiOverflow.tla"
+cfg = "MultiOverflowInv"
+
+[[case]]
+id = "OnlyPruned"
+spec = "tests/specs/OnlyPruned.tla"
+cfg = "OnlyPruned"
+
+[[case]]
+id = "OrbitConstraint"
+spec = "tests/specs/OrbitConstraint.tla"
+cfg = "OrbitConstraint"
+
+[[case]]
+id = "OverflowOrbit"
+spec = "tests/specs/OverflowOrbit.tla"
+cfg = "OverflowOrbit"
+
+[[case]]
+id = "OverflowRepeat"
+spec = "tests/specs/OverflowRepeat.tla"
+cfg = "OverflowRepeat"
+
+[[case]]
+id = "PacketFields"
+spec = "tests/specs/PacketFields.tla"
+cfg = "PacketFields"
+
+[[case]]
+id = "Prefix"
+spec = "tests/specs/Prefix.tla"
+cfg = "Prefix"
+
+[[case]]
+id = "PrunedAppendWide"
+spec = "tests/specs/PrunedAppendWide.tla"
+cfg = "PrunedAppendWide"
+
+[[case]]
+id = "PrunedSeqMaps"
+spec = "tests/specs/PrunedSeqMaps.tla"
+cfg = "PrunedSeqMaps"
+
+[[case]]
+id = "PrunedTruncated"
+spec = "tests/specs/PrunedTruncated.tla"
+cfg = "PrunedTruncated"
+
+[[case]]
+id = "PrunedTruncatedWide"
+spec = "tests/specs/PrunedTruncatedWide.tla"
+cfg = "PrunedTruncatedWide"
+
+[[case]]
+id = "QuantMaps"
+spec = "tests/specs/QuantMaps.tla"
+cfg = "QuantMaps"
+
+[[case]]
+id = "QuantPacked"
+spec = "tests/specs/QuantPacked.tla"
+cfg = "QuantPacked"
+
+[[case]]
+id = "QuantShapes"
+spec = "tests/specs/QuantShapes.tla"
+cfg = "QuantShapes"
+
+[[case]]
+id = "QuantSparse"
+spec = "tests/specs/QuantSparse.tla"
+cfg = "QuantSparse"
+
+[[case]]
+id = "RecoverLine"
+spec = "tests/specs/RecoverLine.tla"
+cfg = "RecoverLine"
+
+[[case]]
+id = "RegisterRoom"
+spec = "tests/specs/RegisterRoom.tla"
+cfg = "RegisterRoom"
+
+[[case]]
+id = "RepeatBad"
+spec = "tests/specs/RepeatBad.tla"
+cfg = "RepeatBad"
+
+[[case]]
+id = "SeqAppendTail"
+spec = "tests/specs/SeqAppendTail.tla"
+cfg = "SeqAppendTail"
+
+[[case]]
+id = "SeqConcatTail"
+spec = "tests/specs/SeqConcatTail.tla"
+cfg = "SeqConcatTail"
+
+[[case]]
+id = "SeqLimit"
+spec = "tests/specs/SeqLimit.tla"
+cfg = "SeqLimit"
+
+[[case]]
+id = "Shortcut"
+spec = "tests/specs/Shortcut.tla"
+cfg = "Shortcut"
+
+[[case]]
+id = "SimAllPruned"
+spec = "tests/specs/SimAllPruned.tla"
+cfg = "SimAllPruned"
+
+[[case]]
+id = "SimAllPrunedDead"
+spec = "tests/specs/SimAllPruned.tla"
+cfg = "SimAllPrunedDead"
+
+[[case]]
+id = "SparseBitsetTransientUnion"
+spec = "tests/specs/SparseBitsetTransientUnion.tla"
+cfg = "SparseBitsetTransientUnion"
+
+[[case]]
+id = "SparseConstraintJump"
+spec = "tests/specs/SparseConstraintJump.tla"
+cfg = "SparseConstraintJump"
+
+[[case]]
+id = "SparseConstraintJumpSmall"
+spec = "tests/specs/SparseConstraintJump.tla"
+cfg = "SparseConstraintJumpSmall"
+
+[[case]]
+id = "SparseStoreOutside"
+spec = "tests/specs/SparseStoreOverflow.tla"
+cfg = "SparseStoreOutside"
+
+[[case]]
+id = "SparseStoreOverflow"
+spec = "tests/specs/SparseStoreOverflow.tla"
+cfg = "SparseStoreOverflow"
+
+[[case]]
+id = "SpillTrace"
+spec = "tests/specs/SpillTrace.tla"
+cfg = "SpillTrace"
+
+[[case]]
+id = "StepSlots"
+spec = "tests/specs/StepSlots.tla"
+cfg = "StepSlots"
+
+[[case]]
+id = "StepSlotsFine"
+spec = "tests/specs/StepSlots.tla"
+cfg = "StepSlotsFine"
+
+[[case]]
+id = "StepSlotsInv"
+spec = "tests/specs/StepSlots.tla"
+cfg = "StepSlotsInv"
+
+[[case]]
+id = "SymAsymBad"
+spec = "tests/specs/SymAsymBad.tla"
+cfg = "SymAsymBad"
+
+[[case]]
+id = "SymFan"
+spec = "tests/specs/SymFan.tla"
+cfg = "SymFan"
+
+[[case]]
+id = "SymInitWide"
+spec = "tests/specs/SymInitWide.tla"
+cfg = "SymInitWide"
+
+[[case]]
+id = "SymOwner"
+spec = "tests/specs/SymOwner.tla"
+cfg = "SymOwner"
+
+[[case]]
+id = "SymOwnerOne"
+spec = "tests/specs/SymOwner.tla"
+cfg = "SymOwnerOne"
+
+[[case]]
+id = "SymOwnerStays"
+spec = "tests/specs/SymOwner.tla"
+cfg = "SymOwnerStays"
+
+[[case]]
+id = "SymWrap"
+spec = "tests/specs/SymWrap.tla"
+cfg = "SymWrap"
+
+[[case]]
+id = "SymWrapSpill"
+spec = "tests/specs/SymWrap.tla"
+cfg = "SymWrapSpill"
+
+[[case]]
+id = "TraceLogMatched"
+spec = "tests/specs/TraceLog.tla"
+cfg = "TraceLogMatched"
+
+[[case]]
+id = "TraceLogUnmatched"
+spec = "tests/specs/TraceLog.tla"
+cfg = "TraceLogUnmatched"
+
+[[case]]
+id = "TraceOption"
+spec = "tests/specs/TraceOption.tla"
+cfg = "TraceOption"
+
+[[case]]
+id = "UncheckedAssume"
+spec = "tests/specs/UncheckedAssume.tla"
+cfg = "UncheckedAssume"
+
+[[case]]
+id = "UnionGuardedBesideBitset"
+spec = "tests/specs/UnionGuardedBesideBitset.tla"
+cfg = "UnionGuardedBesideBitset"
+
+[[case]]
+id = "UnionLiteralBesideBitset"
+spec = "tests/specs/UnionLiteralBesideBitset.tla"
+cfg = "UnionLiteralBesideBitset"
+
+[[case]]
+id = "UnionRecordsBadField"
+spec = "tests/specs/UnionRecordsBadField.tla"
+cfg = "UnionRecordsBadField"
+
+[[case]]
+id = "UnionRecordsBesideBitset"
+spec = "tests/specs/UnionRecordsBesideBitset.tla"
+cfg = "UnionRecordsBesideBitset"
+
+[[case]]
+id = "VacuousKeep"
+spec = "tests/specs/VacuousKeep.tla"
+cfg = "VacuousKeep"
+
+[[case]]
+id = "ViewDeadlock0"
+spec = "tests/specs/ViewDeadlock.tla"
+cfg = "ViewDeadlock0"
+
+[[case]]
+id = "ViewDeadlock1"
+spec = "tests/specs/ViewDeadlock.tla"
+cfg = "ViewDeadlock1"
+
+[[case]]
+id = "ViewFrontierFail"
+spec = "tests/specs/ViewFrontierFail.tla"
+cfg = "ViewFrontierFail"
+
+[[case]]
+id = "ViewInitGrow"
+spec = "tests/specs/ViewInitGrow.tla"
+cfg = "ViewInitGrow"
+
+[[case]]
+id = "ViewInitRank"
+spec = "tests/specs/ViewInitRank.tla"
+cfg = "ViewInitRank"
+
+[[case]]
+id = "ViewShared"
+spec = "tests/specs/ViewShared.tla"
+cfg = "ViewShared"
+
+[[case]]
+id = "ViewSharedFrontier"
+spec = "tests/specs/ViewSharedFrontier.tla"
+cfg = "ViewSharedFrontier"
+
+[[case]]
+id = "WideInitInv"
+spec = "tests/specs/WideInitInv.tla"
+cfg = "WideInitInv"
+
+[[case]]
+id = "WideViol"
+spec = "tests/specs/WideViol.tla"
+cfg = "WideViol"
+
+[[case]]
+id = "WideViolTypeOK"
+spec = "tests/specs/WideViol.tla"
+cfg = "WideViolTypeOK"
+
+[[case]]
+id = "WidenAfterViolation"
+spec = "tests/specs/WidenAfterViolation.tla"
+cfg = "WidenAfterViolation"
+
+[[case]]
+id = "WidenBudget"
+spec = "tests/specs/WidenBudget.tla"
+cfg = "WidenBudget"
+
+[[case]]
+id = "WidenCount"
+spec = "tests/specs/WidenCount.tla"
+cfg = "WidenCount"
+
+[[case]]
+id = "WidenDfidAfter"
+spec = "tests/specs/WidenDfidAfter.tla"
+cfg = "WidenDfidAfter"
+
+[[case]]
+id = "WidenFirstInCfg"
+spec = "tests/specs/WidenFirstInCfg.tla"
+cfg = "WidenFirstInCfg"
+
+[[case]]
+id = "WidenPast"
+spec = "tests/specs/WidenPast.tla"
+cfg = "WidenPast"
+
+[[case]]
+id = "WidenSameLevel"
+spec = "tests/specs/WidenSameLevel.tla"
+cfg = "WidenSameLevel"
+
+[[case]]
+id = "WidenTooWide"
+spec = "tests/specs/WidenTooWide.tla"
+cfg = "WidenTooWide"
+
+[[case]]
+id = "WithheldCopy"
+spec = "tests/specs/WithheldCopy.tla"
+cfg = "WithheldCopy"
+
+[[case]]
+id = "WorkerFailures"
+spec = "tests/specs/WorkerFailures.tla"
+cfg = "WorkerFailures"
+
+[[case]]
+id = "BareSymbolic"
+spec = "tests/specs/instance/BareSymbolic.tla"
+cfg = "BareSymbolic"
+
+[[case]]
+id = "CopiedLocal"
+spec = "tests/specs/instance/CopiedLocal.tla"
+cfg = "CopiedLocal"
+
+[[case]]
+id = "CopiedSymbols"
+spec = "tests/specs/instance/CopiedSymbols.tla"
+cfg = "CopiedSymbols"
+
+[[case]]
+id = "GroupLocal"
+spec = "tests/specs/instance/GroupLocal.tla"
+cfg = "GroupLocal"
+
+[[case]]
+id = "LocalSymbolic"
+spec = "tests/specs/instance/LocalSymbolic.tla"
+cfg = "LocalSymbolic"
+
+[[case]]
+id = "NamedSymbolic"
+spec = "tests/specs/instance/NamedSymbolic.tla"
+cfg = "NamedSymbolic"
+
+[[case]]
+id = "NegScope"
+spec = "tests/specs/instance/NegScope.tla"
+cfg = "NegScope"
+
+[[case]]
+id = "NestFairInner"
+spec = "tests/specs/instance/NestFair.tla"
+cfg = "NestFairInner"
+
+[[case]]
+id = "NestFairOuter"
+spec = "tests/specs/instance/NestFair.tla"
+cfg = "NestFairOuter"
+
+[[case]]
+id = "NestLet"
+spec = "tests/specs/instance/NestLet.tla"
+cfg = "NestLet"
+
+[[case]]
+id = "StdCapture"
+spec = "tests/specs/instance/StdCapture.tla"
+cfg = "StdCapture"
+
+[[case]]
+id = "StdInstance"
+spec = "tests/specs/instance/StdInstance.tla"
+cfg = "StdInstance"
+
+[[case]]
+id = "StdInvariant"
+spec = "tests/specs/instance/StdInvariant.tla"
+cfg = "StdInvariant"
+
+[[case]]
+id = "StdOverride"
+spec = "tests/specs/instance/StdOverride.tla"
+cfg = "StdOverride"
+
+[[case]]
+id = "StdReplaced"
+spec = "tests/specs/instance/StdReplaced.tla"
+cfg = "StdReplaced"
+
+[[case]]
+id = "SubstSymbolic"
+spec = "tests/specs/instance/SubstSymbolic.tla"
+cfg = "SubstSymbolic"
+
+[[case]]
+id = "SymbolAction"
+spec = "tests/specs/instance/SymbolAction.tla"
+cfg = "SymbolAction"
+
+[[case]]
+id = "AnyPrints"
+spec = "tests/specs/review/AnyPrints.tla"
+cfg = "AnyPrints"
+
+[[case]]
+id = "CborDeep"
+spec = "tests/specs/review/CborDeep.tla"
+cfg = "CborDeep"
+
+[[case]]
+id = "CborSetOrdered"
+spec = "tests/specs/review/CborSetOrdered.tla"
+cfg = "CborSetOrdered"
+
+[[case]]
+id = "CborSetUnordered"
+spec = "tests/specs/review/CborSetUnordered.tla"
+cfg = "CborSetUnordered"
+
+[[case]]
+id = "ChiSquareZero"
+spec = "tests/specs/review/ChiSquareZero.tla"
+cfg = "ChiSquareZero"
+
+[[case]]
+id = "CounterExampleLiteral"
+spec = "tests/specs/review/CounterExampleLiteral.tla"
+cfg = "CounterExampleLiteral"
+
+[[case]]
+id = "ExecShapeBuilt"
+spec = "tests/specs/review/ExecShapeBuilt.tla"
+cfg = "ExecShapeBuilt"
+
+[[case]]
+id = "ExecShapeLiteral"
+spec = "tests/specs/review/ExecShapeLiteral.tla"
+cfg = "ExecShapeLiteral"
+
+[[case]]
+id = "JavaParity"
+spec = "tests/specs/review/JavaParity.tla"
+cfg = "JavaParity"
+
+[[case]]
+id = "SetToSeqInterned"
+spec = "tests/specs/review/SetToSeqInterned.tla"
+cfg = "SetToSeqInterned"
+
+[[case]]
+id = "SetToSeqMixed"
+spec = "tests/specs/review/SetToSeqMixed.tla"
+cfg = "SetToSeqMixed"
+
+[[case]]
+id = "SetToSeqSparse"
+spec = "tests/specs/review/SetToSeqSparse.tla"
+cfg = "SetToSeqSparse"
+
+[[case]]
+id = "StartupEffects"
+spec = "tests/specs/review/StartupEffects.tla"
+cfg = "StartupEffects"
+
+[[case]]
+id = "SvgComputedNames"
+spec = "tests/specs/review/SvgComputedNames.tla"
+cfg = "SvgComputedNames"
+
+[[case]]
+id = "TextErrors"
+spec = "tests/specs/review/TextErrors.tla"
+cfg = "TextErrors"
+
+[[case]]
+id = "TextLinks"
+spec = "tests/specs/review/TextLinks.tla"
+cfg = "TextLinks"
+
+[[case]]
+id = "AliasAfterWrite"
+spec = "tests/specs/tier0/AliasAfterWrite.tla"
+cfg = "AliasAfterWrite"
+
+[[case]]
+id = "Components"
+spec = "tests/specs/tier0/Components.tla"
+cfg = "Components"
+
+[[case]]
+id = "ConcatBig"
+spec = "tests/specs/tier0/ConcatBig.tla"
+cfg = "ConcatBig"
+
+[[case]]
+id = "Dyadic"
+spec = "tests/specs/tier0/Dyadic.tla"
+cfg = "Dyadic"
+
+[[case]]
+id = "EmptyDomain"
+spec = "tests/specs/tier0/EmptyDomain.tla"
+cfg = "EmptyDomain"
+
+[[case]]
+id = "EnvDomain"
+spec = "tests/specs/tier0/EnvDomain.tla"
+cfg = "EnvDomain"
+
+[[case]]
+id = "FallbackRead"
+spec = "tests/specs/tier0/FallbackRead.tla"
+cfg = "FallbackRead"
+
+[[case]]
+id = "FallbackWrite"
+spec = "tests/specs/tier0/FallbackWrite.tla"
+cfg = "FallbackWrite"
+
+[[case]]
+id = "FifoRead"
+spec = "tests/specs/tier0/FifoRead.tla"
+cfg = "FifoRead"
+
+[[case]]
+id = "GrowingDomains"
+spec = "tests/specs/tier0/GrowingDomains.tla"
+cfg = "GrowingDomains"
+
+[[case]]
+id = "IoWrites"
+spec = "tests/specs/tier0/IoWrites.tla"
+cfg = "IoWrites"
+
+[[case]]
+id = "Lambda"
+spec = "tests/specs/tier0/Lambda.tla"
+cfg = "Lambda"
+
+[[case]]
+id = "LazyFilter"
+spec = "tests/specs/tier0/LazyFilter.tla"
+cfg = "LazyFilter"
+
+[[case]]
+id = "Ledger"
+spec = "tests/specs/tier0/Ledger.tla"
+cfg = "Ledger"
+
+[[case]]
+id = "Messages"
+spec = "tests/specs/tier0/Messages.tla"
+cfg = "Messages"
+
+[[case]]
+id = "OneBig"
+spec = "tests/specs/tier0/OneBig.tla"
+cfg = "OneBig"
+
+[[case]]
+id = "PastWidest"
+spec = "tests/specs/tier0/PastWidest.tla"
+cfg = "PastWidest"
+
+[[case]]
+id = "PropertiesAction"
+spec = "tests/specs/tier0/Properties.tla"
+cfg = "PropertiesAction"
+
+[[case]]
+id = "PropertiesInitial"
+spec = "tests/specs/tier0/Properties.tla"
+cfg = "PropertiesInitial"
+
+[[case]]
+id = "Runaway"
+spec = "tests/specs/tier0/Runaway.tla"
+cfg = "Runaway"
+
+[[case]]
+id = "Scoped"
+spec = "tests/specs/tier0/Scoped/Scoped.tla"
+cfg = "Scoped"
+
+[[case]]
+id = "Unscoped"
+spec = "tests/specs/tier0/Scoped/Scoped.tla"
+cfg = "Unscoped"
+
+[[case]]
+id = "StandardReplace"
+spec = "tests/specs/tier0/StandardReplace.tla"
+cfg = "StandardReplace"
+
+[[case]]
+id = "StandardReplaceBags"
+spec = "tests/specs/tier0/StandardReplaceBags.tla"
+cfg = "StandardReplaceBags"
+
+[[case]]
+id = "StartupCached"
+spec = "tests/specs/tier0/StartupCached.tla"
+cfg = "StartupCached"
+
+[[case]]
+id = "StartupSubstituted"
+spec = "tests/specs/tier0/StartupSubstituted.tla"
+cfg = "StartupSubstituted"
+
+[[case]]
+id = "tier0-SymQueue"
+spec = "tests/specs/tier0/SymQueue.tla"
+cfg = "SymQueue"
+
+[[case]]
+id = "SymUnion"
+spec = "tests/specs/tier0/SymUnion.tla"
+cfg = "SymUnion"
+
+[[case]]
+id = "SymView"
+spec = "tests/specs/tier0/SymView.tla"
+cfg = "SymView"
+
+[[case]]
+id = "Unbounded"
+spec = "tests/specs/tier0/Unbounded.tla"
+cfg = "Unbounded"
+
+[[case]]
+id = "CounterDeadlock"
+spec = "tests/specs/tier0_liveness/Counter.tla"
+cfg = "CounterDeadlock"
+
+[[case]]
+id = "CounterFair"
+spec = "tests/specs/tier0_liveness/Counter.tla"
+cfg = "CounterFair"
+
+[[case]]
+id = "CounterUnfair"
+spec = "tests/specs/tier0_liveness/Counter.tla"
+cfg = "CounterUnfair"
+
+[[case]]
+id = "CycleInvariant"
+spec = "tests/specs/tier0_liveness/Cycle.tla"
+cfg = "CycleInvariant"
+
+[[case]]
+id = "CycleLeadsFair"
+spec = "tests/specs/tier0_liveness/Cycle.tla"
+cfg = "CycleLeadsFair"
+
+[[case]]
+id = "CycleLeadsUnfair"
+spec = "tests/specs/tier0_liveness/Cycle.tla"
+cfg = "CycleLeadsUnfair"
+
+[[case]]
+id = "CycleOften"
+spec = "tests/specs/tier0_liveness/Cycle.tla"
+cfg = "CycleOften"
+
+[[case]]
+id = "CycleSettles"
+spec = "tests/specs/tier0_liveness/Cycle.tla"
+cfg = "CycleSettles"
+
+[[case]]
+id = "EnabledBoxHolds"
+spec = "tests/specs/tier0_liveness/EnabledBox.tla"
+cfg = "EnabledBoxHolds"
+
+[[case]]
+id = "EnabledBoxViolated"
+spec = "tests/specs/tier0_liveness/EnabledBox.tla"
+cfg = "EnabledBoxViolated"
+
+[[case]]
+id = "GrowFive"
+spec = "tests/specs/tier0_liveness/Grow.tla"
+cfg = "GrowFive"
+
+[[case]]
+id = "GrowUnfair"
+spec = "tests/specs/tier0_liveness/Grow.tla"
+cfg = "GrowUnfair"
+
+[[case]]
+id = "PartialFair"
+spec = "tests/specs/tier0_liveness/Partial.tla"
+cfg = "PartialFair"
+
+[[case]]
+id = "PartialSubscript"
+spec = "tests/specs/tier0_liveness/Partial.tla"
+cfg = "PartialSubscript"
+
+[[case]]
+id = "SymLive"
+spec = "tests/specs/tier0_liveness/SymLive.tla"
+cfg = "SymLive"
+
+[[case]]
+id = "SymLiveOrbits"
+spec = "tests/specs/tier0_liveness/SymLive.tla"
+cfg = "SymLiveOrbits"
+
+[[case]]
+id = "ToggleStrong"
+spec = "tests/specs/tier0_liveness/Toggle.tla"
+cfg = "ToggleStrong"
+
+[[case]]
+id = "ToggleWeak"
+spec = "tests/specs/tier0_liveness/Toggle.tla"
+cfg = "ToggleWeak"
+
+[[case]]
+id = "WideTableau"
+spec = "tests/specs/tier0_liveness/WideTableau.tla"
+cfg = "WideTableau"
+
+[[case]]
+id = "ActionConstraintFault"
+spec = "tests/specs/tlc/ConstraintFault.tla"
+cfg = "ActionConstraintFault"
+
+[[case]]
+id = "ActionConstraintIntOverflow"
+spec = "tests/specs/tlc/ConstraintIntOverflow.tla"
+cfg = "ActionConstraintIntOverflow"
+
+[[case]]
+id = "ActionConstraintIntSafe"
+spec = "tests/specs/tlc/ConstraintIntSafe.tla"
+cfg = "ActionConstraintIntSafe"
+
+[[case]]
+id = "ActionFirst"
+spec = "tests/specs/tlc/ActionFirst.tla"
+cfg = "ActionFirst"
+
+[[case]]
+id = "AliasFailView"
+spec = "tests/specs/tlc/AliasFailView.tla"
+cfg = "AliasFailView"
+
+[[case]]
+id = "AliasFallback"
+spec = "tests/specs/tlc/AliasFallback.tla"
+cfg = "AliasFallback"
+
+[[case]]
+id = "AliasSnapshot"
+spec = "tests/specs/tlc/AliasSnapshot.tla"
+cfg = "AliasSnapshot"
+
+[[case]]
+id = "AllPruned"
+spec = "tests/specs/tlc/AllPruned.tla"
+cfg = "AllPruned"
+
+[[case]]
+id = "ArgUnused"
+spec = "tests/specs/tlc/ArgUnused.tla"
+cfg = "ArgUnused"
+
+[[case]]
+id = "tlc-AssertAssume"
+spec = "tests/specs/tlc/AssertAssume.tla"
+cfg = "AssertAssume"
+
+[[case]]
+id = "AssertErrorArg"
+spec = "tests/specs/tlc/AssertErrorArg.tla"
+cfg = "AssertErrorArg"
+
+[[case]]
+id = "AssumeNotBoolean"
+spec = "tests/specs/tlc/AssumeNotBoolean.tla"
+cfg = "AssumeNotBoolean"
+
+[[case]]
+id = "BadView"
+spec = "tests/specs/tlc/BadView.tla"
+cfg = "BadView"
+
+[[case]]
+id = "BeforeInitInv"
+spec = "tests/specs/tlc/BeforeInitInv.tla"
+cfg = "BeforeInitInv"
+
+[[case]]
+id = "BeforeInitView"
+spec = "tests/specs/tlc/BeforeInitView.tla"
+cfg = "BeforeInitView"
+
+[[case]]
+id = "BeforeNext"
+spec = "tests/specs/tlc/BeforeNext.tla"
+cfg = "BeforeNext"
+
+[[case]]
+id = "BeforeProperty"
+spec = "tests/specs/tlc/BeforeProperty.tla"
+cfg = "BeforeProperty"
+
+[[case]]
+id = "CfgSymbols"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbols"
+
+[[case]]
+id = "CfgSymbolsKept"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsKept"
+
+[[case]]
+id = "CfgSymbolsRhs"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsRhs"
+
+[[case]]
+id = "CfgSymbolsScoped"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsScoped"
+
+[[case]]
+id = "CfgSymbolsScopedArity"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsScopedArity"
+
+[[case]]
+id = "CfgSymbolsStandardRhs"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsStandardRhs"
+
+[[case]]
+id = "CfgSymbolsSynonym"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsSynonym"
+
+[[case]]
+id = "CfgSymbolsUndefined"
+spec = "tests/specs/tlc/CfgSymbols.tla"
+cfg = "CfgSymbolsUndefined"
+
+[[case]]
+id = "CfgValues"
+spec = "tests/specs/tlc/CfgValues.tla"
+cfg = "CfgValues"
+
+[[case]]
+id = "CompetingFaults"
+spec = "tests/specs/tlc/CompetingFaults.tla"
+cfg = "CompetingFaults"
+
+[[case]]
+id = "ConstraintAssertState"
+spec = "tests/specs/tlc/ConstraintAssert.tla"
+cfg = "ConstraintAssertState"
+
+[[case]]
+id = "ConstraintAssertStep"
+spec = "tests/specs/tlc/ConstraintAssert.tla"
+cfg = "ConstraintAssertStep"
+
+[[case]]
+id = "ConstraintFault"
+spec = "tests/specs/tlc/ConstraintFault.tla"
+cfg = "ConstraintFault"
+
+[[case]]
+id = "ConstraintIntOverflow"
+spec = "tests/specs/tlc/ConstraintIntOverflow.tla"
+cfg = "ConstraintIntOverflow"
+
+[[case]]
+id = "ConstraintIntSafe"
+spec = "tests/specs/tlc/ConstraintIntSafe.tla"
+cfg = "ConstraintIntSafe"
+
+[[case]]
+id = "ContinueKinds"
+spec = "tests/specs/tlc/ContinueKinds.tla"
+cfg = "ContinueKinds"
+
+[[case]]
+id = "ContinuePost"
+spec = "tests/specs/tlc/ContinuePost.tla"
+cfg = "ContinuePost"
+
+[[case]]
+id = "Counter"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "Counter"
+
+[[case]]
+id = "CounterActionProperty"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterActionProperty"
+
+[[case]]
+id = "CounterAssume"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterAssume"
+
+[[case]]
+id = "CounterBoxBoxProperty"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterBoxBoxProperty"
+
+[[case]]
+id = "CounterBoxName"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterBoxName"
+
+[[case]]
+id = "CounterBoxProperty"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterBoxProperty"
+
+[[case]]
+id = "CounterBoxReplaced"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterBoxReplaced"
+
+[[case]]
+id = "tlc-CounterDeadlock"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterDeadlock"
+
+[[case]]
+id = "CounterInitProperty"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterInitProperty"
+
+[[case]]
+id = "CounterInvariant"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterInvariant"
+
+[[case]]
+id = "CounterInvariantError"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterInvariantError"
+
+[[case]]
+id = "CounterLiveness"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterLiveness"
+
+[[case]]
+id = "CounterMalformed"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterMalformed"
+
+[[case]]
+id = "CounterNextError"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterNextError"
+
+[[case]]
+id = "CounterNoValue"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterNoValue"
+
+[[case]]
+id = "CounterReplaceTypo"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterReplaceTypo"
+
+[[case]]
+id = "CounterReplaceVar"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterReplaceVar"
+
+[[case]]
+id = "CounterSpecInit"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterSpecInit"
+
+[[case]]
+id = "CounterSpecInitAssume"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterSpecInitAssume"
+
+[[case]]
+id = "CounterUndefined"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterUndefined"
+
+[[case]]
+id = "CounterUndefinedAssume"
+spec = "tests/specs/tlc/Counter.tla"
+cfg = "CounterUndefinedAssume"
+
+[[case]]
+id = "CoverageModules"
+spec = "tests/specs/tlc/CoverageModules.tla"
+cfg = "CoverageModules"
+
+[[case]]
+id = "CoverageOuter"
+spec = "tests/specs/tlc/CoverageOuter.tla"
+cfg = "CoverageOuter"
+
+[[case]]
+id = "CutOrder"
+spec = "tests/specs/tlc/CutOrder.tla"
+cfg = "CutOrder"
+
+[[case]]
+id = "DeadOnly"
+spec = "tests/specs/tlc/DeadOnly.tla"
+cfg = "DeadOnly"
+
+[[case]]
+id = "DeadPruned"
+spec = "tests/specs/tlc/DeadPruned.tla"
+cfg = "DeadPruned"
+
+[[case]]
+id = "DeadlockStop"
+spec = "tests/specs/tlc/DeadlockStop.tla"
+cfg = "DeadlockStop"
+
+[[case]]
+id = "DumpRead"
+spec = "tests/specs/tlc/DumpRead.tla"
+cfg = "DumpRead"
+
+[[case]]
+id = "DumpStops"
+spec = "tests/specs/tlc/DumpStops.tla"
+cfg = "DumpStops"
+
+[[case]]
+id = "Dumps"
+spec = "tests/specs/tlc/Dumps.tla"
+cfg = "Dumps"
+
+[[case]]
+id = "DumpsInvariant"
+spec = "tests/specs/tlc/Dumps.tla"
+cfg = "DumpsInvariant"
+
+[[case]]
+id = "DumpsLiveness"
+spec = "tests/specs/tlc/Dumps.tla"
+cfg = "DumpsLiveness"
+
+[[case]]
+id = "DumpsSpec"
+spec = "tests/specs/tlc/Dumps.tla"
+cfg = "DumpsSpec"
+
+[[case]]
+id = "EarlyInit"
+spec = "tests/specs/tlc/EarlyInit.tla"
+cfg = "EarlyInit"
+
+[[case]]
+id = "EmptyFactors"
+spec = "tests/specs/tlc/EmptyFactors.tla"
+cfg = "EmptyFactors"
+
+[[case]]
+id = "ErrorsActionAssert"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsActionAssert"
+
+[[case]]
+id = "ErrorsActionDiv"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsActionDiv"
+
+[[case]]
+id = "ErrorsContinue"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsContinue"
+
+[[case]]
+id = "ErrorsContinueAssert"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsContinueAssert"
+
+[[case]]
+id = "ErrorsContinueDeadlock"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsContinueDeadlock"
+
+[[case]]
+id = "ErrorsInitAssert"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsInitAssert"
+
+[[case]]
+id = "ErrorsInitDiv"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsInitDiv"
+
+[[case]]
+id = "ErrorsNextAssert"
+spec = "tests/specs/tlc/Errors.tla"
+cfg = "ErrorsNextAssert"
+
+[[case]]
+id = "FaultBetween"
+spec = "tests/specs/tlc/FaultBetween.tla"
+cfg = "FaultBetween"
+
+[[case]]
+id = "Fingerprint"
+spec = "tests/specs/tlc/Fingerprint.tla"
+cfg = "Fingerprint"
+
+[[case]]
+id = "FingerprintShow"
+spec = "tests/specs/tlc/Fingerprint.tla"
+cfg = "FingerprintShow"
+
+[[case]]
+id = "FpDefault"
+spec = "tests/specs/tlc/FpDefault.tla"
+cfg = "FpDefault"
+
+[[case]]
+id = "FpMode"
+spec = "tests/specs/tlc/FpMode.tla"
+cfg = "FpMode"
+
+[[case]]
+id = "tlc-Grid"
+spec = "tests/specs/tlc/Grid.tla"
+cfg = "Grid"
+
+[[case]]
+id = "HiddenWitness"
+spec = "tests/specs/tlc/HiddenWitness.tla"
+cfg = "HiddenWitness"
+
+[[case]]
+id = "IniFalsePass"
+spec = "tests/specs/tlc/IniFalsePass.tla"
+cfg = "IniFalsePass"
+
+[[case]]
+id = "IniNested"
+spec = "tests/specs/tlc/IniNested.tla"
+cfg = "IniNested"
+
+[[case]]
+id = "InitBadBox"
+spec = "tests/specs/tlc/InitBad.tla"
+cfg = "InitBadBox"
+
+[[case]]
+id = "InitBadInv"
+spec = "tests/specs/tlc/InitBad.tla"
+cfg = "InitBadInv"
+
+[[case]]
+id = "InitBadOrder"
+spec = "tests/specs/tlc/InitBad.tla"
+cfg = "InitBadOrder"
+
+[[case]]
+id = "InitBadOrderSwapped"
+spec = "tests/specs/tlc/InitBad.tla"
+cfg = "InitBadOrderSwapped"
+
+[[case]]
+id = "InitBadProp"
+spec = "tests/specs/tlc/InitBad.tla"
+cfg = "InitBadProp"
+
+[[case]]
+id = "InitErrOrder"
+spec = "tests/specs/tlc/InitErrOrder.tla"
+cfg = "InitErrOrder"
+
+[[case]]
+id = "InitFaultOrder"
+spec = "tests/specs/tlc/InitFaultOrder.tla"
+cfg = "InitFaultOrder"
+
+[[case]]
+id = "InitFaultPasses"
+spec = "tests/specs/tlc/InitFaultPasses.tla"
+cfg = "InitFaultPasses"
+
+[[case]]
+id = "InitFirst"
+spec = "tests/specs/tlc/InitFirst.tla"
+cfg = "InitFirst"
+
+[[case]]
+id = "InitOrdering"
+spec = "tests/specs/tlc/InitOrdering.tla"
+cfg = "InitOrdering"
+
+[[case]]
+id = "InitPropertyFault"
+spec = "tests/specs/tlc/InitPropertyFault.tla"
+cfg = "InitPropertyFault"
+
+[[case]]
+id = "InitPruned"
+spec = "tests/specs/tlc/InitPruned.tla"
+cfg = "InitPruned"
+
+[[case]]
+id = "InitTemporalFault"
+spec = "tests/specs/tlc/InitTemporalFault.tla"
+cfg = "InitTemporalFault"
+
+[[case]]
+id = "InstallPossible"
+spec = "tests/specs/tlc/InstallPossible.tla"
+cfg = "InstallPossible"
+
+[[case]]
+id = "InternAssert"
+spec = "tests/specs/tlc/InternAssert.tla"
+cfg = "InternAssert"
+
+[[case]]
+id = "IntervalClash"
+spec = "tests/specs/tlc/IntervalClash.tla"
+cfg = "IntervalClash"
+
+[[case]]
+id = "InvBeforeDeadlock"
+spec = "tests/specs/tlc/InvBeforeDeadlock.tla"
+cfg = "InvBeforeDeadlock"
+
+[[case]]
+id = "InvOrder"
+spec = "tests/specs/tlc/InvOrder.tla"
+cfg = "InvOrder"
+
+[[case]]
+id = "InvalidInvariant"
+spec = "tests/specs/tlc/InvalidInvariant.tla"
+cfg = "InvalidInvariant"
+
+[[case]]
+id = "InvalidInvariantTemporal"
+spec = "tests/specs/tlc/InvalidInvariant.tla"
+cfg = "InvalidInvariantTemporal"
+
+[[case]]
+id = "InvariantValue"
+spec = "tests/specs/tlc/InvariantValue.tla"
+cfg = "InvariantValue"
+
+[[case]]
+id = "InvariantValueArity"
+spec = "tests/specs/tlc/InvariantValue.tla"
+cfg = "InvariantValueArity"
+
+[[case]]
+id = "InvariantValueFalse"
+spec = "tests/specs/tlc/InvariantValue.tla"
+cfg = "InvariantValueFalse"
+
+[[case]]
+id = "LaterAction"
+spec = "tests/specs/tlc/LaterAction.tla"
+cfg = "LaterAction"
+
+[[case]]
+id = "LaterFalse"
+spec = "tests/specs/tlc/LaterFalse.tla"
+cfg = "LaterFalse"
+
+[[case]]
+id = "LaterFatal"
+spec = "tests/specs/tlc/LaterFatal.tla"
+cfg = "LaterFatal"
+
+[[case]]
+id = "LazyCapMem"
+spec = "tests/specs/tlc/LazyCapMem.tla"
+cfg = "LazyCapMem"
+
+[[case]]
+id = "LazyCapProdMemErr"
+spec = "tests/specs/tlc/LazyCapProdMemErr.tla"
+cfg = "LazyCapProdMemErr"
+
+[[case]]
+id = "LazyDiffMem"
+spec = "tests/specs/tlc/LazyDiffMem.tla"
+cfg = "LazyDiffMem"
+
+[[case]]
+id = "LazyDiffProdMemErr"
+spec = "tests/specs/tlc/LazyDiffProdMemErr.tla"
+cfg = "LazyDiffProdMemErr"
+
+[[case]]
+id = "LazyFiltFunMemErr"
+spec = "tests/specs/tlc/LazyFiltFunMemErr.tla"
+cfg = "LazyFiltFunMemErr"
+
+[[case]]
+id = "LazyFiltProdInitErr"
+spec = "tests/specs/tlc/LazyFiltProdInitErr.tla"
+cfg = "LazyFiltProdInitErr"
+
+[[case]]
+id = "LazyFiltProdMemErr"
+spec = "tests/specs/tlc/LazyFiltProdMemErr.tla"
+cfg = "LazyFiltProdMemErr"
+
+[[case]]
+id = "LazyFiltRecMemErr"
+spec = "tests/specs/tlc/LazyFiltRecMemErr.tla"
+cfg = "LazyFiltRecMemErr"
+
+[[case]]
+id = "LazyFiltSubsetMemErr"
+spec = "tests/specs/tlc/LazyFiltSubsetMemErr.tla"
+cfg = "LazyFiltSubsetMemErr"
+
+[[case]]
+id = "LazyFilterCupMem"
+spec = "tests/specs/tlc/LazyFilterCupMem.tla"
+cfg = "LazyFilterCupMem"
+
+[[case]]
+id = "LazyFilterIntervalBound"
+spec = "tests/specs/tlc/LazyFilterIntervalBound.tla"
+cfg = "LazyFilterIntervalBound"
+
+[[case]]
+id = "LazyFilterIntervalState"
+spec = "tests/specs/tlc/LazyFilterIntervalState.tla"
+cfg = "LazyFilterIntervalState"
+
+[[case]]
+id = "LazyFilterProductAssign"
+spec = "tests/specs/tlc/LazyFilterProductAssign.tla"
+cfg = "LazyFilterProductAssign"
+
+[[case]]
+id = "LazyFilterProductMem"
+spec = "tests/specs/tlc/LazyFilterProductMem.tla"
+cfg = "LazyFilterProductMem"
+
+[[case]]
+id = "LazyMixedCupExists"
+spec = "tests/specs/tlc/LazyMixedCupExists.tla"
+cfg = "LazyMixedCupExists"
+
+[[case]]
+id = "LazyMixedCupFilter"
+spec = "tests/specs/tlc/LazyMixedCupFilter.tla"
+cfg = "LazyMixedCupFilter"
+
+[[case]]
+id = "LazyMixedCupFilterAssign"
+spec = "tests/specs/tlc/LazyMixedCupFilterAssign.tla"
+cfg = "LazyMixedCupFilterAssign"
+
+[[case]]
+id = "LazyMixedCupInit"
+spec = "tests/specs/tlc/LazyMixedCupInit.tla"
+cfg = "LazyMixedCupInit"
+
+[[case]]
+id = "LazyStoredFilt"
+spec = "tests/specs/tlc/LazyStoredFilt.tla"
+cfg = "LazyStoredFilt"
+
+[[case]]
+id = "LazySubEqFiltMemErr"
+spec = "tests/specs/tlc/LazySubEqFiltMemErr.tla"
+cfg = "LazySubEqFiltMemErr"
+
+[[case]]
+id = "LazySubEqPerms5"
+spec = "tests/specs/tlc/LazySubEqPerms5.tla"
+cfg = "LazySubEqPerms5"
+
+[[case]]
+id = "LazySubEqUnionLit"
+spec = "tests/specs/tlc/LazySubEqUnionLit.tla"
+cfg = "LazySubEqUnionLit"
+
+[[case]]
+id = "LazySubsetDiffMem"
+spec = "tests/specs/tlc/LazySubsetDiffMem.tla"
+cfg = "LazySubsetDiffMem"
+
+[[case]]
+id = "LazySymPerms5"
+spec = "tests/specs/tlc/LazySymPerms5.tla"
+cfg = "LazySymPerms5"
+
+[[case]]
+id = "LazyTupCupFiltMem"
+spec = "tests/specs/tlc/LazyTupCupFiltMem.tla"
+cfg = "LazyTupCupFiltMem"
+
+[[case]]
+id = "LazyUnionBound"
+spec = "tests/specs/tlc/LazyUnionBound.tla"
+cfg = "LazyUnionBound"
+
+[[case]]
+id = "LazyUnionDedupCard"
+spec = "tests/specs/tlc/LazyUnionDedupCard.tla"
+cfg = "LazyUnionDedupCard"
+
+[[case]]
+id = "LazyUnionDedupMem"
+spec = "tests/specs/tlc/LazyUnionDedupMem.tla"
+cfg = "LazyUnionDedupMem"
+
+[[case]]
+id = "LazyUnionLitProd"
+spec = "tests/specs/tlc/LazyUnionLitProd.tla"
+cfg = "LazyUnionLitProd"
+
+[[case]]
+id = "LazyUnionMem"
+spec = "tests/specs/tlc/LazyUnionMem.tla"
+cfg = "LazyUnionMem"
+
+[[case]]
+id = "tlc-LiveCounter"
+spec = "tests/specs/tlc/LiveCounter.tla"
+cfg = "LiveCounter"
+
+[[case]]
+id = "LiveCounterSingle"
+spec = "tests/specs/tlc/LiveCounter.tla"
+cfg = "LiveCounterSingle"
+
+[[case]]
+id = "LogOverwrite"
+spec = "tests/specs/tlc/LogOverwrite.tla"
+cfg = "LogOverwrite"
+
+[[case]]
+id = "MixedMember"
+spec = "tests/specs/tlc/MixedMember.tla"
+cfg = "MixedMember"
+
+[[case]]
+id = "MixedStartup"
+spec = "tests/specs/tlc/MixedStartup.tla"
+cfg = "MixedStartup"
+
+[[case]]
+id = "ModeSim"
+spec = "tests/specs/tlc/ModeSim.tla"
+cfg = "ModeSim"
+
+[[case]]
+id = "MultiStop"
+spec = "tests/specs/tlc/MultiStop.tla"
+cfg = "MultiStop"
+
+[[case]]
+id = "NamedWorkerRange"
+spec = "tests/specs/tlc/NamedWorkerRange.tla"
+cfg = "NamedWorkerRange"
+
+[[case]]
+id = "NextAfterInvariant"
+spec = "tests/specs/tlc/NextAfterInvariant.tla"
+cfg = "NextAfterInvariant"
+
+[[case]]
+id = "NextAssertBesideConstraint"
+spec = "tests/specs/tlc/NextAssertBesideConstraint.tla"
+cfg = "NextAssertBesideConstraint"
+
+[[case]]
+id = "NoNextAction"
+spec = "tests/specs/tlc/NoNextAction.tla"
+cfg = "NoNextAction"
+
+[[case]]
+id = "ParamView"
+spec = "tests/specs/tlc/ParamView.tla"
+cfg = "ParamView"
+
+[[case]]
+id = "Params"
+spec = "tests/specs/tlc/Params.tla"
+cfg = "Params"
+
+[[case]]
+id = "ParamsAll"
+spec = "tests/specs/tlc/Params.tla"
+cfg = "ParamsAll"
+
+[[case]]
+id = "Plane"
+spec = "tests/specs/tlc/Plane.tla"
+cfg = "Plane"
+
+[[case]]
+id = "PlaneWide"
+spec = "tests/specs/tlc/Plane.tla"
+cfg = "PlaneWide"
+
+[[case]]
+id = "PossibleActionConstraint"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleActionConstraint"
+
+[[case]]
+id = "PossibleAliased"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleAliased"
+
+[[case]]
+id = "PossibleArgs"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleArgs"
+
+[[case]]
+id = "PossibleAssigned"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleAssigned"
+
+[[case]]
+id = "PossibleBadWitness"
+spec = "tests/specs/tlc/PossibleBadWitness.tla"
+cfg = "PossibleBadWitness"
+
+[[case]]
+id = "PossibleConfigDeadlock"
+spec = "tests/specs/tlc/PossibleConfig.tla"
+cfg = "PossibleConfigDeadlock"
+
+[[case]]
+id = "PossibleConfigWorkers"
+spec = "tests/specs/tlc/PossibleConfig.tla"
+cfg = "PossibleConfigWorkers"
+
+[[case]]
+id = "PossibleConstant"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleConstant"
+
+[[case]]
+id = "PossibleConstraint"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleConstraint"
+
+[[case]]
+id = "PossibleCountsNamed"
+spec = "tests/specs/tlc/PossibleCounts.tla"
+cfg = "PossibleCountsNamed"
+
+[[case]]
+id = "PossibleCountsSteps"
+spec = "tests/specs/tlc/PossibleCounts.tla"
+cfg = "PossibleCountsSteps"
+
+[[case]]
+id = "PossibleCountsStuck"
+spec = "tests/specs/tlc/PossibleCounts.tla"
+cfg = "PossibleCountsStuck"
+
+[[case]]
+id = "PossibleCountsSum"
+spec = "tests/specs/tlc/PossibleCounts.tla"
+cfg = "PossibleCountsSum"
+
+[[case]]
+id = "PossibleInitCopies"
+spec = "tests/specs/tlc/PossibleInitCopies.tla"
+cfg = "PossibleInitCopies"
+
+[[case]]
+id = "PossibleInitInv"
+spec = "tests/specs/tlc/PossibleInitInv.tla"
+cfg = "PossibleInitInv"
+
+[[case]]
+id = "PossibleInitInvFails"
+spec = "tests/specs/tlc/PossibleInitInv.tla"
+cfg = "PossibleInitInvFails"
+
+[[case]]
+id = "PossibleMixed"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleMixed"
+
+[[case]]
+id = "PossibleNoSteps"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleNoSteps"
+
+[[case]]
+id = "PossibleOverrideInit"
+spec = "tests/specs/tlc/PossibleOverride.tla"
+cfg = "PossibleOverrideInit"
+
+[[case]]
+id = "PossibleOverrideNext"
+spec = "tests/specs/tlc/PossibleOverride.tla"
+cfg = "PossibleOverrideNext"
+
+[[case]]
+id = "PossiblePrint"
+spec = "tests/specs/tlc/PossiblePrint.tla"
+cfg = "PossiblePrint"
+
+[[case]]
+id = "PossibleSeed"
+spec = "tests/specs/tlc/PossibleSeed.tla"
+cfg = "PossibleSeed"
+
+[[case]]
+id = "PossibleSeedShow"
+spec = "tests/specs/tlc/PossibleSeed.tla"
+cfg = "PossibleSeedShow"
+
+[[case]]
+id = "PossibleSnapshot"
+spec = "tests/specs/tlc/PossibleSnapshot.tla"
+cfg = "PossibleSnapshot"
+
+[[case]]
+id = "PossibleStartupPrint"
+spec = "tests/specs/tlc/PossibleStartupPrint.tla"
+cfg = "PossibleStartupPrint"
+
+[[case]]
+id = "PossibleState"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleState"
+
+[[case]]
+id = "PossibleStateAction"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleStateAction"
+
+[[case]]
+id = "PossibleTemporal"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleTemporal"
+
+[[case]]
+id = "PossibleUndefined"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleUndefined"
+
+[[case]]
+id = "PossibleViewEdge"
+spec = "tests/specs/tlc/PossibleViewEdge.tla"
+cfg = "PossibleViewEdge"
+
+[[case]]
+id = "PossibleViewInit"
+spec = "tests/specs/tlc/PossibleViewInit.tla"
+cfg = "PossibleViewInit"
+
+[[case]]
+id = "PossibleViolated"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleViolated"
+
+[[case]]
+id = "PossibleWitnessed"
+spec = "tests/specs/tlc/Possible.tla"
+cfg = "PossibleWitnessed"
+
+[[case]]
+id = "Post"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "Post"
+
+[[case]]
+id = "PostApart"
+spec = "tests/specs/tlc/PostApart.tla"
+cfg = "PostApart"
+
+[[case]]
+id = "PostArg"
+spec = "tests/specs/tlc/PostArg.tla"
+cfg = "PostArg"
+
+[[case]]
+id = "PostConfig"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostConfig"
+
+[[case]]
+id = "PostConfigFields"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostConfigFields"
+
+[[case]]
+id = "PostContinue"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostContinue"
+
+[[case]]
+id = "PostDump"
+spec = "tests/specs/tlc/PostDump.tla"
+cfg = "PostDump"
+
+[[case]]
+id = "PostFailed"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostFailed"
+
+[[case]]
+id = "PostFalse"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostFalse"
+
+[[case]]
+id = "PostFresh"
+spec = "tests/specs/tlc/PostFresh.tla"
+cfg = "PostFresh"
+
+[[case]]
+id = "PostLasso"
+spec = "tests/specs/tlc/PostLasso.tla"
+cfg = "PostLasso"
+
+[[case]]
+id = "PostLassoUnfair"
+spec = "tests/specs/tlc/PostLasso.tla"
+cfg = "PostLassoUnfair"
+
+[[case]]
+id = "PostLiveStats"
+spec = "tests/specs/tlc/PostLiveStats.tla"
+cfg = "PostLiveStats"
+
+[[case]]
+id = "PostMode"
+spec = "tests/specs/tlc/PostMode.tla"
+cfg = "PostMode"
+
+[[case]]
+id = "PostNamed"
+spec = "tests/specs/tlc/PostNamed.tla"
+cfg = "PostNamed"
+
+[[case]]
+id = "PostNamedExec"
+spec = "tests/specs/tlc/PostNamedExec.tla"
+cfg = "PostNamedExec"
+
+[[case]]
+id = "PostNamedHelper"
+spec = "tests/specs/tlc/PostNamedHelper.tla"
+cfg = "PostNamedHelper"
+
+[[case]]
+id = "PostNamedPossible"
+spec = "tests/specs/tlc/PostNamed.tla"
+cfg = "PostNamedPossible"
+
+[[case]]
+id = "PostNamedRead"
+spec = "tests/specs/tlc/PostNamedRead.tla"
+cfg = "PostNamedRead"
+
+[[case]]
+id = "PostNamedSearch"
+spec = "tests/specs/tlc/PostNamed.tla"
+cfg = "PostNamedSearch"
+
+[[case]]
+id = "PostOnCliDuplicate"
+spec = "tests/specs/tlc/PostOnCliDuplicate.tla"
+cfg = "PostOnCliDuplicate"
+
+[[case]]
+id = "PostOp"
+spec = "tests/specs/tlc/PostOp.tla"
+cfg = "PostOp"
+
+[[case]]
+id = "PostOverride"
+spec = "tests/specs/tlc/PostOverride.tla"
+cfg = "PostOverride"
+
+[[case]]
+id = "PostOverrideScoped"
+spec = "tests/specs/tlc/PostOverride.tla"
+cfg = "PostOverrideScoped"
+
+[[case]]
+id = "PostScope"
+spec = "tests/specs/tlc/PostScope.tla"
+cfg = "PostScope"
+
+[[case]]
+id = "PostSimFields"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostSimFields"
+
+[[case]]
+id = "PostSnapshot"
+spec = "tests/specs/tlc/PostSnapshot.tla"
+cfg = "PostSnapshot"
+
+[[case]]
+id = "PostViolated"
+spec = "tests/specs/tlc/Post.tla"
+cfg = "PostViolated"
+
+[[case]]
+id = "Prints"
+spec = "tests/specs/tlc/Prints.tla"
+cfg = "Prints"
+
+[[case]]
+id = "PrunedAssert"
+spec = "tests/specs/tlc/PrunedAssert.tla"
+cfg = "PrunedAssert"
+
+[[case]]
+id = "PrunedBeforeStop"
+spec = "tests/specs/tlc/PrunedBeforeStop.tla"
+cfg = "PrunedBeforeStop"
+
+[[case]]
+id = "PrunedFingerprint"
+spec = "tests/specs/tlc/PrunedFingerprint.tla"
+cfg = "PrunedFingerprint"
+
+[[case]]
+id = "PrunedFingerprintAction"
+spec = "tests/specs/tlc/PrunedFingerprint.tla"
+cfg = "PrunedFingerprintAction"
+
+[[case]]
+id = "PrunedFingerprintView"
+spec = "tests/specs/tlc/PrunedFingerprint.tla"
+cfg = "PrunedFingerprintView"
+
+[[case]]
+id = "RebuildPrune"
+spec = "tests/specs/tlc/RebuildPrune.tla"
+cfg = "RebuildPrune"
+
+[[case]]
+id = "RebuildPruneAction"
+spec = "tests/specs/tlc/RebuildPrune.tla"
+cfg = "RebuildPruneAction"
+
+[[case]]
+id = "RecFaultOrder"
+spec = "tests/specs/tlc/RecFaultOrder.tla"
+cfg = "RecFaultOrder"
+
+[[case]]
+id = "RecTailAssertSmall"
+spec = "tests/specs/tlc/RecTailAssertSmall.tla"
+cfg = "RecTailAssertSmall"
+
+[[case]]
+id = "RegisterFaultOrder"
+spec = "tests/specs/tlc/RegisterFaultOrder.tla"
+cfg = "RegisterFaultOrder"
+
+[[case]]
+id = "RegisterSimulation"
+spec = "tests/specs/tlc/RegisterSimulation.tla"
+cfg = "RegisterSimulation"
+
+[[case]]
+id = "ReplayMasked"
+spec = "tests/specs/tlc/ReplayMasked.tla"
+cfg = "ReplayMasked"
+
+[[case]]
+id = "ReservedCounts"
+spec = "tests/specs/tlc/ReservedCounts.tla"
+cfg = "ReservedCounts"
+
+[[case]]
+id = "RuntimeAssert"
+spec = "tests/specs/tlc/RuntimeAssert.tla"
+cfg = "RuntimeAssert"
+
+[[case]]
+id = "SearchSeed"
+spec = "tests/specs/tlc/SearchSeed.tla"
+cfg = "SearchSeed"
+
+[[case]]
+id = "SeedReplayExec"
+spec = "tests/specs/tlc/SeedReplayExec.tla"
+cfg = "SeedReplayExec"
+
+[[case]]
+id = "SeedUnset"
+spec = "tests/specs/tlc/SeedUnset.tla"
+cfg = "SeedUnset"
+
+[[case]]
+id = "SeedVerdict"
+spec = "tests/specs/tlc/SeedVerdict.tla"
+cfg = "SeedVerdict"
+
+[[case]]
+id = "ShadowTLCGet"
+spec = "tests/specs/tlc/ShadowTLCGet.tla"
+cfg = "ShadowTLCGet"
+
+[[case]]
+id = "ShadowTLCGetLet"
+spec = "tests/specs/tlc/ShadowTLCGetLet.tla"
+cfg = "ShadowTLCGetLet"
+
+[[case]]
+id = "SimRegisterPrefix"
+spec = "tests/specs/tlc/SimRegisterPrefix.tla"
+cfg = "SimRegisterPrefix"
+
+[[case]]
+id = "SimTraces"
+spec = "tests/specs/tlc/SimTraces.tla"
+cfg = "SimTraces"
+
+[[case]]
+id = "SimTwoActions"
+spec = "tests/specs/tlc/SimTwoActions.tla"
+cfg = "SimTwoActions"
+
+[[case]]
+id = "SimWalkStats"
+spec = "tests/specs/tlc/SimWalkStats.tla"
+cfg = "SimWalkStats"
+
+[[case]]
+id = "SimWorkerActual"
+spec = "tests/specs/tlc/SimWorkerActual.tla"
+cfg = "SimWorkerActual"
+
+[[case]]
+id = "SimWorkers"
+spec = "tests/specs/tlc/SimWorkers.tla"
+cfg = "SimWorkers"
+
+[[case]]
+id = "SortSeqVariable"
+spec = "tests/specs/tlc/SortSeqVariable.tla"
+cfg = "SortSeqVariable"
+
+[[case]]
+id = "StandardAssume"
+spec = "tests/specs/tlc/StandardAssume.tla"
+cfg = "StandardAssume"
+
+[[case]]
+id = "StandardOverride"
+spec = "tests/specs/tlc/StandardOverride.tla"
+cfg = "StandardOverride"
+
+[[case]]
+id = "StandardOverrideArity"
+spec = "tests/specs/tlc/StandardOverride.tla"
+cfg = "StandardOverrideArity"
+
+[[case]]
+id = "StandardOverrideScoped"
+spec = "tests/specs/tlc/StandardOverride.tla"
+cfg = "StandardOverrideScoped"
+
+[[case]]
+id = "StandardOverrideStartup"
+spec = "tests/specs/tlc/StandardOverride.tla"
+cfg = "StandardOverrideStartup"
+
+[[case]]
+id = "StandardOverrideSynonym"
+spec = "tests/specs/tlc/StandardOverride.tla"
+cfg = "StandardOverrideSynonym"
+
+[[case]]
+id = "StopOrder"
+spec = "tests/specs/tlc/StopOrder.tla"
+cfg = "StopOrder"
+
+[[case]]
+id = "SubsetFingerprint"
+spec = "tests/specs/tlc/SubsetFingerprint.tla"
+cfg = "SubsetFingerprint"
+
+[[case]]
+id = "TLCGetUndefined"
+spec = "tests/specs/tlc/TLCGetUndefined.tla"
+cfg = "TLCGetUndefined"
+
+[[case]]
+id = "TLCGetUndefinedLevel"
+spec = "tests/specs/tlc/TLCGetUndefined.tla"
+cfg = "TLCGetUndefinedLevel"
+
+[[case]]
+id = "TLCGetUndefinedRevision"
+spec = "tests/specs/tlc/TLCGetUndefined.tla"
+cfg = "TLCGetUndefinedRevision"
+
+[[case]]
+id = "TLCGetUndefinedSpec"
+spec = "tests/specs/tlc/TLCGetUndefined.tla"
+cfg = "TLCGetUndefinedSpec"
+
+[[case]]
+id = "Table"
+spec = "tests/specs/tlc/Table.tla"
+cfg = "Table"
+
+[[case]]
+id = "TableArity"
+spec = "tests/specs/tlc/Table.tla"
+cfg = "TableArity"
+
+[[case]]
+id = "TableReplaced"
+spec = "tests/specs/tlc/Table.tla"
+cfg = "TableReplaced"
+
+[[case]]
+id = "Tautology"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "Tautology"
+
+[[case]]
+id = "TautologyAssume"
+spec = "tests/specs/tlc/TautologyAssume.tla"
+cfg = "TautologyAssume"
+
+[[case]]
+id = "TautologyAssumeChecked"
+spec = "tests/specs/tlc/TautologyAssume.tla"
+cfg = "TautologyAssumeChecked"
+
+[[case]]
+id = "TautologyAssumeEither"
+spec = "tests/specs/tlc/TautologyAssume.tla"
+cfg = "TautologyAssumeEither"
+
+[[case]]
+id = "TautologyAssumeFailing"
+spec = "tests/specs/tlc/TautologyAssume.tla"
+cfg = "TautologyAssumeFailing"
+
+[[case]]
+id = "TautologyEither"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyEither"
+
+[[case]]
+id = "TautologyEmpty"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyEmpty"
+
+[[case]]
+id = "TautologyEmptyConjunct"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyEmptyConjunct"
+
+[[case]]
+id = "TautologyFailing"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyFailing"
+
+[[case]]
+id = "TautologyGuard"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyGuard"
+
+[[case]]
+id = "TautologyIf"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyIf"
+
+[[case]]
+id = "TautologyIfError"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyIfError"
+
+[[case]]
+id = "TautologyMixed"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyMixed"
+
+[[case]]
+id = "TautologyNested"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyNested"
+
+[[case]]
+id = "TautologyNot"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyNot"
+
+[[case]]
+id = "TautologyNotBool"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyNotBool"
+
+[[case]]
+id = "TautologyState"
+spec = "tests/specs/tlc/Tautology.tla"
+cfg = "TautologyState"
+
+[[case]]
+id = "TlcfpValues"
+spec = "tests/specs/tlc/TlcfpValues.tla"
+cfg = "TlcfpValues"
+
+[[case]]
+id = "TraceAfterFatal"
+spec = "tests/specs/tlc/TraceAfterFatal.tla"
+cfg = "TraceAfterFatal"
+
+[[case]]
+id = "UnknownNext"
+spec = "tests/specs/tlc/UnknownNext.tla"
+cfg = "UnknownNext"
+
+[[case]]
+id = "ViewAssertFail"
+spec = "tests/specs/tlc/ViewAssertFail.tla"
+cfg = "ViewAssertFail"
+
+[[case]]
+id = "ViewBranchesByCase"
+spec = "tests/specs/tlc/ViewBranches.tla"
+cfg = "ViewBranchesByCase"
+
+[[case]]
+id = "ViewBranchesByIf"
+spec = "tests/specs/tlc/ViewBranches.tla"
+cfg = "ViewBranchesByIf"
+
+[[case]]
+id = "ViewBranchesByLet"
+spec = "tests/specs/tlc/ViewBranches.tla"
+cfg = "ViewBranchesByLet"
+
+[[case]]
+id = "ViewConstsArms"
+spec = "tests/specs/tlc/ViewConsts.tla"
+cfg = "ViewConstsArms"
+
+[[case]]
+id = "ViewConstsBranch"
+spec = "tests/specs/tlc/ViewConsts.tla"
+cfg = "ViewConstsBranch"
+
+[[case]]
+id = "ViewConstsLet"
+spec = "tests/specs/tlc/ViewConsts.tla"
+cfg = "ViewConstsLet"
+
+[[case]]
+id = "ViewConstsRec"
+spec = "tests/specs/tlc/ViewConsts.tla"
+cfg = "ViewConstsRec"
+
+[[case]]
+id = "ViewConstsTuple"
+spec = "tests/specs/tlc/ViewConsts.tla"
+cfg = "ViewConstsTuple"
+
+[[case]]
+id = "ViewPrunedFail"
+spec = "tests/specs/tlc/ViewPrunedFail.tla"
+cfg = "ViewPrunedFail"
+
+[[case]]
+id = "ViewSnapshot"
+spec = "tests/specs/tlc/ViewSnapshot.tla"
+cfg = "ViewSnapshot"
+
+[[case]]
+id = "ViewTraceAlias"
+spec = "tests/specs/tlc/ViewTrace.tla"
+cfg = "ViewTraceAlias"
+
+[[case]]
+id = "ViewTraceInit"
+spec = "tests/specs/tlc/ViewTrace.tla"
+cfg = "ViewTraceInit"
+
+[[case]]
+id = "ViewTraceRec"
+spec = "tests/specs/tlc/ViewTrace.tla"
+cfg = "ViewTraceRec"
+
+[[case]]
+id = "ViewTraceSwapped"
+spec = "tests/specs/tlc/ViewTrace.tla"
+cfg = "ViewTraceSwapped"
+
+[[case]]
+id = "WidePlane"
+spec = "tests/specs/tlc/WidePlane.tla"
+cfg = "WidePlane"
+
+[[case]]
+id = "WorkerDefault"
+spec = "tests/specs/tlc/WorkerDefault.tla"
+cfg = "WorkerDefault"
+
+[[case]]
+id = "WorkerInit"
+spec = "tests/specs/tlc/WorkerInit.tla"
+cfg = "WorkerInit"
+
+[[case]]
+id = "Wrapper"
+spec = "tests/specs/tlc/Wrapper.tla"
+cfg = "Wrapper"
+
+[[case]]
+id = "tlc-cases-any_listed_hit_typed-M"
+spec = "tests/specs/tlc/cases/any_listed_hit_typed/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-any_listed_hit_untyped-M"
+spec = "tests/specs/tlc/cases/any_listed_hit_untyped/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-any_listed_untyped-M"
+spec = "tests/specs/tlc/cases/any_listed_untyped/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_name_scoped_level-M"
+spec = "tests/specs/tlc/cases/cfg_name_scoped_level/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_name_written_body-M"
+spec = "tests/specs/tlc/cases/cfg_name_written_body/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_param_false_pass-M"
+spec = "tests/specs/tlc/cases/cfg_param_false_pass/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_temporal_false_pass-M"
+spec = "tests/specs/tlc/cases/cfg_temporal_false_pass/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_value_foreign_local-M"
+spec = "tests/specs/tlc/cases/cfg_value_foreign_local/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_value_foreign_local_action-M"
+spec = "tests/specs/tlc/cases/cfg_value_foreign_local_action/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_value_local_param_used-M"
+spec = "tests/specs/tlc/cases/cfg_value_local_param_used/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_value_local_same-M"
+spec = "tests/specs/tlc/cases/cfg_value_local_same/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_value_shadows_scoped-M"
+spec = "tests/specs/tlc/cases/cfg_value_shadows_scoped/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-cfg_value_standard-M"
+spec = "tests/specs/tlc/cases/cfg_value_standard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-constant_computed_guard-M"
+spec = "tests/specs/tlc/cases/constant_computed_guard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-constant_empty_universal_property-M"
+spec = "tests/specs/tlc/cases/constant_empty_universal_property/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-constant_numeric_guard-M"
+spec = "tests/specs/tlc/cases/constant_numeric_guard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-constant_override_false_ref-M"
+spec = "tests/specs/tlc/cases/constant_override_false_ref/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-constant_override_local_name-M"
+spec = "tests/specs/tlc/cases/constant_override_local_name/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-empty_form_sets_cap-M"
+spec = "tests/specs/tlc/cases/empty_form_sets_cap/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-init_override-M"
+spec = "tests/specs/tlc/cases/init_override/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-init_parameter-M"
+spec = "tests/specs/tlc/cases/init_parameter/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-init_value-M"
+spec = "tests/specs/tlc/cases/init_value/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-invariant_constant_nonbool-M"
+spec = "tests/specs/tlc/cases/invariant_constant_nonbool/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-invariant_substituted_constant-M"
+spec = "tests/specs/tlc/cases/invariant_substituted_constant/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-lazy_union_alias-M"
+spec = "tests/specs/tlc/cases/lazy_union_alias/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-level_after_cfg_value-M"
+spec = "tests/specs/tlc/cases/level_after_cfg_value/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-level_scoped_value-M"
+spec = "tests/specs/tlc/cases/level_scoped_value/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-level_unreferenced_let-M"
+spec = "tests/specs/tlc/cases/level_unreferenced_let/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-member_java_set_nested-M"
+spec = "tests/specs/tlc/cases/member_java_set_nested/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-mixed_assume_nested-M"
+spec = "tests/specs/tlc/cases/mixed_assume_nested/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-mixed_interval_runtime-M"
+spec = "tests/specs/tlc/cases/mixed_interval_runtime/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-mixed_state-M"
+spec = "tests/specs/tlc/cases/mixed_state/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-nested_element_clash-M"
+spec = "tests/specs/tlc/cases/nested_element_clash/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-next_parameter_before_property-M"
+spec = "tests/specs/tlc/cases/next_parameter_before_property/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-next_value-M"
+spec = "tests/specs/tlc/cases/next_value/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-operator_constant_arity-M"
+spec = "tests/specs/tlc/cases/operator_constant_arity/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-order_invariant_before_tableau-M"
+spec = "tests/specs/tlc/cases/order_invariant_before_tableau/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-order_property_before_assume-M"
+spec = "tests/specs/tlc/cases/order_property_before_assume/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-order_substitution_before_tableau-M"
+spec = "tests/specs/tlc/cases/order_substitution_before_tableau/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-order_value_second_invariant-M"
+spec = "tests/specs/tlc/cases/order_value_second_invariant/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-product_runtime_subset_empty-M"
+spec = "tests/specs/tlc/cases/product_runtime_subset_empty/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-product_untyped_model-M"
+spec = "tests/specs/tlc/cases/product_untyped_model/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-property_arity-M"
+spec = "tests/specs/tlc/cases/property_arity/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-property_constant_nonbool-M"
+spec = "tests/specs/tlc/cases/property_constant_nonbool/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-rhs_cfg_value-M"
+spec = "tests/specs/tlc/cases/rhs_cfg_value/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-rhs_scoped_override-M"
+spec = "tests/specs/tlc/cases/rhs_scoped_override/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-runtime_set_kind_clash-M"
+spec = "tests/specs/tlc/cases/runtime_set_kind_clash/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-runtime_subset_kind-M"
+spec = "tests/specs/tlc/cases/runtime_subset_kind/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-same_name_other_scope_value-M"
+spec = "tests/specs/tlc/cases/same_name_other_scope_value/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-same_name_other_scope_zero_init-M"
+spec = "tests/specs/tlc/cases/same_name_other_scope_zero_init/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scalar_constant_arity-M"
+spec = "tests/specs/tlc/cases/scalar_constant_arity/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_both_standard-M"
+spec = "tests/specs/tlc/cases/scope_both_standard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_constant_lhs-M"
+spec = "tests/specs/tlc/cases/scope_constant_lhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_inherited_assume_holds-M"
+spec = "tests/specs/tlc/cases/scope_inherited_assume_holds/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_instance_lhs-M"
+spec = "tests/specs/tlc/cases/scope_instance_lhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_local_instance_hidden-M"
+spec = "tests/specs/tlc/cases/scope_local_instance_hidden/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_missing_standard-M"
+spec = "tests/specs/tlc/cases/scope_missing_standard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_other_standard-M"
+spec = "tests/specs/tlc/cases/scope_other_standard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_precedence_standard-M"
+spec = "tests/specs/tlc/cases/scope_precedence_standard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_separate_rhs-M"
+spec = "tests/specs/tlc/cases/scope_separate_rhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_standard_instance_copy-M"
+spec = "tests/specs/tlc/cases/scope_standard_instance_copy/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_standard_rhs-M"
+spec = "tests/specs/tlc/cases/scope_standard_rhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_symbol_inherited-M"
+spec = "tests/specs/tlc/cases/scope_symbol_inherited/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_symbol_inherited_assume-M"
+spec = "tests/specs/tlc/cases/scope_symbol_inherited_assume/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_symbol_undefined_rhs-M"
+spec = "tests/specs/tlc/cases/scope_symbol_undefined_rhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_symbol_wrong_module-M"
+spec = "tests/specs/tlc/cases/scope_symbol_wrong_module/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_undefined_rhs_unused-M"
+spec = "tests/specs/tlc/cases/scope_undefined_rhs_unused/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_unrelated_known_lhs-M"
+spec = "tests/specs/tlc/cases/scope_unrelated_known_lhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_unrelated_known_rhs-M"
+spec = "tests/specs/tlc/cases/scope_unrelated_known_rhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scope_variable_rhs-M"
+spec = "tests/specs/tlc/cases/scope_variable_rhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scoped_copy_nested_trace-M"
+spec = "tests/specs/tlc/cases/scoped_copy_nested_trace/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-scoped_order_reader_wins-M"
+spec = "tests/specs/tlc/cases/scoped_order_reader_wins/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-spec_temporal_without_property-M"
+spec = "tests/specs/tlc/cases/spec_temporal_without_property/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_named_lhs_arity-M"
+spec = "tests/specs/tlc/cases/standard_named_lhs_arity/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_named_rhs_argument-M"
+spec = "tests/specs/tlc/cases/standard_named_rhs_argument/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_named_rhs_argument_holds-M"
+spec = "tests/specs/tlc/cases/standard_named_rhs_argument_holds/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_named_rhs_arity-M"
+spec = "tests/specs/tlc/cases/standard_named_rhs_arity/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_named_rhs_call-M"
+spec = "tests/specs/tlc/cases/standard_named_rhs_call/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_rhs_chain-M"
+spec = "tests/specs/tlc/cases/standard_rhs_chain/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-standard_scope_arity-M"
+spec = "tests/specs/tlc/cases/standard_scope_arity/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-sub_eval_bad_key-M"
+spec = "tests/specs/tlc/cases/sub_eval_bad_key/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_constant_first_clash-M"
+spec = "tests/specs/tlc/cases/subset_constant_first_clash/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_lone_left_compared-M"
+spec = "tests/specs/tlc/cases/subset_lone_left_compared/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_lone_left_empty-M"
+spec = "tests/specs/tlc/cases/subset_lone_left_empty/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_nested_kind-M"
+spec = "tests/specs/tlc/cases/subset_nested_kind/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_right_product-M"
+spec = "tests/specs/tlc/cases/subset_right_product/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_runtime_short-M"
+spec = "tests/specs/tlc/cases/subset_runtime_short/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subset_runtime_short2-M"
+spec = "tests/specs/tlc/cases/subset_runtime_short2/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subseteq_sort_runtime-M"
+spec = "tests/specs/tlc/cases/subseteq_sort_runtime/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subseteq_sort_tuples-M"
+spec = "tests/specs/tlc/cases/subseteq_sort_tuples/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-subseteq_sort_typed-M"
+spec = "tests/specs/tlc/cases/subseteq_sort_typed/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-symbol_user_synonym_lhs-M"
+spec = "tests/specs/tlc/cases/symbol_user_synonym_lhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-symbol_user_synonym_rhs-M"
+spec = "tests/specs/tlc/cases/symbol_user_synonym_rhs/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-symbol_user_synonym_scoped-M"
+spec = "tests/specs/tlc/cases/symbol_user_synonym_scoped/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tableau_print_checked-M"
+spec = "tests/specs/tlc/cases/tableau_print_checked/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_cfg_value_checked-M"
+spec = "tests/specs/tlc/cases/tautology_cfg_value_checked/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_cfg_value_temporal-M"
+spec = "tests/specs/tlc/cases/tautology_cfg_value_temporal/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_config_empty-M"
+spec = "tests/specs/tlc/cases/tautology_config_empty/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_constant_error-M"
+spec = "tests/specs/tlc/cases/tautology_constant_error/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_false_assume-M"
+spec = "tests/specs/tlc/cases/tautology_false_assume/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_if_error_cond-M"
+spec = "tests/specs/tlc/cases/tautology_if_error_cond/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_if_unreachable_form-M"
+spec = "tests/specs/tlc/cases/tautology_if_unreachable_form/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_let_unused_state-M"
+spec = "tests/specs/tlc/cases/tautology_let_unused_state/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_non_bool-M"
+spec = "tests/specs/tlc/cases/tautology_non_bool/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_print-M"
+spec = "tests/specs/tlc/cases/tautology_print/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-tautology_unreachable_error-M"
+spec = "tests/specs/tlc/cases/tautology_unreachable_error/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_action_subscript-M"
+spec = "tests/specs/tlc/cases/temporal_action_subscript/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_angle_plain-M"
+spec = "tests/specs/tlc/cases/temporal_angle_plain/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_exists-M"
+spec = "tests/specs/tlc/cases/temporal_exists/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_fairness_subscript-M"
+spec = "tests/specs/tlc/cases/temporal_fairness_subscript/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_if_only_branch-M"
+spec = "tests/specs/tlc/cases/temporal_if_only_branch/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_if_subscript-M"
+spec = "tests/specs/tlc/cases/temporal_if_subscript/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_lazy_quant_guard-M"
+spec = "tests/specs/tlc/cases/temporal_lazy_quant_guard/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_let_used_state-M"
+spec = "tests/specs/tlc/cases/temporal_let_used_state/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-temporal_quant_domain_error-M"
+spec = "tests/specs/tlc/cases/temporal_quant_domain_error/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-two_scoped_standard_symbol_trace-M"
+spec = "tests/specs/tlc/cases/two_scoped_standard_symbol_trace/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-typed_model_listed-M"
+spec = "tests/specs/tlc/cases/typed_model_listed/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-typed_model_order-M"
+spec = "tests/specs/tlc/cases/typed_model_order/M.tla"
+cfg = "M"
+
+[[case]]
+id = "tlc-cases-view_infinite-M"
+spec = "tests/specs/tlc/cases/view_infinite/M.tla"
+cfg = "M"
+
+[[case]]
+id = "Add"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Add"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Big"
+spec = "tests/specs/tlc_ints/Big.tla"
+cfg = "Big"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "BigCfg"
+spec = "tests/specs/tlc_ints/BigCfg.tla"
+cfg = "BigCfg"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Cdot"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Cdot"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Constr"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Constr"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Count"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Count"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Div"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Div"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "InitOver"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "InitOver"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "InvInit"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "InvInit"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "InvLater"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "InvLater"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Level"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Level"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Log"
+spec = "tests/specs/tlc_ints/Log.tla"
+cfg = "Log"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Mul"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Mul"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Neg"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Neg"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "NegExp"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "NegExp"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Pow"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Pow"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Pow63"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Pow63"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "PropInit"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "PropInit"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "PropLater"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "PropLater"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "Sub"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "Sub"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "WideFallback"
+spec = "tests/specs/tlc_ints/WideFallback.tla"
+cfg = "WideFallback"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "WideLift"
+spec = "tests/specs/tlc_ints/WideLift.tla"
+cfg = "WideLift"
+flags = { tlc_ints = true }
+
+[[case]]
+id = "ZeroPow"
+spec = "tests/specs/tlc_ints/Overflow.tla"
+cfg = "ZeroPow"
+flags = { tlc_ints = true }

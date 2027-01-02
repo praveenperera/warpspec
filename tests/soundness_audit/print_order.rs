@@ -157,7 +157,7 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
 /// granted no effects, and a table past its memory budget would check a chunk's successors
 /// only after expanding its states
 fn assert_compiled_declines(spec: &Path, conf: &Path) {
-    for b in ["jit", "rustc"] {
+    for b in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = crate::support::check(spec, conf, b, &[]);
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["result"], "stopped", "{b}: {v}");
@@ -614,7 +614,7 @@ Inv == TLCGet(\"level\") <= 2
         "--spill-ram",
         "0",
     ];
-    for backend in ["auto", AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", AUTO_COLD, "interp", "jit", "rustc"]) {
         let run_case = |name: &str, tla: &str, extra: &[&str]| {
             let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
             let mut args = vec![
@@ -743,7 +743,7 @@ Next == /\\ PrintT(<<\"exp\", x>>)
         tla,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in ["jit", "rustc", "interp", AUTO_COLD] {
+    for b in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
         for extra in [&[][..], &["--continue"][..]] {
             let mut args = vec![
                 "check",

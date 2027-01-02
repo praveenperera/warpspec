@@ -543,7 +543,7 @@ fn a_continued_deadlock_gives_its_postcondition_the_stop() {
 
         let dir = tempfile::tempdir().expect("temp dir");
         write_spec(dir.path(), "M", STOP_STATS, &cfg);
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
             let at = format!("{next} through tlc on {backend}: {text}");
             assert_eq!(code, Some(11), "{at}");
@@ -601,7 +601,7 @@ fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Early\nINVARIANT Mid\nCHECK_DEADLOCK FALSE\n";
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", INIT_ORIGIN, cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
         if matches!(backend, "jit" | "rustc") {
@@ -897,7 +897,7 @@ fn a_continued_deadlock_after_an_error_reads_as_tlc_reports_it() {
         ERROR_THEN_DEADLOCK,
         "INIT Init\nNEXT Next\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let out = run(&[
             "check",
             arg(&spec),
@@ -1076,7 +1076,7 @@ fn continued_traces_go_through_the_alias() {
     }
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", ALIASED_CONTINUE, on);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(11), "{at}");
@@ -1215,7 +1215,7 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         RAISED_FIRST,
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     );
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(255), "{at}");
@@ -1326,7 +1326,7 @@ Early == x # 1
 
         let dir = tempfile::tempdir().expect("temp dir");
         write_spec(dir.path(), "M", spec, cfg);
-        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
             let at = format!("{label} through tlc on {backend}: {text}");
             assert_eq!(code, Some(0), "{at}");
@@ -1584,7 +1584,7 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
     }
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", next_spec, next_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
         assert_eq!(code, Some(11), "{at}");
@@ -1615,7 +1615,7 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
 "#;
     let print_dir = tempfile::tempdir().expect("temp dir");
     write_spec(print_dir.path(), "M", print_next_spec, next_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(print_dir.path(), backend, &["-continue", "M"]);
         let at = format!("PrintT before overflow {backend}: {text}");
         // a forced compiled backend refuses the print before the search
@@ -1656,7 +1656,7 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
     let lazy_print_cfg = "INIT Init\nNEXT Next\n";
     let lazy_dir = tempfile::tempdir().expect("temp dir");
     write_spec(lazy_dir.path(), "M", lazy_print_spec, lazy_print_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         if let Some((code, text)) = transcript(lazy_dir.path(), backend, &["M"]) {
             let at = format!("Lazy PrintT before overflow plain {backend}: {text}");
             assert_eq!(code, Some(75), "{at}");
@@ -2101,6 +2101,315 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
                 runner.get("counterexample").is_none_or(|t| t.is_null()),
                 "{at}"
             );
+        }
+    }
+}
+
+/// An error checking the first initial state, `x = 0`, whose exception TLC raises as an
+/// `EvalException` or as its own, and what TLC reports of it breadth first
+struct InitialCheckError {
+    what: &'static str,
+    check: &'static str,
+    expr: &'static str,
+    names_state: bool,
+    totals: [u64; 3],
+    /// Whether the compiled backends answer it too
+    compiles: bool,
+}
+
+const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
+    InitialCheckError {
+        what: "a module's error",
+        check: "INVARIANT",
+        expr: "1 \\div x = 1",
+        names_state: false,
+        totals: [1, 1, 1],
+        compiles: true,
+    },
+    InitialCheckError {
+        what: "a module's error in a filter's predicate",
+        check: "INVARIANT",
+        expr: "1 \\in {y \\in {1} : 1 \\div x = 1}",
+        names_state: false,
+        totals: [1, 1, 1],
+        compiles: true,
+    },
+    InitialCheckError {
+        what: "a module's error in a function a product tests",
+        check: "INVARIANT",
+        expr: "[y \\in {1} |-> 1 \\div x] \\in {1} \\X {2}",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: true,
+    },
+    InitialCheckError {
+        what: "module sets sorted as members",
+        check: "INVARIANT",
+        expr: "{Nat, STRING} = {}",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets compared inside tuples",
+        check: "INVARIANT",
+        expr: "<<Nat>> = <<STRING>>",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "a module set against a value of another kind",
+        check: "INVARIANT",
+        expr: "{<<1>>, STRING} = {}",
+        names_state: true,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "members of two kinds",
+        check: "INVARIANT",
+        expr: "{1, \"a\"} = {}",
+        names_state: true,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets TLCEval sorts, whose errors it replaces with its own",
+        check: "INVARIANT",
+        expr: "TLCEval({Nat, STRING}) = {}",
+        names_state: true,
+        totals: [1, 1, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets ToString sorts, whose errors it lets through",
+        check: "INVARIANT",
+        expr: "ToString({Nat, STRING}) = \"a\"",
+        names_state: false,
+        totals: [1, 1, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets in a property",
+        check: "PROPERTY",
+        expr: "{Nat, STRING} = {}",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets in a constraint",
+        check: "CONSTRAINT",
+        expr: "{Nat, STRING} = {}",
+        names_state: false,
+        totals: [0, 2, 0],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "a module's error in a function a constraint compares",
+        check: "CONSTRAINT",
+        expr: "[y \\in {x} |-> 1 \\div y] = [y \\in {x} |-> 2]",
+        names_state: false,
+        totals: [0, 2, 0],
+        compiles: true,
+    },
+];
+
+impl InitialCheckError {
+    fn model(&self) -> (String, String) {
+        (
+            format!(
+                "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nChecked == {}\n====\n",
+                self.expr
+            ),
+            format!("INIT Init\nNEXT Next\n{} Checked\n", self.check),
+        )
+    }
+}
+
+/// Breadth first, TLC names the initial state it was checking except for an `EvalException`,
+/// which reaches its report unwrapped however deep in a value it was raised, as only the
+/// diagnostic pass gives values a source. `-continue` stops on the error the same way
+#[test]
+fn an_initial_check_error_names_its_state_only_where_tlc_does() {
+    for c in INITIAL_CHECK_ERRORS {
+        let (tla, cfg) = c.model();
+        for continued in [false, true] {
+            if continued && c.check == "PROPERTY" {
+                continue;
+            }
+            let flags: &[&str] = match continued {
+                true => &["--threads", "1", "--continue"],
+                false => &["--threads", "1"],
+            };
+            for (run, code, v) in check_every_run(&tla, &cfg, &[], flags) {
+                let at = format!("{} under {flags:?} on {run:?}: {v}", c.what);
+                if compiled(run) && !c.compiles {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert!(v["trace"].is_null(), "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(totals(&at, &v), c.totals, "{at}");
+                let named = c.names_state.then(|| vec![json!({ "x": 0 })]);
+                assert_eq!(trace(&v), named, "{at}");
+            }
+        }
+    }
+}
+
+/// Under `-continue`, TLC reports x = 0, which violates First, then stops checking x = 1. It
+/// names x = 1 by the same rule as where nothing failed before it (TLC 2026.11.28,
+/// `-workers 1 -continue`, exit 75 each time)
+#[test]
+fn a_continued_initial_error_names_its_state_as_a_first_one_does() {
+    struct Case {
+        check: &'static str,
+        expr: &'static str,
+        names_state: bool,
+        totals: [u64; 3],
+        compiles: bool,
+    }
+    let case = |check, expr, names_state, totals, compiles| Case {
+        check,
+        expr,
+        names_state,
+        totals,
+        compiles,
+    };
+    for c in [
+        case(
+            "CONSTRAINT",
+            "x = 0 \\/ {1, \"a\"} = {}",
+            true,
+            [1, 2, 1],
+            false,
+        ),
+        case(
+            "CONSTRAINT",
+            "IF x = 0 THEN TRUE ELSE 7",
+            true,
+            [1, 2, 1],
+            true,
+        ),
+        case(
+            "CONSTRAINT",
+            "x = 0 \\/ {Nat, STRING} = {}",
+            false,
+            [1, 2, 1],
+            false,
+        ),
+        case(
+            "CONSTRAINT",
+            "x = 0 \\/ 1 \\div (x - 1) = 1",
+            false,
+            [1, 2, 1],
+            true,
+        ),
+        case(
+            "INVARIANT",
+            "x = 0 \\/ {1, \"a\"} = {}",
+            true,
+            [2, 2, 2],
+            false,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nFirst == x # 0\nChecked == {}\n====\n",
+            c.expr
+        );
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nINVARIANT First\n{} Checked\nCHECK_DEADLOCK FALSE\n",
+            c.check
+        );
+        for (run, code, v) in check_every_run(&tla, &cfg, &[], &["--threads", "1", "--continue"]) {
+            let at = format!("{} {} on {run:?}: {v}", c.check, c.expr);
+            if compiled(run) && !c.compiles {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(totals(&at, &v), c.totals, "{at}");
+            let found = v["violations"].as_array().expect("violations");
+            assert_eq!(found.len(), 2, "{at}");
+            assert_eq!(found[0]["name"], "First", "{at}");
+            assert_eq!(trace(&found[0]), Some(vec![json!({ "x": 0 })]), "{at}");
+            let named = c.names_state.then(|| vec![json!({ "x": 1 })]);
+            assert_eq!(trace(&found[1]), named, "{at}");
+        }
+    }
+}
+
+/// TLC keeps a filter over a `SUBSET` lazy whatever exception listing its base would raise, so
+/// it meets none until something lists the filter. Its ordinary pass over Init then raises a
+/// module's exception as it is, and names no state (TLC 2026.11.28)
+#[test]
+fn a_lazy_filter_over_a_failing_base_raises_only_when_listed() {
+    for error in ["Head(<<>>) = x", "1 \\div x = 1", "Assert(FALSE, \"no\")"] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nF == {{s \\in SUBSET {{1}} : IF s = {{}} THEN TRUE ELSE {error}}}\nKept == IsFiniteSet({{y \\in SUBSET F : TRUE}})\nListed == Cardinality({{y \\in SUBSET F : TRUE}}) = 1\n====\n"
+        );
+        for (check, listed) in [("CONSTRAINT", [0, 1, 0]), ("INVARIANT", [1, 1, 1])] {
+            for (name, exit, counts) in [("Kept", 0, [1, 2, 0]), ("Listed", 75, listed)] {
+                let cfg = format!("INIT Init\nNEXT Next\n{check} {name}\nCHECK_DEADLOCK FALSE\n");
+                for (run, code, v) in check_every_run(&tla, &cfg, &[], &["--threads", "1"]) {
+                    let at = format!("{check} {name} {error} on {run:?}: {v}");
+                    if compiled(run) && v["result"] == "stopped" {
+                        assert_eq!(code, Some(1), "{at}");
+                        continue;
+                    }
+                    assert_eq!(code, Some(exit), "{at}");
+                    assert_eq!(totals(&at, &v), counts, "{at}");
+                    assert_eq!(trace(&v), None, "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised. The
+/// compiled backends leave it to the interpreter
+#[test]
+fn a_depth_first_constraint_error_names_its_initial_state() {
+    for expr in ["1 \\div x = 1", "{Nat, STRING} = {}", "{1, \"a\"} = {}"] {
+        let case = InitialCheckError {
+            what: "depth first",
+            check: "CONSTRAINT",
+            expr,
+            names_state: true,
+            totals: [0, 2, 0],
+            compiles: false,
+        };
+        let (tla, cfg) = case.model();
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--dfid",
+                "3",
+                "--json",
+            ]);
+            let v = parse(&out);
+            let at = format!("{expr} on {backend}: {v}");
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(v["trace"].is_null(), "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(trace(&v), Some(vec![json!({ "x": 0 })]), "{at}");
         }
     }
 }

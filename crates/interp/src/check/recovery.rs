@@ -134,7 +134,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             RecoverFrom::Verified(f) => {
                 let deadlock = match &**f {
                     Failure::Next(b) if b.then_deadlocked => tr::DeadlockAfterError::Reported,
-                    _ => tr::DeadlockAfterError::NotReported,
+                    Failure::Next(_)
+                    | Failure::Deadlock(_)
+                    | Failure::Invariant(..)
+                    | Failure::Property(..)
+                    | Failure::InitPropertyError { .. }
+                    | Failure::ActionPropertyError { .. }
+                    | Failure::Liveness { .. } => tr::DeadlockAfterError::NotReported,
                 };
                 self.recover_failure(f, deadlock)
             }
@@ -316,8 +322,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let ends = match &failure {
                     TraceFailure::Deadlock(_)
                     | TraceFailure::EvalError(EvalErrorSite::Expansion(..)) => FiniteEnd::Expanded,
-                    _ if path.last().is_some_and(|step| step.2) => FiniteEnd::Pruned,
-                    _ => FiniteEnd::Stored,
+                    TraceFailure::Invariant(_)
+                    | TraceFailure::InitialProperty
+                    | TraceFailure::ActionProperty(_)
+                    | TraceFailure::EvalError(
+                        EvalErrorSite::InitialState
+                        | EvalErrorSite::SuccessorConstraint(_)
+                        | EvalErrorSite::SuccessorUnassigned(_)
+                        | EvalErrorSite::SuccessorCheck(_),
+                    )
+                    | TraceFailure::Liveness => match path.last().is_some_and(|step| step.2) {
+                        true => FiniteEnd::Pruned,
+                        false => FiniteEnd::Stored,
+                    },
                 };
                 Some(FiniteTrace::new(states.len(), ends).ok_or_else(|| {
                     Fault::unsupported("a trace too short for the failure TLC prints it for")
@@ -570,7 +587,9 @@ pub(super) fn replay_stack(decision: &tr::DecidedRecovery, replay: Replay) -> Ke
         ReplayRule::Recorded => KeepCallStack::Recorded(replay),
         ReplayRule::Override { .. } | ReplayRule::Off => match replay {
             Replay::Skipped => KeepCallStack::Cleared,
-            _ => KeepCallStack::Kept,
+            Replay::Quiet | Replay::Deadlock | Replay::Violated(_) | Replay::Raised { .. } => {
+                KeepCallStack::Kept
+            }
         },
     }
 }

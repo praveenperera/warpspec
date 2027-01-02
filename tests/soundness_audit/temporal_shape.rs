@@ -262,7 +262,7 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
     );
     let spill_dir = dir.path().join("spill");
     let spill = arg(&spill_dir);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -847,7 +847,7 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
         "---- MODULE InitEnabledUndef ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ UNCHANGED x\nSpec == Init /\\ [][Next]_x\nInv == x = 0\nProp == <>~ENABLED (x' > x)\n====\n",
         "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -876,7 +876,7 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
         "---- MODULE OpParamBoxAction ----\nVARIABLE x\nvars == x\nx0 == x\nInit == x = TRUE\nNext == x' = ~x\nSpec == Init /\\ [][Next]_vars\nx2(def_arg) == def_arg\nx1(def_arg(_)) == def_arg([][x']_x0)\nProp2 == x1(x2)\n====\n",
         "SPECIFICATION Spec\nPROPERTY Prop2\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -1105,7 +1105,7 @@ fn tableau_classification_refuses_effectful_constant_prints_without_running_them
         );
         let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
         let (tla_p, cfg_p) = write_spec(dir.path(), name, &tla, cfg);
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 arg(&tla_p),
@@ -1801,7 +1801,7 @@ fn many_infinitely_often_promises_and_lasso_length_match_tlc() {
          ====\n",
         "SPECIFICATION LSpec\nPROPERTY ClockSettles\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),

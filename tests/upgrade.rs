@@ -1226,7 +1226,7 @@ fn check_lock(exe: &Path, work: &Path) {
 fn byte_identical_reinstall_keeps_warm_alias_checks() {
     let t = tmp();
     let spec = harness::repo().join("tests/specs/AliasTraceLen.tla");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let work = t.path().join(format!("work-{backend}"));
         let bindir = work.join("bin");
         let exe = install_alone(&bindir);

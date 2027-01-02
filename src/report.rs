@@ -9,7 +9,11 @@ mod fallback;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
-pub(crate) use fallback::{Decline, Fallback, FallbackKind, Route};
+pub(crate) use fallback::{
+    CompareCounts, CompareMismatch, CompareReport, CompareStatus, CompiledCompareOutcome,
+    CompiledCompareSide, Decline, Fallback, FallbackKind, Route, Tier0CompareOutcome,
+    Tier0CompareSide,
+};
 mod render;
 mod simulate;
 mod stop;
@@ -30,19 +34,34 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use stop::StopExtras;
-pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, uncompiled, usage};
+pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
 use transcript::OrderedTranscript;
-use warpspec_abi::finalization::CheckKind;
+use warpspec_abi::{
+    finalization::CheckKind,
+    wire::{CheckpointReport, LivenessStats, VisitedIndex},
+};
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
 
+/// What the compiled search that gave an answer used, which only a report of that answer shows
+#[derive(Default)]
+pub(crate) struct SearchEvidence {
+    /// Whether the model held values as handles into its interned arena
+    pub(crate) handles: bool,
+    pub(crate) index: Option<VisitedIndex>,
+    pub(crate) liveness: Option<LivenessStats>,
+    pub(crate) checkpoint: Option<CheckpointReport>,
+}
+
+/// What a check came to. Only an answer carries what its search found, and only
+/// [`Output::settle`] publishes one
 pub(crate) enum Completion {
-    Paused,
+    /// The search was saved here before it ended
+    Paused(CheckpointReport),
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
-    Answer(Answer),
+    Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
     Encoding {
         name: String,
@@ -144,8 +163,6 @@ pub(crate) struct Output {
     /// Shows the search's counts until the answer is ready
     progress: Option<Reporter>,
     pub(crate) decline: Option<crate::dispatch::eligibility::Decline>,
-    pub(crate) checkpoint: Option<warpspec_abi::wire::CheckpointReport>,
-    pub(crate) handles: bool,
     /// The model the check compiled last
     model: Option<model::Model>,
     compile_stop: Option<CompileStop>,
@@ -154,6 +171,10 @@ pub(crate) struct Output {
     path: Option<Started>,
     /// What came of a probe the check did not adopt, and the seconds it ran
     outrun: Option<(Outrun, f64)>,
+    /// The active tier-0 race policy for this check
+    race_policy: Option<crate::dispatch::tier0::RacePolicy>,
+    /// Cross-engine comparison metadata recorded under `RacePolicy::CompareBoth`
+    comparison: Option<CompareReport>,
     /// How the check handled hitting an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling
     compile_deadline: Option<CompileDeadline>,
     /// The cache entry the compiled code came from, none when the check compiled nothing or
@@ -165,9 +186,6 @@ pub(crate) struct Output {
     pub(crate) dfid: Option<Dfid>,
     /// The levels a depth-first search started, once its live reports ended
     deepened: Vec<Deepening>,
-    pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
-    /// What the compiled search's liveness pass used
-    pub(crate) liveness: Option<warpspec_abi::wire::LivenessStats>,
     pub(crate) hint: Option<&'static str>,
     /// The state dump the search writes beside its destination
     state_dump: Option<Staged>,
@@ -253,6 +271,11 @@ impl Output {
         self.answered_by(path, started, Answerer::Tier0Probe);
     }
 
+    /// The path of the run that last set out to answer the check
+    pub(crate) fn answered_path(&self) -> Option<&Path> {
+        self.path.as_ref().map(|started| &started.path)
+    }
+
     /// Records that the check goes on to `stage`
     pub(crate) fn reached(&mut self, stage: Stage) {
         self.stage = stage;
@@ -268,10 +291,32 @@ impl Output {
         self.compile_deadline = Some(outcome);
     }
 
+    /// Records the typed outcome of comparing tier 0 and the compiled engine
+    pub(crate) fn record_comparison(&mut self, report: CompareReport) {
+        self.comparison = Some(report);
+    }
+
     /// What the tier-0 interpreter did in this check, none where it did not run. `stopped` says
     /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
     /// a refusal or the probe before that run is named
     fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
+        if let Some(compare) = &self.comparison {
+            let outcome = if stopped.is_some() {
+                "declined"
+            } else {
+                "promoted"
+            };
+            let mut tier0 = json!({
+                "outcome": outcome,
+                "policy": crate::dispatch::tier0::RacePolicy::CompareBoth.as_wire(),
+                "seconds": compare.tier0.elapsed.as_secs_f64(),
+                "compare": compare.describe(stopped.is_some()),
+            });
+            if let Some(Halt::Unsupported(why) | Halt::Other(why)) = stopped {
+                tier0["reason"] = json!(why);
+            }
+            return Some(tier0);
+        }
         let (outcome, cause, seconds) = match (&self.path, stopped) {
             (
                 Some(Started {
@@ -338,7 +383,7 @@ impl Output {
             )
             | (
                 Some(Started {
-                    path: Path::Compiled(_) | Path::Device(..),
+                    path: Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_),
                     ..
                 })
                 | None,
@@ -353,6 +398,9 @@ impl Output {
             Some(Cause::TookOver(fallback)) => fallback.describe(&mut tier0),
             Some(Cause::Unanswered(why)) => tier0["reason"] = json!(why),
             None => {}
+        }
+        if let Some(policy) = self.race_policy {
+            tier0["policy"] = json!(policy.as_wire());
         }
         if let Some(deadline) = self.compile_deadline {
             tier0["compile_deadline"] = json!(deadline);
@@ -507,9 +555,9 @@ impl Output {
             stage: Stage::Options,
             path: None,
             outrun: None,
+            race_policy: Some(r.race_policy),
+            comparison: None,
             compile_deadline: None,
-            handles: false,
-            checkpoint: None,
             cache: None,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
@@ -523,8 +571,6 @@ impl Output {
             json,
             dfid: None,
             deepened: Vec::new(),
-            index: None,
-            liveness: None,
             hint: None,
             state_dump: None,
             limit: None,
@@ -538,7 +584,7 @@ impl Output {
 
     /// Stops before startup has an effect owner
     pub(crate) fn stop(self, why: Stop) -> ExitCode {
-        stop::show(&self, &why, &[], StopExtras::None)
+        stop::show(&self, &why, &[])
     }
 
     /// Only a resolved answer with a complete transcript can commit the check's writes
@@ -552,17 +598,19 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused) => {
+            Ok(Completion::Paused(saved)) => {
                 if self.json {
-                    println!("{}", draft::paused(&self, 3, &startup));
-                } else if let Some(c) = &self.checkpoint {
-                    println!("Search paused. Checkpoint saved in {}", c.dir.as_str());
+                    println!("{}", draft::paused(&self, &saved, 3, &startup));
+                } else {
+                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
                 }
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
-            Ok(Completion::Answer(answer)) => self.settle(answer, &startup, effects, state_dump),
+            Ok(Completion::Answer(answer, evidence)) => {
+                self.settle(answer, &evidence, &startup, effects, state_dump)
+            }
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
             Ok(Completion::Encoding { name, limit }) => {
                 stop::encoding(&self, &startup, &name, limit)
@@ -571,7 +619,7 @@ impl Output {
                 stop::runner_encoding(&self, &startup, &message, reason)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
-            Err(stop) => stop::show(&self, &stop, &startup, StopExtras::None),
+            Err(stop) => stop::show(&self, &stop, &startup),
         }
     }
 
@@ -580,13 +628,14 @@ impl Output {
     fn settle(
         &self,
         mut answer: Answer,
+        evidence: &SearchEvidence,
         startup: &[Vec<String>],
         effects: &CheckEffects,
         state_dump: Option<Staged>,
     ) -> ExitCode {
         let held = match answer.prepare(self.json && !self.no_trace) {
             Ok(held) => held,
-            Err(stop) => return stop::show(self, &stop, startup, StopExtras::None),
+            Err(stop) => return stop::show(self, &stop, startup),
         };
         // TLC reports a counterexample file it cannot write as a failed POSTCONDITION, which
         // only its own message stream shows
@@ -609,11 +658,10 @@ impl Output {
         let resolved = match answer.resolve(self) {
             Ok(resolved) => resolved,
             Err(ResolveStop::Verdict(why)) => {
-                return stop::show(self, &Stop::Unsupported(why), startup, StopExtras::None);
+                return stop::show(self, &Stop::Unsupported(why), startup);
             }
             Err(ResolveStop::Checks(why)) => {
-                let checks = StopExtras::Checks(answer.final_checks());
-                return stop::show(self, &Stop::Unsupported(why), startup, checks);
+                return stop::checks(self, why, answer.final_checks(), startup);
             }
         };
         let transcript = match OrderedTranscript::of(&resolved) {
@@ -643,6 +691,7 @@ impl Output {
                 traces: answer.trace_dumps(),
             },
             resolved: &resolved,
+            evidence,
         })
     }
 
@@ -657,11 +706,16 @@ impl Output {
 }
 
 impl Completion {
+    /// The answer of a search that left no evidence but `result`, as the interpreter's does
     pub(crate) fn finished(result: warpspec_interp::FinalReport) -> Self {
-        Self::Answer(Answer::Finished(Box::new(result)))
+        Self::searched(result, SearchEvidence::default())
+    }
+    /// The answer of a compiled search, with what it used
+    pub(crate) fn searched(result: warpspec_interp::FinalReport, evidence: SearchEvidence) -> Self {
+        Self::Answer(Answer::Finished(Box::new(result)), Box::new(evidence))
     }
     pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
-        Self::Answer(Answer::Settled(Box::new(report)))
+        Self::Answer(Answer::Settled(Box::new(report)), Box::default())
     }
     /// The stop of a check whose only engine is the compiler, which declined it for `why`
     pub(crate) fn declined(why: String) -> Self {
@@ -669,6 +723,16 @@ impl Completion {
             why,
             interpreter: None,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Halt, Output};
+    use serde_json::Value;
+
+    pub(crate) fn tier0_json(output: &Output, stopped: bool) -> Option<Value> {
+        output.tier0(stopped.then_some(Halt::Other("stopped")))
     }
 }
 

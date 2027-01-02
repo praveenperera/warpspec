@@ -184,7 +184,8 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 /// reports that violation and then stops on the CONSTRAINT error at x = 1, exiting 75 after 2
 /// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after
 /// the two Init and CONSTRAINT print pairs. DFID and simulation compute all of Init
-/// first and print its three lines before the two CONSTRAINT lines
+/// first and print its three lines before the two CONSTRAINT lines, and name x = 1 as the
+/// state the CONSTRAINT error happened in
 #[test]
 fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
     use crate::evaluation_order::{Decline, assert_declined};
@@ -301,10 +302,12 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     (_, "dfid") => {
                         assert_eq!(out.status.code(), Some(75), "{at}: {v}");
                         assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-                        assert!(v["trace"].is_null(), "{at}: {v}");
                         let (totals, prints) = if name == "LateCut" {
+                            assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}: {v}");
+                            assert_eq!(v["trace"][0]["vars"]["x"], 1, "{at}: {v}");
                             ((1, 3, 1), simulated_cut_prints.clone())
                         } else {
+                            assert!(v["trace"].is_null(), "{at}: {v}");
                             ((0, 0, 0), serde_json::json!([]))
                         };
                         assert_eq!(counts(&v), totals, "{at}: {v}");

@@ -15,6 +15,7 @@
 //! An atom several places test is a function of its own ([`Atoms::build`]), as an
 //! `ENABLED` or a step of Next walks the whole of its action
 
+use crate::pipeline::DeclineRule;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -878,7 +879,10 @@ pub fn pruned_properties<'a>(
             for (i, body) in bodies.enumerate() {
                 let raw = held.hold(code(i))?;
                 if raw & !warpspec_abi::PRUNED_PROPERTY_INDEX_MASK != 0 {
-                    return held.hold(l.no("more properties than a pruned property code holds"));
+                    return held.hold(l.no(
+                        DeclineRule::LoweringCapacityLimit,
+                        "more properties than a pruned property code holds",
+                    ));
                 }
                 let code = warpspec_abi::PRUNED_PROPERTY | raw;
                 b.block(|b| held.hold(Ctx::check(l, s.clone(), t.clone(), b, body, code)))?;

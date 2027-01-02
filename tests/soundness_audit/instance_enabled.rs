@@ -11,7 +11,7 @@
 use serde_json::Value;
 
 use crate::harness::{AUTO_COLD, counts};
-use crate::support::{self, check, modes, write_spec};
+use crate::support::{check, modes, write_spec};
 
 /// An instantiated module whose ENABLEDs TLC takes over `a` and `b`, with `y` left to the
 /// instantiating module's `y`
@@ -72,8 +72,6 @@ KNat == e \\in Nat
 enum Tlc {
     /// Exit 0 with distinct, generated states and depth
     Passes(u64, u64, u64),
-    /// [`Tlc::Passes`] by the interpreter, where compiled search refuses the spec
-    Interpreted(u64, u64, u64),
     /// Exit 13 for the named temporal PROPERTY, and with liveness skipped exit 0 with
     /// distinct and generated states
     Live(&'static str, u64, u64),
@@ -86,7 +84,7 @@ fn assert_tlc(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: T
         std::fs::write(dir.path().join(format!("{name}.tla")), text).expect("write a module");
     }
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let runs = match backend {
             "jit" | "rustc" => modes(dir.path(), backend).to_vec(),
             // tier 0 runs no compact or spilled search
@@ -96,10 +94,6 @@ fn assert_tlc(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: T
             let skipped = extra.iter().any(|a| a == "--skip-liveness");
             let (code, v) = check(&spec, &conf, backend, &extra);
             let at = format!("{what} on {backend} {extra:?}");
-            if matches!((want, backend), (Tlc::Interpreted(..), "jit" | "rustc")) {
-                support::assert_report(&at, code, v, &support::Tlc::Unsupported);
-                continue;
-            }
             assert_report(&at, code, &v, want, skipped);
         }
     }
@@ -107,7 +101,7 @@ fn assert_tlc(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: T
 
 fn assert_report(at: &str, code: Option<i32>, v: &Value, want: Tlc, skipped: bool) {
     match want {
-        Tlc::Passes(distinct, generated, depth) | Tlc::Interpreted(distinct, generated, depth) => {
+        Tlc::Passes(distinct, generated, depth) => {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(v["result"], "ok", "{at}: {v}");
             assert_eq!(counts(v), (distinct, generated, depth), "{at}: {v}");
@@ -160,7 +154,7 @@ Inv == /\\ Merge!CanStep
 
 /// TLC: `I!CanStay` guards Next and holds on every state, as `UNCHANGED a` assigns C's own
 /// `a` the value of `x % 2`, so Next counts 0 to 3 and never takes the step to 10 (exit 0,
-/// 4 distinct, 5 generated, depth 4). Compiled search has no such guard as an action's entry
+/// 4 distinct, 5 generated, depth 4)
 #[test]
 fn an_instance_enabled_guarding_next_counts_its_states() {
     let tla = "---- MODULE M ----
@@ -178,7 +172,7 @@ Next == /\\ y' = y
         tla,
         "INIT Init\nNEXT Next\n",
         &[("C", C)],
-        Tlc::Interpreted(4, 5, 4),
+        Tlc::Passes(4, 5, 4),
     );
 }
 
@@ -335,5 +329,39 @@ fn fairness_an_instance_states_primes_its_own_variables_apart() {
     for (what, spec, property, want) in cases {
         let cfg = format!("SPECIFICATION {spec}\nPROPERTY {property}\n");
         assert_tlc(what, FAIRNESS, &cfg, &[("Fair", FAIR)], want);
+    }
+}
+
+/// TLC: an ENABLED inside an action whose own ENABLED weak fairness asks starts from no
+/// assigned variable, so `Shut` may assign `x` again though `Move` has assigned it. `Done`
+/// holds where both actions are fair (exit 0, 6 distinct, 6 generated, depth 6), and fails
+/// where `Move` is not (exit 13)
+#[test]
+fn an_enabled_inside_a_fair_action_forgets_what_the_action_assigned() {
+    let tla = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\\ y = 0
+Open == y = 0 /\\ y' = 1 /\\ x' = x
+Shut == ENABLED (y = 0 /\\ x' = 9 /\\ y' = 7)
+Move == x < 2 /\\ x' = x + 1 /\\ ~Shut /\\ ~ENABLED Open /\\ y' = 0
+Next == Open \\/ Move
+Fair == Init /\\ [][Next]_vars /\\ WF_vars(Open) /\\ WF_vars(Move)
+Half == Init /\\ [][Next]_vars /\\ WF_vars(Open)
+Done == <>(x = 2)
+====
+";
+    for (spec, want) in [
+        ("Fair", Tlc::Passes(6, 6, 6)),
+        ("Half", Tlc::Live("Done", 6, 6)),
+    ] {
+        assert_tlc(
+            &format!("a nested ENABLED under {spec}"),
+            tla,
+            &format!("SPECIFICATION {spec}\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n"),
+            &[],
+            want,
+        );
     }
 }

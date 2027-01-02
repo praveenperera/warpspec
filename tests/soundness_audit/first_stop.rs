@@ -1046,8 +1046,16 @@ fn check_simulate_preserves_explicit_seed_provenance() {
             spec,
         ]);
         let v = json(&out);
+        let drawn = v["prints"][0].as_str().unwrap_or_default();
+        assert!(drawn.parse().is_ok_and(|n: u32| n <= 1000), "{b}: {v}");
+        // the one draw in 1001 that Inv allows
+        if drawn == "106" {
+            assert_eq!(out.status.code(), Some(0), "{b}: {v}");
+            continue;
+        }
         assert_eq!(out.status.code(), Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(v["trace"][0]["tla"]["x"], drawn, "{b}: {v}");
     }
 }
 
@@ -1361,23 +1369,28 @@ After == PrintT(<<\"POST-AFTER-FAILED-TRACE\", TLCGet(\"level\")>>)
             vec!["--compact", "64", "--spill", arg(d), "--spill-ram", "16M"],
         ),
     ] {
-        let mut args = vec![
-            "check",
-            "--json",
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--threads",
-            "1",
-        ];
-        args.extend(extra);
-        args.push(arg(&tla));
-        args.push(arg(&cfg_over));
-        let out = run(&args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{mode}: {v}");
-        assert_eq!(v["trace_rebuild"], "too_many_next_states", "{mode}: {v}");
-        assert_eq!(v["postcondition"], Value::Null, "{mode}: {v}");
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let mut args = vec![
+                "check",
+                "--json",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+            ];
+            args.extend(&extra);
+            args.push(arg(&tla));
+            args.push(arg(&cfg_over));
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{mode} {backend}: {v}");
+            assert_eq!(
+                v["trace_rebuild"], "too_many_next_states",
+                "{mode} {backend}: {v}"
+            );
+            assert_eq!(v["postcondition"], Value::Null, "{mode} {backend}: {v}");
+        }
     }
 }
 
@@ -1440,8 +1453,9 @@ fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
 }
 
 /// TLC (2026.11.28) stops during Init with two states on the queue after an invariant raises,
-/// and prints 2 / 2 / 2 at depth 1. It prints no totals where a property fails on an initial
-/// state. Init never finished either way, so no report counts the initial states
+/// and prints 2 / 2 / 2 at depth 1, without naming the state. It prints no totals where a
+/// property fails on an initial state. Init never finished either way, so no report counts the
+/// initial states
 #[test]
 fn interrupted_init_counts_only_the_states_reached() {
     let dir = tempfile::tempdir().unwrap();
@@ -1487,7 +1501,7 @@ Prop == x = 0
                 );
                 assert_eq!(v["violations"].as_array().unwrap().len(), 2, "{v}");
                 assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0);
-                assert_eq!(v["violations"][1]["trace"][0]["vars"]["x"], 1);
+                assert!(v["violations"][1]["trace"].is_null(), "{backend}: {v}");
             } else {
                 for totals in ["stopped_bfs", "compiled_bfs"] {
                     assert!(v[totals].is_null(), "{backend} {totals}: {v}");

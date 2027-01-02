@@ -90,8 +90,6 @@ pub enum ValueSources {
     /// Ordinary checks account for the diagnostic replay
     #[default]
     Tracked,
-    /// The first invariant check sees delayed function errors before diagnostic replay.
-    InitialInvariant,
     /// A VIEW that reads values the diagnostic pass may have built, but builds none with a source
     Inherited,
     /// FastTool evaluates graph atoms, and a VIEW that reads no such value, without any
@@ -100,13 +98,13 @@ pub enum ValueSources {
 
 impl ValueSources {
     pub fn tracks_expressions(self) -> bool {
-        matches!(self, Self::Tracked | Self::InitialInvariant)
+        matches!(self, Self::Tracked)
     }
 
     /// What leaves a receiver whose `handler` runs only where it holds a source
-    pub(super) fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
+    fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
         match self {
-            Self::Tracked | Self::InitialInvariant => handler(fault),
+            Self::Tracked => handler(fault),
             Self::None => fault,
             Self::Inherited if fault.class().exit_depends_on_source() => {
                 Fault::unsupported(format!(
@@ -249,7 +247,12 @@ impl<'a> Budget<'a> {
 
     /// Apply a value's exception handler only when TLC can attach a source
     pub fn on_source(self, handler: impl FnOnce(Fault) -> Fault) -> impl FnOnce(Fault) -> Fault {
-        move |fault| self.sources.caught(fault, handler)
+        move |fault| self.caught(fault, handler)
+    }
+
+    /// What `handler` makes of `fault` where it leaves a value TLC can give a source
+    pub fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
+        self.sources.caught(fault, handler)
     }
 
     /// The evaluator callback, or `Unsupported` outside evaluation

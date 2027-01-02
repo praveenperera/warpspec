@@ -1,6 +1,7 @@
 //! The compiled attempt, independent of which engine ultimately answered.
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 use warpspec_abi::{TrapClass, TrapReason, wire::claim::TrapStage};
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_interp::CompileDecline;
@@ -164,5 +165,122 @@ impl Fallback {
         if let FallbackKind::Trapped(trap, _) = self.kind {
             tier0["fallback_trap"] = json!(trap.as_wire());
         }
+    }
+}
+
+/// Overall agreement status when both tier 0 and the compiled engine run to completion
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompareStatus {
+    Agreed,
+    Mismatch,
+    BothStopped,
+}
+
+/// Typed reason why tier 0 and the compiled engine disagreed under comparison mode
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompareMismatch {
+    Verdict,
+    Counts,
+    Postcondition,
+    CompiledUnanswered,
+    Tier0Unanswered,
+    Dispute,
+    SourcesChanged,
+}
+
+/// Typed outcome of the tier-0 probe in comparison mode
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tier0CompareOutcome {
+    Answered,
+    Dispute,
+    EffectsBlocked,
+    SourcesChanged,
+    Limit,
+    Unsupported,
+    Fault,
+    Stopped,
+}
+
+/// Typed outcome of the compiled engine in comparison mode
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompiledCompareOutcome {
+    Answered,
+    Declined,
+    EncodingOverflow,
+    Fault,
+    NoCargo,
+    Paused,
+    Stopped,
+}
+
+/// Search totals compared across tier 0 and the compiled engine
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct CompareCounts {
+    pub(crate) distinct: u64,
+    pub(crate) generated: u64,
+    pub(crate) depth: u64,
+}
+
+/// Tier-0 side of a cross-engine comparison
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tier0CompareSide {
+    pub(crate) outcome: Tier0CompareOutcome,
+    pub(crate) verdict: Option<&'static str>,
+    pub(crate) counts: Option<CompareCounts>,
+    pub(crate) elapsed: Duration,
+}
+
+/// Compiled side of a cross-engine comparison
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledCompareSide {
+    pub(crate) outcome: CompiledCompareOutcome,
+    pub(crate) verdict: Option<&'static str>,
+    pub(crate) counts: Option<CompareCounts>,
+}
+
+/// Typed diagnostic record of a dual-engine comparison run
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompareReport {
+    pub(crate) status: CompareStatus,
+    pub(crate) mismatch: Option<CompareMismatch>,
+    pub(crate) tier0: Tier0CompareSide,
+    pub(crate) compiled: CompiledCompareSide,
+}
+
+impl CompareReport {
+    /// Serializes the comparison record. Stopped reports omit verdicts and counts so no part of
+    /// an answer leaks through a stopped report
+    pub(super) fn describe(&self, stopped: bool) -> Value {
+        let mut tier0 = json!({
+            "outcome": self.tier0.outcome,
+            "seconds": self.tier0.elapsed.as_secs_f64(),
+        });
+        let mut compiled = json!({
+            "outcome": self.compiled.outcome,
+        });
+        if !stopped {
+            if let Some(verdict) = self.tier0.verdict {
+                tier0["verdict"] = json!(verdict);
+            }
+            if let Some(counts) = self.tier0.counts {
+                tier0["counts"] = json!(counts);
+            }
+            if let Some(verdict) = self.compiled.verdict {
+                compiled["verdict"] = json!(verdict);
+            }
+            if let Some(counts) = self.compiled.counts {
+                compiled["counts"] = json!(counts);
+            }
+        }
+        json!({
+            "status": self.status,
+            "mismatch": self.mismatch,
+            "tier0": tier0,
+            "compiled": compiled,
+        })
     }
 }

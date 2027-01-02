@@ -415,7 +415,7 @@ fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
         breadth_first_past(&tla, cfg, &[], writes.then_some(Decline::Effects), passed);
         let dir = tempfile::tempdir().unwrap();
         let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for flags in modes(dir.path(), backend).into_iter().skip(1) {
                 let (code, v) = check(&p, &f, backend, &flags);
                 if writes {
@@ -599,7 +599,7 @@ CHECK_DEADLOCK FALSE
         &tla,
         include_str!("../../crates/ptx/fixtures/SwapKeys.cfg"),
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for extra in modes(dir.path(), backend) {
             let (code, v) = check(&p, &f, backend, &extra);
             assert_eq!(code, Some(0), "{backend} {extra:?}: {v}");
@@ -730,7 +730,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
     if matches!(expr, "Cardinality(Nat)" | "Cardinality(UNION {Nat})") {
         let dir = tempfile::tempdir().unwrap();
         let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for flags in modes(dir.path(), backend).into_iter().skip(1) {
                 let (code, v) = check(&p, &f, backend, &flags);
                 match declined {
@@ -801,7 +801,7 @@ Next == x' = {expr}
     breadth_first_past(&tla, cfg, extra, declined, verify);
     let dir = tempfile::tempdir().unwrap();
     let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for mut flags in modes(dir.path(), backend).into_iter().skip(1) {
             flags.extend(extra.iter().map(|s| s.to_string()));
             let (code, v) = check(&p, &f, backend, &flags);

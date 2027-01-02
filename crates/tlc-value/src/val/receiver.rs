@@ -10,7 +10,7 @@ use warpspec_value::error::Fault;
 use warpspec_value::error::R;
 
 use super::Value;
-use super::budget::{Budget, ValueSources};
+use super::budget::Budget;
 use super::lazy::{Lazy, LazySet};
 
 /// A fault raised inside a receiver's operation, before the receiver's handler
@@ -36,21 +36,6 @@ impl LazySet {
         operation: impl FnOnce() -> Raised<T>,
     ) -> R<T> {
         operation().map_err(|Unhandled(fault)| self.handled(fault, budget))
-    }
-
-    /// Run `operation` as this set's test of the member `x`
-    pub(super) fn receive_member(
-        &self,
-        x: &Value,
-        budget: Budget<'_>,
-        operation: impl FnOnce() -> Raised<bool>,
-    ) -> R<bool> {
-        operation().map_err(|Unhandled(fault)| match (budget.sources, &**self, x) {
-            // FastTool calls the function before the replay that attaches a
-            // source to the product. Its error class decides the initial trace.
-            (ValueSources::InitialInvariant, Lazy::Product(_), Value::LazyFun(_)) => fault,
-            _ => self.handled(fault, budget),
-        })
     }
 
     // CallStackTool copies SetPredValue without its source. A held set
@@ -95,9 +80,7 @@ impl Value {
         operation().map_err(|Unhandled(fault)| match self {
             Value::Lazy(set) => set.handled(fault, budget),
             Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => match source() {
-                SetSource::Expression => budget
-                    .sources
-                    .caught(fault, |fault| fault.wrapped().sourced()),
+                SetSource::Expression => budget.caught(fault, |fault| fault.wrapped().sourced()),
                 SetSource::None => fault,
             },
             Value::Bool(_)
@@ -132,4 +115,59 @@ pub(super) fn unrecorded() -> SetSource {
 /// A fault raised inside a receiver's operation
 pub(super) fn raise<T>(fault: Fault) -> Raised<T> {
     Err(fault.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::val::ValueSources;
+
+    /// With no sources no handler runs, so an error keeps the class it was raised with whatever
+    /// set it leaves. Where a handler runs, only a set an expression built replaces the class
+    #[test]
+    fn only_a_source_replaces_the_class_an_error_was_raised_with() {
+        let interval = || Value::Lazy(LazySet::new(Lazy::Interval(1, 2)));
+        let of_a_module = [
+            Lazy::Interval(1, 2),
+            Lazy::Nat,
+            Lazy::Int,
+            Lazy::Strings,
+            Lazy::Seq(interval()),
+        ];
+        let of_an_expression = [
+            Lazy::Subset(interval()),
+            Lazy::FunSet(interval(), interval()),
+            Lazy::Product(vec![interval(), interval()]),
+            Lazy::cup(interval(), interval()),
+        ];
+        let raised = [
+            Fault::eval("core"),
+            Fault::Method("method".into()),
+            Fault::undefined("undefined"),
+            Fault::module("module"),
+            Fault::overflow("overflow"),
+            Fault::assert("assert"),
+        ];
+        let tracked = Budget::TLC32_TEST;
+        let fast = tracked.with_sources(ValueSources::None);
+        let leaves = |set: &LazySet, fault: &Fault, budget| {
+            set.receive(budget, || raise::<()>(fault.clone()))
+                .expect_err("the fault raised inside")
+        };
+        for fault in &raised {
+            for set in of_a_module.clone().map(LazySet::new) {
+                assert_eq!(&leaves(&set, fault, fast), fault);
+                assert_eq!(&leaves(&set, fault, tracked), fault);
+            }
+            for set in of_an_expression.clone().map(LazySet::new) {
+                assert_eq!(&leaves(&set, fault, fast), fault);
+                let wrapped = Fault::Sourced(fault.message().into());
+                assert_eq!(leaves(&set, fault, tracked), wrapped);
+            }
+        }
+        let refusal = Fault::unsupported("refusal");
+        for set in of_an_expression.map(LazySet::new) {
+            assert_eq!(leaves(&set, &refusal, tracked), refusal);
+        }
+    }
 }

@@ -477,7 +477,7 @@ fn finite_sets_compared_with_infinite_ones_fail_as_tlc_does() {
 }
 
 fn initial_comparison((body, state): (&str, &str)) {
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         for (at, (code, v)) in check_modes(&module(body), &cfg(body), &[], backend) {
             assert_answer(
                 &at,

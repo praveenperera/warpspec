@@ -26,7 +26,10 @@ struct Want {
     tlc: i32,
 }
 
-const BACKENDS: [&str; 4] = ["interp", "auto", "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", "auto", "jit", "rustc"],
+    fast: &["interp", "auto", "jit"],
+};
 
 const PASSED: &[&str] = &["3 states generated, 2 distinct states found, 0 states left on queue."];
 

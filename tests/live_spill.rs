@@ -209,7 +209,7 @@ fn an_ordered_search_knows_states_in_spilled_runs() {
     let d = dir.to_str().expect("utf-8 path");
     let level = ("LiveRuntimeReturn", "LiveRuntimeReturn");
     let known = ("LiveRuntimeReturn", "LiveRuntimeReturnTyped");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let on = |(spec, cfg): (&str, &str)| {
             let (spec, cfg) = (
                 format!("specs/regress/{spec}.tla"),

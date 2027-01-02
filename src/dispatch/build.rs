@@ -9,8 +9,8 @@
 //! publish a result computed past an unvalidated or skipped write
 
 use super::{
-    CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility, lower_decline,
-    prepare,
+    CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility,
+    lower_decline, prepare,
 };
 use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
-use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+use warpspec_gen::pipeline::CompileOptions;
 use warpspec_interp::{
     self as interp, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, RunConfig, StartupOutcome,
     StartupWrite, Stop,
@@ -214,8 +214,7 @@ fn build(
         Ok(snapshot) => snapshot,
         Err(e) => return Ok(Outcome::Declined(Fallback::startup(e))),
     };
-    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-    let input = match snapshot.compiler_input(request) {
+    let input = match snapshot.compiler_input(CPU_REQUEST) {
         Ok(input) => input,
         Err(e) => return Ok(Outcome::Declined(Fallback::startup(&e))),
     };
