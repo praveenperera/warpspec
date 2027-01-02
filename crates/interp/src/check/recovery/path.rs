@@ -94,19 +94,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             key
         };
-        let same_state = |a: &List<Value>, b: &List<Value>| -> R<bool> {
-            if a.len() != b.len() {
-                return Ok(false);
+        // A state kept under a VIEW still holds its sets as its step built them, so the values
+        // are compared, not their forms
+        let same_state = |generated: &List<Value>, kept: &List<Value>| -> R<bool> {
+            if generated == kept {
+                return Ok(true);
             }
-            for (left, right) in a.iter().zip(b.iter()) {
-                if left != right
-                    && left.graph_copy(m.budget()).map_err(recovered_fault)?
-                        != right.graph_copy(m.budget()).map_err(recovered_fault)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            let _deferred = m.defer(Deferral::Verification);
+            let same = m.fast_tool(|| compare_held_state(kept, generated, m.budget()));
+            Ok(matches!(
+                same.map_err(recovered_fault)?,
+                HeldComparison::Equal
+            ))
         };
         if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
             m.set_rng_state(self.init_rng);
