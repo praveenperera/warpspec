@@ -377,8 +377,8 @@ Each reproducer goes to `<out>/mismatches/<seed>-<index>-<check>-<field>/`. It h
 `.github/workflows/nightly-soundness.yml` calls `.github/workflows/fuzztla-nightly.yml` nightly on master. You can also run the fuzz workflow on `workflow_dispatch` with the spec count, seed, parallelism and minimizer budget as inputs. It never runs on pull requests. It does the following:
 
 1. Builds TLC from source at a fixed tlaplus commit (`TLAPLUS_REV`, rev `faafd17`, the TLC of the first campaign), with an Apache Ant checked against its SHA-512. The v1.8.0 release jar is a rolling pre-release whose bytes change under the same URL, and a fetch by full commit SHA is checked by git.
-2. Builds release binaries of warpspec and xtask, and xtask's TLC-backed tests. Every later job uses this one build.
-3. Runs the TLC-backed tests (`xtask/tests/fuzz_diff.rs`).
+2. Builds release binaries of warpspec and xtask, and xtask's TLC-backed tests (`fuzz_diff` and `trace_validate`). Every later job uses this one build.
+3. Runs the TLC-backed fuzz tests (`xtask/tests/fuzz_diff.rs`) in `tlc-tests`, and runs `xtask/tests/trace_validate.rs` (including ignored tests) plus `formal/check-models.sh` in `tlc-checks`.
 4. Runs a random campaign of 300 specs with every check, seeded from the run ID unless a seed is given. `cargo xtask fuzz diff-plan` splits it into four index ranges that run in parallel with `--first` and `--count`. A spec depends only on the seed and its index, so the ranges check the same specs as one run would.
 5. Combines the ranges' `specs.tsv` files with `cargo xtask fuzz diff-cases`, which fails unless every index from 0 to 299 ran exactly once with the campaign's seed.
 6. Runs a campaign of 25 specs for each adversarial template.

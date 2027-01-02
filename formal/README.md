@@ -61,8 +61,10 @@ an intended change, `--record` rewrites the receipts.
 
 `cargo test --test protocol_models` checks twelve of the baselines and thirty of the faults with
 WarpSpec. The [Lean workflow](../.github/workflows/lean.yml) runs `check-proofs.sh`, requires every
-proof file to be in its audit and replays the symmetry witnesses. No workflow runs
-`check-models.sh`, so run it yourself after changing a model.
+proof file to be in its audit and replays the symmetry witnesses. The
+[nightly TLC workflow](../.github/workflows/fuzztla-nightly.yml) runs `check-models.sh` each night
+on `master` (and on `workflow_dispatch`), and you should still run it yourself after changing a
+model.
 
 WarpSpec 0.4.0's interpreter on one thread gave the same exit code, invariant and counts as TLC on
 every row of the receipts.

@@ -199,7 +199,9 @@ outside the next-state action or the action of a `SPECIFICATION` reached through
 instance, a constraint that fails to evaluate at the last or initial state, an evaluation
 error credited to the wrong clause, a broken or unfair lasso) and checks that each fails
 with the expected diagnosis, while a constraint TLC skips after one that is FALSE may fail
-to evaluate; it needs `java` and the jar.
+to evaluate; it needs `java` and the jar. PR CI skips it, and
+`.github/workflows/fuzztla-nightly.yml` runs all of its tests (`--include-ignored`) each
+night.
 
 ## TLC's own test models
 

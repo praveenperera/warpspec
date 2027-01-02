@@ -45,7 +45,7 @@ UNTESTED = {
     "assets/": "images the README shows",
     "clippy.toml": "lint runs clippy on every pull request",
     "docs/": "documentation",
-    "formal/": "models and receipts formal/check-models.sh checks by hand",
+    "formal/": "models and receipts formal/check-models.sh checks nightly in fuzztla-nightly.yml",
     "justfile": "local commands",
     "results/": "recorded output of maintainer commands",
     "scripts/": "script-tests runs the script tests on every pull request",
