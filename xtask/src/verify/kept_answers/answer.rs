@@ -1,0 +1,593 @@
+//! What a check answered, read from TLC's `-tool` output or a WarpSpec report, and how two
+//! answers differ
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::record::{Mode, Search, Tlc, Way};
+use crate::tlc_cache::is_verdict_exit_code;
+use crate::verify::trace_validate::driver::{ToolMessage, tool_output};
+use crate::verify::traces::canon_tla;
+
+/// A finished check's answer. It has no form for a stop
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Answer {
+    exit: VerdictExit,
+    /// None where the tool reports no totals
+    pub counts: Option<Counts>,
+    /// None for a pass
+    pub failure: Option<Failure>,
+    /// The counterexample's states, each variable's value in TLA+
+    pub trace: Vec<State>,
+    /// Where a liveness counterexample loops back to, counting states from 1
+    pub back_to: Option<usize>,
+    /// What the search printed, in order
+    pub prints: Vec<String>,
+    /// What rebuilding the counterexample printed again, after `prints`
+    pub trace_prints: Vec<String>,
+    /// The register values the model printed as `<<"register", i, v>>`, in order
+    pub registers: Vec<Register>,
+}
+
+pub(super) type State = BTreeMap<String, String>;
+
+/// An exit code TLC gives a verdict with
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "i32")]
+pub(super) struct VerdictExit(i32);
+
+impl VerdictExit {
+    const PASSED: Self = Self(0);
+    const POSTCONDITION: Self = Self(10);
+    const INVARIANT: Self = Self(12);
+}
+
+impl TryFrom<i32> for VerdictExit {
+    type Error = String;
+
+    fn try_from(code: i32) -> Result<Self, String> {
+        if is_verdict_exit_code(code) {
+            Ok(Self(code))
+        } else {
+            Err(format!("exit {code} is no verdict"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Counts {
+    pub generated: u64,
+    pub distinct: u64,
+    pub depth: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Failure {
+    Invariant(String),
+    /// The temporal, action or initial-state properties violated, as the tool lists them. TLC
+    /// sometimes names none
+    Properties(Vec<String>),
+    Deadlock,
+    /// An evaluation or startup error, naming the invariant whose evaluation failed
+    Error {
+        invariant: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Register {
+    pub index: u32,
+    pub value: String,
+}
+
+/// Whether a check passes and, if not, what it found
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Verdict {
+    pub exit: VerdictExit,
+    pub failure: Option<Failure>,
+}
+
+/// A part of an answer that is compared on its own
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    strum_macros::Display,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub(super) enum Aspect {
+    Exit,
+    Failure,
+    /// Some of the properties one behavior violates are not named
+    OtherProperties,
+    Counts,
+    Trace,
+    Prints,
+    /// The search's prints are right, and those of rebuilding the trace are not
+    RepeatedPrints,
+    Registers,
+}
+
+/// Which of WarpSpec's engines gave an answer
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct By {
+    /// None where no engine ran, as for a failed `ASSUME`, or the output does not name it
+    pub engine: Option<Answering>,
+    /// Why the compiled engine, tried first, did not answer
+    pub fallback: Option<Fallback>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    strum_macros::Display,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub(super) enum Answering {
+    Interp,
+    Jit,
+    Rustc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Fallback {
+    /// The report's class of reasons. An older report has none
+    pub kind: Option<String>,
+    pub reason: String,
+}
+
+impl By {
+    /// Why this answer came from the interpreter, where `was` came from a compiled model
+    pub fn no_longer_compiled(&self, was: &Self) -> Option<&Fallback> {
+        let compiled = match was.engine? {
+            Answering::Jit | Answering::Rustc => true,
+            Answering::Interp => false,
+        };
+        // without a fallback, the interpreter's probe was only the first to finish
+        self.fallback.as_ref().filter(|_| compiled)
+    }
+}
+
+/// What one run of a tool came to
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Run {
+    Answered { answer: Answer, by: By },
+    Stopped { kind: String, message: String },
+    TimedOut,
+    NoReport { detail: String },
+}
+
+impl Answer {
+    pub fn verdict(&self) -> Verdict {
+        Verdict {
+            exit: self.exit,
+            failure: self.failure.clone(),
+        }
+    }
+
+    /// The parts of `got` that are not this answer's in `mode`
+    pub fn differences(&self, got: &Self, mode: Mode) -> Vec<Aspect> {
+        let resumed = mode.way() == Way::Recover;
+        let registers = if resumed {
+            // a resumed search evaluates, and so prints, only what is left
+            self.registers.ends_with(&got.registers)
+        } else {
+            self.registers == got.registers
+        };
+        let same = |same: bool, aspect| (!same).then_some(aspect);
+        [
+            same(self.exit_in(mode) == got.exit, Aspect::Exit),
+            self.failure_difference(got),
+            same(self.counts == got.counts, Aspect::Counts),
+            same(
+                self.trace == got.trace && self.back_to == got.back_to,
+                Aspect::Trace,
+            ),
+            self.print_difference(got, resumed),
+            same(registers, Aspect::Registers),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// The exit code `warpspec check` documents for this answer of TLC's. TLC's `-continue` passes
+    /// over violated invariants, and `check --continue` exits 12 for them (`docs/cli.md`)
+    fn exit_in(&self, mode: Mode) -> VerdictExit {
+        let passed_over = mode.way() == Way::Continue
+            && matches!(self.failure, Some(Failure::Invariant(_)))
+            && matches!(self.exit, VerdictExit::PASSED | VerdictExit::POSTCONDITION);
+        if passed_over {
+            VerdictExit::INVARIANT
+        } else {
+            self.exit
+        }
+    }
+
+    fn failure_difference(&self, got: &Self) -> Option<Aspect> {
+        match (&self.failure, &got.failure) {
+            (want, got) if want == got => None,
+            (Some(Failure::Properties(want)), Some(Failure::Properties(_))) if want.is_empty() => {
+                None
+            }
+            (Some(Failure::Properties(want)), Some(Failure::Properties(got)))
+                if !got.is_empty() && got.iter().all(|name| want.contains(name)) =>
+            {
+                Some(Aspect::OtherProperties)
+            }
+            _ => Some(Aspect::Failure),
+        }
+    }
+
+    fn print_difference(&self, got: &Self, resumed: bool) -> Option<Aspect> {
+        // a report lists both in one sequence
+        let (want, got) = (self.all_prints(), got.all_prints());
+        if want == got || resumed && want.ends_with(&got) {
+            return None;
+        }
+        let searched: Vec<_> = self.prints.iter().collect();
+        let only_repeats = !self.trace_prints.is_empty() && got.starts_with(&searched);
+        Some(if only_repeats {
+            Aspect::RepeatedPrints
+        } else {
+            Aspect::Prints
+        })
+    }
+
+    fn all_prints(&self) -> Vec<&String> {
+        self.prints.iter().chain(&self.trace_prints).collect()
+    }
+}
+
+static REGISTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^<<"register", (\d+), (.+)>>$"#).expect("static regex"));
+
+/// Takes the register lines out of `lines`
+fn split_registers(lines: Vec<String>) -> Result<(Vec<String>, Vec<Register>)> {
+    let mut prints = Vec::new();
+    let mut registers = Vec::new();
+    for line in lines {
+        match REGISTER.captures(&line) {
+            Some(found) => registers.push(Register {
+                index: found[1].parse()?,
+                value: canon_tla(&found[2]),
+            }),
+            None => prints.push(line),
+        }
+    }
+    Ok((prints, registers))
+}
+
+static FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)^(?: (?P<inv>Invariant)\s(?P<i>\S+)\sis\sviolated
+        | (?:Action\sproperty|Temporal\sproperty|Property)\s(?P<p>\S+)\s(?:is|was)\sviolated
+        | (?P<plural>Temporal\sproperties)(?:\s(?P<many>.+))?\swere\sviolated
+        | (?P<dead>Deadlock\sreached)
+        | Evaluating\sinvariant\s(?P<e>\S+)\sfailed )",
+    )
+    .expect("static regex")
+});
+static STATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+:(?: <| ?\n)").expect("static regex"));
+
+const STATE_PRINTED: &str = "2217";
+const STATE_WITHOUT_ACTION: &str = "2216";
+const STUTTERING: &str = "2218";
+const BACK_TO_STATE: &str = "2122";
+const TOTALS: &str = "2199";
+const DEPTH: &str = "2194";
+
+/// Reads TLC's answer to `search` from its exit code and `-tool` output
+pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
+    let output = tool_output(stdout)?;
+    let error = output.messages.iter().find(|m| m.severity == 1);
+    let Ok(exit) = VerdictExit::try_from(exit) else {
+        return Ok(Tlc::NoAnswer {
+            exit,
+            message: error
+                .and_then(|m| m.text.lines().find(|l| !l.is_empty()))
+                .unwrap_or("no message")
+                .to_owned(),
+        });
+    };
+    let failure = output
+        .messages
+        .iter()
+        .filter(|m| m.severity == 1)
+        .find_map(|m| named_failure(&m.text))
+        .or_else(|| error.map(|_| Failure::Error { invariant: None }));
+    let mut trace = Vec::new();
+    let mut back_to = None;
+    for message in &output.messages {
+        match message.code.as_str() {
+            STATE_PRINTED | STATE_WITHOUT_ACTION if STATE.is_match(&message.text) => {
+                // a continued search goes on to other counterexamples
+                if !trace.is_empty() && message.text.starts_with("1:") {
+                    break;
+                }
+                let (_, state) = message.text.split_once('\n').unwrap_or_default();
+                trace.push(assignments(state));
+            }
+            STUTTERING => back_to = Some(trace.len()),
+            BACK_TO_STATE => back_to = Some(leading_number(&message.text)?),
+            _ => {}
+        }
+    }
+    if trace.is_empty()
+        && let Some(alone) = output
+            .messages
+            .iter()
+            .find(|m| m.severity == 1 && initial_failure(m))
+    {
+        let (_, state) = alone.text.split_once('\n').unwrap_or_default();
+        trace.push(assignments(state));
+    }
+    let searched = error.map_or(output.printed.len(), |first| first.printed_before);
+    let mut lines = output.printed;
+    let repeated = lines.split_off(searched);
+    let (prints, mut registers) = split_registers(lines)?;
+    let (trace_prints, more) = split_registers(repeated)?;
+    registers.extend(more);
+    Ok(Tlc::Answered(Answer {
+        exit,
+        counts: match search {
+            Search::Breadth | Search::Continue => tlc_counts(&output.messages)?,
+            // none of them reports the totals of one search
+            Search::Deepening | Search::Simulate | Search::Generate => None,
+        },
+        failure,
+        trace,
+        back_to,
+        prints,
+        trace_prints,
+        registers,
+    }))
+}
+
+fn named_failure(text: &str) -> Option<Failure> {
+    let found = FAILED.captures(text)?;
+    let name = |group: &str| found.name(group).map(|m| m.as_str().to_owned());
+    name("i")
+        .map(Failure::Invariant)
+        .or_else(|| name("p").map(|one| Failure::Properties(vec![one])))
+        .or_else(|| {
+            name("plural").map(|_| {
+                Failure::Properties(
+                    name("many").map_or_else(Vec::new, |list| property_names(&list)),
+                )
+            })
+        })
+        .or_else(|| name("dead").map(|_| Failure::Deadlock))
+        .or_else(|| {
+            name("e").map(|invariant| Failure::Error {
+                invariant: Some(invariant),
+            })
+        })
+}
+
+/// The names in TLC's `A, B and C`
+fn property_names(list: &str) -> Vec<String> {
+    list.replace(" and ", ", ")
+        .split(", ")
+        .map(|name| name.trim_end_matches(',').to_owned())
+        .collect()
+}
+
+fn initial_failure(message: &ToolMessage) -> bool {
+    message
+        .text
+        .lines()
+        .next()
+        .is_some_and(|l| l.ends_with(" is violated by the initial state:"))
+}
+
+fn leading_number(text: &str) -> Result<usize> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| eyre!("no state number in {text:?}"))
+}
+
+fn tlc_counts(messages: &[ToolMessage]) -> Result<Option<Counts>> {
+    let last = |code: &str| messages.iter().rev().find(|m| m.code == code);
+    let (Some(totals), Some(depth)) = (last(TOTALS), last(DEPTH)) else {
+        return Ok(None);
+    };
+    let number = |text: &str, name: &str| -> Result<u64> {
+        let (before, _) = text
+            .split_once(name)
+            .ok_or_else(|| eyre!("no {name:?} in {text:?}"))?;
+        let digits = before.trim_end().rsplit(' ').next().unwrap_or_default();
+        digits
+            .replace(',', "")
+            .parse()
+            .wrap_err_with(|| format!("reading {text:?}"))
+    };
+    Ok(Some(Counts {
+        generated: number(&totals.text, "states generated")?,
+        distinct: number(&totals.text, "distinct states found")?,
+        depth: number(&depth.text, ".")?,
+    }))
+}
+
+fn assignments(state: &str) -> State {
+    let mut each: Vec<(String, String)> = Vec::new();
+    for line in state.lines().filter(|l| !l.trim().is_empty()) {
+        let opens = line.strip_prefix("/\\ ").unwrap_or(line);
+        match opens.split_once(" = ") {
+            Some((name, value)) if line.starts_with("/\\ ") || each.is_empty() => {
+                each.push((name.to_owned(), value.to_owned()));
+            }
+            _ => {
+                if let Some((_, value)) = each.last_mut() {
+                    value.push(' ');
+                    value.push_str(line.trim());
+                }
+            }
+        }
+    }
+    each.into_iter()
+        .map(|(name, value)| (name, canon_tla(&value)))
+        .collect()
+}
+
+/// Reads a `warpspec check --json` report
+pub(super) fn of_report(exit: i32, stdout: &str, search: Search) -> Result<Run> {
+    let line = stdout.lines().next_back().unwrap_or_default();
+    let report: Value = serde_json::from_str(line).wrap_err("no JSON report")?;
+    ensure!(
+        report["tool"] == "warpspec" && report["exit_code"] == exit,
+        "the report is not of this run"
+    );
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    if report["result"] == "stopped" {
+        let error = &report["error"];
+        let kind = text(&error["kind"]).ok_or_else(|| eyre!("a stop without a kind"))?;
+        return Ok(Run::Stopped {
+            kind: match error["reason"].as_str() {
+                Some(reason) => format!("{kind}:{reason}"),
+                None => kind,
+            },
+            message: text(&error["message"]).unwrap_or_default(),
+        });
+    }
+    let exit = VerdictExit::try_from(exit).map_err(|e| eyre!(e))?;
+    let failure = match report["result"].as_str() {
+        Some("ok") => None,
+        Some("deadlock") => Some(Failure::Deadlock),
+        Some("error") => Some(Failure::Error {
+            invariant: text(&report["error"]["invariant"]),
+        }),
+        Some("violation") => {
+            let violation = &report["violation"];
+            let name = text(&violation["property"]).ok_or_else(|| eyre!("an unnamed violation"))?;
+            Some(match violation["kind"].as_str() {
+                None | Some("invariant") => Failure::Invariant(name),
+                Some("temporal" | "action" | "initial") => Failure::Properties(vec![name]),
+                Some(other) => color_eyre::eyre::bail!("unknown violation kind {other:?}"),
+            })
+        }
+        other => color_eyre::eyre::bail!("unknown result {other:?}"),
+    };
+    let (trace, back_to) = report_trace(&report)?;
+    let mut lines = Vec::new();
+    for print in report["prints"]
+        .as_array()
+        .ok_or_else(|| eyre!("the report has no prints"))?
+    {
+        let print = print.as_str().ok_or_else(|| eyre!("a print is no text"))?;
+        lines.extend(print.lines().map(str::to_owned));
+    }
+    let (prints, registers) = split_registers(lines)?;
+    let answer = Answer {
+        exit,
+        counts: match search {
+            Search::Breadth | Search::Continue => report_counts(&report)?,
+            Search::Deepening | Search::Simulate | Search::Generate => None,
+        },
+        failure,
+        trace,
+        back_to,
+        prints,
+        trace_prints: Vec::new(),
+        registers,
+    };
+    let by = report_engine(&report)?;
+    Ok(Run::Answered { answer, by })
+}
+
+fn report_engine(report: &Value) -> Result<By> {
+    let attempt = &report["tier0"];
+    let fallback = (attempt["outcome"] == "fallback").then(|| {
+        let text = |name: &str| attempt[name].as_str().map(str::to_owned);
+        let reason = text("reason").ok_or_else(|| eyre!("a fallback without a reason"))?;
+        Ok::<_, color_eyre::Report>(Fallback {
+            kind: text("fallback_kind"),
+            reason,
+        })
+    });
+    Ok(By {
+        engine: serde_json::from_value(report["cpu_backend"].clone())
+            .wrap_err("reading the engine")?,
+        fallback: fallback.transpose()?,
+    })
+}
+
+fn report_counts(report: &Value) -> Result<Option<Counts>> {
+    let Some(totals) = ["stats", "stopped_bfs", "compiled_bfs"]
+        .into_iter()
+        .map(|field| &report[field])
+        .find(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let number = |name: &str| {
+        totals[name]
+            .as_u64()
+            .ok_or_else(|| eyre!("the report's totals have no {name}"))
+    };
+    Ok(Some(Counts {
+        generated: number("generated")?,
+        distinct: number("distinct")?,
+        depth: number("depth")?,
+    }))
+}
+
+fn report_trace(report: &Value) -> Result<(Vec<State>, Option<usize>)> {
+    let states = |list: &Value| -> Result<Vec<State>> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .map(|step| {
+                step["tla"]
+                    .as_object()
+                    .ok_or_else(|| eyre!("a trace state has no values"))?
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = value.as_str().ok_or_else(|| eyre!("{name} has no text"))?;
+                        Ok((name.clone(), canon_tla(value)))
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let lasso = &report["lasso_trace"];
+    if lasso.is_null() {
+        return Ok((states(&report["trace"])?, None));
+    }
+    let mut trace = states(&lasso["stem"])?;
+    trace.extend(states(&lasso["cycle"])?);
+    let back = lasso["back_to"]["state"]
+        .as_u64()
+        .ok_or_else(|| eyre!("the lasso does not say where it loops"))?;
+    Ok((trace, Some(usize::try_from(back)?)))
+}

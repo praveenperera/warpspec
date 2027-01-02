@@ -59,7 +59,7 @@ mod policy;
 mod reachable;
 mod report;
 mod rules;
-mod scan;
+pub(crate) mod scan;
 #[cfg(test)]
 mod tests;
 

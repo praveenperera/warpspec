@@ -1,0 +1,9 @@
+# Tests that are gone, switched off or expect less than they did, and the tests that check the
+# same behavior now. `cargo xtask verify kept-tests check` reads every entry, and fails if a
+# protecting test is missing or does not run in CI.
+#
+# [[replaced]]
+# test = "warpspec/soundness_audit::module::name"
+# change = "deleted"                       # or "not_run", or { weakened = "<sha256 it printed>" }
+# protected_by = ["warpspec/soundness_audit::module::other"]
+# reason = "what the other test checks"

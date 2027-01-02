@@ -1,0 +1,6 @@
+# Rows that changed after they were merged. Each entry excuses one change to one case:
+#
+# [[change]]
+# case = "RuntimePrint"
+# row_sha256 = "the new row file's SHA-256"
+# reason = "why TLC's answer or the release's is different now"

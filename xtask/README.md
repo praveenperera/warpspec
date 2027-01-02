@@ -549,6 +549,114 @@ The report identifies the checkout at startup (`null` if Git data is unavailable
 and the sorted test list. With `--bin`, `prebuilt` is true: the checkout
 does not identify the commit that produced the executable.
 
+## Kept answers and tests
+
+CI fails when a change loses an answer v0.4.0 gave, or a test that checked one. The jobs
+`kept-answers` and `kept-tests` run on every pull request, and `ci-required` needs both.
+
+### Answers
+
+`results/kept-answers` holds one row per case of `panel.toml`, which has every cfg of
+`specs/regress` and `specs/effects`, the cfgs of `tests/specs` that TLC answers, and the models
+of earlier losses. A row has TLC's answer to
+each search: breadth-first, `-continue`, `-dfid 8`, `-simulate` and `-generate`. An answer is the
+exit code, the counts, the violated property or the error, every trace state, every printed line
+in order, and the register values the model prints as `<<"register", i, v>>`.
+
+A row also says what v0.4.0 did in each mode. A mode is an engine and a way to search:
+
+| Engine | Ways |
+|---|---|
+| `auto` and `jit` | plain, `--fp128`, `--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate`, `--generate` |
+| `auto` on a warm cache, `auto` without the interpreter's probe, `interp` | plain |
+| `jit` | the hash table in place of the bitmap, with four threads |
+
+A row names all 24 modes, and a mode v0.4.0 refused says so. Each answer names the engine that
+gave it and, after a fallback, the reason. On a default check the interpreter's probe may finish
+first and hide that the compiled model stops, so `auto` also runs with `WARPSPEC_TIER0=off`.
+
+`options.toml` lists command lines, each with a row under `options/`. `warpspec tlc` and TLC run
+with the same options, and `warpspec check` with options that ask TLC the same, where it has them.
+A row also names the files the options wrote. Nothing can allow a stop here: an option v0.4.0 took
+must still work.
+
+```bash
+cargo xtask verify kept-answers check                # build this checkout and judge it
+cargo xtask verify kept-answers check --commit SHA   # the same for another commit
+cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
+cargo xtask verify kept-answers history --base REF   # no row changed without an entry
+```
+
+Pull requests and releases run every case in every mode.
+
+| Result | Meaning |
+|---|---|
+| `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
+| `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
+| `BROKEN` | The run timed out or wrote no readable report |
+| `MISSING`, `STALE` | The evidence lacks a case, or is of another commit or record. Evidence that lacks a mode cannot be read, which fails too |
+| `EXCUSED` | The build stops where v0.4.0's verdict was wrong, or where an entry allows the stop. It does not fail |
+
+TLC decides what is right, so an answer that differs from TLC's fails even where v0.4.0 gave the
+same one, and an answer must have the counts and names v0.4.0 left out. Where TLC's answer is a
+bug listed in `docs/tlc-compatibility.md`, giving it fails. Four rules cover what TLC does not
+decide:
+
+- The lines TLC prints again while it rebuilds a counterexample are compared as
+  `repeated-prints`, apart from the search's own. A resumed search may print only the end of the
+  sequence.
+- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with three
+  seeds, and where the seed changes its answer, a walk is held to the verdicts it gave.
+- TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
+  `docs/cli.md` says. That difference alone is not a failure.
+- WarpSpec's integers have 64 bits by default, so a model on which TLC's 32-bit integers
+  overflow is checked with `tlc_ints = true`.
+
+A stop that replaces an answer needs an entry in `xtask/src/verify/kept_answers/allowed.rs`. An
+entry names a case, the engines and the ways to search, never the stop's message, and holds only
+while its ground does:
+
+| Ground | Covers | Holds while |
+|---|---|---|
+| The order of Java's strings | Forced `jit` only | `interp` and plain `auto`, cold and warm, give TLC's answer. The entry names an edit that changes TLC's exit code. `auto` may then fall back to the interpreter |
+| Totals after an initial state's error | Every engine | v0.4.0's totals differ from TLC's |
+| A documented TLC bug | Every engine | `docs/tlc-compatibility.md` lists the case |
+
+An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose.
+
+To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
+with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails
+while a cfg of `specs/regress` has no case. If a spec changes, capture its row again with
+`--case ID`, and add an entry to `results/kept-answers/changes.toml` with the row's new digest and
+the reason.
+
+### Tests
+
+```bash
+cargo xtask verify kept-tests check --base origin/master
+```
+
+This compares the committed tests with those of the merge base and of v0.4.0. It reads tests
+by following `mod` declarations from every Cargo target, and it expands the macros that write
+tests, so a file no target loads counts as deleted.
+
+| Result | Meaning |
+|---|---|
+| `DELETED` | No test has its name, its body, or a name its history leads to |
+| `NOT RUN` | It gained `#[ignore]` or a `cfg` condition |
+| `WEAKENED` | An expected answer became a stop, checks were only removed, or a row of `specs/regress/manifest.json` or `results/tlc-suite/baseline.tsv` changed for the worse |
+
+The same rules hold for the helpers and tables tests share. To replace a test, add an entry to
+`results/kept-tests/replaced.toml` that names the tests that check the behavior now. Each of them
+must exist and run in CI. An entry for a weakened test holds the digest of its new expectations,
+so it does not excuse a later change.
+
+`results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads
+those commits again. Write the file with `cargo xtask verify kept-tests renames`.
+
+The check compares what tests say, so it cannot see a test that keeps its text while the code it
+calls checks less, or a changed expected value that is still an answer.
+
 ## Release records
 
 Use a clean checkout of the candidate with full history and release tags.

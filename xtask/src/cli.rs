@@ -231,6 +231,14 @@ pub enum VerifyCmd {
     /// with warpspec and compare them; writes results/tlc-suite/tlc-suite.tsv and gates on
     /// results/tlc-suite/baseline.tsv
     TlcSuite(TlcSuiteArgs),
+    /// Check that a build still gives every answer the previous release gave, against TLC's
+    /// recorded answers in results/kept-answers
+    #[command(subcommand)]
+    KeptAnswers(crate::verify::kept_answers::Command),
+    /// Fail where a test was deleted, switched off or made to expect less than at the merge
+    /// base or in the previous release (see `xtask/src/verify/kept_tests.rs`)
+    #[command(subcommand)]
+    KeptTests(crate::verify::kept_tests::Command),
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
@@ -972,6 +980,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     update_baseline: a.update_baseline,
                 };
                 return Ok(code(tlc_suite::tlc_suite(&opts)?));
+            }
+            VerifyCmd::KeptAnswers(command) => {
+                return Ok(code(crate::verify::kept_answers::run(&root, command)?));
+            }
+            VerifyCmd::KeptTests(command) => {
+                return Ok(code(crate::verify::kept_tests::run(&root, &command)?));
             }
             VerifyCmd::Traces(a) => {
                 let file = if a.warpspec.is_some() {

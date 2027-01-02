@@ -1,0 +1,679 @@
+//! Every test a commit's Cargo targets reach, with what it expects and when it runs
+//!
+//! Tests are found by following `mod` declarations from the roots of the targets Cargo tests,
+//! so a test in a file no target loads is not there
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
+use proc_macro2::TokenStream;
+use quote::ToTokens;
+use serde::{Deserialize, Serialize};
+use syn::punctuated::Punctuated;
+use syn::{Attribute, ImplItem, Item, Meta, Token};
+
+use super::body::Body;
+use super::expand::{Macro, has_test};
+use crate::arch::scan::{child_dir_of, mod_file};
+
+/// The Rust sources and manifests of one commit, in a directory of its own
+pub(super) struct Tree {
+    dir: tempfile::TempDir,
+}
+
+impl Tree {
+    pub fn at(root: &Path, commit: &str) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let tar = dir.path().join("tree.tar");
+        let run = |cmd: &mut Command| -> Result<()> {
+            let out = cmd.output()?;
+            ensure!(
+                out.status.success(),
+                "{cmd:?}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(())
+        };
+        run(Command::new("git")
+            .current_dir(root)
+            .args(["archive", "--format=tar", "-o"])
+            .arg(&tar)
+            .args([commit, "--", "*.rs", "*Cargo.toml"]))?;
+        run(Command::new("tar")
+            .current_dir(dir.path())
+            .arg("xf")
+            .arg(&tar))?;
+        fs::remove_file(tar)?;
+        Ok(Self { dir })
+    }
+
+    fn root(&self) -> Result<PathBuf> {
+        Ok(self.dir.path().canonicalize()?)
+    }
+}
+
+/// A test's place: `package/target::module::name`, or `file::module::name` for one read from a
+/// file alone
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct TestId(String);
+
+impl TestId {
+    /// The function's own name
+    pub fn name(&self) -> &str {
+        self.0.rsplit("::").next().unwrap_or(&self.0)
+    }
+
+    fn join(&self, name: impl fmt::Display) -> Self {
+        Self(format!("{self}::{name}"))
+    }
+}
+
+impl fmt::Display for TestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for TestId {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+/// A test, or a helper tests call
+#[derive(Clone, Debug)]
+pub(super) struct Entry {
+    pub body: Body,
+    pub runs: Runs,
+}
+
+/// When a test runs
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Runs {
+    /// The `cfg` conditions around it, other than `test`
+    conditions: BTreeSet<String>,
+    ignored: bool,
+}
+
+impl Runs {
+    /// What keeps a test from running now and did not before
+    pub fn stopped_by(&self, now: &Self) -> Option<String> {
+        if now.ignored && !self.ignored {
+            return Some("#[ignore]".to_owned());
+        }
+        let new: Vec<_> = now
+            .conditions
+            .difference(&self.conditions)
+            .cloned()
+            .collect();
+        (!new.is_empty()).then(|| format!("#[cfg({})]", new.join(", ")))
+    }
+
+    /// Whether the Linux CI jobs run it
+    pub fn in_ci(&self) -> bool {
+        !self.ignored
+            && self
+                .conditions
+                .iter()
+                .all(|c| syn::parse_str::<Meta>(c).is_ok_and(|meta| holds_on_linux(&meta)))
+    }
+
+    fn with(&self, attrs: &[Attribute]) -> Self {
+        let mut runs = self.clone();
+        for attr in attrs {
+            if attr.path().is_ident("cfg")
+                && let Ok(meta) = attr.parse_args::<Meta>()
+            {
+                runs.require(&meta);
+            }
+            runs.ignored |= attr.path().is_ident("ignore");
+        }
+        runs
+    }
+
+    fn require(&mut self, meta: &Meta) {
+        match meta {
+            Meta::Path(path) if path.is_ident("test") => {}
+            Meta::List(list) if list.path.is_ident("all") => {
+                for meta in metas(list).unwrap_or_default() {
+                    self.require(&meta);
+                }
+            }
+            other => {
+                self.conditions.insert(other.to_token_stream().to_string());
+            }
+        }
+    }
+
+    /// Whether some build runs the code: not `#[cfg(any())]`, nor Kani's proofs
+    fn is_ever_built(&self) -> bool {
+        !self
+            .conditions
+            .iter()
+            .any(|c| matches!(c.as_str(), "any ()" | "kani"))
+    }
+}
+
+/// Whether a `cfg` condition holds for a Linux x86-64 build with every feature
+fn holds_on_linux(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => !["windows", "kani", "debug_assertions"]
+            .iter()
+            .any(|name| path.is_ident(name)),
+        Meta::NameValue(pair) => {
+            let value = pair.value.to_token_stream().to_string();
+            let is = |key: &str| pair.path.is_ident(key);
+            if is("target_os") {
+                value == "\"linux\""
+            } else if is("target_arch") {
+                value == "\"x86_64\""
+            } else {
+                true
+            }
+        }
+        Meta::List(list) => {
+            let Ok(inner) = metas(list) else {
+                return false;
+            };
+            if list.path.is_ident("not") {
+                !inner.iter().any(holds_on_linux)
+            } else if list.path.is_ident("any") {
+                inner.iter().any(holds_on_linux)
+            } else {
+                inner.iter().all(holds_on_linux)
+            }
+        }
+    }
+}
+
+fn metas(list: &syn::MetaList) -> syn::Result<Punctuated<Meta, Token![,]>> {
+    list.parse_args_with(Punctuated::parse_terminated)
+}
+
+/// The tests and test helpers of one commit
+#[derive(Clone, Debug, Default)]
+pub(super) struct Inventory {
+    pub tests: BTreeMap<TestId, Entry>,
+    /// The functions, constants and tables of test code that are no tests
+    pub helpers: BTreeMap<TestId, Entry>,
+}
+
+impl Inventory {
+    pub fn of(tree: &Tree) -> Result<Self> {
+        let root = tree.root()?;
+        let sources = Sources::read(&root)?;
+        let mut inventory = Self::default();
+        for target in targets(&root)? {
+            let mut walk = Walk {
+                sources: &sources,
+                inventory: &mut inventory,
+            };
+            walk.file(
+                &target.root,
+                true,
+                &Scope {
+                    id: TestId(format!("{}/{}", target.package, target.name)),
+                    runs: Runs {
+                        conditions: target.features,
+                        ignored: false,
+                    },
+                    in_tests: target.is_test,
+                },
+            )?;
+        }
+        ensure!(!inventory.tests.is_empty(), "no target has a test");
+        Ok(inventory)
+    }
+
+    /// The tests written in one test file, its submodules left out
+    pub fn of_file(path: &str, text: &str) -> Result<Self> {
+        let file = syn::parse_file(text).wrap_err_with(|| format!("parsing {path}"))?;
+        let path = PathBuf::from(path);
+        let sources = Sources::of([(path.clone(), file)].into())?;
+        let mut inventory = Self::default();
+        let scope = Scope {
+            id: TestId(path.display().to_string()),
+            runs: Runs::default(),
+            in_tests: true,
+        };
+        Walk {
+            sources: &sources,
+            inventory: &mut inventory,
+        }
+        .items(&sources.files[&path].items, &path, None, &scope)?;
+        Ok(inventory)
+    }
+
+    fn add(entries: &mut BTreeMap<TestId, Entry>, id: TestId, entry: Entry) {
+        if !entry.runs.is_ever_built() {
+            return;
+        }
+        // alternatives under opposite `cfg`s share a name
+        entries
+            .entry(id)
+            .and_modify(|known| {
+                known.body.append(entry.body.clone());
+                known.runs.conditions = known
+                    .runs
+                    .conditions
+                    .intersection(&entry.runs.conditions)
+                    .cloned()
+                    .collect();
+                known.runs.ignored &= entry.runs.ignored;
+            })
+            .or_insert(entry);
+    }
+}
+
+/// Every parsed file, and the macros that write tests
+struct Sources {
+    files: BTreeMap<PathBuf, syn::File>,
+    /// By name, with the file each definition is in
+    macros: BTreeMap<String, Vec<(PathBuf, Macro)>>,
+}
+
+impl Sources {
+    fn read(root: &Path) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        let mut open = vec![root.to_path_buf()];
+        while let Some(dir) = open.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    // a fixture need not parse; a module that is loaded must, in `Walk::file`
+                    if let Ok(file) = syn::parse_file(&fs::read_to_string(&path)?) {
+                        files.insert(path, file);
+                    }
+                }
+            }
+        }
+        Self::of(files)
+    }
+
+    fn of(files: BTreeMap<PathBuf, syn::File>) -> Result<Self> {
+        let mut found = Vec::new();
+        for (path, file) in &files {
+            definitions(&file.items, path, &mut found);
+        }
+        let mut writers: BTreeSet<String> = BTreeSet::new();
+        let parsed: Vec<_> = found
+            .into_iter()
+            .filter_map(|(path, name, tokens)| {
+                let parsed = Macro::parse(&name, tokens).ok()?;
+                Some((path, name, parsed))
+            })
+            .collect();
+        loop {
+            let more: BTreeSet<_> = parsed
+                .iter()
+                .filter(|(_, name, m)| {
+                    !writers.contains(name) && (m.writes_tests() || m.calls(&writers))
+                })
+                .map(|(_, name, _)| name.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            writers.extend(more);
+        }
+        let mut macros: BTreeMap<String, Vec<(PathBuf, Macro)>> = BTreeMap::new();
+        for (path, name, parsed) in parsed {
+            if writers.contains(&name) {
+                macros.entry(name).or_default().push((path, parsed));
+            }
+        }
+        Ok(Self { files, macros })
+    }
+
+    /// The test-writing macro a call in `file` means: its own, else the nearest one
+    fn find(&self, name: &str, file: &Path) -> Option<&Macro> {
+        let shared = |path: &Path| {
+            path.components()
+                .zip(file.components())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        self.macros
+            .get(name)?
+            .iter()
+            .max_by_key(|(path, _)| shared(path))
+            .map(|(_, found)| found)
+    }
+}
+
+fn definitions(items: &[Item], path: &Path, found: &mut Vec<(PathBuf, String, TokenStream)>) {
+    for item in items {
+        match item {
+            Item::Macro(m) => {
+                if let Some(name) = &m.ident {
+                    found.push((path.to_path_buf(), name.to_string(), m.mac.tokens.clone()));
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, items)) = &m.content {
+                    definitions(items, path, found);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A target whose tests Cargo runs
+struct Target {
+    package: String,
+    name: String,
+    root: PathBuf,
+    /// The features it needs, as conditions
+    features: BTreeSet<String>,
+    /// An integration test, all of whose code is test code
+    is_test: bool,
+}
+
+fn targets(root: &Path) -> Result<Vec<Target>> {
+    let mut out = Vec::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                open.push(path);
+            }
+        }
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            let manifest = toml::from_str(&fs::read_to_string(&manifest)?)
+                .wrap_err_with(|| format!("parsing {}", manifest.display()))?;
+            out.extend(package_targets(&dir, &manifest)?);
+        }
+    }
+    Ok(out)
+}
+
+fn package_targets(dir: &Path, manifest: &toml::Table) -> Result<Vec<Target>> {
+    let Some(package) = manifest.get("package") else {
+        return Ok(Vec::new());
+    };
+    let name = package
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| eyre!("{}: a package without a name", dir.display()))?;
+    let flag = |table: &toml::Value, key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true)
+    };
+    let mut roots: BTreeMap<PathBuf, Option<Target>> = BTreeMap::new();
+    let mut add = |path: PathBuf, target: &str, table: Option<&toml::Value>, is_test: bool| {
+        let runs = table.is_none_or(|t| flag(t, "test") && flag(t, "harness"));
+        let features = table
+            .and_then(|t| t.get("required-features")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(|feature| format!("feature = \"{feature}\""))
+            .collect();
+        roots.entry(path.clone()).or_insert_with(|| {
+            runs.then(|| Target {
+                package: name.to_owned(),
+                name: target.to_owned(),
+                root: path,
+                features,
+                is_test,
+            })
+        });
+    };
+    let text = |table: &toml::Value, key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+    };
+    let lib = manifest.get("lib");
+    let path = lib.and_then(|t| text(t, "path"));
+    add(
+        dir.join(path.as_deref().unwrap_or("src/lib.rs")),
+        "lib",
+        lib,
+        false,
+    );
+    for (kind, folder, is_test) in [("bin", "src/bin", false), ("test", "tests", true)] {
+        for table in manifest
+            .get(kind)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let target = text(table, "name").unwrap_or_else(|| name.to_owned());
+            let path = text(table, "path").map_or_else(
+                || {
+                    let file = dir.join(folder).join(format!("{target}.rs"));
+                    if file.is_file() {
+                        file
+                    } else {
+                        dir.join(folder).join(&target).join("main.rs")
+                    }
+                },
+                |path| dir.join(path),
+            );
+            add(path, &target, Some(table), is_test);
+        }
+        if flag(package, &format!("auto{kind}s")) {
+            for (target, path) in discovered(&dir.join(folder))? {
+                add(path, &target, None, is_test);
+            }
+        }
+    }
+    add(dir.join("src/main.rs"), name, None, false);
+    Ok(roots
+        .into_values()
+        .flatten()
+        .filter(|target| target.root.is_file())
+        .collect())
+}
+
+/// The targets Cargo finds by itself in `tests` or `src/bin`
+fn discovered(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if path.extension().is_some_and(|e| e == "rs") {
+            out.push((name.to_owned(), path.clone()));
+        } else if path.join("main.rs").is_file() {
+            out.push((name.to_owned(), path.join("main.rs")));
+        }
+    }
+    Ok(out)
+}
+
+/// Where the walk is
+#[derive(Clone)]
+struct Scope {
+    id: TestId,
+    runs: Runs,
+    /// Whether the code around is compiled only for tests
+    in_tests: bool,
+}
+
+impl Scope {
+    fn inside(&self, name: impl fmt::Display, attrs: &[Attribute]) -> Self {
+        Self {
+            id: self.id.join(name),
+            runs: self.runs.with(attrs),
+            in_tests: self.in_tests || is_cfg_test(attrs),
+        }
+    }
+}
+
+/// The directories submodules of a file's inline module are in
+struct Dirs {
+    declaring: PathBuf,
+    children: PathBuf,
+}
+
+struct Walk<'a> {
+    sources: &'a Sources,
+    inventory: &'a mut Inventory,
+}
+
+impl Walk<'_> {
+    fn file(&mut self, path: &Path, is_root: bool, scope: &Scope) -> Result<()> {
+        let file = self
+            .sources
+            .files
+            .get(path)
+            .ok_or_else(|| eyre!("{} is missing or does not parse", path.display()))?;
+        let scope = Scope {
+            id: scope.id.clone(),
+            runs: scope.runs.with(&file.attrs),
+            in_tests: scope.in_tests || is_cfg_test(&file.attrs),
+        };
+        let dirs = Dirs {
+            declaring: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            children: child_dir_of(path, is_root),
+        };
+        self.items(&file.items, path, Some(&dirs), &scope)
+    }
+
+    /// Reads `items`, and with `dirs` the files their `mod` declarations load
+    fn items(
+        &mut self,
+        items: &[Item],
+        path: &Path,
+        dirs: Option<&Dirs>,
+        scope: &Scope,
+    ) -> Result<()> {
+        for item in items {
+            match item {
+                Item::Mod(module) => {
+                    let name = module.ident.to_string();
+                    let scope = scope.inside(&name, &module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        let dirs = dirs.map(|dirs| Dirs {
+                            declaring: dirs.children.join(&name),
+                            children: dirs.children.join(&name),
+                        });
+                        self.items(items, path, dirs.as_ref(), &scope)?;
+                    } else if let Some(dirs) = dirs {
+                        let file = mod_file(&module.attrs, &name, &dirs.declaring, &dirs.children);
+                        // a generated module's file is not in the tree
+                        if file.is_file() {
+                            let is_mod_rs = module.attrs.iter().any(|a| a.path().is_ident("path"));
+                            self.file(&file, is_mod_rs, &scope)?;
+                        }
+                    }
+                }
+                Item::Fn(function) => {
+                    let scope = scope.inside(&function.sig.ident, &function.attrs);
+                    let body = function.block.to_token_stream();
+                    let is_test = function.attrs.iter().any(|a| {
+                        a.path()
+                            .segments
+                            .last()
+                            .is_some_and(|last| last.ident == "test")
+                    });
+                    self.add(is_test, &scope, body);
+                }
+                Item::Const(table) => {
+                    let scope = scope.inside(&table.ident, &table.attrs);
+                    self.add(false, &scope, table.expr.to_token_stream());
+                }
+                Item::Static(table) => {
+                    let scope = scope.inside(&table.ident, &table.attrs);
+                    self.add(false, &scope, table.expr.to_token_stream());
+                }
+                Item::Impl(block) => {
+                    let owner = block.self_ty.to_token_stream().to_string();
+                    let scope = scope.inside(owner.replace(' ', ""), &block.attrs);
+                    for item in &block.items {
+                        if let ImplItem::Fn(function) = item {
+                            let scope = scope.inside(&function.sig.ident, &function.attrs);
+                            self.add(false, &scope, function.block.to_token_stream());
+                        }
+                    }
+                }
+                Item::Macro(call) if call.ident.is_none() => {
+                    self.call(call, path, dirs, scope)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn call(
+        &mut self,
+        call: &syn::ItemMacro,
+        path: &Path,
+        dirs: Option<&Dirs>,
+        scope: &Scope,
+    ) -> Result<()> {
+        let Some(name) = call.mac.path.segments.last().map(|s| s.ident.to_string()) else {
+            return Ok(());
+        };
+        let Some(found) = self.sources.find(&name, path) else {
+            ensure!(
+                dirs.is_none() || !has_test(&call.mac.tokens),
+                "{}: unknown macro {name} writes tests",
+                path.display()
+            );
+            return Ok(());
+        };
+        let written = found
+            .expand(call.mac.tokens.clone())
+            .wrap_err_with(|| path.display().to_string())?;
+        let written: syn::File = syn::parse2(written)
+            .wrap_err_with(|| format!("{}: what macro {name} writes", path.display()))?;
+        let scope = Scope {
+            id: scope.id.clone(),
+            runs: scope.runs.with(&call.attrs),
+            in_tests: scope.in_tests || is_cfg_test(&call.attrs),
+        };
+        self.items(&written.items, path, dirs, &scope)
+    }
+
+    fn add(&mut self, is_test: bool, scope: &Scope, body: TokenStream) {
+        let entries = if is_test {
+            &mut self.inventory.tests
+        } else if scope.in_tests {
+            &mut self.inventory.helpers
+        } else {
+            return;
+        };
+        let entry = Entry {
+            body: Body::of(body),
+            runs: scope.runs.clone(),
+        };
+        Inventory::add(entries, scope.id.clone(), entry);
+    }
+}
+
+/// Whether the attributes compile the item only for tests
+fn is_cfg_test(attrs: &[Attribute]) -> bool {
+    fn requires_test(meta: &Meta) -> bool {
+        match meta {
+            Meta::Path(path) => path.is_ident("test"),
+            Meta::List(list) if list.path.is_ident("all") => {
+                metas(list).is_ok_and(|metas| metas.iter().any(requires_test))
+            }
+            _ => false,
+        }
+    }
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") && a.parse_args::<Meta>().is_ok_and(|m| requires_test(&m))
+    })
+}

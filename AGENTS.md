@@ -128,6 +128,10 @@ Classify every TLC difference before changing code or test expectations:
   valid witness for a documented arbitrary tie.
 - Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
+- Keep every answer and test of the previous release. CI runs `cargo xtask verify kept-answers`
+  and `cargo xtask verify kept-tests` (`xtask/README.md`, "Kept answers and tests"). When one
+  fails, restore the answer or the test. Add an entry only after checking that the tests it
+  names cover the same behavior, and never edit a recorded answer to match WarpSpec.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
   gates, `actionlint` for workflow changes, touched crate `--lib` suites, and affected
   `soundness_audit` modules), then review the whole diff afresh, without the reasoning that

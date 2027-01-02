@@ -1,0 +1,188 @@
+//! Running one case: TLC once for each search, and a WarpSpec binary once in each mode
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use color_eyre::eyre::{Result, ensure};
+
+use super::answer::{self, Run};
+use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
+use crate::util::{self, Waited};
+use crate::verify::trace_validate::oracle::Oracle;
+
+/// One run's limit
+pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
+
+/// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
+const TLC_INT_OVERFLOW: &str = "Overflow when computing";
+
+const DFID_DEPTH: &str = "8";
+const WALKS: &str = "30";
+const WALK_DEPTH: &str = "8";
+/// The seeds of TLC's walks. WarpSpec, which draws its walks otherwise, runs the first
+const WALK_SEEDS: [&str; 3] = ["7", "8", "9"];
+
+/// TLC's answers to the case, which `inputs` holds
+pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
+    let run = |search: Search, flags: &[&str]| {
+        let dir = tempfile::tempdir()?;
+        inputs.write(dir.path())?;
+        let flags: Vec<String> = (["-tool", "-fp", "0", "-aril", "0"].iter().chain(flags))
+            .map(|&flag| flag.to_owned())
+            .collect();
+        let spec = dir.path().join(format!("{}.tla", case.module()?));
+        let cfg = dir.path().join(format!("{}.cfg", case.cfg));
+        let (exit, stdout) = oracle.tool_run(&spec, &cfg, &flags)?;
+        ensure!(
+            case.flags.tlc_ints || !stdout.contains(TLC_INT_OVERFLOW),
+            "TLC's 32-bit integers overflow, so it decides only a case with tlc_ints"
+        );
+        answer::of_tlc(exit, &stdout, search)
+    };
+    let walks = |search: Search, flag: &str| -> Result<Tlc> {
+        let num = format!("num={WALKS}");
+        let answers = WALK_SEEDS
+            .iter()
+            .map(|seed| run(search, &["-seed", seed, "-depth", WALK_DEPTH, flag, &num]))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tlc::of_walks(answers))
+    };
+    Ok(PerSearch {
+        breadth: run(Search::Breadth, &["-seed", "0"])?,
+        r#continue: run(Search::Continue, &["-seed", "0", "-continue"])?,
+        deepening: run(Search::Deepening, &["-seed", "0", "-dfid", DFID_DEPTH])?,
+        simulate: walks(Search::Simulate, "-simulate")?,
+        generate: walks(Search::Generate, "-generate")?,
+    })
+}
+
+/// Makes `cmd` run in `dir`, without a GPU or the caller's WarpSpec settings
+pub(super) fn hermetic(cmd: &mut Command, dir: &Path) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"WARPSPEC_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(dir)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("WARPSPEC_NO_GPU", "1");
+}
+
+/// A WarpSpec binary under test
+pub(super) struct Warpspec {
+    pub bin: PathBuf,
+}
+
+impl Warpspec {
+    /// Runs the case in one mode
+    pub fn run(&self, case: &Case, inputs: &Inputs, mode: Mode) -> Result<Run> {
+        let dir = tempfile::tempdir()?;
+        inputs.write(dir.path())?;
+        if mode.engine() == Engine::AutoWarm {
+            self.capture(case, mode, mode.way(), &["--build-only"], dir.path())?;
+        }
+        if mode.way() == Way::Recover {
+            self.capture(case, mode, Way::Checkpoint, &[], dir.path())?;
+        }
+        self.capture(case, mode, mode.way(), &[], dir.path())
+    }
+
+    fn capture(
+        &self,
+        case: &Case,
+        mode: Mode,
+        way: Way,
+        extra: &[&str],
+        dir: &Path,
+    ) -> Result<Run> {
+        let mut cmd = self.command(case, mode.engine(), way, dir)?;
+        cmd.args(extra);
+        let out = match util::capture(&mut cmd, Some(TIMEOUT))? {
+            Waited::TimedOut => return Ok(Run::TimedOut),
+            Waited::Done(out) => out,
+        };
+        let read = match out.status.code() {
+            Some(exit) => answer::of_report(exit, &out.stdout, mode.search()),
+            None => Err(color_eyre::eyre::eyre!("killed: {}", out.status)),
+        };
+        Ok(read.unwrap_or_else(|e| Run::NoReport {
+            detail: format!("{e:#}"),
+        }))
+    }
+
+    fn command(&self, case: &Case, engine: Engine, way: Way, dir: &Path) -> Result<Command> {
+        let mut cmd = Command::new(&self.bin);
+        hermetic(&mut cmd, dir);
+        if engine == Engine::AutoUnprobed {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        cmd.arg("check")
+            .arg(format!("{}.tla", case.module()?))
+            .arg(format!("{}.cfg", case.cfg))
+            .args(["--cpu", "--json"]);
+        cmd.args(["--threads", if way == Way::Table { "4" } else { "1" }]);
+        let Flags {
+            tlc_ints,
+            slots,
+            int_bits,
+            set_cap,
+            no_auto_widen,
+        } = case.flags;
+        if tlc_ints {
+            cmd.arg("--tlc-ints");
+        }
+        if let Some(slots) = slots {
+            cmd.args(["--slots", &slots.to_string()]);
+        }
+        if let Some(bits) = int_bits {
+            cmd.args(["--int-bits", &bits.to_string()]);
+        }
+        if let Some(cap) = set_cap {
+            cmd.args(["--set-cap", &cap.to_string()]);
+        }
+        if no_auto_widen {
+            cmd.arg("--no-auto-widen");
+        }
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache)?;
+        cmd.arg("--cache-dir").arg(cache);
+        cmd.args(["--cpu-backend", engine_flag(engine)]);
+        cmd.args(way_flags(way));
+        Ok(cmd)
+    }
+}
+
+fn engine_flag(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Interp => "interp",
+        Engine::AutoCold | Engine::AutoWarm | Engine::AutoUnprobed => "auto",
+        Engine::Jit => "jit",
+    }
+}
+
+fn way_flags(way: Way) -> Vec<&'static str> {
+    let walks = |flag| {
+        let depth = ["--num-traces", WALKS, "--depth", WALK_DEPTH];
+        [
+            &[flag][..],
+            &depth,
+            &["--seed", WALK_SEEDS[0], "--aril", "0"],
+        ]
+        .concat()
+    };
+    match way {
+        Way::Plain => vec![],
+        Way::Table => vec!["--no-dense-bitmap"],
+        Way::Fp128 => vec!["--fp128"],
+        Way::Compact => vec!["--compact", "65536"],
+        Way::Spill => vec!["--compact", "64", "--spill", "spill", "--spill-ram", "0"],
+        Way::Checkpoint => vec!["--checkpoint", "saved", "--checkpoint-interval", "0"],
+        Way::Recover => vec!["--recover", "saved"],
+        Way::Continue => vec!["--continue"],
+        Way::Dfid => vec!["--dfid", DFID_DEPTH],
+        Way::Simulate => walks("--simulate"),
+        Way::Generate => walks("--generate"),
+    }
+}
