@@ -1667,3 +1667,9 @@ test = "warpspec-gen/symmetry::parity::Decline::from"
 change = { weakened = "7f7f7e76631a5a3e6057439f8039192867952d9681fcf620a9c49e13172e806e" }
 protected_by = ["warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit"]
 reason = "The compiler no longer declines a model for a selected limit, so the match has no arm for it"
+
+[[replaced]]
+test = "warpspec/check::a_pruned_successor_past_its_cap_passes_or_names_what_overflowed"
+change = "deleted"
+protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes", "warpspec/trap_reasons::each_value_that_outgrows_its_room_is_named"]
+reason = "The same models in the same modes. The wide one now passes with TLC's totals where it stopped, as its bound is proven. A sequence past an open bound still stops and is named"
