@@ -223,22 +223,29 @@ fn a_simulation_count_of_zero_or_less_walks_one_behavior_a_worker() {
 /// walk decides, which once stopped the check, and its error for one only its checkers have
 #[test]
 fn a_simulation_s_known_statistics_read_as_tlcs() {
+    enum Reads {
+        Value(&'static str),
+        /// How long the run has taken, at most what it takes in all
+        Seconds,
+        Missing,
+    }
+    use Reads::{Missing, Seconds, Value};
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     for (i, (read, tlc_reads)) in [
-        ("TLCGet(\"stats\").traces", Some("2")),
-        ("TLCGet(\"stats\").duration \\in 0..60", Some("TRUE")),
-        ("TLCGet(\"stats\").worker", Some("0")),
-        ("TLCGet(\"stats\").distinct", Some("-1")),
-        ("TLCGet(\"stats\").distinctvalues", Some("-1")),
-        ("TLCGet(\"stats\").retries", Some("-1")),
-        ("TLCGet(\"duration\") \\in 0..60", Some("TRUE")),
-        ("TLCGet(\"diameter\")", Some("0")),
-        ("TLCGet(\"level\")", Some("0")),
-        ("TLCGet(\"stats\").queue", None),
-        ("TLCGet(\"stats\").initial", None),
-        ("TLCGet(\"stats\").diameter", None),
-        ("TLCGet(\"stats\").nope", None),
+        ("TLCGet(\"stats\").traces", Value("2")),
+        ("TLCGet(\"stats\").duration", Seconds),
+        ("TLCGet(\"stats\").worker", Value("0")),
+        ("TLCGet(\"stats\").distinct", Value("-1")),
+        ("TLCGet(\"stats\").distinctvalues", Value("-1")),
+        ("TLCGet(\"stats\").retries", Value("-1")),
+        ("TLCGet(\"duration\")", Seconds),
+        ("TLCGet(\"diameter\")", Value("0")),
+        ("TLCGet(\"level\")", Value("0")),
+        ("TLCGet(\"stats\").queue", Missing),
+        ("TLCGet(\"stats\").initial", Missing),
+        ("TLCGet(\"stats\").diameter", Missing),
+        ("TLCGet(\"stats\").nope", Missing),
     ]
     .into_iter()
     .enumerate()
@@ -257,15 +264,23 @@ fn a_simulation_s_known_statistics_read_as_tlcs() {
         )
         .unwrap();
         for b in BACKENDS {
+            let started = std::time::Instant::now();
             let (code, text) = simulate(d, b, &name, &[]);
+            let took = started.elapsed().as_secs() + 1;
             let at = format!("{b} {read}: {text}");
             match tlc_reads {
-                Some(value) => {
+                Value(_) | Seconds => {
                     assert_eq!(code, Some(0), "{at}");
-                    assert!(text.contains(&format!("<<\"read\", {value}>>")), "{at}");
+                    let (_, rest) = text.split_once("<<\"read\", ").expect(&at);
+                    let (read, _) = rest.split_once(">>").expect(&at);
+                    if let Value(value) = tlc_reads {
+                        assert_eq!(read, value, "{at}");
+                    } else {
+                        assert!(read.parse::<u64>().expect(&at) <= took, "{at}");
+                    }
                     assert!(text.contains("The number of states generated: 7"), "{at}");
                 }
-                None => {
+                Missing => {
                     assert_eq!(code, Some(10), "{at}");
                     assert!(
                         text.contains("Attempted to select nonexistent field")

@@ -458,7 +458,12 @@ const CASES: &[Case] = &[
                Post == PrintT(Cardinality(CounterExample.state))\n\
                Prop == (~<>(x = 2)) /\\ (<>[](x = 2))",
         cfg: ALIASPOST,
-        answer: None,
+        answer: Some(Answer {
+            exit: 12,
+            counts: (4, 3),
+            states: "[0,1,2]",
+            prints: &["3"],
+        }),
     },
     // TLC's own lookup of `Trace` reads past the states its liveness checker holds and raises
     // on every state after the first
