@@ -27,6 +27,9 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_abi::wire::envelope::{WalkFound, WalkHandoff};
 
+/// Why a run given TLC's `-seed` stops where TLC draws
+const DRAWS: &str = "warpspec does not reproduce the draws of TLC's simulator for -seed: run without -seed for warpspec's own random walk";
+
 struct Candidate<St> {
     state: St,
     step: Step,
@@ -211,6 +214,10 @@ fn behavior<P: Spec>(
     let mut generated = 0u64;
     for _ in 0..w.depth.get() {
         let candidates = builds::<P>(&cur)?;
+        // TLC draws the action it tries first, and under -generate the successor it checks first
+        if w.refuse_draws && candidates.len() > 1 && (w.actions > 1 || mode == CheckMode::Generate) {
+            return Ok((generated, End::Declined(DRAWS)));
+        }
         let mut kept = Vec::new();
         let mut successors = Vec::new();
         let rule = if mode == CheckMode::Generate {
@@ -365,6 +372,9 @@ fn behavior<P: Spec>(
                 ));
             }
             break;
+        }
+        if w.refuse_draws && kept.len() > 1 {
+            return Ok((generated, End::Declined(DRAWS)));
         }
         let next = kept.swap_remove(rng.pick(kept.len()));
         cur = next.state;
@@ -536,11 +546,13 @@ fn lean_steps<P: Spec>(
     let generate = mode == CheckMode::Generate;
     let actions = w.actions as usize;
     let single_action_fast = !generate
+        && !w.refuse_draws
         && actions == 1
         && !tlc_actions.is_empty()
         && tlc_actions.iter().all(|&a| a == 0)
         && P::ordered_support().is_ok();
     let mono_actions = !generate
+        && !w.refuse_draws
         && actions > 1
         && tlc_actions.iter().all(|&a| a < w.actions)
         && tlc_actions.windows(2).all(|pair| pair[0] <= pair[1]);
@@ -710,7 +722,7 @@ fn lean_steps<P: Spec>(
                 for c in &scratch.candidates[start..end] {
                     match c.outcome {
                         LeanOutcome::Kept => {
-                            if has_invariants && P::invariants_hold(&c.state) != 0 {
+                            if !passes(&cur, &c.state, &mut scratch.bits) {
                                 return LeanEnd::Replay;
                             }
                             step_generated += 1;
@@ -833,7 +845,8 @@ fn lean_steps<P: Spec>(
             }
             _ => false,
         };
-        if need_replay || !walk_ok {
+        let drawn = w.refuse_draws && (generate || actions > 1) && scratch.candidates.len() > 1;
+        if need_replay || !walk_ok || drawn {
             return LeanEnd::Replay;
         }
 
@@ -885,7 +898,7 @@ fn lean_steps<P: Spec>(
                 for c in &scratch.candidates[start..end] {
                     match c.outcome {
                         LeanOutcome::Kept => {
-                            if has_invariants && P::invariants_hold(&c.state) != 0 {
+                            if !passes(&cur, &c.state, &mut scratch.bits) {
                                 return LeanEnd::Replay;
                             }
                             step_generated += 1;
@@ -912,6 +925,9 @@ fn lean_steps<P: Spec>(
                     return LeanEnd::Replay;
                 }
                 return LeanEnd::Done { generated, depth };
+            }
+            if w.refuse_draws && scratch.kept.len() > 1 {
+                return LeanEnd::Replay;
             }
             let pick = rng.pick(scratch.kept.len());
             cur = scratch.kept[pick];
@@ -974,6 +990,9 @@ pub(crate) fn search<P: Spec>(
     let properties = checks.properties;
     if let Some(found) = checks.failed_init::<P>() {
         return Ok(hand_over_init::<P>(w, found, handoff));
+    }
+    if w.refuse_draws && P::init().len() > 1 {
+        return Ok(claim_refusal(DRAWS, Progress::Unavailable));
     }
     let mut stats = started::<P>();
     let initial = stats.initial;
@@ -1396,6 +1415,7 @@ mod tests {
             workers: std::num::NonZeroU32::new(workers).unwrap(),
             selected_walk: None,
             actions: 2,
+            refuse_draws: false,
         }
     }
 

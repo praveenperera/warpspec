@@ -793,7 +793,7 @@ Walks the GPU cannot answer are declined with a typed blocker before anything is
 
 | Declined | Why |
 |---|---|
-| temporal, initial-state and `[][A]_v` properties, prints, register writes and draws, behavior files, `warpspec tlc -seed` walks that can reach a draw | The interpreter owns these events |
+| temporal, initial-state and `[][A]_v` properties, prints, register writes and draws, behavior files, `warpspec tlc -seed` walks | The CPU owns these events |
 | `VIEW`, or an initial state a constraint prunes | The kernels start from Init's complete kept vector |
 | a model the GPU compiler refuses, such as one with interned values | As for a search |
 | an error or encoding limit in one of several actions, or anywhere in a `--generate` step | Whether the walk reaches that choice depends on draws the kernels have not made |

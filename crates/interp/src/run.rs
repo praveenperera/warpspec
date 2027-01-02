@@ -568,6 +568,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             requested: NonZeroU64::new(sim.traces).ok_or_else(|| self.rejected())?,
             selected_walk: sim.replay,
             actions,
+            refuse_draws: sim.refuse_draws,
         };
         request.search = match plan.kind {
             crate::WalkKind::Simulate => claim::Search::Simulate(w),
@@ -780,14 +781,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// A compiled claim has no temporal transcript or ordered effects. Composition
     /// itself only needs the JVM property included in the startup projection.
     pub fn needs_tlc_runtime(&self) -> bool {
-        let transcript = match &self.phase.walk {
-            // a walk's PROPERTIES print nothing as it runs, but TLC's own draws show
-            Some(walk) => walk.options.refuse_draws,
-            None => self.phase.started.plan.is_some(),
-        };
-        transcript
+        // a walk's PROPERTIES print nothing as it runs
+        (self.phase.walk.is_none() && self.phase.started.plan.is_some())
             || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
             || reach::observes_runtime(&self.m)
+    }
+
+    /// Whether a walk stops where it depends on a draw of TLC's own
+    pub fn refuses_draws(&self) -> bool {
+        self.phase
+            .walk
+            .as_ref()
+            .is_some_and(|walk| walk.options.refuse_draws)
     }
 
     /// Whether the run checks a PROPERTY

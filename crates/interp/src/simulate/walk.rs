@@ -11,7 +11,7 @@ use super::checks::{SimBreach, SimFail, SimInit, SimStep, render_sim_trace, step
 use super::choice::{Draw, generate_one, generation_effects};
 use super::evidence::{Claimed, Position, Witness, invalid};
 use super::{Resume, SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
-use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init, enumerate_named};
+use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init};
 use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, NextCause, PrintPhase,
     PropertyKind, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
@@ -539,17 +539,40 @@ pub(super) fn walk<'a>(
                         &mut visit_bool,
                     )?
                 } else if sim.refuse_draws && multi_action {
-                    let mut cursor = Cursor::default();
-                    let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
-                        visit(
-                            t.iter().cloned().collect(),
-                            act,
-                            cursor.advance(act.split())?,
-                        )
-                        .map(|_| true)
-                    };
-                    enumerate_named(m, &cur, &mut buf, &mut Sink::new(&mut emit))
-                        .map_err(|fault| (fault, cursor))
+                    // the action TLC draws first matters unless only one gives anything
+                    let mut given = 0u64;
+                    let mut raised = None;
+                    for action_idx in 0..action_count {
+                        buf.fill(None);
+                        let mut cursor = Cursor::default();
+                        let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
+                            given += 1;
+                            visit(
+                                t.iter().cloned().collect(),
+                                act,
+                                cursor.advance(act.split())?,
+                            )
+                            .map(|_| true)
+                        };
+                        let action =
+                            action_states(m, &cur, &mut buf, action_idx, &mut Sink::new(&mut emit));
+                        if let Err(fault) = action {
+                            if fault.fault.is_refusal() {
+                                return Err(crate::check::stop(fault.fault));
+                            }
+                            given += 1;
+                            raised = Some((fault, cursor));
+                        }
+                        if given > 1 {
+                            return Err(Stop::Unsupported(
+                                "warpspec does not reproduce the draws of TLC's simulator for -seed: a step where action order determines whether a fault or successor is observed".into(),
+                            ));
+                        }
+                    }
+                    match raised {
+                        Some(raised) => Err(raised),
+                        None => Ok(0),
+                    }
                 } else {
                     let order = rng.action_order(action_count);
                     let mut out = Ok(0);
@@ -597,6 +620,16 @@ pub(super) fn walk<'a>(
             {
                 return Err(invalid());
             }
+            if let Some(before_regs) = regs_before
+                && (m.output.prints.len() != prints_before
+                    || m.output.changed_world.get() != changed_before
+                    || *m.registers.values.borrow() != before_regs)
+            {
+                return Err(Stop::Unsupported(
+                    "warpspec does not reproduce the draws of TLC's simulator for -seed: a multi-action step with runtime effects whose order depends on TLC's RNG".into(),
+                ));
+            }
+
             if let Err((e, mut cursor)) = step_res {
                 if let Some(w) = endpoint
                     && let Claimed::Next(position, _) = w.end
@@ -610,19 +643,22 @@ pub(super) fn walk<'a>(
                 }
                 return match e.fault {
                     f if f.is_refusal() => Err(crate::check::stop(f)),
-                    _ if sim.refuse_draws && (multi_action || step_emitted > 0) => {
-                        Err(Stop::Unsupported(
-                            "warpspec does not reproduce the draws of TLC's simulator for -seed: a step where action order determines whether a fault or successor is observed".into(),
-                        ))
-                    }
                     f => {
                         let cause = if e.partial.is_some() {
                             NextCause::Incomplete
                         } else {
                             match f {
                                 Fault::Assert(_) => NextCause::Assert,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) if e.in_compose => NextCause::Composed,
-                                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => NextCause::Module,
+                                Fault::Module(_)
+                                | Fault::Arithmetic(_, _)
+                                | Fault::EmptySequence(_)
+                                    if e.in_compose =>
+                                {
+                                    NextCause::Composed
+                                }
+                                Fault::Module(_)
+                                | Fault::Arithmetic(_, _)
+                                | Fault::EmptySequence(_) => NextCause::Module,
                                 Fault::Overflow(_) => NextCause::Overflow,
                                 _ => NextCause::Eval,
                             }
@@ -639,7 +675,8 @@ pub(super) fn walk<'a>(
                         Ok(WalkResult {
                             verdict: Verdict::NextError {
                                 action: e.action.map(|a| a.to_string()),
-                                message: CheckError::raised(f.clone()).map_err(crate::check::stop)?,
+                                message: CheckError::raised(f.clone())
+                                    .map_err(crate::check::stop)?,
                                 cause,
                                 // the simulator runs no liveness step
                                 keep_call_stack: KeepCallStack::Kept,
@@ -663,16 +700,6 @@ pub(super) fn walk<'a>(
                 };
             }
 
-            if let Some(before_regs) = regs_before
-                && (m.output.prints.len() != prints_before
-                    || m.output.changed_world.get() != changed_before
-                    || *m.registers.values.borrow() != before_regs)
-            {
-                return Err(Stop::Unsupported(
-                    "warpspec does not reproduce the draws of TLC's simulator for -seed: a multi-action step with runtime effects whose order depends on TLC's RNG".into(),
-                ));
-            }
-
             if let Some((verdict, trace, walked)) = step_fail {
                 let secs = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
@@ -692,7 +719,7 @@ pub(super) fn walk<'a>(
                     walked,
                 });
             }
-            if sim.refuse_draws && step_emitted > 1 {
+            if sim.refuse_draws && kept_succs.len() > 1 {
                 return Err(Stop::Unsupported(
                     "warpspec does not reproduce the draws of TLC's simulator for -seed: a successor choice that depends on TLC's RNG".into(),
                 ));

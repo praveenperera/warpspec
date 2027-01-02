@@ -355,7 +355,7 @@ pub(super) fn behavior_files(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocke
 
 /// The interpreter owns initial and action PROPERTY checks, prints, draws and registers
 pub(super) fn walk_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker> {
-    (ready.needs_tlc_runtime() || ready.checks_properties()).then(|| {
+    (ready.needs_tlc_runtime() || ready.refuses_draws() || ready.checks_properties()).then(|| {
         cpu_blocker(
             Kind::CpuOnlyBuiltin,
             "these walks require the interpreter for TLC runtime operations, properties or seeded draws",

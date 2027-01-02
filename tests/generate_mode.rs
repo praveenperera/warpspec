@@ -794,7 +794,7 @@ fn generate_pruned_constraint_retries_and_all_pruned_deadlocks() {
 }
 
 #[test]
-fn forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties() {
+fn walks_with_a_seed_or_a_property_match_tlc_on_every_backend() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     write_file(
@@ -826,20 +826,11 @@ fn forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties() {
             args.push("Walk");
             let out = run_raw(cwd, &args, &[]);
             let text = stdout(&out);
-            if backend == "auto" {
-                assert_eq!(out.status.code(), Some(0), "{property}: {text}");
-                assert!(
-                    text.contains("The number of states generated: 7\n"),
-                    "{text}"
-                );
-            } else {
-                assert_eq!(out.status.code(), Some(1), "{backend} {property}: {text}");
-                assert!(
-                    text.contains("requires the interpreter")
-                        && !text.contains("The number of states generated:"),
-                    "{text}"
-                );
-            }
+            assert_eq!(out.status.code(), Some(0), "{backend} {property}: {text}");
+            assert!(
+                text.contains("The number of states generated: 7\n"),
+                "{text}"
+            );
             if !property.is_empty() {
                 let out = check_on(
                     backend,
@@ -855,16 +846,203 @@ fn forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties() {
                     ],
                 );
                 let report = json(&out);
-                if backend == "auto" {
-                    assert_eq!(out.status.code(), Some(0), "{report}");
-                    assert_eq!(report["cpu_backend"], "interp");
-                    assert_eq!(report["simulation"]["states_generated"], 7);
-                } else {
-                    assert_eq!(out.status.code(), Some(1), "{report}");
-                    assert_eq!(report["error"]["reason"], "unsupported");
-                    assert!(report["simulation"].is_null());
+                assert_eq!(out.status.code(), Some(0), "{report}");
+                if backend != "auto" {
+                    assert_eq!(report["cpu_backend"], backend);
                 }
+                assert_eq!(report["simulation"]["states_generated"], 7);
             }
+        }
+    }
+}
+
+/// TLC picks at random the action it tries first and then among the kept successors of that
+/// action. A run given its `-seed` answers where neither choice matters, and stops elsewhere
+#[test]
+fn a_seeded_walk_answers_where_tlcs_draws_cannot_matter() {
+    // the exit codes of `-simulate` and `-generate`, 1 where the seed decides what TLC finds
+    let cases = [
+        ("Plain", "x = 0", "x' = (x + 1) % 7", "x # 5", "", 12, 12),
+        (
+            "TwoActions",
+            "x = 0",
+            "(x < 3 /\\ x' = x + 1) \\/ (x = 3 /\\ x' = 0)",
+            "x < 9",
+            "",
+            0,
+            0,
+        ),
+        (
+            "TwoFail",
+            "x = 0",
+            "(x < 3 /\\ x' = x + 1) \\/ (x = 3 /\\ x' = 7)",
+            "x < 7",
+            "",
+            12,
+            12,
+        ),
+        ("Ends", "x = 0", "x < 3 /\\ x' = x + 1", "x < 9", "", 11, 11),
+        (
+            "Cut",
+            "x = 0",
+            "(x < 5 /\\ x' = x + 1) \\/ (x = 9 /\\ x' = 0)",
+            "x < 4",
+            "CONSTRAINT C",
+            11,
+            11,
+        ),
+        (
+            "RaisesLast",
+            "x = 0",
+            "(x < 2 /\\ x' = x + 1) \\/ (x = 2 /\\ x' = 1 \\div 0)",
+            "x < 9",
+            "",
+            255,
+            255,
+        ),
+        (
+            "RaisesFirst",
+            "x = 0",
+            "(x = 2 /\\ x' = 1 \\div 0) \\/ (x < 2 /\\ x' = x + 1)",
+            "x < 9",
+            "",
+            255,
+            255,
+        ),
+        (
+            "InitFails",
+            "x \\in 0..9",
+            "x' \\in 0..9",
+            "x # 5",
+            "",
+            12,
+            12,
+        ),
+        (
+            "FailsSecond",
+            "x = 0",
+            "x' \\in {x + 1, x + 5}",
+            "x < 5",
+            "",
+            12,
+            1,
+        ),
+        (
+            "RaisesSecond",
+            "x = 0",
+            "x' \\in {1, 2} /\\ 1 \\div (2 - x') > 0",
+            "x < 9",
+            "",
+            255,
+            1,
+        ),
+        (
+            "AllCut",
+            "x = 0",
+            "x' \\in {x + 3, x + 10}",
+            "x < 90",
+            "CONSTRAINT C",
+            11,
+            1,
+        ),
+        (
+            "OneKept",
+            "x = 0",
+            "x' \\in {x + 1, x + 50}",
+            "x # 2",
+            "CONSTRAINT C",
+            12,
+            1,
+        ),
+        ("Choice", "x = 0", "x' \\in 0..9", "x < 10", "", 1, 1),
+        (
+            "RaisesOrSteps",
+            "x = 0",
+            "(x = 2 /\\ x' = 1 \\div 0) \\/ (x <= 2 /\\ x' = x + 1)",
+            "x < 9",
+            "",
+            1,
+            1,
+        ),
+        ("Starts", "x \\in 0..1", "x' = x", "x < 9", "", 1, 1),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, init, next, inv, constraint, simulate, generate) in cases {
+        write_file(
+            dir.path(),
+            &format!("{name}.tla"),
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == {init}\nNext == {next}\nInv == {inv}\nC == x < 3\n====\n"
+            ),
+        );
+        write_file(
+            dir.path(),
+            &format!("{name}.cfg"),
+            &format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{constraint}\n"),
+        );
+        for (mode, code) in [("-simulate", simulate), ("-generate", generate)] {
+            let args = [
+                "-workers", "1", mode, "num=1", "-depth", "6", "-seed", "7", name,
+            ];
+            for backend in ["auto", "jit", "interp"] {
+                let out = tlc_on(backend, dir.path(), &args);
+                let text = stdout(&out);
+                let at = format!("{name} {mode} {backend}: {text}");
+                assert_eq!(out.status.code(), Some(code), "{at}");
+                let counted = text.contains("The number of states generated:");
+                assert_eq!(counted, code != 1, "{at}");
+                let why = "does not reproduce the draws of TLC's simulator for -seed";
+                assert_eq!(text.contains(why), code == 1, "{at}");
+            }
+            if code != 1
+                && let Some(tlc) = run_real_tlc(dir.path(), &args)
+            {
+                assert_eq!(tlc.status.code(), Some(code), "TLC: {}", stdout(&tlc));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_walk_checks_an_action_property_on_every_successor_it_could_take() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "Pair.tla",
+        "---- MODULE Pair ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' \\in {1, 2}\nB == x = 5 /\\ x' = 6\nNext == A \\/ B\nStep == [][x' # 2]_x\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "Pair.cfg",
+        "INIT Init\nNEXT Next\nPROPERTY Step\nCHECK_DEADLOCK FALSE\n",
+    );
+    // TLC checks both successors before it picks one, so every seed gives 13
+    for seed in ["1", "2", "3", "4"] {
+        for backend in [AUTO_COLD, "jit", "interp"] {
+            let args = [
+                "Pair.tla",
+                "Pair.cfg",
+                "--simulate",
+                "--traces",
+                "1",
+                "--seed",
+                seed,
+                "--json",
+            ];
+            let out = check_on(backend, dir.path(), &args);
+            let report = json(&out);
+            assert_eq!(out.status.code(), Some(13), "{backend} {seed}: {report}");
+            assert_eq!(
+                report["trace"].as_array().map(Vec::len),
+                Some(2),
+                "{report}"
+            );
+        }
+        if let Some(tlc) = run_real_tlc(
+            dir.path(),
+            &["-workers", "1", "-simulate", "num=1", "-seed", seed, "Pair"],
+        ) {
+            assert_eq!(tlc.status.code(), Some(13), "TLC: {}", stdout(&tlc));
         }
     }
 }

@@ -1316,6 +1316,7 @@ mod tests {
             requested: words,
             selected_walk: None,
             actions: 1,
+            refuse_draws: false,
         };
         let request = Request {
             startup: crate::wire::claim::StartupId::fresh(),

@@ -34,6 +34,7 @@ fn walks() -> HostExit {
         requested: 3.try_into().unwrap(),
         selected_walk: None,
         actions: 1,
+        refuse_draws: false,
     }));
     let outcome = SearchExit::Simulate(SimulationExit {
         stats: WalkStats {

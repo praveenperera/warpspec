@@ -99,6 +99,7 @@ fn compiled_claims_distinguish_unmeasured_walks_from_serial_bfs() {
         requested: NonZeroU64::MIN,
         selected_walk: None,
         actions: 6,
+        refuse_draws: false,
     }));
     let SearchExit::Simulate(result) = walk.claim().outcome() else { panic!("{:?}", walk.claim().outcome()) };
     assert_eq!(result.end, WalkEnd::Completed);

@@ -582,6 +582,7 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
                 requested: NonZeroU64::new(16).unwrap(),
                 selected_walk: None,
                 actions: 1,
+                refuse_draws: false,
             });
             let run = JitRun::new(&package, &request).unwrap();
             assert!(run.model.traced.get().is_none());

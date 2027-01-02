@@ -1144,6 +1144,9 @@ pub struct WalkRequest {
     pub selected_walk: Option<u64>,
     /// Top-level TLC actions so compiled and interpreter walks share the action draw
     pub actions: u32,
+    /// Whether to stop where the behavior depends on a draw of TLC's own, which a run given
+    /// TLC's `-seed` cannot reproduce
+    pub refuse_draws: bool,
 }
 /// One unverified runner result
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

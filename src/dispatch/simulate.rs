@@ -157,8 +157,7 @@ fn execute(
             ready,
             Fallback::new(
                 FallbackKind::Routed(Route::TlcRuntime),
-                "this walk requires the interpreter for TLC runtime operations or seeded draws"
-                    .into(),
+                "this walk requires the interpreter for TLC runtime operations".into(),
             ),
             output,
         );
