@@ -250,7 +250,8 @@ impl<'t, C: Claim> Shapes<'t, C> {
         }
     }
 
-    /// The most members a set of shape `id` has, where its shape bounds them
+    /// The most members a set of shape `id` has, where its shape bounds them. Where a value of
+    /// it may be no set the bound is never zero, which would call that value an empty set
     pub fn most(&mut self, id: ShapeId<C>) -> Option<u32> {
         let id = self.open(id);
         match *self.get(id) {
@@ -262,6 +263,13 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 }
             }
             Shape::Bottom => Some(0),
+            Shape::Atoms(ref all) => {
+                let sizes = all.iter().filter_map(|c| match c.node() {
+                    Node::Set(xs) => Some(xs.len()),
+                    _ => None,
+                });
+                u32::try_from(sizes.max()?.max(1)).ok()
+            }
             _ => None,
         }
     }

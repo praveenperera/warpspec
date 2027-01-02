@@ -106,7 +106,7 @@ impl<'a> Spec<'a> {
             return self.permutations(set, env, st, id);
         }
         if let (B::IsFiniteSet, [set]) = (b, args)
-            && let Some(finite) = self.finite_lazy(set, env, st, id)?
+            && let Some(finite) = self.finite_lazy(set, env, st, e)?
         {
             return Ok(finite);
         }

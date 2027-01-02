@@ -282,17 +282,9 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let class = self.value_class(st, &b.set, env);
-        if d.is_evaluated() {
-            if class.class.reduces() == Some(false) {
-                self.value_by(&b.set, env, st, Demand::Evaluated)?;
-                return self.discarded_set(id);
-            }
-            if !class.always_reduces() && !self.facts.effects.at(b.set.id()).any() {
-                let v = self.value(&b.set, env, st)?;
-                if static_bool(&self.is_set(&v, id)?) == Some(false) {
-                    return self.discarded_set(id);
-                }
-            }
+        if d.is_evaluated() && self.never_at_once(&b.set, env, st)? {
+            self.value_by(&b.set, env, st, Demand::Evaluated)?;
+            return self.discarded_set(id);
         }
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
         let d = self.opened((&b.set, env), st, d, id)?;

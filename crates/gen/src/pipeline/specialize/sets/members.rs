@@ -131,16 +131,18 @@ impl<'a> Spec<'a> {
         let order_known = known || (single_or_empty && pure_right);
         let outer = std::mem::replace(&mut self.unlisted, !known);
         // the set on the left tests each member, so its handler wraps what a test raises
-        let r = self.raising(self.raising.source_demoted(), |s| match &left_val {
-            CoreVal::Static(xs) if !order_known && pure_right => {
-                let xs = s.set_members(xs, id)?;
-                s.scanned(xs.len(), false, id, |s, i| {
-                    s.member(CoreVal::Static(xs[i].clone()), &target, elem_kind, st, id)
-                })
-            }
-            CoreVal::Static(_) | CoreVal::Dynamic(..) => s.order_free(order_known, id, |s| {
-                s.all_members(left_val.clone(), &target, elem_kind, st, id)
-            }),
+        let r = self.raising(self.raising.source_demoted(), |s| {
+            s.each_choice(&target, &|s, target| match &left_val {
+                CoreVal::Static(xs) if !order_known && pure_right => {
+                    let xs = s.set_members(xs, id)?;
+                    s.scanned(xs.len(), false, id, |s, i| {
+                        s.member(CoreVal::Static(xs[i].clone()), target, elem_kind, st, id)
+                    })
+                }
+                CoreVal::Static(_) | CoreVal::Dynamic(..) => s.order_free(order_known, id, |s| {
+                    s.all_members(left_val.clone(), target, elem_kind, st, id)
+                }),
+            })
         });
         self.unlisted = outer;
         r
@@ -156,12 +158,48 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let outer = std::mem::replace(&mut self.unlisted, true);
         let r = self.raising(self.raising.source_demoted(), |s| {
-            s.scanned(xs.len(), false, id, |s, i| {
-                s.member(CoreVal::Static(xs[i].clone()), target, kind, st, id)
+            s.each_choice(target, &|s, target| {
+                s.scanned(xs.len(), false, id, |s, i| {
+                    s.member(CoreVal::Static(xs[i].clone()), target, kind, st, id)
+                })
             })
         });
         self.unlisted = outer;
         r
+    }
+
+    /// What `walk` makes of the set `target` chooses. TLC chose it before the walk, so each choice
+    /// has a walk of its own, which may fail in every order where that of another does not
+    fn each_choice(
+        &mut self,
+        target: &SetVal<'a>,
+        walk: &dyn Fn(&mut Self, &SetVal<'a>) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        match target {
+            SetVal::Either { test, yes, no } => self.cond(
+                test.clone(),
+                |s| s.each_choice(yes, walk),
+                |s| s.each_choice(no, walk),
+            ),
+            SetVal::Opaque
+            | SetVal::Doubtful(_)
+            | SetVal::Value(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Interval(..)
+            | SetVal::Sequences(_)
+            | SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Product(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Filter { .. }
+            | SetVal::Sourced(_) => walk(self, target),
+        }
     }
 
     /// Whether TLC fails looking for `x` in `set` in whatever order it holds the members: no

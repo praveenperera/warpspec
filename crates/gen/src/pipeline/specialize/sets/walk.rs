@@ -429,7 +429,9 @@ impl<'a> Spec<'a> {
                 return Ok(None);
             };
             told.push(xs);
-            charge = charge.zip(listing).and_then(|(all, factor)| all.product(factor));
+            charge = charge
+                .zip(listing)
+                .and_then(|(all, factor)| all.product(factor));
         }
         let factors = told.iter().map(Vec::as_slice).collect();
         let Ok(rows) = ops::product_rows(factors, MAX_UNROLL, "a product of sets") else {

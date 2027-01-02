@@ -92,9 +92,13 @@ impl<'a> Spec<'a> {
             std::slice::from_ref(sets)
         };
         // a union made at once tests each member against those before it
-        let kept =
-            (parts.iter()).any(|x| self.value_class(st, x, env).class.reduces() == Some(false));
-        if d.is_evaluated() && (kept || !self.union_walk(sets, env, st).reducible()) {
+        let mut kept = d.is_evaluated() && !self.union_walk(sets, env, st).reducible();
+        if d.is_evaluated() && matches!(inner.kind, ExprKind::SetEnum(_)) {
+            for x in parts {
+                kept = kept || self.never_at_once(x, env, st)?;
+            }
+        }
+        if kept {
             // TLC puts the sets of a literal together as they are, sorting them only later
             for x in parts {
                 self.value_by(x, env, st, Demand::Evaluated)?;

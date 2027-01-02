@@ -714,9 +714,9 @@ impl<'a> Spec<'a> {
                 frames: env,
                 class,
             } => {
-                if class.reduces() != Some(true)
-                    && let Some(chosen) = self.chosen_form(expr, &env, st)?
-                {
+                let split = class.reduces() != Some(true)
+                    || self.unsettled_choice(expr, &env, st)?.is_some();
+                if split && let Some(chosen) = self.chosen_form(expr, &env, st)? {
                     return Ok(chosen);
                 }
                 let val = self.value(expr, &env, st)?;
@@ -999,6 +999,27 @@ impl<'a> Spec<'a> {
         });
         match lazy {
             Ok(lazy) => Ok(lazy),
+            Err(h @ Halt::Halted(_)) => Err(h),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(false),
+        }
+    }
+
+    /// Whether no state makes `e` a set TLC computes with at once: it keeps it lazily, or `e` is
+    /// no set. What is built of it is then kept lazily too
+    pub(super) fn never_at_once(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if self.stays_lazy(e, env, st)? {
+            return Ok(true);
+        }
+        if self.value_class(st, e, env).always_reduces() || self.facts.effects.at(e.id()).any() {
+            return Ok(false);
+        }
+        let set = self.probe(|s| {
+            let v = s.value(e, env, st)?;
+            let set = s.is_set(&v, Some(e.id()))?;
+            Ok(Trial::Proof(static_bool(&set)))
+        });
+        match set {
+            Ok(set) => Ok(set == Some(false)),
             Err(h @ Halt::Halted(_)) => Err(h),
             Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(false),
         }
