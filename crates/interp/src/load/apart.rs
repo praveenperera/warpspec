@@ -14,9 +14,9 @@ use super::Loader;
 /// The substituted variables an `ENABLED` stated in a definition an INSTANCE copied primes as
 /// variables of their own, by the module holding the copy and its name there: those of each
 /// instance that encloses the statement, as TLC primes an instantiated module's own variables
-/// apart from what the instance substitutes for them (`gen`'s `Uses::fresh`). A variable an
-/// instance substitutes is named by its substitution's definition, `I!__sub_x`, and one it
-/// substitutes implicitly by a definition or constant of the same name by that name
+/// apart from what the instance substitutes for them. A variable an instance substitutes is
+/// named by its substitution's definition, `I!__sub_x`, and one it substitutes implicitly by a
+/// definition, constant or parameter of the same name by that name
 pub(super) type Apart = HashMap<(String, String), BTreeSet<String>>;
 
 /// Records in `apart` the variables an ENABLED stated in each definition instance `inst` of
@@ -418,8 +418,8 @@ struct ApartReach<'l, 'a> {
 
 impl ApartReach<'_, '_> {
     /// Walks `a`, where the variables `f` are primed apart, in the body of the definition
-    /// `from` lists, or in the ENABLED itself where `from` is none. A nested ENABLED, which
-    /// the compiler refuses, is not walked
+    /// `from` lists, or in the ENABLED itself where `from` is none. A nested ENABLED starts
+    /// afresh with the variables of its own statement, so it is a root of its own
     fn visit(&mut self, a: &Ast, f: &Scope, from: Option<usize>) {
         if FreshScopes::primes_apart(a) {
             return;

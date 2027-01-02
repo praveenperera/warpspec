@@ -6,6 +6,7 @@
 //! two scopes share stays one. A compiler projects it ([`FrozenChecks::project`]) and a search
 //! worker takes it over ([`super::transport`])
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,9 +14,9 @@ use std::sync::Arc;
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, OpId};
 use warpspec_sema::startup::{
-    ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
-    CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom, TemporalCheck,
-    TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
+    ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CAPTURED_ARGUMENTS, CapturedBinding,
+    CapturedScope, CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom,
+    TemporalCheck, TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
     TemporalSolution, TemporalTest,
 };
 use warpspec_tableau::Tf;
@@ -432,6 +433,7 @@ impl FrozenChecks {
             run: &FrozenRun<Encoded>,
             value: &dyn Fn(&Encoded) -> Result<CanonValue, AdmissionError>,
             innermost: FrozenScope,
+            arguments: &Cell<usize>,
         ) -> CapturedScope {
             let chain = std::iter::successors(innermost.map(|id| &run.frames[id.0]), |f| {
                 f.next.map(|id| &run.frames[id.0])
@@ -444,10 +446,16 @@ impl FrozenChecks {
                             .map(|b| match b {
                                 FrozenBinding::Value(v) => CapturedBinding::Value(value(v)),
                                 FrozenBinding::Thunk(id, env)
-                                | FrozenBinding::Argument(id, env) => CapturedBinding::Argument(
-                                    *id,
-                                    Box::new(project_scope(run, value, *env)),
-                                ),
+                                | FrozenBinding::Argument(id, env) => {
+                                    if arguments.get() == 0 {
+                                        return CapturedBinding::Deferred(
+                                            DeferredBinding::Argument,
+                                        );
+                                    }
+                                    arguments.set(arguments.get() - 1);
+                                    let inner = project_scope(run, value, *env, arguments);
+                                    CapturedBinding::Argument(*id, Box::new(inner))
+                                }
                                 FrozenBinding::Operator(_) => {
                                     CapturedBinding::Deferred(DeferredBinding::Operator)
                                 }
@@ -460,7 +468,9 @@ impl FrozenChecks {
                     .collect(),
             }
         }
-        let scope = |innermost: FrozenScope| project_scope(run, &value, innermost);
+        let scope = |innermost: FrozenScope| {
+            project_scope(run, &value, innermost, &Cell::new(CAPTURED_ARGUMENTS))
+        };
         let checks = |cs: &[FrozenCheck]| -> Result<Vec<ActiveCheck<'s>>, CompileDecline> {
             cs.iter()
                 .map(|c| {

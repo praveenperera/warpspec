@@ -18,7 +18,9 @@ use warpspec_interp::{
 };
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_sema::startup::{ActionArgs, CapturedBinding, CapturedScope, DeferredBinding};
+use warpspec_sema::startup::{
+    ActionArgs, CAPTURED_ARGUMENTS, CapturedBinding, CapturedScope, DeferredBinding,
+};
 
 const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
 
@@ -324,6 +326,65 @@ PropQuantLet == \A i \in 1..2 : LET k == i * 2 IN [](x <= k)",
     };
     // x = 0, 1 satisfy k = 1, 2, 4; x = 2 violates PropLet (invariant index 1)
     assert_eq!((check(0), check(1), check(2)), (0, 0, 1));
+}
+
+#[test]
+fn a_property_argument_compiles_in_the_scope_it_was_written_in() {
+    let snap = frozen(
+        r"Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Most(v, n) == [](v <= n)
+Scaled(k) == Most(x * k, 4)
+L == Scaled(2)",
+        "PROPERTY L",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    let package = lower(core(&input)).unwrap();
+    let it = Interp::new(package.lir().unwrap()).unwrap();
+    let check = |x| {
+        it.call(
+            "invariants_hold",
+            &mut [Value::Array(vec![Value::int(Int::U64, x)])],
+            None,
+        )
+        .unwrap()
+        .bits()
+        .unwrap()
+    };
+    assert_eq!((check(0), check(2), check(3)), (0, 0, 1));
+}
+
+#[test]
+fn a_recursion_over_lazy_arguments_captures_a_bounded_scope() {
+    fn arguments(scope: &CapturedScope) -> usize {
+        let inner = scope.frames.iter().flatten().map(|b| match b {
+            CapturedBinding::Argument(_, scope) => 1 + arguments(scope),
+            CapturedBinding::Value(_) | CapturedBinding::Deferred(_) => 0,
+        });
+        inner.sum()
+    }
+    // each of the sixty calls passes on both arguments of the one before
+    let snap = frozen(
+        r"Init == x = 0
+Next == x < 3 /\ x' = x + 1
+RECURSIVE Turn(_, _, _)
+Turn(n, a, b) == IF n = 0 THEN [](a + b >= 0) ELSE Turn(n - 1, b, a)
+L == Turn(60, x, x + 1)",
+        "PROPERTY L",
+    );
+    let input = snap.compiler_input(VERDICT).unwrap();
+    let atoms = &input.temporal.as_ref().unwrap().state;
+    assert_eq!(
+        atoms
+            .iter()
+            .map(|a| arguments(&a.scope))
+            .collect::<Vec<_>>(),
+        [CAPTURED_ARGUMENTS]
+    );
+    assert!(matches!(
+        analyze(&input, CompileOptions::default()),
+        Err(DeclineReason::UnsupportedFeature { .. })
+    ));
 }
 
 #[test]

@@ -463,11 +463,17 @@ pub struct CheckSource {
 /// evaluates it where the check reads it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeferredBinding {
+    /// An operator argument not yet evaluated, past the [`CAPTURED_ARGUMENTS`] of its scope
+    Argument,
     /// An operator passed as an argument
     Operator,
     /// A LET definition, identified by its body expression id
     Definition(ExprId),
 }
+
+/// How many lazy arguments a captured scope names. Each carries a scope of its own, and the
+/// arguments of an unfolded recursion share theirs, which a captured scope repeats at each use
+pub const CAPTURED_ARGUMENTS: usize = 64;
 
 /// One slot of a captured scope
 #[derive(Clone, Debug, PartialEq, Eq)]

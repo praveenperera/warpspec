@@ -364,6 +364,7 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
                         self.scope(inner);
                     }
                     CapturedBinding::Deferred(DeferredBinding::Operator) => self.tag(3),
+                    CapturedBinding::Deferred(DeferredBinding::Argument) => self.tag(5),
                     CapturedBinding::Deferred(DeferredBinding::Definition(id)) => {
                         self.tag(4);
                         match self.let_groups.get(id).copied() {
