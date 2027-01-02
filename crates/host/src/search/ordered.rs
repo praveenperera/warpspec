@@ -201,7 +201,9 @@ impl<P: Spec> Search<'_, P> {
         };
         let closed = prefix.close().ok_or_else(|| eyre!("invalid Init counts"))?;
         let mut cursor = Cursor::begin(prefix, closed);
-        self.table.start_level(self.seen.states.len());
+        if let Err(stop) = self.table.start_level(self.seen.states.len()) {
+            return full(stop);
+        }
         if let Some(saved) = resume {
             let cursor = cursor.as_mut().ok_or_else(|| eyre!("a checkpoint of no states"))?;
             if let Some(exit) = self.recover(&saved, cursor)? {
@@ -273,14 +275,18 @@ impl<P: Spec> Search<'_, P> {
                         return full(stop);
                     }
                 }
-                self.table.start_level(cursor.end());
+                if let Err(stop) = self.table.start_level(cursor.end()) {
+                    return full(stop);
+                }
             }
             let mut deepened = false;
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
                 let before = iterations.progress();
                 let Some(next) = iterations.next() else { break };
                 deepened = iterations.progress() != before;
-                self.table.start_level(iterations.level_start());
+                if let Err(stop) = self.table.start_level(iterations.level_start()) {
+                    return full(stop);
+                }
                 next
             } else if expanded < self.seen.states.len() {
                 (expanded, Visit::Dequeue)
@@ -291,7 +297,9 @@ impl<P: Spec> Search<'_, P> {
             if dfid.is_none() && index == cursor.end() {
                 boundary = true;
                 cursor.next_level()?;
-                self.table.start_level(cursor.end());
+                if let Err(stop) = self.table.start_level(cursor.end()) {
+                    return full(stop);
+                }
             }
             if boundary {
                 self.seen.states.start_level(!keep_all);
@@ -828,7 +836,9 @@ impl<P: Spec> Search<'_, P> {
             queue: saved.states,
             diameter: saved.tot.depth,
         };
-        self.table.start_level(cursor.end());
+        if let Err(stop) = self.table.start_level(cursor.end()) {
+            return full(stop).map(Some);
+        }
         self.seen.tally = Tally { roots: saved.tot.init, kept: saved.tot.gen_in, widest: saved.tot.widest };
         Ok(None)
     }

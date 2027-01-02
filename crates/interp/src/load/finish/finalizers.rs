@@ -13,9 +13,7 @@ use warpspec_syntax::lower::Ast;
 use super::super::effects::is_random_subset;
 use super::super::options::{FinalizerOwner, Options};
 use super::super::possible::ProgramCheck;
-use super::super::program::{
-    FrozenProgram, LoadMode, OnFull, Program, PropPart, SlotBound, SpecInfo,
-};
+use super::super::program::{FrozenProgram, LoadMode, Program, PropPart, SpecInfo};
 use super::super::{L, Loader, bindings, sites, unsupported};
 use super::schedule::Scheduled;
 use crate::constraints::WrittenConstraints;
@@ -250,15 +248,6 @@ impl Scheduled<'_> {
         // the compiled tier's liveness pass checks initial-state and [][A]_v PROPERTIES on its
         // own graph and takes no --slots, so a bound on the plain table does not stop those runs
         let uses = crate::uses::Analysis::new(&ops, &names);
-        let impure = |e: &Expr| !uses.expr(e).is_pure();
-        let runtime = uses.any_op_impure()
-            || init.iter().chain(&next).any(impure)
-            || invariants.iter().any(|(_, e)| impure(e))
-            || prop_parts
-                .iter()
-                .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
-                .any(|p| impure(p.expr()))
-            || lowered_constraints().any(impure);
         // the check always drives trace printing and post-search finalizers through one
         // schedule where its caller leaves them to it and its search stops at its first
         // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
@@ -318,11 +307,6 @@ impl Scheduled<'_> {
             |bi| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor)),
         );
         let uses_random_search = reaches(&mut next.iter(), is_random_subset);
-        let on_full = match runtime || view.is_some() || symmetry.is_some() {
-            true => OnFull::Stop,
-            false => OnFull::EndOfLevel,
-        };
-        let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         let replay_trace = named || view_trace.is_some();
         let detached_evals = cache_plan
@@ -390,7 +374,7 @@ impl Scheduled<'_> {
             replay_trace,
             uses,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
-            slots,
+            slots: opts.slots,
             after_assigned: opts.after_assigned,
             integers: opts.integers,
             max_set_size: opts.max_set_size,

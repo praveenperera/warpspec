@@ -62,9 +62,7 @@ pub use options::{
 };
 pub(crate) use possible::ProgramCheck;
 pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
-pub(crate) use program::{
-    InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
-};
+pub(crate) use program::{InitNode, InitSource, LoadMode, PropPart, SpecConstant, SpecEntry};
 use repeats::{LoadedNames, Place, Repeat};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it

@@ -14,7 +14,7 @@ use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classi
 
 use super::Discoveries;
 use super::lineage::Lineage;
-use super::visited::{Admitted, IndexStop, Pending, Visited};
+use super::visited::{Admitted, IndexStop, Visited};
 use crate::check_order::{
     ActionFail, AtomRaised, PredicateFault, atom_name, eval_action_props, eval_init_props, scan_invariants,
 };
@@ -530,12 +530,8 @@ impl<P: Spec> Expansion<'_, P> {
             let emission = self.row.log.emitted;
             let stop = match successor {
                 Successor::Kept => {
-                    let pending = self.admit(b, action, number, copy)?;
-                    let new = pending.admission() == Admitted::New;
-                    let Some(stop) = self.check_kept(b.state, new, emission)? else {
-                        pending.finish().map_err(RowStop::Storage)?;
-                        continue;
-                    };
+                    let new = self.admit(b, action, number, copy)? == Admitted::New;
+                    let Some(stop) = self.check_kept(b.state, new, emission)? else { continue };
                     stop
                 }
                 Successor::Pruned(check) => {
@@ -566,9 +562,8 @@ impl<P: Spec> Expansion<'_, P> {
         Ok(())
     }
 
-    fn admit(&mut self, b: &OrderedBuild<'_, P::St>, action: u32, number: u64, copy: u32) -> Result<Pending, RowStop> {
-        let pending = self.seen.admit_for_check(self.table, self.rows.mode, *b.state).map_err(RowStop::Storage)?;
-        let admitted = pending.admission();
+    fn admit(&mut self, b: &OrderedBuild<'_, P::St>, action: u32, number: u64, copy: u32) -> Result<Admitted, RowStop> {
+        let admitted = self.seen.admit(self.table, self.rows.mode, *b.state).map_err(RowStop::Storage)?;
         if admitted == Admitted::New && let Some(lineage) = self.lineage.as_deref_mut() {
             lineage.push(self.index as u64, self.row.log.kept).map_err(|e| RowStop::Storage(e.into()))?;
         }
@@ -590,7 +585,7 @@ impl<P: Spec> Expansion<'_, P> {
                 self.row.found.push(*b.state);
             }
         }
-        Ok(pending)
+        Ok(admitted)
     }
 
     fn record(&mut self, emission: u64, failure: SuccessorCheck) {
@@ -681,7 +676,7 @@ impl<P: Spec> Expansion<'_, P> {
             return RowStop::Damaged(ACTIONS_OUT_OF_ORDER);
         };
         match self.admit(b, action, number, 0) {
-            Ok(pending) => { pending.into_failed_admission(); stop }
+            Ok(_) => stop,
             Err(error) => error,
         }
     }

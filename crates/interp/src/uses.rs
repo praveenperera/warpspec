@@ -218,11 +218,6 @@ impl Analysis {
         self.ops[id.index()]
     }
 
-    /// Whether some operator reaches anything but a value
-    pub(crate) fn any_op_impure(&self) -> bool {
-        self.ops.iter().any(|u| !u.is_pure())
-    }
-
     /// What evaluating `e` may do
     pub(crate) fn expr(&self, e: &Expr) -> Uses {
         self.in_scope(e, &None)

@@ -8,12 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use color_eyre::eyre::{Report, Result, ensure, eyre};
 use warpspec_abi::CapacityKind;
-use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::wire::VisitedIndex;
 use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
 use warpspec_store::spill::{Config, DiscoveryRuns, Entry as Filed, FindScratch};
 
-use super::Discoveries;
 use super::claims::fetch;
 use super::pool::{Pool, WorkerId};
 use crate::Storage;
@@ -28,7 +26,7 @@ const MOVED: usize = 1 << 14;
 /// Why a search can admit no state
 #[derive(Debug)]
 pub(crate) enum IndexStop {
-    /// The index recorded a new key beyond the requested slot count
+    /// A level found more states than the requested slots and no failure
     PastSlots,
     Full(CapacityKind),
     Error(Report),
@@ -49,48 +47,6 @@ pub(crate) enum Admitted {
     New,
     /// An earlier discovery has its key: its number, where the store keeps numbers
     Repeat(Option<u64>),
-}
-
-/// A discovery can supply failure evidence even when it cannot enter the queue
-#[must_use = "finish the admission before continuing the search"]
-pub(super) enum Pending {
-    Stored(Admitted),
-    PastSlots,
-}
-
-impl Pending {
-    pub(super) fn admission(&self) -> Admitted {
-        match self {
-            Self::Stored(admitted) => *admitted,
-            Self::PastSlots => Admitted::New,
-        }
-    }
-
-    pub(super) fn into_failed_admission(self) -> Admitted {
-        self.admission()
-    }
-
-    /// A passing state needs a slot before the search can take another step
-    pub(super) fn finish(self) -> Result<(), IndexStop> {
-        match self {
-            Self::Stored(_) => Ok(()),
-            Self::PastSlots => Err(IndexStop::PastSlots),
-        }
-    }
-}
-
-impl<P: Spec> Discoveries<P> {
-    pub(super) fn admit_for_check(&mut self, table: &mut Visited, mode: CheckMode, state: P::St) -> Result<Pending, IndexStop> {
-        match self.admit(table, mode, state) {
-            Ok(admitted) => Ok(Pending::Stored(admitted)),
-            Err(IndexStop::PastSlots) => {
-                // the key already has its discovery number. Keep its state for replay, too
-                self.states.push(&state)?;
-                Ok(Pending::PastSlots)
-            }
-            Err(stop) => Err(stop),
-        }
-    }
 }
 
 /// Whether a store can say which discovery a repeated key stands for
@@ -223,7 +179,8 @@ enum Store {
     Released(VisitedIndex),
 }
 
-/// The most states a search may find: a run's `--slots` and `--frontier`
+/// The most states a search may find: a run's `--slots`, which a search may pass in the level it
+/// is in, and its `--frontier`
 #[derive(Clone, Copy, Debug, Default)]
 struct Limits {
     total: Option<u64>,
@@ -264,6 +221,8 @@ pub(crate) struct Visited {
     /// Discoveries when the current level's successors and the current row began
     level_start: u64,
     row_start: u64,
+    /// Whether the current level found more states than `--slots` allows
+    past_slots: bool,
 }
 
 impl Visited {
@@ -347,7 +306,7 @@ impl Visited {
             // state's successors
             (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
         };
-        Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
+        Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0, past_slots: false })
     }
 
     /// The lock-free atomic bitmap when this visited set is an unnumbered dense bitmap
@@ -378,8 +337,15 @@ impl Visited {
         self.store = Store::Released(summary);
     }
 
-    pub(crate) fn start_level(&mut self, start: usize) {
+    /// Starts the level whose successors begin at discovery `start`, unless the one before it
+    /// passed the slots. That one was searched to its end with every state kept, so a failure
+    /// in it has already ended the search, as TLC's first
+    pub(crate) fn start_level(&mut self, start: usize) -> Result<(), IndexStop> {
+        if self.past_slots {
+            return Err(IndexStop::PastSlots);
+        }
         self.level_start = start as u64;
+        Ok(())
     }
 
     pub(crate) fn start_row(&mut self, start: usize) {
@@ -909,23 +875,27 @@ impl Visited {
         self.spill.as_ref().map(|cfg| cfg.ram)
     }
 
-    /// The states the search, which discovered `len`, may still find
+    /// The states the search, which discovered `len`, may still find before [`Self::admit`] has
+    /// to see one that meets a limit
     pub(crate) fn room(&self, len: usize) -> Room {
         let len = len as u64;
         let left = |limit: Option<u64>, start: u64| limit.map_or(u64::MAX, |n| n.saturating_sub(len - start));
+        let frontier = left(self.limits.frontier, self.level_start);
+        if self.past_slots {
+            return Room { states: frontier, row: u64::MAX };
+        }
         Room {
-            states: left(self.limits.total, 0).min(left(self.limits.level, self.level_start)).min(left(self.limits.frontier, self.level_start)),
+            states: left(self.limits.total, 0).min(left(self.limits.level, self.level_start)).min(frontier),
             row: self.limits.row.unwrap_or(u64::MAX),
         }
     }
 
-    /// The limit that discovery `id`, the row's newest, passes
-    fn limit(&self, id: u64) -> Option<IndexStop> {
+    /// Meets the limits with discovery `id`, the row's newest
+    fn meet_limits(&mut self, id: u64) -> Result<(), IndexStop> {
         let passed = |limit: Option<u64>, start: u64| limit.is_some_and(|n| id - start >= n);
-        if passed(self.limits.total, 0) || passed(self.limits.level, self.level_start) || passed(self.limits.row, self.row_start) {
-            return Some(IndexStop::PastSlots);
-        }
-        passed(self.limits.frontier, self.level_start).then_some(IndexStop::Full(CapacityKind::FrontierFull))
+        self.past_slots |=
+            passed(self.limits.total, 0) || passed(self.limits.level, self.level_start) || passed(self.limits.row, self.row_start);
+        if passed(self.limits.frontier, self.level_start) { Err(IndexStop::Full(CapacityKind::FrontierFull)) } else { Ok(()) }
     }
 
     /// Whether `state` is new, on the only thread that uses the store. `id` is the next
@@ -956,10 +926,8 @@ impl Visited {
         if let Store::Runs(runs) = &mut self.store {
             runs.insert(key, id)?;
         }
-        match self.limit(id) {
-            Some(stop) => Err(stop),
-            None => Ok(Admitted::New),
-        }
+        self.meet_limits(id)?;
+        Ok(Admitted::New)
     }
 
     /// The discovery that holds `key`, None where the store keeps no numbers
@@ -1057,16 +1025,24 @@ mod tests {
     }
 
     #[test]
-    fn slots_limit_admits_exact_budget_past_load_factor_and_stops_on_next() {
+    fn a_level_past_the_slots_is_kept_whole_and_the_next_does_not_start() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let storage = Storage { table: Policy::Exact, slots: std::num::NonZeroU64::new(8), ..Default::default() };
         let mut visited = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
         // 8 distinct states exceed 75% load of an 8-slot backing table, so the table grows to
-        // hold all 8 admitted states, then stops with TableFull on the 9th
+        // hold all 8 and the next level starts
         for id in 0..8u64 {
             assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);
         }
-        assert!(matches!(visited.admit::<Params>(8, &[8]), Err(IndexStop::PastSlots)));
+        assert_eq!(visited.room(8).states, 0);
+        visited.start_level(8).unwrap();
+        // the 9th passes the slots. Its level still tells new states from repeats
+        for id in 8..20u64 {
+            assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);
+            assert_eq!(visited.room(id as usize + 1).states, u64::MAX);
+        }
+        assert!(matches!(visited.admit::<Params>(20, &[19]), Ok(Admitted::Repeat(_))));
+        assert!(matches!(visited.start_level(20), Err(IndexStop::PastSlots)));
     }
 
     #[test]

@@ -26,8 +26,8 @@ pub struct Options {
     pub cycle_search: CycleSearch,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
-    /// Keep at most this many distinct states, as a fixed fingerprint table of this many
-    /// slots does, stopping with [`crate::check::Stop::TableFull`] past it (`--slots`)
+    /// The distinct states a search may keep (`--slots`). One that passes them stops with
+    /// [`crate::check::Stop::TableFull`] at the end of the level it is in
     pub slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub after_assigned: AfterAssigned,

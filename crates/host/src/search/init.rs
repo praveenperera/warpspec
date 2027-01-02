@@ -151,14 +151,14 @@ pub(super) fn admit<P: Spec>(
                 }))));
             }
         };
-        let pending = if !walk && fate == Fate::Kept {
+        if !walk && fate == Fate::Kept {
             table.start_row(seen.states.len());
-            let slot = match seen.admit_for_check(table, mode, state) {
-                Ok(slot) => slot,
+            let admitted = match seen.admit(table, mode, state) {
+                Ok(admitted) => admitted,
                 Err(stop) => return exits(full(stop)),
             };
             let init_index = u32::try_from(init_index.ok_or_else(|| eyre!("missing Init state index"))?)?;
-            match slot.admission() {
+            match admitted {
                 Admitted::New => {
                     if let Some(ids) = &mut root_ids {
                         ids.add::<P>(table, &state, seen.states.len() as u64 - 1);
@@ -193,10 +193,7 @@ pub(super) fn admit<P: Spec>(
                     Err(stop) => stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
                 });
             }
-            Some(slot)
-        } else {
-            None
-        };
+        }
         let checks = match violations::<P>(mode, true, &state) {
             Ok(checks) => checks,
             Err(stop) => {
@@ -251,9 +248,6 @@ pub(super) fn admit<P: Spec>(
             Ok(None) => {}
             Ok(Some(failure)) => return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Check(failure))),
             Err(stop) => return exits(stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len()))),
-        }
-        if let Some(slot) = pending && let Err(stop) = slot.finish() {
-            return exits(full(stop));
         }
     }
     // a streamed Init raises only after the whole emitted prefix has passed its checks

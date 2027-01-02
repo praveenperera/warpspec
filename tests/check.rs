@@ -1612,10 +1612,10 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
             .map(|s| s["tla"]["x"].as_str().expect("x").to_string())
             .collect()
     };
-    // a table the states before the failure fill stops the check with no answer, and one that
-    // holds them gives TLC's failure, at Init (a kept or a pruned state) and after it, in every
-    // search. A level's deadlock wins over an invariant another worker found failed: on
-    // WorkerFailures TLC stops on the deadlock at x = 0, the first state it expands
+    // a level's failed invariant wins over the slots the level passes, at Init (a kept or a
+    // pruned state) and after it, and its deadlock over an invariant another worker found failed,
+    // in every search, as TLC weighs them: on WorkerFailures it stops on the deadlock at x = 0,
+    // the first state it expands
     let dir = target().join("spill-full-table");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
@@ -1624,50 +1624,42 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         &["--compact", "4096"][..],
         &["--compact", "4096", "--spill", spill][..],
     ];
-    // which of the three modes a table of so many slots stops
-    let (none, all) = ([false; 3], [true; 3]);
-    let plain = [true, false, false];
-    let exact = [true, true, false];
-    for (spec, cfg, name, trace, slots, full) in [
-        ("FullInit", "FullInitKept", "Kept", &["0"][..], "2", none),
-        (
-            "FullInit",
-            "FullInitPruned",
-            "Pruned",
-            &["3"][..],
-            "2",
-            exact,
-        ),
-        (
-            "FullInit",
-            "FullInitPruned",
-            "Pruned",
-            &["3"][..],
-            "4",
-            none,
-        ),
-        ("FullSpan", "FullSpan", "Inv", &["0", "1"][..], "2", none),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "2", all),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "4", plain),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "8", none),
+    for (spec, cfg, name, trace, slots) in [
+        ("FullInit", "FullInitKept", "Kept", &["0"][..], "2"),
+        ("FullInit", "FullInitPruned", "Pruned", &["3"][..], "2"),
+        ("FullInit", "FullInitPruned", "Pruned", &["3"][..], "4"),
+        ("FullSpan", "FullSpan", "Inv", &["0", "1"][..], "2"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "2"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "4"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "8"),
     ] {
         let (spec, cfg) = (
             format!("tests/specs/{spec}.tla"),
             format!("tests/specs/{cfg}.cfg"),
         );
-        let sized = ["--slots", slots, "--threads", "1"];
-        for (mode, full) in modes.into_iter().zip(full) {
-            let args = [&["check", &spec, &cfg, "--cpu", "--json"][..], &sized, mode].concat();
-            let out = run(&args);
-            let v = json(&out);
-            if full {
-                let why = ("capacity", "table_full");
-                assert_stopped(&format!("{args:?}"), &out, &v, why);
-                continue;
+        for backend in ["auto", "jit"] {
+            for (mode, threads) in modes.iter().flat_map(|m| [(m, "1"), (m, "4")]) {
+                let sized = ["--slots", slots, "--threads", threads];
+                let args = [
+                    &[
+                        "check",
+                        &spec,
+                        &cfg,
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--json",
+                    ][..],
+                    &sized,
+                    mode,
+                ]
+                .concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
+                assert_eq!(xs(&v), trace, "{args:?}: {v}");
             }
-            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            assert_eq!(xs(&v), trace, "{args:?}: {v}");
         }
     }
     // the compiled searches hold no interval of WorkerFailures' 20,001 members, so they check

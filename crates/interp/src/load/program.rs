@@ -321,8 +321,8 @@ pub struct FrozenProgram {
     /// made any
     pub(crate) interned_at_load: usize,
     pub(crate) check_deadlock: bool,
-    /// The fixed fingerprint table the compiled checker would fill (`--slots`)
-    pub(crate) slots: Option<SlotBound>,
+    /// The distinct states past which the search starts no further level (`--slots`)
+    pub(crate) slots: Option<u64>,
     /// What Next does with its conjuncts once every variable is assigned
     pub(crate) after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
@@ -356,26 +356,6 @@ pub struct FrozenProgram {
     pub(crate) tool_messages: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
-}
-
-/// The `--slots` bound on the distinct states a fixed fingerprint table holds, and what the
-/// compiled checker does once it is full
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SlotBound {
-    pub(crate) max: u64,
-    pub(crate) on_full: OnFull,
-}
-
-/// What a search does with a distinct state past a full fixed table
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OnFull {
-    /// Stops at once: a model with runtime operators, whose later prints and register writes
-    /// would run out of TLC's order, or with a SYMMETRY or VIEW, where a state with no slot may
-    /// stand for one dropped earlier, which TLC never checks
-    Stop,
-    /// Checks the rest of the level in TLC's order, the states with no slot included, so a
-    /// failure there is TLC's first, and stops with `table full` at the level's end
-    EndOfLevel,
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the

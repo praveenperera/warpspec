@@ -51,11 +51,10 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) start: Instant,
     /// The limit the search passed
     pub(super) limit: Option<String>,
-    /// Whether the search kept as many states as `--slots` allows and met another, and
-    /// stopped on it
+    /// Whether the search stopped at the end of a level that passed the `--slots` bound
     pub(super) full: bool,
     /// Whether the search kept a distinct state past the `--slots` bound, which it checks as
-    /// TLC does to the level's end before it stops with `table full` ([`OnFull::EndOfLevel`])
+    /// TLC does to the level's end before it stops with `table full`
     pub(super) past_slots: bool,
     /// States kept since the memory the process holds was last read
     pub(super) since_measured: u32,

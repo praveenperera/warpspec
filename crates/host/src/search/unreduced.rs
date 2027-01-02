@@ -99,14 +99,18 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
     let mut expanded = 0usize;
     let mut level_end = states.len();
     let mut level = 1u64;
-    table.start_level(level_end);
+    if let Err(stop) = table.start_level(level_end) {
+        return Ok(Outcome::Full(stop));
+    }
 
     let mut kept: Vec<(u32, P::St)> = Vec::new();
     while expanded < states.len() {
         if expanded == level_end {
             level += 1;
             level_end = states.len();
-            table.start_level(level_end);
+            if let Err(stop) = table.start_level(level_end) {
+                return Ok(Outcome::Full(stop));
+            }
             states.start_level(true);
             states.drop_before(expanded)?;
         }
