@@ -1023,7 +1023,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         ("NotPerm", &[], Refused, Refused, Refused),
         // TLC still checks these invariants when liveness is skipped
         ("SkipForall", skip, forall, forall, forall),
-        ("SkipParam", skip, param, param, Refused),
+        ("SkipParam", skip, param, param, param),
         ("SkipLet", skip, local, local, local),
         // a VIEW reads TLCGet("level") of the successor it fingerprints
         (
