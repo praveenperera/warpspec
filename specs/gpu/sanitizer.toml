@@ -1,0 +1,76 @@
+# The models `cargo xtask verify gpu` checks under compute-sanitizer, at least one for each kernel
+# family, and the answer each must give. Counts are generated, distinct and depth, as TLC prints
+# them. A violation found part way through a level has none
+
+[[case]]
+family = "search"
+spec = "crates/ptx/fixtures/PackedQueue.tla"
+cfg = "crates/ptx/fixtures/PackedQueue.cfg"
+exit = 12
+property = "Inv"
+
+[[case]]
+family = "search"
+spec = "specs/regress/ViewRecord.tla"
+cfg = "specs/regress/ViewRecord.cfg"
+exit = 0
+counts = [106, 27, 7]
+
+[[case]]
+family = "symmetry"
+spec = "crates/ptx/fixtures/SymBitsetWide.tla"
+cfg = "crates/ptx/fixtures/SymBitsetWide.cfg"
+exit = 0
+counts = [81, 27, 4]
+
+[[case]]
+family = "symmetry"
+spec = "specs/regress/InternSymSeqs.tla"
+cfg = "specs/regress/InternSymSeqs.cfg"
+exit = 0
+counts = [223, 115, 8]
+
+[[case]]
+family = "trace"
+spec = "crates/ptx/fixtures/OrderedTrace.tla"
+cfg = "crates/ptx/fixtures/OrderedTrace.cfg"
+exit = 12
+property = "Inv"
+
+[[case]]
+family = "simulation"
+spec = "specs/regress/InternSymSeqs.tla"
+cfg = "specs/regress/InternSymSeqs.cfg"
+flags = ["--simulate", "--num-traces", "100", "--seed", "1"]
+exit = 0
+
+[[case]]
+family = "simulation"
+spec = "crates/ptx/fixtures/PackedQueue.tla"
+cfg = "crates/ptx/fixtures/PackedQueue.cfg"
+flags = ["--simulate", "--num-traces", "100", "--seed", "1"]
+exit = 12
+property = "Inv"
+
+[[case]]
+family = "liveness"
+spec = "specs/regress/LiveStrong.tla"
+cfg = "specs/regress/LiveStrong.cfg"
+exit = 0
+counts = [4, 3, 3]
+
+[[case]]
+family = "liveness"
+spec = "specs/regress/LiveStrong.tla"
+cfg = "specs/regress/LiveWeak.cfg"
+exit = 13
+property = "EventuallyHit"
+counts = [4, 3, 3]
+
+[[case]]
+family = "liveness"
+spec = "specs/regress/LiveTerm.tla"
+cfg = "specs/regress/LiveTermEachDone.cfg"
+exit = 13
+property = "EachDone"
+counts = [10, 7, 3]

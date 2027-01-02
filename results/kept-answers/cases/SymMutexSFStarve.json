@@ -1,0 +1,397 @@
+{
+  "case": {
+    "id": "SymMutexSFStarve",
+    "spec": "specs/regress/SymMutex.tla",
+    "cfg": "SymMutexSFStarve"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymMutex.tla": "2e77edf4962a33afc4c00ceb09b52549b4b8c8acd3fbe3cad8ecb0c62b59eec3",
+    "SymMutexSFStarve.cfg": "4fd0b9d7e98342570bc9c8ab9ae75ae9a55ee54e81cca6afff1d0e364265ec10"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 55,
+          "distinct": 21,
+          "depth": 11
+        },
+        "failure": {
+          "properties": []
+        },
+        "trace": [
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"cs\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "1"
+          }
+        ],
+        "back_to": 4,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 55,
+          "distinct": 21,
+          "depth": 11
+        },
+        "failure": {
+          "properties": []
+        },
+        "trace": [
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"cs\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "1"
+          }
+        ],
+        "back_to": 4,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

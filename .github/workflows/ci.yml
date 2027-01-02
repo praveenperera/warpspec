@@ -166,6 +166,9 @@ jobs:
     needs: [preflight, choose-runner]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
     timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -185,6 +188,12 @@ jobs:
             . -> target
             xtask -> target
           shared-key: quick-gate-ci-test
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
+
+      - name: Say when there was no cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci_cold_cache.sh quick-gate xtask/target/ci-test
 
       - name: Report failing shell checks
         run: |
@@ -357,6 +366,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: lint
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
       - name: Report failing shell checks
         run: |
@@ -397,6 +407,7 @@ jobs:
           workspaces: |
             . -> target
           shared-key: build-linux-ci-test
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
       - name: Build warpspec and its Linux test binaries once
         run: python3 scripts/ci_tests.py build-linux-bins "$RUNNER_TEMP/linux-test-bins.tar.zst"
@@ -493,7 +504,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: test-${{ matrix.cache }}-ci-test
-          save-if: ${{ matrix.save }}
+          save-if: ${{ matrix.save && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') }}
 
       - name: Report failing shell checks
         run: |
@@ -558,7 +569,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: test-${{ matrix.cache }}-ci-test
-          save-if: ${{ matrix.save }}
+          save-if: ${{ matrix.save && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') }}
 
       - name: Report failing shell checks
         run: |
@@ -705,6 +716,7 @@ jobs:
         with:
           workspaces: crates/host -> target
           shared-key: host-${{ matrix.part }}
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
       - name: Report failing shell checks
         run: |
@@ -770,7 +782,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ matrix.cache }}
-          save-if: ${{ matrix.save }}
+          save-if: ${{ matrix.save && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') }}
 
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         if: matrix.part != 'metal'
@@ -815,7 +827,7 @@ jobs:
           cargo test --locked --no-fail-fast -p warpspec --test check -- --test-threads=2 metal view_shared_by_a_violating_state frontier_states_with_a_shared_view one_worker_under_a_view_checks view_specs_match_tlc a_model_past_64_words gpu_refuses_by_name
           cargo test --locked --no-fail-fast -p warpspec --test alias -- metal
           cargo test --locked --no-fail-fast -p warpspec --test device_walks -- --include-ignored --test-threads=1
-          cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- c2c_gpu
+          cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- --include-ignored c2c_gpu
 
   windows:
     if: needs.test-plan.outputs.run_windows == 'true'
@@ -843,7 +855,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ matrix.cache }}
-          save-if: ${{ matrix.save }}
+          save-if: ${{ matrix.save && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') }}
 
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:

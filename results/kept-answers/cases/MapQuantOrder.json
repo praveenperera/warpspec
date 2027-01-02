@@ -1,0 +1,281 @@
+{
+  "case": {
+    "id": "MapQuantOrder",
+    "spec": "specs/regress/MapQuant.tla",
+    "cfg": "MapQuantOrder"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "MapQuant.tla": "e5daac89b6c6a734d1bee09e9c113dd850456ae633c70938be76f7ebfa286ee1",
+    "MapQuantOrder.cfg": "b3db464c48672e107677f96eabab38c0e9ed49e064c5a08ece6a4e192b196f8f"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{1, 2}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{1, 2}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{1, 2}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{1, 2}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{1, 2}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled model's state encoding overflowed"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled model's state encoding overflowed"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled model's state encoding overflowed"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled model's state encoding overflowed"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow while evaluating invariant Order: a value fell outside warpspec's state encoding."
+      }
+    }
+  }
+}

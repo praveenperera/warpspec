@@ -1,0 +1,294 @@
+{
+  "case": {
+    "id": "SparseCompTrace",
+    "spec": "specs/regress/SparseComp.tla",
+    "cfg": "SparseCompTrace"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SparseComp.tla": "91f694940859b5d4ccbb5f80aac7bca3715b7db623c31963f7fd14c1bf5597c6",
+    "SparseCompTrace.cfg": "a14303b4dc92ad940323fe8f271de2625adc622c11d40477a94b48dc518311d5"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 8,
+          "distinct": 7,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Few"
+        },
+        "trace": [
+          {
+            "d": "{1, 3}",
+            "k": "0",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 3 @@ \"to\" :> 99)}"
+          },
+          {
+            "d": "{2, 4}",
+            "k": "1",
+            "s": "{(\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          },
+          {
+            "d": "{3, 4, 5}",
+            "k": "2",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          },
+          {
+            "d": "{2, 3, 4, 5, 6}",
+            "k": "3",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 29,
+          "distinct": 19,
+          "depth": 7
+        },
+        "failure": {
+          "invariant": "Few"
+        },
+        "trace": [
+          {
+            "d": "{1, 3}",
+            "k": "0",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 3 @@ \"to\" :> 99)}"
+          },
+          {
+            "d": "{2, 4}",
+            "k": "1",
+            "s": "{(\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          },
+          {
+            "d": "{3, 4, 5}",
+            "k": "2",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          },
+          {
+            "d": "{2, 3, 4, 5, 6}",
+            "k": "3",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Few"
+        },
+        "trace": [
+          {
+            "d": "{1, 3}",
+            "k": "0",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 3 @@ \"to\" :> 99)}"
+          },
+          {
+            "d": "{2, 4}",
+            "k": "1",
+            "s": "{(\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          },
+          {
+            "d": "{3, 4, 5}",
+            "k": "2",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          },
+          {
+            "d": "{2, 3, 4, 5, 6}",
+            "k": "3",
+            "s": "{(\"from\" :> 1 @@ \"to\" :> 2), (\"from\" :> 2 @@ \"to\" :> 1), (\"from\" :> 3 @@ \"to\" :> 99), (\"from\" :> 99 @@ \"to\" :> 3)}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Few"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Few"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

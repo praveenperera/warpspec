@@ -631,7 +631,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/load",
-        &["fresh_constants", "startup_scope", "property_setup"],
+        &[
+            "fresh_constants",
+            "startup_scope",
+            "property_setup",
+            "copied_operators",
+        ],
     ),
     (
         "crates/interp/src/startup",
@@ -704,7 +709,10 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/pcal/", &["startup_errors"]),
     ("crates/ptx/", ENGINE_TESTS),
     ("crates/ptx/fixtures/", &["liveness_atoms"]),
-    ("crates/sema/", &["operator_scope", "instance_refs"]),
+    (
+        "crates/sema/",
+        &["operator_scope", "instance_refs", "copied_operators"],
+    ),
     ("crates/sema/src/actions", &["action_split", "primed_split"]),
     ("crates/sema/src/cfg", &["config_props", "property_setup"]),
     (
@@ -714,7 +722,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/jvm", &["jvm_properties"]),
     (
         "crates/sema/src/let_instance",
-        &["let_instance_params", "local_instance", "let_instance_java"],
+        &[
+            "let_instance_params",
+            "local_instance",
+            "let_instance_java",
+            "copied_operators",
+        ],
     ),
     (
         "crates/sema/src/level",
@@ -727,7 +740,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/order", &["startup_scope", "hostile_text"]),
     (
         "crates/sema/src/overrides",
-        &["overrides", "local_instance"],
+        &["overrides", "local_instance", "copied_operators"],
     ),
     (
         "crates/sema/src/symmetry",
@@ -757,7 +770,13 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/store/src/memory", &["allocation"]),
     (
         "crates/syntax/",
-        &["surrogates", "shadowing", "strict_text", "cfg_reading"],
+        &[
+            "surrogates",
+            "shadowing",
+            "strict_text",
+            "cfg_reading",
+            "copied_operators",
+        ],
     ),
     (
         "crates/tableau/",

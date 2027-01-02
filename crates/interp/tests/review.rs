@@ -5020,8 +5020,9 @@ fn a_nested_module_reads_the_local_definition_around_it() {
 }
 
 /// `Z`'s `F` cannot move apart from the root's where its new name is taken. TLC passes each
-/// spec (exit 0, 2 states generated, 1 distinct); only one that reads an `F`, or whose startup
-/// would show the one left out, is refused
+/// spec (exit 0, 2 states generated, 1 distinct). `Z` and a module nested in it read `Z`'s `F`.
+/// A root that reads its own (`root_use`, `both_use`) and a startup that would show the one left
+/// out are refused although TLC answers them
 #[test]
 fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
     let run = |name: &str, z: &str, defs: &str, state: &str| {
@@ -5044,12 +5045,20 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
     }
     let distinct = "distinct declarations of F in the loaded modules";
     let used = "LOCAL F == 1\nLOCAL F__local_Z == 3\nH == F";
-    for (name, z, defs, state) in [
-        ("root_use", taken, "F == 2", "F"),
-        ("own_use", used, "F == 2", "H"),
-        ("inner_use", inner, "F == 2\nI == INSTANCE Inner", "I!G(4)"),
+    let nested = "F == 2\nI == INSTANCE Inner";
+    for (name, z, defs, shows) in [
+        ("own_use", used, "F == 2", ("H", "x = 1")),
+        ("inner_use", inner, nested, ("I!G(4)", "x = <<1, 4>>")),
     ] {
-        assert_eq!(unsupported(run(name, z, defs, state)), distinct, "{name}");
+        let report = run_beside(&format!("clash_{name}"), z, &[], defs, shows, "");
+        assert_eq!(counts(report), (1, 2), "{name}");
+    }
+    for (name, z, state) in [("root_use", taken, "F"), ("both_use", used, "<<H, F>>")] {
+        assert_eq!(
+            unsupported(run(name, z, "F == 2", state)),
+            distinct,
+            "{name}"
+        );
     }
     let shown = format!("{distinct}, one of which may show what startup computes of it");
     let both = format!("{taken}\n{helper}");
@@ -5071,7 +5080,8 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
 
 /// The root repeats operators of the module it instantiates, which SANY accepts with a
 /// warning. TLC passes the identical ones (exit 0, 5 states generated, 4 distinct, depth 4).
-/// A body or cfg binding that sets the two apart is still refused
+/// A cfg replacement of the root's leaves the module's as written, and TLC's counts stay the
+/// same. A body that sets the two apart is still refused
 #[test]
 fn a_repeated_operator_that_reads_only_its_parameters_is_one_operator() {
     let counter = [(
@@ -5106,7 +5116,7 @@ Inv == x \\in 0..Most",
         "Step(n) == n + 1\nTwo(n) == n + 2",
         "CONSTANT Step <- Two",
     );
-    assert_eq!(unsupported(replaced), "cannot bind Step in module Counter");
+    assert_eq!(counts(replaced), (4, 5));
     let apart = run("apart", "Step(n) == n + 2", "");
     assert_eq!(
         unsupported(apart),

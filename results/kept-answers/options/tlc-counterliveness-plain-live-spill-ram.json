@@ -1,0 +1,76 @@
+{
+  "list": {
+    "id": "tlc-counterliveness-plain-live-spill-ram",
+    "spec": "tests/specs/tlc/Counter.tla",
+    "cfg": "CounterLiveness",
+    "ask": {
+      "tlc": []
+    },
+    "env": {
+      "WARPSPEC_LIVE_SPILL_RAM": "0"
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Counter.tla": "d66f5bf43ff517d394c64c9009599ed11cb6ba4d76d03ecfbce874c520c55ebc",
+    "CounterLiveness.cfg": "e8c5e51cfc23223383dcc4cfe864686cc582a32d853fa4f655bf90589f844184"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 13,
+      "counts": {
+        "generated": 4,
+        "distinct": 3,
+        "depth": 3
+      },
+      "failure": {
+        "properties": [
+          "ReachesFive"
+        ]
+      },
+      "trace": [
+        {
+          "x": "0"
+        }
+      ],
+      "back_to": 1,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "ReachesFive"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

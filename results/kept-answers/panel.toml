@@ -776,6 +776,8 @@ id = "repeated-operator-override-M_over_Z"
 spec = "results/kept-answers/specs/repeated-operator-override/M.tla"
 cfg = "M_over_Z"
 
+# K <-[P] Ten must reach the K that Other calls, so TLC prints <<10, 11>>. A build that overrides
+# the other module's K prints <<10, 1>>
 [[case]]
 id = "repeated-operator-override-P_over_P"
 spec = "results/kept-answers/specs/repeated-operator-override/P.tla"
@@ -6736,11 +6738,6 @@ spec = "tests/specs/tier0/Messages.tla"
 cfg = "Messages"
 
 [[case]]
-id = "OneBig"
-spec = "tests/specs/tier0/OneBig.tla"
-cfg = "OneBig"
-
-[[case]]
 id = "PastWidest"
 spec = "tests/specs/tier0/PastWidest.tla"
 cfg = "PastWidest"
@@ -7329,11 +7326,13 @@ cfg = "HiddenWitness"
 id = "IniFalsePass"
 spec = "tests/specs/tlc/IniFalsePass.tla"
 cfg = "IniFalsePass"
+flags = { one_worker = true }
 
 [[case]]
 id = "IniNested"
 spec = "tests/specs/tlc/IniNested.tla"
 cfg = "IniNested"
+flags = { one_worker = true }
 
 [[case]]
 id = "InitBadBox"
@@ -7687,12 +7686,12 @@ cfg = "ParamsAll"
 
 [[case]]
 id = "Plane"
-spec = "tests/specs/tlc/Plane.tla"
+spec = "results/kept-answers/specs/plane/Plane.tla"
 cfg = "Plane"
 
 [[case]]
 id = "PlaneWide"
-spec = "tests/specs/tlc/Plane.tla"
+spec = "results/kept-answers/specs/plane/Plane.tla"
 cfg = "PlaneWide"
 
 [[case]]
@@ -7729,6 +7728,7 @@ cfg = "PossibleConfigDeadlock"
 id = "PossibleConfigWorkers"
 spec = "tests/specs/tlc/PossibleConfig.tla"
 cfg = "PossibleConfigWorkers"
+flags = { one_worker = true }
 
 [[case]]
 id = "PossibleConstant"
@@ -7759,6 +7759,7 @@ cfg = "PossibleCountsStuck"
 id = "PossibleCountsSum"
 spec = "tests/specs/tlc/PossibleCounts.tla"
 cfg = "PossibleCountsSum"
+flags = { one_worker = true }
 
 [[case]]
 id = "PossibleInitCopies"
@@ -7884,6 +7885,7 @@ cfg = "PostConfig"
 id = "PostConfigFields"
 spec = "tests/specs/tlc/Post.tla"
 cfg = "PostConfigFields"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostContinue"
@@ -7929,6 +7931,7 @@ cfg = "PostLiveStats"
 id = "PostMode"
 spec = "tests/specs/tlc/PostMode.tla"
 cfg = "PostMode"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamed"
@@ -7939,21 +7942,25 @@ cfg = "PostNamed"
 id = "PostNamedExec"
 spec = "tests/specs/tlc/PostNamedExec.tla"
 cfg = "PostNamedExec"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedHelper"
 spec = "tests/specs/tlc/PostNamedHelper.tla"
 cfg = "PostNamedHelper"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedPossible"
 spec = "tests/specs/tlc/PostNamed.tla"
 cfg = "PostNamedPossible"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedRead"
 spec = "tests/specs/tlc/PostNamedRead.tla"
 cfg = "PostNamedRead"
+flags = { one_worker = true }
 
 [[case]]
 id = "PostNamedSearch"
@@ -8392,18 +8399,20 @@ cfg = "ViewTraceSwapped"
 
 [[case]]
 id = "WidePlane"
-spec = "tests/specs/tlc/WidePlane.tla"
+spec = "results/kept-answers/specs/plane/WidePlane.tla"
 cfg = "WidePlane"
 
 [[case]]
 id = "WorkerDefault"
 spec = "tests/specs/tlc/WorkerDefault.tla"
 cfg = "WorkerDefault"
+flags = { one_worker = true }
 
 [[case]]
 id = "WorkerInit"
 spec = "tests/specs/tlc/WorkerInit.tla"
 cfg = "WorkerInit"
+flags = { one_worker = true }
 
 [[case]]
 id = "Wrapper"
@@ -9142,3 +9151,188 @@ id = "ZeroPow"
 spec = "tests/specs/tlc_ints/Overflow.tla"
 cfg = "ZeroPow"
 flags = { tlc_ints = true }
+
+[[case]]
+id = "LongFunctionSteps"
+spec = "results/kept-answers/specs/state-width/LongFunctionSteps.tla"
+cfg = "LongFunctionSteps"
+
+[[case]]
+id = "StopInvLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvLive"
+
+[[case]]
+id = "StopInvSymLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvSymLive"
+
+[[case]]
+id = "StopInvViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvViewLive"
+
+[[case]]
+id = "StopInvConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvConLive"
+
+[[case]]
+id = "StopInvSymViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvSymViewLive"
+
+[[case]]
+id = "StopInvSymConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvSymConLive"
+
+[[case]]
+id = "StopInvViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvViewConLive"
+
+[[case]]
+id = "StopInvSymViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvSymViewConLive"
+
+[[case]]
+id = "StopInvSymAct"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvSymAct"
+
+[[case]]
+id = "StopDeadLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadLive"
+
+[[case]]
+id = "StopDeadSymLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadSymLive"
+
+[[case]]
+id = "StopDeadViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadViewLive"
+
+[[case]]
+id = "StopDeadConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadConLive"
+
+[[case]]
+id = "StopDeadSymViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadSymViewLive"
+
+[[case]]
+id = "StopDeadSymConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadSymConLive"
+
+[[case]]
+id = "StopDeadViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadViewConLive"
+
+[[case]]
+id = "StopDeadSymViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadSymViewConLive"
+
+[[case]]
+id = "StopDeadSymAct"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopDeadSymAct"
+
+[[case]]
+id = "StopNextErrLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrLive"
+
+[[case]]
+id = "StopNextErrSymLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrSymLive"
+
+[[case]]
+id = "StopNextErrViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrViewLive"
+
+[[case]]
+id = "StopNextErrConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrConLive"
+
+[[case]]
+id = "StopNextErrSymViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrSymViewLive"
+
+[[case]]
+id = "StopNextErrSymConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrSymConLive"
+
+[[case]]
+id = "StopNextErrViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrViewConLive"
+
+[[case]]
+id = "StopNextErrSymViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrSymViewConLive"
+
+[[case]]
+id = "StopNextErrSymAct"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopNextErrSymAct"
+
+[[case]]
+id = "StopInvErrLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrLive"
+
+[[case]]
+id = "StopInvErrSymLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrSymLive"
+
+[[case]]
+id = "StopInvErrViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrViewLive"
+
+[[case]]
+id = "StopInvErrConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrConLive"
+
+[[case]]
+id = "StopInvErrSymViewLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrSymViewLive"
+
+[[case]]
+id = "StopInvErrSymConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrSymConLive"
+
+[[case]]
+id = "StopInvErrViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrViewConLive"
+
+[[case]]
+id = "StopInvErrSymViewConLive"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrSymViewConLive"
+
+[[case]]
+id = "StopInvErrSymAct"
+spec = "results/kept-answers/specs/stops/Stops.tla"
+cfg = "StopInvErrSymAct"

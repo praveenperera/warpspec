@@ -383,7 +383,7 @@ class FastLocal(unittest.TestCase):
                     patch.object(ci, "slice_checks", return_value=iter(())), \
                     patch.object(ci, "require_answer"), \
                     patch.object(ci, "run_checks", return_value=tested), \
-                    patch.object(ci, "xtask_is_built", return_value=True), \
+                    patch.object(ci, "xtask_is_built", return_value=Path("xtask")), \
                     patch.object(ci, "format_checks", return_value=iter(())), \
                     patch.object(ci, "repository_checks",
                                  return_value=iter([fake(name, name in faults) for name in "abc"])), \
@@ -398,12 +398,91 @@ class FastLocal(unittest.TestCase):
 
     def test_without_a_current_xtask_only_the_formatting_is_checked(self):
         for paths, ran in (({"xtask/src/lib.rs"}, 3), ({"README.md"}, 0)):
-            with patch.object(ci, "xtask_is_built", return_value=False), \
+            with patch.object(ci, "xtask_is_built", return_value=None), \
                     patch.object(ci, "run_beside", return_value=True) as run, \
                     redirect_stderr(io.StringIO()) as log:
                 self.assertTrue(ci.run_static("base", paths))
             self.assertEqual([call.args[0].name for call in run.call_args_list], ["fmt"] * ran)
             self.assertIn("left to quick-gate in ci.yml", log.getvalue())
+
+    def test_static_checks_start_current_xtask_directly(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            package = Path(tmp) / "xtask"
+            source = package / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            (package / "Cargo.toml").write_text(
+                '[package]\nname = "xtask"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n'
+                '[profile.ci-test]\ninherits = "test"\n'
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUST", "WARPSPEC_"))}
+            for profile in ("", "ci-test"):
+                extra = ("--profile", profile) if profile else ()
+                merged = {**env, "CARGO_TARGET_DIR": str(package / "target")}
+                if profile:
+                    merged["WARPSPEC_CARGO_PROFILE"] = profile
+                with patch.dict(os.environ, merged, clear=True):
+                    subprocess.run(
+                        ("cargo", "build", "--manifest-path", str(package / "Cargo.toml"), *extra, "--offline"),
+                        check=True, capture_output=True,
+                    )
+                    with patch.object(ci, "run_beside", return_value=True) as run:
+                        self.assertTrue(ci.run_static("base", {"README.md"}))
+                    checks = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(len(checks), 6)
+                    for check in checks:
+                        self.assertNotEqual(check.command[0], "cargo")
+                    built = ci.xtask_is_built()
+                    self.assertIsInstance(built, Path)
+                    self.assertTrue(built.is_file())
+                    for check in checks:
+                        self.assertEqual(Path(check.command[0]), built)
+                    # other callers of xtask_command keep using cargo
+                    self.assertEqual(ci.xtask_command("check-arch")[0], "cargo")
+
+    def test_static_checks_refuse_direct_start_when_xtask_is_not_current(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            package = Path(tmp) / "xtask"
+            source = package / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            (package / "Cargo.toml").write_text(
+                '[package]\nname = "xtask"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n'
+                '[profile.ci-test]\ninherits = "test"\n'
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUST", "WARPSPEC_"))}
+            base_env = {**env, "CARGO_TARGET_DIR": str(package / "target")}
+            with patch.dict(os.environ, base_env, clear=True):
+                subprocess.run(
+                    ("cargo", "build", "--manifest-path", str(package / "Cargo.toml"), "--offline"),
+                    check=True, capture_output=True,
+                )
+                built = ci.xtask_is_built()
+                self.assertIsInstance(built, Path)
+                self.assertTrue(built.is_file())
+                # a different unbuilt profile must not reuse the debug binary on disk
+                with patch.dict(os.environ, {**base_env, "WARPSPEC_CARGO_PROFILE": "ci-test"}, clear=True):
+                    self.assertIsNone(ci.xtask_is_built())
+                    with patch.object(ci, "run_beside", return_value=True) as run, \
+                            redirect_stderr(io.StringIO()) as log:
+                        self.assertTrue(ci.run_static("base", {"xtask/src/main.rs"}))
+                    checks = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual([c.name for c in checks], ["fmt"] * 3)
+                    self.assertTrue(all(Path(c.command[0]) != built for c in checks))
+                    self.assertIn("left to quick-gate in ci.yml", log.getvalue())
+                    self.assertEqual(ci.xtask_command("check-arch", binary=ci.xtask_is_built())[0], "cargo")
+                # modifying source leaves the stale binary on disk, which must not be started directly
+                source.write_text('fn main() { println!("stale"); }')
+                self.assertTrue(built.is_file())
+                self.assertIsNone(ci.xtask_is_built())
+                with patch.object(ci, "run_beside", return_value=True) as run, \
+                        redirect_stderr(io.StringIO()) as log:
+                    self.assertTrue(ci.run_static("base", {"xtask/src/main.rs"}))
+                checks = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([c.name for c in checks], ["fmt"] * 3)
+                self.assertTrue(all(Path(c.command[0]) != built for c in checks))
+                self.assertIn("left to quick-gate in ci.yml", log.getvalue())
+                self.assertEqual(ci.xtask_command("check-arch", binary=ci.xtask_is_built())[0], "cargo")
 
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
@@ -1843,16 +1922,37 @@ class KeptSinceRelease(unittest.TestCase):
         self.rejected(ci.validate_release_paths, "kept-answers.yml, release.yml, soundness-audit.yml\n",
                       release=self.release.replace("    paths:\n", "    paths-ignore:\n"))
 
+    def test_only_pull_requests_and_master_save_a_cache(self):
+        ci.validate_caches(self.workflows)
+        saves = "github.event_name == 'pull_request' || github.ref == 'refs/heads/master'"
+        rust = "      - uses: Swatinem/rust-cache@v2\n        with:\n          shared-key: x\n"
+        save = "      - uses: actions/cache/save@v5\n"
+        for step in (rust + "          save-if: false\n",
+                     rust + f"          save-if: ${{{{ matrix.save && ({saves}) }}}}\n",
+                     save + "        if: always() && github.ref == 'refs/heads/master'\n",
+                     "      - uses: actions/cache/restore@v5\n"):
+            ci.validate_caches({"new.yml": step})
+        for step in (rust, save, rust + "          save-if: ${{ matrix.save }}\n",
+                     rust + "          # save-if: false\n",
+                     rust + f"          save-if: ${{{{ matrix.save && {saves} }}}}\n",
+                     save + "        if: github.event_name == 'push'\n",
+                     save + f"        if: always() || ({saves})\n",
+                     save + "        if: false || always() && github.ref == 'refs/heads/master'\n"):
+            with self.subTest(step):
+                self.rejected(ci.validate_caches, "new.yml saves a cache for other branches", new=step)
+        self.rejected(ci.validate_caches, "new.yml must restore and save in two steps",
+                      new="      - name: Keep it\n        uses: actions/cache@v5\n")
+
     def test_nightly_and_release_run_each_check(self):
         ci.validate_kept(self.workflows)
-        for name in ("nightly-soundness", "release"):
+        for name, scope, weaker_scope in [("nightly-soundness", "full", "engines"), ("release", "release", "full")]:
             source = self.workflows[f"{name}.yml"]
             for job in ci.KEPT_JOBS:
                 message = f"{name}.yml needs a job {job} that can fail"
                 self.rejected(ci.validate_kept, message, **{name: source.replace(f"\n  {job}:\n", "\n  other:\n")})
                 self.rejected(ci.validate_kept, message, **{
                     name: source.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n")})
-            for command, weaker in [("check --release", "list"), ("      scope: full", "      scope: engines"),
+            for command, weaker in [("check --release", "list"), (f"      scope: {scope}", f"      scope: {weaker_scope}"),
                                     ('history --base "$base"', "history --help")]:
                 self.assertIn(command, source)
                 self.rejected(ci.validate_kept, f"{name}.yml needs a job", **{name: source.replace(command, weaker)})
@@ -1904,8 +2004,8 @@ class KaniPlan(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out:
                 ci.kani_matrix(root)
             self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
-                {"package": "warpspec-sema", "flags": ""},
-                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"}]})
+                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"},
+                {"package": "warpspec-sema", "flags": ""}]})
             (root / "crates/tableau/proofs/p.rs").unlink()
             (root / "crates/sema/proofs/p.rs").unlink()
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -2294,6 +2394,48 @@ class JobShards(unittest.TestCase):
                     self.assertIn(refused, log.getvalue())
                 else:
                     ci.validate_metal(*planted)
+
+    def test_no_cuda_test_that_did_not_run_shows_as_passed(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        sources = ci.cuda_sources()
+        ci.validate_cuda(releasing, sources)
+        live = sources["crates/cuda/tests/live.rs"]
+        ignore = '#[ignore = "needs NVRTC: run with --ignored where it is installed"]'
+        skips = "has to fail, not skip"
+        quiet = {
+            "let Ok(nvrtc) = Nvrtc::load() else { return; };": True,
+            "let probe = Driver::load().and_then(|d| d.device(0));": True,
+            "let Some(ptxas) = ptxas() else { return };": True,
+            'if v["error"]["kind"] == "gpu_unavailable" { return; }': True,
+            'eprintln!("no NVRTC on this machine ({e}): its half is skipped");': True,
+            'let dev = Driver::load().and_then(|d| d.device(0)).unwrap_or_else(|e| panic!("{e}"));': False,
+            'let nvrtc = Nvrtc::load().expect("NVRTC");': False,
+            'assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");': False,
+            'eprintln!("skipped: no TLC (set TLA2TOOLS_JAR) or no java");': False,
+        }
+        for text, tests, refused in [
+            *((releasing, {"tests/new.rs": text}, skips if bad else None) for text, bad in quiet.items()),
+            (releasing, {"tests/new.rs": ignore}, "warpspec new"),
+            (releasing, {"crates/gen/src/new.rs": ignore}, "warpspec-gen --lib"),
+            (releasing, {"crates/cuda/tests/live.rs": live.replace("#[ignore", "#[cfg")}, "warpspec-cuda live"),
+            (releasing.replace(" --test live", ""), {}, "warpspec-cuda live"),
+            (releasing.replace(" -- --ignored --test-threads=1", " -- --test-threads=1"), {}, "every ignored test"),
+        ]:
+            with self.subTest(text=text[:60], tests=list(tests.values())), redirect_stderr(io.StringIO()) as log:
+                if refused:
+                    with self.assertRaises(SystemExit):
+                        ci.validate_cuda(text, sources | tests)
+                    self.assertIn(refused, log.getvalue())
+                else:
+                    ci.validate_cuda(text, sources | tests)
+
+    def test_the_cuda_run_expects_every_binary_it_starts(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        binaries = sum(len(re.findall(r" --(?:test|lib)\b", run.partition(" -- ")[0]))
+                       for run in ci.gpu_runs(releasing, "CUDA"))
+        expected = re.findall(r'cuda\S*\.log"\)" -eq ([1-9]\d*)\n', releasing)
+        self.assertEqual(sum(map(int, expected)), binaries)
+        self.assertIn(f"- {expected[0]} test binaries passed in the first log and {expected[1]} in the second", releasing)
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         opens = []

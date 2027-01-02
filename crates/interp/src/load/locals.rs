@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_sema::binding::InitialBindings;
-use warpspec_syntax::lower::{self, Ast, Decl, Def, Module, Name};
+use warpspec_syntax::lower::{self, Ast, CopyOrigin, Decl, Def, Module, Name};
 use warpspec_syntax::resolved::SymbolKind;
 
 use super::{L, Scoping, is_standard_op, is_symbol, mentions, unsupported};
@@ -43,7 +43,7 @@ impl Copies {
         if !self.defs.contains(&i) || !self.external.contains(x) {
             return false;
         }
-        let written = (d.origin.as_ref()).and_then(|(owner, _)| plan.symbol(owner, x));
+        let written = (d.origin.as_ref()).and_then(|from| plan.symbol(&from.module, x));
         match (written, plan.symbol(module, x)) {
             (Some(read), Some(own)) => read.key() != own.key(),
             _ => true,
@@ -178,12 +178,8 @@ pub(super) fn rename_local_clashes(
         } if *local || exports => Some(name),
         _ => None,
     });
-    // a copy keeps the name it has where it is written, so its origin tells where that is
-    let copies = imported
-        .iter()
-        .filter(|x| m.origins.get(*x).is_some_and(|(_, n)| n == *x));
     let todo: Vec<_> = own
-        .chain(copies)
+        .chain(imported)
         .filter(|x| {
             m.defs.iter().any(|d| d.name == **x)
                 // a LOCAL INSTANCE owns a declaration apart from its source
@@ -313,7 +309,7 @@ fn rename_module(
             body,
             in_recursive: d.in_recursive,
             instance: d.instance,
-            origin: d.origin.clone(),
+            origin: d.origin.as_ref().map(|from| renamed_reads(from, x, y)),
         }));
     }
     out.defs = defs;
@@ -331,25 +327,17 @@ fn rename_module(
     if let Some(r) = out.body_ranges.remove(x) {
         out.body_ranges.insert(y.to_string(), r);
     }
-    if let Some(o) = out.origins.remove(x) {
-        out.origins.insert(y.to_string(), o);
-    }
-    if let Some(by) = out.copied_by.remove(x) {
-        out.copied_by.insert(y.to_string(), by);
-    }
-    if out.named_copies.remove(x) {
-        out.named_copies.insert(y.to_string());
-    }
-    if let Some(w) = out.wrapped_by.remove(x) {
-        out.wrapped_by.insert(y.to_string(), w);
-    }
-    for r in &mut out.internal_refs {
-        if r.def == x {
-            r.def = y.to_string();
-        }
-        if r.names == x {
-            r.names = y.to_string();
-        }
-    }
     Some(out)
+}
+
+/// What a copy stands for once its body reads `x` as `y`
+fn renamed_reads(from: &Arc<CopyOrigin>, x: &str, y: &str) -> Arc<CopyOrigin> {
+    if from.read(x).is_none() {
+        return from.clone();
+    }
+    let mut from = (**from).clone();
+    for r in from.reads.iter_mut().filter(|r| r.names == x) {
+        r.names = y.to_owned();
+    }
+    Arc::new(from)
 }
