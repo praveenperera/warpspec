@@ -238,7 +238,8 @@ impl Loader<'_> {
 /// they are used rather than where they are written ([`Branched`])
 struct Stated<'l, 'a> {
     loader: &'l Loader<'a>,
-    /// Each ENABLED, WF and SF stated inside an instance, with its scope
+    /// Each ENABLED, WF and SF stated inside an instance, and each application there that
+    /// passes an operator to a parameter in `branched`, with its scope
     at: Vec<(&'l Ast, DefScope)>,
     /// The code an ENABLED reads, with the variables it primes apart there
     roots: Vec<(&'l Ast, Scope)>,
@@ -332,8 +333,14 @@ impl<'l, 'a> Stated<'l, 'a> {
                 }
                 return;
             }
-            Ast::Ident(n) => self.used(n, &[], under),
-            Ast::Apply(n, args) => self.used(n, args, under),
+            Ast::Ident(n) => {
+                self.used(n, &[], under);
+            }
+            Ast::Apply(n, args) => {
+                if self.used(n, args, under) && *self.scope != DefScope::Outside {
+                    self.at.push((a, self.scope.clone()));
+                }
+            }
             Ast::Let(defs, body) => {
                 let within = around + defs.len();
                 for d in defs {
@@ -364,16 +371,17 @@ impl<'l, 'a> Stated<'l, 'a> {
             .extend(names.iter().map(|n| (n.as_str(), Lexical::Value)));
     }
 
-    /// The name `n` with the arguments `args`, which the caller walks where they are written
-    fn used(&mut self, n: &lower::Name, args: &'l [Ast], under: bool) {
+    /// The name `n` with the arguments `args`, which the caller walks where they are
+    /// written. Tells whether `n` reads one of them under an ENABLED
+    fn used(&mut self, n: &lower::Name, args: &'l [Ast], under: bool) -> bool {
         let bound = self.names.iter().rev().find(|(b, _)| *b == n.as_str());
         let operator = match bound.map(|&(_, bound)| bound) {
-            Some(Lexical::Value) => return,
+            Some(Lexical::Value) => return false,
             Some(Lexical::Parameter(d, i)) => {
                 if under {
                     self.grew |= self.branched.insert(d, i);
                 }
-                return;
+                return false;
             }
             Some(Lexical::Let(d, within)) => {
                 // a LET definition with no parameters keeps the context of the LET
@@ -390,14 +398,16 @@ impl<'l, 'a> Stated<'l, 'a> {
             // a refused occurrence stops loading where its definition is compiled
             None => match self.loader.resolve_op(n) {
                 Ok(Some(id)) => &self.loader.defs[id.index()],
-                Ok(None) | Err(_) => return,
+                Ok(None) | Err(_) => return false,
             },
         };
-        for &i in self.branched.of(operator).iter() {
+        let branched = self.branched.of(operator);
+        for &i in branched.iter() {
             if let Some(a) = args.get(i as usize) {
                 self.read(a);
             }
         }
+        !branched.is_empty()
     }
 }
 

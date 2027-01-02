@@ -1,7 +1,9 @@
 //! The application of a name to arguments, and the arguments an operator parameter takes
 
 use super::references::{Occurrence, Target, entry_for};
-use super::{Argument, LocalEntry, Resolver, mk, undefined, unqualified, unsupported};
+use super::{
+    Argument, DefScope, Home, LocalEntry, Resolver, mk, undefined, unqualified, unsupported,
+};
 use crate::binding::TableId;
 use crate::hir::{ConstId, Entry, Expr, ExprKind, Lambda, LocalSlot, Reference};
 use crate::overrides::StartupLiteral;
@@ -137,25 +139,48 @@ impl<'a> Resolver<'a> {
     /// The arguments `args` for parameters of the arities `arities`, then again those at the
     /// positions `branched`, as an ENABLED in the operator reads them
     /// ([`Branched`](super::Branched))
-    fn operands(&mut self, args: &[Ast], arities: &[u32], branched: &[u32]) -> Vec<Expr> {
+    fn operands(
+        &mut self,
+        name: &Name,
+        args: &[Ast],
+        arities: &[u32],
+        branched: &[u32],
+    ) -> Result<Vec<Expr>, Expr> {
         let arity = |i: usize| arities.get(i).copied().unwrap_or(0);
         let mut operands: Vec<Expr> = args
             .iter()
             .enumerate()
             .map(|(i, a)| self.arg(a, arity(i)))
             .collect();
+        if branched.is_empty() {
+            return Ok(operands);
+        }
+        let stated = match &self.home {
+            Home::Definition(scope) => scope,
+            Home::Sites => (self.g.fresh.scope_of(name)).unwrap_or(&DefScope::Outside),
+        };
+        let home = match stated {
+            DefScope::Inside(f) => Some(f.clone()),
+            DefScope::Outside => None,
+            DefScope::Ambiguous => {
+                return Err(unsupported(format!(
+                    "an operator passed to {name}, which reads it under an ENABLED, stated alike \
+                     inside different instances, which one namespace cannot tell apart"
+                )));
+            }
+        };
         for &i in branched {
             let Some(a) = args.get(i as usize) else {
                 continue;
             };
             let (fresh, branch) = (self.fresh.clone(), self.branch);
-            self.fresh = self.home.clone();
+            self.fresh.clone_from(&home);
             self.enter_branch();
             operands.push(self.arg(a, arity(i as usize)));
             self.fresh = fresh;
             self.branch = branch;
         }
-        operands
+        Ok(operands)
     }
 
     pub(super) fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
@@ -239,7 +264,10 @@ impl<'a> Resolver<'a> {
                         Ok(slot) => slot,
                         Err(refused) => return refused,
                     };
-                    let args = self.operands(args, &arities, &branched);
+                    let args = match self.operands(name, args, &arities, &branched) {
+                        Ok(args) => args,
+                        Err(refused) => return refused,
+                    };
                     let reference = Reference {
                         entry: entry_for(wrapped, false, name.origin()),
                         synthetic_args: name.synthetic_args(),
@@ -365,7 +393,10 @@ impl<'a> Resolver<'a> {
                     args.len()
                 )));
             }
-            let args = self.operands(args, arities, &self.branched.of_op(id));
+            let args = match self.operands(name, args, arities, &self.branched.of_op(id)) {
+                Ok(args) => args,
+                Err(refused) => return refused,
+            };
             let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
             let reference = Reference {
                 entry: entry_for(self.op_wrapped(id), rebound, name.origin()),

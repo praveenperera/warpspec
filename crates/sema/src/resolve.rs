@@ -144,6 +144,15 @@ struct BranchedName {
     fresh: Option<Scope>,
 }
 
+/// The definition that states the code a [`Resolver`] resolves, where an operator argument in
+/// it is written
+enum Home {
+    Definition(DefScope),
+    /// A top-level expression, which can hold the text of any definition a SPECIFICATION
+    /// applies, so each application in it is placed by its own site
+    Sites,
+}
+
 /// Resolves definitions and top-level expressions against one [`Globals`]
 pub struct Resolver<'a> {
     g: &'a Globals<'a>,
@@ -151,8 +160,8 @@ pub struct Resolver<'a> {
     /// Inside an ENABLED, WF or SF an instance states: the variables it primes apart, which
     /// the code being resolved reads as such
     fresh: Option<Scope>,
-    /// The variables an ENABLED stated in the definition being resolved primes apart
-    home: Option<Scope>,
+    /// The definition that states the code being resolved
+    home: Home,
     /// The innermost ENABLED, WF or SF around the code being resolved, numbered apart from
     /// every other, or 0 outside all of them
     branch: u32,
@@ -191,7 +200,7 @@ impl<'a> Resolver<'a> {
             g,
             frames: Vec::new(),
             fresh: None,
-            home: None,
+            home: Home::Definition(DefScope::Outside),
             branch: 0,
             branches: 0,
             branched: g.fresh.branched.clone(),
@@ -203,10 +212,8 @@ impl<'a> Resolver<'a> {
     /// A resolver of the definition of global operator `id`, as an ENABLED that primes `fresh`
     /// apart reaches it, or as code outside every such ENABLED does
     pub fn of(g: &'a Globals<'a>, id: OpId, fresh: Option<Scope>) -> Self {
-        let home = match g.fresh.ops.get(id.index()) {
-            Some(DefScope::Inside(f)) => Some(f.clone()),
-            Some(DefScope::Outside | DefScope::Ambiguous) | None => None,
-        };
+        let stated = g.fresh.ops.get(id.index()).cloned();
+        let home = Home::Definition(stated.unwrap_or(DefScope::Outside));
         Resolver {
             fresh,
             home,
@@ -293,11 +300,9 @@ impl<'a> Resolver<'a> {
     }
 
     /// A top-level expression, in no frame, with the operator parameters its own LET
-    /// definitions read under an ENABLED; a reference the binding pass refused refuses it. It can
-    /// hold the text of any definition a SPECIFICATION applies, so an ENABLED in it may prime
-    /// apart the variables of every instance
+    /// definitions read under an ENABLED; a reference the binding pass refused refuses it
     pub fn top(&mut self, a: &Ast, branched: Rc<Branched>) -> Result<Expr, ReferenceError> {
-        self.home = self.g.fresh.every_scope();
+        self.home = Home::Sites;
         self.branched = branched;
         let e = self.expr(a);
         self.settled(e)

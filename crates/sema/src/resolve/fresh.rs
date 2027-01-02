@@ -4,7 +4,7 @@ use crate::hir::OpId;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
-use warpspec_syntax::lower::{Ast, Def, SiteId};
+use warpspec_syntax::lower::{Ast, Def, Name, SiteId};
 
 /// The variables an ENABLED stated in an instantiated module's definition primes as its own:
 /// the substituted variables of the instances that enclose the statement, each named by its
@@ -46,8 +46,9 @@ pub struct FreshScopes {
     pub slots: HashMap<String, u32>,
     /// Each global operator's [`DefScope`], by its id's index
     pub ops: Vec<DefScope>,
-    /// The scope of each ENABLED, WF and SF a definition stated inside an instance holds, by
-    /// the node's site; an ENABLED not listed is stated outside every instance
+    /// The scope of each ENABLED, WF and SF a definition stated inside an instance holds, and
+    /// of each application there that passes an operator to a parameter of [`Branched`], by the
+    /// site of the node or of the applied name; one not listed is stated outside every instance
     at: HashMap<SiteId, DefScope>,
     /// The operator an operator `h` is read as under an ENABLED priming apart the variables
     /// `f` of those `h`'s scope holds: `h`'s copy that reads them as its own, or `h` itself
@@ -131,28 +132,23 @@ impl FreshScopes {
         }
     }
 
-    /// The variables of every instance, each of which only the instance's own definitions name;
-    /// none where one is substituted implicitly, whose name its module's text shares
-    pub(super) fn every_scope(&self) -> Option<Scope> {
-        let own = |n: &String| n.contains('!');
-        (!self.slots.is_empty() && self.slots.keys().all(own))
-            .then(|| Rc::new(self.slots.keys().cloned().collect()))
-    }
-
     /// The parameters the definitions read under an ENABLED
     pub fn branched(&self) -> &Branched {
         &self.branched
     }
 
-    /// Places the ENABLED, WF or SF `a` in a definition stated in `scope`; one node two
-    /// definitions state in different scopes, as a shared copy of a tree does, is refused
-    /// wherever it primes apart
+    /// Places the ENABLED, WF or SF `a`, or the application `a` that passes an operator to a
+    /// parameter of [`Branched`], in a definition stated in `scope`; one node two definitions
+    /// state in different scopes, as a shared copy of a tree does, is refused wherever it
+    /// primes apart
     pub fn place(&mut self, a: &Ast, scope: &DefScope) {
-        let Ast::Temporal(_, _, site) = a else {
-            return;
+        let site = match a {
+            Ast::Temporal(_, _, site) => site.id(),
+            Ast::Apply(name, _) => name.site(),
+            _ => return,
         };
         self.at
-            .entry(site.id())
+            .entry(site)
             .and_modify(|was| {
                 if was != scope {
                     *was = DefScope::Ambiguous;
@@ -167,6 +163,11 @@ impl FreshScopes {
             Ast::Temporal(_, _, site) => self.at.get(&site.id()),
             _ => None,
         }
+    }
+
+    /// The scope of the definition that states the application of `name`, where it is placed
+    pub(super) fn scope_of(&self, name: &Name) -> Option<&DefScope> {
+        self.at.get(&name.site())
     }
 
     /// Whether `a` is an ENABLED, or a WF or SF whose ENABLED it implies
