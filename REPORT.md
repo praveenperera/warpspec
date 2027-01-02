@@ -1,119 +1,101 @@
 WORKING
 Mode: 1 auto
 
-A second session continues this work since 2027-01-02 14:00 UTC. Its setup works: clone, push, stable Rust 1.100.1, TLC built from `faafd1753`, v0.4.0 binary, 60 GB free.
-The table below was measured again by it and holds.
-
 # Operators on values whose kind is known only while the check runs
 
-Written for a reader who knows only the brief. The brief is the task text given at the start of the session ("Operators on
-values whose kind is known only while the check runs"). Base of the branch: `7e32ce302`.
+Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. Head described here: `0e5c6ee88`.
 
-**State: 6 of the 19 table lines are done. 13 are open. The code builds. The full suites have not been run.**
+**State: 16 of the 18 measured table lines give TLC's answer on forced `jit`, `interp` and the default. `InternNewNames` and
+`InternSkippedNames` still stop on `jit`, see "Possible expected stops". `MCNano` has not been run: its source is not in this checkout.
+The long suites are not run yet.**
 
-## Setup
-| Item | State |
-| --- | --- |
-| Clone, fetch, push | work |
-| Rust | 1.100.1 stable |
-| TLC | built from tlaplus `faafd1753` with Ant 1.10.15 and Java 21; the CommunityModules checksum matches the workflow |
-| WarpSpec v0.4.0 | the release binary runs and prints `warpspec 0.4.0` |
-| Free disk | 59 GB at the start |
-| `cargo check --locked -p warpspec --tests` | 53.3 s. Debug build 62 s, a rebuild after a `gen` change 16 to 20 s |
-
-`tools/` is ignored by Git, and the scratch files were outside the checkout, so a new machine has to build TLC and download both again.
-
-## Done, pushed on `cloud/jit-runtime-kinds`
+## What changed on `cloud/jit-runtime-kinds`
 | Commit | Rule |
 | --- | --- |
-| `77a92000c` Fail where an invariant is no Boolean | An invariant is read with `Demand::Truth("an invariant")` like every other Boolean. `Demand::Invariant`, `invariant_truth` and `invariant_boolean` are deleted. `crates/gen/tests/pipeline_parity.rs`: `NonBooleanInvStatic` and `NonBooleanInvConditional` now expect `.compiles(...)` |
-| `6bc16ac2e` Ask that a bound is a set before the next one | `Spec::enumerable` (`specialize/sets.rs`) is the one owner. For a value held whole it emits `ArenaOp::SetSize`, which raises TLC's `EvalError` with a position. `func_set` (`value/build.rs`) leaves values that are no set out of its case split. `tests/check.rs`: the expected stop of `InternActionBadDom` on `jit` and `rustc` is removed, so 75 is required again |
-| `68f934284` Test values whose kind a run decides | `tests/soundness_audit/runtime_kinds.rs`, and its entry in `xtask/src/audit.rs` |
+| `77a92000c` Fail where an invariant is no Boolean | An invariant is read with `Demand::Truth` like every other Boolean |
+| `6bc16ac2e` Ask that a bound is a set before the next one | `Spec::enumerable` asks each bound in turn, and raises TLC's error there |
+| `c411ef5d7` Claim a non-set only where TLC lists it | The commit above stopped default checks that the base answered, because TLC keeps `[p \in g \|-> ..]`, `[a : g]`, `[g -> g]` and `g \X g` unlisted. `Demand::Listed` says that TLC lists or compares the value next; only then is a non-set its error |
+| `d990d7bc5` Read and update any record by a run's key | `FieldKey` in `lower/walk/access.rs` chooses a field of any record form at run time |
+| `09d5df41e` Read a function as a sequence in one place | New `specialize/operand.rs`: `Len`, `Head`, `Tail`, `SubSeq`, `Append`, `\o`, folds, `Seq(S)` and products read a function over `1..n` as a sequence, and give TLC's error for the rest. A record never is one |
+| `5b53531d4` Stop where a part that no value has is read | Reading a part of an empty collection's member fails where it is read, not while compiling |
+| `2b2e4b99e` Take a tuple apart beside another bound | `[<<a, b>> \in S, c \in T \|-> ..]` |
+| `14fd8b122` List functions into a set a run decides | `[D -> R]` splits over the possible `D` only. `R` comes from the run |
+| `c820242ba` List a lazy domain of a set of functions | `[[A -> B] -> C]` and `[SUBSET A -> C]` |
+| `ba1690f88` Map over a set whose every member fails | `{p + 1 : p \in {}}` is empty. v0.4.0 answered it, the base stopped |
+| `0e5c6ee88` Convert a set of no members into any form | `{s \in SUBSET y : ..}` where `y` only ever holds `{}` |
 
-## Comparison with TLC and v0.4.0
-Exit, generated, distinct, depth and every state of the trace were compared. Printed lines were not compared by the script; the
-audit cases do assert that nothing is printed. "All" is `jit`, `interp`, default, `--compact 2^16` and `--spill`, in a debug build.
+`tests/check.rs`: `InternActionBadDom` is again required to give 75 on `jit`, and `InternFunDomain`, `InternLazyDomain` and `SetMapCard` are no longer left
+to the interpreter. No test was deleted and no expectation was weakened.
 
-| Row | TLC | v0.4.0 `jit` | Base `jit` | Now |
-| --- | --- | --- | --- | --- |
-| InvNotBoolean | 75, 1/1 | same | refused | all agree |
-| InvRuntimeNotBoolean | 75, 1/1 | same | refused | all agree |
-| cfg_name_scoped_level/M | 75, 1/1 | same | refused | all agree |
-| NonSetDomain, NonSetDomainExists.cfg | 75, 1/1 | same | `encoding_overflow` | all agree |
-| NonSetDomain, NonSetDomainIn.cfg | 75, 1/1 | same | stopped | all agree |
-| InternActionBadDom | 75, 5/5 | same | stopped | all agree |
-| the other 12 `specs/regress` lines | TLC gives the brief's numbers | only some were seen: MapToSeq, VarExceptDynamicKey, VarRecordDomain, InternNewNames, InternSkippedNames, MapSeqConstraint, MapTupleKey, SetMapCard and EmptySelect agree with the brief | stopped where seen | **open** |
-| MCNano | not run | not run | not run | **open** |
+## Rows, measured at `0e5c6ee88`
+Exit, generated/distinct, depth and trace are compared with TLC (`-workers 1`). "Same" means all four agree.
+| Row | TLC | v0.4.0 `jit` | `jit`, `interp`, default now |
+| --- | --- | --- | --- |
+| `InvNotBoolean`, `InvRuntimeNotBoolean`, `cfg_name_scoped_level/M` | 75 1/1 | same | same |
+| `NonSetDomain` with `Exists` and `In` configs | 75 1/1 | same | same |
+| `InternActionBadDom` | 75 5/5 | same | same |
+| `MapCmpErr` `InSeq` | 75 2/2 | same | same |
+| `MapToSeq`, `MapSeqConstraint` | 0 5/3 | same | same |
+| `VarExceptDynamicKey` | 0 8714/132 | same | same |
+| `VarRecordDomain` | 0 6/4 | same | same |
+| `MapProductKey` `Int` | 0 8/4 | same | same |
+| `MapProductKey` `Str` | 75 4/1 | 1/1, wrong | same as TLC |
+| `MapTupleKey` | 0 4/2 | same | same |
+| `SetMapCard` | 0 3329/208 | same | same |
+| `EmptySelect` | 0 3/3 | same | same |
+| `InternNewNames`, `InternSkippedNames` | 12 2/2 | same | `jit` stops. `interp` and default same |
+| `MCNano` | 0 12/7 | same | **not run** |
 
-Neighbours: 15 for the invariant rule and 19 for the bound rule. Every one agrees with TLC on all engines, with one exception:
-`--compact` under a cfg VIEW stops ("--compact under the cfg's VIEW is not supported"). That refusal is older than this work and I left it.
+`--compact` and `--spill` were measured for the rows when each was fixed, but not for `SetMapCard`, and not again at this commit.
 
-Two neighbours, `[(IF x = 1 THEN 1 ELSE {1}) -> {1}]` and `[1..1 -> (IF x = 1 THEN 1 ELSE {1})]`, stopped the **default** check too, with
-"compiled evidence differs from the started interpreter: claimed initial failure did not repeat". The case split compared a set with
-an integer by TLC's `=`, which fails. I saw this after the first half of the bound rule was in and did not run it on the base commit,
-so I do not know whether the base has it. v0.4.0 answered the second one.
+## Possible expected stops, for the owner to decide
+`InternNewNames` and `InternSkippedNames` compare strings that the run itself makes with `Tail` and `\o`. TLC orders such strings by which was made
+first. Swapping the two members of the set that `CHOOSE` picks from, which means nothing in TLA+, changes TLC's own answer from 12 to 0 in both specs.
+That meets the brief's test for a refusal. The smallest operation is an order comparison of two strings first made during the search.
+Their existing entries in `tests/check.rs` are untouched, and I added no expected stop.
 
 ## Decisions
 | Decision | Reason |
 | --- | --- |
-| An invariant needs no demand of its own | The old reason, that replay cannot claim `NotBoolean`, no longer holds: `CheckRaised::claimed` (`crates/interp/src/check/verdict.rs`) maps it to the core error class |
-| Check a bound in `enumerable`, not where the loop lists members | TLC asks that each bound is a set before it evaluates the next. The neighbours with two bad bounds, in both orders, confirm it. The cost is one more arena call per bound held whole; **its time was not measured** |
-| Audit cases run on `interp`, cold default, and `jit` exact, compact and spill. `rustc` runs one case, in the group `both_compiled_backends` | Three `rustc` compiles per case took the run past 110 s. `cloud/cranelift-only` removes that backend from the product. `AGENTS.md` still asks for both CPU backends, so that group is there |
-| No `DESIGN.md` yet | The two rules done were plain from the code. Sequences, functions and products (below) probably need one |
-| No case reported as a possible expected stop | None was found so far |
+| One claim, `Demand::Listed`, and no check at each operator | TLC fails on a lazy form where it lists it, which is a fact about the reader |
+| A wrong kind that TLC may not reach stops at run time and is not claimed as TLC's error | A wrong claim stops the default check, which would lose an answer that the interpreter gives |
+| Under `VIEW` the audit asserts exact storage only | `--compact` and `--spill` refuse `VIEW` by design |
+| No `DESIGN.md` | Each rule was plain once TLC was run on its neighbours |
+| No case per spec and no raised limit | `FUNC_SET_CASES` (32) and `FOLD_ROUNDS` (8) are as they were |
 
-## What the code does not show
-- A value with no register form has `Sort::Dynamic` and is held whole. `ArenaOp` (`core_ir/term.rs`) has TLC's operations on it, each with
-  its own fault cause, and `on_arena` gives the fault a position. `of_kind` converts with TLC's error, `convert` with an encoding stop.
-  These look like the base for the one way to read an operand.
-- Most open refusals are for a static sort that is neither the expected one nor `Dynamic`, usually `Sort::Function` or
-  `Sort::Variants`. Changing such a value to its whole form with `whole` and then using the arena operation is an idea I have not tried.
-- The arena exists only for CPU targets and not while a VIEW key is computed (`has_arena`), so a GPU target needs the old path or a refusal.
-- `func_set_cases` splits over at most 32 listed pairs. It is the limit `SetMapCard` meets.
-- `sequence_prefix` (`builtin/sequence.rs`) already tests at run time that a function's domain is `1..n`. The rule for sequences could take that over.
-- Other branches change the same files: `jit-comparisons` (`compare.rs`, `update.rs`, `access.rs`, `varying.rs`, `sets/members.rs`),
-  `union-lazy-operands` (`enumerable`'s callers through a new `domain_set`, `value/build.rs`, `sets/members.rs`, `value.rs`),
-  `jit-representation` (`binds.rs`, `build.rs`, `lower/**`). I read their diffs for `binds.rs` only, and compared no row with their reports.
+## The tests of `jit-runtime-kinds.tsv`
+Both are in `tests/soundness_audit/interval_set_rep.rs`. Run by hand on forced `jit`, 51 of their 55 cases now give TLC's exit, counts, depth and trace.
+The change that requires these in `COMPILED` is written and being tested with `rustc` too, so it is not pushed yet.
+| Test | Cases that still stop on `jit` |
+| --- | --- |
+| `mixed_boolean_value_is_tlc_error_only_where_reached` | `Pruned`: the replay of an invariant's failure on a pruned successor. The interpreter refuses it too. v0.4.0 gave 75 with a trace that is not TLC's |
+| `mixed_boolean_condition_is_checked_where_tlc_evaluates_it` | `ConstraintOrder`, `Nested`, `NeverCon`: all print, which belongs to the branch for compiled prints |
+
+## Still open
+- **Folds**: `FoldRight` and `FoldLeft` with `a - b` over a sequence whose length varies. The bound on the accumulator does not settle. v0.4.0 answered.
+- **Comparisons** (`compare`, on `cloud/jit-comparisons`): `{<<1>>} = SUBSET {1}` and other sets whose members differ in kind. v0.4.0 answered some.
+- **`EXCEPT`** whose key kind depends on the function's form: TLC 75. v0.4.0 gave a wrong 0 on one and refused the other.
+- **Default check**: `SUBSET g`, `UNION {g, g}`, `g \cup {1}` and `Head(<<1, SUBSET x>>)` with a non-set stop, as on the base. `cloud/union-lazy-operands` has the rule.
+- **Limits**: a domain with 64 possible values is over `FUNC_SET_CASES`. An action whose every transition fails is refused, as on the base and in v0.4.0.
+- `crates/gen/tests/fixtures/tlc_answers.txt` marks 149 specs `may_stop`. Forced `jit` now gives TLC's answer on 45 of them and a wrong one on none.
+  On 44 it stops where v0.4.0 answered. By cause: TLC's set order or mixed comparisons (17), sets whose lazy form is unknown (8), size limits (5), prints (3), the rest singly.
+
+## What other branches should know
+- `cloud/union-lazy-operands` has a fuller `Demand` (`Evaluated`, `Normalized`, `Sorted`). Where it conflicts with my `Demand::Listed`, take theirs and keep my audit cases.
+- `specialize/operand.rs` is the one place that reads an operand as a sequence. It splits over nothing, so it does not overlap with `Sort::Union`.
 
 ## Checks
 | Check | Result |
 | --- | --- |
-| `cargo build --locked -p warpspec` | passes |
-| `cargo fmt --all -- --check` | clean |
-| `soundness_audit runtime_kinds`, without `both_compiled_backends` | 18 passed |
-| `soundness_audit runtime_kinds::both_compiled_backends` | **not run** |
-| `warpspec-gen --lib` | 85 passed |
-| `warpspec-gen` tests `checkpoint_coordination`, `corpus_coverage`, `hostile_text`, `analysis_models` (3 ignored), `jit_perf_parity`, `layout_register_forms`, `let_provenance`, `io_replay`, `maps` | pass |
-| `warpspec-gen` tests `context_matrix`, `finite_domains` | cut off by my limit of 100 s, no failure up to there. No verdict |
-| The other `warpspec-gen` tests, `pipeline_parity` with its two changed expectations among them | **not run**: I stopped the suite for this handover |
-| `tests/check.rs` after the edit | **not run** |
-| New tests shown failing without the fix | the six rows failed on the base binary; the audit cases themselves were **not** run without the fix |
-| clippy for the workspace and `xtask`, `check-arch`, `check-internal-ids`, root suites, other audit modules, `xtask` tests | **not run** |
-| Compile time and peak memory on corpus models | **not measured** |
+| `cargo build --locked -p warpspec` at `0e5c6ee88` | passes, no warnings |
+| `soundness_audit runtime_kinds`, at `5b53531d4` | 60 passed |
+| The 9 cases added since in `a_set_map_whose_body_always_fails` and `a_set_of_members_no_value_has` | pass. The base binary refuses each of these specs |
+| `soundness_audit lazy_apply` | I stopped it after 15 passed, 0 failed. To be run again |
+| `interval_set_rep::mixed_boolean*` with the longer `COMPILED` list | running |
+| clippy, `check-arch`, `check-internal-ids`, all `warpspec-gen` tests, `tests/check.rs`, other audit modules, `xtask` tests | **not run** at this head |
+| Compile time and peak memory | **not measured** |
 
-Known: the variant `Want::Passes` in `runtime_kinds.rs` is unused and gives a `dead_code` warning, which clippy with `-D warnings` will
-reject until a passing case is added. `results/release-inventory.json` was not touched; a new audit module probably needs an entry there
-and timings in `scripts/ci_test_timings.json`, which I did not check.
-
-## Remaining steps, in order
-1. Run `pipeline_parity`, then `interned_action_exists_and_sparse_union_edge_cases_match_tlc` in `tests/check.rs`, then `both_compiled_backends`.
-2. The two tests of `origin/cloud/data:jit-runtime-kinds.tsv`, both in `tests/soundness_audit/interval_set_rep.rs`:
-   `mixed_boolean_condition_is_checked_where_tlc_evaluates_it` and `mixed_boolean_value_is_tlc_error_only_where_reached`. They accept a stop on `jit`
-   through `compiled_stop` unless the case is in `COMPILED`. The invariant rule may already answer more of them. Not run or changed so far.
-3. The open rows, one rule per commit. The places are the brief's; only the lines marked "read" did I look at.
-   - Sequences: `MapCmpErr` with `MapCmpErrInSeq.cfg` and `MapToSeq` (`sets/members.rs`, `SetVal::Sequences`, read: refuses every function sort);
-     `MapSeqConstraint` (`builtin.rs`, `B::Len`, read: refuses every sort that is no sequence); then `Head`, `Tail`, `SubSeq`, `Append`, `\o`, which refuse alike.
-   - Strings as sequences: `InternNewNames`, `InternSkippedNames` (`head_tail`, read: `Tail` of a string). The specs say the order of such strings is that of their first use.
-   - Products: `MapProductKey` with both configs (`sets/members.rs`, `SetVal::Product`, read: refuses `Sort::Function`). For `Str` TLC's 75 4/1 is right, not v0.4.0's 1/1.
-   - A record field chosen at run time: `VarExceptDynamicKey`, `VarRecordDomain` (`lower/walk/access.rs`, read: "a variant field chosen at run time").
-   - `MapTupleKey` (`func_cons`, read: "a function constructor mixing a tuple bound with others").
-   - `SetMapCard` (`func_set`, read: "a set of functions over a set known only at run time").
-   - `EmptySelect` (`value/compare.rs:591`), not looked into.
-   - `MCNano` ("EXCEPT on a possibly unconverted lazy function", `value/update.rs`, read only). Needs the Examples corpus, which was not fetched.
-4. `tests/check.rs`, `interned_specs_check_on_cranelift_without_a_rust_toolchain`: its list `left_to_the_interpreter` holds `InternFunDomain`, `InternLazyDomain`,
-   `InternNewNames`, `InternSkippedNames`, `InternLoopEffects`, `SetMapCard`. Take out each that answers. `InternLoopEffects` is refused for an effect, which another branch owns.
-5. Neighbours for each rule as the brief asks: operands swapped, members reordered, one level deeper in a tuple, record, set and function, under `SYMMETRY` and `VIEW`. Compare printed lines too.
-6. Changelog and documentation lines (none written yet), then every check marked not run, and the compile time and memory comparison.
+`results/release-inventory.json` was not touched. The new audit module `runtime_kinds` probably needs an entry there and timings in `scripts/ci_test_timings.json`. Not checked yet.
 
 ## Messages after the brief
 One, from a script or another session on the owner's account. In full:
