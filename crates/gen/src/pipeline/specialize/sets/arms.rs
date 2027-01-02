@@ -125,12 +125,13 @@ fn combination(e: &Expr) -> Option<(SetOp, &[Expr; 2])> {
     let ExprKind::Builtin(builtin, args) = &e.kind else {
         return None;
     };
-    let op = match builtin {
-        BuiltinId::Union => SetOp::Union,
-        BuiltinId::Intersect => SetOp::Intersect,
-        BuiltinId::SetMinus => SetOp::Difference,
-        _ => return None,
-    };
+    let (_, op) = [
+        (BuiltinId::Union, SetOp::Union),
+        (BuiltinId::Intersect, SetOp::Intersect),
+        (BuiltinId::SetMinus, SetOp::Difference),
+    ]
+    .into_iter()
+    .find(|(id, _)| id == builtin)?;
     Some((op, args.as_slice().try_into().ok()?))
 }
 

@@ -462,7 +462,10 @@ impl<'a> Spec<'a> {
             s.select_held(base.clone(), key.clone(), st, id, &mut |s, selected| {
                 let at = match selected {
                     Held::Value(v) => Bound::value(v),
-                    held => Bound::Held(Rc::new(held)),
+                    held @ (Held::Function(..)
+                    | Held::Tuple(_)
+                    | Held::Record(_)
+                    | Held::Updated { .. }) => Bound::Held(Rc::new(held)),
                 };
                 let inner = s.push_env_from(env, vec![at], Source::PartOf(*clause, env.clone()));
                 s.held_target(clause.value, &inner, st, &mut |s, entry| {
