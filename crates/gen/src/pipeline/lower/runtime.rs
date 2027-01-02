@@ -2,16 +2,17 @@
 
 use warpspec_abi::InitEffect;
 use warpspec_lir::build::{BuildResult, ModuleBuilder, StagedVal};
-use warpspec_lir::ir::{HostFn, Int, RecoveryEffects, Ty};
+use warpspec_lir::ir::{HostFn, Int, Particle, RecoveryEffects, Revisits, Tableau, Ty};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 
 use super::super::core_ir::{
-    CoreProgram, Effect, InitAction, Stmt, each_search_stmt, needs_runtime,
+    CoreProgram, Effect, InitAction, Stmt, action_needs_runtime, block_needs_runtime,
+    each_search_stmt, needs_runtime,
 };
 use super::super::types::DeclineReason;
 use super::walk::write_text;
-use super::{init, unsupported};
+use super::{init, temporal_plan, unsupported};
 
 /// What the program does with the checker's runtime: Init's effects `rt_start` does again,
 /// each at its place in Init's order, and how the search must run
@@ -128,8 +129,40 @@ pub(in crate::pipeline) fn runtime_plan(
             // the specializer declines an Init that reads a register when the run replays it
             init_reads: false,
             through,
+            revisits: revisits(program, input),
         },
     }))
+}
+
+/// What decides the states TLC expands again, where Next or a constraint shows it
+fn revisits(program: &CoreProgram, input: &CompilerInput<'_>) -> Option<Revisits> {
+    if !program.next.iter().any(|s| action_needs_runtime(&s.body)) {
+        return None;
+    }
+    let schedule = temporal_plan(input)?.schedule;
+    let tableaux: Vec<Tableau> = (schedule.solutions)
+        .iter()
+        .filter(|s| !s.particles.is_empty())
+        .map(|s| Tableau {
+            init: s.init_particles,
+            safety: s.safety,
+            particles: s
+                .particles
+                .iter()
+                .map(|p| Particle {
+                    literals: p.literals.clone(),
+                    blocked: p.blocked,
+                    next: p.next.clone(),
+                    accepting: p.accepting,
+                })
+                .collect(),
+        })
+        .collect();
+    (!tableaux.is_empty()).then(|| Revisits {
+        invariants: (program.invariants.iter()).any(|inv| block_needs_runtime(&inv.body)),
+        counters: schedule.counters.clone(),
+        tableaux,
+    })
 }
 
 /// `rt_start`: Init's effects in Init's order, each numbered by its place there

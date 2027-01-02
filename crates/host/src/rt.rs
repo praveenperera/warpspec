@@ -27,6 +27,7 @@
 //! branches share is done once per state, as TLC does it
 
 mod ahead;
+mod used;
 mod writes;
 
 use std::cell::RefCell;
@@ -39,6 +40,7 @@ use warpspec_abi::CHECK_EFFECT;
 use warpspec_abi::wire::{PrintedValues as Line, ProposedEffects, ProposedPrints, RowInputs, SearchPrints};
 
 use ahead::{Ahead, Use};
+pub(crate) use used::Used;
 use writes::RowWrites;
 
 /// TLC's registers and their values
@@ -53,7 +55,29 @@ pub struct RecoveryEffects {
     pub init_reads: bool,
     /// Last effect number through each action, ALL_NUMBERED_EFFECTS for all, empty for pure Next
     pub through: &'static [u32],
+    /// What decides the states TLC expands again during the search, none where doing so shows
+    /// nothing
+    pub revisits: Option<Revisits>,
 }
+
+/// What decides which expanded states TLC's temporal checks expand again
+#[derive(Clone, Copy, Debug)]
+pub struct Revisits {
+    /// Whether an invariant calls the runtime
+    pub invariants: bool,
+    /// Registers used only as counters, whose bumps give one value in every order
+    pub counters: &'static [i64],
+    /// One for each of TLC's liveness solutions that has a tableau, in evaluation order
+    pub tableaux: &'static [Tableau],
+}
+
+/// The particles of one of TLC's tableau graphs as `(init, safety, particles)`: how many are
+/// initial, and whether reaching an accepting one violates a check
+pub type Tableau = (usize, bool, &'static [Particle]);
+
+/// One particle as `(literals, blocked, next, accepting)`: the state literals it tests in order,
+/// `atom << 1 | positive`, whether a constant FALSE follows them, and the particles it steps to
+pub type Particle = (&'static [u32], bool, &'static [u32], bool);
 
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
@@ -184,6 +208,8 @@ struct Owner {
     draws: Option<Box<dyn FnMut(NonZeroU32) -> u32>>,
     /// Held while a depth-first search expands a state
     ahead: Option<Ahead>,
+    /// What the search used since [`watch`], and where in `lines` that starts
+    watched: Option<(Used, usize)>,
 }
 
 impl Owner {
@@ -203,6 +229,7 @@ impl Owner {
             path: Vec::new(),
             draws: None,
             ahead: None,
+            watched: None,
         }
     }
 
@@ -211,6 +238,9 @@ impl Owner {
         self.writes.wrote(i, before);
         if let Some(ahead) = &mut self.ahead {
             ahead.uses(fx == 0, i, Use::Write { before });
+        }
+        if let Some((used, _)) = &mut self.watched {
+            used.wrote(fx == 0, i);
         }
     }
 
@@ -258,6 +288,8 @@ struct Thread {
     /// Effects so far, which a walk compares around a state's expansion
     effects: u64,
     level: i64,
+    /// How often the model read the level
+    level_reads: u64,
     cut: ActionReplay,
     done: HashSet<Site>,
     reads: Observations,
@@ -565,6 +597,54 @@ pub(crate) fn check_next() {
     }
 }
 
+/// `walk` over a state's successors, doing the effects of one action as [`through_action`] does,
+/// with what the checks of each successor it called [`generated`] printed instead of printing it
+pub(crate) fn generate<T>(cut: u32, walk: impl FnOnce() -> T) -> (T, Vec<Vec<Line>>) {
+    depth_first(|| {
+        let walked = through_action(cut, walk);
+        (walked, ahead(|ahead, _| ahead.take_lines()))
+    })
+}
+
+/// Prints what [`generate`] kept, as the search checks the successor
+pub(crate) fn print(lines: &[Line]) {
+    with_owner(|o| o.lines.extend_from_slice(lines));
+}
+
+/// Notes what the search uses from now on, until [`unwatch`]
+pub(crate) fn watch() {
+    with_owner(|o| o.watched = Some((Used::default(), o.lines.len())));
+}
+
+/// What the search used since [`watch`]
+pub(crate) fn unwatch() -> Option<Used> {
+    with_owner(|o| {
+        let (mut used, from) = o.watched.take()?;
+        used.lines = o.lines[from..].to_vec();
+        Some(used)
+    })
+}
+
+/// What an expansion did and read so far, set aside while another is nested in it
+pub(crate) struct Nested {
+    level: i64,
+    done: HashSet<Site>,
+    reads: Observations,
+}
+
+/// Starts the expansion of a state of `level` within another, which [`unnest`] goes back to
+pub(crate) fn nest(level: u64) -> Nested {
+    thread(|t| Nested {
+        level: std::mem::replace(&mut t.level, level as i64),
+        done: std::mem::take(&mut t.done),
+        reads: std::mem::take(&mut t.reads),
+    })
+}
+
+pub(crate) fn unnest(outer: Nested) {
+    thread(|t| (t.level, t.done, t.reads) = (outer.level, outer.done, outer.reads));
+}
+
 /// Whether the walk read or wrote a register in another order than TLC in a way a value may show
 pub(crate) fn collided() -> bool {
     ahead(|ahead, _| ahead.collided())
@@ -607,6 +687,7 @@ pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
         mute: Mute::Prints,
         effects: t.effects,
         level: t.level,
+        level_reads: t.level_reads,
         cut: t.cut,
         done: t.done.clone(),
         reads: t.reads.clone(),
@@ -698,8 +779,13 @@ impl Thread {
 
     /// Register `i` now, as the search itself reads it
     fn observe(&mut self, fx: u64, i: i64) -> Option<i64> {
-        if let Authority::Owner(Owner { ahead: Some(ahead), .. }) = &mut self.authority {
-            ahead.uses(fx == 0, i, Use::Read);
+        if let Authority::Owner(owner) = &mut self.authority {
+            if let Some(ahead) = &mut owner.ahead {
+                ahead.uses(fx == 0, i, Use::Read);
+            }
+            if let Some((used, _)) = &mut owner.watched {
+                used.read(fx == 0, i);
+            }
         }
         self.current(i)
     }
@@ -770,7 +856,15 @@ fn no_authority() -> ! {
 
 /// `TLCGet("level")` where the model expands a state: that state's level
 pub fn level() -> i64 {
-    thread(|t| t.level)
+    thread(|t| {
+        t.level_reads = t.level_reads.wrapping_add(1);
+        t.level
+    })
+}
+
+/// How often the model read the level on this thread
+pub(crate) fn level_reads() -> u64 {
+    thread(|t| t.level_reads)
 }
 
 /// Starts the expansion of a state
@@ -1447,7 +1541,7 @@ mod tests {
         assert_eq!(saved.replay(walk), Some([0, 1, 2]));
         assert_eq!(saved.replay(|| reg_get(1, 3, 1)), None);
         // an action's recovery does its own iterations and no later action's
-        let effects = RecoveryEffects { seeds: 0, init_reads: false, through: &[2, 5] };
+        let effects = RecoveryEffects { seeds: 0, init_reads: false, through: &[2, 5], revisits: None };
         assert!(effects.recover_action(0, 1, || {
             walk();
             reg_set(true, 4, 1, 1, 9);

@@ -1084,6 +1084,43 @@ pub struct RecoveryEffects {
     pub init_reads: bool,
     /// Last visible effect number through each slot's TLC action, empty for a pure Next
     pub through: Vec<u32>,
+    /// What decides the states TLC expands again during the search, none where doing so shows
+    /// nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisits: Option<Revisits>,
+}
+
+/// What decides which expanded states TLC's temporal checks expand again
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revisits {
+    /// Whether an invariant prints, or uses a register or the level. TLC checks none on a state
+    /// it expands again, while a walk checks those of a successor it prunes
+    pub invariants: bool,
+    /// Registers used only as counters, whose bumps give one value in every order
+    pub counters: Vec<i64>,
+    /// One for each of TLC's liveness solutions that has a tableau, in evaluation order
+    pub tableaux: Vec<Tableau>,
+}
+
+/// The particles of one of TLC's tableau graphs, the first `init` of them initial
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tableau {
+    pub init: usize,
+    /// Whether reaching an accepting particle violates a check
+    pub safety: bool,
+    pub particles: Vec<Particle>,
+}
+
+/// One particle of a [`Tableau`]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Particle {
+    /// The state literals it tests in order, `atom << 1 | positive`
+    pub literals: Vec<u32>,
+    /// Whether a constant FALSE follows the literals
+    pub blocked: bool,
+    /// The particles it may step to
+    pub next: Vec<u32>,
+    pub accepting: bool,
 }
 
 /// A stop message that cannot be mistaken for the host's empty no-error sentinel

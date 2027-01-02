@@ -8,7 +8,7 @@ use warpspec_sema::startup::UnderSymmetry;
 
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
-use crate::finalize::LassoStates;
+use crate::finalize::{Finalized, LassoStates};
 use crate::live::{self, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
@@ -186,7 +186,15 @@ pub(super) enum Explored {
     /// With this verdict and the trace to it
     Ended(Verdict, Option<Trace>),
     /// With a claimed lasso, which leaves nothing else to check
-    Lasso(Verdict, LassoStates),
+    Lasso(Verdict, LassoShown),
+}
+
+/// How far TLC's liveness printer has shown a claimed lasso
+pub(super) enum LassoShown {
+    /// Not yet: recovering these states again shows nothing
+    Unprinted(LassoStates),
+    /// It recovered each state again, and finalized the run where the run has finalizers
+    Recovered(Option<Finalized>),
 }
 
 impl From<(Verdict, Option<Trace>)> for Explored {
@@ -299,11 +307,15 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     };
     let (mut verdict, trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
-        Explored::Lasso(verdict, states) => {
+        Explored::Lasso(verdict, shown) => {
             let stats = s.stats.finish(start.elapsed().as_secs_f64());
+            let ending = match shown {
+                LassoShown::Unprinted(states) => s.finalizing.map(|_| Ending::Lasso(states)),
+                LassoShown::Recovered(finalized) => finalized.map(Ending::Failure),
+            };
             return Ok(Some((
                 (verdict, stats, None, under_symmetry, None, None),
-                s.finalizing.map(|_| Ending::Lasso(states)),
+                ending,
             )));
         }
     };
@@ -359,7 +371,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
             let finalized = found
-                .print(m, g, &rp, finalizers, s.stop_counts())
+                .print(m, g.walked(), &rp, finalizers, s.stop_counts())
                 .map_err(stop)?;
             let live::Violation {
                 property, lasso, ..

@@ -218,6 +218,25 @@ typedef struct {
     uint64_t (*expand_begin)(void);
 } ws_runtime;
 
+/* version 21: one particle of a tableau: the state literals it tests in order, each
+   atom << 1 | positive, the particles it may step to, whether a constant FALSE follows its
+   literals and whether it accepts every behavior */
+typedef struct {
+    ws_u32_slice literals;
+    ws_u32_slice next;
+    bool blocked;
+    bool accepting;
+} ws_particle;
+
+/* version 21: the particles of one of TLC's tableau graphs, the first init of them initial;
+   safety: reaching an accepting particle violates a check */
+typedef struct {
+    const ws_particle *particles;
+    size_t n_particles;
+    size_t init;
+    bool safety;
+} ws_tableau;
+
 typedef struct {
     /* required: the runner hands over its runtime once, before any other callback */
     void (*install)(void *ctx, const ws_runtime *runtime);
@@ -226,15 +245,22 @@ typedef struct {
     /* the search runs on one worker, as it writes TLC's registers or draws; Init's writes,
        which start records, and the search's reads and prints leave it false */
     bool one_worker;
-    /* version 12: the search prints with Print or PrintT, so one worker checks in TLC's
+    /* the search prints with Print or PrintT, so one worker checks in TLC's
        order; Init's prints alone, which start records, leave it false */
     bool prints;
-    /* version 19: startup seeds precede Init, Next effect ids are positive and
+    /* startup seeds precede Init, Next effect ids are positive and
        increase in action order; check effects are zero or above the last cut */
     bool recovery_known;
     bool init_reads;
     size_t seeds;
     ws_u32_slice recovery_through; /* one inclusive cut per slot, empty for pure Next */
+    /* whether an invariant calls the runtime, and the tableaux that decide which
+       states TLC's temporal checks expand again, none where doing so shows nothing */
+    bool revisits_invariants;
+    const int64_t *revisits_counters; /* registers used only as counters */
+    size_t n_revisits_counters;
+    const ws_tableau *revisits_tableaux;
+    size_t n_revisits_tableaux;
 } ws_model_runtime;
 
 /* version 5: what a model that checks the states CONSTRAINT or ACTION_CONSTRAINT prunes gives */

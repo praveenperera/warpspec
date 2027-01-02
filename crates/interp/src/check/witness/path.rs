@@ -9,10 +9,9 @@ use crate::action::{Label, NextFault, Sink, Succ, enumerate_init, enumerate_name
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, St};
-use crate::finalize::LassoStates;
 use crate::fingerprint::{State, StateKey};
 use crate::list::List;
-use crate::live::{self, Plan, Recorder};
+use crate::live::{self, Plan, Recorder, Violation};
 use crate::memory::BudgetedVec;
 use crate::value::Value;
 
@@ -105,7 +104,7 @@ impl WireReplay {
         }
     }
 
-    pub(in crate::check) fn cycle<'p>(
+    pub(super) fn cycle<'p>(
         &self,
         s: &Search<'_, 'p, Claimed>,
         plan: &Plan<'p>,
@@ -113,7 +112,7 @@ impl WireReplay {
         l: &claim::Lasso,
         status: claim::TemporalStatus,
         full_states: bool,
-    ) -> R<(Verdict, LassoStates)> {
+    ) -> R<ClaimedLasso> {
         use warpspec_tableau::product::{Literal, Site};
         self.same_registers(s.exec.writes_registers())?;
         let prop_idx = l.property.index as usize;
@@ -287,24 +286,41 @@ impl WireReplay {
             }
         }
         self.confirm_lookups(s)?;
-        // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, none of which a
-        // claim repeats
-        s.exec
-            .unwalked_recovery()
-            .map_err(|r| Fault::unsupported(r.to_string()))?;
+        // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, which the check
+        // does over the claim's states where that can be observed
+        let rerun = match s.exec.unwalked_recovery() {
+            Ok(()) => false,
+            Err(_) if s.prog.plan.view.is_none() && !full_states => true,
+            Err(r) => return Err(Fault::unsupported(r.to_string())),
+        };
         let mut cycle = walk.split_off(close);
         live::normalize_walk(&mut walk, &mut cycle);
         let stem = walk.len();
         walk.extend(cycle);
-        if s.prog.plan.view.is_none() {
+        if s.prog.plan.view.is_none() && !rerun {
             plan.attribute(s.m, &states, &walk, stem)?;
         }
         let property = check_entry.property.clone();
         let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
             labels.get(&(a, b))
         })?;
-        Ok((Verdict::LivenessViolated { property, lasso }, behavior))
+        Ok(ClaimedLasso {
+            violation: Violation {
+                property,
+                lasso,
+                states: behavior,
+                walk: rerun.then_some(walk),
+            },
+            states,
+        })
     }
+}
+
+/// A lasso a claim gave, every step of it confirmed
+pub(super) struct ClaimedLasso {
+    pub(super) violation: Violation,
+    /// The states the violation's walk names
+    pub(super) states: Vec<List<Value>>,
 }
 
 /// Why a walk along a claim's path ended before the state it looked for: a refusal says so itself,

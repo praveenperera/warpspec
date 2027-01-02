@@ -399,7 +399,7 @@ impl FrozenChecks {
         base_ranked: usize,
     ) -> Result<Self, CompileDecline> {
         let mut f = Freezer::new(m, base_ranked);
-        let plan = started.plan.as_ref().map(|p| f.temporal(p));
+        let plan = (started.plan.as_ref()).map(|p| f.temporal(p, &started.exec.counters));
         let (run, Encoding { buf, .. }) =
             (f.finish(&started.props)).ok_or(CompileDecline::ActionSplit)?;
         // a compiled deadlock cannot stand in for TLC's missing-action error
@@ -563,7 +563,7 @@ fn test(kind: &AtomKind<&Expr>) -> TemporalTest<ExprId> {
 }
 
 impl Freezer<'_, '_> {
-    fn temporal(&mut self, p: &Plan<'_>) -> FrozenTemporal {
+    fn temporal(&mut self, p: &Plan<'_>, counters: &[i64]) -> FrozenTemporal {
         let schedule = TemporalSchedule {
             used_step: p.used_step.clone(),
             fair: p
@@ -603,6 +603,7 @@ impl Freezer<'_, '_> {
             tableau_atoms: p.tableau_atoms.clone(),
             source_atoms: p.source_atoms.clone(),
             solutions: p.schedule.solutions.iter().map(solution).collect(),
+            counters: counters.to_vec(),
             first_compound: p.schedule.first_compound,
             compounds: p
                 .schedule
@@ -655,6 +656,18 @@ fn solution(s: &tlc_schedule::Solution) -> TemporalSolution {
         state: s.state.clone(),
         init_nodes: s.init_nodes,
         nodes: s.nodes.clone(),
+        particles: s
+            .particles
+            .iter()
+            .map(|p| TemporalParticle {
+                literals: p.lits.clone(),
+                blocked: p.blocked,
+                next: p.next.clone(),
+                accepting: p.accepting,
+            })
+            .collect(),
+        init_particles: s.init_particles,
+        safety: !s.safety_checks.is_empty(),
     }
 }
 

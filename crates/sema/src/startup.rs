@@ -667,6 +667,26 @@ pub struct TemporalSolution {
     pub init_nodes: usize,
     /// Ordered state literals per node (polarity in the low bit)
     pub nodes: Vec<Vec<u32>>,
+    /// The particles of TLC's tableau graph in its order, which decide the states it expands
+    /// again
+    pub particles: Vec<TemporalParticle>,
+    /// Number of initial particles at the front of the list
+    pub init_particles: usize,
+    /// Whether reaching an accepting particle violates a check
+    pub safety: bool,
+}
+
+/// One particle of TLC's tableau graph
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemporalParticle {
+    /// Ordered state literals (polarity in the low bit)
+    pub literals: Vec<u32>,
+    /// Whether a constant FALSE follows the literals, so no state is consistent with it
+    pub blocked: bool,
+    /// The particles it may step to, in TLC's order
+    pub next: Vec<u32>,
+    /// Whether it accepts every behavior from here on
+    pub accepting: bool,
 }
 
 /// A formula over the atom numbering of its check or replay
@@ -739,6 +759,9 @@ pub struct TemporalSchedule {
     pub source_atoms: Vec<usize>,
     /// TLC's evaluation schedule
     pub solutions: Vec<TemporalSolution>,
+    /// Numbered registers the search uses only as counters, whose bumps give one value in
+    /// every order
+    pub counters: Vec<i64>,
     /// State atom number of the first compound
     pub first_compound: usize,
     /// Compound predicates in dependency order

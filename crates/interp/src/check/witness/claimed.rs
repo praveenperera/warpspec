@@ -9,7 +9,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Expansion, Plan};
+use crate::live::{AtomFault, Expansion, Plan, Violation, WalkedStates};
 use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
@@ -18,10 +18,12 @@ use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
+use crate::check::recovery::view::StateReplay;
 use crate::check::report::{InitCount, Stats};
-use crate::check::search::{Explored, Search};
+use crate::check::search::{Explored, LassoShown, Search};
 use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
+use crate::check::witness::path::ClaimedLasso;
 use crate::check::witness::{
     ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
 };
@@ -219,23 +221,38 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             // representatives, so safety checks do not run on them during replay
             self.checks = Checks::Temporal;
         }
-        let (verdict, states) = match (&self.live, &self.unrecorded) {
-            (Some(g), _) => {
-                let plan = &g.plan;
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, false)?
-            }
-            (None, Some(Unrecorded::Symmetry(plan))) => {
-                let plan = plan.as_ref();
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, true)?
-            }
+        let plan = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => &g.plan,
+            (None, Some(Unrecorded::Symmetry(plan))) => plan.as_ref(),
             _ => return Err(WitnessMismatch::MissingLivenessPlan.into_fault()),
         };
+        let ClaimedLasso { violation, states } =
+            self.evidence
+                .0
+                .cycle(self, plan, source, lasso, status, full_states)?;
         self.m.set_effects(Effects::Run);
-        Ok(Explored::Lasso(verdict, states))
+        let shown = if violation.walk.is_some() {
+            let walked = WalkedStates {
+                plan,
+                states: &states,
+            };
+            let replay = StateReplay {
+                search: self,
+                states: &states,
+            };
+            let finalizers = self.finalizing.as_ref().map(|f| &f.finalizers);
+            let counts = self.stop_counts();
+            LassoShown::Recovered(violation.print(self.m, walked, &replay, finalizers, counts)?)
+        } else {
+            LassoShown::Unprinted(violation.states)
+        };
+        let Violation {
+            property, lasso, ..
+        } = violation;
+        Ok(Explored::Lasso(
+            Verdict::LivenessViolated { property, lasso },
+            shown,
+        ))
     }
 }
 

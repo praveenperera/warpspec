@@ -537,7 +537,23 @@ macro_rules! __runtime_meta {
                     #[allow(unused_imports)]
                     use $name::*;
                     match RT_RECOVERY {
-                        Some((seeds, init_reads, through)) => Some($crate::rt::RecoveryEffects { seeds, init_reads, through }),
+                        Some((seeds, init_reads, through)) => Some($crate::rt::RecoveryEffects {
+                            seeds,
+                            init_reads,
+                            through,
+                            revisits: {
+                                #[allow(dead_code)]
+                                const RT_REVISITS: Option<(bool, &[i64], &[$crate::rt::Tableau])> = None;
+                                {
+                                    #[allow(unused_imports)]
+                                    use $name::*;
+                                    match RT_REVISITS {
+                                        Some((invariants, counters, tableaux)) => Some($crate::rt::Revisits { invariants, counters, tableaux }),
+                                        None => None,
+                                    }
+                                }
+                            },
+                        }),
                         None => None,
                     }
                 }

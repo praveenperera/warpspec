@@ -135,7 +135,7 @@ fn startup_effects_run_before_the_first_check() {
 /// breadth-first search refuses it with no answer rather than find one it cannot place
 #[test]
 fn a_library_without_the_ordered_walk_is_refused() {
-    let old = build_from("runtime_start.c", "runtime_start_v11", &["-DABI_V11"]);
+    let old = build("diehard_before_ordered", &["-DWS_BEFORE_ORDERED"]);
     let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", old.to_str().unwrap(), "--threads", "1"]);
     assert!(!ok, "{v}");
     assert!(stderr.contains("model ABI version 21"), "{stderr}");

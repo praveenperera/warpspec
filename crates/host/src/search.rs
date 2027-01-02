@@ -16,6 +16,7 @@ pub(crate) mod lineage;
 mod ordered;
 mod pace;
 pub(crate) mod pool;
+mod revisit;
 mod roots;
 mod route;
 pub(crate) mod row;
@@ -44,6 +45,7 @@ use crate::init_order::claim_progress;
 use crate::liveness::claim::Recorder;
 use evidence::refused;
 use pool::Pool;
+use revisit::{Revisited, Revisits};
 use route::Route;
 use row::{Rows, numbered};
 use visited::{Admitted, IndexStop};
@@ -182,14 +184,15 @@ pub(crate) fn run_sized<P: Spec>(
     seen.encoding = None;
     seen.walk_fault = None;
     let route = Route::of::<P>(request, storage);
+    let revisits = Revisits::of::<P>().filter(|_| request.liveness && matches!(request.search, Search::Bfs));
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
-        if direct_liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if direct_liveness || revisits.is_some() || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
     };
-    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes)?;
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, revisits)?;
     seen.index = Some(table.summary());
     Ok(exit)
 }
@@ -204,6 +207,7 @@ fn begin<P: Spec>(
     evidence: InitEvidence,
     route: Option<Route>,
     sizes: Option<Sizes>,
+    mut revisits: Option<Revisits>,
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
@@ -226,6 +230,9 @@ fn begin<P: Spec>(
         && let Some(why) = unchecked_properties(request, storage)
     {
         return Ok(refusal(why, Progress::BeforeInit));
+    }
+    if request.liveness && meta.runtime.is_some_and(|rt| rt.recovery.is_none()) {
+        return Ok(refusal("temporal PROPERTIES of a model that does not say what its actions print", Progress::BeforeInit));
     }
     let (mut live, full_states) = if request.liveness {
         use warpspec_abi::check_order::TemporalGraph;
@@ -263,7 +270,7 @@ fn begin<P: Spec>(
         mode,
         deadlock: request.deadlock,
         properties: checked,
-        liveness: live.is_some(),
+        liveness: live.is_some() || revisits.is_some(),
         max_set_size,
         listed: route.is_some_and(Route::lists_rows),
         events: Vec::new(),
@@ -281,6 +288,13 @@ fn begin<P: Spec>(
     }
     if let Some(recorder) = &mut live {
         recorder.start()?;
+    }
+    if let Some(revisits) = &mut revisits {
+        for (id, state) in (0..).zip(seen.states.range(0..seen.states.len())) {
+            if let Revisited::Refused(why) = revisits.add_init::<P>(table, id, &state?)? {
+                return Ok(refusal(why, Progress::Unavailable));
+            }
+        }
     }
     let walks = is_walk(request);
     if batch && walks && meta.init_generated == 0 {
@@ -321,7 +335,7 @@ fn begin<P: Spec>(
     };
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
-        let search = ordered::Search { seen, table, request, storage, rows, live, full_states, history, lineage, prefix };
+        let search = ordered::Search { seen, table, request, storage, rows, live, revisits, full_states, history, lineage, prefix };
         let result = search.run(&mut pool, route, resume, sizes);
         seen.dispatch = Some(pool.dispatch);
         result

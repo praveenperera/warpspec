@@ -103,6 +103,12 @@ impl Ahead {
         self.waiting.pop_front().unwrap_or_default().lines
     }
 
+    /// What the checks of each successor the walk built printed, for a search that checks them
+    /// as it likes
+    pub(super) fn take_lines(&mut self) -> Vec<Vec<Line>> {
+        self.waiting.drain(..).map(|checks| checks.lines).collect()
+    }
+
     pub(super) fn collided(&self) -> bool {
         self.collided
     }

@@ -23,6 +23,7 @@ use super::frontier::Discovered;
 use super::lineage::Lineage;
 use super::pace::Pace;
 use super::pool::Pool;
+use super::revisit::{Revisited, Revisits};
 use super::route::Route;
 use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
@@ -53,6 +54,14 @@ fn estimated_fanout(generated: u64, init_emitted: u64, expanded: usize) -> usize
 
 fn settled_progress(counts: Option<WorkerStop>) -> Progress {
     counts.filter(|counts| counts.reachable()).map_or(Progress::Unavailable, Progress::WorkerStop)
+}
+
+/// The liveness step `next`, which must report the predicate that `raised` on one of its states
+fn reported<St>(next: Result<Next<St>>, raised: bool) -> Result<Next<St>> {
+    match next {
+        Ok(Next::Passed) if raised => Err(crate::HostStop::unsupported(super::revisit::ATOM).into()),
+        next => next,
+    }
 }
 
 /// The counts of a breadth-first search as it goes
@@ -185,6 +194,8 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) storage: &'a Storage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
+    /// The states TLC expands again for its temporal checks, where that shows
+    pub(super) revisits: Option<Revisits>,
     /// Run a second concrete-state temporal pass after the reduced safety search passes
     pub(super) full_states: bool,
     pub(super) history: History,
@@ -211,6 +222,8 @@ impl<P: Spec> Search<'_, P> {
         }
         let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry };
         let (mut spans, mut ahead) = match route {
+            // what the workers settle is never expanded again
+            Route::Parallel if self.revisits.is_some() => (None, None),
             Route::Parallel => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes)?), None),
             Route::Ordered { ahead } => (None, ahead.then(Ahead::new)),
         };
@@ -418,13 +431,25 @@ impl<P: Spec> Search<'_, P> {
                 (row.log.intermediates, row.log.emissions)
             };
             let initial = (index as u64) < prefix.inserted;
+            let mut raised_again = false;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
+            if let Some(revisits) = &mut self.revisits
+                && matches!(row.stop, None | Some(RowStop::Fault(_)))
+            {
+                let again = revisits.expanded::<P>(self.table, u32::try_from(index)?, &state, level, &row.kept, row.stop.is_some())?;
+                match again {
+                    Revisited::Settled => {}
+                    Revisited::Raised if self.live.is_some() => raised_again = true,
+                    Revisited::Raised => return Ok(refusal(super::revisit::ATOM, Progress::Unavailable)),
+                    Revisited::Refused(why) => return Ok(refusal(why, Progress::Unavailable)),
+                }
+            }
             if let Some(stop) = row.stop {
                 if let RowStop::Storage(stop) = stop {
                     return full(stop);
                 }
                 ensure!(stepped.is_none(), "checker error: a row the workers passed failed in order");
-                let step = |recorder: &mut Recorder<P>| liveness_step(recorder, &row.found, index, &state, initial, &row.kept);
+                let step = |recorder: &mut Recorder<P>| reported(liveness_step(recorder, &row.found, index, &state, initial, &row.kept), raised_again);
                 let progress = |end| {
                     let delta = ExpansionDelta::from_visit(emitted, 0, row.inserted, end).filter(|_| dfid.is_none());
                     delta.and_then(|delta| cursor.after(1, delta)).map(|(_, totals)| totals)
@@ -454,7 +479,7 @@ impl<P: Spec> Search<'_, P> {
                 };
             }
             if let Some(recorder) = &mut self.live {
-                let step = stepped.unwrap_or_else(|| liveness_step(recorder, &row.found, index, &state, initial, &row.kept));
+                let step = stepped.unwrap_or_else(|| reported(liveness_step(recorder, &row.found, index, &state, initial, &row.kept), raised_again));
                 match step {
                     Ok(Next::Passed) => {}
                     Ok(Next::Atom(raised)) => {

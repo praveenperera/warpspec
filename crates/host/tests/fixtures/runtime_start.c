@@ -6,10 +6,7 @@
  * -DWS_REACH_TWO steps x up to 2 and has Inv fail there too, so the trace to it replays the
  * start's writes before x = 0 and x = 1 are checked again.
  *
- * Version 12 numbers each effect by the place in Init's order of the state after it, here 0
- * for both. -DABI_V11 stamps the table version 11, whose effect numbers say nothing of Init's
- * order: the second write is numbered 1, past x = 0's place, and a runner does every effect
- * before the first check. It has no ordered walk either, which the breadth-first search needs */
+ * Each effect is numbered by the place in Init's order of the state after it, here 0 for both */
 #include "model_abi.h"
 
 static const ws_runtime *rt;
@@ -21,12 +18,8 @@ static void install(void *ctx, const ws_runtime *hooks) {
 
 static void start(void *ctx) {
     (void)ctx;
-    rt->reg_set(true, 0, 0, 41);
-#ifdef ABI_V11
-    rt->reg_set(true, 1, 1, rt->reg_get(0, 0) == 41);
-#else
-    rt->reg_set(true, 0, 1, rt->reg_get(0, 0) == 41);
-#endif
+    rt->reg_set(true, 0, 0, 0, 41);
+    rt->reg_set(true, 0, 0, 1, rt->reg_get(0, 0, 0) == 41);
 }
 
 static uint32_t init(void *ctx, ws_emit_state emit, void *user) {
@@ -58,14 +51,12 @@ static uint32_t traced(void *ctx, const uint64_t *x, ws_emit_traced emit, void *
     return 0;
 }
 
-#ifndef ABI_V11
 static uint32_t ordered(void *ctx, const uint64_t *x, ws_emit_build emit, void *user) {
     (void)ctx;
     const uint64_t y = step(x);
     emit(user, 0, 1, 0, 0, UINT64_MAX, NULL, 0, &y);
     return 1;
 }
-#endif
 
 static uint32_t invariants(void *ctx, const uint64_t *x) {
     (void)ctx;
@@ -76,7 +67,7 @@ static uint32_t invariants(void *ctx, const uint64_t *x) {
 #else
     (void)x;
 #endif
-    return rt->reg_has(0, 1) && rt->reg_get(0, 1) == 1 ? 0u : 1u;
+    return rt->reg_has(0, 0, 1) && rt->reg_get(0, 0, 1) == 1 ? 0u : 1u;
 }
 
 static uint32_t decode(void *ctx, const uint64_t *x, size_t var, const ws_value_visitor *out, void *user) {
@@ -104,26 +95,18 @@ static const ws_model_runtime runtime = {
     .install = install,
     .start = start,
     .one_worker = true,
-#ifndef ABI_V11
     /* both writes come before Init, and neither Init nor Next touches a register, so TLC
      * recovers a trace without doing them again */
     .recovery_known = true,
     .seeds = 2,
-#endif
 };
-#ifndef ABI_V11
 static const uint32_t init_at[] = {0};
 static const uint32_t action_ids[] = {0};
-#endif
 static const ws_model_vtable model = {
-#ifdef ABI_V11
-    .abi_version = 11,
-#else
     .abi_version = WS_ABI_VERSION,
     .init_at = {init_at, 1},
     .tlc_action_ids = {action_ids, 1},
     .traced_ordered = ordered,
-#endif
     .meta = &meta,
     .init = init,
     .successors = successors,

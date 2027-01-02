@@ -209,7 +209,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let rp = ViewReplay::new(self);
         let mut walked;
         let recovery: &mut dyn LivenessRecovery = if replayed {
-            walked = WalkReplay::safety(m, g, &rp, path);
+            walked = WalkReplay::safety(m, g.walked(), &rp, path);
             &mut walked
         } else {
             &mut Unreplayed
