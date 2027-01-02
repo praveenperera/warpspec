@@ -144,7 +144,9 @@ impl<'a> Spec<'a> {
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
             let env = self.environment(&check.frames);
-            let body = self.atom(Mode::State, |s, st| s.invariant_truth(c.expr, &env, st))?;
+            let body = self.atom(Mode::State, |s, st| {
+                s.truth(c.expr, &env, st, "an invariant")
+            })?;
             out.push(Invariant {
                 index,
                 name: c.source.name.clone(),
