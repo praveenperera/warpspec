@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
+use super::gpu::GpuRecord;
 use super::options::{self, List, Lists};
 use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 use crate::verify::release_record::Sha256Digest;
@@ -298,6 +299,9 @@ pub enum Scope {
     Full,
     /// The same, where only a documented difference from TLC is accepted
     Release,
+    /// No search, only whether the GPU this machine's build is for takes each case, which every
+    /// other scope asks too
+    Gpu,
 }
 
 impl Scope {
@@ -305,6 +309,7 @@ impl Scope {
         match self {
             Self::Engines => &[Mode::Interp, Mode::AutoCold, Mode::AutoUnprobed, Mode::Jit],
             Self::Full | Self::Release => Mode::ALL,
+            Self::Gpu => &[],
         }
     }
 
@@ -523,6 +528,17 @@ pub(super) struct Record {
     pub panel: Panel,
     pub rows: BTreeMap<CaseId, Row>,
     pub options: BTreeMap<CaseId, options::Row>,
+    /// Cases that are only asked whether a GPU takes them
+    pub gpu_only: Vec<GpuOnly>,
+    pub gpu: GpuRecord,
+}
+
+/// A case without a row, and the files its model loads now. They have no recorded digest: a
+/// change makes `baseline` ask the release again
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct GpuOnly {
+    pub case: Case,
+    pub inputs: BTreeMap<String, Sha256Digest>,
 }
 
 impl Panel {
@@ -549,13 +565,22 @@ impl Record {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
         let record = Self {
-            panel,
             rows: read_rows(&root.join(DIR).join("cases"), |row: &Row| &row.case.id)?,
             options: read_rows(&root.join(DIR).join("options"), |row: &options::Row| {
                 &row.list.id
             })?,
+            gpu_only: (gpu_only(root, &panel)?.into_iter())
+                .map(|case| {
+                    let inputs = inputs(root, &case)?.digests();
+                    Ok(GpuOnly { case, inputs })
+                })
+                .collect::<Result<_>>()?,
+            panel,
+            gpu: GpuRecord::load(root)?,
         };
         record.check(&lists)?;
+        let cases = record.gpu_cases().map(|case| &case.id);
+        record.gpu.check(&record.panel.baseline, cases)?;
         for row in record.rows.values() {
             let now = inputs(root, &row.case)?;
             ensure!(
@@ -621,12 +646,43 @@ impl Record {
         Ok(())
     }
 
+    /// Every case that has an answer in `gpu.json`
+    pub fn gpu_cases(&self) -> impl Iterator<Item = &Case> {
+        let gpu_only = self.gpu_only.iter().map(|only| &only.case);
+        self.rows.values().map(|row| &row.case).chain(gpu_only)
+    }
+
     /// The digest that ties evidence to this record
     pub fn digest(&self) -> Result<Sha256Digest> {
         let rows: Vec<_> = self.rows.values().collect();
         let options: Vec<_> = self.options.values().collect();
-        Ok(sha256(&serde_json::to_vec(&(rows, options))?))
+        let gpu = self.gpu.text()?;
+        Ok(sha256(&serde_json::to_vec(&(
+            rows,
+            options,
+            &self.gpu_only,
+            gpu,
+        ))?))
     }
+}
+
+/// The cases of `gpu-cases.toml`, which have no search to judge
+pub(super) fn gpu_only(root: &Path, panel: &Panel) -> Result<Vec<Case>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Cases {
+        #[serde(rename = "case")]
+        cases: Vec<Case>,
+    }
+    let path = root.join(DIR).join("gpu-cases.toml");
+    let text = fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    let Cases { cases } =
+        toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?;
+    let mut ids: BTreeSet<_> = panel.cases().iter().map(|case| &case.id).collect();
+    for case in &cases {
+        ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
+    }
+    Ok(cases)
 }
 
 /// The command lines of `options.toml`

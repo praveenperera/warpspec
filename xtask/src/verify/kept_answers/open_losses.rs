@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
+use super::gpu::GpuBackend;
 use super::judge::{Failure, Loss};
 use super::record::{CaseId, DIR, Mode};
 
@@ -20,6 +21,34 @@ pub(super) enum Cell {
     Case(CaseId, Mode),
     /// A command line, which has one mode of its own
     Options(CaseId),
+    /// Whether a GPU takes a case, which is no answer
+    Gpu(CaseId, GpuBackend),
+}
+
+/// A name in `modes`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Place {
+    Mode(Mode),
+    Gpu(GpuBackend),
+}
+
+impl Cell {
+    fn of(case: CaseId, place: Place) -> Self {
+        match place {
+            Place::Mode(mode) => Self::Case(case, mode),
+            Place::Gpu(backend) => Self::Gpu(case, backend),
+        }
+    }
+
+    /// The name of its entry, and its name there. An option list has none
+    pub fn place(&self) -> (&CaseId, Option<Place>) {
+        match self {
+            Self::Case(case, mode) => (case, Some(Place::Mode(*mode))),
+            Self::Options(list) => (list, None),
+            Self::Gpu(case, backend) => (case, Some(Place::Gpu(*backend))),
+        }
+    }
 }
 
 impl fmt::Display for Cell {
@@ -27,6 +56,7 @@ impl fmt::Display for Cell {
         match self {
             Self::Case(case, mode) => write!(f, "{case} {mode}"),
             Self::Options(list) => write!(f, "{list}"),
+            Self::Gpu(case, backend) => write!(f, "{case} {backend}"),
         }
     }
 }
@@ -42,6 +72,10 @@ pub(super) enum Gives {
     Interpreter(String),
     /// The right answer without these files
     NoFiles(Vec<String>),
+    /// No GPU takes the model, and the first blocker is of this kind
+    Refused(String),
+    /// Startup answers the check with this result, so no model is compiled for a GPU
+    Settled(String),
 }
 
 impl fmt::Display for Gives {
@@ -50,6 +84,8 @@ impl fmt::Display for Gives {
             Self::Stop(kind) => write!(f, "stop {kind}"),
             Self::Interpreter(kind) => write!(f, "interpreter {kind}"),
             Self::NoFiles(files) => write!(f, "without {}", files.join(", ")),
+            Self::Refused(kind) => write!(f, "refused {kind}"),
+            Self::Settled(result) => write!(f, "settled {result}"),
         }
     }
 }
@@ -65,6 +101,8 @@ impl TryFrom<String> for Gives {
 
     fn try_from(text: String) -> Result<Self, String> {
         match text.split_once(' ') {
+            Some(("settled", result)) => Ok(Self::Settled(result.to_owned())),
+            Some(("refused", kind)) => Ok(Self::Refused(kind.to_owned())),
             Some(("stop", kind)) => Ok(Self::Stop(kind.to_owned())),
             Some(("interpreter", kind)) => Ok(Self::Interpreter(kind.to_owned())),
             Some(("without", files)) => Ok(Self::NoFiles(
@@ -104,14 +142,19 @@ impl Loss {
 }
 
 impl Failure {
-    fn loss(&self) -> Option<(Cell, &Loss)> {
+    /// The cell it is about, and what the list can say of it
+    fn loss(&self) -> Option<(Cell, Option<(Gives, &str)>)> {
         match self {
-            Self::Mode { case, mode, why } => Some((Cell::Case(case.clone(), *mode), why)),
-            Self::Options { list, why } => Some((Cell::Options(list.clone()), why)),
+            Self::Mode { case, mode, why } => Some((Cell::Case(case.clone(), *mode), why.open())),
+            Self::Options { list, why } => Some((Cell::Options(list.clone()), why.open())),
+            Self::Gpu { case, backend, now } => {
+                Some((Cell::Gpu(case.clone(), *backend), now.open()))
+            }
             Self::StaleCommit { .. }
             | Self::OtherRecord
             | Self::MissingCase(_)
             | Self::MissingMode { .. }
+            | Self::NotAsked { .. }
             | Self::UnknownCase(_)
             | Self::StaleDifference { .. }
             | Self::Undocumented { .. }
@@ -139,15 +182,32 @@ struct Written {
     case: CaseId,
     /// None for an option list
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    modes: BTreeSet<Mode>,
+    modes: BTreeSet<Place>,
     gives: Gives,
     reason: String,
 }
 
+impl Written {
+    fn cells(&self) -> Vec<Cell> {
+        if self.modes.is_empty() {
+            return vec![Cell::Options(self.case.clone())];
+        }
+        (self.modes.iter())
+            .map(|place| Cell::of(self.case.clone(), *place))
+            .collect()
+    }
+}
+
+fn entries(text: &str) -> Result<Vec<Written>> {
+    let file: File = toml::from_str(text).wrap_err("reading open-losses.toml")?;
+    Ok(file.entries)
+}
+
 const HEADER: &str = "\
-# The answers of the previous release that are lost today. `cargo xtask verify kept-answers
-# open-losses` writes this file from the evidence of `check`. It may only shrink: a pull request
-# adds no entry, and an entry whose answer is back must go. A release accepts none
+# The answers of the previous release that are lost today, and the cases a GPU took then and does
+# not take now. `cargo xtask verify kept-answers open-losses` writes this file from the evidence
+# of `check`. It may only shrink: a pull request adds no entry, and an entry whose answer is back
+# must go. A release accepts none
 ";
 
 pub(super) fn path(root: &Path) -> PathBuf {
@@ -164,29 +224,14 @@ impl OpenLosses {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut cells = BTreeMap::new();
-        for Written {
-            case,
-            modes,
-            gives,
-            reason,
-        } in toml::from_str::<File>(text)
-            .wrap_err("reading open-losses.toml")?
-            .entries
-        {
+        for entry in entries(text)? {
             ensure!(
-                !reason.trim().is_empty(),
-                "{case}: an open loss without a reason"
+                !entry.reason.trim().is_empty(),
+                "{}: an open loss without a reason",
+                entry.case
             );
-            let named = if modes.is_empty() {
-                vec![Cell::Options(case)]
-            } else {
-                modes
-                    .into_iter()
-                    .map(|mode| Cell::Case(case.clone(), mode))
-                    .collect()
-            };
-            for cell in named {
-                let twice = cells.insert(cell.clone(), gives.clone());
+            for cell in entry.cells() {
+                let twice = cells.insert(cell.clone(), entry.gives.clone());
                 ensure!(twice.is_none(), "open-losses.toml has {cell} twice");
             }
         }
@@ -224,7 +269,7 @@ impl OpenLosses {
             let Some(was) = left.remove(&cell) else {
                 return true;
             };
-            match loss.open() {
+            match loss {
                 Some((now, _)) if now == *was => {
                     listed += 1;
                     false
@@ -243,27 +288,39 @@ impl OpenLosses {
     }
 }
 
-/// The file's text for the losses among `failures`, and the failures it cannot list
-pub(super) fn write(failures: Vec<Failure>) -> Result<(String, Vec<Failure>)> {
-    let mut groups: BTreeMap<(CaseId, Gives), (BTreeSet<Mode>, String)> = BTreeMap::new();
+/// The file's text for the losses among `failures`, and the failures it cannot list. The entries
+/// of `before` stay as they are for the cells not among the `judged`
+pub(super) fn write(
+    failures: Vec<Failure>,
+    before: &str,
+    judged: impl Fn(&Cell) -> bool,
+) -> Result<(String, Vec<Failure>)> {
+    let mut groups: BTreeMap<(CaseId, Gives), (BTreeSet<Place>, String)> = BTreeMap::new();
     let mut others = Vec::new();
     for failure in failures {
         let Some((cell, (gives, why))) =
-            (failure.loss()).and_then(|(cell, loss)| Some((cell, loss.open()?)))
+            (failure.loss()).and_then(|(cell, loss)| Some((cell, loss?)))
         else {
             others.push(failure);
             continue;
         };
-        let (case, mode) = match cell {
-            Cell::Case(case, mode) => (case, Some(mode)),
-            Cell::Options(list) => (list, None),
-        };
+        let (case, place) = cell.place();
         let (modes, _) = groups
-            .entry((case, gives))
+            .entry((case.clone(), gives))
             .or_insert_with(|| (BTreeSet::new(), one_line(why)));
-        modes.extend(mode);
+        modes.extend(place);
     }
-    let entries = groups
+    let kept = entries(before)?.into_iter().filter_map(|mut entry| {
+        let cells = entry.cells();
+        let left = cells.iter().filter(|cell| !judged(cell));
+        let left: Vec<_> = left.map(|cell| cell.place().1).collect();
+        if left.is_empty() {
+            return None;
+        }
+        entry.modes = left.into_iter().flatten().collect();
+        Some(entry)
+    });
+    let mut entries: Vec<_> = groups
         .into_iter()
         .map(|((case, gives), (modes, reason))| Written {
             case,
@@ -271,7 +328,9 @@ pub(super) fn write(failures: Vec<Failure>) -> Result<(String, Vec<Failure>)> {
             gives,
             reason,
         })
+        .chain(kept)
         .collect();
+    entries.sort_by(|a, b| (&a.case, &a.gives, &a.modes).cmp(&(&b.case, &b.gives, &b.modes)));
     let mut text = HEADER.to_owned();
     write!(text, "\n{}", toml::to_string(&File { entries })?)?;
     OpenLosses::parse(&text)?;

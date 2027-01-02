@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::{Report, Result, WrapErr, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
+use super::gpu::GpuBackend;
 use super::judge::Shards;
 use super::record::{Record, Scope, sha256};
 use crate::verify::release_record::collect::git;
@@ -72,11 +73,13 @@ fn runnable(_bin: &Path) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inputs {
-    /// Every row, with the digests of the files its model loads. `Record::load` has compared those
-    /// with the files
+    /// Every row and every model only a GPU is asked about, with the digests of the files it loads.
+    /// `Record::load` has compared a row's with the files
     pub record: Sha256Digest,
     /// The previous release's archive
     pub release: Sha256Digest,
+    /// The GPU that the release's program for this machine is for
+    pub gpu: GpuBackend,
     /// Git's trees of xtask and the crates it is built from
     pub verifier: Vec<String>,
 }
@@ -95,6 +98,7 @@ impl Inputs {
         Ok(Self {
             record: record.digest()?,
             release: record.panel.baseline.archive_sha256.clone(),
+            gpu: GpuBackend::HOST,
             verifier,
         })
     }
@@ -104,6 +108,7 @@ impl Inputs {
         let Self {
             record,
             release,
+            gpu,
             verifier,
         } = self;
         let mut changed = Vec::new();
@@ -112,6 +117,9 @@ impl Inputs {
         }
         if *release != now.release {
             changed.push("the previous release's archive".to_owned());
+        }
+        if *gpu != now.gpu {
+            changed.push("the GPU its program is for".to_owned());
         }
         let sources = (now.verifier.iter().filter(|tree| !verifier.contains(tree)))
             .chain(verifier.iter().filter(|tree| !now.verifier.contains(tree)))
@@ -214,8 +222,11 @@ impl Passed {
     /// Whether this pass shows what `wanted` would, if it passed now
     pub fn stands_for(&self, wanted: &Self) -> Result<(), MustRun> {
         let covers = match (self.scope, wanted.scope) {
-            (Scope::Full | Scope::Release, _) | (Scope::Engines, Scope::Engines) => true,
-            (Scope::Engines, Scope::Full | Scope::Release) => false,
+            (Scope::Full | Scope::Release, _)
+            | (Scope::Engines, Scope::Engines | Scope::Gpu)
+            | (Scope::Gpu, Scope::Gpu) => true,
+            (Scope::Engines, Scope::Full | Scope::Release)
+            | (Scope::Gpu, Scope::Engines | Scope::Full | Scope::Release) => false,
         };
         if !covers || self.shard != wanted.shard {
             return Err(MustRun::OtherPart {

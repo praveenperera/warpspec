@@ -600,6 +600,7 @@ must still work.
 ```bash
 cargo xtask verify kept-answers check                # build this checkout and judge it
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
+cargo xtask verify kept-answers check --scope gpu      # no search, only which cases the GPU takes
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
 cargo xtask verify kept-answers build --out DIR      # build this checkout for check --build DIR
 cargo xtask verify kept-answers judge FILE...        # judge what check --evidence FILE saved
@@ -687,9 +688,40 @@ or gives something else, so the list only shrinks, and `history` refuses a new e
 list with any entry fails. `open-losses` writes the file from the evidence of every part of a
 `--scope full` check of one commit, and fails if anything else is wrong in it.
 
+#### Which cases a GPU takes
+
+`gpu.json` says of every case whether v0.4.0 would check it on a GPU, with CUDA and with Metal:
+`eligible`, `refused`, or `stopped` where startup ended the check first. It names the release's
+commit and the SHA-256 of both programs, and a case that is missing or there twice fails. Each
+scope asks the build the same with `check --gpu-report`, which needs no GPU and runs no search, and
+reads the report's fields, never its notes. `--scope gpu` asks only that.
+
+`gpu-cases.toml` adds the models that have no answer under `cases/`, mostly because a search of them
+takes too long: every cfg of `corpus/examples` and `specs` that the panel lacks. Its head names the
+few it leaves out and why.
+
+A case v0.4.0 took and the build does not is `LOST`, whether the build refuses it, stops, or
+answers the check at startup so that no model is compiled. It can be listed in `open-losses.toml`
+under `gpu_cuda` or `gpu_metal`, by the same rules as an answer. A case v0.4.0 did not take is no
+loss. A build is for one GPU, Metal on macOS and CUDA elsewhere, so the check prints the other as
+`not asked`, and its entries neither pass nor become stale.
+
+An accepted case shows only that the compiler takes the model. It does not show that a GPU gives
+TLC's answer: that is what the runs on GPU hardware check.
+
+`capture-gpu --save FILE` on Linux and then `capture-gpu --with FILE` on macOS, or the other way
+round, write `gpu.json`. The release does not change, so `history` refuses another value for a case
+without a `[gpu_record]` in `changes.toml`.
+
+`open-losses` replaces only what its evidence covers in full: the answers, and the GPU of each
+build. With the evidence of `--scope gpu` it leaves the lost answers as they are.
+
+#### Add a model
+
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
-with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails
-while a cfg of `specs/regress` has no case. If a spec changes, capture its row again with
+with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present, and for a case
+`capture-gpu`. A unit test fails while a cfg of `specs/regress` has no case, or one of `specs` is in
+neither the panel nor `gpu-cases.toml`. If a spec changes, capture its row again with
 `--case ID`, and add an entry to `results/kept-answers/changes.toml` with the row's new digest and
 the reason.
 

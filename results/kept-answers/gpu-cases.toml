@@ -1,0 +1,1723 @@
+# Models that are only asked whether a GPU takes them. They have no row under cases/, often
+# because a search of them takes too long, and the question needs no search. Every cfg of
+# corpus/examples and specs that has its module beside it and no case in panel.toml is here,
+# except eleven of corpus/examples/specifications that take minutes to ask about.
+# The release gave no answer in 15 minutes to these, so what it would say is not known:
+#   CCF/tla/consistency/Consistency.cfg
+#   azure-cosmos-tla/simple-model/CosmosDBLinearizability.cfg
+#   dag-consensus/TLCSailfish1.cfg
+#   dag-consensus/TLCSailfish2.cfg
+# It stopped on these, so there is nothing to keep:
+#   CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg
+#   NanoBlockchain/MCNanoLarge.cfg
+#   NanoBlockchain/MCNanoMedium.cfg
+#   NanoBlockchain/MCNanoSmall.cfg
+#   YoYo/YoYoAllGraphs.cfg
+#   azure-cosmos-tla/simple-model/MCCosmosDBClient.cfg
+# It took this one after 7 minutes, so a loss of it would not be seen here:
+#   diskpaxos/MC_HDiskSynod.cfg
+
+[[case]]
+id = "MCBakery"
+spec = "corpus/examples/specifications/Bakery-Boulangerie/MCBakery.tla"
+cfg = "MCBakery"
+
+[[case]]
+id = "MCBoulanger"
+spec = "corpus/examples/specifications/Bakery-Boulangerie/MCBoulanger.tla"
+cfg = "MCBoulanger"
+
+[[case]]
+id = "BlockingQueue"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueue.tla"
+cfg = "BlockingQueue"
+
+[[case]]
+id = "BlockingQueueDebug"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueueDebug.tla"
+cfg = "BlockingQueueDebug"
+
+[[case]]
+id = "BlockingQueueFair"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueueFair.tla"
+cfg = "BlockingQueueFair"
+
+[[case]]
+id = "BlockingQueuePoisonApple"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueuePoisonApple.tla"
+cfg = "BlockingQueuePoisonApple"
+
+[[case]]
+id = "BlockingQueuePoisonPill"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueuePoisonPill.tla"
+cfg = "BlockingQueuePoisonPill"
+
+[[case]]
+id = "BlockingQueueSplit"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueueSplit.tla"
+cfg = "BlockingQueueSplit"
+
+[[case]]
+id = "BlockingQueueTrace"
+spec = "corpus/examples/specifications/BlockingQueue/BlockingQueueTrace.tla"
+cfg = "BlockingQueueTrace"
+
+[[case]]
+id = "SimBlockingQueue"
+spec = "corpus/examples/specifications/BlockingQueue/SimBlockingQueue.tla"
+cfg = "SimBlockingQueue"
+
+[[case]]
+id = "SpecTE"
+spec = "corpus/examples/specifications/BlockingQueue/SpecTE.tla"
+cfg = "SpecTE"
+
+[[case]]
+id = "MCabs"
+spec = "corpus/examples/specifications/CCF/tla/consensus/MCabs.tla"
+cfg = "MCabs"
+
+[[case]]
+id = "MCccfraft"
+spec = "corpus/examples/specifications/CCF/tla/consensus/MCccfraft.tla"
+cfg = "MCccfraft"
+
+[[case]]
+id = "SIMccfraft"
+spec = "corpus/examples/specifications/CCF/tla/consensus/SIMccfraft.tla"
+cfg = "SIMccfraft"
+
+[[case]]
+id = "Traceccfraft"
+spec = "corpus/examples/specifications/CCF/tla/consensus/Traceccfraft.tla"
+cfg = "Traceccfraft"
+
+[[case]]
+id = "MCMultiNode"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCMultiNode.tla"
+cfg = "MCMultiNode"
+
+[[case]]
+id = "MCMultiNodeCommitReachability"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCMultiNode.tla"
+cfg = "MCMultiNodeCommitReachability"
+
+[[case]]
+id = "MCMultiNodeInvalidReachability"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCMultiNode.tla"
+cfg = "MCMultiNodeInvalidReachability"
+
+[[case]]
+id = "MCMultiNodeReads"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCMultiNodeReads.tla"
+cfg = "MCMultiNodeReads"
+
+[[case]]
+id = "MCMultiNodeReadsAlt"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCMultiNodeReadsAlt.tla"
+cfg = "MCMultiNodeReadsAlt"
+
+[[case]]
+id = "MCMultiNodeReadsNotLinearizable"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCMultiNodeReads.tla"
+cfg = "MCMultiNodeReadsNotLinearizable"
+
+[[case]]
+id = "MCSingleNode"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCSingleNode.tla"
+cfg = "MCSingleNode"
+
+[[case]]
+id = "MCSingleNodeCommitReachability"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCSingleNode.tla"
+cfg = "MCSingleNodeCommitReachability"
+
+[[case]]
+id = "MCSingleNodeOrderedSerializable"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCSingleNode.tla"
+cfg = "MCSingleNodeOrderedSerializable"
+
+[[case]]
+id = "MCSingleNodeReads"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MCSingleNodeReads.tla"
+cfg = "MCSingleNodeReads"
+
+[[case]]
+id = "MultiNodeReads"
+spec = "corpus/examples/specifications/CCF/tla/consistency/MultiNodeReads.tla"
+cfg = "MultiNodeReads"
+
+[[case]]
+id = "TraceMultiNodeReads"
+spec = "corpus/examples/specifications/CCF/tla/consistency/TraceMultiNodeReads.tla"
+cfg = "TraceMultiNodeReads"
+
+[[case]]
+id = "CarTalkPuzzle-CarTalkPuzzle-toolbox-Model_1-MC"
+spec = "corpus/examples/specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "CarTalkPuzzle-CarTalkPuzzle-toolbox-Model_2-MC"
+spec = "corpus/examples/specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "Chameneos"
+spec = "corpus/examples/specifications/Chameneos/Chameneos.tla"
+cfg = "Chameneos"
+
+[[case]]
+id = "MCCheckpointCoordination"
+spec = "corpus/examples/specifications/CheckpointCoordination/MCCheckpointCoordination.tla"
+cfg = "MCCheckpointCoordination"
+
+[[case]]
+id = "MCCheckpointCoordinationFailure"
+spec = "corpus/examples/specifications/CheckpointCoordination/MCCheckpointCoordination.tla"
+cfg = "MCCheckpointCoordinationFailure"
+
+[[case]]
+id = "APCigaretteSmokers"
+spec = "corpus/examples/specifications/CigaretteSmokers/APCigaretteSmokers.tla"
+cfg = "APCigaretteSmokers"
+
+[[case]]
+id = "CigaretteSmokers"
+spec = "corpus/examples/specifications/CigaretteSmokers/CigaretteSmokers.tla"
+cfg = "CigaretteSmokers"
+
+[[case]]
+id = "APCoffeeCan"
+spec = "corpus/examples/specifications/CoffeeCan/APCoffeeCan.tla"
+cfg = "APCoffeeCan"
+
+[[case]]
+id = "CoffeeCan1000Beans"
+spec = "corpus/examples/specifications/CoffeeCan/CoffeeCan.tla"
+cfg = "CoffeeCan1000Beans"
+
+[[case]]
+id = "CoffeeCan100Beans"
+spec = "corpus/examples/specifications/CoffeeCan/CoffeeCan.tla"
+cfg = "CoffeeCan100Beans"
+
+[[case]]
+id = "CoffeeCan3000Beans"
+spec = "corpus/examples/specifications/CoffeeCan/CoffeeCan.tla"
+cfg = "CoffeeCan3000Beans"
+
+[[case]]
+id = "APDieHarder"
+spec = "corpus/examples/specifications/DieHard/APDieHarder.tla"
+cfg = "APDieHarder"
+
+[[case]]
+id = "DieHard"
+spec = "corpus/examples/specifications/DieHard/DieHard.tla"
+cfg = "DieHard"
+
+[[case]]
+id = "MCDieHarder"
+spec = "corpus/examples/specifications/DieHard/MCDieHarder.tla"
+cfg = "MCDieHarder"
+
+[[case]]
+id = "MCDieHardest"
+spec = "corpus/examples/specifications/DieHard/MCDieHardest.tla"
+cfg = "MCDieHardest"
+
+[[case]]
+id = "APDiningPhilosophersPCal"
+spec = "corpus/examples/specifications/DiningPhilosophers/APDiningPhilosophersPCal.tla"
+cfg = "APDiningPhilosophersPCal"
+
+[[case]]
+id = "DiningPhilosophers"
+spec = "corpus/examples/specifications/DiningPhilosophers/DiningPhilosophers.tla"
+cfg = "DiningPhilosophers"
+
+[[case]]
+id = "DiningPhilosophersPCal"
+spec = "corpus/examples/specifications/DiningPhilosophers/DiningPhilosophersPCal.tla"
+cfg = "DiningPhilosophersPCal"
+
+[[case]]
+id = "DiningPhilosophers_anim"
+spec = "corpus/examples/specifications/DiningPhilosophers/DiningPhilosophers_anim.tla"
+cfg = "DiningPhilosophers_anim"
+
+[[case]]
+id = "DiningPhilosophers_stats"
+spec = "corpus/examples/specifications/DiningPhilosophers/DiningPhilosophers_stats.tla"
+cfg = "DiningPhilosophers_stats"
+
+[[case]]
+id = "APDisruptor_MPMC"
+spec = "corpus/examples/specifications/Disruptor/APDisruptor_MPMC.tla"
+cfg = "APDisruptor_MPMC"
+
+[[case]]
+id = "APDisruptor_SPMC"
+spec = "corpus/examples/specifications/Disruptor/APDisruptor_SPMC.tla"
+cfg = "APDisruptor_SPMC"
+
+[[case]]
+id = "MCDisruptor_MPMC"
+spec = "corpus/examples/specifications/Disruptor/MCDisruptor_MPMC.tla"
+cfg = "MCDisruptor_MPMC"
+
+[[case]]
+id = "MCDisruptor_MPMC_liveliness"
+spec = "corpus/examples/specifications/Disruptor/MCDisruptor_MPMC.tla"
+cfg = "MCDisruptor_MPMC_liveliness"
+
+[[case]]
+id = "MCDisruptor_SPMC"
+spec = "corpus/examples/specifications/Disruptor/MCDisruptor_SPMC.tla"
+cfg = "MCDisruptor_SPMC"
+
+[[case]]
+id = "Einstein"
+spec = "corpus/examples/specifications/EinsteinRiddle/Einstein.tla"
+cfg = "Einstein"
+
+[[case]]
+id = "APCRDT"
+spec = "corpus/examples/specifications/FiniteMonotonic/APCRDT.tla"
+cfg = "APCRDT"
+
+[[case]]
+id = "APReplicatedLog"
+spec = "corpus/examples/specifications/FiniteMonotonic/APReplicatedLog.tla"
+cfg = "APReplicatedLog"
+
+[[case]]
+id = "MCCRDT"
+spec = "corpus/examples/specifications/FiniteMonotonic/MCCRDT.tla"
+cfg = "MCCRDT"
+
+[[case]]
+id = "MCDistributedReplicatedLog"
+spec = "corpus/examples/specifications/FiniteMonotonic/MCDistributedReplicatedLog.tla"
+cfg = "MCDistributedReplicatedLog"
+
+[[case]]
+id = "MCReplicatedLog"
+spec = "corpus/examples/specifications/FiniteMonotonic/MCReplicatedLog.tla"
+cfg = "MCReplicatedLog"
+
+[[case]]
+id = "APFlashWithMutex"
+spec = "corpus/examples/specifications/FlashProtocol/APFlashWithMutex.tla"
+cfg = "APFlashWithMutex"
+
+[[case]]
+id = "MCFlashWithMutex"
+spec = "corpus/examples/specifications/FlashProtocol/MCFlashWithMutex.tla"
+cfg = "MCFlashWithMutex"
+
+[[case]]
+id = "MCFlashWithMutexLive"
+spec = "corpus/examples/specifications/FlashProtocol/MCFlashWithMutexLive.tla"
+cfg = "MCFlashWithMutexLive"
+
+[[case]]
+id = "GameOfLife"
+spec = "corpus/examples/specifications/GameOfLife/GameOfLife.tla"
+cfg = "GameOfLife"
+
+[[case]]
+id = "GermanProtocol-APGermanCMPWithMutex"
+spec = "corpus/examples/specifications/GermanProtocol/APGermanCMPWithMutex.tla"
+cfg = "APGermanCMPWithMutex"
+
+[[case]]
+id = "GermanProtocol-APGermanControl"
+spec = "corpus/examples/specifications/GermanProtocol/APGermanControl.tla"
+cfg = "APGermanControl"
+
+[[case]]
+id = "GermanProtocol-APGermanData"
+spec = "corpus/examples/specifications/GermanProtocol/APGermanData.tla"
+cfg = "APGermanData"
+
+[[case]]
+id = "GermanProtocol-MCGermanCMPWithMutex"
+spec = "corpus/examples/specifications/GermanProtocol/MCGermanCMPWithMutex.tla"
+cfg = "MCGermanCMPWithMutex"
+
+[[case]]
+id = "GermanProtocol-MCGermanControl"
+spec = "corpus/examples/specifications/GermanProtocol/MCGermanControl.tla"
+cfg = "MCGermanControl"
+
+[[case]]
+id = "GermanProtocol-MCGermanData"
+spec = "corpus/examples/specifications/GermanProtocol/MCGermanData.tla"
+cfg = "MCGermanData"
+
+[[case]]
+id = "Huang"
+spec = "corpus/examples/specifications/Huang/Huang.tla"
+cfg = "Huang"
+
+[[case]]
+id = "KeyValueStore-MCKVSSafetyLarge"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVS.tla"
+cfg = "MCKVSSafetyLarge"
+
+[[case]]
+id = "KeyValueStore-MCKVSSafetyMedium"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVS.tla"
+cfg = "MCKVSSafetyMedium"
+
+[[case]]
+id = "KeyValueStore-MCKVSSafetySmall"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVS.tla"
+cfg = "MCKVSSafetySmall"
+
+[[case]]
+id = "MCKVsnap"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVsnap.tla"
+cfg = "MCKVsnap"
+
+[[case]]
+id = "SimKnuthYao"
+spec = "corpus/examples/specifications/KnuthYao/SimKnuthYao.tla"
+cfg = "SimKnuthYao"
+
+[[case]]
+id = "MCFindHighest"
+spec = "corpus/examples/specifications/LearnProofs/MCFindHighest.tla"
+cfg = "MCFindHighest"
+
+[[case]]
+id = "MCLeastCircularSubstringMedium"
+spec = "corpus/examples/specifications/LeastCircularSubstring/MCLeastCircularSubstring.tla"
+cfg = "MCLeastCircularSubstringMedium"
+
+[[case]]
+id = "MCQuicksort"
+spec = "corpus/examples/specifications/LoopInvariance/MCQuicksort.tla"
+cfg = "MCQuicksort"
+
+[[case]]
+id = "MCMajority"
+spec = "corpus/examples/specifications/Majority/MCMajority.tla"
+cfg = "MCMajority"
+
+[[case]]
+id = "APParReach"
+spec = "corpus/examples/specifications/MisraReachability/APParReach.tla"
+cfg = "APParReach"
+
+[[case]]
+id = "MCParReach"
+spec = "corpus/examples/specifications/MisraReachability/MCParReach.tla"
+cfg = "MCParReach"
+
+[[case]]
+id = "MCReachabilityTestAllGraphs"
+spec = "corpus/examples/specifications/MisraReachability/MCReachabilityTest.tla"
+cfg = "MCReachabilityTestAllGraphs"
+
+[[case]]
+id = "MCReachabilityTestRandomGraphs"
+spec = "corpus/examples/specifications/MisraReachability/MCReachabilityTest.tla"
+cfg = "MCReachabilityTestRandomGraphs"
+
+[[case]]
+id = "MCReachable"
+spec = "corpus/examples/specifications/MisraReachability/MCReachable.tla"
+cfg = "MCReachable"
+
+[[case]]
+id = "APMissionariesAndCannibals"
+spec = "corpus/examples/specifications/MissionariesAndCannibals/APMissionariesAndCannibals.tla"
+cfg = "APMissionariesAndCannibals"
+
+[[case]]
+id = "MissionariesAndCannibals"
+spec = "corpus/examples/specifications/MissionariesAndCannibals/MissionariesAndCannibals.tla"
+cfg = "MissionariesAndCannibals"
+
+[[case]]
+id = "APCat"
+spec = "corpus/examples/specifications/Moving_Cat_Puzzle/APCat.tla"
+cfg = "APCat"
+
+[[case]]
+id = "CatEvenBoxes"
+spec = "corpus/examples/specifications/Moving_Cat_Puzzle/Cat.tla"
+cfg = "CatEvenBoxes"
+
+[[case]]
+id = "CatOddBoxes"
+spec = "corpus/examples/specifications/Moving_Cat_Puzzle/Cat.tla"
+cfg = "CatOddBoxes"
+
+[[case]]
+id = "ElevatorLivenessLarge"
+spec = "corpus/examples/specifications/MultiCarElevator/Elevator.tla"
+cfg = "ElevatorLivenessLarge"
+
+[[case]]
+id = "ElevatorLivenessMedium"
+spec = "corpus/examples/specifications/MultiCarElevator/Elevator.tla"
+cfg = "ElevatorLivenessMedium"
+
+[[case]]
+id = "ElevatorSafetyLarge"
+spec = "corpus/examples/specifications/MultiCarElevator/Elevator.tla"
+cfg = "ElevatorSafetyLarge"
+
+[[case]]
+id = "ElevatorSafetyMedium"
+spec = "corpus/examples/specifications/MultiCarElevator/Elevator.tla"
+cfg = "ElevatorSafetyMedium"
+
+[[case]]
+id = "ElevatorSafetySmall"
+spec = "corpus/examples/specifications/MultiCarElevator/Elevator.tla"
+cfg = "ElevatorSafetySmall"
+
+[[case]]
+id = "MultiPaxos_MC"
+spec = "corpus/examples/specifications/MultiPaxos-SMR/MultiPaxos_MC.tla"
+cfg = "MultiPaxos_MC"
+
+[[case]]
+id = "MultiPaxos_MC_small"
+spec = "corpus/examples/specifications/MultiPaxos-SMR/MultiPaxos_MC.tla"
+cfg = "MultiPaxos_MC_small"
+
+[[case]]
+id = "N-Queens-Queens-toolbox-FourQueens-MC"
+spec = "corpus/examples/specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "N-Queens-QueensPluscal-toolbox-FourQueens-MC"
+spec = "corpus/examples/specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "Paxos-MCConsensus"
+spec = "corpus/examples/specifications/Paxos/MCConsensus.tla"
+cfg = "MCConsensus"
+
+[[case]]
+id = "Paxos-MCPaxos"
+spec = "corpus/examples/specifications/Paxos/MCPaxos.tla"
+cfg = "MCPaxos"
+
+[[case]]
+id = "Paxos-MCVoting"
+spec = "corpus/examples/specifications/Paxos/MCVoting.tla"
+cfg = "MCVoting"
+
+[[case]]
+id = "PaxosHowToWinATuringAward-MCConsensus"
+spec = "corpus/examples/specifications/PaxosHowToWinATuringAward/MCConsensus.tla"
+cfg = "MCConsensus"
+
+[[case]]
+id = "MCPaxosSmall"
+spec = "corpus/examples/specifications/PaxosHowToWinATuringAward/MCPaxos.tla"
+cfg = "MCPaxosSmall"
+
+[[case]]
+id = "MCPaxosTiny"
+spec = "corpus/examples/specifications/PaxosHowToWinATuringAward/MCPaxos.tla"
+cfg = "MCPaxosTiny"
+
+[[case]]
+id = "PaxosHowToWinATuringAward-MCVoting"
+spec = "corpus/examples/specifications/PaxosHowToWinATuringAward/MCVoting.tla"
+cfg = "MCVoting"
+
+[[case]]
+id = "Prisoners"
+spec = "corpus/examples/specifications/Prisoners/Prisoners.tla"
+cfg = "Prisoners"
+
+[[case]]
+id = "Prisoner"
+spec = "corpus/examples/specifications/Prisoners_Single_Switch/Prisoner.tla"
+cfg = "Prisoner"
+
+[[case]]
+id = "PrisonerLightUnknown"
+spec = "corpus/examples/specifications/Prisoners_Single_Switch/Prisoner.tla"
+cfg = "PrisonerLightUnknown"
+
+[[case]]
+id = "PrisonerSolo"
+spec = "corpus/examples/specifications/Prisoners_Single_Switch/Prisoner.tla"
+cfg = "PrisonerSolo"
+
+[[case]]
+id = "PrisonerSoloLightUnknown"
+spec = "corpus/examples/specifications/Prisoners_Single_Switch/Prisoner.tla"
+cfg = "PrisonerSoloLightUnknown"
+
+[[case]]
+id = "APReadersWriters"
+spec = "corpus/examples/specifications/ReadersWriters/APReadersWriters.tla"
+cfg = "APReadersWriters"
+
+[[case]]
+id = "ReadersWriters-MC"
+spec = "corpus/examples/specifications/ReadersWriters/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "SimplifiedFastPaxos-FastPaxos"
+spec = "corpus/examples/specifications/SimplifiedFastPaxos/FastPaxos.tla"
+cfg = "FastPaxos"
+
+[[case]]
+id = "SimplifiedFastPaxos-Paxos"
+spec = "corpus/examples/specifications/SimplifiedFastPaxos/Paxos.tla"
+cfg = "Paxos"
+
+[[case]]
+id = "SingleLaneBridge-MC"
+spec = "corpus/examples/specifications/SingleLaneBridge/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "SlidingPuzzles_anim"
+spec = "corpus/examples/specifications/SlidingPuzzles/SlidingPuzzles_anim.tla"
+cfg = "SlidingPuzzles_anim"
+
+[[case]]
+id = "SlushLarge"
+spec = "corpus/examples/specifications/SlushProtocol/Slush.tla"
+cfg = "SlushLarge"
+
+[[case]]
+id = "SlushMedium"
+spec = "corpus/examples/specifications/SlushProtocol/Slush.tla"
+cfg = "SlushMedium"
+
+[[case]]
+id = "SlushSmall"
+spec = "corpus/examples/specifications/SlushProtocol/Slush.tla"
+cfg = "SlushSmall"
+
+[[case]]
+id = "APSpanTree"
+spec = "corpus/examples/specifications/SpanningTree/APSpanTree.tla"
+cfg = "APSpanTree"
+
+[[case]]
+id = "SpanTree"
+spec = "corpus/examples/specifications/SpanningTree/SpanTree.tla"
+cfg = "SpanTree"
+
+[[case]]
+id = "SpanTreeRandom"
+spec = "corpus/examples/specifications/SpanningTree/SpanTreeRandom.tla"
+cfg = "SpanTreeRandom"
+
+[[case]]
+id = "SpanTreeTest4Nodes"
+spec = "corpus/examples/specifications/SpanningTree/SpanTreeTest.tla"
+cfg = "SpanTreeTest4Nodes"
+
+[[case]]
+id = "SpanTreeTest5Nodes"
+spec = "corpus/examples/specifications/SpanningTree/SpanTreeTest.tla"
+cfg = "SpanTreeTest5Nodes"
+
+[[case]]
+id = "abstract"
+spec = "corpus/examples/specifications/SpecificationRefinement/abstract.tla"
+cfg = "abstract"
+
+[[case]]
+id = "bad"
+spec = "corpus/examples/specifications/SpecificationRefinement/bad.tla"
+cfg = "bad"
+
+[[case]]
+id = "good"
+spec = "corpus/examples/specifications/SpecificationRefinement/good.tla"
+cfg = "good"
+
+[[case]]
+id = "MCInnerSequential"
+spec = "corpus/examples/specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.tla"
+cfg = "MCInnerSequential"
+
+[[case]]
+id = "MCInnerSerial"
+spec = "corpus/examples/specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.tla"
+cfg = "MCInnerSerial"
+
+[[case]]
+id = "APAsynchInterface"
+spec = "corpus/examples/specifications/SpecifyingSystems/AsynchronousInterface/APAsynchInterface.tla"
+cfg = "APAsynchInterface"
+
+[[case]]
+id = "SpecifyingSystems-AsynchronousInterface-APChannel"
+spec = "corpus/examples/specifications/SpecifyingSystems/AsynchronousInterface/APChannel.tla"
+cfg = "APChannel"
+
+[[case]]
+id = "AsynchInterface"
+spec = "corpus/examples/specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla"
+cfg = "AsynchInterface"
+
+[[case]]
+id = "Channel"
+spec = "corpus/examples/specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla"
+cfg = "Channel"
+
+[[case]]
+id = "PrintValues"
+spec = "corpus/examples/specifications/SpecifyingSystems/AsynchronousInterface/PrintValues.tla"
+cfg = "PrintValues"
+
+[[case]]
+id = "MCInternalMemory"
+spec = "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.tla"
+cfg = "MCInternalMemory"
+
+[[case]]
+id = "MCWriteThroughCache"
+spec = "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.tla"
+cfg = "MCWriteThroughCache"
+
+[[case]]
+id = "SpecifyingSystems-Composing-APChannel"
+spec = "corpus/examples/specifications/SpecifyingSystems/Composing/APChannel.tla"
+cfg = "APChannel"
+
+[[case]]
+id = "SpecifyingSystems-Composing-APHourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/Composing/APHourClock.tla"
+cfg = "APHourClock"
+
+[[case]]
+id = "SpecifyingSystems-FIFO-APChannel"
+spec = "corpus/examples/specifications/SpecifyingSystems/FIFO/APChannel.tla"
+cfg = "APChannel"
+
+[[case]]
+id = "APInnerFIFO"
+spec = "corpus/examples/specifications/SpecifyingSystems/FIFO/APInnerFIFO.tla"
+cfg = "APInnerFIFO"
+
+[[case]]
+id = "APInnerFIFOInstanced"
+spec = "corpus/examples/specifications/SpecifyingSystems/FIFO/APInnerFIFOInstanced.tla"
+cfg = "APInnerFIFOInstanced"
+
+[[case]]
+id = "APMCInnerFIFO"
+spec = "corpus/examples/specifications/SpecifyingSystems/FIFO/APMCInnerFIFO.tla"
+cfg = "APMCInnerFIFO"
+
+[[case]]
+id = "MCInnerFIFO"
+spec = "corpus/examples/specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla"
+cfg = "MCInnerFIFO"
+
+[[case]]
+id = "SpecifyingSystems-HourClock-APHourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/HourClock/APHourClock.tla"
+cfg = "APHourClock"
+
+[[case]]
+id = "APHourClock2"
+spec = "corpus/examples/specifications/SpecifyingSystems/HourClock/APHourClock2.tla"
+cfg = "APHourClock2"
+
+[[case]]
+id = "HourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/HourClock/HourClock.tla"
+cfg = "HourClock"
+
+[[case]]
+id = "HourClock2"
+spec = "corpus/examples/specifications/SpecifyingSystems/HourClock/HourClock2.tla"
+cfg = "HourClock2"
+
+[[case]]
+id = "SpecifyingSystems-Liveness-APHourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/Liveness/APHourClock.tla"
+cfg = "APHourClock"
+
+[[case]]
+id = "APLiveHourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/Liveness/APLiveHourClock.tla"
+cfg = "APLiveHourClock"
+
+[[case]]
+id = "LiveHourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/Liveness/LiveHourClock.tla"
+cfg = "LiveHourClock"
+
+[[case]]
+id = "MCLiveInternalMemory"
+spec = "corpus/examples/specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.tla"
+cfg = "MCLiveInternalMemory"
+
+[[case]]
+id = "MCLiveWriteThroughCache"
+spec = "corpus/examples/specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.tla"
+cfg = "MCLiveWriteThroughCache"
+
+[[case]]
+id = "MCRealTimeHourClock"
+spec = "corpus/examples/specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla"
+cfg = "MCRealTimeHourClock"
+
+[[case]]
+id = "SimpleMath"
+spec = "corpus/examples/specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla"
+cfg = "SimpleMath"
+
+[[case]]
+id = "ABCorrectness"
+spec = "corpus/examples/specifications/SpecifyingSystems/TLC/ABCorrectness.tla"
+cfg = "ABCorrectness"
+
+[[case]]
+id = "MCAlternatingBit"
+spec = "corpus/examples/specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla"
+cfg = "MCAlternatingBit"
+
+[[case]]
+id = "StaleShrink"
+spec = "corpus/examples/specifications/StaleViewShrink/StaleShrink.tla"
+cfg = "StaleShrink"
+
+[[case]]
+id = "StaleShrinkV3Cascade"
+spec = "corpus/examples/specifications/StaleViewShrink/StaleShrink.tla"
+cfg = "StaleShrinkV3Cascade"
+
+[[case]]
+id = "StaleShrinkV6TooShort"
+spec = "corpus/examples/specifications/StaleViewShrink/StaleShrink.tla"
+cfg = "StaleShrinkV6TooShort"
+
+[[case]]
+id = "StaleShrinkV6Wait2x"
+spec = "corpus/examples/specifications/StaleViewShrink/StaleShrink.tla"
+cfg = "StaleShrinkV6Wait2x"
+
+[[case]]
+id = "Stones"
+spec = "corpus/examples/specifications/Stones/Stones.tla"
+cfg = "Stones"
+
+[[case]]
+id = "TestGraphs"
+spec = "corpus/examples/specifications/TLC/TestGraphs.tla"
+cfg = "TestGraphs"
+
+[[case]]
+id = "TestMCReachability"
+spec = "corpus/examples/specifications/TLC/TestMCReachability.tla"
+cfg = "TestMCReachability"
+
+[[case]]
+id = "Simple"
+spec = "corpus/examples/specifications/TeachingConcurrency/Simple.tla"
+cfg = "Simple"
+
+[[case]]
+id = "SimpleRegular"
+spec = "corpus/examples/specifications/TeachingConcurrency/SimpleRegular.tla"
+cfg = "SimpleRegular"
+
+[[case]]
+id = "TransitiveClosure"
+spec = "corpus/examples/specifications/TransitiveClosure/TransitiveClosure.tla"
+cfg = "TransitiveClosure"
+
+[[case]]
+id = "MCTwoPhase"
+spec = "corpus/examples/specifications/TwoPhase/MCTwoPhase.tla"
+cfg = "MCTwoPhase"
+
+[[case]]
+id = "MCYoYoNoPruning"
+spec = "corpus/examples/specifications/YoYo/MCYoYoNoPruning.tla"
+cfg = "MCYoYoNoPruning"
+
+[[case]]
+id = "MCYoYoPruning"
+spec = "corpus/examples/specifications/YoYo/MCYoYoPruning.tla"
+cfg = "MCYoYoPruning"
+
+[[case]]
+id = "aba_asyn_byz"
+spec = "corpus/examples/specifications/aba-asyn-byz/aba_asyn_byz.tla"
+cfg = "aba_asyn_byz"
+
+[[case]]
+id = "ACP_NB_TLC"
+spec = "corpus/examples/specifications/acp/ACP_NB_TLC.tla"
+cfg = "ACP_NB_TLC"
+
+[[case]]
+id = "ACP_NB_WRONG_TLC"
+spec = "corpus/examples/specifications/acp/ACP_NB_WRONG_TLC.tla"
+cfg = "ACP_NB_WRONG_TLC"
+
+[[case]]
+id = "ACP_SB_TLC"
+spec = "corpus/examples/specifications/acp/ACP_SB_TLC.tla"
+cfg = "ACP_SB_TLC"
+
+[[case]]
+id = "APACP_SB"
+spec = "corpus/examples/specifications/acp/APACP_SB.tla"
+cfg = "APACP_SB"
+
+[[case]]
+id = "AllocatorImplementation"
+spec = "corpus/examples/specifications/allocator/AllocatorImplementation.tla"
+cfg = "AllocatorImplementation"
+
+[[case]]
+id = "AllocatorRefinement"
+spec = "corpus/examples/specifications/allocator/AllocatorRefinement.tla"
+cfg = "AllocatorRefinement"
+
+[[case]]
+id = "SchedulingAllocator"
+spec = "corpus/examples/specifications/allocator/SchedulingAllocator.tla"
+cfg = "SchedulingAllocator"
+
+[[case]]
+id = "SimpleAllocator"
+spec = "corpus/examples/specifications/allocator/SimpleAllocator.tla"
+cfg = "SimpleAllocator"
+
+[[case]]
+id = "AnomaliesCosmosDB"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/AnomaliesCosmosDB.tla"
+cfg = "AnomaliesCosmosDB"
+
+[[case]]
+id = "BoundedStalenessRefinesSessionConsistency"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/BoundedStalenessRefinesSessionConsistency.tla"
+cfg = "BoundedStalenessRefinesSessionConsistency"
+
+[[case]]
+id = "ConsistentPrefixRefinesEventualConsistency"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/ConsistentPrefixRefinesEventualConsistency.tla"
+cfg = "ConsistentPrefixRefinesEventualConsistency"
+
+[[case]]
+id = "MCCosmosDBProps"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/MCCosmosDBProps.tla"
+cfg = "MCCosmosDBProps"
+
+[[case]]
+id = "MCCosmosDBWithAllReads"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/MCCosmosDBWithAllReads.tla"
+cfg = "MCCosmosDBWithAllReads"
+
+[[case]]
+id = "RefineGeneralModel"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/RefineGeneralModel.tla"
+cfg = "RefineGeneralModel"
+
+[[case]]
+id = "SessionConsistencyRefinesConsistentPrefix"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/SessionConsistencyRefinesConsistentPrefix.tla"
+cfg = "SessionConsistencyRefinesConsistentPrefix"
+
+[[case]]
+id = "SimCosmosDBProps"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/SimCosmosDBProps.tla"
+cfg = "SimCosmosDBProps"
+
+[[case]]
+id = "StrongConsistencyRefinesBoundedStaleness"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/StrongConsistencyRefinesBoundedStaleness.tla"
+cfg = "StrongConsistencyRefinesBoundedStaleness"
+
+[[case]]
+id = "show521677"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/show521677.tla"
+cfg = "show521677"
+
+[[case]]
+id = "show521677PCal"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/show521677PCal.tla"
+cfg = "show521677PCal"
+
+[[case]]
+id = "show521677simple"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/show521677simple.tla"
+cfg = "show521677simple"
+
+[[case]]
+id = "show521677simplePCal"
+spec = "corpus/examples/specifications/azure-cosmos-tla/simple-model/show521677simplePCal.tla"
+cfg = "show521677simplePCal"
+
+[[case]]
+id = "APBarrier"
+spec = "corpus/examples/specifications/barriers/APBarrier.tla"
+cfg = "APBarrier"
+
+[[case]]
+id = "Barrier"
+spec = "corpus/examples/specifications/barriers/Barrier.tla"
+cfg = "Barrier"
+
+[[case]]
+id = "Barriers"
+spec = "corpus/examples/specifications/barriers/Barriers.tla"
+cfg = "Barriers"
+
+[[case]]
+id = "bcastByz"
+spec = "corpus/examples/specifications/bcastByz/bcastByz.tla"
+cfg = "bcastByz"
+
+[[case]]
+id = "bcastByzNoBcast"
+spec = "corpus/examples/specifications/bcastByz/bcastByz.tla"
+cfg = "bcastByzNoBcast"
+
+[[case]]
+id = "APbcastFolklore"
+spec = "corpus/examples/specifications/bcastFolklore/APbcastFolklore.tla"
+cfg = "APbcastFolklore"
+
+[[case]]
+id = "bcastFolklore"
+spec = "corpus/examples/specifications/bcastFolklore/bcastFolklore.tla"
+cfg = "bcastFolklore"
+
+[[case]]
+id = "APbosco"
+spec = "corpus/examples/specifications/bosco/APbosco.tla"
+cfg = "APbosco"
+
+[[case]]
+id = "bosco"
+spec = "corpus/examples/specifications/bosco/bosco.tla"
+cfg = "bosco"
+
+[[case]]
+id = "BufferedRandomAccessFile"
+spec = "corpus/examples/specifications/braf/BufferedRandomAccessFile.tla"
+cfg = "BufferedRandomAccessFile"
+
+[[case]]
+id = "MCbtree"
+spec = "corpus/examples/specifications/btree/MCbtree.tla"
+cfg = "MCbtree"
+
+[[case]]
+id = "kvstore"
+spec = "corpus/examples/specifications/btree/kvstore.tla"
+cfg = "kvstore"
+
+[[case]]
+id = "VoucherCancel"
+spec = "corpus/examples/specifications/byihive/VoucherCancel.tla"
+cfg = "VoucherCancel"
+
+[[case]]
+id = "VoucherIssue"
+spec = "corpus/examples/specifications/byihive/VoucherIssue.tla"
+cfg = "VoucherIssue"
+
+[[case]]
+id = "VoucherLifeCycle"
+spec = "corpus/examples/specifications/byihive/VoucherLifeCycle.tla"
+cfg = "VoucherLifeCycle"
+
+[[case]]
+id = "VoucherRedeem"
+spec = "corpus/examples/specifications/byihive/VoucherRedeem.tla"
+cfg = "VoucherRedeem"
+
+[[case]]
+id = "VoucherTransfer"
+spec = "corpus/examples/specifications/byihive/VoucherTransfer.tla"
+cfg = "VoucherTransfer"
+
+[[case]]
+id = "BPConProof"
+spec = "corpus/examples/specifications/byzpaxos/BPConProof.tla"
+cfg = "BPConProof"
+
+[[case]]
+id = "Consensus"
+spec = "corpus/examples/specifications/byzpaxos/Consensus.tla"
+cfg = "Consensus"
+
+[[case]]
+id = "PConProof"
+spec = "corpus/examples/specifications/byzpaxos/PConProof.tla"
+cfg = "PConProof"
+
+[[case]]
+id = "VoteProof"
+spec = "corpus/examples/specifications/byzpaxos/VoteProof.tla"
+cfg = "VoteProof"
+
+[[case]]
+id = "APc1cs"
+spec = "corpus/examples/specifications/c1cs/APc1cs.tla"
+cfg = "APc1cs"
+
+[[case]]
+id = "c1cs"
+spec = "corpus/examples/specifications/c1cs/c1cs.tla"
+cfg = "c1cs"
+
+[[case]]
+id = "cf1s_folklore"
+spec = "corpus/examples/specifications/cf1s-folklore/cf1s_folklore.tla"
+cfg = "cf1s_folklore"
+
+[[case]]
+id = "APChangRoberts"
+spec = "corpus/examples/specifications/chang_roberts/APChangRoberts.tla"
+cfg = "APChangRoberts"
+
+[[case]]
+id = "MCChangRoberts"
+spec = "corpus/examples/specifications/chang_roberts/MCChangRoberts.tla"
+cfg = "MCChangRoberts"
+
+[[case]]
+id = "BlockDagTest"
+spec = "corpus/examples/specifications/dag-consensus/BlockDagTest.tla"
+cfg = "BlockDagTest"
+
+[[case]]
+id = "EnvironmentController"
+spec = "corpus/examples/specifications/detector_chan96/EnvironmentController.tla"
+cfg = "EnvironmentController"
+
+[[case]]
+id = "dijkstra-mutex-DijkstraMutex-toolbox-LSpec-model-MC"
+spec = "corpus/examples/specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "dijkstra-mutex-DijkstraMutex-toolbox-Safety-4-processors-MC"
+spec = "corpus/examples/specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "APTokenRing"
+spec = "corpus/examples/specifications/ewd426/APTokenRing.tla"
+cfg = "APTokenRing"
+
+[[case]]
+id = "SimTokenRing"
+spec = "corpus/examples/specifications/ewd426/SimTokenRing.tla"
+cfg = "SimTokenRing"
+
+[[case]]
+id = "TokenRing"
+spec = "corpus/examples/specifications/ewd426/TokenRing.tla"
+cfg = "TokenRing"
+
+[[case]]
+id = "EWD687a_anim"
+spec = "corpus/examples/specifications/ewd687a/EWD687a_anim.tla"
+cfg = "EWD687a_anim"
+
+[[case]]
+id = "MCEWD687a"
+spec = "corpus/examples/specifications/ewd687a/MCEWD687a.tla"
+cfg = "MCEWD687a"
+
+[[case]]
+id = "APEWD840"
+spec = "corpus/examples/specifications/ewd840/APEWD840.tla"
+cfg = "APEWD840"
+
+[[case]]
+id = "APSyncTerminationDetection"
+spec = "corpus/examples/specifications/ewd840/APSyncTerminationDetection.tla"
+cfg = "APSyncTerminationDetection"
+
+[[case]]
+id = "EWD840"
+spec = "corpus/examples/specifications/ewd840/EWD840.tla"
+cfg = "EWD840"
+
+[[case]]
+id = "EWD840_anim"
+spec = "corpus/examples/specifications/ewd840/EWD840_anim.tla"
+cfg = "EWD840_anim"
+
+[[case]]
+id = "EWD840_json"
+spec = "corpus/examples/specifications/ewd840/EWD840_json.tla"
+cfg = "EWD840_json"
+
+[[case]]
+id = "SyncTerminationDetection"
+spec = "corpus/examples/specifications/ewd840/SyncTerminationDetection.tla"
+cfg = "SyncTerminationDetection"
+
+[[case]]
+id = "AsyncTerminationDetection"
+spec = "corpus/examples/specifications/ewd998/AsyncTerminationDetection.tla"
+cfg = "AsyncTerminationDetection"
+
+[[case]]
+id = "EWD998"
+spec = "corpus/examples/specifications/ewd998/EWD998.tla"
+cfg = "EWD998"
+
+[[case]]
+id = "EWD998Chan"
+spec = "corpus/examples/specifications/ewd998/EWD998Chan.tla"
+cfg = "EWD998Chan"
+
+[[case]]
+id = "EWD998ChanID"
+spec = "corpus/examples/specifications/ewd998/EWD998ChanID.tla"
+cfg = "EWD998ChanID"
+
+[[case]]
+id = "EWD998ChanID_export"
+spec = "corpus/examples/specifications/ewd998/EWD998ChanID_export.tla"
+cfg = "EWD998ChanID_export"
+
+[[case]]
+id = "EWD998ChanID_shiviz"
+spec = "corpus/examples/specifications/ewd998/EWD998ChanID_shiviz.tla"
+cfg = "EWD998ChanID_shiviz"
+
+[[case]]
+id = "EWD998ChanTrace"
+spec = "corpus/examples/specifications/ewd998/EWD998ChanTrace.tla"
+cfg = "EWD998ChanTrace"
+
+[[case]]
+id = "EWD998PCal"
+spec = "corpus/examples/specifications/ewd998/EWD998PCal.tla"
+cfg = "EWD998PCal"
+
+[[case]]
+id = "EWD998Small"
+spec = "corpus/examples/specifications/ewd998/EWD998.tla"
+cfg = "EWD998Small"
+
+[[case]]
+id = "SmokeEWD998"
+spec = "corpus/examples/specifications/ewd998/SmokeEWD998.tla"
+cfg = "SmokeEWD998"
+
+[[case]]
+id = "SmokeEWD998_SC"
+spec = "corpus/examples/specifications/ewd998/SmokeEWD998_SC.tla"
+cfg = "SmokeEWD998_SC"
+
+[[case]]
+id = "APclean"
+spec = "corpus/examples/specifications/glowingRaccoon/APclean.tla"
+cfg = "APclean"
+
+[[case]]
+id = "APstages"
+spec = "corpus/examples/specifications/glowingRaccoon/APstages.tla"
+cfg = "APstages"
+
+[[case]]
+id = "clean"
+spec = "corpus/examples/specifications/glowingRaccoon/clean.tla"
+cfg = "clean"
+
+[[case]]
+id = "product"
+spec = "corpus/examples/specifications/glowingRaccoon/product.tla"
+cfg = "product"
+
+[[case]]
+id = "stages"
+spec = "corpus/examples/specifications/glowingRaccoon/stages.tla"
+cfg = "stages"
+
+[[case]]
+id = "APLamportMutex"
+spec = "corpus/examples/specifications/lamport_mutex/APLamportMutex.tla"
+cfg = "APLamportMutex"
+
+[[case]]
+id = "lamport_mutex-MCLamportMutex"
+spec = "corpus/examples/specifications/lamport_mutex/MCLamportMutex.tla"
+cfg = "MCLamportMutex"
+
+[[case]]
+id = "Lock"
+spec = "corpus/examples/specifications/locks_auxiliary_vars/Lock.tla"
+cfg = "Lock"
+
+[[case]]
+id = "LockHS"
+spec = "corpus/examples/specifications/locks_auxiliary_vars/LockHS.tla"
+cfg = "LockHS"
+
+[[case]]
+id = "Peterson"
+spec = "corpus/examples/specifications/locks_auxiliary_vars/Peterson.tla"
+cfg = "Peterson"
+
+[[case]]
+id = "Microwave"
+spec = "corpus/examples/specifications/microwave/Microwave.tla"
+cfg = "Microwave"
+
+[[case]]
+id = "MicrowaveChecked"
+spec = "corpus/examples/specifications/microwave/Microwave.tla"
+cfg = "MicrowaveChecked"
+
+[[case]]
+id = "MicrowaveChecked2"
+spec = "corpus/examples/specifications/microwave/Microwave.tla"
+cfg = "MicrowaveChecked2"
+
+[[case]]
+id = "MicrowaveLive"
+spec = "corpus/examples/specifications/microwave/Microwave.tla"
+cfg = "MicrowaveLive"
+
+[[case]]
+id = "MicrowaveSafe"
+spec = "corpus/examples/specifications/microwave/Microwave.tla"
+cfg = "MicrowaveSafe"
+
+[[case]]
+id = "MicrowaveStuttering"
+spec = "corpus/examples/specifications/microwave/Microwave.tla"
+cfg = "MicrowaveStuttering"
+
+[[case]]
+id = "nbacc_ray97"
+spec = "corpus/examples/specifications/nbacc_ray97/nbacc_ray97.tla"
+cfg = "nbacc_ray97"
+
+[[case]]
+id = "APnbacg_guer01"
+spec = "corpus/examples/specifications/nbacg_guer01/APnbacg_guer01.tla"
+cfg = "APnbacg_guer01"
+
+[[case]]
+id = "nbacg_guer01"
+spec = "corpus/examples/specifications/nbacg_guer01/nbacg_guer01.tla"
+cfg = "nbacg_guer01"
+
+[[case]]
+id = "APspanning"
+spec = "corpus/examples/specifications/spanning/APspanning.tla"
+cfg = "APspanning"
+
+[[case]]
+id = "MC_spanning"
+spec = "corpus/examples/specifications/spanning/MC_spanning.tla"
+cfg = "MC_spanning"
+
+[[case]]
+id = "MC_sums_even"
+spec = "corpus/examples/specifications/sums_even/MC_sums_even.tla"
+cfg = "MC_sums_even"
+
+[[case]]
+id = "APtcp"
+spec = "corpus/examples/specifications/tcp/APtcp.tla"
+cfg = "APtcp"
+
+[[case]]
+id = "IndInv_apa"
+spec = "corpus/examples/specifications/tcp/IndInv_apa.tla"
+cfg = "IndInv_apa"
+
+[[case]]
+id = "IndInv_apa_init"
+spec = "corpus/examples/specifications/tcp/IndInv_apa.tla"
+cfg = "IndInv_apa_init"
+
+[[case]]
+id = "MCtcp"
+spec = "corpus/examples/specifications/tcp/MCtcp.tla"
+cfg = "MCtcp"
+
+[[case]]
+id = "tower_of_hanoi-Hanoi-toolbox-Model_1-MC"
+spec = "corpus/examples/specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.tla"
+cfg = "MC"
+
+[[case]]
+id = "Hanoi_anim"
+spec = "corpus/examples/specifications/tower_of_hanoi/Hanoi_anim.tla"
+cfg = "Hanoi_anim"
+
+[[case]]
+id = "2PCwithBTM"
+spec = "corpus/examples/specifications/transaction_commit/2PCwithBTM.tla"
+cfg = "2PCwithBTM"
+
+[[case]]
+id = "APTCommit"
+spec = "corpus/examples/specifications/transaction_commit/APTCommit.tla"
+cfg = "APTCommit"
+
+[[case]]
+id = "transaction_commit-PaxosCommit"
+spec = "corpus/examples/specifications/transaction_commit/PaxosCommit.tla"
+cfg = "PaxosCommit"
+
+[[case]]
+id = "TCommit"
+spec = "corpus/examples/specifications/transaction_commit/TCommit.tla"
+cfg = "TCommit"
+
+[[case]]
+id = "TwoPhase"
+spec = "corpus/examples/specifications/transaction_commit/TwoPhase.tla"
+cfg = "TwoPhase"
+
+[[case]]
+id = "DeepFailure"
+spec = "specs/bench/DeepFailure.tla"
+cfg = "DeepFailure"
+
+[[case]]
+id = "bench-Grid"
+spec = "specs/bench/Grid.tla"
+cfg = "Grid"
+
+[[case]]
+id = "GridView"
+spec = "specs/bench/GridView.tla"
+cfg = "GridView"
+
+[[case]]
+id = "Phases"
+spec = "specs/bench/Phases.tla"
+cfg = "Phases"
+
+[[case]]
+id = "Rounds"
+spec = "specs/bench/Rounds.tla"
+cfg = "Rounds"
+
+[[case]]
+id = "TinyLevels"
+spec = "specs/bench/TinyLevels.tla"
+cfg = "TinyLevels"
+
+[[case]]
+id = "WideRow"
+spec = "specs/bench/WideRow.tla"
+cfg = "WideRow"
+
+[[case]]
+id = "Depth16384"
+spec = "specs/continuous/scaling/Depth.tla"
+cfg = "Depth16384"
+
+[[case]]
+id = "Depth4096"
+spec = "specs/continuous/scaling/Depth.tla"
+cfg = "Depth4096"
+
+[[case]]
+id = "Depth65536"
+spec = "specs/continuous/scaling/Depth.tla"
+cfg = "Depth65536"
+
+[[case]]
+id = "Invariants1"
+spec = "specs/continuous/scaling/Invariants.tla"
+cfg = "Invariants1"
+
+[[case]]
+id = "Invariants16"
+spec = "specs/continuous/scaling/Invariants.tla"
+cfg = "Invariants16"
+
+[[case]]
+id = "Invariants4"
+spec = "specs/continuous/scaling/Invariants.tla"
+cfg = "Invariants4"
+
+[[case]]
+id = "Invariants8"
+spec = "specs/continuous/scaling/Invariants.tla"
+cfg = "Invariants8"
+
+[[case]]
+id = "Keys2"
+spec = "specs/continuous/scaling/Keys.tla"
+cfg = "Keys2"
+
+[[case]]
+id = "Keys3"
+spec = "specs/continuous/scaling/Keys.tla"
+cfg = "Keys3"
+
+[[case]]
+id = "Packing63"
+spec = "specs/continuous/scaling/Packing.tla"
+cfg = "Packing63"
+
+[[case]]
+id = "Packing64"
+spec = "specs/continuous/scaling/Packing.tla"
+cfg = "Packing64"
+
+[[case]]
+id = "Packing65"
+spec = "specs/continuous/scaling/Packing.tla"
+cfg = "Packing65"
+
+[[case]]
+id = "Words63"
+spec = "specs/continuous/scaling/Words.tla"
+cfg = "Words63"
+
+[[case]]
+id = "Words64"
+spec = "specs/continuous/scaling/Words.tla"
+cfg = "Words64"
+
+[[case]]
+id = "Words65"
+spec = "specs/continuous/scaling/Words.tla"
+cfg = "Words65"
+
+[[case]]
+id = "ewd998-tlamc-EWD998_N3_safety"
+spec = "specs/ewd998-tlamc/EWD998.tla"
+cfg = "EWD998_N3_safety"
+
+[[case]]
+id = "ewd998-tlamc-EWD998_N4_safety"
+spec = "specs/ewd998-tlamc/EWD998.tla"
+cfg = "EWD998_N4_safety"
+
+[[case]]
+id = "ewd998-EWD998_N3_safety"
+spec = "specs/ewd998/EWD998.tla"
+cfg = "EWD998_N3_safety"
+
+[[case]]
+id = "ewd998-EWD998_N4_safety"
+spec = "specs/ewd998/EWD998.tla"
+cfg = "EWD998_N4_safety"
+
+[[case]]
+id = "MC_EWD998_big_N2"
+spec = "specs/ewd998/MC_EWD998_big.tla"
+cfg = "MC_EWD998_big_N2"
+
+[[case]]
+id = "MC_EWD998_big_N4"
+spec = "specs/ewd998/MC_EWD998_big.tla"
+cfg = "MC_EWD998_big_N4"
+
+[[case]]
+id = "MC_EWD998_p5_N4"
+spec = "specs/ewd998/MC_EWD998_big.tla"
+cfg = "MC_EWD998_p5_N4"
+
+[[case]]
+id = "kvs-MCKVSSafetyLarge"
+spec = "specs/kvs/MCKVS.tla"
+cfg = "MCKVSSafetyLarge"
+
+[[case]]
+id = "kvs-MCKVSSafetyMedium"
+spec = "specs/kvs/MCKVS.tla"
+cfg = "MCKVSSafetyMedium"
+
+[[case]]
+id = "MCKVSSafetyMediumNoSym"
+spec = "specs/kvs/MCKVS.tla"
+cfg = "MCKVSSafetyMediumNoSym"
+
+[[case]]
+id = "kvs-MCKVSSafetySmall"
+spec = "specs/kvs/MCKVS.tla"
+cfg = "MCKVSSafetySmall"
+
+[[case]]
+id = "examples-lamport_mutex-MCLamportMutex"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MCLamportMutex"
+
+[[case]]
+id = "MC_c10"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_c10"
+
+[[case]]
+id = "MC_c7"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_c7"
+
+[[case]]
+id = "MC_c8"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_c8"
+
+[[case]]
+id = "MC_c9"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_c9"
+
+[[case]]
+id = "MC_n4_c3"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_n4_c3"
+
+[[case]]
+id = "MC_n4_c4"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_n4_c4"
+
+[[case]]
+id = "MC_n4_c5"
+spec = "specs/lamport_mutex/MCLamportMutex.tla"
+cfg = "MC_n4_c5"
+
+[[case]]
+id = "paxos_commit-PaxosCommit"
+spec = "specs/paxos_commit/PaxosCommit.tla"
+cfg = "PaxosCommit"
+
+[[case]]
+id = "PaxosCommit_a4"
+spec = "specs/paxos_commit/PaxosCommit.tla"
+cfg = "PaxosCommit_a4"
+
+[[case]]
+id = "PaxosCommit_rm3"
+spec = "specs/paxos_commit/PaxosCommit.tla"
+cfg = "PaxosCommit_rm3"
+
+[[case]]
+id = "Closures2000"
+spec = "specs/sentinel/Closures.tla"
+cfg = "Closures2000"
+
+[[case]]
+id = "Closures250"
+spec = "specs/sentinel/Closures.tla"
+cfg = "Closures250"
+
+[[case]]
+id = "Eager"
+spec = "specs/sentinel/Eager.tla"
+cfg = "Eager"
+
+[[case]]
+id = "Empty"
+spec = "specs/sentinel/Empty.tla"
+cfg = "Empty"
+
+[[case]]
+id = "Live"
+spec = "specs/sentinel/Live.tla"
+cfg = "Live"
+
+[[case]]
+id = "Orbit"
+spec = "specs/sentinel/Orbit.tla"
+cfg = "Orbit"
+
+[[case]]
+id = "sentinel-Post"
+spec = "specs/sentinel/Post.tla"
+cfg = "Post"
+
+[[case]]
+id = "Status"
+spec = "specs/sentinel/Status.tla"
+cfg = "Status"
+
+[[case]]
+id = "Triple"
+spec = "specs/sentinel/Triple.tla"
+cfg = "Triple"
+
+[[case]]
+id = "ViewAction"
+spec = "specs/sentinel/ViewAction.tla"
+cfg = "ViewAction"
+
+[[case]]
+id = "ViewAlias"
+spec = "specs/sentinel/ViewAlias.tla"
+cfg = "ViewAlias"
+
+[[case]]
+id = "sym-GermanProtocol-APGermanCMPWithMutex"
+spec = "specs/sym/GermanProtocol/APGermanCMPWithMutex.tla"
+cfg = "APGermanCMPWithMutex"
+
+[[case]]
+id = "sym-GermanProtocol-APGermanControl"
+spec = "specs/sym/GermanProtocol/APGermanControl.tla"
+cfg = "APGermanControl"
+
+[[case]]
+id = "sym-GermanProtocol-APGermanData"
+spec = "specs/sym/GermanProtocol/APGermanData.tla"
+cfg = "APGermanData"
+
+[[case]]
+id = "sym-GermanProtocol-MCGermanCMPWithMutex"
+spec = "specs/sym/GermanProtocol/MCGermanCMPWithMutex.tla"
+cfg = "MCGermanCMPWithMutex"
+
+[[case]]
+id = "sym-GermanProtocol-MCGermanControl"
+spec = "specs/sym/GermanProtocol/MCGermanControl.tla"
+cfg = "MCGermanControl"
+
+[[case]]
+id = "sym-GermanProtocol-MCGermanData"
+spec = "specs/sym/GermanProtocol/MCGermanData.tla"
+cfg = "MCGermanData"
+
+[[case]]
+id = "sym-Paxos-MCConsensus"
+spec = "specs/sym/Paxos/MCConsensus.tla"
+cfg = "MCConsensus"
+
+[[case]]
+id = "sym-Paxos-MCPaxos"
+spec = "specs/sym/Paxos/MCPaxos.tla"
+cfg = "MCPaxos"
+
+[[case]]
+id = "sym-Paxos-MCVoting"
+spec = "specs/sym/Paxos/MCVoting.tla"
+cfg = "MCVoting"
+
+[[case]]
+id = "sym-SimplifiedFastPaxos-FastPaxos"
+spec = "specs/sym/SimplifiedFastPaxos/FastPaxos.tla"
+cfg = "FastPaxos"
+
+[[case]]
+id = "sym-SimplifiedFastPaxos-Paxos"
+spec = "specs/sym/SimplifiedFastPaxos/Paxos.tla"
+cfg = "Paxos"

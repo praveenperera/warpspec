@@ -5,11 +5,13 @@
 //! register values, and what the release did in each mode. TLC decides what is right: an
 //! answer that differs from TLC's fails even where the release gave it too. A stop fails
 //! wherever the release reached TLC's verdict, unless [`allowed`] names it. The command lines
-//! of `options.toml` are held to the same rules, without [`allowed`]
+//! of `options.toml` are held to the same rules, without [`allowed`]. `gpu.json` says which
+//! cases the release's GPU search took, and a build that no longer takes one fails
 
 mod allowed;
 mod answer;
 mod differences;
+mod gpu;
 mod history;
 mod judge;
 mod open_losses;
@@ -32,6 +34,7 @@ use serde::Serialize;
 
 use self::answer::Run;
 use self::differences::Differences;
+use self::gpu::{Column, GpuBackend, GpuRecord, GpuSaid, Said};
 use self::judge::{Evidence, Failure, Judgement, Loss, Runs, Shards};
 use self::open_losses::{Cell, OpenLosses};
 use self::options::{List, Ran};
@@ -41,7 +44,7 @@ use self::reuse::{MustRun, Passed, Seconds};
 use self::run::{TIMEOUT, Warpspec};
 use crate::util;
 use crate::verify::release_record::CommitSha;
-use crate::verify::release_record::collect::{build, isolated, revision};
+use crate::verify::release_record::collect::{build, git, isolated, revision};
 use crate::verify::trace_validate::{oracle::Oracle, tools_dir};
 
 #[derive(Debug, Subcommand)]
@@ -69,6 +72,9 @@ pub enum Command {
     },
     /// Write the rows of new cases with TLC and the previous release
     Capture(CaptureArgs),
+    /// Ask the previous release which cases the GPU of this machine's build takes, and write
+    /// gpu.json once both GPUs' answers are there
+    CaptureGpu(CaptureGpuArgs),
 }
 
 #[derive(Debug, Args)]
@@ -128,7 +134,8 @@ pub struct JudgeArgs {
 
 #[derive(Debug, Args)]
 pub struct OpenLossesArgs {
-    /// Evidence of `--scope full`, which together has every part
+    /// Evidence of `--scope full`, which together has every part, and of `--scope gpu` for the
+    /// other GPU. An entry that none of it covers stays as it is
     #[arg(required = true)]
     evidence: Vec<PathBuf>,
 }
@@ -140,6 +147,17 @@ pub struct CaptureArgs {
     case: Vec<String>,
     #[arg(long, default_value_t = 4)]
     jobs: usize,
+}
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct CaptureGpuArgs {
+    /// Save what this machine's build says, to be joined on the other kind of machine
+    #[arg(long, value_name = "FILE")]
+    save: Option<PathBuf>,
+    /// The file `--save` wrote on the other kind of machine
+    #[arg(long, value_name = "FILE")]
+    with: Option<PathBuf>,
 }
 
 impl RunArgs {
@@ -172,6 +190,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
         Command::OpenLosses(args) => open_losses(root, &args),
         Command::History { base } => history::check(root, &base),
         Command::Capture(args) => capture(root, &args).map(|()| true),
+        Command::CaptureGpu(args) => capture_gpu(root, &args).map(|()| true),
     }
 }
 
@@ -188,11 +207,42 @@ fn evidence(
     commit: &CommitSha,
 ) -> Result<Evidence> {
     run::end_first_when_memory_runs_out();
+    let (runs, options) = match args.scope {
+        Scope::Engines | Scope::Full | Scope::Release => (
+            runs(root, record, args, bin.to_owned())?,
+            option_runs(root, record, args, bin)?,
+        ),
+        Scope::Gpu => Default::default(),
+    };
+    let cases: Vec<_> = args.shard().of_gpu(record).collect();
     Ok(Evidence {
         commit: commit.clone(),
         record_sha256: record.digest()?,
-        runs: runs(root, record, args, bin.to_owned())?,
-        options: option_runs(root, record, args, bin)?,
+        runs,
+        options,
+        gpu: GpuSaid {
+            backend: GpuBackend::HOST,
+            said: gpu_said(root, &cases, args.jobs, bin.to_owned())?,
+        },
+    })
+}
+
+/// Whether the GPU that `bin` is for takes each of `cases`, as it says itself
+fn gpu_said(
+    root: &Path,
+    cases: &[&Case],
+    jobs: usize,
+    bin: PathBuf,
+) -> Result<BTreeMap<CaseId, Said>> {
+    let warpspec = Warpspec { bin };
+    pool(jobs)?.install(|| {
+        cases
+            .par_iter()
+            .map(|case| {
+                let said = warpspec.gpu_report(case, &record::inputs(root, case)?)?;
+                Ok((case.id.clone(), said))
+            })
+            .collect()
     })
 }
 
@@ -268,48 +318,24 @@ fn read_evidence(path: &Path) -> Result<Evidence> {
 
 /// The evidence of several parts of one build, as one
 fn joined(paths: &[PathBuf]) -> Result<Evidence> {
-    let mut parts = paths.iter().map(|path| read_evidence(path));
-    let mut evidence = parts.next().expect("clap requires one")?;
-    for part in parts {
-        let part = part?;
-        ensure!(
-            part.commit == evidence.commit && part.record_sha256 == evidence.record_sha256,
-            "the evidence is of several builds or records"
-        );
-        let cases = evidence.runs.len() + part.runs.len();
-        evidence.runs.extend(part.runs);
-        evidence.options.extend(part.options);
-        ensure!(evidence.runs.len() == cases, "two parts have the same case");
-    }
-    Ok(evidence)
+    judge::join(read_parts(paths)?)
+}
+
+fn read_parts(paths: &[PathBuf]) -> Result<Vec<Evidence>> {
+    paths.iter().map(|path| read_evidence(path)).collect()
 }
 
 /// Writes `open-losses.toml` for the build the evidence is of
 fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
     let record = Record::load(root)?;
-    let evidence = joined(&args.evidence)?;
-    let differences = Differences::load(root)?;
-    let commit = evidence.commit.clone();
-    let Judgement { failures, .. } = judge::judge(
-        &record,
-        &record.digest()?,
-        (Scope::Full, Shards::ALL),
-        &commit,
-        &evidence,
-        judge::Reviewed {
-            stops: allowed::ENTRIES,
-            differences: &differences,
-            open: &OpenLosses::default(),
-        },
-    );
-    let incomplete = failures.iter().find(|failure| failure.is_of_evidence());
-    ensure!(
-        incomplete.is_none(),
-        "the evidence does not cover the record: {}",
-        incomplete.map(ToString::to_string).unwrap_or_default()
-    );
-    let (text, others) = open_losses::write(failures)?;
+    let parts = read_parts(&args.evidence)?;
+    let commit = parts.first().expect("clap requires one").commit.clone();
+    let covered = judge::cover(&record, parts, &Differences::load(root)?)?;
     let path = open_losses::path(root);
+    let before =
+        fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    let (text, others) =
+        open_losses::write(covered.failures, &before, |cell| covered.kinds.judge(cell))?;
     fs::write(&path, &text).wrap_err_with(|| format!("writing {}", path.display()))?;
     for failure in &others {
         println!("{failure}");
@@ -339,6 +365,7 @@ fn shipped(root: &Path) -> Result<Shipped> {
         Cell::Case(case, mode) => (record.rows.get(case))
             .is_some_and(|row| row.modes(Scope::Full).any(|has| has == *mode)),
         Cell::Options(list) => record.options.contains_key(list),
+        Cell::Gpu(case, backend) => record.gpu.was(case, *backend) == Some(gpu::Was::Eligible),
     })?;
     Ok(Shipped {
         record,
@@ -395,6 +422,14 @@ fn report(
     if !left_out.is_empty() {
         println!("not run: {}", left_out.join(", "));
     }
+    let asked = evidence.gpu.backend;
+    println!(
+        "{asked}: asked of {} cases, which says nothing of a GPU's answers",
+        evidence.gpu.said.len()
+    );
+    for other in GpuBackend::ALL.into_iter().filter(|other| *other != asked) {
+        println!("not asked: {other}, which a build for another system is asked");
+    }
     Ok(failures.is_empty())
 }
 
@@ -441,22 +476,21 @@ fn baseline(root: &Path, args: &BaselineArgs) -> Result<bool> {
 fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
     let work = tempfile::tempdir()?;
     let bin = release(&record.panel.baseline, work.path())?;
-    let commit: CommitSha = crate::verify::release_record::collect::git(
-        root,
-        &[
-            "rev-parse",
-            &format!("v{}^{{commit}}", record.panel.baseline.version),
-        ],
-    )?
-    .parse()
-    .map_err(Report::msg)?;
+    let commit = release_commit(root, &record.panel.baseline)?;
+    let source = &record.gpu.source;
+    ensure!(
+        source.commit == commit
+            && *source.binary_sha256.get(GpuBackend::HOST) == sha256(&fs::read(&bin)?),
+        "gpu.json is of another build than the release"
+    );
     let evidence = evidence(root, record, args, &bin, &commit)?;
     let shard = args.shard();
     let none = Differences::default();
     let mut kept = true;
     let mut matched = 0;
     for row in shard.of(record) {
-        for (&mode, run) in &evidence.runs[&row.case.id] {
+        // the judge below fails on a run that should be there
+        for (&mode, run) in evidence.runs.get(&row.case.id).into_iter().flatten() {
             if let Some(drift) = row.baseline_drift(mode, run) {
                 kept = false;
                 println!("DRIFT {} {mode}: {drift}", row.case.id);
@@ -465,12 +499,22 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
         }
     }
     for (id, row) in shard.of_options(record) {
-        if let Some(drift) = row.baseline_drift(&evidence.options[id]) {
+        let Some(ran) = evidence.options.get(id) else {
+            continue;
+        };
+        if let Some(drift) = row.baseline_drift(ran) {
             kept = false;
             println!("DRIFT {id}: {drift}");
         }
         let passes = row.loss(&row.was, &none).is_none();
         matched += usize::from(passes && matches!(row.was.run, Run::Answered { .. }));
+    }
+    for (case, now) in &evidence.gpu.said {
+        let was = record.gpu.was(case, evidence.gpu.backend);
+        if now.was() != was {
+            kept = false;
+            println!("DRIFT {case} {}: now {now}", evidence.gpu.backend);
+        }
     }
     let judged = judge::judge(
         record,
@@ -502,6 +546,8 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
             | Failure::OtherRecord
             | Failure::MissingCase(_)
             | Failure::MissingMode { .. }
+            | Failure::NotAsked { .. }
+            | Failure::Gpu { .. }
             | Failure::UnknownCase(_)
             | Failure::StaleDifference { .. }
             | Failure::Undocumented { .. }
@@ -515,15 +561,21 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
         }
     }
     println!(
-        "v{}: {matched} runs match TLC and pass the check",
-        record.panel.baseline.version
+        "v{}: {matched} runs match TLC and pass the check, and {} cases were asked of {}",
+        record.panel.baseline.version,
+        evidence.gpu.said.len(),
+        evidence.gpu.backend
     );
     Ok(kept)
 }
 
 /// The published release binary, whose archive must have the panel's digest
 fn release(baseline: &Baseline, dir: &Path) -> Result<PathBuf> {
-    let name = format!("warpspec-v{}-x86_64-unknown-linux-gnu", baseline.version);
+    let system = match GpuBackend::HOST {
+        GpuBackend::GpuCuda => "x86_64-unknown-linux-gnu",
+        GpuBackend::GpuMetal => "aarch64-apple-darwin",
+    };
+    let name = format!("warpspec-v{}-{system}", baseline.version);
     let archive = dir.join("release.tar.gz");
     util::run_checked(
         Process::new("curl")
@@ -535,8 +587,9 @@ fn release(baseline: &Baseline, dir: &Path) -> Result<PathBuf> {
             )),
     )?;
     let bytes = fs::read(&archive)?;
+    // the panel names the Linux archive, and gpu.json the program in the other
     ensure!(
-        sha256(&bytes) == baseline.archive_sha256,
+        GpuBackend::HOST == GpuBackend::GpuMetal || sha256(&bytes) == baseline.archive_sha256,
         "{name}.tar.gz is not the release the panel names"
     );
     let out = dir.join("release");
@@ -545,6 +598,45 @@ fn release(baseline: &Baseline, dir: &Path) -> Result<PathBuf> {
         .into_iter()
         .find(|path| path.is_file());
     bin.ok_or_else(|| color_eyre::eyre::eyre!("{name}.tar.gz holds no warpspec"))
+}
+
+fn release_commit(root: &Path, baseline: &Baseline) -> Result<CommitSha> {
+    let tag = format!("v{}^{{commit}}", baseline.version);
+    (git(root, &["rev-parse", &tag])?.parse()).map_err(Report::msg)
+}
+
+fn capture_gpu(root: &Path, args: &CaptureGpuArgs) -> Result<()> {
+    let panel = Panel::load(root)?;
+    let work = tempfile::tempdir()?;
+    let bin = release(&panel.baseline, work.path())?;
+    let binary_sha256 = sha256(&fs::read(&bin)?);
+    let gpu_only = record::gpu_only(root, &panel)?;
+    let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
+    let was = gpu_said(root, &cases, 4, bin)?
+        .into_iter()
+        .map(|(case, said)| match said.was() {
+            Some(was) => Ok((case, was)),
+            None => Err(color_eyre::eyre::eyre!("{case}: {said}")),
+        })
+        .collect::<Result<_>>()?;
+    let column = Column {
+        version: panel.baseline.version.clone(),
+        commit: release_commit(root, &panel.baseline)?,
+        backend: GpuBackend::HOST,
+        binary_sha256,
+        was,
+    };
+    if let Some(path) = &args.save {
+        fs::write(path, serde_json::to_vec_pretty(&column)?)?;
+    }
+    if let Some(path) = &args.with {
+        let other: Column = serde_json::from_slice(&fs::read(path)?)
+            .wrap_err_with(|| format!("parsing {}", path.display()))?;
+        let record = GpuRecord::of_columns(column, other)?;
+        record.check(&panel.baseline, cases.iter().map(|case| &case.id))?;
+        fs::write(gpu::path(root), record.text()?)?;
+    }
+    Ok(())
 }
 
 fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
