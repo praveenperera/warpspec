@@ -536,8 +536,9 @@ Con == PrintT(<<"con", x>>)
 }
 
 /// A random walk counts its steps in a register that its second behavior goes on with, and prints
-/// between each step and its checks. TLC 2026.12.27 -simulate generates 7 states in two behaviors
-/// of the model that passes and stops the other at x = 3, whatever the seed
+/// between each step and its checks, the invariant's before the CONSTRAINT's even on a state that
+/// one prunes. TLC 2026.12.27 -simulate and -generate both generate 7 states in two behaviors of a
+/// model that passes and stop one that fails at x = 3, whatever the seed
 #[test]
 fn a_random_walk_prints_as_tlc_does() {
     let walk = |from: u64| {
@@ -556,9 +557,12 @@ fn a_random_walk_prints_as_tlc_does() {
     // the failing state's CONSTRAINT is never reached
     let cut = &whole[..11];
     let dir = tempfile::tempdir().expect("temp dir");
-    for (holds, traces, exit, generated, prints) in
-        [("TRUE", "2", 0, 7, &whole[..]), ("x < 3", "1", 12, 4, cut)]
-    {
+    for (holds, keeps, traces, exit, generated, prints) in [
+        ("TRUE", "TRUE", "2", 0, 7, &whole[..]),
+        ("TRUE", "x < 3", "2", 0, 7, &whole[..]),
+        ("x < 3", "TRUE", "1", 12, 4, cut),
+        ("x < 3", "x < 3", "1", 12, 4, cut),
+    ] {
         let (spec, cfg) = write_spec(
             dir.path(),
             "Walk",
@@ -568,7 +572,7 @@ EXTENDS Naturals, TLC
 VARIABLE x
 Init == x = 0 /\ TLCSet(1, 0) /\ PrintT("init")
 Next == x < 3 /\ TLCSet(1, TLCGet(1) + 1) /\ PrintT(<<"step", x, TLCGet(1)>>) /\ x' = x + 1
-Con == PrintT(<<"con", x>>)
+Con == PrintT(<<"con", x>>) /\ {keeps}
 Inv == PrintT(<<"inv", x, TLCGet(1)>>) /\ {holds}
 ====
 "#
@@ -576,11 +580,14 @@ Inv == PrintT(<<"inv", x, TLCGet(1)>>) /\ {holds}
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
         );
         for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
-            for threads in ["1", "8"] {
-                let args =
-                    ["--simulate", "--num-traces", traces, "--threads", threads].map(String::from);
+            for (walk, threads) in [
+                ("--simulate", "1"),
+                ("--simulate", "8"),
+                ("--generate", "1"),
+            ] {
+                let args = [walk, "--num-traces", traces, "--threads", threads].map(String::from);
                 let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
-                let at = format!("{holds} {backend} {args:?}: {v}");
+                let at = format!("{holds} {keeps} {backend} {args:?}: {v}");
                 assert_eq!(code, Some(exit), "{at}");
                 assert_eq!(v["prints"], value!(prints), "{at}");
                 let walked = v["simulation"]["states_generated"].as_u64();

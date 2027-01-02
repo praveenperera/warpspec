@@ -371,6 +371,8 @@ impl Panel {
         let mut cmd = Command::new("java");
         cmd.current_dir(dir.path())
             .args(["-XX:+UseParallelGC", "-Xmx4g"])
+            // without it TLC refuses every action composition
+            .arg("-Dtlc2.tool.impl.Tool.cdot=true")
             .arg(format!(
                 "-DTLA-Library={}",
                 self.tools.join("tlapm-lib").display()
