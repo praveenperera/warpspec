@@ -143,9 +143,16 @@ impl Field {
             ),
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
                 let n = u.keys(*k).len();
+                if let Some(table) = range.table() {
+                    let held = key_positions(u, *k, keys)?;
+                    return Ok(StagedVal::tuple(vec![
+                        u.present(*k).only(held.into_iter())?,
+                        table.read(b, state, None, (r, n as u64), u)?,
+                    ]));
+                }
                 let mut held = Vec::with_capacity(keys.len());
                 let mut vals: Vec<Option<StagedVal>> = vec![None; n];
-                for (key, f) in keys.iter().zip(range) {
+                for (key, f) in keys.iter().zip(range.iter()) {
                     let g = key_position(u, *k, key)?;
                     held.push(g);
                     vals[g] = Some(f.read(b, state, r, u)?);
@@ -209,6 +216,10 @@ impl Field {
             }
             (Field::Sparse { count: len, elems }, Rep::Members(e, cap)) => {
                 let n = b.share("len", raw(len)?)?;
+                if let Some(table) = elems.table() {
+                    let slots = table.read(b, state, Some(&n), (e, u64::from(*cap)), u)?;
+                    return Ok(StagedVal::tuple(vec![n, slots]));
+                }
                 let mut parts = Vec::with_capacity(*cap as usize);
                 for j in 0..*cap as usize {
                     parts.push(match elems.get(j) {
@@ -231,7 +242,7 @@ impl Field {
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
                     let mut words = vec![u64v(0); pack.data_words()];
-                    if let Some(runs) = packed_seq_runs(elems, e, pack, u) {
+                    if let Some(runs) = packed_seq_runs(elems.as_slice(), e, pack, u) {
                         for run in runs {
                             let mut slice = read(state.clone(), run.state_leaf)?;
                             if run.pack_off > 0 {
@@ -267,6 +278,10 @@ impl Field {
                         }
                     }
                     b.share("seq", pack.assemble_words(n, words)?)?
+                } else if let Some(table) = elems.table() {
+                    let held = len.leaf().is_some().then_some(&n);
+                    let slots = table.read(b, state, held, (e, u64::from(spec.cap)), u)?;
+                    StagedVal::tuple(vec![n, slots])
                 } else {
                     let mut parts = Vec::with_capacity(spec.cap as usize);
                     for j in 0..spec.cap as usize {

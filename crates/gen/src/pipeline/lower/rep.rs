@@ -133,6 +133,8 @@ pub struct Universes {
     /// The tables that find a key among those of more than [`SLOTS`], named after the universes
     /// of sets
     key_tables: Vec<(Keys, Universe)>,
+    /// The numbers a loop over the slots of a long sequence, set or function reads for each
+    slot_tables: std::cell::RefCell<Vec<Vec<u64>>>,
     /// The longest sequence whose `DOMAIN` the model takes
     domain_seq_cap: u32,
     /// The forms compared by functions of their own
@@ -184,6 +186,9 @@ impl Universes {
     pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
         self.listed.iter().try_for_each(|u| u.declare(out))?;
         (self.key_tables.iter()).try_for_each(|(_, u)| u.declare(out))?;
+        for (i, values) in self.slot_tables.borrow().iter().enumerate() {
+            out.add_u64_table(format!("slot_table_{i}"), values)?;
+        }
         let Some(seed) = &self.seed else {
             return Ok(());
         };
@@ -202,6 +207,17 @@ impl Universes {
             out.add_const(name, ty, ConstVal::Array(handles))?;
         }
         Ok(())
+    }
+
+    /// The name of the table of `values`, one for each slot of a layout
+    pub(super) fn slot_table(&self, values: Vec<u64>) -> String {
+        let mut tables = self.slot_tables.borrow_mut();
+        let at = tables.iter().position(|table| *table == values);
+        let id = at.unwrap_or_else(|| {
+            tables.push(values);
+            tables.len() - 1
+        });
+        format!("slot_table_{id}")
     }
 
     /// Whether this lowering has an arena and emits handle tables
@@ -789,6 +805,7 @@ mod tests {
             }],
             listed: Vec::new(),
             key_tables: Vec::new(),
+            slot_tables: Default::default(),
             rooms: Rooms::default(),
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),

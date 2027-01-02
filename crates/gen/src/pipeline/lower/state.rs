@@ -18,6 +18,7 @@ mod coding;
 mod plan;
 mod read;
 mod runs;
+mod table;
 mod write;
 
 use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ use crate::pipeline::types::{DeclineReason, LayoutDecision};
 pub use coding::Entry;
 pub(super) use coding::expand_words;
 pub use plan::scalar_rep;
+use table::Slots;
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
@@ -66,7 +68,7 @@ pub enum Field {
     /// The value at each key, in key order
     Fun {
         keys: Vec<CanonValue>,
-        range: Vec<Field>,
+        range: Slots,
     },
     /// One presence bit per key of `universe`, 64 to a leaf, then the value at each, zero where
     /// absent
@@ -78,12 +80,12 @@ pub enum Field {
     /// The length, then one slot per position up to the capacity
     Seq {
         len: Length,
-        elems: Vec<Field>,
+        elems: Slots,
     },
     /// The member count, then the members in TLC's order, one slot each up to the capacity
     Sparse {
         count: Option<Leaf>,
-        elems: Vec<Field>,
+        elems: Slots,
     },
 }
 
@@ -231,7 +233,7 @@ impl Field {
         match (self, rep) {
             (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
                 if let Some(id) = spec.pack
-                    && let Some(runs) = packed_seq_runs(elems, e, u.seq_pack(id), u)
+                    && let Some(runs) = packed_seq_runs(elems.as_slice(), e, u.seq_pack(id), u)
                 {
                     return usize::from(len.leaf().is_some()) + runs.len();
                 }
@@ -263,7 +265,11 @@ impl Field {
 
     /// Writes zero bits into every leaf of this part of the state at `place`
     fn clear(&self, b: &mut BlockBuilder<'_, '_>, place: &StagedPlace) -> BuildResult<()> {
-        self.each_leaf(&mut |l| write(b, place.clone(), l, StagedVal::u64(0)))
+        for (word, bits) in self.masks()? {
+            let at = place.clone().index(u64v(word))?;
+            b.assign(at.clone(), at.get().bit_and(u64v(!bits))?)?;
+        }
+        Ok(())
     }
 
     /// Writes this part of `state` into the state at `place` as the bits it is packed in,

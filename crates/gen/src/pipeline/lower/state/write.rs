@@ -83,7 +83,11 @@ impl Field {
                 let mut all = u
                     .present(*k)
                     .is(&held, key_positions(u, *k, keys)?.into_iter())?;
-                for (key, f) in keys.iter().zip(range) {
+                if let Some(table) = range.table() {
+                    let fits = table.fits(b, &v.clone().field(1)?, None)?;
+                    return Ok(all.and(fits)?);
+                }
+                for (key, f) in keys.iter().zip(range.iter()) {
                     let g = key_position(u, *k, key)? as u64;
                     let at = v.clone().field(1)?.index(StagedVal::u64(g))?;
                     all = all.and(f.fits(b, &at, r, u)?)?;
@@ -117,6 +121,10 @@ impl Field {
             (Field::Sparse { elems, .. }, Rep::Members(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
                 let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
+                if let Some(table) = elems.table() {
+                    let fits = table.fits(b, &v.clone().field(1)?, Some(&n))?;
+                    return Ok(all.and(fits)?);
+                }
                 for (j, f) in elems.iter().enumerate() {
                     let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                     let past = StagedVal::u64(j as u64).ge(n.clone())?;
@@ -130,7 +138,7 @@ impl Field {
                     let pack = u.seq_pack(id);
                     let n = b.share("len", pack.len(v)?)?;
                     let mut all = len.fits(&n, elems.len())?;
-                    if packed_seq_runs(elems, e, pack, u).is_none() {
+                    if packed_seq_runs(elems.as_slice(), e, pack, u).is_none() {
                         for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
                             let at = pack.get_const(b, v, j)?;
                             let past = StagedVal::u64(j as u64).ge(n.clone())?;
@@ -142,6 +150,10 @@ impl Field {
                 } else {
                     let n = b.share("len", v.clone().field(0)?)?;
                     let mut all = len.fits(&n, elems.len())?;
+                    if let Some(table) = elems.table() {
+                        let fits = table.fits(b, &v.clone().field(1)?, Some(&n))?;
+                        return Ok(all.and(fits)?);
+                    }
                     for (j, f) in elems.iter().enumerate() {
                         let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                         let past = StagedVal::u64(j as u64).ge(n.clone())?;
@@ -249,7 +261,10 @@ impl Field {
                 Ok(())
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                for (key, f) in keys.iter().zip(range) {
+                if let Some(table) = range.table() {
+                    return Ok(table.store(b, place, &v.field(1)?, None)?);
+                }
+                for (key, f) in keys.iter().zip(range.iter()) {
                     let g = key_position(u, *k, key)? as u64;
                     f.store(
                         b,
@@ -273,6 +288,9 @@ impl Field {
                 if let Some(l) = len {
                     write(b, place.clone(), *l, n.clone())?;
                 }
+                if let Some(table) = elems.table() {
+                    return Ok(table.store(b, place, &v.field(1)?, Some(&n))?);
+                }
                 for (j, f) in elems.iter().enumerate() {
                     let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
                     carry(|k| {
@@ -292,7 +310,7 @@ impl Field {
                     if let Some(l) = len.leaf() {
                         write(b, place.clone(), l, n.clone())?;
                     }
-                    if let Some(runs) = packed_seq_runs(elems, e, pack, u) {
+                    if let Some(runs) = packed_seq_runs(elems.as_slice(), e, pack, u) {
                         for run in runs {
                             let mut word = pack.data_word(&v, run.pack_word)?;
                             if run.pack_off > 0 {
@@ -331,6 +349,10 @@ impl Field {
                     let n = b.share("len", v.clone().field(0)?)?;
                     if let Some(l) = len.leaf() {
                         write(b, place.clone(), l, n.clone())?;
+                    }
+                    if let Some(table) = elems.table() {
+                        let held = len.leaf().is_some().then_some(&n);
+                        return Ok(table.store(b, place, &v.field(1)?, held)?);
                     }
                     for (j, f) in elems.iter().enumerate() {
                         let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
@@ -438,7 +460,7 @@ impl Field {
                 if g.len() != keys.len() {
                     return Err(format!("{v} has another domain"));
                 }
-                for (i, (key, f)) in keys.iter().zip(range).enumerate() {
+                for (i, (key, f)) in keys.iter().zip(range.iter()).enumerate() {
                     // both are in TLC's order where the graph is a function's own
                     let (_, x) = (g.get(i).filter(|(k, _)| k == key))
                         .or_else(|| g.iter().find(|(k, _)| k == key))

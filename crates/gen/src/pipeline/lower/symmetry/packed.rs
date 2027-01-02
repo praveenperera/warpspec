@@ -513,7 +513,7 @@ impl<'a> Permutation<'a, '_> {
                     if j >= dest.len() || std::mem::replace(&mut seen[j], true) {
                         return None;
                     }
-                    self.add(field, &dest[j])?;
+                    self.add(field, dest.get(j)?)?;
                 }
             }
             (Field::Record(xs), Field::Record(ys))
@@ -535,6 +535,7 @@ impl<'a> Permutation<'a, '_> {
                     elems: ys,
                 },
             ) => {
+                let (xs, ys) = (xs.as_slice(), ys.as_slice());
                 if xs.len() != ys.len() || !same_scalar_encoding(xs.first()?, ys.first()?) {
                     return None;
                 }

@@ -371,6 +371,7 @@ impl Universes {
             compounds: Vec::new(),
             listed: Vec::new(),
             key_tables: Vec::new(),
+            slot_tables: Default::default(),
             rooms,
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),

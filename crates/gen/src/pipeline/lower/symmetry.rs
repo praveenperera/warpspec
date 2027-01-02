@@ -256,7 +256,7 @@ fn full_symmetric_fun_leaves(
     let mut leaves = Vec::with_capacity(moved_atoms.len());
     let mut first_slot: Option<&Field> = None;
     let mut matched = 0usize;
-    for (key, slot) in keys.iter().zip(range) {
+    for (key, slot) in keys.iter().zip(range.iter()) {
         if moved_atoms.contains(key) {
             matched += 1;
             let leaf = single_scalar_leaf(slot)?;
