@@ -910,12 +910,14 @@ fn main() {{
         }
         for &(o, c, a, b) in &abi_inputs {
             cpp.push_str(&format!(
-                "    printf(\"abi %016llx\\n\", (unsigned long long)m_abi_check({o}u, {c}u, {a}u, {b}u));\n"
+                "    printf(\"abi %016llx\\n\", (unsigned long long)m_abi_check({o}u, {c}u, {a}u, {b}u, ws_trap));\n"
             ));
         }
-        cpp.push_str("    printf(\"snap %08x\\n\", (unsigned)m_ref_snapshot_alias(7u));\n");
         cpp.push_str(
-            "    printf(\"selsnap %08x\\n\", (unsigned)m_ref_select_snapshot_alias(7u));\n",
+            "    printf(\"snap %08x\\n\", (unsigned)m_ref_snapshot_alias(7u, ws_trap));\n",
+        );
+        cpp.push_str(
+            "    printf(\"selsnap %08x\\n\", (unsigned)m_ref_select_snapshot_alias(7u, ws_trap));\n",
         );
         cpp.push_str("    return 0;\n}\n");
         let cpp_path = dir.join("ops.cpp");
