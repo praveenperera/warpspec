@@ -2121,7 +2121,10 @@ impl<'p> Machine<'p> {
         (y, of_y): (&Value, &Provenance),
     ) -> ValueSource {
         self.unobserved(|| {
-            let own = self.settled_source(x, built);
+            let own = match self.graph_of(x) {
+                Some(_) => ValueSource::Unsourced,
+                None => self.settled_source(x, built),
+            };
             let budget = self.budget();
             let refuses = |(a, b): &(&Value, &Value)| value::eq(a, b, budget).is_err();
             let of_members = |(a, b): (&Value, &Value)| {
@@ -2155,7 +2158,7 @@ impl<'p> Machine<'p> {
                         }),
                     },
                 },
-                _ => match (entries(x), entries(y)) {
+                _ => match (self.built_entries(x), self.built_entries(y)) {
                     (Some(xs), Some(ys)) => {
                         let keys = || xs.iter().map(|(k, _)| k).zip(ys.iter().map(|(k, _)| k));
                         let values = || xs.iter().map(|(_, v)| v).zip(ys.iter().map(|(_, v)| v));
@@ -2164,23 +2167,73 @@ impl<'p> Machine<'p> {
                             self.equality_source((a, &of_a), (b, &of_b))
                         };
                         let of_value = |(at, (a, b)): (&Value, (&Value, &Value))| {
-                            let (of_a, of_b) = (built.part(at, budget), of_y.part(at, budget));
+                            let of_a = self.entry_source(x, built, at);
+                            let of_b = self.entry_source(y, of_y, at);
                             self.equality_source((a, &of_a), (b, &of_b))
                         };
                         match keys().find(refuses) {
                             // a function on an interval refuses a key that is no integer itself
-                            Some(_) if on_interval(x) || on_interval(y) => None,
+                            Some(_) if self.built_on_interval(x) || self.built_on_interval(y) => {
+                                None
+                            }
                             Some(pair) => Some(of_key(pair)),
                             None => (xs.iter().map(|(k, _)| k).zip(values()))
                                 .find(|(_, pair)| refuses(pair))
                                 .map(of_value),
                         }
                     }
+                    // building `y` is what failed
+                    (Some(_), None) if matches!(y, Value::LazyFun(_)) => {
+                        Some(self.settled_source(y, of_y))
+                    }
                     _ => None,
                 },
             };
             leaves_part(inner, own)
         })
+    }
+
+    /// The function TLC built of the lazy function `v`, which it compares in its place and gives
+    /// no source. None for any other value and where building it is what failed
+    fn graph_of(&self, v: &Value) -> Option<Value> {
+        match v {
+            Value::LazyFun(id) if !self.left_closure(Handle::Function(*id)) => {
+                let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+                pending.graph().cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is a function TLC compares entry by entry
+    pub(super) fn compares_entries(&self, v: &Value) -> bool {
+        match v {
+            Value::LazyFun(_) => self.graph_of(v).is_some(),
+            _ => v.is_fcn(),
+        }
+    }
+
+    fn built_entries(&self, v: &Value) -> Option<Vec<(Value, Value)>> {
+        match self.graph_of(v) {
+            Some(graph) => entries(&graph),
+            None => entries(v),
+        }
+    }
+
+    fn built_on_interval(&self, v: &Value) -> bool {
+        on_interval(self.graph_of(v).as_ref().unwrap_or(v))
+    }
+
+    /// Where the value the function `v`, from `from`, gives at `k` came from
+    fn entry_source(&self, v: &Value, from: &Provenance, k: &Value) -> Provenance {
+        match v {
+            Value::LazyFun(id) if self.built_before_pass(*id) => Provenance::UNSOURCED,
+            Value::LazyFun(id) => {
+                let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+                self.entry_provenance(pending.entry(), from, k)
+            }
+            _ => from.part(k, self.budget()),
+        }
     }
 
     /// The source an error comparing the members two sets list leaves the left one's through, none

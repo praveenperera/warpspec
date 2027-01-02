@@ -223,3 +223,40 @@ fn a_java_method_refusing_an_unlisted_filter_stops_the_count() {
     stays("its text", "1..3", &text, (1, 1));
     stays("its print", "1..3", &format!("PrintT({filter})"), (1, 1));
 }
+
+/// TLC compares a function it kept unbuilt through the one it builds, whose values hold a source.
+/// The check counted to the failing state where TLC counts every state
+#[test]
+fn a_value_an_unbuilt_function_gives_keeps_its_source() {
+    let unbuilt = r"[i \in SUBSET {1} |-> <<1>>] = [i \in SUBSET {1} |-> 5]";
+    stays("an unbuilt function", "1..2", unbuilt, (1, 2));
+}
+
+/// `\cup` with an empty set gives a number a source, and which uses of a small number are one
+/// object is up to TLC's cache. The error is certain, so every engine that answers reports it
+/// with no totals. TLC gives 1 distinct state of 2
+#[test]
+fn a_shared_number_that_may_hold_a_source_leaves_the_totals_unknown() {
+    let shared = r#"({} \cup 1) = 1 /\ UNION {{1}, {"a"}} = {}"#;
+    for named in [false, true] {
+        for (run, code, v) in check_every_run(&module("1..2", shared, named), CFG, &[], &[]) {
+            let at = format!("named {named} on {run:?}");
+            match run {
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc if code == Some(1) => {
+                    assert_refused(&at, code, &v);
+                    continue;
+                }
+                _ => {
+                    assert_report(&at, code, v.clone(), &Tlc::Evaluation);
+                }
+            }
+            for totals in ["stats", "stopped_bfs", "compiled_bfs"] {
+                assert!(v[totals].is_null(), "{totals} on {at}: {v}");
+            }
+            let notes = v["notes"].as_array().expect("notes");
+            let said = (notes.iter().filter_map(|note| note.as_str()))
+                .any(|note| note.starts_with("State counts are unknown."));
+            assert!(said, "{at}: {v}");
+        }
+    }
+}

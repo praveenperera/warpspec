@@ -445,8 +445,8 @@ impl<'p> Machine<'p> {
             // it lists itself first, so the right value raises nothing
             _ if y.is_set() && self.cannot_list(x) => self.receiver(a, x, env, cx).own(),
             // no set converts to a function, nor a function to a set
-            _ if x.is_fcn()
-                && !matches!((x, y), (Value::LazyFun(_), _) | (_, Value::LazyFun(_)))
+            _ if self.compares_entries(x)
+                && (self.compares_entries(y) || !matches!(y, Value::LazyFun(_)))
                 || sorted_members(x).is_some()
                     && (sorted_members(y).is_some() || !matches!(y, Value::Lazy(_)))
                 || made_alike(x, y).is_some()
