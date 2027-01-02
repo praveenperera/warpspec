@@ -63,7 +63,7 @@ class WorkflowCommands(unittest.TestCase):
     """Each ci_tests.py command of a workflow is one the script accepts"""
 
     HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
-                "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run",
+                "emit_pr_plan", "quick_pr", "kani_matrix", "miri_plan", "build_linux_bins", "run",
                 "slice_plan", "run_slice", "slice_units", "script_tests")
 
     def commands(self):
@@ -91,7 +91,7 @@ class WorkflowCommands(unittest.TestCase):
                 self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
                 seen.add(argv[0])
         self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
-                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice", "slice-units",
+                              "kani-matrix", "miri-plan", "build-linux-bins", "quick-pr", "matrix", "slice-plan", "slice", "slice-units",
                               "script-tests"}, seen)
 
     def test_the_script_tests_do_not_start_themselves(self):
@@ -1717,29 +1717,97 @@ class KaniPlan(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.kani_matrix(root)
 
-    def test_every_harness_crate_starts_the_workflow(self):
-        workflow = (ci.ROOT / ".github/workflows/kani.yml").read_text()
-        crates = ci.kani_crates(ci.ROOT)
-        self.assertLessEqual({"abi", "gen", "gpu", "lir", "sema", "store", "trace", "value"},
-                             set(crates))
-        ci.validate_kani(crates, workflow)
-        for broken in [workflow.replace("      - 'crates/sema/**'\n", "", 1),
-                       workflow.replace("      - 'crates/sema/**'\n", "")]:
-            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-                ci.validate_kani(crates, broken)
-            self.assertIn("crates/sema", err.getvalue())
+    def test_affected_kani_crates_follow_what_kani_builds(self):
+        def affected(*paths):
+            return ci.affected_kani_crates(ci.ROOT, set(paths))
 
-    def test_affected_kani_crates_follows_reverse_dependencies(self):
-        # changing warpspec-store affects store and gpu (which depends on store), not sema/tableau
-        store_affected = ci.affected_kani_crates(ci.ROOT, {"crates/store/src/lib.rs"})
-        self.assertIn("store", store_affected)
-        self.assertIn("gpu", store_affected)
-        self.assertNotIn("sema", store_affected)
-        self.assertNotIn("tableau", store_affected)
-        # changing Cargo.toml or kani.yml runs every Kani crate
-        self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"Cargo.toml"}), ci.kani_crates(ci.ROOT))
-        # unrelated files select no Kani crates
-        self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"README.md"}), [])
+        self.assertEqual(affected("crates/store/src/lib.rs"), ["gpu", "store"])
+        self.assertEqual(affected("crates/intern/src/lib.rs"), ["gen"])
+        self.assertEqual(affected("crates/syntax/src/lib.rs"), ["gen", "sema"])
+        # a dev-dependency of gen and lir, and a dependency that tableau leaves out with its defaults
+        self.assertEqual(affected("crates/interp/src/lib.rs"), [])
+        self.assertNotIn("tableau", affected("crates/sema/src/lib.rs"))
+        for path in (*ci.PROOF_INPUTS, ".github/workflows/kani.yml"):
+            self.assertEqual(affected(path), ci.kani_crates(ci.ROOT), path)
+        self.assertEqual(affected("README.md", ".github/workflows/miri.yml"), [])
+
+
+class ProofTriggers(unittest.TestCase):
+    """A change to what a proof or Miri run builds starts its workflow"""
+
+    WORKSPACE = ci.workspace_at(ci.ROOT)
+    WORKFLOWS = {name: (ci.ROOT / ".github/workflows" / name).read_text() for name in ("kani.yml", "miri.yml")}
+
+    def refused(self, name, text, workspace=None):
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_proofs(workspace or self.WORKSPACE, {**self.WORKFLOWS, name: text})
+        return err.getvalue()
+
+    def test_each_path_is_needed_under_both_events(self):
+        ci.validate_proofs(self.WORKSPACE, self.WORKFLOWS)
+        # reading every source for harnesses takes most of a check
+        kani = patch.object(ci, "kani_crates", return_value=ci.kani_crates(ci.ROOT))
+        kani.start()
+        self.addCleanup(kani.stop)
+        for name, text in self.WORKFLOWS.items():
+            paths = re.findall(r"      - '(.+)'\n", text)
+            self.assertLessEqual({*ci.PROOF_INPUTS, "crates/intern/**", "crates/trace/**"}, set(paths))
+            for path in set(paths):
+                line = f"      - '{path}'\n"
+                before, _, after = text.partition(line)
+                self.assertIn(f"{name} must start on a change to {path}", self.refused(name, before + after))
+                before, _, after = text.rpartition(line)
+                self.assertIn(f"{name} must start on a change to {path}", self.refused(name, before + after))
+
+    def test_a_new_dependency_of_a_proved_crate_must_start_the_workflow(self):
+        workspace = ci.Workspace(ci.ROOT)
+        store = workspace.packages["warpspec-store"]
+        pcal = ci_impact.Dependency("warpspec-pcal", optional=False, features=True)
+        for links, dev, workflows in (((pcal,), (), ["kani.yml", "miri.yml"]), ((), (pcal,), ["miri.yml"])):
+            workspace.packages["warpspec-store"] = replace(store, links=links, dev=dev)
+            for name in ("kani.yml", "miri.yml"):
+                proofs = ci.kani_proofs(workspace) if name == "kani.yml" else \
+                    ci.miri_proofs(workspace, self.WORKFLOWS[name])
+                builds = any("warpspec-pcal" in proof.packages for proof in proofs.values())
+                self.assertEqual(builds, name in workflows, (name, links, dev))
+            self.assertIn(f"{workflows[0]} must start on a change to crates/pcal/**",
+                          self.refused("kani.yml", self.WORKFLOWS["kani.yml"], workspace))
+
+    def test_a_path_no_job_builds_is_refused(self):
+        name = "miri.yml"
+        text = self.WORKFLOWS[name].replace("      - 'crates/abi/**'\n",
+                                            "      - 'crates/abi/**'\n      - 'crates/syntax/**'\n")
+        self.assertIn("starts on crates/syntax/**", self.refused(name, text))
+
+    def test_a_miri_job_builds_what_its_commands_name(self):
+        jobs = ci.miri_proofs(self.WORKSPACE, self.WORKFLOWS["miri.yml"])
+        self.assertEqual({job: sorted(name.removeprefix("warpspec-") for name in proof.packages)
+                          for job, proof in jobs.items()},
+                         {"miri-core": ["abi", "host", "intern", "store", "tableau", "trace", "value"],
+                          "miri-tableau": ["tableau"]})
+        name, command = "miri.yml", "cargo miri test --locked -p warpspec-intern"
+        more = self.WORKFLOWS[name].replace(command, f"cargo miri test --locked -p warpspec-pcal\n          {command}")
+        self.assertIn("crates/pcal/**", self.refused(name, more))
+        renamed = self.WORKFLOWS[name].replace("outputs.run_core == 'true'", "outputs.run_cores == 'true'")
+        self.assertIn("miri-core", self.refused(name, renamed))
+
+    def plan(self, *paths):
+        with patch.object(ci, "changed_since", return_value=set(paths)), redirect_stdout(io.StringIO()) as out:
+            ci.main(["miri-plan", "--base", "BASE"])
+        return [line.partition("=")[0] for line in out.getvalue().splitlines() if line.endswith("=true")]
+
+    def test_the_miri_plan_follows_the_crates_each_job_builds(self):
+        both = ["run_core", "run_tableau"]
+        for path in (*ci.PROOF_INPUTS, ".github/workflows/miri.yml", "crates/tableau/src/gba.rs"):
+            self.assertEqual(self.plan(path), both, path)
+        for path in ("crates/trace/src/lib.rs", "crates/host/Cargo.lock", "crates/intern/src/lib.rs"):
+            self.assertEqual(self.plan(path), ["run_core"], path)
+        self.assertEqual(self.plan("scripts/miri_tableau.py"), ["run_tableau"])
+        self.assertEqual(self.plan("crates/sema/src/lib.rs", "README.md"), [])
+        with patch.object(ci, "changed_since", side_effect=subprocess.CalledProcessError(1, "git")), \
+                redirect_stdout(io.StringIO()) as out:
+            ci.miri_plan(ci.ROOT, "BASE")
+        self.assertEqual(out.getvalue(), "run_core=true\nrun_tableau=true\n")
 
 
 class JobShards(unittest.TestCase):

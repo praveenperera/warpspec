@@ -4,10 +4,38 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', 'scripts/miri_tableau.py', '.github/workflows/miri.yml']
+    paths:
+      - 'crates/abi/**'
+      - 'crates/host/**'
+      - 'crates/intern/**'
+      - 'crates/store/**'
+      - 'crates/tableau/**'
+      - 'crates/trace/**'
+      - 'crates/value/**'
+      - '.cargo/config.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'scripts/ci_impact.py'
+      - 'scripts/ci_tests.py'
+      - 'scripts/miri_tableau.py'
+      - '.github/workflows/miri.yml'
   pull_request:
     branches: [master]
-    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', 'scripts/miri_tableau.py', '.github/workflows/miri.yml']
+    paths:
+      - 'crates/abi/**'
+      - 'crates/host/**'
+      - 'crates/intern/**'
+      - 'crates/store/**'
+      - 'crates/tableau/**'
+      - 'crates/trace/**'
+      - 'crates/value/**'
+      - '.cargo/config.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'scripts/ci_impact.py'
+      - 'scripts/ci_tests.py'
+      - 'scripts/miri_tableau.py'
+      - '.github/workflows/miri.yml'
 
 concurrency:
   group: miri-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -33,27 +61,11 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] || [ -z "$BASE" ]; then
-            echo "run_core=true" >> "$GITHUB_OUTPUT"
-            echo "run_tableau=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$BASE" ]; then
+            python3 scripts/ci_tests.py miri-plan --base "$BASE" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_tests.py miri-plan >> "$GITHUB_OUTPUT"
           fi
-          changed=$(git diff --name-only --no-renames "$BASE...HEAD")
-          if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/miri\.yml|Cargo\.toml|Cargo\.lock)$'; then
-            echo "run_core=true" >> "$GITHUB_OUTPUT"
-            echo "run_tableau=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          run_core=false
-          run_tableau=false
-          if printf '%s\n' "$changed" | grep -qE '^crates/(intern|value|abi|store|host)/'; then
-            run_core=true
-          fi
-          if printf '%s\n' "$changed" | grep -qE '^(crates/(tableau|sema|syntax)/|scripts/(miri_tableau|ci_tests)\.py$)'; then
-            run_tableau=true
-          fi
-          echo "run_core=$run_core" >> "$GITHUB_OUTPUT"
-          echo "run_tableau=$run_tableau" >> "$GITHUB_OUTPUT"
 
   miri-core:
     needs: plan

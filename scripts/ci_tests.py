@@ -43,6 +43,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py matrix --soundness-only IDS   only the audit shards with these numbers (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
+  ci_tests.py miri-plan [--base REF]        which jobs of miri.yml run, as `run_<job>=<bool>`
   ci_tests.py build-linux-bins ARCHIVE      builds warpspec and its Linux test binaries once
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-cli              lists what each Windows job runs of warpspec
@@ -223,6 +224,10 @@ GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 # crates whose harnesses leave out the default features, which link the whole front end
 KANI_FLAGS = {"tableau": "--no-default-features"}
 
+# what every proof and Miri run depends on beside the sources it builds: how cargo resolves and
+# builds them, and the scripts that choose which run
+PROOF_INPUTS = (".cargo/config.toml", "Cargo.lock", "Cargo.toml", "scripts/ci_impact.py", "scripts/ci_tests.py")
+
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
 # a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time
 SERIAL_CLI = {"cache_eviction"}
@@ -333,10 +338,15 @@ def validate_groups():
             fail(f"{suite} must have at least 1 shard, not {n}")
 
 
+def workflow_jobs(source: str) -> dict[str, str]:
+    """The text of each job"""
+    blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
+    return dict(zip(blocks[1::2], blocks[2::2]))
+
+
 def validate_workflow(source):
     """Check the job dependencies in ci.yml's single-line needs lists."""
-    blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
-    jobs = dict(zip(blocks[1::2], blocks[2::2]))
+    jobs = workflow_jobs(source)
     if "GITHUB_EVENT_NAME" in source:
         fail("a step must follow the scope of the plan: a pull request can run the full batch")
     for step in re.split(r"^      - ", source, flags=re.M):
@@ -400,6 +410,18 @@ def validate_audit(root: Path) -> None:
                 fail(f"{path}:{line}: remove #[ignore] from {suite}")
 
 
+@dataclass(frozen=True)
+class Proof:
+    """What one job of a proof workflow builds and runs, beside PROOF_INPUTS and its workflow"""
+    packages: frozenset[str]
+    scripts: frozenset[str] = frozenset()
+
+    def reached(self, workspace: Workspace, workflow: str, changed: set[str]) -> bool:
+        if changed & {*PROOF_INPUTS, *self.scripts, f".github/workflows/{workflow}"}:
+            return True
+        return any(owner.name in self.packages for path in changed if (owner := workspace.owner(path)))
+
+
 def kani_crates(root: Path) -> list[str]:
     """The directories under crates/ with a Kani harness, each of which kani.yml must cover"""
     harness = re.compile(r"^\s*#\[kani::proof", re.M)
@@ -411,25 +433,86 @@ def kani_crates(root: Path) -> list[str]:
     return sorted(found)
 
 
-def validate_kani(crates: list[str], workflow: str) -> None:
-    """A change to a crate with a harness must start the workflow on a push and a pull request"""
-    for crate in crates:
-        if workflow.count(f"\n      - 'crates/{crate}/**'\n") != 2:
-            fail(f"kani.yml must list crates/{crate}/** under both paths filters")
+def kani_proofs(workspace: Workspace) -> dict[str, Proof]:
+    """The proof of each crate with a harness. Kani compiles the library, so no dev-dependency"""
+    names = {package.root: name for name, package in workspace.packages.items()}
+    return {crate: Proof(frozenset(workspace.built_from(
+                names[f"crates/{crate}/"], tests=False,
+                features="--no-default-features" not in KANI_FLAGS.get(crate, ""))))
+            for crate in kani_crates(workspace.root)}
+
+
+def miri_proofs(workspace: Workspace, workflow: str) -> dict[str, Proof]:
+    """What each job of miri.yml builds, by the commands it holds"""
+    from miri_tableau import MIRI
+
+    roots = {package.root: name for name, package in workspace.packages.items()}
+    found = {}
+    for job, block in workflow_jobs(workflow).items():
+        scripts = frozenset(re.findall(r"python3 (scripts/\S+\.py)", block))
+        commands = [shlex.split(line) for line in re.findall(r"\bcargo miri test (.+)", block)]
+        if "scripts/miri_tableau.py" in scripts:
+            commands.append(list(MIRI))
+        built: set[str] = set()
+        for command in commands:
+            given = dict(itertools.pairwise(command))
+            name = given.get("-p") or roots[given["--manifest-path"].removesuffix("Cargo.toml")]
+            built |= workspace.built_from(name, features="--no-default-features" not in command)
+        if built:
+            found[job] = Proof(frozenset(built), scripts)
+    return found
+
+
+def validate_proofs(workspace: Workspace, workflows: dict[str, str]) -> None:
+    """A change to anything a proof or Miri run is built from starts its workflow, on a push and
+    on a pull request"""
+    miri = miri_proofs(workspace, workflows["miri.yml"])
+    for name, proofs in (("kani.yml", kani_proofs(workspace)), ("miri.yml", miri)):
+        needed = {f".github/workflows/{name}", *PROOF_INPUTS}
+        for proof in proofs.values():
+            needed |= proof.scripts | {f"{workspace.packages[package].root}**" for package in proof.packages}
+        filters = re.findall(r"^    paths:\n((?:      - '.+'\n)+)", workflows[name], re.M)
+        if len(filters) != 2:
+            fail(f"{name} must list its paths for a push and for a pull request")
+        for listed_paths in filters:
+            given = set(re.findall(r"- '(.+)'", listed_paths))
+            if missing := needed - given:
+                fail(f"{name} must start on a change to {', '.join(sorted(missing))}")
+            if idle := given - needed:
+                fail(f"{name} starts on {', '.join(sorted(idle))}, which none of its jobs builds")
+    jobs = workflow_jobs(workflows["miri.yml"])
+    for job in miri:
+        flag = miri_flag(job)
+        if f"    if: needs.plan.outputs.{flag} == 'true'\n" not in jobs[job] \
+                or f"      {flag}: ${{{{ steps.plan.outputs.{flag} }}}}\n" not in jobs["plan"]:
+            fail(f"{job} in miri.yml must run when the plan sets {flag}")
 
 
 def affected_kani_crates(root: Path, changed: set[str]) -> list[str]:
-    """Kani crates directly or transitively affected by `changed` repository paths."""
-    all_kani = kani_crates(root)
-    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_impact.py",
-                 "scripts/ci_tests.py"} for p in changed):
-        return all_kani
+    """The crates whose proofs build something at the `changed` repository paths"""
     workspace = Workspace(root)
-    owners = {owner.name for path in changed if (owner := workspace.owner(path))}
-    reached = owners.union(*(workspace.dependents[name] for name in owners))
-    return [crate for crate in all_kani
-            if any(p.root == f"crates/{crate}/" and p.name in reached
-                   for p in workspace.packages.values())]
+    return [crate for crate, proof in kani_proofs(workspace).items()
+            if proof.reached(workspace, "kani.yml", changed)]
+
+
+def changed_or_all(base: str) -> set[str]:
+    """The paths changed since `base`, or one that reaches every proof when git cannot say"""
+    try:
+        return changed_since(base)
+    except subprocess.CalledProcessError:
+        return {"Cargo.toml"}
+
+
+def miri_flag(job: str) -> str:
+    return f"run_{job.removeprefix('miri-')}"
+
+
+def miri_plan(root: Path, base: str | None = None) -> None:
+    workspace = Workspace(root)
+    changed = None if base is None else changed_or_all(base)
+    for job, proof in miri_proofs(workspace, (root / ".github/workflows/miri.yml").read_text()).items():
+        runs = changed is None or proof.reached(workspace, "miri.yml", changed)
+        print(f"{miri_flag(job)}={str(runs).lower()}")
 
 
 def kani_matrix(root: Path, base: str | None = None) -> None:
@@ -437,11 +520,7 @@ def kani_matrix(root: Path, base: str | None = None) -> None:
 
     selected = kani_crates(root)
     if base is not None:
-        try:
-            changed = changed_since(base)
-        except subprocess.CalledProcessError:
-            changed = {"Cargo.toml"}
-        selected = affected_kani_crates(root, changed)
+        selected = affected_kani_crates(root, changed_or_all(base))
     jobs = [{"package": tomllib.loads((root / "crates" / crate / "Cargo.toml").read_text())
              ["package"]["name"], "flags": KANI_FLAGS.get(crate, "")}
             for crate in selected]
@@ -461,9 +540,7 @@ def validate_test_coverage(root: Path, ci_workflow: str) -> None:
     if missing_xtask:
         fail(f"XTASK_NEEDS_TLC names missing suites: {', '.join(missing_xtask)}")
 
-    blocks = re.split(r"^  ([\w-]+):$", ci_workflow.split("\njobs:\n", 1)[-1], flags=re.M)
-    jobs = dict(zip(blocks[1::2], blocks[2::2]))
-    host_block = jobs.get("host", "")
+    host_block = workflow_jobs(ci_workflow).get("host", "")
     host_suites = sorted(p.stem for p in (root / "crates/host/tests").glob("*.rs"))
     runs = [line for line in re.findall(r"^ +(cargo test .+)$", host_block, re.M) if "--no-run" not in line]
     unrun_host = [s for s in host_suites
@@ -488,7 +565,7 @@ def validate():
     validate_kept(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
-    validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
+    validate_proofs(workspace_at(ROOT), workflows)
 
 
 def cli_suites():
@@ -2206,6 +2283,10 @@ def dispatch(argv: list[str]) -> None:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:
             kani_matrix(ROOT, base)
+        case ["miri-plan"] if not extra:
+            miri_plan(ROOT)
+        case ["miri-plan", "--base", base] if not extra:
+            miri_plan(ROOT, base)
         case ["build-linux-bins", archive] if not extra:
             build_linux_bins(archive)
         case ["run", part]:
