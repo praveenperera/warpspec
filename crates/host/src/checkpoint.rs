@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use warpspec_abi::wire::claim::Request;
 use warpspec_abi::wire::{
-    CheckpointIdentity, CheckpointManifest, CheckpointRefusal, CheckpointTotals, KeyWidth, NonEmpty, SavedArena,
+    CheckpointIdentity, CheckpointManifest, CheckpointTotals, KeyWidth, NonEmpty, SavedArena,
     SavedFrontier, SavedLines, SavedVisited, SavedWords, VisitedIndex,
 };
 
@@ -702,7 +702,7 @@ fn load(dir: &Path, run: &CheckpointIdentity) -> Result<Loaded> {
 impl Session {
     /// The checkpointing of the search `request` asks of `P`, or `None` without `--checkpoint`
     /// or `--recover`; loads the checkpoint `--recover` names and catches SIGINT and SIGTERM.
-    /// A request with no checkpoint to keep fails with its [`CheckpointRefusal`], before any
+    /// A request with no checkpoint to keep fails with its [`warpspec_abi::wire::CheckpointRefusal`], before any
     /// file is touched
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, request: &Request, keys: KeyWidth) -> Result<Option<Self>> {
         Self::open_meta(P::meta(), args, request, keys)
@@ -953,6 +953,7 @@ fn restore_arena(l: &Loaded, intern: Option<InternHooks>) -> Result<()> {
 #[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use super::*;
+    use warpspec_abi::wire::CheckpointRefusal;
     use crate::generated::{ClaimSearch, WithModel};
     use crate::generated::trace_diehard::Params as Diehard;
     use crate::search::test_support;

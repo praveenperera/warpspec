@@ -9,7 +9,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Expansion, Plan, Violation, WalkedStates};
+use crate::live::{AtomFault, Expansion, Plan, WalkedStates};
 use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 

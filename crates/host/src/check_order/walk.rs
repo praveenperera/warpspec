@@ -155,7 +155,7 @@ fn behavior<P: Spec>(
     w: &WalkRequest,
     checks: Checks<'_>,
 ) -> Result<(u64, End)> {
-    let Checks { mode, deadlock, .. } = checks;
+    let Checks { deadlock, .. } = checks;
     let mut bits = vec![0; checks.properties.step_atoms.div_ceil(64).max(1)];
     let mut draws = Draws { rng: Rng::for_trace(w.seed, id), retries: Rng::retries(w.seed, id) };
     let ordinal = draws.rng.below(P::init().len() as u64);

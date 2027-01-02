@@ -133,7 +133,7 @@ pub(super) fn unreduced_liveness<'p>(
     let Some(found) = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)? else {
         return Ok(None);
     };
-    let properties = found.name(m, &g).map_err(stop)?;
+    let properties = found.name(m, &g.plan).map_err(stop)?;
     Ok(Some((properties, found.lasso, found.states)))
 }
 
