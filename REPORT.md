@@ -45,9 +45,13 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | Compile the body of a long function once | `[i \in 1..n \|-> e]` whose body computes the same way at every key is one loop over the keys in order; the first key that fails raises TLC's error | `crates/gen/tests/fixed_domains.rs`, `tests/check.rs` `a_function_of_thousands_of_keys_matches_tlc` |
 | Decide an impossible key before its domain | a key no value of the function can have raises the error without building the domain | `crates/gen/tests/recursion_ends.rs` `a_key_out_of_reach_builds_no_domain` |
 | Expect the SDP answers from the JIT again | test only | `tests/check.rs` `interned_corpus_models_check_without_a_rust_toolchain` |
+| Assign a variable only some branches assigned | after an `IF`, `CASE` or `\/` where only some paths assign `y`, a later `y' = e` gives `y` a value on the others. Its range was left out, so forced JIT stopped with `encoding_overflow` where TLC and v0.4.0 answer. Not caused by this work; found with it | `crates/gen/tests/partly_assigned.rs` (11 specs, counts from TLC) |
+| Plant the narrowed field where it is kept now | test only, see below | `crates/gen/tests/step_parity_planted_faults.rs` |
 | Check the recursive and branching models on the JIT | test only: LeastCircularSubstring Small and BufferedRandomAccessFile | `tests/corpus_gap.rs` `recursion_and_branches_compile_within_the_limit` |
 
 `crates/gen/tests/maps.rs`: `MapZSeq` and `MapZSeqTrace` were expected to be refused for possible repeats. They now compile and agree with the interpreter and with TLC (547 / 667 depth 5; exit 12 `Bad`, 277 / 280). The assertion got stricter, from "declines" to "compiles".
+
+`crates/gen/tests/step_parity_planted_faults.rs`: the fault `NarrowMask` was planted in the mask an unchanged variable was copied through. That copy no longer exists. The same fault (the unchanged `y` loses its high bit) is now planted in the mask that clears `x` beside it, as `WideClear`. The comparison must name the same state, action, variable and values as before.
 
 # Tests of v0.4.0 without a full replacement (`corpus-budget.tsv`)
 
@@ -79,7 +83,6 @@ These times are of a build without LTO. The final table uses the release profile
 - Functions with a fixed domain: 1,500, 2,000 and 4,096 keys `1..n` give TLC's answer in under 0.1 s, also with `--compact 1024` (v0.4.0: 1.8, 3.1 and 17.6 s). Stored functions over another domain of more than 64 keys, such as `0..N`, need the presence words of `cloud/jit-representation` first ("a function over more than 64 values of one kind"); the loop does not cover them.
 - `Append` to a stored sequence of 64 or more entries stops with `encoding_overflow` on forced JIT. TLC and v0.4.0 answer. It stopped before this work too. The room of a computed sequence belongs to `cloud/jit-representation`.
 - When the retry of `cloud/jit-representation` is merged, `interned_corpus_models_check_without_a_rust_toolchain` can drop its two `--seq-words` and expect `jit` instead of `interp` for the automatic choice.
-- `either` or `IF` where only some branches assign a variable: a later `y' = e` is taken as a test when its range is computed, so the range is too narrow and forced JIT stops with `encoding_overflow`. TLC and v0.4.0 answer `(IF c % 2 = 0 THEN x' = 1 /\ y' = 2 ELSE x' = 3) /\ y' = c + 2`. The branch stopped here before my work too. No wrong answer. Owner: `analysis/infer/step.rs`.
 - Final checks and the release-profile comparison have not been run on the current commit.
 
 # Not mine, seen on the way
