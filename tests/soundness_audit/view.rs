@@ -3,7 +3,7 @@
 //! order. It never prints a guessed projection or falls back to the raw state
 
 use crate::evaluation_order::{Decline, assert_declined};
-use crate::harness::{AUTO_COLD, counts};
+use crate::harness::{AUTO_COLD, active_backends, counts};
 use crate::support::{BACKENDS, between, check, check_modes, stop_totals, tlc, write_module};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -159,9 +159,10 @@ fn a_view_tlc_cannot_fingerprint_is_its_error_on_every_backend() {
         ),
     ];
     let cases = (initial.iter().map(|&v| (v, (1, 0), "view_evaluation"))).chain(later);
+    let backends = active_backends(&["jit", "interp", AUTO_COLD, "rustc"]);
     for (at, (v, totals, kind)) in cases.enumerate() {
-        let rustc = (at % 8 == 0).then_some("rustc");
-        for b in ["jit", "interp", AUTO_COLD].into_iter().chain(rustc) {
+        let sampled = |b: &&str| *b != "rustc" || at % 8 == 0;
+        for b in backends.iter().copied().filter(sampled) {
             for (run, (code, report)) in check_modes(&fingerprinted(v), FINGERPRINTED, &[], b) {
                 let at = format!("{v} on {run}: {report}");
                 assert_eq!(code, Some(75), "{at}");
