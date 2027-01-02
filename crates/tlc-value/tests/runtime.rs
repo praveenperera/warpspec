@@ -1,9 +1,9 @@
 //! Operator results that depend on the TLC class, order or forcing boundary
 use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
-    Budget, Dom, FilterFailure, Interner, Items, Lazy, Normalization, Origin,
-    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, member,
-    module_argument, stdlib, tlc_ext,
+    Budget, Dom, FilterFailure, Interner, Items, KeyWalk, Lazy, Normalization, Origin,
+    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, fun_sorted,
+    member, module_argument, stdlib, tlc_ext,
 };
 use warpspec_value::{Fault, FaultClass};
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -166,7 +166,7 @@ fn snapshots_and_normalized_identity_are_distinct() {
                     .unwrap();
             entries.push((rec, Int(99)));
         }
-        let f = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
+        let f = fun_sorted(entries, Dom::Listed, B).unwrap();
         let last = Int(tuples - 1);
         assert_eq!(f.apply(&tuple(vec![last.clone()]), B).unwrap(), Some(last));
     }
@@ -379,6 +379,10 @@ fn java_finiteness_and_enumerability_are_separate() {
     ] {
         assert!(stdlib::is_finite_set(&f, B).unwrap());
         assert!(matches!(stdlib::cardinality(&f, B), Err(Fault::Module(_))));
+        // a set built on the function asks it too, and then fails where it lists it
+        let subsets = lazy(Lazy::Subset(f.clone()));
+        assert!(stdlib::is_finite_set(&subsets, B).unwrap());
+        assert!(stdlib::is_finite_set(&lazy(Lazy::Seq(f)), B).is_err());
     }
     let set = lazy(Lazy::Interval(1, 3));
     assert_eq!(stdlib::cardinality(&set, B).unwrap(), Int(3));
@@ -943,18 +947,42 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
         formats::csv_write_record(&outer, ";", true, B).unwrap(),
         format!("a;b{NEWLINE}0;[a |-> 2, b |-> 1]{NEWLINE}")
     );
-    // TLC's rows share one array of names, so normalizing the first sorts the second's
-    // names under its values: TLC reads `Rows[2].a` as the file's `b` column
+    // sorting one record in place would put the other's values under the wrong names where
+    // TLC's Java built both on one array of names. Only that is refused: a print sorts a copy
     let (a, b) = (i.atom("a"), i.atom("b"));
+    let fields = |names: [&warpspec_sema::Atom; 2]| {
+        vec![(names[0].clone(), Int(1)), (names[1].clone(), Int(2))]
+    };
+    let shared = Value::shared_names_record(fields([&b, &a]), B).unwrap();
     assert!(matches!(
-        formats::csv_names_shared(&[b.clone(), a.clone()], 2),
-        Err(Fault::Unsupported(m)) if m.contains("sharing one array of names")
+        shared.normalize_order_in(B),
+        Err(Fault::Unsupported(m)) if m.contains("shares with other records")
     ));
-    assert_eq!(
-        formats::csv_names_shared(&[b.clone(), a.clone()], 1),
-        Ok(())
-    );
-    assert_eq!(formats::csv_names_shared(&[a, b], 2), Ok(()));
+    let printed = shared.with_print_copy(B, |v, b| v.to_tla_string(b));
+    assert_eq!(printed.unwrap(), "[a |-> 2, b |-> 1]");
+    assert_eq!(shared.to_tla_string(B).unwrap(), "[b |-> 1, a |-> 2]");
+    assert!(warpspec_tlc_value::fingerprinted(&shared).is_err());
+    // the first record normalized on a static array sorts it with its own values, which leaves
+    // the names of every other one, built before or later, beside the wrong values
+    let names = warpspec_tlc_value::order::SharedNames::default();
+    let built = || Value::sharing_record(fields([&b, &a]), &names, B);
+    let (first, last) = (built().unwrap(), built().unwrap());
+    assert_eq!(last.to_tla_string(B).unwrap(), "[b |-> 1, a |-> 2]");
+    last.normalize_order_in(B).unwrap();
+    assert_eq!(last.to_tla_string(B).unwrap(), "[a |-> 2, b |-> 1]");
+    names.check().unwrap();
+    for other in [first, built().unwrap()] {
+        assert!(matches!(
+            other.normalize_order_in(B),
+            Err(Fault::Unsupported(m)) if m.contains("sorted the names away")
+        ));
+    }
+    names.check().unwrap_err();
+    let sorted = Value::shared_names_record(fields([&a, &b]), B).unwrap();
+    let own = Value::insertion_record(fields([&b, &a]), B).unwrap();
+    for record in [sorted, own] {
+        record.normalize_order_in(B).unwrap();
+    }
     let attrs = formats::json_file_value(r#"{"b":"1","a":"2"}"#, "attrs", &i, B).unwrap();
     let root = Value::rec(
         vec![
@@ -1059,7 +1087,7 @@ fn canonical_storage_never_publishes_comparison_side_effects() {
     assert!(!eq(&u, &model, B).unwrap());
     assert_eq!(u.normalization(), Normalization::Normalized);
     let held = Value::Lazy(Lazy::Held(Items::small(vec![Int(1)]), lhs.clone()).into());
-    warpspec_tlc_value::fingerprinted(&held);
+    warpspec_tlc_value::fingerprinted(&held).unwrap();
     assert_eq!(lhs.normalization(), Normalization::Normalized);
     let invalid = lazy(Lazy::Union(set(vec![lazy(Lazy::Nat)])));
     assert!(matches!(invalid.to_tla_string(B), Err(Fault::Sourced(_))));
@@ -1505,6 +1533,10 @@ fn module_argument_diagnostics_retain_tlc_operator_names() {
         (
             formats::json_file_text(&three, B).unwrap_err(),
             "The second argument of JsonSerialize should be a sequence or record, but instead it is:\n3",
+        ),
+        (
+            formats::nd_json_file_text(&set(vec![Int(1)]), B).unwrap_err(),
+            "The second argument of ndJsonSerialize should be a sequence, but instead it is:\n{1}",
         ),
         (
             stdlib::set_to_seqs(&three, B).unwrap_err(),
@@ -2296,4 +2328,19 @@ fn all_sub_seqs_reports_the_offending_record() {
         error.message(),
         "The argument of AllSubSeqs should be a sequence, but instead it is:\n[a |-> 1]"
     );
+}
+
+/// A set enumeration asks the tuple about the record, which orders the two by size, and a
+/// function built on it asks the record, which takes no tuple for a record (TLC: 75)
+#[test]
+fn a_function_on_a_normalized_set_still_sorts_its_keys() {
+    let on = |keys: Vec<Value>| {
+        let entries = keys.into_iter().map(|k| (k, Int(0))).collect();
+        Value::built_function(entries, KeyWalk::Sorted, Dom::Listed, B)
+    };
+    let i = Interner::default();
+    let record = || Value::insertion_record(vec![(i.atom("a"), Int(0))], B).unwrap();
+    assert!(on(vec![record(), tuple(vec![Int(1), Int(2)])]).is_err());
+    assert!(on(vec![tuple(vec![Int(1)]), tuple(vec![Int(1), Int(2)])]).is_ok());
+    assert!(on(vec![record()]).is_ok());
 }

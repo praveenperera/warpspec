@@ -2,7 +2,7 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use harness::{AUTO_COLD, repo, stdout, warpspec};
+use harness::{AUTO_COLD, below_heading, repo, stdout, warpspec};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -434,7 +434,7 @@ fn interval_and_enumeration_matrix() {
                 let human = check(dir, "interp", &[]);
                 assert_eq!(human.status.code(), Some(12), "{body}");
                 assert_eq!(
-                    stdout(&human),
+                    below_heading(&stdout(&human), "M.tla with M.cfg"),
                     format!(
                         "{want}\n2 states generated, 2 distinct states found, 0 states left on queue.\n"
                     ),

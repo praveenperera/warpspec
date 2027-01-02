@@ -176,13 +176,13 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
     }
 
     // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
-    // overflows and falls back to the interpreter; with widening off the generator declines a
-    // model whose counter needs more bits
+    // overflows and falls back to the interpreter, whether or not
+    // --no-auto-widen is given
     let promote = ("WARPSPEC_TIER0_MAX_STATES", "1");
     for (env, widen, kind) in [
         (None, true, None),
         (Some(promote), true, Some("encoding")),
-        (Some(promote), false, Some("declined")),
+        (Some(promote), false, Some("encoding")),
     ] {
         let mut cmd = tier0(&forced);
         cmd.envs(env);
@@ -309,6 +309,11 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
     assert_eq!(outcome(&v), "promoted", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (64, 193, 7));
+    assert_eq!(v["tier0"]["reason"], "more than 5 distinct states", "{v}");
+    assert!(
+        v["tier0"]["seconds"].as_f64().is_some_and(|s| s > 0.0),
+        "{v}"
+    );
 }
 
 #[test]
@@ -628,10 +633,10 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (2, 3, 2));
     }
 
-    // an encoding overflow, or a counter the generator declines with widening off: TLC's
-    // violation from the interpreter
+    // an encoding overflow, with or without --no-auto-widen: TLC's violation from the
+    // interpreter
     let runaway = spec("Runaway");
-    for (extra, kind) in [(None, "encoding"), (Some("--no-auto-widen"), "declined")] {
+    for (extra, kind) in [(None, "encoding"), (Some("--no-auto-widen"), "encoding")] {
         let mut args = vec!["check", &runaway, "--cpu", "--no-cache", "--json"];
         args.extend(extra);
         let (code, v) = check(&args, &promote);

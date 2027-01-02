@@ -17,7 +17,7 @@ use crate::diag::{Phase, Range};
 use crate::lexer::{Bullet, Kw, Tk, Token, lex};
 use crate::ops::Operator;
 use opstack::OpStack;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// An error found while parsing
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,21 +55,7 @@ pub struct Parsed {
 /// semantic pass rejects in the tree
 pub fn parse_tree(src: &str) -> PResult<Parsed> {
     let lexed = lex(src);
-    let mut parser = Parser {
-        src,
-        cut: lexed.error.is_some(),
-        reached_cut: Cell::new(false),
-        deferred: None,
-        instantiated: Vec::new(),
-        toks: lexed.tokens,
-        pos: 0,
-        junctions: Vec::new(),
-        indent_frames: Vec::new(),
-        stack: OpStack::default(),
-        last_op: None,
-        proof_depth: -1,
-        proof_levels: Vec::new(),
-    };
+    let mut parser = Parser::new(src, lexed.tokens, lexed.error.is_some());
     parser.belch_def();
     let result = parser.module();
     let Some(lex_error) = lexed.error else {
@@ -93,6 +79,18 @@ pub fn parse_tree(src: &str) -> PResult<Parsed> {
             phase: Phase::Parse,
         }),
     }
+}
+
+/// What each column said that the parser read while it accepted `toks`, the tokens of a module of
+/// `src`, or none where it rejects them
+///
+/// The parser reads a column only to compare it with an open junction list's, so tokens of the
+/// same kinds and spelling, whose columns say the same, are parsed to the same tree
+pub(crate) fn column_answers(src: &str, toks: Vec<Token>) -> Option<Vec<bool>> {
+    let mut parser = Parser::new(src, toks, false);
+    parser.belch_def();
+    parser.module().ok()?;
+    Some(parser.column_answers.into_inner())
 }
 
 /// One open junction list: its bullet kind and column
@@ -127,6 +125,8 @@ pub(crate) struct Parser<'a> {
     /// nested junction lists), which must stay right of the bullet; `None` frames swallow the
     /// tokens of a nested list
     indent_frames: Vec<Option<u32>>,
+    /// Each comparison of a token's column with an open junction list's, in the order made
+    column_answers: RefCell<Vec<bool>>,
     stack: OpStack,
     /// SANY's `lastOp`: the last operator symbol parsed
     last_op: Option<&'static Operator>,
@@ -135,6 +135,25 @@ pub(crate) struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn new(src: &'a str, toks: Vec<Token>, cut: bool) -> Self {
+        Parser {
+            src,
+            toks,
+            cut,
+            instantiated: Vec::new(),
+            reached_cut: Cell::new(false),
+            deferred: None,
+            pos: 0,
+            junctions: Vec::new(),
+            indent_frames: Vec::new(),
+            column_answers: RefCell::default(),
+            stack: OpStack::default(),
+            last_op: None,
+            proof_depth: -1,
+            proof_levels: Vec::new(),
+        }
+    }
+
     fn module(&mut self) -> PResult<Module> {
         let begin = self.expect(Tk::BeginModule, "---- MODULE")?;
         let name = self.name_or_field_keyword()?;

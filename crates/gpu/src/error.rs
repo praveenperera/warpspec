@@ -56,6 +56,36 @@ pub enum SearchError {
     OrderedRecord(OrderedRecordError),
 }
 
+impl SearchError {
+    /// The typed reason a report carries, or its text
+    pub fn of_report(e: eyre::Report) -> Self {
+        let e = match e.downcast::<Self>() {
+            Ok(typed) => return typed,
+            Err(e) => e,
+        };
+        let e = match e.downcast::<Limit>() {
+            Ok(limit) => return limit.into(),
+            Err(e) => e,
+        };
+        let e = match e.downcast::<CapacityLimit>() {
+            Ok(CapacityLimit { kind, message }) => return Self::CapacityLimit { kind, message },
+            Err(e) => e,
+        };
+        let e = match e.downcast::<InitError>() {
+            Ok(init) => return Self::Init(init),
+            Err(e) => e,
+        };
+        let e = match e.downcast::<OrderedRecordError>() {
+            Ok(record) => return Self::OrderedRecord(record),
+            Err(e) => e,
+        };
+        match e.downcast::<ChecksRefusal>() {
+            Ok(refusal) => Self::Checks(refusal),
+            Err(e) => Self::Stopped(format!("{e:#}")),
+        }
+    }
+}
+
 impl fmt::Display for SearchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -195,6 +225,19 @@ impl fmt::Display for Limit {
 }
 
 impl std::error::Error for Limit {}
+
+impl From<Limit> for SearchError {
+    fn from(limit: Limit) -> Self {
+        let message = limit.to_string();
+        Self::CapacityLimit {
+            kind: limit.capacity_kind(),
+            message: match message.strip_prefix("checker error: ") {
+                Some(bare) => bare.to_owned(),
+                None => message,
+            },
+        }
+    }
+}
 
 impl From<OrderedRecordError> for SearchError {
     fn from(error: OrderedRecordError) -> Self {

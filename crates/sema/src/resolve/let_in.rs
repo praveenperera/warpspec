@@ -15,7 +15,8 @@ impl<'a> Resolver<'a> {
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let wrapped = d.is_wrapped();
-            let (entry, override_body) = match &d.origin {
+            let origin = d.origin.as_ref().map(|from| (&from.module, &from.name));
+            let (entry, override_body) = match origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
                         || self
@@ -45,33 +46,29 @@ impl<'a> Resolver<'a> {
                 // parameterized LET INSTANCE definitions dispatch through TLC's Java override
                 // table
                 Some((om, on)) if !arities.is_empty() => {
-                    match java_def_body(self.g.library, om, on, &arities, false) {
-                        Some(Expr {
-                            kind: ExprKind::Unsupported(why),
-                            ..
-                        }) => {
-                            if unqualified(&d.name) == on.as_str()
-                                && let Some((op, n)) = JavaNative::of(om, on)
-                                && n == arities.len()
-                            {
-                                (
-                                    LocalEntry::LetNative {
-                                        bi: BuiltinId::Java(op),
-                                        arities,
-                                        refusal: why,
-                                    },
-                                    // every reference is inlined or refused by LocalEntry::LetNative
-                                    Some(Expr::bool(false)),
-                                )
-                            } else {
-                                // every reference is refused by LocalEntry::LetRefused so unused
-                                // LET INSTANCE bindings do not trip startup reachability
-                                (LocalEntry::LetRefused(why), Some(Expr::bool(false)))
-                            }
-                        }
-                        Some(body) => (LocalEntry::LetDef { arities, wrapped }, Some(body)),
-                        None => (LocalEntry::LetDef { arities, wrapped }, None),
-                    }
+                    let native = JavaNative::of(om, on)
+                        .filter(|&(_, n)| unqualified(&d.name) == on.as_str() && n == arities.len())
+                        .map(|(op, _)| BuiltinId::Java(op));
+                    // a refused body is stated where the definition is referenced, so an unused
+                    // LET INSTANCE binding does not trip startup reachability
+                    let (body, refused) =
+                        match java_def_body(self.g.library, om, on, &arities, false) {
+                            Some(Expr {
+                                kind: ExprKind::Unsupported(why),
+                                ..
+                            }) => (Some(Expr::bool(false)), Err(why)),
+                            body => (body, Ok(())),
+                        };
+                    let entry = match (native, refused) {
+                        (Some(bi), passed) if body.is_some() => LocalEntry::LetNative {
+                            bi,
+                            arities,
+                            passed,
+                        },
+                        (_, Err(why)) => LocalEntry::LetRefused(why),
+                        (_, Ok(())) => LocalEntry::LetDef { arities, wrapped },
+                    };
+                    (entry, body)
                 }
                 _ => (LocalEntry::LetDef { arities, wrapped }, None),
             };

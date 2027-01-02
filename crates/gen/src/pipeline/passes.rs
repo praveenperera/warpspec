@@ -12,5 +12,10 @@ pub use super::specialize::specialize;
 /// The package of `facts`, from every pass after the analysis
 pub fn finish(facts: PipelineFacts<'_, '_>) -> Result<CompiledPackage, LowerError> {
     let state = PollState::default();
-    super::package(facts, Polling::new(&Unbounded, &state)).map_err(ControlledError::unbounded)
+    super::finished(
+        facts,
+        Polling::new(&Unbounded, &state),
+        super::lower::lower_under,
+    )
+    .map_err(ControlledError::unbounded)
 }

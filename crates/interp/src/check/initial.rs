@@ -23,23 +23,24 @@ use crate::value::{self, Value};
 
 use crate::check::dfid;
 use crate::check::failure::{At, FailedPart, Failure};
-use crate::check::judge::{Breach, Checks, ConstraintError};
+use crate::check::judge::{Breach, Checks};
 use crate::check::limits::{Limits, Progress};
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::init::InitReplay;
 use crate::check::recovery::render::Head;
 use crate::check::report::Trace;
-use crate::check::search::Search;
+use crate::check::search::{RowCounts, Search};
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
+    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, StateCheck,
+    Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InitialSite {
-    Admission,
+    Admission(StateCheck),
     Invariant(Ordinal<Invariant>),
     Property(Ordinal<InitialPart>),
 }
@@ -123,8 +124,8 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
 pub(super) enum Initial {
     /// The failure that stops the search there, if any
     Checked(Option<Failure>),
-    /// An error TLC raises checking it, in TLC's words, and its kind
-    Raised(CheckError, CheckRaised),
+    /// An error TLC raises deciding whether to keep it, in TLC's words, and its kind
+    Raised(StateCheck, CheckError, CheckRaised),
     /// An error fingerprinting a state whose variable holds an unsorted set enumeration that
     /// TLC also fails to print (`errState.toString()` throws uncaught, exit 255)
     Unprintable(String),
@@ -136,7 +137,9 @@ pub(super) enum Initial {
 impl Initial {
     pub(super) fn failure(&self) -> Option<(InitialSite, &CheckError, CheckRaised, bool)> {
         match self {
-            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised, false)),
+            Self::Raised(check, fault, raised) => {
+                Some((InitialSite::Admission(*check), fault, *raised, false))
+            }
             Self::Checked(Some(Failure::Invariant(k, at, Breach::Error { message, raised }))) => {
                 Some((
                     InitialSite::Invariant(*k),
@@ -204,6 +207,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.dfid.is_some() || self.evidence.deepened()
     }
 
+    /// What an error telling one state from another comes from
+    pub(super) fn identity(&self) -> StateCheck {
+        match self.prog.plan.view.is_some() {
+            true => StateCheck::View,
+            false => StateCheck::Fingerprint,
+        }
+    }
+
     /// How TLC's checker takes the states Init gives
     pub(super) fn init_batch(&self) -> InitBatch {
         match self.deepens() {
@@ -260,13 +271,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let initial = if batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(crate::eval::Stage::Ordered);
-            let built = enumerate_init(
-                m,
-                init,
-                &mut next,
-                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
-                None,
-            );
+            let mut collect = |vars: &[Option<Value>], act: &_| all.collect(m, vars, act);
+            let mut sink = Sink::Batch(&mut collect);
+            let built = m.output.regenerated.of_init(self.graph.is_some(), || {
+                enumerate_init(m, init, &mut next, &mut sink, None)
+            });
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
                 return self.failed_generation(f.fault, &mut level).map(T::from);
@@ -277,6 +286,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         } else {
             None
         };
+        let reports = self.graph.is_some();
         let res = {
             let this = &mut *self;
             let (found, level, unprintable, live_init_err) =
@@ -290,7 +300,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
                     Err(f) => match CheckRaised::of(&f) {
-                        Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
+                        Some(raised) => {
+                            Initial::Raised(this.identity(), CheckError::raised(f)?, raised)
+                        }
                         None => return Err(f),
                     },
                 };
@@ -376,7 +388,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     .as_mut()
                     .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
                 m.enter_stage(crate::eval::Stage::Ordered);
-                let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+                let out = m.output.regenerated.of_init(reports, || {
+                    enumerate_init(m, init, &mut next, &mut sink, fork)
+                });
                 m.enter_stage(crate::eval::Stage::Search);
                 out
             }
@@ -465,6 +479,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if let Some(g) = &mut self.graph {
             let states = level.iter().map(|&id| &*self.nodes[id as usize].state);
             g.init(self.m, self.stats.generated, states)?;
+            self.orbit_step(true)?;
         }
         self.within_limits()?;
 
@@ -533,18 +548,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             Ok(false) => None,
             Err(error) => {
-                let (index, why, raised) = match error {
-                    ConstraintError::NotBoolean(i, why) => (i, why, CheckRaised::NotBoolean),
-                    ConstraintError::Raised(i, f) => {
-                        let Some(raised) = CheckRaised::of(&f) else {
-                            return Err(f);
-                        };
-                        (i, CheckError::raised(f)?, raised)
-                    }
-                };
+                let (index, why, raised) = error.raised()?;
                 self.evidence
                     .failed_constraint(self.m, State::Built(&t), index, raised)?;
-                return Ok(Initial::Raised(why, raised));
+                let check = self.prog.written_constraints.checks(index);
+                return Ok(Initial::Raised(check, why, raised));
             }
         };
         if kept.is_none() {
@@ -570,7 +578,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Admitted::New(id) => id,
                     Admitted::Seen(id) => {
                         if let Some(g) = &mut self.live
-                            && g.view
+                            && g.view()
                         {
                             g.check_alias(self.m, id, norm.as_ref().unwrap_or(&t))?;
                         }
@@ -578,17 +586,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 };
                 level.push_within_capacity(id);
-                if let Some(g) = &mut self.live {
-                    let _level = self.m.at_level(1);
-                    let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    if let Some((atom, err)) = failed {
-                        let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
-                        return Ok(Initial::LiveError(InitAtomError {
-                            state: id,
-                            atom,
-                            error,
-                        }));
-                    }
+                if let Some(g) = &mut self.graph {
+                    let state = &self.nodes[id as usize].state;
+                    g.initial(self.m, state, self.stats.generated, level.len() as u64)?;
+                }
+                if let Some((atom, err)) = self.liveness_init(id)? {
+                    let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
+                    return Ok(Initial::LiveError(InitAtomError {
+                        state: id,
+                        atom,
+                        error,
+                    }));
                 }
                 (At::Kept(id), norm.unwrap_or(t))
             }
@@ -621,7 +629,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let name = name.clone();
                         let passed = self.evidence.violation(k, &name)?;
                         let f = Failure::Invariant(k, at.clone(), Breach::False);
+                        // the states of Init are counted one by one
+                        self.row = Some(RowCounts {
+                            generated: 0,
+                            queue: level.len() as u64,
+                        });
                         let decision = self.recover(RecoverFrom::Continued(&f, passed))?;
+                        self.row = None;
                         let mut trace = self.render(&self.path(&at), Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         let display = self.take_display();
@@ -698,7 +712,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let result = self.replay_init(cause, level)?;
         let closed = match &result.0 {
             Verdict::InitError { at, .. } => match at {
-                InitStep::Predicate | InitStep::State(_) => true,
+                InitStep::Predicate | InitStep::State(..) => true,
                 InitStep::Incomplete | InitStep::Unprintable => false,
             },
             Verdict::InvariantError { at, .. } => match at {
@@ -754,7 +768,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             ),
             Verdict::InitError {
                 message,
-                at: InitStep::State(totals),
+                at: InitStep::State(_, totals),
             } if !cont.is_empty() => (
                 ContinueKind::InitError {
                     message: message.clone(),

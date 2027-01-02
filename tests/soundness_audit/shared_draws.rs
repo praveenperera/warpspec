@@ -8,9 +8,10 @@
 //! refused, is drawn from
 
 use crate::gen_error_class::{Answer, forced};
+use crate::harness::AUTO_COLD;
 use crate::support::{
-    BACKENDS, Expect, Tlc, assert_every_redrawn_run, assert_every_run, assert_report, check,
-    write_spec,
+    BACKENDS, Ends, Expect, Tlc, assert_every_redrawn_run, assert_every_run, assert_report, check,
+    ends_as, write_spec,
 };
 
 #[test]
@@ -27,6 +28,174 @@ fn an_interval_past_max_set_size_is_drawn_from_unlisted() {
         &[],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
+}
+
+/// How `ASSUME` ends where it draws
+#[derive(Clone, Copy)]
+enum Assumed {
+    Holds,
+    /// The error `RandomElement` fails with, which its message holds
+    Fails(&'static str),
+}
+
+/// TLC draws from an interval by its size, a function or tuple part by part, and any other set
+/// by listing it (`TLC.RandomElement`). A 64-bit check counts an interval past 32 bits, which
+/// the interpreter refused under either policy. TLC fails on a set it cannot list, a set with
+/// no member and a value that is no set, which the interpreter refused too
+#[test]
+fn a_draw_fails_only_on_a_set_tlc_cannot_draw_from() {
+    use Assumed::{Fails, Holds};
+    const EMPTY: Assumed = Fails("random element of the empty set");
+    const GROWN: Assumed = Fails("too many elements (>1000000)");
+    const WIDE: Assumed = Fails("exceeds the maximum representable size (32bits)");
+    // each ASSUME with its end in 64 bits and under --tlc-ints
+    let cases = [
+        ("RandomElement(0..2147483647) >= 0", Holds, WIDE),
+        ("RandomElement(0..2147483646) >= 0", Holds, Holds),
+        (
+            r"RandomElement((-2147483647)..2147483647) \in Int",
+            Holds,
+            WIDE,
+        ),
+        (
+            r"RandomElement([{1} -> 0..2147483647])[1] \in Nat",
+            Holds,
+            WIDE,
+        ),
+        (
+            r"RandomElement({1} \X (0..2147483647))[2] \in Nat",
+            Holds,
+            WIDE,
+        ),
+        (
+            r"RandomElement(SUBSET (1..12)) \subseteq 1..12",
+            Holds,
+            Holds,
+        ),
+        (
+            r"RandomElement(SUBSET (1..32)) \subseteq 1..32",
+            Fails("SUBSET (1..32)"),
+            Fails("SUBSET (1..32)"),
+        ),
+        (
+            r"RandomElement(UNION {[1..80 -> BOOLEAN]})[1] \in BOOLEAN",
+            GROWN,
+            GROWN,
+        ),
+        ("RandomElement({}) = 1", EMPTY, EMPTY),
+        ("RandomElement(1..0) = 1", EMPTY, EMPTY),
+        (r"RandomElement({1} \cap {2}) = 1", EMPTY, EMPTY),
+        ("RandomElement([{1} -> {}])[1] = 1", EMPTY, EMPTY),
+        ("RandomElement([{} -> {}]) = <<>>", Holds, Holds),
+        (
+            "RandomElement(1) = 1",
+            Fails("which is not a finite set"),
+            Fails("which is not a finite set"),
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (expr, wide, narrow) in cases {
+        let tla = format!("---- MODULE M ----\nEXTENDS Integers, TLC\nASSUME {expr}\n====\n");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, "");
+        for (flags, want) in [(vec![], wide), (vec!["--tlc-ints".to_string()], narrow)] {
+            // no search starts, so the storage modes add nothing
+            for backend in ["interp", "jit", AUTO_COLD] {
+                let (code, v) = check(&spec, &conf, backend, &flags);
+                let at = format!("{expr} {flags:?} on {backend}: {v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                match want {
+                    Holds => assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}"),
+                    Fails(why) => {
+                        assert_eq!((code, &v["result"]), (Some(10), &"error".into()), "{at}");
+                        assert_eq!(v["error"]["kind"], "assumption", "{at}");
+                        assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                        let message = v["error"]["message"].as_str().expect("a message");
+                        assert!(message.contains(why), "{at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A state draws anew, so a check whose states draw gives no answer. A set TLC cannot draw from
+/// fails whatever it would draw, so the error is TLC's with its counts and trace. A definition
+/// that fails at startup is left for the state that reads it, as `C` is
+#[test]
+fn a_state_that_cannot_draw_fails_as_tlcs_does() {
+    let ints: &[&str] = &["--tlc-ints"];
+    let error = |code, kind, counts| Ends::Fails { code, kind, counts };
+    let step = "Init == x = 0\nNext == x < 3 /\\ x' = IF x = 2 THEN RandomElement({}) ELSE x + 1";
+    let count = "Init == x = 0\nNext == x < 3 /\\ x' = x + 1";
+    let initial = "Init == x \\in 0..3\nNext == x' = x";
+    let constant = "C == RandomElement(0..2147483647)\nInit == x = C\nNext == x' = C";
+    for (body, inv, flags, want, trace) in [
+        (
+            step,
+            "x >= 0",
+            &[][..],
+            error(75, "next_evaluation", (3, 3, 3)),
+            3,
+        ),
+        (
+            count,
+            "x < 2 \\/ RandomElement({}) = 1",
+            &[],
+            error(76, "evaluation", (3, 3, 3)),
+            3,
+        ),
+        (
+            initial,
+            "x < 2 \\/ RandomElement([{1} -> 1..0]) = <<1>>",
+            &[],
+            error(75, "evaluation", (3, 3, 1)),
+            1,
+        ),
+        (
+            initial,
+            "x < 2 \\/ RandomElement(0..(2147483645 + x)) >= 0",
+            ints,
+            error(75, "evaluation", (3, 3, 1)),
+            1,
+        ),
+        (
+            constant,
+            "x >= 0",
+            ints,
+            error(75, "init_evaluation", (0, 0, 0)),
+            0,
+        ),
+        // what the search would draw is TLC's own, so a set it can draw from is no answer
+        (
+            initial,
+            "x < 2 \\/ RandomElement({1}) = 1",
+            &[],
+            Ends::Stops,
+            0,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\n{body}\nInv == {inv}\n====\n"
+        );
+        let (spec, conf) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&spec, &conf, backend, &flags);
+            let at = format!("{body} {inv} on {backend}");
+            ends_as(&at, code, &v, want);
+            assert_eq!(
+                v["trace"].as_array().map_or(0, Vec::len),
+                trace,
+                "{at}: {v}"
+            );
+        }
+    }
 }
 
 /// An argument of an expression call is cached for that call alone, as TLC's `evalAppl` makes

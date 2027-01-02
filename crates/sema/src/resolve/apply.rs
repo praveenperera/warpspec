@@ -40,9 +40,11 @@ impl<'a> Resolver<'a> {
                 return undefined(n);
             }
             return match entry {
-                LocalEntry::LetNative { refusal, .. } | LocalEntry::LetRefused(refusal) => {
-                    mk(ExprKind::Unsupported(refusal))
+                LocalEntry::LetNative {
+                    passed: Err(refusal),
+                    ..
                 }
+                | LocalEntry::LetRefused(refusal) => mk(ExprKind::Unsupported(refusal)),
                 LocalEntry::Val if matches!(expected, Argument::Infer) => self.expr(a),
                 LocalEntry::LetDef { arities, .. }
                     if matches!(expected, Argument::Infer) && arities.is_empty() =>
@@ -190,15 +192,15 @@ impl<'a> Resolver<'a> {
                 return mark_var(undefined(name));
             }
             match e {
-                LocalEntry::LetNative {
-                    bi,
-                    arities,
-                    refusal,
-                } => {
+                LocalEntry::LetNative { bi, arities, .. } => {
                     if arities.len() == args.len() {
                         return mark_var(self.apply_native(bi, &arities, args));
                     }
-                    return mark_var(mk(ExprKind::Unsupported(refusal)));
+                    return mark_var(unsupported(format!(
+                        "{name}, a Java method of {} arguments, applied to {}",
+                        arities.len(),
+                        args.len()
+                    )));
                 }
                 LocalEntry::LetRefused(refusal) => {
                     return mark_var(mk(ExprKind::Unsupported(refusal)));

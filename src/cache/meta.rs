@@ -8,7 +8,6 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     types::GenerationLimit,
@@ -45,7 +44,6 @@ pub(super) struct JitMeta {
     pub(super) layout: Layout,
     pub(super) intern: Option<Intern>,
     pub(super) init_stop: Option<InitStop>,
-    pub(super) unkeyed_init: Vec<UnkeyedInit>,
     pub(super) checks_liveness: bool,
     pub(super) slot_famw: Option<u64>,
     temps: usize,
@@ -68,7 +66,6 @@ impl JitMeta {
             layout: package.layout().clone(),
             intern: m.intern.clone(),
             init_stop: m.meta.init_stop.clone(),
-            unkeyed_init: m.meta.unkeyed_init.clone(),
             checks_liveness: package.checks_liveness(),
             slot_famw: m.shape().map(|s| s.famw),
             temps: package.temps(),

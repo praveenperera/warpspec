@@ -70,6 +70,9 @@ mod temporal_shape;
 #[path = "soundness_audit/operator_scope.rs"]
 mod operator_scope;
 
+#[path = "soundness_audit/copied_operators.rs"]
+mod copied_operators;
+
 #[path = "soundness_audit/check_order.rs"]
 mod check_order;
 
@@ -121,6 +124,9 @@ mod tlc_eval;
 mod liveness_after_stop;
 #[path = "soundness_audit/liveness_atoms.rs"]
 mod liveness_atoms;
+
+#[path = "soundness_audit/init_error_totals.rs"]
+mod init_error_totals;
 
 #[path = "soundness_audit/init_effects.rs"]
 mod init_effects;
@@ -232,6 +238,12 @@ mod init_order;
 
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
+
+#[path = "soundness_audit/unlistable_successor.rs"]
+mod unlistable_successor;
+
+#[path = "soundness_audit/trace_end.rs"]
+mod trace_end;
 
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;

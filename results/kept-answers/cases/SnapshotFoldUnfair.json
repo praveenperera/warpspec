@@ -1,0 +1,509 @@
+{
+  "case": {
+    "id": "SnapshotFoldUnfair",
+    "spec": "specs/regress/SnapshotFold.tla",
+    "cfg": "SnapshotFoldUnfair"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SnapshotFold.tla": "6f1b4f7a3b84ff2254bdc706409cf7b1161060013f8ed4dba548ac07999f2eb7",
+    "SnapshotFoldUnfair.cfg": "75f37ab5556359ba908fef9abb5afd8df3663a285f5f02a84ffa1699d7fca366"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 1763,
+          "distinct": 860,
+          "depth": 9
+        },
+        "failure": {
+          "properties": [
+            "Terminates"
+          ]
+        },
+        "trace": [
+          {
+            "bal": "(n1 :> 4 @@ n2 :> 4)",
+            "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{}"
+          },
+          {
+            "bal": "(n1 :> 4 @@ n2 :> 3)",
+            "inbox": "(n1 :> <<(\"amt\" :> 1 @@ \"kind\" :> \"money\" @@ \"src\" :> n2)>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1}"
+          },
+          {
+            "bal": "(n1 :> 5 @@ n2 :> 3)",
+            "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1}"
+          },
+          {
+            "bal": "(n1 :> 5 @@ n2 :> 2)",
+            "inbox": "(n1 :> <<(\"amt\" :> 1 @@ \"kind\" :> \"money\" @@ \"src\" :> n2)>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1, t2}"
+          },
+          {
+            "bal": "(n1 :> 6 @@ n2 :> 2)",
+            "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1, t2}"
+          }
+        ],
+        "back_to": 5,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 1763,
+          "distinct": 860,
+          "depth": 9
+        },
+        "failure": {
+          "properties": [
+            "Terminates"
+          ]
+        },
+        "trace": [
+          {
+            "bal": "(n1 :> 4 @@ n2 :> 4)",
+            "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{}"
+          },
+          {
+            "bal": "(n1 :> 4 @@ n2 :> 3)",
+            "inbox": "(n1 :> <<(\"amt\" :> 1 @@ \"kind\" :> \"money\" @@ \"src\" :> n2)>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1}"
+          },
+          {
+            "bal": "(n1 :> 5 @@ n2 :> 3)",
+            "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1}"
+          },
+          {
+            "bal": "(n1 :> 5 @@ n2 :> 2)",
+            "inbox": "(n1 :> <<(\"amt\" :> 1 @@ \"kind\" :> \"money\" @@ \"src\" :> n2)>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1, t2}"
+          },
+          {
+            "bal": "(n1 :> 6 @@ n2 :> 2)",
+            "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+            "snap": "(n1 :> NULL @@ n2 :> NULL)",
+            "spent": "{t1, t2}"
+          }
+        ],
+        "back_to": 5,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1763,
+            "distinct": 860,
+            "depth": 9
+          },
+          "failure": {
+            "properties": [
+              "Terminates"
+            ]
+          },
+          "trace": [
+            {
+              "bal": "(n1 :> 4 @@ n2 :> 4)",
+              "inbox": "(n1 :> <<>> @@ n2 :> <<>>)",
+              "snap": "(n1 :> NULL @@ n2 :> NULL)",
+              "spent": "{}"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

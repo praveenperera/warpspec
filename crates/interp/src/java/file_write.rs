@@ -133,13 +133,38 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// The error Java raises where it cannot open the file, with the directory it is in
+    fn check_opens(
+        &self,
+        host: &HostServices,
+        op: JavaNative,
+        writer: FileWriter,
+        path: &str,
+        p: &Path,
+    ) -> R<()> {
+        self.check_open(host, writer, p, path)?;
+        if !writer.creates_parents()
+            && self.parent_of(op, host.reads(), p, path)? == Parent::Missing
+        {
+            return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
+        }
+        Ok(())
+    }
+
     fn write_now(&self, op: JavaNative, writer: FileWriter, path: &str, data: &[u8]) -> R<()> {
         let p = self.path(path, short_name(op))?;
         // CSV, Json and CBOR writers return TRUE on success, unlike Serialize and IOExec
         if self.stage.get() == Stage::Startup
             && let Some(host) = self.authority.host()
-            && host.startup_write(&p) == StartupWrite::Committed
+            && host.startup_write(&p) == StartupWrite::Withheld
         {
+            self.check_opens(host, op, writer, path, &p)?;
+            if host.write_denied(&p) {
+                return Err(Fault::unsupported(format!(
+                    "{} writes {path}, which this user may not open",
+                    op.name()
+                )));
+            }
             return Ok(());
         }
         self.write_opened(op, writer, path, &p, || (data, ()))
@@ -156,11 +181,7 @@ impl<'p> Machine<'p> {
         encode: impl Fn() -> (B, T),
     ) -> R<T> {
         self.write_with(op, p, path, |granted| {
-            self.check_open(granted.host(), writer, p, path)?;
-            let reads = granted.host().reads();
-            if !writer.creates_parents() && self.parent_of(op, reads, p, path)? == Parent::Missing {
-                return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
-            }
+            self.check_opens(granted.host(), op, writer, path, p)?;
             let (data, result) = encode();
             granted
                 .write_bytes(

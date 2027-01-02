@@ -170,6 +170,7 @@ const RULES: &[(&str, &[&str])] = &[
             "interacting_failures",
             "possible_dump",
             "stop_order_totals",
+            "trace_end",
         ],
     ),
     (
@@ -301,6 +302,10 @@ const RULES: &[(&str, &[&str])] = &[
             "domain_forms",
             "liveness_atoms",
         ],
+    ),
+    (
+        "crates/gen/src/pipeline/specialize/unlisted",
+        &["unlistable_successor", "lazy_fingerprint"],
     ),
     (
         "crates/gen/src/pipeline/specialize/env",
@@ -599,8 +604,20 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "crates/interp/src/check/recovery",
+        &["init_error_totals", "trace_end"],
+    ),
+    ("crates/abi/src/trace_recovery", &["trace_end"]),
+    ("crates/interp/src/eval/lazy", &["init_error_totals"]),
+    ("crates/interp/src/eval/made", &["init_error_totals"]),
+    (
         "crates/interp/src/finalize",
-        &["startup_effects", "interacting_failures", "record_order"],
+        &[
+            "startup_effects",
+            "interacting_failures",
+            "record_order",
+            "trace_end",
+        ],
     ),
     (
         "crates/interp/src/fingerprint",
@@ -631,7 +648,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/load",
-        &["fresh_constants", "startup_scope", "property_setup"],
+        &[
+            "fresh_constants",
+            "startup_scope",
+            "property_setup",
+            "copied_operators",
+        ],
     ),
     (
         "crates/interp/src/startup",
@@ -663,7 +685,11 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/diagnostic",
-        &["assert_error_text", "tlc_module_errors"],
+        &[
+            "assert_error_text",
+            "init_error_totals",
+            "tlc_module_errors",
+        ],
     ),
     ("crates/interp/src/render", RECORDS),
     (
@@ -704,7 +730,10 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/pcal/", &["startup_errors"]),
     ("crates/ptx/", ENGINE_TESTS),
     ("crates/ptx/fixtures/", &["liveness_atoms"]),
-    ("crates/sema/", &["operator_scope", "instance_refs"]),
+    (
+        "crates/sema/",
+        &["operator_scope", "instance_refs", "copied_operators"],
+    ),
     ("crates/sema/src/actions", &["action_split", "primed_split"]),
     ("crates/sema/src/cfg", &["config_props", "property_setup"]),
     (
@@ -714,7 +743,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/jvm", &["jvm_properties"]),
     (
         "crates/sema/src/let_instance",
-        &["let_instance_params", "local_instance", "let_instance_java"],
+        &[
+            "let_instance_params",
+            "local_instance",
+            "let_instance_java",
+            "copied_operators",
+        ],
     ),
     (
         "crates/sema/src/level",
@@ -727,7 +761,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/order", &["startup_scope", "hostile_text"]),
     (
         "crates/sema/src/overrides",
-        &["overrides", "local_instance"],
+        &["overrides", "local_instance", "copied_operators"],
     ),
     (
         "crates/sema/src/symmetry",
@@ -757,7 +791,13 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/store/src/memory", &["allocation"]),
     (
         "crates/syntax/",
-        &["surrogates", "shadowing", "strict_text", "cfg_reading"],
+        &[
+            "surrogates",
+            "shadowing",
+            "strict_text",
+            "cfg_reading",
+            "copied_operators",
+        ],
     ),
     (
         "crates/tableau/",
@@ -1248,6 +1288,13 @@ mod tests {
             ),
             ("src/cache/key.rs", &["continue_invariants", "warm_cache"]),
             ("crates/interp/src/check/store.rs", &["first_failure"]),
+            (
+                "crates/interp/src/check/recovery/init.rs",
+                &["init_error_totals"],
+            ),
+            ("crates/interp/src/diagnostic.rs", &["init_error_totals"]),
+            ("crates/interp/src/eval/lazy.rs", &["init_error_totals"]),
+            ("crates/interp/src/eval/made.rs", &["init_error_totals"]),
             (
                 "crates/interp/src/check/witness/path.rs",
                 &["first_failure"],

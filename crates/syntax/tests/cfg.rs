@@ -196,6 +196,49 @@ fn scoped_values_and_keyword_model_values() {
     assert!(c.check_deadlock());
 }
 
+/// Values given for one module stay beside the plain ones, each in the order it is written,
+/// whichever module or section they are in
+#[test]
+fn scoped_values_are_kept_apart_in_order() {
+    let c = cfg::parse(
+        "Main.cfg",
+        "CONSTANTS\n  A = 1\n  B = [M]b\n  F <- G\n  C = [N]{1, 2}\n  D = {x}\nCONSTANT E = [M]2\n  T = {NEXT, INIT}\n  N = NEXT\n  V = [M]3\nINIT Init\nNEXT Next\n",
+    )
+    .unwrap();
+    assert_eq!(
+        c.values()
+            .map(|(x, v)| (x.as_str(), v.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("A", Value::Int(1)),
+            ("D", Value::Set(vec![model("x")])),
+            ("T", Value::Set(vec![model("NEXT"), model("INIT")])),
+            ("N", model("NEXT")),
+        ]
+    );
+    assert_eq!(
+        c.scoped_values()
+            .map(|(m, x, v)| (m.as_str(), x.as_str(), v.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("M", "B", model("b")),
+            ("N", "C", Value::Set(vec![Value::Int(1), Value::Int(2)])),
+            ("M", "E", Value::Int(2)),
+            ("M", "V", Value::Int(3)),
+        ]
+    );
+    assert_eq!(
+        c.replacements()
+            .map(|(x, y)| (x.as_str(), y.as_str()))
+            .collect::<Vec<_>>(),
+        [("F", "G")]
+    );
+    assert_eq!(name(&c.init), Some("Init"));
+    assert_eq!(name(&c.next), Some("Next"));
+    let err = cfg::parse("Main.cfg", "CONSTANT Val = [M]{1 2}\nINIT Init\n").unwrap_err();
+    assert!(err.to_string().contains("Main.cfg"), "{err}");
+}
+
 #[test]
 fn model_values_symmetry_and_trailing_comments() {
     let c = parse_repo("specs/sym/Paxos/MCPaxos.cfg");

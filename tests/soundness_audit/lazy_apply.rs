@@ -3,6 +3,10 @@
 //! a key it never reaches (here a division by zero at `i = 1`) is no error. The generator
 //! once built the whole function in those two forms and stopped (exit 75) where TLC passes
 
+#[path = "lazy_apply/built.rs"]
+mod built;
+#[path = "lazy_apply/mixed.rs"]
+mod mixed;
 #[path = "lazy_apply/stored.rs"]
 mod stored;
 
@@ -11,8 +15,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Answer, Decline, Refusals, assert_answer, assert_declined, check_all_modes_declined,
-    forces_compiled,
+    Answer, Decline, Refusals, assert_answer, assert_declined, assert_declined_after,
+    check_all_modes_declined, forces_compiled,
 };
 use crate::harness::{counts, json, run};
 use crate::support::{
@@ -20,21 +24,15 @@ use crate::support::{
     write_spec,
 };
 
-// a lazy lambda binds a prefix of a long key but its graph tests the full tuple
-const WRONG_WIDTH: Refusals = Refusals {
-    compiled: UNBUILT,
-    ..Refusals::same(Decline::Runner(
-        "applying a function of 2 bounds at a tuple of length 3",
-    ))
-};
-const OPAQUE: Decline = Decline::Generation("startup kept a lazy function or filter");
-const SHARED_WIDTH: Refusals = Refusals {
-    interp: WRONG_WIDTH.interp,
-    cold: Decline::Generation(
-        "applying a function of 2 bounds at a tuple of length 3. Compilation stopped because startup kept a lazy function or filter",
-    ),
-    compiled: OPAQUE,
-};
+// startup keeps one recursive function for every use, and only its domain is known here
+const KEPT_WIDTH: Decline =
+    Decline::Runner("applying a function of 2 bounds at a tuple of length 3, which TLC answers");
+/// A definition startup keeps whose value is no function, or one an infinite domain keeps unlisted
+const OPAQUE: Decline =
+    Decline::Generation("a lazy function or filter lives in one machine, and TLC holds it unbuilt");
+/// TLC tests the key against the domain of an unbuilt function and looks it up in a built one
+const DIFFERS: Decline =
+    Decline::Generation("a test of a key that fails only where TLC has not built the function");
 
 /// Check the exact interpreter answer even when a forced search cannot use the same keys
 fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, want: Answer) {
@@ -47,10 +45,43 @@ fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, 
     });
 }
 
+/// Checks the interpreter and the default engine give `want`, and hands each run of a compiled
+/// search to `compiled`
+fn check_compiled_to(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    want: &Answer,
+    compiled: impl Fn(&str, Option<i32>, &Value),
+) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        if crate::gen_error_class::forced_run(at) {
+            compiled(at, code, v);
+        } else {
+            assert_answer(at, code, v, want);
+        }
+    });
+}
+
+/// Checks every engine gives `want`, the compiled searches unless they stop for `why`
+fn check_compiled(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    why: Option<Decline>,
+    want: Answer,
+) {
+    match why {
+        Some(why) => check_conversion(dir, name, tla, cfg, why, want),
+        None => check_kept_function(dir, name, tla, cfg, want),
+    }
+}
+
 const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
 const UNPLANNED: Decline = Decline::Runner("unsupported builtin in compiled model");
-const SHARED_UPDATE: Decline =
-    Decline::Generation("EXCEPT without a fresh, repeatable lazy function domain");
+
 const FAILING_ENTRY: Decline = Decline::Generation(
     r"unsupported feature: a function entry that fails, which TLC may never build: The second argument of \div is 0.",
 );
@@ -75,33 +106,9 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
     }
 }
 
-fn check_opaque_function(dir: &Path, name: &str, tla: &str, cfg: &str, want: Answer) {
-    check_opaque_after(dir, name, tla, cfg, &[], want);
-}
-
-fn check_opaque_after(
-    dir: &Path,
-    name: &str,
-    tla: &str,
-    cfg: &str,
-    startup: &[&str],
-    want: Answer,
-) {
-    use crate::gen_error_class::{check_every_mode, forced_run};
-
-    check_every_mode(dir, name, tla, cfg, |at, code, v| {
-        if forced_run(at) {
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-            for key in ["stats", "stopped_bfs", "compiled_bfs", "trace", "violation"] {
-                assert!(v[key].is_null(), "{at}: {v}");
-            }
-            assert_eq!(v["prints"], json!(startup));
-        } else {
-            assert_answer(at, code, v, &want);
-        }
+fn check_kept_function(dir: &Path, name: &str, tla: &str, cfg: &str, want: Answer) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        assert_answer(at, code, v, &want);
     });
     // also require the right answer when automatic selection starts without tier zero
     let (spec, conf) = write_spec(dir, name, tla, cfg);
@@ -143,20 +150,29 @@ fn a_product_requests_the_graph_only_after_tuple_conversion_fails() {
     ] {
         let defs = format!("F == [{binds} |-> 0]");
         let tla = shared_model(name, &defs, "x = 0", "x' = 1", inv);
-        check_opaque_function(dir.path(), name, &tla, SHARED_CFG, want);
+        check_kept_function(dir.path(), name, &tla, SHARED_CFG, want);
     }
 
     // The body raises before the product can reject a non-integer key.
     // Unlike a bad key, a module error in an initial check prints no state.
-    for (suffix, body) in [("Div", r"1 \div 0"), ("Assert", r#"Assert(FALSE, "boom")"#)] {
+    let failing = "a function entry that fails, which TLC may never build: boom";
+    for (suffix, body, why) in [
+        ("Div", r"1 \div 0", FAILING_ENTRY),
+        (
+            "Assert",
+            r#"Assert(FALSE, "boom")"#,
+            Decline::Generation(failing),
+        ),
+    ] {
         let defs = format!(r"F == [s \in SUBSET {{1}} |-> {body}]");
         let name = format!("ProductBody{suffix}");
         let tla = shared_model(&name, &defs, "x = 0", "x' = 1", r"F \in ({1} \X {2})");
-        check_opaque_function(
+        check_conversion(
             dir.path(),
             &name,
             &tla,
             SHARED_CFG,
+            why,
             Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
         );
         let next = format!("{name}Next");
@@ -167,11 +183,12 @@ fn a_product_requests_the_graph_only_after_tuple_conversion_fails() {
             r"F \in ({1} \X {2}) /\ x' = 1",
             "x <= 1",
         );
-        check_opaque_function(
+        check_conversion(
             dir.path(),
             &next,
             &tla,
             SHARED_CFG,
+            why,
             Answer::error(75, "next_evaluation", (1, 1, 1), &trace),
         );
     }
@@ -182,23 +199,24 @@ fn an_empty_graph_does_not_change_the_number_of_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &[]);
     let pass = Answer::passed((2, 3, 2));
-    for (suffix, expr, want) in [
-        ("Len", "Len(F) = 0", error),
-        ("Seq", r"F \in Seq({0})", error),
-        ("Head", "Head(F) = 0", error),
-        ("Tail", "Tail(F) = <<>>", error),
-        ("SubSeq", "SubSeq(F, 1, 0) = <<>>", error),
-        ("Append", "Append(F, 1) = <<1>>", error),
-        ("Concat", r"(F \o <<1>>) = <<1>>", error),
-        ("ConcatRight", r"(<<1>> \o F) = <<1>>", error),
-        ("Tuple", "<<>> = F", pass),
-        ("Product", r"F \notin ({1} \X {2})", pass),
+    let arity = Some(EMPTY_ARITY);
+    for (suffix, expr, why, want) in [
+        ("Len", "Len(F) = 0", arity, error),
+        ("Seq", r"F \in Seq({0})", arity, error),
+        ("Head", "Head(F) = 0", arity, error),
+        ("Tail", "Tail(F) = <<>>", arity, error),
+        ("SubSeq", "SubSeq(F, 1, 0) = <<>>", arity, error),
+        ("Append", "Append(F, 1) = <<1>>", arity, error),
+        ("Concat", r"(F \o <<1>>) = <<1>>", arity, error),
+        ("ConcatRight", r"(<<1>> \o F) = <<1>>", arity, error),
+        ("Tuple", "<<>> = F", None, pass),
+        ("Product", r"F \notin ({1} \X {2})", None, pass),
     ] {
         let name = format!("MultiBindConverted{suffix}");
         let defs = format!("F == [{MULTI} |-> 0]");
         let inv = format!(r"F = F /\ {expr}");
         let tla = shared_model(&name, &defs, "x = 0", "x' = 1", &inv);
-        check_opaque_function(dir.path(), &name, &tla, SHARED_CFG, want);
+        check_compiled(dir.path(), &name, &tla, SHARED_CFG, why, want);
     }
     for (name, expr, want) in [
         ("LocalLen", "Len(f) = 0", error),
@@ -217,7 +235,7 @@ fn an_empty_lazy_domain_still_tests_the_except_key() {
     let dir = tempfile::tempdir().unwrap();
     let trace: Vec<_> = (0..=3000).map(|x| json!({"x":x.to_string()})).collect();
     let error = Answer::error(75, "next_evaluation", (1, 1, 1), &trace[..1]);
-    let multi = Decline::Generation("EXCEPT on a multi-bound lazy function");
+
     let pass = Answer::passed((2, 3, 2));
     let diff = format!(r"s \in {DIFF}");
     let union = format!(r"s \in ({DIFF}) \cup ({DIFF})");
@@ -253,9 +271,21 @@ fn an_empty_lazy_domain_still_tests_the_except_key() {
             error,
             None,
         ),
-        ("EmptyMulti", MULTI, "1", error, Some(multi)),
-        ("EmptyMultiTuple", MULTI, "<<1,2>>", error, Some(multi)),
-        ("EmptyMultiValid", MULTI, "<<{},2>>", pass, Some(multi)),
+        ("EmptyMulti", MULTI, "1", error, Some(EMPTY_ARITY)),
+        (
+            "EmptyMultiTuple",
+            MULTI,
+            "<<1,2>>",
+            error,
+            Some(EMPTY_ARITY),
+        ),
+        (
+            "EmptyMultiValid",
+            MULTI,
+            "<<{},2>>",
+            pass,
+            Some(EMPTY_ARITY),
+        ),
         ("EmptyMultiListed", r"a \in {1}, b \in {}", "1", pass, None),
     ] {
         let next = format!(r"LET f == [{binds} |-> x] IN [f EXCEPT ![{key}] = 5] = f /\ x' = 1");
@@ -290,13 +320,18 @@ fn an_empty_lazy_domain_still_tests_the_except_key() {
     );
     let tla = shared_model("EmptyDiffBig", "", "x = 0", &next, "x >= 0");
     let delayed = Answer::error(75, "next_evaluation", (3001, 3001, 3001), &trace);
-    let (spec, cfg) = write_spec(dir.path(), "EmptyDiffBig", &tla, SHARED_CFG);
+    check_long_run(dir.path(), "EmptyDiffBig", &tla, SHARED_CFG, delayed);
+}
+
+/// Checks every engine gives `want`, with room for its states under `--compact`
+fn check_long_run(dir: &Path, name: &str, tla: &str, cfg: &str, want: Answer) {
+    let (spec, cfg) = write_spec(dir, name, tla, cfg);
     for backend in BACKENDS.into_iter().chain(["auto", "interp"]) {
         let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
-        assert_answer(backend, code, &v, &delayed);
+        assert_answer(backend, code, &v, &want);
     }
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        let spill = dir.path().join(backend);
+        let spill = dir.join(backend);
         for flags in [
             vec!["--compact", "8192"],
             vec![
@@ -310,7 +345,7 @@ fn an_empty_lazy_domain_still_tests_the_except_key() {
         ] {
             let extra = flags.into_iter().map(String::from).collect::<Vec<_>>();
             let (code, v) = crate::support::check(&spec, &cfg, backend, &extra);
-            assert_answer(&format!("{backend} {extra:?}"), code, &v, &delayed);
+            assert_answer(&format!("{backend} {extra:?}"), code, &v, &want);
         }
     }
 }
@@ -354,7 +389,7 @@ fn function_domains_survive_the_switch_to_compiled_search() {
         (
             "AutoMultiBoundUnion5k",
             format!(r"[[a \in {{1}}, b \in {union} |-> x] EXCEPT ![<<1,2>>] = 99][<<1,1>>] = x"),
-            Some(UNBUILT),
+            None,
         ),
         (
             "AutoDynEmpty5k",
@@ -491,7 +526,12 @@ fn only_a_built_function_can_use_its_graph_for_selection() {
         r"x = 1 \/ <<1,2>> \notin DOMAIN [[a \in {{1}}, b \in {union} |-> x] EXCEPT ![<<1,1>>] = 0]"
     );
     for (name, test, why, want) in [
-        ("DomainAfterExcept", after.as_str(), UNBUILT, error),
+        (
+            "DomainAfterExcept",
+            after.as_str(),
+            Decline::Runner("comparison of mixed value kinds"),
+            error,
+        ),
         (
             "MixedTuple",
             r"[IF x = 0 THEN <<0>> ELSE [i \in {1} |-> 0] EXCEPT ![m] = 0] = <<0>>",
@@ -549,20 +589,15 @@ fn applying_a_function_first_can_leave_it_unbuilt() {
     .check(dir.path(), name, &tla, SHARED_CFG);
 
     let name = "TooLong";
+    let pass = Answer::passed((2, 3, 2));
     let inv = r"[a \in {1}, b \in {2} |-> x][1,2,3] = x";
     let tla = shared_model(name, "", "x = 0", "x' = 1", inv);
-    let why = Decline::Generation("a lazy function applied to a tuple with extra arguments");
-    Refusals {
-        interp: WRONG_WIDTH.interp,
-        cold: why,
-        compiled: why,
-    }
-    .check(dir.path(), name, &tla, SHARED_CFG);
+    check_kept_function(dir.path(), name, &tla, SHARED_CFG, pass);
 
     let name = "HiddenLong";
     let inv = r"x = 0 \/ (IF x = 1 THEN [a \in {1}, b \in {2} |-> x] ELSE [a \in {1}, b \in {3} |-> x])[1,2,3] = x";
     let tla = shared_model(name, "", "x = 0", "x' = 1", inv);
-    WRONG_WIDTH.check(dir.path(), name, &tla, SHARED_CFG);
+    check_conversion(dir.path(), name, &tla, SHARED_CFG, UNBUILT, pass);
 }
 
 #[test]
@@ -659,7 +694,7 @@ fn a_failed_selection_must_not_succeed_by_printing_the_shared_function() {
     let search = Refusals {
         interp: Decline::Runner(CHANGE),
         cold: Decline::Runner(CHANGE),
-        compiled: OPAQUE,
+        compiled: EMPTY_ARITY,
     };
     for (name, init, next, inv, why) in [
         (
@@ -674,7 +709,10 @@ fn a_failed_selection_must_not_succeed_by_printing_the_shared_function() {
             "x = 0",
             r"x = 0 /\ x' = [F EXCEPT ![{1}] = 1]",
             "TRUE",
-            search,
+            Refusals {
+                compiled: UNBUILT,
+                ..search
+            },
         ),
         (
             "SharedSelectInv",
@@ -689,7 +727,7 @@ fn a_failed_selection_must_not_succeed_by_printing_the_shared_function() {
             "x' = 1",
             "x = 0 => [F EXCEPT ![{1}] = 1] = F",
             Refusals {
-                cold: Decline::Generation(CHANGE),
+                compiled: UNBUILT,
                 ..search
             },
         ),
@@ -724,7 +762,7 @@ fn a_failed_selection_must_not_succeed_by_printing_the_shared_function() {
         "SharedForcedSelect",
         &tla,
         SHARED_CFG,
-        OPAQUE,
+        EMPTY_ARITY,
         Answer::passed((2, 3, 2)),
     );
 }
@@ -740,13 +778,14 @@ fn printing_the_arguments_preserves_function_errors() {
         ("Finite", "IsFiniteSet(F)", "IsFiniteSet(F)"),
     ] {
         let name = format!("Shared{op}Inv");
+        let applied = op == "Apply";
         let tla = shared_model(&name, EMPTY_FUNCTION, "x = 0", "x' = 1", invariant);
-        check_conversion(
+        check_compiled(
             dir.path(),
             &name,
             &tla,
             SHARED_CFG,
-            OPAQUE,
+            (!applied).then_some(EMPTY_ARITY),
             Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
         );
         let name = format!("Shared{op}Init");
@@ -759,19 +798,13 @@ fn printing_the_arguments_preserves_function_errors() {
         );
         let want = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
         // applying the function fails Init on every backend before any compilation
-        if op == "Apply" {
-            check_function(dir.path(), &name, &tla, want);
-        } else {
-            check_opaque_function(dir.path(), &name, &tla, SHARED_CFG, want);
-        }
+        let why = (!applied).then_some(EMPTY_ARITY);
+        check_compiled(dir.path(), &name, &tla, SHARED_CFG, why, want);
         let name = format!("Shared{op}Next");
         let next = format!(r"x = 0 /\ x' = {value}");
         let tla = shared_model(&name, EMPTY_FUNCTION, "x = 0", &next, "TRUE");
-        if op == "Apply" {
-            check_function(dir.path(), &name, &tla, next_error);
-        } else {
-            check_conversion(dir.path(), &name, &tla, SHARED_CFG, OPAQUE, next_error);
-        }
+        let why = (!applied).then_some(UNBUILT);
+        check_compiled(dir.path(), &name, &tla, SHARED_CFG, why, next_error);
     }
     let next = format!(r"LET {EMPTY_FUNCTION} IN x = 0 /\ x' = [F EXCEPT ![{{1}}] = 1]");
     let tla = shared_model("LocalSelectNext", "", "x = 0", &next, "TRUE");
@@ -858,7 +891,7 @@ fn direct_key_uses_need_no_shared_function_graph() {
 #[test]
 fn conversion_belongs_to_the_run_not_the_worker() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, defs, function, init, next, first, totals) in [
+    for (name, defs, function, init, next, first, totals, why) in [
         (
             "Small",
             POWER,
@@ -867,6 +900,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 5 /\ x' = x + 1",
             1,
             (6, 6, 6),
+            Some(UNBUILT),
         ),
         (
             "Parallel",
@@ -876,6 +910,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 400 /\ x' = x + 100",
             101,
             (499, 499, 5),
+            Some(UNBUILT),
         ),
         (
             "Long",
@@ -885,6 +920,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 20000 /\ x' = x + 5000",
             5001,
             (24999, 24999, 5),
+            None,
         ),
         (
             "Boxed",
@@ -894,6 +930,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 400 /\ x' = x + 100",
             101,
             (499, 499, 5),
+            Some(OPAQUE),
         ),
     ] {
         let inv = format!(
@@ -901,7 +938,23 @@ fn conversion_belongs_to_the_run_not_the_worker() {
         );
         let tla = shared_model(name, defs, init, next, &inv);
         let want = Answer::passed(totals);
-        check_opaque_function(dir.path(), name, &tla, SHARED_CFG, want);
+        check_compiled_to(
+            dir.path(),
+            name,
+            &tla,
+            SHARED_CFG,
+            &want,
+            |at, code, v| match why {
+                Some(why) => assert_declined(at, code, v, why),
+                // the compiled search stops at the initial states before it meets the function
+                None => {
+                    let message = "an interval of 5000 is too large";
+                    let limit = json!({"kind": "capacity", "message": message, "hint": null});
+                    assert_eq!((code, &v["error"]), (Some(1), &limit), "{at}: {v}");
+                    assert!(v["stats"].is_null(), "{at}: {v}");
+                }
+            },
+        );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, SHARED_CFG);
         for workers in ["1", "2", "4"] {
             let flags = ["--threads".into(), workers.into()];
@@ -940,7 +993,7 @@ fn named_and_parameter_domains_use_the_actual_set() {
         "x' = x",
         r"F = F /\ m \notin DOMAIN F",
     );
-    check_opaque_function(dir.path(), "LazyActual", &lazy, SHARED_CFG, pass);
+    check_kept_function(dir.path(), "LazyActual", &lazy, SHARED_CFG, pass);
 }
 
 #[test]
@@ -948,28 +1001,43 @@ fn a_tuple_receiver_does_not_request_the_function_graph() {
     let dir = tempfile::tempdir().unwrap();
     let trace = [json!({"x":"0"})];
     let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
-    for (name, inv, want) in [
-        ("TupleEq", r"<<>> = F /\ 1 \notin DOMAIN F", error),
-        ("TupleSet", r"F \in {<<>>} /\ 1 \notin DOMAIN F", error),
-        ("TupleSeq", r"F \in Seq({1}) /\ 1 \notin DOMAIN F", error),
+    let differs = Some(DIFFERS);
+    for (name, inv, why, want) in [
+        ("TupleEq", r"<<>> = F /\ 1 \notin DOMAIN F", differs, error),
+        (
+            "TupleSet",
+            r"F \in {<<>>} /\ 1 \notin DOMAIN F",
+            differs,
+            error,
+        ),
+        (
+            "TupleSeq",
+            r"F \in Seq({1}) /\ 1 \notin DOMAIN F",
+            differs,
+            error,
+        ),
         (
             "TupleProduct",
             r"F \notin ({1} \X {2}) /\ 1 \notin DOMAIN F",
+            differs,
             error,
         ),
         (
             "TupleExcept",
             r"<<>> = F /\ [F EXCEPT ![1] = 2] = <<>>",
+            differs,
             error,
         ),
         (
             "TupleCompare",
             r"Cardinality({F, <<>>}) = 1 /\ 1 \notin DOMAIN F",
+            differs,
             error,
         ),
         (
             "TupleReverse",
             r"F = <<>> /\ 1 \notin DOMAIN F",
+            None,
             Answer::passed((2, 3, 2)),
         ),
     ] {
@@ -980,7 +1048,7 @@ fn a_tuple_receiver_does_not_request_the_function_graph() {
             "x' = 1",
             inv,
         );
-        check_opaque_function(dir.path(), name, &tla, SHARED_CFG, want);
+        check_compiled(dir.path(), name, &tla, SHARED_CFG, why, want);
     }
 }
 
@@ -990,23 +1058,33 @@ fn startup_keeps_the_recursive_function_and_the_domain_read_before_conversion() 
     let rec = r"F[s \in SUBSET {1}] == IF s = {} THEN 0 ELSE F[s \ {1}] + 1";
     let pass = Answer::passed((2, 3, 2));
     let trace = [json!({"x":"0"})];
-    for (name, defs, inv, want) in [
+    for (name, defs, inv, why, want) in [
         (
             "RecDomain",
             rec,
             r"F = F /\ m \notin DOMAIN F /\ F[{1}] = 1",
+            None,
             pass,
         ),
-        ("RecExcept", rec, r"F = F /\ [F EXCEPT ![m] = 1] = F", pass),
+        (
+            "RecExcept",
+            rec,
+            r"F = F /\ [F EXCEPT ![m] = 1] = F",
+            None,
+            pass,
+        ),
         (
             "Domain",
             &format!("{POWER}\nDD == DOMAIN F"),
             r"F = F /\ m \notin DD",
+            Some(Decline::Generation(
+                "TLC keeps this Subset unlisted or unbuilt",
+            )),
             Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
         ),
     ] {
         let tla = shared_model(name, defs, "x = 0", "x' = 1", inv);
-        check_opaque_function(dir.path(), name, &tla, SHARED_CFG, want);
+        check_compiled(dir.path(), name, &tla, SHARED_CFG, why, want);
     }
 }
 
@@ -1074,7 +1152,7 @@ fn except_checks_the_key_even_when_a_lazy_product_is_empty() {
         "BoundNext",
         &bound,
         SHARED_CFG,
-        SHARED_UPDATE,
+        DIFFERS,
         Answer::passed((2, 3, 2)),
     );
 
@@ -1090,7 +1168,7 @@ fn except_checks_the_key_even_when_a_lazy_product_is_empty() {
             r"LET f == [p \in (1..2) \X S |-> x] IN {comparison} /\ [f EXCEPT ![1] = 5] = f"
         );
         let tla = shared_model(name, "S == {}", "x = 0", "x' = 1", &inv);
-        check_conversion(dir.path(), name, &tla, SHARED_CFG, SHARED_UPDATE, want);
+        check_conversion(dir.path(), name, &tla, SHARED_CFG, DIFFERS, want);
     }
 }
 
@@ -1104,30 +1182,49 @@ fn print_copies_functions_in_tuples_and_records_but_shares_set_members() {
     let trace = [json!({"x":"0"})];
     let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
     let observe = r"x <= 1 /\ m \notin DOMAIN F";
-    for (name, assume, inv, text, want) in [
-        ("TuplePrint", "", "PrintT(<<F>>)", tuple, pass),
-        ("ForcedPrint", "", r"F = F /\ PrintT(<<F>>)", tuple, pass),
-        ("SetPrint", "", "PrintT({F})", set, pass),
-        ("RecordPrint", "", "PrintT([a |-> F])", record, pass),
-        ("CopySet", "ASSUME PrintT({F})", observe, set, pass),
-        ("CopyTuple", "ASSUME PrintT(<<F>>)", observe, tuple, error),
+    for (name, assume, inv, text, why, want) in [
+        ("TuplePrint", "", "PrintT(<<F>>)", tuple, None, pass),
+        (
+            "ForcedPrint",
+            "",
+            r"F = F /\ PrintT(<<F>>)",
+            tuple,
+            None,
+            pass,
+        ),
+        ("SetPrint", "", "PrintT({F})", set, None, pass),
+        ("RecordPrint", "", "PrintT([a |-> F])", record, None, pass),
+        ("CopySet", "ASSUME PrintT({F})", observe, set, None, pass),
+        (
+            "CopyTuple",
+            "ASSUME PrintT(<<F>>)",
+            observe,
+            tuple,
+            Some(DIFFERS),
+            error,
+        ),
         (
             "CopyRecord",
             "ASSUME PrintT([a |-> F])",
             observe,
             record,
+            Some(DIFFERS),
             error,
         ),
     ] {
         let tla = shared_model(name, &format!("{POWER}\n{assume}"), "x = 0", "x' = 1", inv);
         let prints = [text];
-        check_opaque_after(
+        let want = want.printing(&prints);
+        check_compiled_to(
             dir.path(),
             name,
             &tla,
             SHARED_CFG,
-            &prints,
-            want.printing(&prints),
+            &want,
+            |at, code, v| match why {
+                Some(why) => assert_declined_after(at, code, v, why, &prints),
+                None => assert_answer(at, code, v, &want),
+            },
         );
     }
 }
@@ -1189,7 +1286,12 @@ fn conversion_changes_the_domain_test_and_lookup_key() {
         );
         let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nINVARIANT Inv\n");
         match startup {
-            Opaque(want) => check_opaque_function(dir.path(), name, &tla, &cfg, want),
+            Opaque(want) => {
+                let why = def
+                    .contains("ToString")
+                    .then_some(Decline::Generation("the operator ToString"));
+                check_compiled(dir.path(), name, &tla, &cfg, why, want);
+            }
             False => {
                 crate::gen_error_class::check_every_mode(
                     dir.path(),
@@ -1266,7 +1368,16 @@ fn startup_conversion_survives_automatic_backend_selection() {
         let cfg = format!(
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\nCHECK_DEADLOCK FALSE\n{option}\n"
         );
-        check_opaque_function(dir.path(), name, &tla, &cfg, want);
+        if view.is_none() {
+            check_long_run(dir.path(), name, &tla, &cfg, want);
+            continue;
+        }
+        // the cfg's VIEW allows no `--compact`
+        let (spec, conf) = write_spec(dir.path(), name, &tla, &cfg);
+        for backend in crate::gen_error_class::EVERY_BACKEND {
+            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+            assert_answer(&format!("{name} {backend}"), code, &v, &want);
+        }
     }
 }
 
@@ -2022,7 +2133,204 @@ fn a_long_tuple_applies_the_first_keys_of_a_lazy_function() {
         Tlc::Holds((2, 3, 2)),
     );
     let (tla, cfg) = case.spec();
-    WRONG_WIDTH.check(dir.path(), case.name, &tla, &cfg);
+    let pass = Answer::passed((2, 3, 2));
+    check_kept_function(dir.path(), case.name, &tla, &cfg, pass);
+}
+
+/// TLC binds the first parts of a key longer than the bounds while it holds a function of several
+/// bounds unbuilt, and looks the whole key up in the graph once any use converted it. Each case
+/// fixes at which use TLC converts the function: a comparison, a sort or formatting a set does,
+/// while holding it in a tuple, reading its domain or comparing a model value with it does not.
+/// TLC 2026.11.28 gives each answer. Startup computes `F` without converting it
+#[test]
+fn a_long_key_reads_what_an_earlier_use_converted() {
+    const POWER: &str = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
+    const USE: &str = r"F[<<{}, 1, 2>>] = 0";
+    const LISTED: &str = r"[i \in {1}, j \in {1} |-> 0]";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, defs: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLE v\n{defs}\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+        )
+    };
+    let passes = [
+        ("LongHeld", POWER, format!(r"Len(<<F>>) = 1 /\ {USE}")),
+        ("LongDomain", POWER, format!(r"DOMAIN F # {{}} /\ {USE}")),
+        ("LongModelReceiver", POWER, format!(r"m # F /\ {USE}")),
+        (
+            "LongOneMember",
+            POWER,
+            format!(r"Cardinality({{F}}) = 1 /\ {USE}"),
+        ),
+        (
+            "LongUpdate",
+            POWER,
+            r"[F EXCEPT ![<<{}, 1, 2>>] = 7][<<{}, 1, 2>>] = 7".into(),
+        ),
+        (
+            "LongUpdateDropped",
+            POWER,
+            r"LET G == [F EXCEPT ![<<{}, 1, 2>>] = 7] IN G = F /\ G[<<{}, 1>>] = 0".into(),
+        ),
+        (
+            "LongNested",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> [k \in SUBSET {1} |-> 0]]",
+            r"[F EXCEPT ![<<{}, 1, 2>>][{}] = 3][<<{}, 1, 2>>][{}] = 3".into(),
+        ),
+        (
+            "LongTupleBound",
+            r"F == [<<a, b>> \in (SUBSET {1}) \X {1}, j \in {1} |-> 0]",
+            r"F[<<<<{}, 1>>, 1, 2>>] = 0".into(),
+        ),
+        (
+            "LongInfinite",
+            r"F == [i \in Nat, j \in {1} |-> i]",
+            r"Len(<<F>>) = 1 /\ F[<<3, 1, 2>>] = 3".into(),
+        ),
+        (
+            "LongPassed",
+            "Ap(g) == g[<<1, 1, 2>>]",
+            format!("Ap({LISTED}) = 0"),
+        ),
+        (
+            "LongInTuple",
+            "",
+            format!("<<{LISTED}, 0>>[1][<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LongRecursive",
+            "",
+            r"LET F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0 IN F[<<1, 1, 2>>] = 0"
+                .into(),
+        ),
+    ];
+    for (name, defs, inv) in &passes {
+        check_long_key(
+            dir.path(),
+            name,
+            &module(name, defs, inv),
+            Ok(Answer::passed((2, 2, 2))),
+        );
+    }
+    let trace = [json!({"v":"0"}), json!({"v":"1"})];
+    let fails = [
+        (
+            "LongStartup",
+            format!("{POWER}\nASSUME F = F"),
+            USE.to_string(),
+        ),
+        (
+            "LongModelArgument",
+            POWER.into(),
+            format!(r"F # m /\ {USE}"),
+        ),
+        (
+            "LongTwoMembers",
+            POWER.into(),
+            format!(r"Cardinality({{F, F}}) = 1 /\ {USE}"),
+        ),
+        (
+            "LongThroughTuple",
+            POWER.into(),
+            format!(r"LET g == <<F>> IN g[1][<<{{}}, 1, 2>>] = 0 /\ g = g /\ {USE}"),
+        ),
+        (
+            "LongBuilt",
+            String::new(),
+            format!(r"LET F == {LISTED} IN Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0"),
+        ),
+        ("ShortKey", POWER.into(), r"F[<<{}>>] = 0".into()),
+    ];
+    for (name, defs, inv) in &fails {
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+        check_long_key(dir.path(), name, &module(name, defs, inv), Ok(want));
+    }
+    // TLC holds a recursive function, and one an application found unbuilt, unbuilt past a use the
+    // interpreter builds it for. It passes each but `LongBetween`, which it fails at the last key
+    let unknown = [
+        (
+            "LongBetween",
+            "",
+            format!(r"LET F == {LISTED} IN F[<<1, 1, 2>>] = 0 /\ F = F /\ F[<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LongRecursiveHeld",
+            "",
+            r"LET F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0 IN Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0".to_string(),
+        ),
+        (
+            "LongHeldAfterUse",
+            "",
+            format!(r"LET F == {LISTED} IN F[<<1, 1, 2>>] = 0 /\ Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LongRecursiveKept",
+            r"F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0",
+            "F[<<1, 1, 2>>] = 0".to_string(),
+        ),
+    ];
+    for (name, defs, inv) in &unknown {
+        check_long_key(dir.path(), name, &module(name, defs, inv), Err(KEPT_WIDTH));
+    }
+}
+
+/// Each use of a definition that reads the state is a function of its own. TLC holds the one in
+/// `Next` unbuilt, whatever the invariant did with the one it read in the same state. An interpreter
+/// once applied the graph it kept for the invariant and failed where TLC 2026.11.28 passes
+#[test]
+fn a_long_key_ignores_the_graph_another_use_built() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, next: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANT m\nVARIABLES v, w\nF == [i \\in {{1}}, j \\in {{1}} |-> v - v]\nInit == v = 0 /\\ w = 0\nNext == v < 2 /\\ {next} /\\ v' = v + 1 /\\ w' = w\nInv == {inv}\n====\n"
+        )
+    };
+    for (name, next, inv) in [
+        ("LongFresh", "F[<<1, 1, 2>>] = 0", "DOMAIN F # {}"),
+        ("LongFreshCompared", "F[<<1, 1, 2>>] = 0", "F = F"),
+        (
+            "LongFreshHeld",
+            "Head(<<F>>)[<<1, 1, 2>>] = 0",
+            "DOMAIN F # {}",
+        ),
+        (
+            "LongFreshUpdate",
+            "[F EXCEPT ![<<1, 1, 2>>] = 7][<<1, 1, 2>>] = 7",
+            "DOMAIN F # {}",
+        ),
+    ] {
+        check_long_key(
+            dir.path(),
+            name,
+            &module(name, next, inv),
+            Ok(Answer::passed((3, 3, 3))),
+        );
+    }
+    let built = "v = 1 => LET g == F IN g = g /\\ g[<<1, 1, 2>>] = 0";
+    let trace = [json!({"v":"0","w":"0"}), json!({"v":"1","w":"0"})];
+    check_long_key(
+        dir.path(),
+        "LongFreshBuilt",
+        &module("LongFreshBuilt", "TRUE", built),
+        Ok(Answer::invariant_error(76, "Inv", (2, 2, 2), &trace)),
+    );
+}
+
+/// Checks the interpreter and the default check give `want`, and that a compiled search either
+/// gives the same or stops with no part of an answer
+fn check_long_key(dir: &Path, name: &str, tla: &str, want: Result<Answer, Decline>) {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        let forced = crate::gen_error_class::forced_run(at);
+        match &want {
+            _ if forced && v["result"] == "stopped" => {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+            }
+            Ok(answer) => assert_answer(at, code, v, answer),
+            Err(why) => assert_declined(at, code, v, *why),
+        }
+    });
 }
 
 /// TLC 2.19 evaluates a function constructor's lazy bound expression once and reuses that
@@ -2241,44 +2549,12 @@ Inv == IF v = 0 THEN TRUE ELSE [F EXCEPT ![m] = 1][{}] = 0",
     for (name, defs) in eval_err_cases {
         let tla = module(name, defs);
         let why = match name {
-            "StoredWide" => {
-                let trace = [json!({"v":"0"}), json!({"v":"1"})];
-                let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
-                crate::gen_error_class::check_every_mode(
-                    dir.path(),
-                    name,
-                    &tla,
-                    cfg,
-                    |at, code, v| {
-                        assert_answer(at, code, v, &want);
-                    },
-                );
-                continue;
-            }
-            "NormalizedFnRepro" | "NormalizedFnLet" | "NormalizedFnSubsetExceptUnnorm" => {
-                let trace = [json!({"v":"0"}), json!({"v":"1"})];
-                let reason = if name == "NormalizedFnSubsetExceptUnnorm" {
-                    OPAQUE
-                } else {
-                    UNBUILT
-                };
-                check_conversion(
-                    dir.path(),
-                    name,
-                    &tla,
-                    cfg,
-                    reason,
-                    Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
-                );
-                continue;
-            }
-            "NormalizedFnFuncSetMem"
-            | "NormalizedFnSetEq"
-            | "NormalizedFnChoose"
-            | "NormalizedFnAlias" => SHARED_WIDTH,
-            _ => unreachable!(),
+            "NormalizedFnLet" | "NormalizedFnFuncSetMem" => Some(UNBUILT),
+            _ => None,
         };
-        why.check(dir.path(), name, &tla, cfg);
+        let trace = [json!({"v":"0"}), json!({"v":"1"})];
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+        check_compiled(dir.path(), name, &tla, cfg, why, want);
     }
 
     // cases where TLC exits 0 (2 distinct, 2 generated, depth 2)
@@ -2310,25 +2586,8 @@ Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
     ];
     for (name, defs) in pass_cases {
         let tla = module(name, defs);
-        match name {
-            "NormalizedFnStateDepControl" | "NormalizedFnUnnormSubsetMulti" => {
-                WRONG_WIDTH.check(dir.path(), name, &tla, cfg);
-            }
-            "NormalizedFnSubsetExcept" | "NormalizedFnSubsetExceptDomain" => {
-                check_opaque_function(dir.path(), name, &tla, cfg, Answer::passed((2, 2, 2)));
-            }
-            "NormalizedFnLetSubsetExcept" => {
-                check_conversion(
-                    dir.path(),
-                    name,
-                    &tla,
-                    cfg,
-                    UNBUILT,
-                    Answer::passed((2, 2, 2)),
-                );
-            }
-            _ => unreachable!(),
-        }
+        let why = (name == "NormalizedFnLetSubsetExcept").then_some(UNBUILT);
+        check_compiled(dir.path(), name, &tla, cfg, why, Answer::passed((2, 2, 2)));
     }
 
     // the same definition retains its completed conversion across states
@@ -2342,7 +2601,7 @@ Inv == IF v = 0 THEN F = F ELSE [F EXCEPT ![m] = 1][{}] = 0",
         "NormalizedFnAcrossStates",
         &across_states,
         cfg,
-        OPAQUE,
+        UNBUILT,
         Answer::passed((2, 2, 2)),
     );
 }
@@ -2368,13 +2627,33 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
         )
     };
     let two = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
-    for (name, init) in [
-        ("GlobalKeepMember", r"f \in {F}"),
-        ("GlobalMemberEnriched", r"f \in {F, <<>>}"),
-        ("GlobalMemberTuple", r"f \in {<<F>>}"),
-    ] {
+    let graph = "(<<{}, 1>> :> 0 @@ <<{1}, 1>> :> 0)";
+    let cases = [
+        (
+            "GlobalKeepMember",
+            r"f \in {F}",
+            graph.to_string(),
+            (2, 2, 2),
+        ),
+        // the sorted set gives the empty tuple first, and its step fails
+        (
+            "GlobalMemberEnriched",
+            r"f \in {F, <<>>}",
+            "<<>>".to_string(),
+            (3, 3, 2),
+        ),
+        (
+            "GlobalMemberTuple",
+            r"f \in {<<F>>}",
+            format!("<<{graph}>>"),
+            (2, 2, 2),
+        ),
+    ];
+    for (name, init, f, counts) in cases {
         let tla = module(name, init, r"F[<<{}, 1, 2>>] = 0", two);
-        SHARED_WIDTH.check(dir.path(), name, &tla, cfg);
+        let trace = [json!({"v":"0","f":f}), json!({"v":"1","f":f})];
+        let want = Answer::invariant_error(76, "Inv", counts, &trace);
+        check_kept_function(dir.path(), name, &tla, cfg, want);
     }
     let name = "ExceptAfterMemberFingerprint";
     let tla = module(
@@ -2383,14 +2662,7 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
         r"[F EXCEPT ![m] = 1][{}] = 0",
         r"F == [i \in SUBSET {1} |-> 0]",
     );
-    check_conversion(
-        dir.path(),
-        name,
-        &tla,
-        cfg,
-        OPAQUE,
-        Answer::passed((2, 2, 2)),
-    );
+    check_kept_function(dir.path(), name, &tla, cfg, Answer::passed((2, 2, 2)));
 }
 
 /// A state's fingerprint normalizes what it stores only once the action that built it and
@@ -2453,28 +2725,38 @@ fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n{extra}"
         );
         let why = match name {
-            "PreFingerprintInit" | "PreFingerprintNext" => Refusals {
-                compiled: OPAQUE,
-                ..WRONG_WIDTH
-            },
+            "PreFingerprintInit" | "PreFingerprintNext" => {
+                let tla = module(name, &defs, init, next);
+                let pass = Answer::passed((2, 2, 2));
+                let why = Decline::Generation(if name == "PreFingerprintInit" {
+                    "Init fails before the first state"
+                } else {
+                    "a key longer than the bounds of a function that another operation may have built"
+                });
+                check_conversion(dir.path(), name, &tla, &cfg, why, pass);
+                continue;
+            }
             "ExceptBeforeFingerprint" | "ExceptBeforeNextFingerprint" => {
                 let trace = [json!({"v":"0","f":"<<>>"})];
-                let want = if name == "ExceptBeforeFingerprint" {
-                    Answer::error(75, "init_evaluation", (0, 0, 0), &[])
+                let (why, want) = if name == "ExceptBeforeFingerprint" {
+                    let want = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
+                    (DIFFERS, want)
                 } else {
-                    Answer::error(75, "next_evaluation", (1, 1, 1), &trace)
+                    let want = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
+                    (UNBUILT, want)
                 };
-                check_opaque_function(
+                check_conversion(
                     dir.path(),
                     name,
                     &module(name, &defs, init, next),
                     &cfg,
+                    why,
                     want,
                 );
                 continue;
             }
             "ExceptBeforeConstraintFingerprint" => Refusals {
-                compiled: Decline::Generation("startup kept a lazy function or filter"),
+                compiled: DIFFERS,
                 ..Refusals::same(Decline::Runner(
                     "printing a stored function changes the initial check on replay",
                 ))
@@ -2599,7 +2881,13 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
         ("SetMapDropsFunction", r"v = 0 /\ f = {0 : x \in {F}}"),
     ];
     for (name, init) in dropped {
-        SHARED_WIDTH.check(dir.path(), name, &module(name, "", init), cfg);
+        let tla = module(name, "", init);
+        let pass = Answer::passed((2, 2, 2));
+        let why = match name {
+            "FunctionDropsFunction" | "SetFilterRejectsFunction" => Some(UNBUILT),
+            _ => None,
+        };
+        check_compiled(dir.path(), name, &tla, cfg, why, pass);
     }
 
     let view_cfg = format!("{cfg}VIEW View\n");
@@ -2616,7 +2904,18 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
         for backend in crate::gen_error_class::EVERY_BACKEND {
             let (code, v) =
                 crate::support::check(&spec, &conf, backend, &["--threads".into(), "1".into()]);
-            SHARED_WIDTH.assert(&format!("{name} {backend}"), code, &v);
+            let at = format!("{name} {backend}");
+            if name == "ViewDropsFunction" {
+                if crate::gen_error_class::forced_run(&at) {
+                    assert_declined(&at, code, &v, UNBUILT);
+                } else {
+                    assert_answer(&at, code, &v, &Answer::passed((2, 2, 2)));
+                }
+            } else {
+                let trace = [json!({"v":"0","f":"0"}), json!({"v":"1","f":"0"})];
+                let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+                assert_answer(&at, code, &v, &want);
+            }
         }
     }
 }
@@ -2692,7 +2991,9 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
     ] {
         let tla = module(name, f, inv);
         if name == "PrintArgumentOrderMulti" {
-            WRONG_WIDTH.check(dir.path(), name, &tla, cfg);
+            let pass = Answer::passed((2, 2, 2))
+                .printing(&["{(<<{}, 1>> :> 0 @@ <<{{1}}, 1>> :> 0)}  TRUE"]);
+            check_conversion(dir.path(), name, &tla, cfg, UNBUILT, pass);
         } else {
             check_conversion(
                 dir.path(),
@@ -2733,13 +3034,15 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         ("SortFnModelThenTuple", "{f, m, <<1>>}"),
     ] {
         let why = match name {
-            "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
-                compiled: Decline::SetOrder,
-                ..WRONG_WIDTH
-            },
-            _ => WRONG_WIDTH,
+            "SortFnTupleAfter" | "SortFnModelThenTuple" => Decline::SetOrder,
+            _ => UNBUILT,
         };
-        why.check(dir.path(), name, &module(name, set), cfg);
+        let trace = [json!({"v":"0"}), json!({"v":"1"})];
+        let want = match name {
+            "SortFnFirst" | "SortFnThree" | "SortFnSingle" => Answer::passed((2, 2, 2)),
+            _ => Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
+        };
+        check_conversion(dir.path(), name, &module(name, set), cfg, why, want);
     }
 }
 
@@ -3615,9 +3918,11 @@ Next == G[1][{}] /\ y' = y
             Refusals {
                 interp: action,
                 cold: Decline::Generation(
-                    "an action through a stored unbuilt function. Compilation stopped because startup kept a lazy function or filter",
+                    "an action through a stored unbuilt function. Compilation stopped because identity-sensitive: an action applies a function TLC may or may not have built",
                 ),
-                compiled: OPAQUE,
+                compiled: Decline::Identity(
+                    "an action applies a function TLC may or may not have built",
+                ),
             },
         ),
         (

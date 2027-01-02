@@ -94,6 +94,27 @@ pub(super) enum ConstraintError {
     NotBoolean(usize, CheckError),
 }
 
+impl ConstraintError {
+    /// The place of the constraint among those the loader lowered
+    pub(super) fn place(&self) -> usize {
+        match self {
+            Self::Raised(at, _) | Self::NotBoolean(at, _) => *at,
+        }
+    }
+
+    /// The constraint's place, TLC's words for the error and its kind, or the fault where TLC
+    /// raises none
+    pub(super) fn raised(self) -> R<(usize, CheckError, CheckRaised)> {
+        match self {
+            Self::NotBoolean(at, why) => Ok((at, why, CheckRaised::NotBoolean)),
+            Self::Raised(at, f) => match CheckRaised::of(&f) {
+                Some(raised) => Ok((at, CheckError::raised(f)?, raised)),
+                None => Err(f),
+            },
+        }
+    }
+}
+
 impl Checks {
     fn asked(self) -> Asked {
         match self {

@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "tlc-cases-sub_eval_bad_key-M",
+    "spec": "tests/specs/tlc/cases/sub_eval_bad_key/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "3b9ac7eab73fa29964a7244e5575cfc3c1b6fbc3ddad1757097ec672e1d48a17",
+    "M.tla": "07a484bc7563b9da9a29674a9ec8bc136964bc80485637ba7fb06e1fe6efeaed"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg substitutes Sub, which reads the state or TLC's registers, for the constant C, which TLC computes before its checker exists"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes Sub, which is not a constant, for the constant C, which TLC refuses (\"The configuration file substitutes constant C with non-constant Sub\")"
+      }
+    }
+  }
+}

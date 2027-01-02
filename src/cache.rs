@@ -23,37 +23,49 @@
 //! - between the renames of one entry, a reader finds files whose checksum or stamp does not
 //!   match, uses none that depends on the missing one, and the next write completes the entry
 //! - a damaged, foreign-target or oversized entry is a miss, never an error
+//! - a file or directory warpspec did not write is never replaced or removed, whatever its name
+//!   and marker: a check that needs its place runs without the cache
 //! - a cache that cannot keep metadata, a warm startup or a trim still answers the check, which
 //!   only loses speed
 //!
-//! A change here reaches the JIT, rustc and CUDA backends through [`Store`], `gen --target
+//! A change here reaches the JIT, rustc, CUDA and Metal backends through [`Store`], `gen --target
 //! wscode` through [`image()`] and `warpspec cache` through [`eviction`]. `tests/cache_eviction.rs`,
 //! `tests/code_cache.rs` and `tests/cache_doctor.rs` check it from outside
 //!
+//! - `entry` is where an entry lives, `EntryFile::owns` and `EntryTree::owns` what proves that
+//!   warpspec wrote what stands there, and `inventory` what a directory of its may hold
 //! - `policy` is what the cache limits keep
 //! - `key` is what an entry is stored under
 //! - `lookup` finds entries by key, `model` rebuilds a checkable model from a pair of them
 //! - `image`, `meta` and `startup` own `.wscode`, `.wsmeta` and `.wswarm` entries, `frame` their
 //!   checksummed encoding
-//! - `runner` owns rustc runners and the directory they are built in, `kernel` the CUDA kernels
+//! - `health` finds what would keep a check from using the cache directory
+//! - `survey` lists everything under the cache directory for `warpspec cache status`
+//! - `runner` owns rustc runners and the directory they are built in, `kernel` the GPU kernels
 
 mod entry;
 pub(crate) mod eviction;
 mod frame;
+pub(crate) mod health;
 mod image;
+mod inventory;
 mod kernel;
 pub(crate) mod key;
 pub(crate) mod lease;
 mod lookup;
 mod meta;
 mod model;
+mod nvrtc;
 mod policy;
 mod runner;
 mod startup;
+pub(crate) mod survey;
 
+pub(crate) use kernel::KernelSession;
 pub(crate) use lookup::{CodeUse, InputKey, Keyed, WarmLookup};
 pub(crate) use model::{CachedModel, WarmJit};
-pub(crate) use policy::{DEFAULT_LIMIT, Limits};
+pub(crate) use nvrtc::Installs;
+pub(crate) use policy::{DEFAULT_LIMIT, Limits, limit_set};
 pub(crate) use runner::RunnerDir;
 pub(crate) use startup::{LoadedWarmStartup, WarmStartupMeta, load_warm_startup};
 
@@ -63,6 +75,7 @@ use crate::{
 };
 use color_eyre::eyre::{Result, eyre};
 use entry::EntryFile;
+use health::Keeping;
 use image::{ImageEntry, TraceCode, VerdictPackage};
 use key::Key;
 use std::{
@@ -76,23 +89,57 @@ use warpspec_interp::Options;
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir =
         crate::request::cache_directory(dir, &|key| env::var_os(key)).map_err(|e| eyre!(e))?;
-    resolve(dir.map(|(path, _)| path))
+    Ok(resolve(dir.map(|(path, _)| path))?)
 }
+
+/// The run named no cache directory, and the system has none for this user
+#[derive(Debug)]
+pub(crate) struct NoDirectory;
+
+impl std::fmt::Display for NoDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no cache directory: set HOME, WARPSPEC_CACHE_DIR or --cache-dir")
+    }
+}
+
+impl std::error::Error for NoDirectory {}
 
 /// The cache root, `dir` or the one of the OS, in the platform's own separators and without
 /// redundant ones. Every path of an entry starts with it, so one entry has one spelling however
 /// the user wrote the directory
-fn resolve(dir: Option<PathBuf>) -> Result<PathBuf> {
+fn resolve(dir: Option<PathBuf>) -> Result<PathBuf, NoDirectory> {
     let dir = match dir {
         Some(dir) => dir,
-        None => env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::home_dir().map(|p| p.join(".cache")))
-            .ok_or_else(|| eyre!("no cache directory"))?
-            .join("warpspec"),
+        None => {
+            os_root(cfg!(windows), &|key| env::var_os(key), env::home_dir()).ok_or(NoDirectory)?
+        }
     };
     Ok(dir.components().collect())
+}
+
+/// Where the cache is when nobody says: `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec`, or
+/// `%LOCALAPPDATA%\warpspec` on Windows, which stays on the machine rather than roaming with the
+/// profile. `warpspec_host::liveness::default_spill_root` follows the same rule
+fn os_root(
+    windows: bool,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let var = |key| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let parent = var("XDG_CACHE_HOME").or_else(|| {
+        if windows {
+            var("LOCALAPPDATA")
+        } else {
+            home.map(|home| home.join(".cache"))
+        }
+    })?;
+    Some(parent.join("warpspec"))
+}
+
+/// The NVRTC installs beside the entries of the cache `cache` configures, which `--no-cache` does
+/// not turn off
+pub(crate) fn nvrtc_installs(cache: &crate::request::Cache) -> Result<Installs, NoDirectory> {
+    resolve(cache.directory().cloned()).map(Installs::under)
 }
 
 /// The encoded code image the cache at `root` holds under `key`
@@ -127,16 +174,23 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
-    /// from replacing this warpspec while the check writes there
-    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> Result<Option<Self>> {
-        Self::for_model(
+    /// The cache a check reads and writes, and where it may keep what it compiles. There is no
+    /// cache under `--no-cache`, nor where the system has no directory for it, which stops no
+    /// check; the pin keeps an upgrade from replacing this warpspec while the check writes there
+    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> (Option<Self>, Keeping) {
+        let store = Self::for_model(
             &request.spec,
             &request.cfg,
             &request.options,
             &request.effects.cache,
             pinned,
-        )
+        );
+        let keeping = match &store {
+            Ok(Some(store)) if store.limits.enabled() => Keeping::In(store.root.clone()),
+            Ok(_) => Keeping::Nothing,
+            Err(NoDirectory) => Keeping::Nowhere,
+        };
+        (store.ok().flatten(), keeping)
     }
 
     /// The cache a run of the model `spec` and `cfg` name reads and writes under `cache`'s
@@ -148,7 +202,7 @@ impl Store {
         options: &Options,
         cache: &Cache,
         _pinned: &Pinned,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Self>, NoDirectory> {
         Self::for_model_unpinned(spec, cfg, options, cache)
     }
 
@@ -157,7 +211,7 @@ impl Store {
         cfg: &Path,
         options: &Options,
         cache: &Cache,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Self>, NoDirectory> {
         let Some((dir, limits)) = policy::configured(cache) else {
             return Ok(None);
         };
@@ -223,7 +277,7 @@ pub(crate) mod test_support {
         options: &warpspec_interp::Options,
         cache: &crate::request::Cache,
     ) -> Result<Option<Store>> {
-        Store::for_model_unpinned(spec, cfg, options, cache)
+        Ok(Store::for_model_unpinned(spec, cfg, options, cache)?)
     }
 }
 

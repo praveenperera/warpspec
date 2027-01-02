@@ -1,4 +1,4 @@
-//! The CUDA runner: a verified model's plain breadth-first search on an NVIDIA GPU, settled
+//! The CUDA runner: a verified model's breadth-first search on an NVIDIA GPU, settled
 //! through [`super::settle_with`], and its random walks, settled through
 //! [`super::settle_walks`]
 //!
@@ -14,42 +14,26 @@
 //! [`DeviceRequest::for_runnable`]: super::DeviceRequest::for_runnable
 //! [`DeviceRequest::for_module`]: super::DeviceRequest::for_module
 
+use super::toolchain::{Arch, BuildFor, BuildTarget, KernelCache, Toolchain};
 use super::{
     Artifact, Backend, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, GraphSize, Metadata,
     Mismatch, Module, PassEnd, Runner, WalkRequest, live_stop, settle_walks, settle_with,
 };
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use warpspec_cuda::{
     self as cuda, CacheDir, Kernels, Model, ModelRefusal, Program,
-    driver::Driver,
+    compile::{CompileError, Compiler},
     live::{self, LiveKernels},
-    nvrtc::Nvrtc,
     search::{self, Options},
     sim::Simulator,
     trace::Tracer,
 };
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_lir::Dialect;
-
-/// The device every package runs on
-const DEVICE: usize = 0;
-
-/// Cache access for one CUDA build, held until the compiler has finished writing
-pub trait KernelCache {
-    /// Directory for the selected compiler
-    fn directory(&self) -> &CacheDir;
-
-    /// Release the build's hold and apply the cache policy after a write
-    fn written(self);
-}
-
-impl KernelCache for &CacheDir {
-    fn directory(&self) -> &CacheDir {
-        self
-    }
-
-    fn written(self) {}
-}
 
 /// The model of a package compiled for a GPU verdict, sealed from its verified module with
 /// its own checks and root module name
@@ -80,31 +64,22 @@ pub fn run(
     request: &DeviceRequest<'_>,
     model: &Model,
     opts: &Options,
-    cache: Option<impl KernelCache>,
+    toolchain: Toolchain<'_, impl KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
-    let kernels = build(
-        request,
-        model,
-        opts,
-        cache.as_ref().map(KernelCache::directory),
-    )?;
+    let building = Instant::now();
+    let kernels = build(request, model, opts, &toolchain)?;
     // a pass that cannot compile leaves the model to the CPU before the search runs
     let live = request
         .meta()
         .live()
         .then(|| {
-            build_live(
-                model,
-                opts.device,
-                cache.as_ref().map(KernelCache::directory),
-            )
+            let target = BuildFor::Device(opts.device).open()?;
+            build_live(model, &target, toolchain.directory())
         })
         .transpose()?;
-    if let Some(cache) = cache
-        && (kernels.cache_written() || live.as_ref().is_some_and(LiveKernels::cache_written))
-    {
-        cache.written();
-    }
+    toolchain
+        .finish(kernels.cache_written() || live.as_ref().is_some_and(LiveKernels::cache_written));
+    let build = building.elapsed();
     settle_with(
         request,
         search::verdict(&kernels, opts),
@@ -114,20 +89,17 @@ pub fn run(
             None => Err(DeviceStop::Request(Mismatch::Liveness)),
         },
     )
+    .map(|exit| exit.built_in(build))
 }
 
 /// The liveness kernels of `model`, which are the PTX written from its sealed module whichever
 /// compiler builds the search's
 fn build_live(
     model: &Model,
-    device: usize,
+    target: &BuildTarget,
     cache: Option<&CacheDir>,
 ) -> Result<LiveKernels, DeviceStop> {
-    let device = Driver::load()
-        .and_then(|driver| driver.device(device))
-        .map_err(|e| DeviceStop::Device(e.to_string()))?;
-    live::compile_direct_live(model, &device.arch(), cache)
-        .map_err(|e| DeviceStop::Load(e.to_string()))
+    live::compile_direct_live(model, &target.arch().to_string(), cache).map_err(|e| uncompiled(&e))
 }
 
 /// Runs the liveness pass over the graph the model's search found
@@ -146,34 +118,35 @@ fn properties(
     Ok(ran.verdict.into())
 }
 
-/// Compiles the walks of `model` with exactly the request's compiler and settles them, compiling
-/// the trace kernels only for a failing behavior
+/// Compiles the walks of `model` for device `device` with exactly the request's compiler and
+/// settles them, compiling the trace kernels only for a failing behavior
 pub fn walk(
     request: &WalkRequest<'_>,
     model: &Model,
-    cache: Option<impl KernelCache>,
+    device: usize,
+    toolchain: Toolchain<'_, impl KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let grew = Cell::new(false);
     let load = |program| {
-        let dir = cache.as_ref().map(KernelCache::directory);
-        let kernels = compile(request.device(), model, program, DEVICE, dir)?;
+        let target = BuildFor::Device(device).open()?;
+        let Compiled { kernels, .. } =
+            compile(request.device(), model, program, &target, &toolchain)?;
         grew.set(grew.get() || kernels.cache_written());
         Ok(kernels)
     };
+    let building = Instant::now();
     let settled = load(Program::Simulate(request.rule())).and_then(|kernels| {
-        let mut sim = Simulator::open(&kernels, DEVICE).map_err(DeviceStop::of_search)?;
+        let build = building.elapsed();
+        let mut sim = Simulator::open(&kernels, device).map_err(DeviceStop::of_search)?;
         settle_walks(request, &mut sim, || {
             let kernels = load(Program::Search)?;
-            Tracer::open(&kernels, DEVICE)
+            Tracer::open(&kernels, device)
                 .map(Box::new)
                 .map_err(DeviceStop::of_search)
         })
+        .map(|exit| exit.built_in(build))
     });
-    if let Some(cache) = cache
-        && grew.get()
-    {
-        cache.written();
-    }
+    toolchain.finish(grew.get());
     settled
 }
 
@@ -182,7 +155,7 @@ pub fn build(
     request: &DeviceRequest<'_>,
     model: &Model,
     opts: &Options,
-    cache: Option<&CacheDir>,
+    toolchain: &Toolchain<'_, impl KernelCache>,
 ) -> Result<Kernels, DeviceStop> {
     if opts.deadlock != request.claim().deadlock {
         return Err(DeviceStop::Request(Mismatch::Deadlock {
@@ -190,20 +163,75 @@ pub fn build(
             model: opts.deadlock,
         }));
     }
-    if opts.compact.is_some() || opts.spill.is_some() {
-        return Err(DeviceStop::Request(Mismatch::Storage));
-    }
-    compile(request, model, Program::Search, opts.device, cache)
+    let target = BuildFor::Device(opts.device).open()?;
+    compile(request, model, Program::Search, &target, toolchain).map(|c| c.kernels)
 }
 
-/// Compiles or loads `program` of the admitted model for device `index`
+/// The kernels of a run that was only built, and where they are kept
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub arch: Arch,
+    /// What compiled them, with the NVRTC library it was
+    pub compiler: String,
+    /// Whether the liveness pass's kernels are among them
+    pub live: bool,
+    /// The key they are cached under, in `directory` if anywhere
+    pub key: String,
+    pub directory: Option<PathBuf>,
+    /// Whether every kernel came from the cache
+    pub cached: bool,
+    pub spent: Duration,
+}
+
+/// Compiles or loads what running `program` of the admitted model would, for `place`, and runs
+/// none of it
+pub fn build_ahead(
+    request: &DeviceRequest<'_>,
+    model: &Model,
+    program: Program,
+    place: BuildFor,
+    toolchain: Toolchain<'_, impl KernelCache>,
+) -> Result<Built, DeviceStop> {
+    let target = place.open()?;
+    let Compiled { kernels, library } = compile(request, model, program, &target, &toolchain)?;
+    let live = request
+        .meta()
+        .live()
+        .then(|| build_live(model, &target, toolchain.directory()))
+        .transpose()?;
+    let live = live.as_ref();
+    let built = Built {
+        arch: target.arch(),
+        compiler: match kernels.compiler() {
+            compiler @ Compiler::DirectPtx => compiler.to_string(),
+            compiler @ Compiler::Nvrtc(_) => format!("{compiler} ({library})"),
+        },
+        live: live.is_some(),
+        key: kernels.key().to_owned(),
+        directory: toolchain.directory().map(CacheDir::path),
+        cached: kernels.cached() && live.is_none_or(LiveKernels::cached),
+        spent: Duration::from_secs_f64(
+            kernels.compile_s() + live.map_or(0.0, LiveKernels::compile_s),
+        ),
+    };
+    toolchain.finish(kernels.cache_written() || live.is_some_and(LiveKernels::cache_written));
+    Ok(built)
+}
+
+/// Kernels in hand, with the library that compiled them, empty for the built-in emitter
+struct Compiled {
+    kernels: Kernels,
+    library: String,
+}
+
+/// Compiles or loads `program` of the admitted model for `target`
 fn compile(
     request: &DeviceRequest<'_>,
     model: &Model,
     program: Program,
-    index: usize,
-    cache: Option<&CacheDir>,
-) -> Result<Kernels, DeviceStop> {
+    target: &BuildTarget,
+    toolchain: &Toolchain<'_, impl KernelCache>,
+) -> Result<Compiled, DeviceStop> {
     let compiler = match request.backend() {
         Backend::Cuda(compiler) => compiler,
         other @ Backend::Metal => {
@@ -224,17 +252,36 @@ fn compile(
         },
     };
     request.binds(artifact).map_err(DeviceStop::Request)?;
-    let device = Driver::load()
-        .and_then(|driver| driver.device(index))
-        .map_err(|e| DeviceStop::Device(e.to_string()))?;
-    match compiler {
-        CudaCompiler::DirectPtx => {
-            cuda::compile::compile_direct_for_device(model, program, &device, cache)
+    let arch = target.arch();
+    let cache = toolchain.directory();
+    let mut library = String::new();
+    let kernels = match (compiler, target) {
+        (CudaCompiler::DirectPtx, BuildTarget::Device(device, _)) => {
+            cuda::compile::compile_direct_for_device(model, program, device, cache)
         }
-        CudaCompiler::Nvrtc => {
-            let nvrtc = Nvrtc::for_device(&device).map_err(|e| DeviceStop::Load(e.to_string()))?;
-            cuda::compile_program(&nvrtc, model, program, &device.arch(), cache)
+        (CudaCompiler::DirectPtx, BuildTarget::Arch(_)) => {
+            cuda::compile::compile_direct_program(model, program, &arch.to_string(), cache)
+        }
+        (CudaCompiler::Nvrtc, _) => {
+            let nvrtc = (toolchain.nvrtc)(arch).map_err(DeviceStop::Nvrtc)?;
+            library = format!("{}, {}", nvrtc.path, nvrtc.source.name());
+            cuda::compile_program(&nvrtc, model, program, &arch.to_string(), cache)
         }
     }
-    .map_err(|e| DeviceStop::Load(e.to_string()))
+    .map_err(|e| uncompiled(&e))?;
+    Ok(Compiled { kernels, library })
+}
+
+fn uncompiled(error: &CompileError) -> DeviceStop {
+    match error {
+        CompileError::ArchTooOld { .. } | CompileError::UnsupportedArch { .. } => {
+            DeviceStop::Arch(error.to_string())
+        }
+        CompileError::Compile { .. }
+        | CompileError::Nvrtc(_)
+        | CompileError::Driver(_)
+        | CompileError::Direct(_)
+        | CompileError::WideInteger { .. }
+        | CompileError::IncompleteChecks(_) => DeviceStop::Load(error.to_string()),
+    }
 }

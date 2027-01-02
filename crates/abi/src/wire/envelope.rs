@@ -17,6 +17,8 @@ pub struct Envelope<'a> {
     pub registers: Registers<'a>,
     pub seen_states: SeenStates<'a>,
     pub arena: Option<&'a [u8]>,
+    /// The bytes of a [`GraphLog`](super::graph::GraphLog)
+    pub graph: Option<&'a [u8]>,
     pub checkpoint: Option<&'a CheckpointReport>,
     pub walk_fault: Option<WalkFault<'a>>,
 }

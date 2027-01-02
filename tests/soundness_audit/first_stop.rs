@@ -625,7 +625,7 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
         } else {
             assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
             assert_eq!(
-                v["error"]["kind"], "init_evaluation",
+                v["error"]["kind"], "possible_evaluation",
                 "{b} WitnessInitBeforeRebuild: {v}"
             );
             assert_eq!(

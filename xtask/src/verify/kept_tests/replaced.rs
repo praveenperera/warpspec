@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::compare::{Change, Problem};
 use super::inventory::{Inventory, TestId};
+use super::words::{Phrase, Sources};
 use crate::verify::release_record::Sha256Digest;
 use crate::verify::release_record::collect::git;
 
@@ -37,6 +38,8 @@ enum Ground {
     ProtectedBy(Vec<TestId>),
     /// It tested this code, which no longer exists
     CodeGone(Vec<String>),
+    /// It ran the commands or files its strings name in these words, which no tracked text has now
+    WordsGone(Vec<Phrase>),
 }
 
 /// An entry as it is written, with its ground under the ground's name
@@ -47,6 +50,7 @@ struct Written {
     change: Excused,
     protected_by: Option<Vec<TestId>>,
     code_gone: Option<Vec<String>>,
+    words_gone: Option<Vec<Phrase>>,
     reason: String,
 }
 
@@ -55,12 +59,16 @@ impl TryFrom<Written> for Replacement {
 
     fn try_from(written: Written) -> Result<Self, String> {
         let Written { test, change, .. } = written;
-        let ground = match (written.protected_by, written.code_gone) {
-            (Some(tests), None) => Ground::ProtectedBy(tests),
-            (None, Some(names)) => Ground::CodeGone(names),
-            (Some(_), Some(_)) | (None, None) => {
-                return Err(format!("{test}: give one of protected_by and code_gone"));
-            }
+        let grounds = [
+            written.protected_by.map(Ground::ProtectedBy),
+            written.code_gone.map(Ground::CodeGone),
+            written.words_gone.map(Ground::WordsGone),
+        ];
+        let mut grounds = grounds.into_iter().flatten();
+        let (Some(ground), None) = (grounds.next(), grounds.next()) else {
+            return Err(format!(
+                "{test}: give one of protected_by, code_gone and words_gone"
+            ));
         };
         Ok(Self {
             test,
@@ -90,7 +98,12 @@ impl Replaced {
         }
         let text = git(root, &["show", &format!("{commit}:{PATH}")])?;
         let replaced = Self::parse(&text).wrap_err_with(|| format!("{PATH} at {commit}"))?;
-        replaced.check(now)?;
+        let names_words = |entry: &Replacement| matches!(entry.ground, Ground::WordsGone(_));
+        let sources = match replaced.entries.iter().any(names_words) {
+            true => Sources::at(root, commit)?,
+            false => Sources::default(),
+        };
+        replaced.check(now, &sources)?;
         Ok(replaced)
     }
 
@@ -98,7 +111,7 @@ impl Replaced {
         Ok(toml::from_str(text)?)
     }
 
-    pub fn check(&self, now: &Inventory) -> Result<()> {
+    pub fn check(&self, now: &Inventory, sources: &Sources) -> Result<()> {
         for entry in &self.entries {
             let test = &entry.test;
             ensure!(!entry.reason.trim().is_empty(), "{test}: no reason");
@@ -108,7 +121,23 @@ impl Replaced {
                     ensure!(!names.is_empty(), "{test}: names no code");
                     continue;
                 }
-                (Ground::CodeGone(_), Excused::NotRun | Excused::Weakened(_)) => {
+                (Ground::WordsGone(phrases), Excused::Deleted) => {
+                    ensure!(!phrases.is_empty(), "{test}: names no words");
+                    for phrase in phrases {
+                        if let Some(path) = sources.find(phrase) {
+                            bail!("{test}: {path} still has {phrase}");
+                        }
+                        ensure!(
+                            !phrase.is_accepted(&now.commands),
+                            "{test}: the command lines still accept each word of {phrase}"
+                        );
+                    }
+                    continue;
+                }
+                (
+                    Ground::CodeGone(_) | Ground::WordsGone(_),
+                    Excused::NotRun | Excused::Weakened(_),
+                ) => {
                     bail!("{test}: a test that is still there has code to test")
                 }
             };
@@ -125,13 +154,16 @@ impl Replaced {
         Ok(())
     }
 
-    pub fn excuses(&self, problem: &Problem) -> bool {
+    /// Whether an entry holds for `problem`, which a comparison with `old` found
+    pub fn excuses(&self, problem: &Problem, old: &Inventory) -> bool {
         self.entries.iter().any(|entry| {
             entry.test == problem.test
                 && match (&entry.change, &problem.change) {
                     (Excused::Deleted, Change::Deleted { code }) => match &entry.ground {
                         Ground::ProtectedBy(_) => true,
                         Ground::CodeGone(names) => names.iter().all(|name| code.contains(name)),
+                        Ground::WordsGone(phrases) => (old.tests.get(&problem.test))
+                            .is_some_and(|test| phrases.iter().all(|one| test.body.says(one))),
                     },
                     (Excused::NotRun, Change::NotRun { .. }) => true,
                     (Excused::Weakened(digest), Change::Weakened { now_sha256, .. }) => {

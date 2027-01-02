@@ -122,6 +122,14 @@ impl StateKey {
     }
 }
 
+/// `TLCState.deepNormalize()`: sorts what every value of a state holds, in place
+pub(crate) fn normalize<'v>(
+    mut values: impl Iterator<Item = &'v Value>,
+    budget: Budget<'_>,
+) -> R<()> {
+    values.try_for_each(|v| order::settle(v.clone(), budget).map(drop))
+}
+
 /// Fingerprints state `t`, at TLC level `level`, as TLC does to a state it reaches: the key
 /// it is told apart by and the state TLC keeps, raising TLC's error where fingerprinting
 /// fails. `perms` are the SYMMETRY's permutations
@@ -137,9 +145,7 @@ pub(crate) fn state_key<'p>(
     // not, which raises where its members do not compare
     t.values().try_for_each(|v| unsorted(v, budget))?;
     if let Some(view) = &prog.plan.view {
-        for v in t.values() {
-            order::settle(v.clone(), budget)?;
-        }
+        normalize(t.values(), budget)?;
         if perms.is_empty() {
             let _level = m.at_level(level);
             return Ok(StateKey {
@@ -185,8 +191,8 @@ pub(crate) fn state_key<'p>(
     if perms.is_empty() {
         // TLC fingerprints the state, which lists the filters and unions it holds
         match &rebuilt {
-            Some(state) => state.iter().for_each(value::fingerprinted),
-            None => t.values().for_each(value::fingerprinted),
+            Some(state) => state.iter().try_for_each(value::fingerprinted)?,
+            None => t.values().try_for_each(value::fingerprinted)?,
         }
         return Ok(StateKey {
             key: None,
@@ -195,8 +201,8 @@ pub(crate) fn state_key<'p>(
     }
     let built = rebuilt.unwrap_or_else(|| t.to_list());
     let reach_matters = !raised.is_empty() || !unbuilt.is_empty();
-    let orbit =
-        min_orbit(&built, perms, reach_matters, budget).map_err(|f| m.orbit_fault(f, &built))?;
+    let orbit = min_orbit(&built, perms, reach_matters, budget)
+        .map_err(|f| m.orbit_fault(f, &built, perms))?;
     if !raised.is_empty() {
         let reached = raised.into_iter().find(|(i, _)| orbit.reached[*i]);
         return Err(reached.map_or_else(
@@ -243,12 +249,58 @@ pub(crate) fn state_key<'p>(
         });
     }
     // without a VIEW, TLC fingerprints every variable of `minvals`, listing the filters it holds
-    built.iter().for_each(value::fingerprinted);
+    built.iter().try_for_each(value::fingerprinted)?;
     let best = Value::tuple(Items::small_shared(orbit.state));
     Ok(StateKey {
         key: Some(order::settle_listed(best, budget)?),
         state: Some(built),
     })
+}
+
+/// The error TLC raises fingerprinting state `t`, at TLC level `level`, which the search did not
+/// keep, or None where TLC can fingerprint it. TLC fingerprints each state of a trace before it
+/// prints its row
+pub(crate) fn state_error<'p>(
+    m: &Machine<'p>,
+    prog: &'p Program,
+    perms: &Permutations,
+    t: &List<Value>,
+    level: u64,
+) -> R<Option<Fault>> {
+    let refused = match state_key(m, prog, perms, State::Built(t), level) {
+        Ok(_) => return Ok(None),
+        Err(f) if f.is_tlc_error() => return Ok(Some(f)),
+        Err(f) => f,
+    };
+    // a set the interpreter does not list can still be one TLC lists, which each variable
+    // decides alone where nothing else reads it
+    if !matches!(refused, Fault::Unsupported(_)) || prog.plan.view.is_some() || !perms.is_empty() {
+        return Err(refused);
+    }
+    for v in t.iter() {
+        if let Some(f) = order::fingerprint_error(v, m.budget())? {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
+}
+
+/// The error TLC raises writing the values of a state's row, in order, or None where it writes
+/// them all. It sorts each set as it writes it, so a state no fingerprint sorted can fail here
+pub(crate) fn text_error<'v>(
+    m: &Machine<'_>,
+    values: impl IntoIterator<Item = &'v Value>,
+) -> R<Option<Fault>> {
+    for v in values {
+        match v.with_print_copy(m.budget(), |v, b| v.argument_text(b)) {
+            Ok(_) => {}
+            Err(f) if f.is_tlc_error() => return Ok(Some(f)),
+            // a value with no text of TLC's here is written as the row always was
+            Err(Fault::Unsupported(_)) if !m.expired() && m.limits.memory.stopped().is_none() => {}
+            Err(f) => return Err(f),
+        }
+    }
+    Ok(None)
 }
 
 /// The members of lazy set `v` as TLC lists them when it fingerprints a state holding it,
@@ -301,7 +353,7 @@ fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
 fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
     let key = order::settle_listed(v, budget)?;
     unfingerprintable(&key, budget)?;
-    value::fingerprinted(&key);
+    value::fingerprinted(&key)?;
     Ok(key)
 }
 

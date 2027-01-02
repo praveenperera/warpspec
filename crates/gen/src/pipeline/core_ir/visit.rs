@@ -237,7 +237,7 @@ pub(crate) trait Visit<'a> {
         match j {
             Judge::Constraint { check, .. } => self.judge(check),
             Judge::Keep | Judge::Prune => {}
-            Judge::Raise(_) => self.fault(),
+            Judge::Raise(_) | Judge::Unlisted(_) => self.fault(),
             Judge::Do(stmts, rest) => {
                 self.stmts(stmts);
                 self.judge(rest);

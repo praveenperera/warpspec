@@ -7,9 +7,10 @@ mod effects;
 use std::path::{Path, PathBuf};
 
 use warpspec_interp::{
-    CompileDecline, Limits, Options, Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict,
-    check_with, startup,
+    CompileRequest, Limits, Options, ProbePlatform, Recorded, Report, RunConfig, StartupOutcome,
+    Stop, Verdict, check_with, startup,
 };
+use warpspec_value::canon::{AdmissionError, Decline, LazyState};
 
 /// A directory of its own for one spec, removed when the test ends
 struct Dir(PathBuf);
@@ -49,9 +50,9 @@ impl Dir {
         )
     }
 
-    /// Why the run's snapshot was declined, once the interpreter passed the check with
-    /// `distinct` states
-    fn decline(&self, distinct: u64) -> Option<CompileDecline> {
+    /// The definitions whose functions a compiler finds as startup's machine held them, once the
+    /// interpreter passed the check with `distinct` states
+    fn held(&self, distinct: u64) -> Vec<(String, LazyState)> {
         startup(
             &self.0.join("M.tla"),
             &self.0.join("M.cfg"),
@@ -64,12 +65,24 @@ impl Dir {
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("startup settled the check");
                 };
-                let declined = ready.snapshot().err().cloned();
+                let snapshot = ready.snapshot().expect("a snapshot");
+                let input = snapshot
+                    .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+                    .expect("a compiler input");
+                let held = (input.program.ops.iter())
+                    .filter_map(|(id, op)| match input.startup.memos.get(id.index())? {
+                        Some(Err(AdmissionError::Decline(Decline::Lazy(state)))) => {
+                            Some((op.name.clone(), *state))
+                        }
+                        Some(Ok(_) | Err(_)) | None => None,
+                    })
+                    .collect();
+                drop(input);
                 let (searched, exit) = ready.search()?;
                 let report = searched.finish(exit)?.report;
                 assert_eq!(report.verdict, Verdict::Passed);
                 assert_eq!(report.stats.distinct, distinct);
-                Ok(declined)
+                Ok(held)
             },
         )
         .expect("a run")
@@ -104,10 +117,10 @@ fn refusal(report: Result<Report, Stop>) -> String {
     }
 }
 
-/// Startup computes only definitions without parameters at constant level, so any other counts
-/// as a reader of a function just where something that runs uses it
+/// A compiler learns from startup whether TLC has built a function yet, whatever definitions
+/// read it later
 #[test]
-fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
+fn a_compiler_is_told_what_startup_built_of_a_function() {
     for (name, reader, shared) in [
         ("none", "", "G[0, 0, 0] = 1 + 0 * n"),
         (
@@ -131,13 +144,36 @@ fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
              G == [k \\in D |-> k[1] + 1]\n{reader}\nInit == n = 0\nNext == n' = (n + 1) % 2\n\
              Applied == G[n % 2, 1, 1] = n + 1\nShared == {shared}"
         );
-        let declined = |tag: &str, more: &str| {
-            let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied {more}\n");
-            Dir::new(&format!("{name}_{tag}"), &[("M", &text)], &cfg).decline(2)
+        let held = |tag: &str, assume: &str| {
+            let text = format!("{text}\n{assume}");
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Applied Shared\n";
+            Dir::new(&format!("{name}_{tag}"), &[("M", &text)], cfg).held(2)
         };
-        assert_eq!(declined("unread", ""), None, "{name}");
-        let want = (!reader.is_empty()).then_some(CompileDecline::OpaqueValue);
-        assert_eq!(declined("read", "Shared"), want, "{name}");
+        let g = |state| vec![("G".to_string(), state)];
+        assert_eq!(held("unbuilt", ""), g(LazyState::Unbuilt), "{name}");
+        assert_eq!(held("built", "ASSUME G = G"), g(LazyState::Built), "{name}");
+    }
+}
+
+/// A function nothing reads is not built, and a check answers as TLC does whether it reads one
+/// or not
+#[test]
+fn an_unread_function_changes_no_answer() {
+    let text = r"EXTENDS Naturals, Bags, TLC
+VARIABLE n
+K == {2, 1}
+Kept == [k \in DOMAIN SetToBag(K) |-> k]
+Unread == {[k \in DOMAIN f |-> k] : f \in {<<3>>, <<4>>}}
+ReadsKept == {[k \in DOMAIN f |-> k] : f \in {Kept}}
+ReadsUnread == {[k \in DOMAIN f |-> 1] : f \in Unread}
+Init == n = 0
+Next == n' = (n + 1) % 3
+Inv == Kept[1] = 1 /\ n < 3
+Uses == Unread = {<<1>>}";
+    for (tag, invariants) in [("apart", "Inv"), ("used", "Inv Uses")] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+        let dir = Dir::new(&format!("unread_{tag}"), &[("M", text)], &cfg);
+        assert_eq!(counts(dir.check()), (3, 4), "{tag}");
     }
 }
 
@@ -224,13 +260,13 @@ fn an_unused_writer_does_not_make_a_file_reading_replacement_show() {
 /// SANY keeps one of two definitions whose texts and everything they read are alike, and warns.
 /// TLC passes each accepted spec (exit 0, 5 states generated, 4 distinct, depth 4)
 #[test]
-fn a_repeated_operator_is_one_through_the_definitions_it_reads() {
-    let run = |name: &str, root: &str, inner: &str| {
+fn a_repeated_operator_is_one_through_what_it_reads() {
+    let run = |name: &str, root: &str, instance: &str, inner: &str| {
         let head = "EXTENDS Naturals, TLC\nCONSTANT Most\nVARIABLE x";
-        let root = format!("{head}\n{root}\nINSTANCE Z");
+        let root = format!("{head}\n{root}\n{instance}");
         let inner = format!(
             "{head}\n{inner}\nInit == x = 0\n\
-             Next == x' = IF x < Most THEN Step(x) ELSE x\nInv == x \\in 0..Most"
+             Next == x' = IF x < 3 THEN Step(x) ELSE x\nInv == x \\in 0..3"
         );
         Dir::new(
             &format!("repeat_{name}"),
@@ -239,6 +275,7 @@ fn a_repeated_operator_is_one_through_the_definitions_it_reads() {
         )
         .check()
     };
+    let bound = "Step(n) == IF n < Most THEN n + 1 ELSE n";
     for (name, text) in [
         ("calls", "Inc(n) == n + 1\nStep(n) == Inc(n)"),
         (
@@ -255,25 +292,45 @@ fn a_repeated_operator_is_one_through_the_definitions_it_reads() {
             "RECURSIVE Step(_), Other(_)\nOther(n) == IF n = 0 THEN 1 ELSE Step(n - 1) + 1\n\
              Step(n) == IF n = 0 THEN 1 ELSE Other(n - 1) + 1",
         ),
+        ("constant", "K == 1 + 0\nStep(n) == n + K"),
+        ("bound", bound),
+        ("bound_constant", "K == Most - 2\nStep(n) == n + K"),
+        ("unused", "Other(n) == n < Most\nStep(n) == n + 1"),
     ] {
-        assert_eq!(counts(run(name, text, text)), (4, 5), "{name}");
+        assert_eq!(
+            counts(run(name, text, "INSTANCE Z", text)),
+            (4, 5),
+            "{name}"
+        );
     }
-    let startup_value = "K == 1 + 0\nStep(n) == n + K";
-    for (name, root, inner, why) in [
+    let itself = run("itself", bound, "INSTANCE Z WITH Most <- Most", bound);
+    assert_eq!(counts(itself), (4, 5));
+
+    let prints = "K == PrintT(1)\nStep(n) == n + 1";
+    for (name, root, instance, inner, why) in [
         (
             "read_apart",
             "Inc(n) == n + 2\nStep(n) == Inc(n)",
+            "INSTANCE Z",
             "Inc(n) == n + 1\nStep(n) == Inc(n)",
-            "which read the distinct ones of Inc",
+            "Step in the loaded modules, which read the distinct ones of Inc",
         ),
         (
-            "startup_value",
-            startup_value,
-            startup_value,
-            "which read the distinct ones of K",
+            "substituted",
+            bound,
+            "INSTANCE Z WITH Most <- 2",
+            bound,
+            "Step in the loaded modules",
+        ),
+        (
+            "startup_shows",
+            prints,
+            "INSTANCE Z",
+            prints,
+            "K in the loaded modules, one of which may show what startup computes of it",
         ),
     ] {
-        let want = format!("distinct declarations of Step in the loaded modules, {why}");
-        assert_eq!(refusal(run(name, root, inner)), want, "{name}");
+        let want = format!("distinct declarations of {why}");
+        assert_eq!(refusal(run(name, root, instance, inner)), want, "{name}");
     }
 }

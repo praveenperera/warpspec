@@ -591,6 +591,15 @@ impl JavaOverride {
         !matches!(self.operator().binding, Binding::Wrapper)
     }
 
+    /// Whether TLC hands this method nothing but its arguments' values and it does nothing but
+    /// give one, so that it means the same wherever it is passed as an operator and applied. An
+    /// `Evaluation` reads its arguments unevaluated, where they are written
+    pub fn takes_values(self) -> bool {
+        let op = self.operator();
+        op.effect == OverrideEffect::Pure
+            && matches!(op.binding, Binding::Method | Binding::Operator)
+    }
+
     /// Whether this declaration belongs to a standard module with a Java class
     pub fn standard(self) -> bool {
         shadow::is_java_standard(self.operator().module)

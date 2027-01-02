@@ -8,12 +8,15 @@
 # dependencies may come from an earlier build: the crates in SOURCES are removed first, and the
 # build fails when cargo reuses one.
 set -euo pipefail
-sources=$(realpath "$1") output=$(realpath -m "$3")
-CARGO_TARGET_DIR=$(realpath -m "$2")
+mkdir -p "$2"
+sources=$(cd "$1" && pwd -P)
+output=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
+CARGO_TARGET_DIR=$(cd "$2" && pwd -P)
 export CARGO_TARGET_DIR
 cd "$sources"
-crates=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.source == null) | "--package=" + .name')
-mapfile -t crates <<< "$crates"
+own=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.source == null) | .name')
+crates=()
+while read -r crate; do crates+=("--package=$crate"); done <<< "$own"
 cargo clean --locked --release "${crates[@]}"
 built=$(cargo build --locked --release --bin warpspec --message-format=json-render-diagnostics |
   jq -c --arg home "$sources/" 'select(.reason == "compiler-artifact" and (.manifest_path | startswith($home)))')

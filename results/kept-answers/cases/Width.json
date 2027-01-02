@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "Width",
+    "spec": "tests/specs/Width.tla",
+    "cfg": "Width",
+    "flags": {
+      "int_bits": 32
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Width.cfg": "817faebdc9fd7233e019188a206aa2785baf86be928714f2dfcd606d7e105f0f",
+    "Width.tla": "c654f19fd258af21f4f4b63ff681a5188a877ddedf22e2567c0f9483e2b51be9"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "--cpu-backend auto: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: a state of 515 words, past the 512 the model ABI's drivers hold"
+      }
+    }
+  }
+}

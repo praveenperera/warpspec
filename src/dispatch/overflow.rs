@@ -8,10 +8,11 @@ use crate::report::{OverflowEnd, OverflowPath};
 use warpspec_abi::TrapReason;
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::ClosingTotals;
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Check, DfidExit, Discovery, Emission, ExitClaim, ExpansionExit,
-    ExpansionFault, ExpansionStop, InitExit, InitFault, InitialCheck, Predicate, SearchExit,
-    SuccessorCheck,
+    Admission, BfsExit, Check, Checkpoint, DfidExit, Discovery, Dispatch, Emission, ExitClaim,
+    ExpansionExit, ExpansionFault, ExpansionStop, InitExit, InitFault, InitialCheck, Predicate,
+    SearchExit, SuccessorCheck,
 };
 use warpspec_interp::{InitCount, PackedModel, Stats, Stop};
 
@@ -75,6 +76,7 @@ impl<'c> Overflowed<'c> {
             | ExpansionFault::Next { .. }
             | ExpansionFault::SuccessorUnassigned { .. }
             | ExpansionFault::Constraint { .. }
+            | ExpansionFault::Fingerprint { .. }
             | ExpansionFault::Deadlock => None,
         }
     }
@@ -118,13 +120,13 @@ pub(super) fn invariant_overflow<'c>(
             .transpose(),
         SearchExit::Bfs(
             BfsExit::Finished { .. }
-            | BfsExit::Recorded(_)
             | BfsExit::TemporalNext(_)
             | BfsExit::TemporalNextStop(_)
             | BfsExit::SafetyTemporal(_)
             | BfsExit::SafetyTemporalStop(_)
             | BfsExit::Lasso(_)
             | BfsExit::LassoStop(_)
+            | BfsExit::OrbitsRaised(_)
             | BfsExit::Paused(_),
         )
         | SearchExit::Dfid(DfidExit::Finished { .. })
@@ -248,6 +250,29 @@ fn ended<'c>(
     Ok(OverflowPath { states, steps, end })
 }
 
+/// The counts of the search saved `at` a checkpoint, timed over every run it took
+pub(super) fn stats_so_far(
+    at: &Checkpoint,
+    saved: &CheckpointReport,
+    dispatch: Option<Dispatch>,
+) -> Stats {
+    let level = at.frontier;
+    Stats {
+        init: Some(InitCount {
+            generated: level.initial,
+            distinct: at.roots,
+        }),
+        generated: level.generated,
+        distinct: level.distinct,
+        depth: level.level.get(),
+        queue: level.width.get(),
+        widest_level: 0,
+        workers: None,
+        dispatch,
+        seconds: saved.seconds_total.unwrap_or_default(),
+    }
+}
+
 /// The compiled search's counts where its claim stopped
 pub(super) fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
     let ClosingTotals::Bfs(t) = claim.unverified_totals() else {
@@ -268,6 +293,6 @@ pub(super) fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         widest_level: widest,
         workers: None,
         dispatch: claim.dispatch(),
-        seconds: 0.0,
+        seconds: claim.seconds(),
     })
 }

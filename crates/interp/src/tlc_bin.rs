@@ -141,6 +141,7 @@ fn encode_val(
     }
     budget.tick()?;
     match v {
+        Value::Misread(m) => encode_val(m.look(), model_index, budget, depth, out)?,
         Value::Bool(b) => {
             out.push(BOOL_VALUE);
             out.push(u8::from(*b));
@@ -272,7 +273,7 @@ fn encode_val(
             _ => {
                 let xs = v.members(budget)?;
                 // Writing a SetPredValue in TLC caches its listing.
-                crate::value::fingerprinted(v);
+                crate::value::fingerprinted(v)?;
                 let len = budget.java_int(xs.len(), || {
                     Fault::eval("IOSerialize: set size exceeds 32 bits")
                 })?;

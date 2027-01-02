@@ -784,7 +784,7 @@ F == {{p \in (0..1) \X (0..1) : 6 \div p[1] > 0}}
                 }
                 assert_eq!(code, Some(75), "{at}: {v}");
                 if carried {
-                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], "view_evaluation", "{at}: {v}");
                     assert_eq!(v["stopped_bfs"]["generated"], 1, "{at}: {v}");
                     assert_eq!(v["stopped_bfs"]["distinct"], 0, "{at}: {v}");
                     assert_eq!(v["trace"], Value::Null, "{at}: {v}");

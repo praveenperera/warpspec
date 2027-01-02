@@ -827,7 +827,7 @@ fn reading_the_level_keeps_the_first_failing_liveness_atom() {
                 let message = if forces_compiled(b) {
                     r#"unsupported effect: the named TLC register "level""#
                 } else {
-                    r#"compact tables, spill budgets and fixed frontiers require a compiled CPU search. Compilation stopped because unsupported effect: the named TLC register "level""#
+                    r#"compact tables and spill budgets require a compiled CPU search. Compilation stopped because unsupported effect: the named TLC register "level""#
                 };
                 assert_declined(&at, code, &v, Decline::Generation(message));
                 assert_eq!(v["error"]["message"], message, "{at}: {v}");

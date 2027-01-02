@@ -6,15 +6,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::Result;
 
 use super::answer::{self, Limit, Run};
+use super::gpu::{self, GpuBackend, Said};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
 use crate::util::{self, Waited};
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
 
-/// One run's limit
-pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
+/// One run's limit. What an unbounded search, as after `-continue`, would use in full
+pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The limit of one question to the GPU compiler. The baseline evaluates the constants of a few
+/// models for more than a minute on a fast machine before it can say
+const GPU_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The slowest case v0.4.0 has an answer for takes it 7 minutes
+const BASELINE_GPU_TIMEOUT: Duration = Duration::from_secs(1200);
 
 /// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
 const TLC_INT_OVERFLOW: &str = "Overflow when computing";
@@ -26,10 +34,17 @@ const DFID_DEPTH: &str = "8";
 const WALKS: &str = "30";
 const WALK_DEPTH: &str = "8";
 /// The seeds of what TLC draws at random. WarpSpec, which draws otherwise, runs the first
-const SEEDS: [&str; 3] = ["7", "8", "9"];
+const SEEDS: [&str; 16] = [
+    "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22",
+];
 
 /// TLC's answers to the case, which `inputs` holds
 pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
+    let oracle = &if inputs.use_proofs() {
+        oracle.clone()
+    } else {
+        oracle.clone().without_library()
+    };
     let run = |search: Search, flags: &[&str]| {
         let dir = tempfile::tempdir()?;
         inputs.write(dir.path())?;
@@ -38,20 +53,36 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             .collect();
         let spec = dir.path().join(format!("{}.tla", case.module()?));
         let cfg = dir.path().join(format!("{}.cfg", case.cfg));
-        let ran = oracle.tool_run(&spec, &cfg, &flags)?;
-        if let ToolRun::Exited { stdout, .. } = &ran {
-            ensure!(
-                case.flags.tlc_ints || !stdout.contains(TLC_INT_OVERFLOW),
-                "TLC's 32-bit integers overflow, so it decides only a case with tlc_ints"
-            );
+        let ran = match oracle.tool_run(&spec, &cfg, &flags)? {
+            ToolRun::Exited { exit, stdout } => ToolRun::Exited {
+                exit,
+                stdout: (oracle.directory().into_iter())
+                    .chain([dir.path()])
+                    .fold(stdout, |text, dir| without_dir(&text, dir)),
+            },
+            cut_off @ (ToolRun::TimedOut | ToolRun::Killed) => cut_off,
+        };
+        if let ToolRun::Exited { exit, stdout } = &ran
+            && !case.flags.tlc_ints
+            && let Some(message) = stdout.lines().find(|l| l.contains(TLC_INT_OVERFLOW))
+        {
+            return Ok(Tlc::NoAnswer {
+                exit: *exit,
+                message: message.to_owned(),
+            });
         }
         answer::of_tool_run(ran, search)
     };
     let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
-        let answers = SEEDS
-            .iter()
-            .map(|seed| run(search, &[&["-seed", seed], flags].concat()))
-            .collect::<Result<Vec<_>>>()?;
+        let mut answers = Vec::new();
+        for seed in SEEDS {
+            let answer = run(search, &[&["-seed", seed], flags].concat())?;
+            // the search has no answer then, whatever the other seeds give
+            if let Tlc::NotCaptured(_) = answer {
+                return Ok(answer);
+            }
+            answers.push(answer);
+        }
         Ok(Tlc::of_walks(answers))
     };
     let walks = |search: Search, flag: &str| {
@@ -65,13 +96,31 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             run(search, &[&["-seed", "0"], flags].concat())
         }
     };
+    // TLC draws the order it deepens in, which changes nothing unless a failure ends the search
+    let deepening = match searched(Search::Deepening, &["-dfid", DFID_DEPTH])? {
+        Tlc::Answered(answer) if answer.failure.is_some() => {
+            seeded(Search::Deepening, &["-dfid", DFID_DEPTH])?
+        }
+        all => all,
+    };
     Ok(PerSearch {
         breadth: searched(Search::Breadth, &[])?,
         r#continue: searched(Search::Continue, &["-continue"])?,
-        deepening: searched(Search::Deepening, &["-dfid", DFID_DEPTH])?,
+        deepening,
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
     })
+}
+
+/// `output` with the files in `dir`, whose name is random, named from it
+pub(super) fn without_dir(output: &str, dir: &Path) -> String {
+    output.replace(&format!("{}/", dir.display()), "")
+}
+
+/// Makes Linux end this process's runs, the largest first, before anything else on the machine
+pub(super) fn end_first_when_memory_runs_out() {
+    // elsewhere there is no such file, and a run is ended at its time limit
+    let _ = fs::write("/proc/self/oom_score_adj", "1000");
 }
 
 /// Makes `cmd` run in `dir`, without a GPU or the caller's WarpSpec settings
@@ -84,6 +133,37 @@ pub(super) fn hermetic(cmd: &mut Command, dir: &Path) {
     cmd.current_dir(dir)
         .env("CUDA_VISIBLE_DEVICES", "")
         .env("WARPSPEC_NO_GPU", "1");
+}
+
+/// Which GPU a binary is asked about
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AskGpu {
+    Named(GpuBackend),
+    /// The one it picks itself on this system, since the baseline cannot be told another
+    Hosts,
+}
+
+impl AskGpu {
+    pub fn backend(self) -> GpuBackend {
+        match self {
+            Self::Named(backend) => backend,
+            Self::Hosts => GpuBackend::HOST,
+        }
+    }
+
+    fn limit(self) -> Duration {
+        match self {
+            Self::Named(_) => GPU_TIMEOUT,
+            Self::Hosts => BASELINE_GPU_TIMEOUT,
+        }
+    }
+
+    fn flag(self) -> String {
+        match self {
+            Self::Named(backend) => format!("--gpu-report={}", backend.name()),
+            Self::Hosts => "--gpu-report".to_owned(),
+        }
+    }
 }
 
 /// A WarpSpec binary under test
@@ -105,6 +185,26 @@ impl Warpspec {
         self.capture(case, mode, mode.way(), &[], dir.path())
     }
 
+    /// Asks whether the GPU `asked` can check the case, without a GPU and without a search
+    pub fn gpu_report(&self, case: &Case, inputs: &Inputs, asked: AskGpu) -> Result<Said> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        inputs.write(dir)?;
+        let mut cmd = self.check(case, dir)?;
+        cmd.args([&asked.flag(), "--json"]);
+        let no_report = |detail| Said::NoReport { detail };
+        let out = match util::capture(&mut cmd, Some(asked.limit()))? {
+            Waited::TimedOut => return Ok(no_report("ran out of time".to_owned())),
+            Waited::Done(out) => out,
+        };
+        let Some(exit) = out.status.code() else {
+            return Ok(no_report(format!("ended by a signal: {}", out.status)));
+        };
+        let report = without_dir(&out.stdout, dir);
+        Ok(gpu::of_report(asked.backend(), exit, &report)
+            .unwrap_or_else(|e| no_report(format!("exit {exit}, {e:#}"))))
+    }
+
     fn capture(
         &self,
         case: &Case,
@@ -120,7 +220,7 @@ impl Warpspec {
             Waited::Done(out) => out,
         };
         let read = match out.status.code() {
-            Some(exit) => answer::of_report(exit, &out.stdout, mode.search()),
+            Some(exit) => answer::of_report(exit, &without_dir(&out.stdout, dir), mode.search()),
             None if out.status.signal() == Some(OOM_KILL) => Ok(Run::CutOff(Limit::Memory)),
             None => Err(color_eyre::eyre::eyre!("ended by a signal: {}", out.status)),
         };
@@ -130,22 +230,36 @@ impl Warpspec {
     }
 
     fn command(&self, case: &Case, engine: Engine, way: Way, dir: &Path) -> Result<Command> {
-        let mut cmd = Command::new(&self.bin);
-        hermetic(&mut cmd, dir);
+        let mut cmd = self.check(case, dir)?;
         if engine == Engine::AutoUnprobed {
             cmd.env("WARPSPEC_TIER0", "off");
         }
+        cmd.args(["--cpu", "--json"]);
+        let threads = if way == Way::Table && !case.flags.one_worker {
+            "4"
+        } else {
+            "1"
+        };
+        cmd.args(["--threads", threads]);
+        cmd.args(["--cpu-backend", engine_flag(engine)]);
+        cmd.args(way_flags(way));
+        Ok(cmd)
+    }
+
+    /// `check` on the case in `dir`, with the flags it has in every mode
+    fn check(&self, case: &Case, dir: &Path) -> Result<Command> {
+        let mut cmd = Command::new(&self.bin);
+        hermetic(&mut cmd, dir);
         cmd.arg("check")
             .arg(format!("{}.tla", case.module()?))
-            .arg(format!("{}.cfg", case.cfg))
-            .args(["--cpu", "--json"]);
-        cmd.args(["--threads", if way == Way::Table { "4" } else { "1" }]);
+            .arg(format!("{}.cfg", case.cfg));
         let Flags {
             tlc_ints,
             slots,
             int_bits,
             set_cap,
             no_auto_widen,
+            one_worker: _,
         } = case.flags;
         if tlc_ints {
             cmd.arg("--tlc-ints");
@@ -165,8 +279,6 @@ impl Warpspec {
         let cache = dir.join("cache");
         fs::create_dir_all(&cache)?;
         cmd.arg("--cache-dir").arg(cache);
-        cmd.args(["--cpu-backend", engine_flag(engine)]);
-        cmd.args(way_flags(way));
         Ok(cmd)
     }
 }

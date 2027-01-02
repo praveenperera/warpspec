@@ -12,7 +12,7 @@ use crate::integer_diagnostic as format;
 pub fn power(base: i64, exponent: i64) -> R<i64> {
     if exponent < 0 {
         return Err(Fault::Arithmetic(
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::NegativeExponent,
             format!(
                 "The second argument of ^ should be a natural number, but instead it is:\n{exponent}"
             ),
@@ -20,7 +20,7 @@ pub fn power(base: i64, exponent: i64) -> R<i64> {
     }
     if base == 0 && exponent == 0 {
         return Err(Fault::Arithmetic(
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::ZeroPower,
             crate::error::ZERO_POWER_ZERO.into(),
         ));
     }
@@ -82,13 +82,33 @@ mod tests {
     use super::*;
     use crate::{FaultClass, TlcException};
 
+    /// The messages and `-tool` codes are TLC 2026.11.28's
     #[test]
-    fn invalid_powers_keep_tlc_messages() {
-        assert_eq!(power(0, 0).unwrap_err().message(), "0^0 is undefined.");
-        assert_eq!(
-            power(2, -1).unwrap_err().message(),
-            "The second argument of ^ should be a natural number, but instead it is:\n-1"
-        );
+    fn invalid_arithmetic_keeps_tlcs_messages_and_codes() {
+        let negative =
+            "The second argument of ^ should be a natural number, but instead it is:\n-1";
+        let modulo = "The second argument of % should be a positive number, but instead it is:\n0";
+        for (result, message, code) in [
+            (power(0, 0), "0^0 is undefined.", 2180),
+            (power(2, -1), negative, 2169),
+            (power(0, -1), negative, 2169),
+            (Division::Modulo.eval(1, 0), modulo, 2169),
+            (
+                Division::Quotient.eval(1, 0),
+                crate::error::DIVISION_BY_ZERO,
+                2179,
+            ),
+            (
+                Division::Quotient.eval(i64::MIN, -1),
+                "Overflow when computing -9223372036854775808 \\div -1",
+                2178,
+            ),
+        ] {
+            let fault = result.unwrap_err();
+            assert_eq!(fault.message(), message);
+            let error = crate::TlcError::of(&fault).unwrap();
+            assert_eq!(error.message_code(), Some(code), "{message}");
+        }
         assert_eq!(power(2, 31), Ok(2147483648));
     }
 

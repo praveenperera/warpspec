@@ -35,7 +35,6 @@ impl<T> BudgetedTable<T> {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.inner.len()

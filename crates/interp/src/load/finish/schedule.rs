@@ -475,11 +475,11 @@ impl Loader<'_> {
                     } else {
                         Destination::Declaration
                     };
-                    let in_place = match facts.placement(e, self.standard.library.contains(&m.name))
-                    {
-                        Placement::InPlace(_) => true,
-                        Placement::Deferrable => false,
-                    };
+                    let in_place =
+                        match facts.placement(e, self.standard.is_library(&m.name, &d.name)) {
+                            Placement::InPlace(_) => true,
+                            Placement::Deferrable => false,
+                        };
                     walk.define(
                         DefinitionSite {
                             at,

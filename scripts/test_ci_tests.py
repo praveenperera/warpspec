@@ -1843,6 +1843,27 @@ class KeptSinceRelease(unittest.TestCase):
         self.rejected(ci.validate_release_paths, "kept-answers.yml, release.yml, soundness-audit.yml\n",
                       release=self.release.replace("    paths:\n", "    paths-ignore:\n"))
 
+    def test_only_pull_requests_and_master_save_a_cache(self):
+        ci.validate_caches(self.workflows)
+        saves = "github.event_name == 'pull_request' || github.ref == 'refs/heads/master'"
+        rust = "      - uses: Swatinem/rust-cache@v2\n        with:\n          shared-key: x\n"
+        save = "      - uses: actions/cache/save@v5\n"
+        for step in (rust + "          save-if: false\n",
+                     rust + f"          save-if: ${{{{ matrix.save && ({saves}) }}}}\n",
+                     save + "        if: always() && github.ref == 'refs/heads/master'\n",
+                     "      - uses: actions/cache/restore@v5\n"):
+            ci.validate_caches({"new.yml": step})
+        for step in (rust, save, rust + "          save-if: ${{ matrix.save }}\n",
+                     rust + "          # save-if: false\n",
+                     rust + f"          save-if: ${{{{ matrix.save && {saves} }}}}\n",
+                     save + "        if: github.event_name == 'push'\n",
+                     save + f"        if: always() || ({saves})\n",
+                     save + "        if: false || always() && github.ref == 'refs/heads/master'\n"):
+            with self.subTest(step):
+                self.rejected(ci.validate_caches, "new.yml saves a cache for other branches", new=step)
+        self.rejected(ci.validate_caches, "new.yml must restore and save in two steps",
+                      new="      - name: Keep it\n        uses: actions/cache@v5\n")
+
     def test_nightly_and_release_run_each_check(self):
         ci.validate_kept(self.workflows)
         for name in ("nightly-soundness", "release"):
@@ -1904,8 +1925,8 @@ class KaniPlan(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out:
                 ci.kani_matrix(root)
             self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
-                {"package": "warpspec-sema", "flags": ""},
-                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"}]})
+                {"package": "warpspec-tableau", "flags": "--no-default-features --jobs 2 --output-format terse"},
+                {"package": "warpspec-sema", "flags": ""}]})
             (root / "crates/tableau/proofs/p.rs").unlink()
             (root / "crates/sema/proofs/p.rs").unlink()
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -2294,6 +2315,48 @@ class JobShards(unittest.TestCase):
                     self.assertIn(refused, log.getvalue())
                 else:
                     ci.validate_metal(*planted)
+
+    def test_no_cuda_test_that_did_not_run_shows_as_passed(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        sources = ci.cuda_sources()
+        ci.validate_cuda(releasing, sources)
+        live = sources["crates/cuda/tests/live.rs"]
+        ignore = '#[ignore = "needs NVRTC: run with --ignored where it is installed"]'
+        skips = "has to fail, not skip"
+        quiet = {
+            "let Ok(nvrtc) = Nvrtc::load() else { return; };": True,
+            "let probe = Driver::load().and_then(|d| d.device(0));": True,
+            "let Some(ptxas) = ptxas() else { return };": True,
+            'if v["error"]["kind"] == "gpu_unavailable" { return; }': True,
+            'eprintln!("no NVRTC on this machine ({e}): its half is skipped");': True,
+            'let dev = Driver::load().and_then(|d| d.device(0)).unwrap_or_else(|e| panic!("{e}"));': False,
+            'let nvrtc = Nvrtc::load().expect("NVRTC");': False,
+            'assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");': False,
+            'eprintln!("skipped: no TLC (set TLA2TOOLS_JAR) or no java");': False,
+        }
+        for text, tests, refused in [
+            *((releasing, {"tests/new.rs": text}, skips if bad else None) for text, bad in quiet.items()),
+            (releasing, {"tests/new.rs": ignore}, "warpspec new"),
+            (releasing, {"crates/gen/src/new.rs": ignore}, "warpspec-gen --lib"),
+            (releasing, {"crates/cuda/tests/live.rs": live.replace("#[ignore", "#[cfg")}, "warpspec-cuda live"),
+            (releasing.replace(" --test live", ""), {}, "warpspec-cuda live"),
+            (releasing.replace(" -- --ignored --test-threads=1", " -- --test-threads=1"), {}, "every ignored test"),
+        ]:
+            with self.subTest(text=text[:60], tests=list(tests.values())), redirect_stderr(io.StringIO()) as log:
+                if refused:
+                    with self.assertRaises(SystemExit):
+                        ci.validate_cuda(text, sources | tests)
+                    self.assertIn(refused, log.getvalue())
+                else:
+                    ci.validate_cuda(text, sources | tests)
+
+    def test_the_cuda_run_expects_every_binary_it_starts(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        binaries = sum(len(re.findall(r" --(?:test|lib)\b", run.partition(" -- ")[0]))
+                       for run in ci.gpu_runs(releasing, "CUDA"))
+        expected = re.findall(r'cuda\S*\.log"\)" -eq ([1-9]\d*)\n', releasing)
+        self.assertEqual(sum(map(int, expected)), binaries)
+        self.assertIn(f"- {expected[0]} test binaries passed in the first log and {expected[1]} in the second", releasing)
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         opens = []

@@ -234,10 +234,10 @@ fn a_startup_that_fills_tlc_cache_declines_its_snapshot_and_still_runs() {
     }
 }
 
-/// A function over an unlisted domain that two definitions share keeps its snapshot with the
-/// machine that settled it only where a check reads the sharing definition
+/// A function over an unlisted domain lives in the machine that settled it, and its definition
+/// stands for it in the snapshot wherever a check reads it
 #[test]
-fn a_shared_function_declines_its_snapshot_only_where_a_check_reads_it() {
+fn a_shared_function_leaves_its_definition_in_the_snapshot() {
     let text = r"---- MODULE Shares ----
 EXTENDS Naturals
 VARIABLE n
@@ -250,37 +250,21 @@ Applied == G[n % 2, 1, 1] = n + 1
 Shared == H[0, 0, 0] = 1
 ====
 ";
-    for (name, checks, declined) in [
-        ("unread", "", None),
-        (
-            "invariant",
-            "INVARIANT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "constraint",
-            "CONSTRAINT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "action",
-            "ACTION_CONSTRAINT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "property",
-            "PROPERTY Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
+    for (name, checks) in [
+        ("unread", ""),
+        ("invariant", "INVARIANT Shared\n"),
+        ("constraint", "CONSTRAINT Shared\n"),
+        ("action", "ACTION_CONSTRAINT Shared\n"),
+        ("property", "PROPERTY Shared\n"),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied\n{checks}");
         let Ran::Finished {
-            snapshot, report, ..
+            compiler, report, ..
         } = run(name, "Shares", text, &cfg, Recorded::default()).expect("a run")
         else {
             panic!("{name}: startup settled the check");
         };
-        assert_eq!(snapshot.err(), declined, "{name}");
+        assert!(compiler.expect("a compiler input") > 0, "{name}");
         assert_eq!(report.report.verdict, Verdict::Passed, "{name}");
         assert_eq!(report.report.stats.distinct, 2, "{name}");
     }
@@ -1276,4 +1260,85 @@ Post == /\ TLCGet("stats").generated = -1
     };
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].held, warpspec_interp::PostconditionHeld::True);
+}
+
+#[test]
+fn unseeded_random_element_records_draws_and_prints_mark_startup_effects() {
+    let run_case = |name: &str, assume: &str, seed: Option<u64>| {
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "warpspec_interp_effects_{}_{name}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let spec = dir.0.join("Main.tla");
+        let conf = spec.with_extension("cfg");
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE Main ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{assume}\n\
+                 Init == x = 0\nNext == x' = x\n====\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&conf, PLAIN_CFG).unwrap();
+        let opts = Options {
+            seed,
+            ..Options::default()
+        };
+        startup(
+            &spec,
+            &conf,
+            RunConfig::recorded(opts, Limits::default()),
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("{name}: expected a ready run");
+                };
+                let snap = ready.snapshot().expect("snapshot");
+                let input = snap
+                    .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
+                    .expect("compiler input");
+                let had_effects = input.startup.had_effects;
+                let prints = ready.startup_output().prints.clone();
+                let (searched, exit) = ready.search()?;
+                let report = searched.finish(exit)?.report;
+                Ok((had_effects, prints, report.draws))
+            },
+        )
+        .expect("startup and search")
+    };
+
+    let (pure_effects, pure_prints, pure_draws) = run_case("pure", "ASSUME TRUE", None);
+    assert!(!pure_effects);
+    assert!(pure_prints.is_empty());
+    assert_eq!(pure_draws, warpspec_interp::Draws::None);
+
+    let (pt_effects, pt_prints, pt_draws) = run_case("printt", r#"ASSUME PrintT("hi")"#, None);
+    assert!(pt_effects, "PrintT must mark startup effects");
+    assert_eq!(pt_prints, vec![vec!["\"hi\"".to_string()]]);
+    assert_eq!(pt_draws, warpspec_interp::Draws::None);
+
+    let (p2_effects, p2_prints, p2_draws) = run_case("print2", r#"ASSUME Print("a", 1) = 1"#, None);
+    assert!(p2_effects, "Print must mark startup effects");
+    assert_eq!(p2_prints, vec![vec!["\"a\"".to_string(), "1".to_string()]]);
+    assert_eq!(p2_draws, warpspec_interp::Draws::None);
+
+    let (unseeded_effects, _, unseeded_draws) =
+        run_case("unseeded", r"ASSUME RandomElement({1, 2}) \in {1, 2}", None);
+    assert!(unseeded_effects);
+    assert_eq!(
+        unseeded_draws,
+        warpspec_interp::Draws::Startup,
+        "unseeded RandomElement must record Draws::Startup"
+    );
+
+    let (_, _, seeded_draws) = run_case(
+        "seeded",
+        r"ASSUME RandomElement({1, 2}) \in {1, 2}",
+        Some(42),
+    );
+    assert_eq!(
+        seeded_draws,
+        warpspec_interp::Draws::None,
+        "seeded RandomElement must not mark Draws::Startup"
+    );
 }

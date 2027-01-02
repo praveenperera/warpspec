@@ -504,6 +504,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             message,
                             cause,
                             successor,
+                            unprinted: None,
                             then_deadlocked: false,
                         })),
                         i,
@@ -573,6 +574,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     message: b.message,
                     cause: b.cause,
                     successor,
+                    unprinted: None,
                     then_deadlocked,
                 })),
                 i,
@@ -703,7 +705,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // any state holding a filter under VIEW falls back to sequential expansion)
         let view = self.prog.plan.view.is_some();
         if !view {
-            pooled.iter().for_each(value::fingerprinted);
+            pooled.iter().try_for_each(value::fingerprinted)?;
         }
         let key = match key {
             Some(key) => {
@@ -716,7 +718,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     &mut intern,
                 )?;
                 if view {
-                    value::fingerprinted(&key);
+                    value::fingerprinted(&key)?;
                 }
                 Some(key)
             }

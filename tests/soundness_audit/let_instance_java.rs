@@ -141,12 +141,11 @@ Next == UNCHANGED x
 Inv == LET B == INSTANCE BagsExt IN B!FoldBag(LAMBDA a, k : a + k, 10, (1 :> 2) @@ (2 :> 1)) = 14
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "LET B == INSTANCE BagsExt FoldBag (VARIABLE x)",
         fold_bag,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
     assert_verdict(
@@ -1059,6 +1058,64 @@ I5 == INSTANCE PJ WITH F <- Replaced",
     );
 }
 
+/// TLC passes a Java method as it passes a definition, and applies it to the arguments'
+/// values. Each method was refused as an argument, though the JIT of 0.4.0 answered `BagIn`.
+/// Confirmed with TLC: 2 distinct, 2 generated states where nothing fails, exit 12 where the
+/// second state violates the invariant and 75 where the method rejects its argument
+#[test]
+fn a_java_method_is_passed_as_an_operator() {
+    let spec = |inv: &str| {
+        format!(
+            "---- MODULE M ----
+EXTENDS Integers, FiniteSets, Bags, SequencesExt, Functions, TLC, TLCExt
+CONSTANT Rep(_, _)
+VARIABLE x
+Two(F(_, _), a, b) == F(a, b)
+One(F(_), a) == F(a)
+Init == x = 0
+Next == x = 0 /\\ x' = 1
+Inv == {inv}
+====
+"
+        )
+    };
+    let cfg = format!("{TWO_STATES_CFG}CONSTANT Rep <- BagIn\n");
+    let violated = Verdict::Violated(12, "Inv");
+    let cases = [
+        ("Two(BagIn, x, SetToBag({0}))", violated),
+        ("Two(Rep, x, SetToBag({0}))", violated),
+        (
+            "LET B == INSTANCE Bags IN Two(B!BagIn, x, SetToBag({0}))",
+            violated,
+        ),
+        ("~Two(BagIn, x, SetToBag({2}))", Verdict::Ok(2, 2)),
+        ("Two(CopiesIn, x, SetToBag({0, 1})) = 1", Verdict::Ok(2, 2)),
+        ("Two(IsPrefix, <<x>>, <<x, 2>>)", Verdict::Ok(2, 2)),
+        ("One(IsInjective, [i \\in {x} |-> i])", Verdict::Ok(2, 2)),
+        (
+            "FoldLeft(CopiesIn, x, <<SetToBag({0, 1})>>) = 1",
+            Verdict::Ok(2, 2),
+        ),
+        ("One(BagCardinality, x) = 2", Verdict::Error(75)),
+    ];
+    for (inv, want) in cases {
+        assert_verdict(inv, &spec(inv), &cfg, &[], want);
+    }
+    // no compiler applies it, passed or not
+    let contains = "Two(Contains, <<x>>, x)";
+    assert_verdict_past(
+        contains,
+        &spec(contains),
+        &cfg,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(2, 2),
+    );
+    // it reads a register where it is applied, which no definition in its place states
+    let register = "Two(TLCGetOrDefault, 7, x) = x";
+    assert_verdict(register, &spec(register), &cfg, &[], Verdict::Unsupported);
+}
+
 /// The rule is the argument's, so it holds for every method taking an operator and through
 /// every INSTANCE around it: `SelectSeq` returns before it reads the operator of an empty
 /// sequence, and `MapThenFoldSet` has no Java method. Confirmed with TLC faafd17: exit 75
@@ -1160,12 +1217,11 @@ CONSTANT zero
 R == FoldBag(LAMBDA a, k : a + k, zero, (1 :> 2) @@ (2 :> 1))
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "FoldBag from LET I(zero) == INSTANCE PJ",
         &two_states("", "LET I(zero) == INSTANCE PJ IN I(10)!R = 14"),
         TWO_STATES_CFG,
         &[("PJ", bag)],
-        Verdict::Refused,
         Verdict::Ok(2, 2),
     );
     let own = "---- MODULE PJ ----

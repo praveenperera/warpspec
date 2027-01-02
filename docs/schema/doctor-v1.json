@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/praveenperera/warpspec/blob/master/docs/schema/doctor-v1.json",
+  "title": "warpspec doctor --json",
+  "description": "The JSON object `warpspec doctor --json` prints on stdout. It exits 0 when `ok` is true and 1 otherwise. A field added is a compatible change, so objects may carry keys this schema does not list and readers should ignore them; a field removed, renamed or retyped makes a new file.",
+  "type": "object",
+  "required": [
+    "ok",
+    "warpspec",
+    "generator",
+    "runtime",
+    "cpu",
+    "gpu",
+    "rust",
+    "cache",
+    "hints"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "Whether this machine can check specs and keep what it compiles. Only the cache decides it: the search engines are built in, and a GPU or a Rust toolchain is never needed"
+    },
+    "warpspec": {
+      "type": "object",
+      "required": [
+        "version",
+        "path"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "required": [
+        "ok",
+        "builtin",
+        "path",
+        "version",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "builtin": {
+          "type": "boolean",
+          "description": "Always true: the generator is part of the program"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": [
+        "embedded",
+        "hash",
+        "error"
+      ],
+      "properties": {
+        "embedded": {
+          "type": "boolean",
+          "description": "Whether the program carries the sources `--cpu-backend rustc` builds with"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "cpu": {
+      "type": "object",
+      "required": [
+        "arch",
+        "os",
+        "cores",
+        "cranelift"
+      ],
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "cores": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cranelift": {
+          "type": "object",
+          "required": [
+            "ok",
+            "target",
+            "error"
+          ],
+          "properties": {
+            "ok": {
+              "type": "boolean",
+              "description": "Whether the JIT compiles for this CPU; the interpreter checks without it"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The target triple"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "gpu": {
+      "type": "object",
+      "required": [
+        "ok",
+        "backend",
+        "device",
+        "arch",
+        "driver",
+        "nvrtc",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "backend": {
+          "enum": [
+            "metal",
+            "cuda",
+            "none"
+          ]
+        },
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "driver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nvrtc": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The NVRTC library, which only `WARPSPEC_CUDA_BACKEND=nvrtc` needs; null without an NVIDIA GPU",
+          "required": [
+            "ok",
+            "version",
+            "path",
+            "source",
+            "error"
+          ],
+          "properties": {
+            "ok": {
+              "type": "boolean",
+              "description": "Whether it compiles for this GPU"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Where it was found"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why there is no usable GPU"
+        }
+      }
+    },
+    "rust": {
+      "type": "object",
+      "required": [
+        "cargo",
+        "rustc",
+        "available",
+        "note"
+      ],
+      "properties": {
+        "cargo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rustc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "available": {
+          "type": "boolean",
+          "description": "Whether `--cpu-backend rustc` has all it needs"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "cache": {
+      "type": "object",
+      "required": [
+        "ok",
+        "path",
+        "exists",
+        "writable",
+        "bytes",
+        "legacy_bytes",
+        "corrupt",
+        "other_target",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exists": {
+          "type": "boolean"
+        },
+        "writable": {
+          "type": "boolean"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "legacy_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "What releases before the cache's layout wrote"
+        },
+        "corrupt": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Damaged code images WarpSpec wrote"
+        },
+        "other_target": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Code images of another CPU or build, which this one skips"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "hints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What to change, one sentence each"
+    }
+  }
+}
