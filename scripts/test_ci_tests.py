@@ -718,6 +718,24 @@ class RustcComparison(unittest.TestCase):
                       nightly_soundness=self.workflows["nightly-soundness.yml"].replace(call, ""))
 
 
+class HiddenFailures(unittest.TestCase):
+    def test_a_failing_command_hides_none_after_it_and_still_fails_the_job(self):
+        failure = subprocess.CalledProcessError(101, "cargo")
+        for part, shard in [("crates", None), ("cache_eviction", None), ("widen", None),
+                            ("xtask", None)]:
+            with self.subTest(part):
+                with patch.object(ci, "cargo") as passing, patch.object(ci, "cli_suites"), \
+                        patch.object(ci, "test_targets", return_value=["cli"]):
+                    ci.run(part, shard, [], False)
+                with patch.object(ci, "cargo", side_effect=failure) as failing, \
+                        patch.object(ci, "cli_suites"), \
+                        patch.object(ci, "test_targets", return_value=["cli"]), \
+                        self.assertRaises(subprocess.CalledProcessError):
+                    ci.run(part, shard, [], False)
+                self.assertGreater(passing.call_count, 1)
+                self.assertEqual(failing.call_args_list, passing.call_args_list)
+
+
 class ReleaseChecks(unittest.TestCase):
     """A push to master builds and checks the archives, and only a version tag publishes them"""
 

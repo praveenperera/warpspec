@@ -65,7 +65,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
@@ -190,6 +190,22 @@ def cargo(*args: str, capture: bool = False, env: dict[str, str] | None = None) 
     result = subprocess.run(command, cwd=ROOT, check=True, env=env, text=True,
                             stdout=subprocess.PIPE if capture else None)
     return result.stdout or ""
+
+
+@contextmanager
+def every_command() -> Iterator[Callable[..., None]]:
+    """Runs each cargo command it is given even after one fails, then fails with the first error"""
+    errors: list[subprocess.CalledProcessError] = []
+
+    def attempt(*args: str, **options: dict[str, str]) -> None:
+        try:
+            cargo(*args, **options)
+        except subprocess.CalledProcessError as error:
+            errors.append(error)
+
+    yield attempt
+    if errors:
+        raise errors[0]
 
 
 def test_targets(package, manifest="Cargo.toml"):
@@ -1084,14 +1100,16 @@ def run_cli(part: str, shard: str | None, extra: list[str]) -> None:
         tests.insert(0, "--bins")
     tail = ["--", *extra] if extra else []
     # cargo runs every target when it is given none
-    if tests:
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec", *tests, *tail)
-    has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
-    serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
-    for s in suites:
-        if s in SERIAL_CLI:
-            cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec",
-                  "--test", s, "--", *serial_extra)
+    with every_command() as attempt:
+        if tests:
+            attempt("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec", *tests,
+                    *tail)
+        has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
+        serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
+        for s in suites:
+            if s in SERIAL_CLI:
+                attempt("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec",
+                        "--test", s, "--", *serial_extra)
 
 
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
@@ -1112,30 +1130,33 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
         run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
     elif part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-              *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec-lir",
-              "--features", "runner", *tail)
+        with every_command() as attempt:
+            attempt("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
+                    *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
+            attempt("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec-lir",
+                    "--features", "runner", *tail)
     elif part in CRATE_JOBS:
         cargo("test", "--locked", "--no-fail-fast", *profile_args(),
               *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)), *tail)
     elif part in CLI_JOBS:
         cli_suites()
         root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
-        for suite in CLI_JOBS[part]:
-            args = list(extra)
-            if suite in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in args):
-                args.append("--test-threads=1")
-            env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
-            cargo("test", "--locked", *profile_args(), "-p", "warpspec", "--test", suite,
-                  *(["--", *args] if args else []), env=env)
+        with every_command() as attempt:
+            for suite in CLI_JOBS[part]:
+                args = list(extra)
+                if suite in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in args):
+                    args.append("--test-threads=1")
+                env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
+                attempt("test", "--locked", *profile_args(), "-p", "warpspec", "--test", suite,
+                        *(["--", *args] if args else []), env=env)
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
-        cargo("test", "--locked", "--manifest-path", "xtask/Cargo.toml", "--lib", "--bins", *tests,
-              *tail)
-        cargo("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
-              "--check")
+        with every_command() as attempt:
+            attempt("test", "--locked", "--no-fail-fast", "--manifest-path", "xtask/Cargo.toml",
+                    "--lib", "--bins", *tests, *tail)
+            attempt("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
+                    "--check")
     else:
         fail(f"no part {part}")
 
