@@ -9,6 +9,8 @@ SKIPS, and the workflows say whether the jobs that stand in for it exist and sta
 check that runs in no workflow belongs to HOLES instead. test_ci_skips.py holds all of this.
 """
 
+from __future__ import annotations
+
 import re
 import sys
 from collections import defaultdict

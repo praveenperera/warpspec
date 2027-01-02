@@ -10,6 +10,8 @@ single tests. libtest prints only when a test finishes, so a start is inferred: 
 take the tests in listed order and each one starts its next test when it finishes one.
 """
 
+from __future__ import annotations
+
 import json
 import re
 import subprocess

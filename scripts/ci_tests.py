@@ -57,6 +57,8 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
 Append --full before any -- separator to allow a large local audit selection.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import itertools
