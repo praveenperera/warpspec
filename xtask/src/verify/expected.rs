@@ -148,6 +148,12 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             IntegrationTest,
             SimulationInitialProperty,
         ),
+        (
+            "LiveReviewInitMany",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        ("InitPropError", IntegrationTest, SimulationInitialProperty),
     ]
 };
 

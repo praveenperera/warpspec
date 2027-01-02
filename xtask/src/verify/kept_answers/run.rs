@@ -26,7 +26,9 @@ const DFID_DEPTH: &str = "8";
 const WALKS: &str = "30";
 const WALK_DEPTH: &str = "8";
 /// The seeds of what TLC draws at random. WarpSpec, which draws otherwise, runs the first
-const SEEDS: [&str; 3] = ["7", "8", "9"];
+const SEEDS: [&str; 16] = [
+    "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22",
+];
 
 /// TLC's answers to the case, which `inputs` holds
 pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {

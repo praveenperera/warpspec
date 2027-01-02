@@ -118,6 +118,8 @@ pub(super) enum Excuse {
     BaselineWrong,
     /// The baseline ran out of time or memory, so whether it had an answer is not known
     NotCaptured(Limit),
+    /// TLC ran out of time or memory too, as on a search `-continue` never ends
+    TlcCutOff(Limit),
     Allowed(Ground),
     /// No stop: TLC's verdict, with listed differences that the baseline had too
     Listed(Vec<Part>),
@@ -196,7 +198,10 @@ impl fmt::Display for Excused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match &self.why {
             Excuse::Listed(_) => "DIFFERS",
-            Excuse::BaselineWrong | Excuse::NotCaptured(_) | Excuse::Allowed(_) => "EXCUSED",
+            Excuse::BaselineWrong
+            | Excuse::NotCaptured(_)
+            | Excuse::TlcCutOff(_)
+            | Excuse::Allowed(_) => "EXCUSED",
         };
         write!(f, "{label} {} {}: ", self.case, self.mode)?;
         match &self.why {
@@ -205,6 +210,7 @@ impl fmt::Display for Excused {
             Excuse::NotCaptured(limit) => {
                 write!(f, "no answer, where the baseline ran out of {limit}")
             }
+            Excuse::TlcCutOff(limit) => write!(f, "no answer, where TLC ran out of {limit} too"),
             Excuse::Allowed(ground) => {
                 let (document, _) = ground.rule();
                 write!(f, "an allowed stop ({ground}; {document})")
@@ -458,9 +464,10 @@ impl<'a> Reference<'a> {
 fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Finding {
     let reference = Reference::of(row, mode);
     match run {
-        Run::CutOff(limit) => match row.was.get(mode) {
-            Was::NotCaptured(_) => Finding::Excused(Excuse::NotCaptured(*limit)),
-            Was::MatchedTlc(_) | Was::Answered { .. } | Was::Stopped { .. } => {
+        Run::CutOff(limit) => match (row.was.get(mode), row.tlc.get(mode.search())) {
+            (Was::NotCaptured(_), _) => Finding::Excused(Excuse::NotCaptured(*limit)),
+            (_, Tlc::NotCaptured(limit)) => Finding::Excused(Excuse::TlcCutOff(*limit)),
+            (Was::MatchedTlc(_) | Was::Answered { .. } | Was::Stopped { .. }, _) => {
                 Finding::Lost(Loss::CutOff(*limit))
             }
         },
@@ -517,7 +524,9 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
                 }
                 Some(_) | None => Finding::Kept,
             };
-            match was.by().and_then(|was| by.no_longer_compiled(was)) {
+            // a race reports a fallback only where the compiled model stops first
+            let compiled = was.by().filter(|_| !mode.is_race());
+            match compiled.and_then(|was| by.no_longer_compiled(was)) {
                 Some(why) => Finding::Lost(Loss::NoLongerCompiled(why.clone())),
                 None => kept,
             }

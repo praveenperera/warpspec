@@ -574,7 +574,8 @@ A row also says what v0.4.0 did in each mode. A mode is an engine and a way to s
 A row names all 24 modes, and a mode v0.4.0 refused says so. A run that
 ran out of time or memory is `not_captured`, which is neither an answer nor a stop. Each answer names the engine that
 gave it and, after a fallback, the reason. On a default check the interpreter's probe may finish
-first and hide that the compiled model stops, so `auto` also runs with `WARPSPEC_TIER0=off`.
+first and hide that the compiled model stops. Only the modes where no probe runs are held to the
+engine, so `auto` also runs with `WARPSPEC_TIER0=off`.
 
 `options.toml` lists command lines, each with a row under `options/`. `warpspec tlc` and TLC run
 with the same options, and `warpspec check` with options that ask TLC the same, where it has them.
@@ -618,11 +619,13 @@ decide:
 - The lines TLC prints again while it rebuilds a counterexample are compared as
   `repeated-prints`, apart from the search's own. A resumed search may print only the end of the
   sequence.
-- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with three
-  seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
+- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with up
+  to sixteen seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
   that draws values at random is treated the same in every search.
 - TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
   support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
+- After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.
+- Where TLC ran out of time or memory, as on a search `-continue` never ends, a build may too.
 - Where TLC names no invariant, no property or no totals, any that WarpSpec gives are accepted.
 - TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
   `docs/cli.md` says. That difference alone is not a failure.

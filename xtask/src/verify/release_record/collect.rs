@@ -443,7 +443,7 @@ struct Stats {
 
 /// The release a report comes from, by where it puts what the POSTCONDITIONs printed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReportVersion {
+pub(crate) enum ReportVersion {
     /// Before 0.5: only in `postcondition.printed`, after the search's `prints`
     PostPrintsApart,
     /// 0.5 on: at the end of `prints` too, which `postcondition.printed` repeats
@@ -451,8 +451,16 @@ enum ReportVersion {
 }
 
 impl ReportVersion {
+    pub(crate) fn of(version: &Version) -> Self {
+        if version.before_05() {
+            Self::PostPrintsApart
+        } else {
+            Self::PostPrintsAppended
+        }
+    }
+
     /// Everything the run printed, in order: the search's prints, then the POSTCONDITIONs'
-    fn prints(self, prints: Vec<String>, postcondition: &Value) -> Result<Vec<String>> {
+    pub(crate) fn prints(self, prints: Vec<String>, postcondition: &Value) -> Result<Vec<String>> {
         let post: Vec<String> = match postcondition.get("printed") {
             None | Some(Value::Null) => Vec::new(),
             Some(printed) => serde_json::from_value(printed.clone())?,
@@ -620,11 +628,7 @@ fn answer(
             )
         );
     let stopped = report.result == WarpspecResult::Stopped;
-    let version = if report.version.before_05() {
-        ReportVersion::PostPrintsApart
-    } else {
-        ReportVersion::PostPrintsAppended
-    };
+    let version = ReportVersion::of(&report.version);
     let backend = backend(
         report.backend.as_deref(),
         report.cpu_backend,

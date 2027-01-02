@@ -57,8 +57,9 @@ fn by(engine: Answering) -> By {
 /// The engine that answers in `mode` where nothing is wrong
 fn engine_of(mode: Mode) -> Answering {
     match mode.engine() {
-        Engine::Interp | Engine::AutoCold => Answering::Interp,
-        Engine::AutoWarm | Engine::AutoUnprobed | Engine::Jit => Answering::Jit,
+        Engine::Interp => Answering::Interp,
+        Engine::AutoCold if mode.is_race() => Answering::Interp,
+        Engine::AutoCold | Engine::AutoWarm | Engine::AutoUnprobed | Engine::Jit => Answering::Jit,
     }
 }
 
@@ -290,16 +291,15 @@ fn a_compiled_answer_the_interpreter_gives_after_a_fallback_is_lost() {
         "LOST Case auto-unprobed: the baseline's compiled model answered, now the interpreter \
          does (unsupported): comparison of mixed value kinds"
     );
-    assert_eq!(
-        in_mode(Mode::AutoWarm, interpreted(None)),
-        [],
-        "the interpreter's probe was first"
-    );
-    assert_eq!(
-        in_mode(Mode::AutoCold, interpreted(Some(fallback))),
-        [],
-        "the baseline's answer was the interpreter's"
-    );
+    let compact = in_mode(Mode::AutoCompact, interpreted(Some(fallback.clone())));
+    assert_eq!(compact.len(), 1, "no probe starts: {compact:?}");
+    for by in [None, Some(fallback)] {
+        assert_eq!(
+            in_mode(Mode::AutoWarm, interpreted(by)),
+            [],
+            "the probe finishes before or after the compiled model stops"
+        );
+    }
 }
 
 /// The judgement of a JIT stop where the baseline gave `was`
@@ -700,7 +700,7 @@ fn a_wrong_print_of_the_rebuilt_trace_has_its_own_name() {
 fn a_report_names_the_engine_and_why_the_compiled_one_gave_up() {
     let read = |engine: serde_json::Value, attempt: serde_json::Value| {
         let report = serde_json::json!({
-            "tool": "warpspec", "exit_code": 0, "result": "ok", "cpu_backend": engine,
+            "tool": "warpspec", "version": "0.5.0", "exit_code": 0, "result": "ok", "cpu_backend": engine,
             "tier0": attempt, "prints": [], "trace": [],
         });
         of_report(0, &report.to_string(), Search::Deepening).map(|run| match run {
@@ -1125,17 +1125,29 @@ fn names_initial_states_and_later_prints_are_read_from_both_tools() {
     let clash = "Attempted to check equality\nWhile working on the initial state:\ns = {0}\n";
     assert_eq!(tlc(75, clash)["trace"], serde_json::json!([{"s": "{0}"}]));
 
-    let report = serde_json::json!({
-        "tool": "warpspec", "exit_code": 0, "result": "ok", "cpu_backend": "interp",
-        "prints": ["1"], "postcondition": {"printed": ["2", "3\n4"]}, "trace": [],
-        "stats": {"generated": 0, "distinct": 0, "depth": 0},
-    });
-    let Run::Answered { answer, .. } = of_report(0, &report.to_string(), Search::Breadth).unwrap()
-    else {
-        panic!("no answer")
+    let read = |version: &str, prints: &[&str]| {
+        let report = serde_json::json!({
+            "tool": "warpspec", "version": version, "exit_code": 0, "result": "ok",
+            "cpu_backend": "interp", "prints": prints, "trace": [],
+            "postcondition": {"printed": ["2", "3\n4"]},
+            "stats": {"generated": 0, "distinct": 0, "depth": 0},
+        });
+        of_report(0, &report.to_string(), Search::Breadth)
     };
-    assert_eq!(answer.prints, ["1", "2", "3", "4"]);
-    assert_eq!(answer.counts, None, "a search of no state");
+    for run in [
+        read("0.4.0", &["1"]).unwrap(),
+        read("0.5.0", &["1", "2", "3\n4"]).unwrap(),
+    ] {
+        let Run::Answered { answer, .. } = run else {
+            panic!("no answer")
+        };
+        assert_eq!(answer.prints, ["1", "2", "3", "4"]);
+        assert_eq!(answer.counts, None, "a search of no state");
+    }
+    assert!(
+        read("0.5.0", &["1"]).is_err(),
+        "a postcondition's prints are lost"
+    );
 }
 
 fn started() -> String {
@@ -1172,7 +1184,8 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
     let violated = message(2110, 1, "Invariant Inv is violated.") + &raised;
     assert_eq!(
         failure(read(&violated, Search::Continue)),
-        Some(answer::Failure::Invariant("Inv".to_owned()))
+        error(None),
+        "the search goes on until the error"
     );
     let crash = unexpected("java.lang.NullPointerException");
     for (output, search, said) in [
@@ -1203,6 +1216,40 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
 }
 
 #[test]
+fn a_continued_search_gives_the_failure_it_exits_for() {
+    let state = |at: u32, x: u32| message(2217, 4, &format!("{at}: <Next>\nx = {x}"));
+    let failed = |code: u32, text: &str, states: String| {
+        message(code, 1, text) + &message(2121, 1, "The behavior up to this point is:") + &states
+    };
+    let output = started()
+        + &failed(2110, "Invariant A is violated.", state(1, 0))
+        + &failed(2110, "Invariant B is violated.", state(1, 0) + &state(2, 1))
+        + &failed(2114, "Deadlock reached.", state(1, 0) + &state(2, 2));
+    let read = |exit| match of_tlc(exit, &output, Search::Continue).unwrap() {
+        Tlc::Answered(answer) => {
+            let answer = serde_json::to_value(answer).unwrap();
+            (answer["failure"].clone(), answer["trace"].clone())
+        }
+        other => panic!("no answer: {other:?}"),
+    };
+    assert_eq!(
+        read(11),
+        (
+            "deadlock".into(),
+            serde_json::json!([{"x": "0"}, {"x": "2"}])
+        )
+    );
+    assert_eq!(
+        read(0),
+        (
+            serde_json::json!({"invariant": "A"}),
+            serde_json::json!([{"x": "0"}])
+        ),
+        "nothing ended the search"
+    );
+}
+
+#[test]
 fn both_tools_name_a_failed_postcondition_alike() {
     for (text, kind, want) in [
         (
@@ -1230,7 +1277,7 @@ fn both_tools_name_a_failed_postcondition_alike() {
             panic!("no answer")
         };
         let report = serde_json::json!({
-            "tool": "warpspec", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
+            "tool": "warpspec", "version": "0.5.0", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
             "violation": {"kind": kind, "property": "Post"}, "prints": [], "trace": [],
         });
         let Run::Answered { answer, .. } =
@@ -1389,6 +1436,15 @@ fn a_search_nobody_finished_is_not_run_and_one_only_the_baseline_did_not_is() {
         .unwrap()
         .remove(&Mode::JitContinue);
     assert_eq!(judged(&record, &evidence), []);
+
+    *case(&mut record).was.get_mut(Mode::JitContinue) = was(answer());
+    let cut = kept_but(&record, Mode::JitContinue, Run::CutOff(Limit::Time));
+    let verdict = judgement(&record, &cut);
+    assert_eq!(verdict.failures, []);
+    assert_eq!(
+        verdict.excused[0].to_string(),
+        "EXCUSED Case jit-continue: no answer, where TLC ran out of time too"
+    );
 }
 
 #[test]

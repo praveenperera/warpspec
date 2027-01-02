@@ -120,16 +120,6 @@ pub(super) enum Engine {
     Jit,
 }
 
-impl Engine {
-    /// Whether two engines race, so that either may answer
-    pub fn is_race(self) -> bool {
-        match self {
-            Self::AutoCold | Self::AutoWarm => true,
-            Self::Interp | Self::AutoUnprobed | Self::Jit => false,
-        }
-    }
-}
-
 /// How a check searches and where it keeps what it has seen
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Way {
@@ -243,6 +233,28 @@ every_mode!(
 );
 
 impl Mode {
+    /// Whether the interpreter's probe races the compiled model, so that either may answer. Only a
+    /// plain breadth-first check starts one (`docs/cli.md`)
+    pub fn is_race(self) -> bool {
+        let probed = match self.engine() {
+            Engine::AutoCold | Engine::AutoWarm => true,
+            Engine::Interp | Engine::AutoUnprobed | Engine::Jit => false,
+        };
+        let plain = match self.way() {
+            Way::Plain | Way::Fp128 => true,
+            Way::Table
+            | Way::Compact
+            | Way::Spill
+            | Way::Checkpoint
+            | Way::Recover
+            | Way::Continue
+            | Way::Dfid
+            | Way::Simulate
+            | Way::Generate => false,
+        };
+        probed && plain
+    }
+
     pub fn search(self) -> Search {
         match self.way() {
             Way::Plain
@@ -452,7 +464,7 @@ impl Row {
             Err(unread) => return Some(format!("{unread:#}")),
         };
         let was = self.was.get(mode);
-        let same_engine = |a: &By, b: &By| mode.engine().is_race() || a.engine == b.engine;
+        let same_engine = |a: &By, b: &By| mode.is_race() || a.engine == b.engine;
         let same = match (was, &now) {
             (Was::Stopped { kind: a, .. }, Was::Stopped { kind: b, .. }) => a == b,
             (Was::MatchedTlc(a), Was::MatchedTlc(b)) => same_engine(a, b),

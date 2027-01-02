@@ -776,6 +776,8 @@ id = "repeated-operator-override-M_over_Z"
 spec = "results/kept-answers/specs/repeated-operator-override/M.tla"
 cfg = "M_over_Z"
 
+# K <-[P] Ten must reach the K that Other calls, so TLC prints <<10, 11>>. A build that overrides
+# the other module's K prints <<10, 1>>
 [[case]]
 id = "repeated-operator-override-P_over_P"
 spec = "results/kept-answers/specs/repeated-operator-override/P.tla"

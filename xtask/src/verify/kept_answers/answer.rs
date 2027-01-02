@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use super::record::{Mode, Search, Tlc, Way};
 use crate::tlc_cache::is_verdict_exit_code;
+use crate::verify::release_record::Version;
+use crate::verify::release_record::collect::ReportVersion;
 use crate::verify::trace_validate::driver::{ToolMessage, tool_output};
 use crate::verify::trace_validate::oracle::ToolRun;
 use crate::verify::traces::canon_tla;
@@ -47,7 +49,9 @@ pub(super) struct VerdictExit(i32);
 impl VerdictExit {
     const PASSED: Self = Self(0);
     const POSTCONDITION: Self = Self(10);
+    const DEADLOCK: Self = Self(11);
     const INVARIANT: Self = Self(12);
+    const PROPERTY: Self = Self(13);
     /// An error TLC has no class for. TLC also crashes with this code, and both tools report a
     /// model's errors with it (`docs/architecture.md`)
     const GENERAL_ERROR: Self = Self(255);
@@ -356,6 +360,8 @@ static STATE: LazyLock<Regex> =
 
 const STATE_PRINTED: &str = "2217";
 const STATE_WITHOUT_ACTION: &str = "2216";
+/// "The behavior up to this point is", which has an error's severity
+const BEHAVIOR: &str = "2121";
 const STUTTERING: &str = "2218";
 const BACK_TO_STATE: &str = "2122";
 const TOTALS: &str = "2199";
@@ -391,7 +397,7 @@ pub(super) fn of_tool_run(run: ToolRun, search: Search) -> Result<Tlc> {
 /// Reads TLC's answer to `search` from its exit code and `-tool` output
 pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     let output = tool_output(stdout)?;
-    let error = output.messages.iter().find(|m| m.severity == 1);
+    let first_error = output.messages.iter().find(|m| m.severity == 1);
     let exit = match VerdictExit::try_from(exit) {
         Ok(exit) if exit != VerdictExit::GENERAL_ERROR => exit,
         _ if out_of_memory(&output.messages) => return Ok(Tlc::NotCaptured(Limit::Memory)),
@@ -399,7 +405,7 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
         Ok(_) | Err(_) => {
             return Ok(Tlc::NoAnswer {
                 exit,
-                message: error
+                message: first_error
                     .and_then(|m| {
                         let exception = EXCEPTION.find(&m.text).map(|found| found.as_str());
                         exception.or_else(|| m.text.lines().find(|l| !l.is_empty()))
@@ -409,15 +415,16 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
             });
         }
     };
-    let failure = output
-        .messages
-        .iter()
-        .filter(|m| m.severity == 1)
-        .find_map(|m| named_failure(&m.text))
-        .or_else(|| error.map(|_| Failure::Error { invariant: None }));
+    let (failure, reported) = match search {
+        Search::Continue => last_failure(&output.messages, exit),
+        Search::Breadth | Search::Deepening | Search::Simulate | Search::Generate => {
+            first_failure(&output.messages)
+        }
+    };
+    let error = reported.iter().find(|m| m.severity == 1);
     let mut trace = Vec::new();
     let mut back_to = None;
-    for message in &output.messages {
+    for message in reported {
         match message.code.as_str() {
             STATE_PRINTED | STATE_WITHOUT_ACTION if STATE.is_match(&message.text) => {
                 // a continued search goes on to other counterexamples
@@ -433,8 +440,7 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
         }
     }
     if trace.is_empty()
-        && let Some(alone) = output
-            .messages
+        && let Some(alone) = reported
             .iter()
             .find(|m| m.severity == 1 && initial_failure(m))
     {
@@ -446,7 +452,7 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     {
         trace.push(assignments(state));
     }
-    let searched = error.map_or(output.printed.len(), |first| first.printed_before);
+    let searched = first_error.map_or(output.printed.len(), |first| first.printed_before);
     let mut lines = output.printed;
     let repeated = lines.split_off(searched);
     let (prints, mut registers) = split_registers(lines)?;
@@ -466,6 +472,37 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
         trace_prints,
         registers,
     }))
+}
+
+/// The failure a search stopped at, and the messages from it on
+fn first_failure(messages: &[ToolMessage]) -> (Option<Failure>, &[ToolMessage]) {
+    let Some(at) = messages.iter().position(|m| m.severity == 1) else {
+        return (None, &[]);
+    };
+    let errors = messages.iter().filter(|m| m.severity == 1);
+    let named = errors.into_iter().find_map(|m| named_failure(&m.text));
+    let failure = named.unwrap_or(Failure::Error { invariant: None });
+    (Some(failure), &messages[at..])
+}
+
+/// The failure a continued search exits for, and the messages from it on. TLC reports each
+/// violation it passes over, then the deadlock or error that ends the search
+fn last_failure(messages: &[ToolMessage], exit: VerdictExit) -> (Option<Failure>, &[ToolMessage]) {
+    let ended = |failure: &Failure| match failure {
+        Failure::Invariant(_) => false,
+        Failure::Deadlock => exit == VerdictExit::DEADLOCK,
+        Failure::Properties(_) => exit == VerdictExit::PROPERTY,
+        Failure::Error { .. } | Failure::Postcondition(_) | Failure::Possible(_) => true,
+    };
+    let last = messages.iter().enumerate().find_map(|(at, m)| {
+        let failure = match named_failure(&m.text) {
+            _ if m.severity != 1 || m.code == BEHAVIOR => return None,
+            Some(named) => named,
+            None => Failure::Error { invariant: None },
+        };
+        ended(&failure).then(|| (Some(failure), &messages[at..]))
+    });
+    last.unwrap_or_else(|| first_failure(messages))
 }
 
 /// Whether TLC's general error is one in the model, and no crash of TLC's or refused search
@@ -628,12 +665,7 @@ pub(super) fn of_report(exit: i32, stdout: &str, search: Search) -> Result<Run> 
     };
     let (trace, back_to) = report_trace(&report)?;
     let mut lines = Vec::new();
-    let searched = report["prints"]
-        .as_array()
-        .ok_or_else(|| eyre!("the report has no prints"))?;
-    let after = report["postcondition"]["printed"].as_array();
-    for print in searched.iter().chain(after.into_iter().flatten()) {
-        let print = print.as_str().ok_or_else(|| eyre!("a print is no text"))?;
+    for print in report_prints(&report)? {
         lines.extend(print.lines().map(str::to_owned));
     }
     let (prints, registers) = split_registers(lines)?;
@@ -652,6 +684,14 @@ pub(super) fn of_report(exit: i32, stdout: &str, search: Search) -> Result<Run> 
     };
     let by = report_engine(&report)?;
     Ok(Run::Answered { answer, by })
+}
+
+/// Everything the run printed, in order
+fn report_prints(report: &Value) -> Result<Vec<String>> {
+    let version: Version =
+        serde_json::from_value(report["version"].clone()).wrap_err("reading the version")?;
+    let prints = serde_json::from_value(report["prints"].clone()).wrap_err("reading the prints")?;
+    ReportVersion::of(&version).prints(prints, &report["postcondition"])
 }
 
 fn report_engine(report: &Value) -> Result<By> {

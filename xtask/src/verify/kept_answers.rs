@@ -30,7 +30,7 @@ use serde::Serialize;
 
 use self::answer::Run;
 use self::differences::Differences;
-use self::judge::{Evidence, Failure, Judgement, Runs, Shards};
+use self::judge::{Evidence, Failure, Judgement, Loss, Runs, Shards};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
 use self::record::{Baseline, Case, CaseId, DIR, Panel, PerMode, Record, Row, Scope};
@@ -304,6 +304,11 @@ fn baseline(root: &Path, args: &RunArgs) -> Result<bool> {
     );
     for failure in &judged.failures {
         let excused = match failure {
+            // the release copied a documented TLC bug, which a build may not
+            Failure::Mode {
+                why: Loss::TlcsWrongAnswer(_),
+                ..
+            } => true,
             Failure::Mode { case, mode, .. } => {
                 !matches!(record.rows[case].was.get(*mode), record::Was::MatchedTlc(_))
             }
