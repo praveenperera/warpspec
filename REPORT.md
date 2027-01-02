@@ -1,13 +1,15 @@
-READY: cbdcdeaeced35e9b772f01eaab83f2a8c90d7066
+READY: f3cb1c83eabdbac367e108d80766828bb62123ae
 Mode:  1 "permissionMode":"auto" 
 
 # For the integration owner
 - **Closes:** both failing tests; the seven cases, equal to v0.4.0 in kind and name; the site number in the JIT, the LIR interpreter and the PTX simulator, with MSL and CUDA C++ compiled for the
   host, all from one fixture; the code size that stopped `lm_n4c3`.
 - **Holds another branch:** `83fb49959` merged `cloud/default-losses-b` up to `91f62232` before this request. Nothing else was merged.
-- **Checks that ran:** see "Checks so far". Clippy, `check-arch`, `check-internal-ids` and `cargo fmt` are clean on this commit. Suites ran on `fee4afb15`. After it came only documentation and
-  `cbdcdeae`, which writes out match arms and changes no behavior.
-- **Still missing:** most root suites and the filtered `soundness_audit` modules are running. `trap_reasons` last ran in full at `5dd6de663`. No GPU and no Mac.
+- **New since the first READY (`cbdcdeae`):** `f3cb1c83`. Where one action updates a function at a key only the run knows, as in `\E i \in S : f' = [f EXCEPT ![i] = Append(@, Len(@))]`, the stop
+  said "a value in f". It now gives the limit found inside the entry or element, `seq_len` of `Append`, as v0.4.0 does. Four new cases in `trap_reasons` fail without it, and the backend fixture has such a variable.
+- **Checks that ran:** see "Checks so far". On `f3cb1c83`: `trap_reasons`, `warpspec-gen --lib`, the fixture in the JIT, the LIR interpreter, host-compiled MSL and CUDA C++ and the PTX simulator, `cranelift` `models`,
+  `cargo fmt`, and clippy of the four crates changed. The long suites ran on `fee4afb15`.
+- **Still missing:** part of the root suites and of the filtered `soundness_audit` modules, which are running. No GPU and no Mac.
 - **Conflicts:** `cloud/jit-representation` touches the same code. Use "How to merge" below. That merge also answers four of the ten configs v0.4.0 answers and this branch does not.
 - **No wrong answer and no new loss is known.** All ten lost configs stop the same way on the base.
 
@@ -28,6 +30,7 @@ Clone, push, Rust 1.100.1, TLC (built from `faafd1753`, Ant 1.10.15, Java 21), C
 | `5dd6de663` | The value of an `IF` is named by what either arm makes (`Append` under `IF` was named by its variable, v0.4.0 names `Append`) |
 | `8a959af25` | More cases in `trap_reasons` and `warpspec-gen` |
 | `7d45e48e1`, `fee4afb15` | Which limit a value is past is told in one function per kind of stored part, not at every store (see "Code size") |
+| `f3cb1c83` | `Limits` looks inside a function's entries and a sequence's elements, with a loop in the shared function |
 | `bbed3d3b1` | The fixture has a value with two limits, read by every backend |
 | `Document who names...` | `docs/architecture.md`, `docs/cli.md` |
 
@@ -60,7 +63,7 @@ To run on real hardware: on a Mac `cargo test -p warpspec-metal`; on NVIDIA `car
 `cargo test -p warpspec-cuda --test nvrtc --test live` and root `cuda_matrix`, each without `WARPSPEC_NO_GPU`.
 
 ## How to merge with `cloud/jit-representation` (tried at `74d736470`, not pushed)
-It compiles and runs. With it a check that may widen does so, and the name only shows in a stop that stands. Its `tests/widen.rs` was run on the merge: 21 tests passed,
+`SeqFunLengths` in `trap_reasons` gives `Append` on the merge too, with no change. It compiles and runs. With it a check that may widen does so, and the name only shows in a stop that stands. Its `tests/widen.rs` was run on the merge: 21 tests passed,
 none failed but the one below, and the rest (`rustc` rows) were stopped for time.
 - **Number.** Drop its `site_of`, `guard_store` and the lookup of a number in `Guesses::at`. `Widening::search_again` asks `model.places().misfit(site)` for
   `stored`, the variable's index, and takes that variable's `Guess`. Without a number or a `stored` it takes `guesses.all()`, as its design does.
@@ -109,7 +112,7 @@ MCDieHardest: v0.4.0 calls an assumption false (10), this branch finds the viola
 ## Checks so far
 | Suite (debug) | Commit | Result |
 |---|---|---|
-| `trap_reasons` | `5dd6de663` | 7 passed |
+| root `trap_reasons` | `f3cb1c83` | 7 passed |
 | `warpspec-gen --lib` | `7d45e48e1` | 89 passed |
 | `warpspec` unit tests | `fee4afb15` | 194 passed |
 | all of `warpspec-lir`, `-abi`, `-trace` | `fee4afb15` | pass |
@@ -117,10 +120,11 @@ MCDieHardest: v0.4.0 calls an assumption false (10), this branch finds the viola
 | `warpspec-cranelift` `traced`, `models`, `differential` | `fee4afb15` | 9, 16, 24 passed |
 | the other `warpspec-cranelift` suites | `bbed3d3b1` | pass, but for `compile_fail` below |
 | `warpspec-ptx --lib`, with the fixture on the simulator | `fee4afb15` | 69 passed |
-| `warpspec-gen`, 13 suites, with `--lib`, `context_matrix`, `checkpoint_coordination`, `maps` | `fee4afb15` | pass |
+| `warpspec-gen`, all suites but the next line | `fee4afb15` | pass |
 | `warpspec-gen` `perf_builtins` | `fee4afb15` | 2 passed; `predicates_on_every_cpu_backend_and_storage` was cut at 25 minutes under load, will be rerun alone |
-| root `schema`, `eval_errors`, `compiled_stop`, `dispatch_soundness` | `fee4afb15` | 26, 11, 1, 11 passed |
-| root `tier0` | `fee4afb15` | 40 passed, 1 failed: `a_search_past_the_memory_it_may_hold_stops_with_a_report`. The loaded machine allowed 886 MiB, less than the 1536 MiB limit the test needs to meet. Will be rerun alone |
+| root `schema` 26, `eval_errors` 11, `compiled_stop` 1, `dispatch_soundness` 11, `widen` 9, `sparse_limits` 9, `dispatch_faults` 4, `tool_frames` 72, `tier0_io` 16 | `fee4afb15` | all pass |
+| root `tier0` | `fee4afb15` | 41 pass. `a_search_past_the_memory_it_may_hold_stops_with_a_report` failed under load, where the machine allowed 886 MiB, and passed alone |
+| `soundness_audit` `same_level` 6, `full_table` 3 | `fee4afb15` | all pass |
 | clippy `-D warnings`, workspace, all targets | `cbdcdeae` | clean |
 | clippy `xtask`, library and binaries; `check-arch`; `check-internal-ids` | `cbdcdeae` | clean |
 | clippy and tests of `xtask`, all targets | `cbdcdeae` | do not compile: `xtask/src/sentinel.rs:518` needs a type with rustc 1.100.1. This branch does not touch `xtask` |
