@@ -13,11 +13,12 @@
 use std::rc::Rc;
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, VarId};
+use warpspec_sema::startup::StateAdmission;
 use warpspec_value::canon::CanonValue;
 
 use super::action::Cont;
 use super::env::{Bound, Callable, Env, lookup};
-use super::{Binding, Halt, MAX_UNROLL, R, Spec, St, static_bool, static_int};
+use super::{Binding, Halt, MAX_UNROLL, Mode, R, Spec, St, static_bool, static_int, unsupported};
 use crate::pipeline::core_ir::{Action, CoreVal};
 
 /// TLC's error for listing one of them
@@ -49,16 +50,51 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<Option<Unlisted>> {
-        // Init packs its states before the search, a VIEW fingerprints its own value, and a GPU
-        // trace has no record of an error met on a successor it cannot store
+        // Init packs its states before the search, a VIEW fingerprints its own value, a random
+        // walk fingerprints nothing and goes on from the state, and a GPU trace has no record of
+        // an error met on a successor it cannot store
         if !st.mode.action()
             || self.input.request.target().is_gpu()
             || self.input.plan.view.is_some()
+            || self.input.config.admission == StateAdmission::RandomWalk
             || self.facts.effects.at(rhs.id()).any()
         {
             return Ok(None);
         }
         self.proved(|s| s.unlisted_in(rhs, env, st, Place::Whole))
+    }
+
+    /// Declines where a check TLC makes on a successor the constraints prune reads a variable of
+    /// `candidate` that holds a set TLC cannot list: the search asks it of the stored state,
+    /// which holds another value in the set's place
+    pub(super) fn checks_read_no_unlisted(&mut self, candidate: &St<'a>) -> R<()> {
+        let checks = &self.input.checks;
+        if checks.constraints.is_empty() && checks.action_constraints.is_empty() {
+            return Ok(());
+        }
+        let invariants = checks.invariants.iter().map(|c| (c.expr, Mode::Candidate));
+        let properties = checks.action.iter().map(|c| (c.expr, Mode::Step));
+        for (check, mode) in invariants.chain(properties) {
+            let st = St {
+                mode,
+                primed: candidate.primed.clone(),
+            };
+            // a read under a condition leaves a trap there and no decline, so ask what was read
+            let reads = self.trial(|s| {
+                let (walked, reads) = s.track_primed_reads(|s| {
+                    s.truth(check, &None, &st, "a check of a pruned state")
+                });
+                match walked {
+                    Ok(_) | Err(Halt::Fails(_)) => Ok(reads),
+                    Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => Err(h),
+                }
+            })?;
+            let held = |i: usize| st.primed[i].as_ref().is_some_and(|x| x.unlisted());
+            if reads.slots().any(held) {
+                return unsupported("a check of a pruned state that reads a set TLC cannot list");
+            }
+        }
+        Ok(())
     }
 
     /// The answer of a question about a walk, none where the walk would stop

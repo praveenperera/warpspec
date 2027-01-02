@@ -1515,7 +1515,11 @@ impl<'a> Spec<'a> {
                 .map(|(facts, v)| Some(facts.bind(v.clone())))
                 .collect(),
         };
-        let judge = self.judge(&cs, &candidate, &end);
+        let judge = match &end {
+            Judge::Unlisted(_) => self.checks_read_no_unlisted(&candidate),
+            _ => Ok(()),
+        }
+        .and_then(|()| self.judge(&cs, &candidate, &end));
         self.phase = before;
         let judge = judge?;
         Ok(prefix(

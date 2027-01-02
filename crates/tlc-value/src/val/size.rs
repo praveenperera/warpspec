@@ -247,6 +247,39 @@ pub fn listing_size(v: &Value, budget: Budget<'_>) -> R<u64> {
     tlc_size(v, budget.tlc_sizes())
 }
 
+/// Whether `v` holds an infinite set, an interval or a `SUBSET` that TLC fails to list by its
+/// size, so that no state TLC stores holds it
+pub fn holds_unsized(v: &Value, budget: Budget<'_>) -> bool {
+    let holds = |x: &Value| holds_unsized(x, budget);
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            false
+        }
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds(x)),
+        Value::Fun(kv, _) => kv.iter().any(|(k, x)| holds(k) || holds(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => true,
+            Lazy::Interval(a, b) => oversized_interval(*a, *b),
+            Lazy::Subset(s) => holds(s) || listing_size(v, budget).is_err_and(|f| f.is_tlc_error()),
+            Lazy::Unreduced(xs, _, Origin::Enum) => xs.iter().any(holds),
+            Lazy::Any
+            | Lazy::Perms(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cup(..)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Union(_)
+            | Lazy::Filter(_)
+            | Lazy::Unreduced(..)
+            | Lazy::Held(..)
+            | Lazy::FailedFilter(..) => false,
+        },
+    }
+}
+
 /// The size TLC's `IntervalValue.toSetEnum()` asks before it lists `a..b`, which fails past
 /// 2^31 - 1 members under TLC's integers. Signed 64-bit checks have no such limit
 pub fn check_interval_size(a: i64, b: i64, budget: Budget<'_>) -> R<()> {

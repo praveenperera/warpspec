@@ -3550,7 +3550,14 @@ mod tests {
             for site in [0, warpspec_abi::COMPOSED_SITE, warpspec_abi::GENERATED_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_OVERFLOW, site)), "invalid encoding limit site");
             }
-            for site in [warpspec_abi::GENERATED_SITE, warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
+            // a state TLC counted and failed to fingerprint, which no emission lists
+            let site = warpspec_abi::GENERATED_SITE;
+            let exit = failed(FAULT_EVAL, site);
+            let e = expansion(&exit);
+            let fault = ClaimFault { site, raised: RaisedKind::Core };
+            assert_eq!(e.failure, ExpansionFault::Fingerprint { occurrence: at(0, 1), fault });
+            assert_eq!(e.path.last.emissions.len(), 1);
+            for site in [warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_EVAL, site)), "invalid raised fault site");
             }
             assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");

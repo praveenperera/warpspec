@@ -9,10 +9,10 @@ pub use warpspec_tlc_value::{
     LazySet, Listed, Origin, SetCount, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
     any_lazy_filter, check_diagnostic, check_interval_size, cmp, definitely_non_enumerable, eq,
     failed_filter_error, filter_failure, fingerprinted, fun_sorted, holds_unlisted_union,
-    holds_unsorted, is_empty_reducible, is_reducible, is_unlisted, lazy_count, lazy_len,
-    listing_size, member, model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty,
-    tlc_prints, tlc_size, to_set_enum, union_walk_refused, unprintable_initial, unsorted_enum,
-    unsorted_error, walkable,
+    holds_unsized, holds_unsorted, is_empty_reducible, is_reducible, is_unlisted, lazy_count,
+    lazy_len, listing_size, member, model_type, same, strictly_sorted, subset_at, subseteq,
+    tlc_is_empty, tlc_prints, tlc_size, to_set_enum, union_walk_refused, unprintable_initial,
+    unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_value::LIST_LIMIT;
 

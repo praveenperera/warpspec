@@ -467,6 +467,17 @@ pub fn check_every_run(
     others: &[(&str, &str)],
     extra: &[&str],
 ) -> Vec<(Run, Option<i32>, Value)> {
+    check_runs(&Run::ALL, tla, cfg, others, extra)
+}
+
+/// [`check_every_run`] on `runs` alone, [`Run::Jit`] before [`Run::AutoWarm`]
+pub fn check_runs(
+    runs: &[Run],
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    extra: &[&str],
+) -> Vec<(Run, Option<i32>, Value)> {
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, text) in others {
         write_module(dir.path(), name, text);
@@ -474,9 +485,8 @@ pub fn check_every_run(
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
     let spill = dir.path().join("spill");
     let mut cache = RunCache::new();
-    Run::ALL
-        .into_iter()
-        .map(|r| {
+    runs.iter()
+        .map(|&r| {
             let mut args: Vec<String> = ["check", arg(&spec), arg(&conf), "--cpu", "--json"]
                 .map(String::from)
                 .to_vec();

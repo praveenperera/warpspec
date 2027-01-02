@@ -77,8 +77,8 @@ pub use report::{
     holds_unlisted_union, holds_unsorted, tlc_prints, unprintable_initial, unsorted_error,
 };
 pub use size::{
-    SetCount, check_interval_size, lazy_count, lazy_len, listing_size, set_count, set_len,
-    tlc_is_empty, tlc_size,
+    SetCount, check_interval_size, holds_unsized, lazy_count, lazy_len, listing_size, set_count,
+    set_len, tlc_is_empty, tlc_size,
 };
 pub use sort::{ModelUpdate, sort_dedup_with, strictly_sorted, try_sort_by};
 pub(crate) use sort::{concrete, unsorted, untyped_model};

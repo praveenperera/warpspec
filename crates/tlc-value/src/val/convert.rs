@@ -31,7 +31,12 @@ impl Value {
     /// [`Value::members`] where TLC is known to call `toSetEnum`, which asks an interval or a
     /// `SUBSET` its `size()` to allocate an array for it. Any other set grows its list
     pub fn set_enum(&self, budget: Budget<'_>) -> R<Items<Value>> {
-        let listed = self.members(budget);
+        self.listed_by_size(self.members(budget), budget)
+    }
+
+    /// `listed`, this set's members, or the error TLC's `toSetEnum` raises asking the size of
+    /// an interval or a `SUBSET` the interpreter refused to list
+    fn listed_by_size(&self, listed: R<Items<Value>>, budget: Budget<'_>) -> R<Items<Value>> {
         // only a set past the interpreter's own limit can be past TLC's
         if let (Err(Fault::Unsupported(_)), Value::Lazy(l)) = (&listed, self)
             && let Lazy::Interval(..) | Lazy::Subset(_) = &**l
@@ -826,7 +831,11 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) if !cached => return Ok(v),
         _ => {}
     }
-    let walked = walk(&v, budget)?;
+    let walked = match walk(&v, budget) {
+        // the vector of a set too large to walk passes `-maxSetSize` first
+        Err(Fault::Unsupported(_)) if lists_into_vector(l) => v.members(budget),
+        walked => v.listed_by_size(walked, budget),
+    }?;
     if lists_into_vector(l) {
         budget.check_set_size(walked.len() as u64)?;
     }

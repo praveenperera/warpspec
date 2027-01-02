@@ -375,6 +375,11 @@ impl PrimedReads {
         self.slots.is_empty()
     }
 
+    /// Each primed slot the evaluation read, repeats included
+    pub(super) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots.iter().copied()
+    }
+
     pub(super) fn mark(&self) -> ReadMark {
         ReadMark {
             slots: self.slots.len(),
