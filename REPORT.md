@@ -1,4 +1,4 @@
-READY: 727470614e0db9e69dcaecf5688c1e7cb01b8243
+WORKING: do not merge 727470614 yet. `cargo xtask package-check`, which CI runs, `package-smoke` and `publish` refuse the unpublished `warpspec-reference`. A fix is being tested; a READY line follows within the hour
 Mode: 1 "permissionMode":"auto"
 
 # Removal of the production rustc CPU backend
@@ -214,7 +214,7 @@ Each restored process test was shown to fail with its behavior removed (six muta
 |---|---|
 | `cargo fmt --check` | workspace at `bfcec8f5`, `xtask` at `aebaa757` |
 | clippy `-D warnings`, workspace and `xtask` | passed before the last test edits; repeat (step 6) |
-| `check-arch`, `check-internal-ids`, `package-check`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed before the last test edits; repeat the first two |
+| `check-arch`, `check-internal-ids`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed before the last test edits; repeat the first two |
 | `warpspec` unit tests | 193 |
 | Root suites, first part | `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `dfid` 42, `integer_policy`, `perf_temp_set_masks_cli`, `progress` 20, `tier0` 41, `tlc` 126, `trap_reasons` 4, `varying_maps` 19, `runner_wire` 23, `rustc_package` 22, `effect_grants` 4, `dispatch_faults` 3 |
 | `cross_product` | 22: every representation, feature and storage mode on the interpreter, the JIT and the reference |
