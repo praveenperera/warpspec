@@ -1,4 +1,4 @@
-WORKING
+DONE: 6349b1f73e16006c648e6b5e50b5aec79a94c2a3
 
 # Result
 
@@ -14,6 +14,7 @@ All four lost behaviors are back, and so is `MCDistributedReplicatedLog`. `ViewP
 | `11508bd7` | one type annotation, without which the xtask tests do not compile on rustc 1.100.1 |
 | `cb2e61bf` | the release record no longer accepts the loss of `MCDistributedReplicatedLog` |
 | `32a64d59` | the interpreter reports a cycle of views that grows for ever |
+| `6349b1f7` | a test for the proven bound: `PrunedTruncatedWide` now answers as TLC does in every mode |
 
 # Decisions
 
@@ -100,11 +101,39 @@ All 32 rows for small `--slots` (`LaterSpan`, `FullInitPruned`, `FullSpan`, `Lat
 
 # Checks
 
-Running on `32a64d59`. Done so far: fmt, clippy (workspace, `xtask`, `crates/host`), `check-arch`, `check-internal-ids`, all suites of `abi`, `sema`, `tlc-value`, `tableau`, `interp`, `gen`, `host` and `xtask`. Still running: the root suites and the `soundness_audit` modules.
+Run on `32a64d59`. The last commit changes one test, which was run on it, as were clippy, fmt and both `xtask` checks.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, also in `xtask` and `crates/host` | clean |
+| clippy with `-D warnings`: workspace, `xtask`, `crates/host`, all targets | clean |
+| `cargo xtask check-arch`, `cargo xtask check-internal-ids` | clean |
+| `--lib` and integration tests of `abi`, `sema`, `tlc-value`, `tableau`, `interp`, `gen` | all pass |
+| `crates/host`, all tests | pass. `stops` failed once on the expectation described above. The two tests that the change concerns were rerun, not the other 25 |
+| `xtask`, all tests | pass. Three `tlc_cache` tests need `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS` unset, which this VM sets, and one needs to run through `cargo test` |
+| root suites | pass but for the four tests below |
+| `soundness_audit`, 51 filters that the changes reach | all pass |
+
+**Root tests that fail.** All four fail on the starting commit `7e32ce30` too:
+
+- `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error`: default `auto` stops. v0.4.0 answers as TLC (exit 75).
+- `check::random_walks_check_several_temporal_properties`: default `auto` stops on `--simulate` with several temporal properties. v0.4.0 exits 0.
+- `upgrade::release_without_a_working_binary_is_refused`: the refusal has another message than the test wants.
+- `perf_interp_scaling::workers_stop_a_temporal_check_at_the_first_failure`: fails now and then, when too few workers join in time.
+
+**The first two are lost answers of v0.4.0 that were not on my list.** I left them alone.
+
+**How the root suites ran.** In the root test files I replaced the backend `"rustc"` with `"jit"` for the run, since each rustc row builds the runtime for minutes and the task asks for `interp`, `jit` and `auto` only. Nothing of that is committed. Tests that break when `jit` runs twice were rerun from the committed files and pass.
+
+**Not run.**
+
+- The rustc rows of the root suites and `soundness_audit`. The change in `crates/host` also serves that backend, and there it is tested only by the tests of `crates/host`.
+- `cuda_package`, `cuda_matrix`, `metal_package`, `metal_matrix`, `native_package` and `rustc_package`, and everything else that needs a GPU.
+- The other `soundness_audit` modules, the corpus comparison, fuzzing and the benchmarks.
 
 # Open problems
 
-Two losses against v0.4.0 remain, which the owner has to approve or ask to restore:
+Two losses against v0.4.0 remain in what I worked on. The owner has to approve them or ask to restore them:
 
 - **Forced `--cpu-backend jit` stops on a growing cycle of views.** The compiled replay has no such proof. `auto` answers through the interpreter. v0.4.0's forced JIT answered `GrowingLogs` as TLC does, and also gave the wrong answer on `CappedLogs`. On `MCDistributedReplicatedLog` it timed out.
 - **A hidden counter that grows** (`CountedLogs`) stops on every backend. v0.4.0 answered it, here rightly. The rule covers logs only, as the task asked for the narrowest one. It could be extended to an integer that each trip raises by the same amount and that nothing compares with a fixed number.
