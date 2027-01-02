@@ -369,11 +369,7 @@ fn an_unlisted_set_of_an_operand_that_is_no_set_raises_nothing() {
             Some(Decline::Runner("unsupported")),
         ),
         ("FiltUnion", r"2 \in (C \cup {e \in W : e > 0})", None),
-        (
-            "PowerTuple",
-            r"Len(<<SUBSET W>>) = 1",
-            Some(Decline::Runner("unsupported")),
-        ),
+        ("PowerTuple", r"Len(<<SUBSET W>>) = 1", None),
         (
             "FuncSetTuple",
             r"Len(<<[C -> W]>>) = 1",
@@ -425,7 +421,7 @@ fn listing_or_domain_of_lazy_non_set_matches_tlc_errors() {
             "DomDivZero",
             r"2 \in DOMAIN [e \in (W \cup C) |-> 1 \div 0]",
             Answer::invariant_error(75, "Inv", (2, 3, 1), &[]),
-            Some(Decline::Runner("unsupported")),
+            None,
         ),
         (
             "TlcEvalCup",
@@ -662,4 +658,153 @@ fn sets_of_different_sizes_are_unequal_whatever_they_hold() {
         let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &first);
         check_model_value(name, inv, "TRUE", want);
     }
+}
+
+/// Checks formulas that hold in every state, and those whose evaluation is TLC's error, each as
+/// an invariant of the first state and as a guard of the second, which no engine but the one
+/// asked for evaluates
+fn check_formulas(hold: &[(&str, &str)], fail: &[(&str, &str)]) {
+    for (name, formula) in hold {
+        check_model_value(name, formula, formula, Answer::passed((3, 3, 3)));
+    }
+    let (first, both) = (steps(1), steps(2));
+    for (name, formula) in fail {
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &first);
+        check_model_value(name, formula, "TRUE", want);
+        let want = Answer::error(75, "next_evaluation", (2, 2, 2), &both);
+        check_model_value(name, "TRUE", formula, want);
+    }
+}
+
+/// `UnionValue` keeps a `UNION` with a member that is no set lazy and asks its parts one by one,
+/// in the order its sorted set of sets gives them, and the model value comes first
+#[test]
+fn a_union_with_a_member_that_is_no_set_fails_where_tlc_asks_it() {
+    check_formulas(
+        &[
+            ("UnionKept", r"Len(<<UNION {V, {1,2}}>>) = 1"),
+            ("UnionOfNothing", r"{} \subseteq UNION {V, {1,2}}"),
+            (
+                "UnionUnasked",
+                r"(IF x < 3 THEN {} ELSE {a}) \subseteq UNION {W \X S, SUBSET V}",
+            ),
+        ],
+        &[
+            ("UnionMember", r"1 \in UNION {{<<e>> : e \in {}}, V}"),
+            ("UnionSubset", r"{1} \subseteq UNION {V, {1,2}}"),
+            ("UnionPowerset", r"{a} \in SUBSET (UNION {V, S})"),
+            (
+                "UnionOfLazySets",
+                r"a \notin UNION {V \cap {1,2}, {e \in V : e \in S}}",
+            ),
+        ],
+    );
+    let both = steps(2);
+    let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &both);
+    let inv = r"(IF x = 0 THEN {} ELSE {a}) \subseteq UNION {W \X S, SUBSET V}";
+    check_model_value("UnionAskedLater", inv, "TRUE", want);
+}
+
+/// TLC sorts the domain of a quantifier, a `CHOOSE` and a set map before it takes a member, which
+/// fails on two kinds whatever the body does. A filter takes the members as the set gives them, and
+/// a subset test does too, so it ends at the first member outside
+#[test]
+fn a_sorted_domain_of_two_kinds_fails_and_an_unsorted_walk_does_not() {
+    check_formulas(
+        &[
+            (
+                "FilteredKinds",
+                r"{} = {e \in (1..2) \cup SUBSET {a} : FALSE}",
+            ),
+            (
+                "CountedFilter",
+                r"Cardinality({5} \cup {e \in (1..2) \cup SUBSET {a} : FALSE}) = 1",
+            ),
+            (
+                "QuantifiedFilter",
+                r"\A e \in {e \in (1..2) \cup SUBSET {a} : FALSE} : FALSE",
+            ),
+            (
+                "SubsetOutsideFirst",
+                r"~((UNION {W \ S, {a,1} \X {a,1}}) \subseteq S)",
+            ),
+        ],
+        &[
+            ("QuantifiedKinds", r"\A e \in (1..2) \cup SUBSET {a} : TRUE"),
+            (
+                "QuantifiedFunctions",
+                r"\A e \in S \cup [{a} -> {1}] \cup {1} : TRUE",
+            ),
+            ("MappedKinds", r"{1 : e \in (1..2) \cup SUBSET {a}} = {1}"),
+            (
+                "QuantifiedTuples",
+                r"\A e \in ({<<e>> : e \in {a,b}} \cup [{a,1} -> BOOLEAN]) : e # {a}",
+            ),
+            ("PowersetKinds", r"{1} # SUBSET ((1..2) \cup SUBSET {a})"),
+            (
+                "FilterFails",
+                r"Cardinality({e \in (1..2) \cup SUBSET {a} : e = 1}) = 1",
+            ),
+            ("LiteralSubset", r"~({1, {a}} \subseteq W)"),
+            (
+                "SubsetFailsFirst",
+                r"~((UNION {1..2, SUBSET {a}}) \subseteq S)",
+            ),
+        ],
+    );
+}
+
+/// `TupleValue.equals` compares the sizes, then walks the keys of the function: one that is no
+/// integer is TLC's error and one that is another index settles it
+#[test]
+fn a_tuple_and_a_function_are_compared_by_size_then_by_key() {
+    check_formulas(
+        &[
+            ("OtherSize", r"<<1>> # [e \in S |-> 1]"),
+            ("OtherIndex", r"<<1,a>> # [e \in {1,3} |-> 1]"),
+        ],
+        &[
+            ("ModelKey", r"<<1,a>> # [e \in S |-> 1]"),
+            ("ModelKeyInSet", r"[S -> {1}] # {<<1,a>>}"),
+        ],
+    );
+}
+
+/// The first members two listed sets of one size do not share settle whether they are equal
+#[test]
+fn sets_of_one_size_differ_at_their_first_unshared_member() {
+    check_formulas(
+        &[
+            ("ModelAgainstTuple", r"{<<1>>, a} # {2, b}"),
+            (
+                "ModelAgainstPowersetTuple",
+                r"{<<e>> : e \in SUBSET S} # ((W \cup 1..3) \cup {e \in {1,2} : e # 1})",
+            ),
+            (
+                "ComputedSides",
+                r"DOMAIN [e \in {<<e>> : e \in W} |-> 1] # (IF x = 0 THEN 1..3 ELSE {a,1})",
+            ),
+        ],
+        &[("SetAgainstInteger", r"{<<e>> : e \in {1}} # {2}")],
+    );
+}
+
+/// `SetOfTuplesValue` asks each factor whether it is empty before it lists any. A powerset
+/// answers that without its base, and a model value cannot
+#[test]
+fn a_product_asks_each_factor_whether_it_is_empty_first() {
+    check_formulas(
+        &[
+            ("EmptyAfterPowerset", r"(SUBSET V) \X {} = {}"),
+            ("EmptyBeforePowerset", r"{} \X (SUBSET V) = {}"),
+        ],
+        &[
+            ("PowersetListed", r"(SUBSET V) \X {1} = {}"),
+            ("ModelValueAsked", r"(V \X {}) = {}"),
+        ],
+    );
+    let both = steps(2);
+    let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &both);
+    let inv = r"(SUBSET V) \X (IF x = 0 THEN {} ELSE {1}) = {}";
+    check_model_value("PowersetListedLater", inv, "TRUE", want);
 }
