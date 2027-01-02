@@ -17,12 +17,13 @@ pub(super) struct Problem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Change {
-    Deleted,
-    /// It is there, under `now`, but something keeps it from running
-    NotRun {
-        now: TestId,
-        by: String,
+    /// No test is it now
+    Deleted {
+        /// The code it named that is gone too
+        code: BTreeSet<String>,
     },
+    /// It is there, under `now`, but something keeps it from running
+    NotRun { now: TestId, by: String },
     /// It expects less than it did
     Weakened {
         now: TestId,
@@ -36,7 +37,14 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let test = &self.test;
         match &self.change {
-            Change::Deleted => write!(f, "DELETED {test}"),
+            Change::Deleted { code } => {
+                write!(f, "DELETED {test}")?;
+                if !code.is_empty() {
+                    let names: Vec<_> = code.iter().map(String::as_str).collect();
+                    write!(f, "\n    the code is gone: {}", names.join(", "))?;
+                }
+                Ok(())
+            }
             Change::NotRun { now, by } => write!(f, "NOT RUN {test}: {by} on {now}"),
             Change::Weakened {
                 now,
@@ -97,7 +105,12 @@ pub(super) fn problems(
     let pairs = pair(&old.tests, &new.tests, renamed);
     let tests = old.tests.iter().flat_map(|(id, was)| {
         let change = match pairs.get(id) {
-            None => vec![Change::Deleted],
+            None => vec![Change::Deleted {
+                code: (old.code.difference(&new.code))
+                    .filter(|name| was.body.mentions(name))
+                    .cloned()
+                    .collect(),
+            }],
             Some(now) => weaker(was, now, &new.tests[now]),
         };
         change.into_iter().map(move |change| (id, change))

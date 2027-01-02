@@ -201,6 +201,8 @@ pub(super) struct Inventory {
     pub tests: BTreeMap<TestId, Entry>,
     /// The functions, constants and tables of test code that are no tests
     pub helpers: BTreeMap<TestId, Entry>,
+    /// The names of the functions, types, variants, constants and macros outside test code
+    pub code: BTreeSet<String>,
 }
 
 impl Inventory {
@@ -239,7 +241,7 @@ impl Inventory {
         let scope = Scope {
             id: TestId(path.display().to_string()),
             runs: Runs::default(),
-            in_tests: true,
+            in_tests: path.iter().any(|part| part == "tests"),
         };
         Walk {
             sources: &sources,
@@ -345,6 +347,40 @@ impl Sources {
             .iter()
             .max_by_key(|(path, _)| shared(path))
             .map(|(_, found)| found)
+    }
+}
+
+/// The names an item outside test code defines, those in its modules left out
+fn code_names(item: &Item) -> Vec<&syn::Ident> {
+    match item {
+        Item::Fn(f) if !is_cfg_test(&f.attrs) => vec![&f.sig.ident],
+        Item::Struct(s) => vec![&s.ident],
+        Item::Enum(e) => [&e.ident]
+            .into_iter()
+            .chain(e.variants.iter().map(|variant| &variant.ident))
+            .collect(),
+        Item::Trait(t) => [&t.ident]
+            .into_iter()
+            .chain(t.items.iter().filter_map(|item| match item {
+                syn::TraitItem::Fn(f) => Some(&f.sig.ident),
+                _ => None,
+            }))
+            .collect(),
+        Item::Impl(block) if !is_cfg_test(&block.attrs) => block
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ImplItem::Fn(f) => Some(&f.sig.ident),
+                ImplItem::Const(c) => Some(&c.ident),
+                _ => None,
+            })
+            .collect(),
+        Item::Const(c) => vec![&c.ident],
+        Item::Static(s) => vec![&s.ident],
+        Item::Type(t) => vec![&t.ident],
+        Item::Macro(m) => m.ident.iter().collect(),
+        Item::Mod(m) if !is_cfg_test(&m.attrs) => vec![&m.ident],
+        _ => Vec::new(),
     }
 }
 
@@ -558,6 +594,10 @@ impl Walk<'_> {
         scope: &Scope,
     ) -> Result<()> {
         for item in items {
+            if !scope.in_tests {
+                let names = code_names(item).into_iter().map(ToString::to_string);
+                self.inventory.code.extend(names);
+            }
             match item {
                 Item::Mod(module) => {
                     let name = module.ident.to_string();

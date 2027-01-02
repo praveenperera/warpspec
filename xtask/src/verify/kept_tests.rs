@@ -41,12 +41,21 @@ struct Commit<'a> {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Fail on each test that protects less than at the merge base or in the previous release
+    /// Fail on each test that protects less than it did
+    #[command(group = clap::ArgGroup::new("since").required(true).multiple(true))]
     Check {
-        /// The branch or commit the change is merged into
-        #[arg(long)]
-        base: String,
+        /// Compare with where this branch or commit and the checked one parted
+        #[arg(long, group = "since")]
+        base: Option<String>,
+        /// Compare with the previous release
+        #[arg(long, group = "since")]
+        release: bool,
         /// Check this commit instead of the checkout's
+        #[arg(long, default_value = "HEAD")]
+        commit: String,
+    },
+    /// List the tests that run in CI, by the names `check` and its entries use
+    List {
         #[arg(long, default_value = "HEAD")]
         commit: String,
     },
@@ -57,12 +66,33 @@ pub enum Command {
 /// Runs the command and says whether every test is kept
 pub(crate) fn run(root: &Path, command: &Command) -> Result<bool> {
     match command {
-        Command::Check { base, commit } => check(root, base, commit),
+        Command::Check {
+            base,
+            release,
+            commit,
+        } => {
+            let parted = (base.as_ref())
+                .map(|base| git(root, &["merge-base", base, commit]))
+                .transpose()?;
+            let base = parted.as_ref().map(|sha| Commit {
+                name: "the merge base",
+                sha,
+            });
+            check(root, base, release.then_some(BASELINE), commit)
+        }
+        Command::List { commit } => {
+            for (id, test) in inventory(root, commit)?.tests {
+                if test.runs.in_ci() {
+                    println!("{id}");
+                }
+            }
+            Ok(true)
+        }
         Command::Renames => {
             let (old, new) = (inventory(root, BASELINE.sha)?, inventory(root, "HEAD")?);
             let lost: Vec<TestId> = problems(&old, &new, &BTreeMap::new())
                 .into_iter()
-                .filter(|problem| problem.change == Change::Deleted)
+                .filter(|problem| matches!(problem.change, Change::Deleted { .. }))
                 .map(|problem| problem.test)
                 .collect();
             let found = renames::write(root, BASELINE.sha, &lost)?;
@@ -79,17 +109,20 @@ fn inventory(root: &Path, commit: &str) -> Result<Inventory> {
     Inventory::of(&Tree::at(root, commit)?)
 }
 
-fn check(root: &Path, base: &str, commit: &str) -> Result<bool> {
-    let base = git(root, &["merge-base", base, commit])?;
-    let base = Commit {
-        name: "the merge base",
-        sha: &base,
-    };
+fn check(
+    root: &Path,
+    base: Option<Commit<'_>>,
+    release: Option<Commit<'_>>,
+    commit: &str,
+) -> Result<bool> {
     let (now, renamed) = join(|| inventory(root, commit), || renames::load(root));
     let (now, renamed) = (now?, renamed?);
-    let replaced = Replaced::load(root, &now)?;
+    let replaced = Replaced::load(root, commit, &now)?;
     let tables = tables::at(root, commit)?;
-    let since = |was: &Commit<'_>| -> Result<Vec<Problem>> {
+    let since = |was: Option<&Commit<'_>>| -> Result<Vec<Problem>> {
+        let Some(was) = was else {
+            return Ok(Vec::new());
+        };
         let old = inventory(root, was.sha)?;
         let mut found = problems(&old, &now, &renamed);
         found.extend(tables::problems(&tables::at(root, was.sha)?, &tables));
@@ -104,14 +137,15 @@ fn check(root: &Path, base: &str, commit: &str) -> Result<bool> {
         );
         Ok(found)
     };
-    let (new, old) = join(|| since(&base), || since(&BASELINE));
+    let (new, old) = join(|| since(base.as_ref()), || since(release.as_ref()));
     let (new, old) = (new?, old?);
-    for problem in &new {
-        println!("{problem}\n    since {}", base.name);
-    }
     let shown: BTreeSet<&TestId> = new.iter().map(|problem| &problem.test).collect();
-    for problem in old.iter().filter(|p| !shown.contains(&p.test)) {
-        println!("{problem}\n    since {}", BASELINE.name);
-    }
+    let unseen = old.iter().filter(|p| !shown.contains(&p.test));
+    let named = |problem, commit: &Option<Commit<'_>>| {
+        let name = commit.as_ref().map_or("", |commit| commit.name);
+        println!("{problem}\n    since {name}");
+    };
+    new.iter().for_each(|problem| named(problem, &base));
+    unseen.for_each(|problem| named(problem, &release));
     Ok(new.is_empty() && old.is_empty())
 }

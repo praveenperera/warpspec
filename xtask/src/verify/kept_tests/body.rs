@@ -83,6 +83,12 @@ impl Body {
             .collect()
     }
 
+    pub fn mentions(&self, name: &str) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.tokens.iter().any(|token| token == name))
+    }
+
     /// How `now` expects less than this body did, if it does
     pub fn weaker(&self, now: &Self) -> Option<Weaker> {
         let (all, all_now): (Vec<_>, Vec<_>) =

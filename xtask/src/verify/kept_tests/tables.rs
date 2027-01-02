@@ -1,6 +1,6 @@
 //! The tracked tables of TLC's answers: the regression manifest and the TLC suite's baseline
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
@@ -70,7 +70,9 @@ pub(super) fn problems(old: &Tables, new: &Tables) -> Vec<Problem> {
             let Some(now) = new.get(model) else {
                 return Some(Problem {
                     test,
-                    change: Change::Deleted,
+                    change: Change::Deleted {
+                        code: BTreeSet::new(),
+                    },
                 });
             };
             now.is_worse_than(was).then(|| Problem {

@@ -639,10 +639,12 @@ the reason.
 ### Tests
 
 ```bash
-cargo xtask verify kept-tests check --base origin/master
+cargo xtask verify kept-tests check --base origin/master   # since the merge base
+cargo xtask verify kept-tests check --release              # since v0.4.0
+cargo xtask verify kept-tests list                         # the names entries use
 ```
 
-This compares the committed tests with those of the merge base and of v0.4.0. It reads tests
+This compares the committed tests with those of the merge base, of v0.4.0, or of both. It reads tests
 by following `mod` declarations from every Cargo target, and it expands the macros that write
 tests, so a file no target loads counts as deleted.
 
@@ -654,7 +656,9 @@ tests, so a file no target loads counts as deleted.
 
 The same rules hold for the helpers and tables tests share. To replace a test, add an entry to
 `results/kept-tests/replaced.toml` that names the tests that check the behavior now. Each of them
-must exist and run in CI. An entry for a weakened test holds the digest of its new expectations,
+must exist and run in CI. If the code a deleted test named is gone too, name that code in
+`code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
+the code is there. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads

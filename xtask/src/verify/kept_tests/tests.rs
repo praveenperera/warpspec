@@ -1,6 +1,6 @@
 //! Negative controls: a deleted, disabled or weakened test fails, and for that reason
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::body::{Refused, Weaker};
 use super::compare::{Change, Problem, problems};
@@ -9,6 +9,9 @@ use super::replaced::Replaced;
 use super::tables;
 
 const FILE: &str = "tests/check.rs";
+const DELETED: Change = Change::Deleted {
+    code: BTreeSet::new(),
+};
 
 /// A spec both engines answer, and a helper the test calls
 const ORIGINAL: &str = r#"
@@ -76,7 +79,7 @@ fn a_deleted_test_fails_by_name() {
     let found = problems(&inventory(ORIGINAL), &inventory(front), &BTreeMap::new());
     let deleted = only(found);
     assert_eq!(deleted.test, id("an_assert_exits_75"));
-    assert_eq!(deleted.change, Change::Deleted);
+    assert_eq!(deleted.change, DELETED);
     assert_eq!(
         deleted.to_string(),
         "DELETED tests/check.rs::an_assert_exits_75"
@@ -102,7 +105,7 @@ fn a_test_that_no_longer_runs_fails() {
         );
     }
     let undone = after("#[test]\n    fn an_assert", "fn an_assert");
-    assert_eq!(only(undone).change, Change::Deleted);
+    assert_eq!(only(undone).change, DELETED);
 }
 
 #[test]
@@ -321,7 +324,7 @@ fn each_test_a_macro_writes_is_known_by_name() {
     let now = inventory(&source("module => Case { at: 1 }"));
     let found = only(problems(&was, &now, &BTreeMap::new()));
     assert_eq!(found.test, id("modes::core"));
-    assert_eq!(found.change, Change::Deleted);
+    assert_eq!(found.change, DELETED);
 }
 
 #[test]
@@ -409,4 +412,34 @@ fn a_tracked_answer_that_changed_or_went_fails() {
     );
     let gone = tables::parse(r#"{"modules": []}"#, &suite("match")).unwrap();
     assert_eq!(changed(gone), ["specs/regress/A.cfg"]);
+}
+
+#[test]
+fn an_entry_for_deleted_code_holds_only_while_the_code_is_gone() {
+    const SOURCE: &str = "src/backend.rs";
+    let read = |source: &str| Inventory::of_file(SOURCE, source).unwrap();
+    let test =
+        "#[cfg(test)] mod tests { #[test] fn a_driver_shows() { assert!(!driver_absent(1)); } }";
+    let code = "fn driver_absent(n: u8) -> bool { n == 0 }";
+    let was = read(&format!("{code} {test} fn load() {{}}"));
+    let only_the_test_went = read(&format!("{code} fn load() {{}}"));
+    let both_went = read("fn load() {}");
+    let change = |now: &Inventory| only(problems(&was, now, &BTreeMap::new()));
+    let entry = |ground: &str| {
+        Replaced::parse(&format!(
+            "[[replaced]]\ntest = \"{SOURCE}::tests::a_driver_shows\"\nchange = \"deleted\"\n\
+             {ground}\nreason = \"the installer is gone\"\n"
+        ))
+    };
+    let gone = entry("code_gone = [\"driver_absent\"]").unwrap();
+    gone.check(&both_went).unwrap();
+    assert!(gone.excuses(&change(&both_went)));
+    assert!(!gone.excuses(&change(&only_the_test_went)));
+    assert_eq!(
+        change(&both_went).to_string(),
+        "DELETED src/backend.rs::tests::a_driver_shows\n    the code is gone: driver_absent"
+    );
+    let untested = entry("code_gone = [\"load\"]").unwrap();
+    assert!(!untested.excuses(&change(&both_went)));
+    assert!(entry("").is_err(), "an entry needs a ground");
 }
