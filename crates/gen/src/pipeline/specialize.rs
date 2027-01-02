@@ -315,8 +315,9 @@ pub(crate) struct Spec<'a> {
     fixed: HashMap<VarId, CanonValue>,
     /// Unprimed source while specializing a right operand.
     intermediate: Option<St<'a>>,
-    /// The states an action reads the levels of where the walk stands
-    action_levels: action::ActionLevels,
+    /// The states an action reads the levels of where the walk stands, none in the search for a
+    /// witness, which the check evaluates as often as it likes
+    action_levels: Option<action::ActionLevels>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -431,7 +432,7 @@ impl<'a> Spec<'a> {
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
             intermediate: None,
-            action_levels: action::ActionLevels::NEXT,
+            action_levels: Some(action::ActionLevels::NEXT),
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
@@ -495,12 +496,16 @@ impl<'a> Spec<'a> {
             return false;
         }
         match mode {
-            Mode::Next | Mode::Step | Mode::Edge => true,
+            Mode::Next | Mode::Witness | Mode::Step | Mode::Edge if self.intermediate.is_some() => {
+                false
+            }
+            Mode::Next if self.phase != EffectPhase::State => true,
+            Mode::Step | Mode::Edge => true,
             Mode::Witness if self.phase == EffectPhase::Successor => true,
             Mode::Witness if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) => {
                 false
             }
-            Mode::State | Mode::Witness | Mode::Atom => {
+            Mode::Next | Mode::State | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
                 self.raising == Raising::Liveness
                     || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
@@ -577,7 +582,11 @@ impl<'a> Spec<'a> {
     /// Runs `f` where a run comes only under a condition known at run time
     fn conditional<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.guards += 1;
+        let before = self.collected().copied();
         let r = f(self);
+        if let (Some(met), Some(before)) = (self.collected(), before) {
+            *met = met.or(before);
+        }
         self.guards -= 1;
         r
     }
@@ -607,7 +616,12 @@ impl<'a> Spec<'a> {
     /// Runs `f` as the body of a loop over members known only at run time
     fn looped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.loops += 1;
-        let r = self.conditional(f);
+        let r = self.conditional(|s| {
+            if let Some(met) = s.collected() {
+                *met = met.or(action::Met::Yes);
+            }
+            f(s)
+        });
         self.loops -= 1;
         r
     }

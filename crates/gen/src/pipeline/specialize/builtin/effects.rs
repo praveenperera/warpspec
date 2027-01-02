@@ -5,6 +5,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{Reader, to_tlc_string};
 
+use super::super::action::{ActionLevels, BufferLevel, Met, OutputLevel};
 use super::super::entries::{Evaluated, RawEntries};
 use super::super::env::{Bound, Env};
 use super::super::lexical::StateRead;
@@ -172,7 +173,8 @@ impl<'a> Spec<'a> {
             _ if matches!(
                 mode,
                 Mode::View | Mode::Atom | Mode::Witness | Mode::WitnessPrime
-            ) =>
+            ) || (matches!(mode, Mode::Next | Mode::Primed)
+                && self.action_levels.is_none()) =>
             {
                 return Err(outside_the_search());
             }
@@ -299,14 +301,35 @@ impl<'a> Spec<'a> {
         Ok(self.b.read_register(reg, site))
     }
 
+    fn levels_of(&self) -> R<ActionLevels> {
+        self.action_levels.ok_or_else(outside_the_search)
+    }
+
     /// `TLCGet("level")`, primed for the successor's
     fn tlc_level(&mut self, mode: Mode) -> R<CoreVal> {
         let of = match mode {
-            Mode::Next => level_past(self.action_levels.source),
-            Mode::Primed => level_past(self.action_levels.output),
-            Mode::Step => LevelOf::Expanded,
+            Mode::Next | Mode::Step => level_past(self.levels_of()?.source),
+            Mode::Edge if self.phase == EffectPhase::Step => level_past(self.levels_of()?.source),
+            Mode::Primed => match self.levels_of()? {
+                ActionLevels {
+                    output: OutputLevel::Successor,
+                    ..
+                } => LevelOf::Checked,
+                ActionLevels {
+                    source,
+                    output: OutputLevel::Collected { first, before },
+                } => match (before, first) {
+                    (Met::No, BufferLevel::Initial) => return self.int(1),
+                    (Met::No, BufferLevel::Source) => level_past(source),
+                    (Met::Yes, _) => level_past(source + 1),
+                    (Met::Unknown, _) => {
+                        return unsupported(
+                            "the primed level in a first action of a composition after a way a run may take",
+                        );
+                    }
+                },
+            },
             Mode::Candidate | Mode::State => LevelOf::Checked,
-            Mode::Edge if self.phase == EffectPhase::Step => LevelOf::Expanded,
             Mode::Post if self.phase == EffectPhase::Step => LevelOf::Checked,
             // TLC gives an initial state no level until it is made
             Mode::Init => return self.int(0),

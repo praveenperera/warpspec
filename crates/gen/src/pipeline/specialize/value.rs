@@ -223,10 +223,10 @@ impl<'a> Spec<'a> {
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st),
             ExprKind::AngleAct(a, v) => self.angle(a, v, env, st),
             ExprKind::Enabled(a) => self.enabled_value(a, env, st),
-            ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Compose(..)
-            | ExprKind::Temporal(..) => unsupported("an action-level or temporal form as a value"),
+            ExprKind::Compose(a, b) => self.composed_value(a, b, env, st),
+            ExprKind::Lambda(_) | ExprKind::OpRef(_) | ExprKind::Temporal(..) => {
+                unsupported("an action-level or temporal form as a value")
+            }
         };
         self.demanded(made?.into(), d, id)
     }

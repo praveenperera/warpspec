@@ -487,16 +487,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
-        let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
-        if composition {
-            if stepped && !search.action_properties.is_empty() {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: "action composition with checks on the outer step".into(),
-                });
-            }
-        }
         let recursion = RecursionPlans::of(input);
         let (forms, frozen) = forms::variables(input, &recursion, &search);
         let constrained_sequences = constrained_sequences(input);
@@ -749,15 +740,6 @@ fn each_reached<'p>(
             walk(Some(id), &op.body, f);
         }
     }
-}
-
-/// Whether the check reaches an action composition from the roots of `graph`
-fn composes(input: &CompilerInput<'_>, graph: &CallGraph) -> bool {
-    let mut found = false;
-    each_reached(input, graph, &mut |_, e| {
-        found |= matches!(e.kind, ExprKind::Compose(..));
-    });
-    found
 }
 
 fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {

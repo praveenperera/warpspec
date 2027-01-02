@@ -171,8 +171,6 @@ enum Region {
     Edge,
     /// A `[][A]_v` PROPERTY on a step, which reads both its states
     Property,
-    /// The search for an ENABLED's witness from the current state
-    Witness,
 }
 
 impl Region {
@@ -181,9 +179,7 @@ impl Region {
             Region::InitBody => EffectPhase::Init,
             Region::InitJudge(_) => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::Invariant | Region::State | Region::Edge | Region::Witness => {
-                EffectPhase::State
-            }
+            Region::Invariant | Region::State | Region::Edge => EffectPhase::State,
             Region::Property => EffectPhase::Step,
         }
     }
@@ -195,8 +191,7 @@ impl Region {
             | Region::Invariant
             | Region::State
             | Region::Edge
-            | Region::Property
-            | Region::Witness => stage == FaultStage::Next,
+            | Region::Property => stage == FaultStage::Next,
             Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
             Region::NextJudge => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
@@ -212,8 +207,7 @@ impl Region {
             | Region::Invariant
             | Region::State
             | Region::Edge
-            | Region::Property
-            | Region::Witness => true,
+            | Region::Property => true,
         }
     }
 
@@ -225,8 +219,7 @@ impl Region {
             | Region::Invariant
             | Region::State
             | Region::Edge
-            | Region::Property
-            | Region::Witness => Region::NextJudge,
+            | Region::Property => Region::NextJudge,
         }
     }
 }
@@ -251,6 +244,8 @@ struct Verifier<'p> {
     scopes: Vec<HashSet<TempId>>,
     /// Each successor effect in walk order, by number from 1
     effects: Vec<NumberedEffect<'p>>,
+    /// Whether the region is inside the search for a witness, which generates nothing
+    searching: bool,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -272,6 +267,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
         effects: Vec::new(),
+        searching: false,
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -663,13 +659,16 @@ impl<'p> Verifier<'p> {
     /// Whether a statement of `r` may call the checker's runtime
     fn calls_runtime(&self, r: Region) -> V {
         match r {
+            Region::InitBody | Region::InitJudge(_) | Region::Invariant if self.searching => {
+                Err(CoreVerifyError::StateEffect)
+            }
             Region::InitBody
             | Region::InitJudge(_)
             | Region::NextBody
             | Region::NextJudge
             | Region::Invariant
             | Region::Property => Ok(()),
-            Region::State | Region::Edge | Region::Witness => Err(CoreVerifyError::StateEffect),
+            Region::State | Region::Edge => Err(CoreVerifyError::StateEffect),
         }
     }
 
@@ -829,7 +828,9 @@ impl<'p> Verifier<'p> {
                     self.define(*acc, sort)?;
                 }
                 Stmt::Witness { dst, search } => {
-                    self.scoped(|v| v.action(&search.body, Region::Witness))?;
+                    let around = std::mem::replace(&mut self.searching, true);
+                    self.scoped(|v| v.action(&search.body, r))?;
+                    self.searching = around;
                     self.define(*dst, &search.seek.sort())?;
                 }
             }
@@ -1201,8 +1202,8 @@ impl<'p> Verifier<'p> {
     fn action(&mut self, a: &'p Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
-            Action::Found if r == Region::Witness => Ok(()),
-            Action::Generate(_) if r == Region::Witness => Err(CoreVerifyError::Witness),
+            Action::Found if self.searching => Ok(()),
+            Action::Generate(_) if self.searching => Err(CoreVerifyError::Witness),
             Action::Found => Err(CoreVerifyError::Witness),
             Action::Raise(site) => self.site(*site, r),
             Action::Do(stmts, rest) => {
