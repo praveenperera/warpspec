@@ -1407,7 +1407,7 @@ impl<'a> Spec<'a> {
                 });
                 return self.act(body, &benv, tail, st);
             }
-            let domains = self.forall_domains((binds, body), domains, id)?;
+            let domains = self.forall_domains((binds, body), env, domains, id)?;
             return self.forall_loop((binds, domains), body, env, k, st, id);
         };
         let contexts = self.contexts(&statics)?;
@@ -1460,6 +1460,7 @@ impl<'a> Spec<'a> {
     fn forall_domains(
         &mut self,
         (binds, body): (&'a [Bind], &'a Expr),
+        env: &Env<'a>,
         domains: Vec<Domain>,
         id: Option<ExprId>,
     ) -> R<ForallDomains> {
