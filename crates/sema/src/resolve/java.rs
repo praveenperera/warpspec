@@ -46,14 +46,6 @@ fn java_override(id: Id) -> Option<(BuiltinId, &'static [u32])> {
     })
 }
 
-/// Whether some operator taking an operator argument that TLC overrides in Java has this
-/// unqualified name
-pub fn is_java_override_name(name: &str) -> bool {
-    Id::ALL
-        .iter()
-        .any(|&id| id.operator().name == name && java_override(id).is_some())
-}
-
 /// The body of a definition TLC overrides with the Java method `bi`: the method applied to
 /// the definition's `n` parameters, which a call binds as it binds any definition's
 fn java_body(bi: BuiltinId, n: usize) -> Expr {

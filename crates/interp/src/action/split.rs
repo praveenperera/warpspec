@@ -228,7 +228,7 @@ impl<'p> AstLevelContext<'p> for SanyLevels<'p> {
         } else if let Some(&id) = self.0.written_defs.get(n.as_str()) {
             Global::Def(&self.0.defs[id.index()])
         } else {
-            JavaOp::named(n).map_or(Global::Opaque(Level::Constant), Global::Java)
+            Global::Opaque(Level::Constant)
         };
         global.resolve(args, env, (), sem)
     }
@@ -329,9 +329,8 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                 })
             }
             Some(ExprKind::Var(_) | ExprKind::Fresh(_)) => Lookup::Opaque(Written::NotDefinition),
-            Some(ExprKind::Builtin(..))
-                if matches!(site, Ast::Bin(..))
-                    && warpspec_sema::level::JavaOp::named(n).is_none() =>
+            Some(ExprKind::Builtin(bi, _))
+                if matches!(site, Ast::Bin(..)) && JavaOp::of_builtin(*bi).is_none() =>
             {
                 Lookup::BuiltIn
             }

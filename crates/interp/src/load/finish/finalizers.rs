@@ -194,14 +194,21 @@ impl Scheduled<'_> {
             .expect("loaded root module")
             .name
             .clone();
-        let java_ops = orig_index
-            .iter()
-            .filter_map(|(name, &id)| {
-                let (m, on) = &loader.origins[id.index()];
-                let op = warpspec_sema::level::JavaOp::in_module(m, on)?;
-                Some((name.clone(), op))
-            })
-            .collect();
+        let defined = orig_index.iter().filter_map(|(name, &id)| {
+            let (m, on) = &loader.origins[id.index()];
+            if !loader.standard.library.contains(m) {
+                return None;
+            }
+            let op = warpspec_sema::level::JavaOp::in_module(m, on)?;
+            Some((name.clone(), op))
+        });
+        let standard = (loader.standard_ops.iter())
+            .filter(|(name, _)| !orig_index.contains_key(*name))
+            .filter_map(|(name, op)| {
+                let op = warpspec_sema::level::JavaOp::of(op.method?)?;
+                Some((name.to_owned(), op))
+            });
+        let java_ops = defined.chain(standard).collect();
         let action_source = crate::action::split::Source {
             defs: loader.defs,
             spec: spec_action,

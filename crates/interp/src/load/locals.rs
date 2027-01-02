@@ -15,10 +15,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_sema::binding::InitialBindings;
+use warpspec_sema::hir::StandardOperators;
 use warpspec_syntax::lower::{self, Ast, CopyOrigin, Decl, Def, Module, Name};
 use warpspec_syntax::resolved::SymbolKind;
 
-use super::{L, Scoping, is_standard_op, is_symbol, mentions, unsupported};
+use super::{L, Scoping, is_symbol, mentions, unsupported};
 
 /// The name a LOCAL definition `x` of module `owner` takes apart from the other definitions
 /// of `x`; no TLA+ source can write it, as `__local_` is no module name's prefix of `x`'s
@@ -63,6 +64,7 @@ pub(super) struct Clashes<'s> {
     apart: Vec<&'s Module>,
     /// The modules one of those instantiates, whose copies keep the names they export
     instantiated: HashSet<&'s str>,
+    standard: StandardOperators,
 }
 
 impl<'s> Clashes<'s> {
@@ -72,6 +74,7 @@ impl<'s> Clashes<'s> {
         sources: &'s HashMap<String, Result<Module, String>>,
         root: &'s str,
         apart: &HashSet<String>,
+        plan: &InitialBindings,
     ) -> Self {
         let mut defs: HashMap<&str, HashSet<&str>> = HashMap::new();
         let mut declared = HashSet::new();
@@ -102,6 +105,7 @@ impl<'s> Clashes<'s> {
             declared,
             apart,
             instantiated,
+            standard: StandardOperators::of(plan),
         }
     }
 
@@ -113,7 +117,7 @@ impl<'s> Clashes<'s> {
     /// Equal bodies can read different declarations or run separate startup effects. Every
     /// other module may read a standard operator, which no loaded module defines
     fn clashes(&self, origin: &str, x: &str) -> bool {
-        is_standard_op(x)
+        self.standard.get(x).is_some()
             || self.declared.contains(x)
             || self
                 .defs

@@ -2,34 +2,14 @@
 //! TLA+ definition never reads
 
 use super::{Level, LevelSemantics};
+use crate::overrides::JavaOverride;
 
-/// The least level TLC gives the operator it implements in Java under `name`, its
+/// The least level TLC gives the operator `name` of module `module` it implements in Java, its
 /// `@TLAPlusOperator(minLevel = ...)`, where that is above constant: such an operator reads
 /// the checker's state or the world, so TLC evaluates a definition calling it at each use
-/// rather than once at startup. The caller makes sure `name` names that operator, not a
-/// definition of the spec's own
-pub fn java_min_level(name: &str) -> Option<Level> {
-    java_level(name).map(|(_, level)| level)
-}
-
-/// The module and minimum level of each nonconstant Java operator.
-fn java_level(name: &str) -> Option<(&'static str, Level)> {
-    Some(match name {
-        "TLCGet" => ("TLC", Level::State),
-        "Trace" | "CounterExample" => ("TLCExt", Level::State),
-        "PickSuccessor" => ("TLCExt", Level::Action),
-        "_Counts" => ("_Possible", Level::State),
-        "IOExec" | "IOEnvExec" | "IOExecTemplate" | "IOEnvExecTemplate" => {
-            ("IOUtils", Level::State)
-        }
-        _ => return None,
-    })
-}
-
-/// [`java_min_level`] restricted to the operator's defining module.
+/// rather than once at startup
 pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
-    let (owner, level) = java_level(name)?;
-    (owner == module).then_some(level)
+    JavaOverride::lookup(module, name)?.min_level()
 }
 
 /// Whether SANY's level of a call of the built-in `bi` leaves out argument `arg`, counted from
@@ -92,7 +72,7 @@ pub fn sany_ignores_in(module: &str, name: &str, arg: usize) -> bool {
 }
 
 /// An operator TLC implements in Java with a `minLevel` above constant
-/// ([`java_min_level`]), which the two level questions read differently
+/// ([`JavaOverride::min_level`]), which the two level questions read differently
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JavaOp {
     min_level: Level,
@@ -100,28 +80,25 @@ pub struct JavaOp {
 }
 
 impl JavaOp {
-    /// The operator `name`, where the caller makes sure the name is the built-in's
-    pub fn named(name: &str) -> Option<Self> {
+    /// The operator the Java method `id` computes
+    pub fn of(id: JavaOverride) -> Option<Self> {
+        let op = id.operator();
         Some(Self {
-            min_level: java_min_level(name)?,
-            // SANY reads the TLA+ definition, not the Java ([`sany_ignores_in`]):
-            // `PickSuccessor(exp)` is `IF exp THEN TRUE ELSE ...`, and every other one a
-            // `CHOOSE` or `TRUE` that reads none of its parameters
-            sany_reads_args: name == "PickSuccessor",
+            min_level: id.min_level()?,
+            // SANY reads the TLA+ definition, not the Java
+            sany_reads_args: (0..op.arity).any(|arg| !sany_ignores_in(op.module, op.name, arg)),
         })
     }
 
     /// The operator `name` of the module `module` ([`java_min_level_in`])
     pub fn in_module(module: &str, name: &str) -> Option<Self> {
-        java_min_level_in(module, name)?;
-        Self::named(name)
+        Self::of(JavaOverride::lookup(module, name)?)
     }
 
     /// The operator the built-in `bi` computes, by its own module and name rather than the
     /// name of a use a cfg binding gave it
     pub fn of_builtin(bi: crate::hir::BuiltinId) -> Option<Self> {
-        let op = bi.effect_source()?.operator();
-        Self::in_module(op.module, op.name)
+        Self::of(bi.effect_source()?)
     }
 
     /// The level TLC gives a call whatever its arguments, its `minLevel`

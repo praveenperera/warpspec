@@ -14,7 +14,7 @@ mod reads;
 mod references;
 
 pub use fresh::{DefScope, FreshScopes, Scope};
-pub use java::{is_java_override_name, java_def_body};
+pub use java::java_def_body;
 pub use reads::{read_once, written_operands};
 pub use references::{
     HeldValue, Occurrence, ReferenceError, References, SiteBinding, Target, entry_for,
@@ -24,7 +24,7 @@ pub use references::{
 use crate::binding::TableId;
 use crate::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, JavaNative, Literal, LocalSlot, NameTable,
-    OpId, PathEl, Reference, Temporal,
+    OpId, PathEl, Reference, StandardOperators, Temporal,
 };
 use crate::order::Interner;
 use crate::overrides::{BagCheck, JavaOverride as Id};
@@ -56,6 +56,8 @@ pub struct Globals<'a> {
     pub ambiguous: &'a HashMap<String, String>,
     /// Java methods keyed by the definition id selected by lexical lookup
     pub natives: &'a HashMap<OpId, BuiltinId>,
+    /// The standard modules' operators the spec loads, which a name no definition has reads
+    pub standard: &'a StandardOperators,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a HashSet<String>,
@@ -318,7 +320,7 @@ impl<'a> Resolver<'a> {
         if let Some(why) = self.skipped_instance(name) {
             return Err(why);
         }
-        Ok(BuiltinId::named(unqualified(name)).map(|(bi, k)| Target::Native(bi, k)))
+        Ok((self.g.standard.get(unqualified(name))).map(|op| Target::Native(op.builtin, op.arity)))
     }
 
     fn params_of(&self, id: OpId) -> &'a [u32] {

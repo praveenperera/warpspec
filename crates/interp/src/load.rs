@@ -20,7 +20,7 @@ use warpspec_sema::binding::{
     BodySource, DeclKind, InitialBindings, LookupSite, Meaning, Resolution, Source, TableId,
     WrittenOpId,
 };
-use warpspec_sema::hir::{BuiltinId, ConstId, NameTable, OpId};
+use warpspec_sema::hir::{ConstId, NameTable, OpId, StandardOperators};
 use warpspec_sema::overrides::JavaOverride;
 use warpspec_sema::plan::{CfgTarget, ConfigError, ConfigFault};
 use warpspec_sema::resolve::{DefScope, Occurrence, ReferenceError, References, Target};
@@ -208,6 +208,8 @@ struct Loader<'a> {
     /// The definitions an INSTANCE expansion makes for its substitutions
     substitutions: HashSet<String>,
     standard: StandardScope,
+    /// The standard modules' operators the plan installed
+    standard_ops: StandardOperators,
     cfg_budget: Budget<'static>,
     /// The TLC errors the cfg's own values raise, scheduled in [`Self::startup`]
     cfg_faults: CfgFaults,
@@ -288,6 +290,7 @@ impl<'a> Loader<'a> {
             proof: false,
             substitutions: HashSet::new(),
             standard,
+            standard_ops: StandardOperators::of(bindings.plan),
             interner,
             cfg_budget,
             cfg_faults: CfgFaults::default(),
@@ -299,9 +302,13 @@ impl<'a> Loader<'a> {
             cfg_overrides,
             parsed: HashMap::new(),
         };
-        let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
-            bindings.cfg_use(n)
-        });
+        let names = LoadedNames::beside(
+            modules,
+            &l.renamed,
+            &l.standard.library,
+            &l.standard_ops,
+            |n| bindings.cfg_use(n),
+        );
         if let Some(d) = modules
             .iter()
             .flat_map(|m| &m.defs)
@@ -380,7 +387,7 @@ impl<'a> Loader<'a> {
         // kept the definition from being renamed
         for n in locals
             .iter()
-            .filter(|n| is_standard_op(n) && l.index.contains_key(*n))
+            .filter(|n| l.standard_ops.get(n).is_some() && l.index.contains_key(*n))
         {
             l.ambiguous.insert(
                 n.clone(),
@@ -720,11 +727,6 @@ fn distinct_declarations(name: &str) -> String {
 /// Whether `n` is an operator symbol, such as `+` or `\ominus`, rather than an identifier
 fn is_symbol(n: &str) -> bool {
     n.starts_with('\\') || !n.chars().all(|c| c.is_alphanumeric() || c == '_')
-}
-
-/// Whether `n` is an operator of the standard modules a cfg may name as a replacement
-fn is_standard_op(n: &str) -> bool {
-    BuiltinId::named(n).is_some()
 }
 
 #[cfg(test)]

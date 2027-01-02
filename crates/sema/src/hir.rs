@@ -15,7 +15,7 @@ mod children;
 mod ids;
 mod ops;
 
-pub use builtins::{BuiltinId, JavaNative};
+pub use builtins::{BuiltinId, JavaNative, StandardOperator, StandardOperators};
 pub use calls::{CallFacts, CallHost, LetDefinitions, Reached, reachable};
 pub(crate) use children::ChildScope;
 pub use ids::{ConstId, ExprId, IdSpace, LocalSlot, Name, NameTable, Names, OpId, VarId};

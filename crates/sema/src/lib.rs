@@ -69,7 +69,7 @@ pub use binding::{
 };
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_names};
 pub use jvm::{JvmProfile, JvmProperties, JvmPropertyError, OVERRIDES_PROPERTY};
-pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
+pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH};
 pub use order::{Atom, Interner, MadeAt, NameRanks, TlcNameOrder, model_type};
 pub use scopes::{DeclId, Node, Scopes, Sym, SymKind};
 pub use shadow::{

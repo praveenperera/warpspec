@@ -61,7 +61,7 @@ use warpspec_syntax::lower::{QualifiedName, canonical_name};
 use warpspec_syntax::resolved::{self, BodyKey, DeclKey, Level, SymbolKind};
 
 use crate::cfg::{CfgBase, ScopedValue, Table, Value};
-use crate::overrides::{JavaOverride, installed};
+use crate::overrides::{JavaOverride, installed_method};
 
 /// A definition whose written body a replacement binds, apart from the definition every use
 /// of its name reads
@@ -932,6 +932,17 @@ impl InitialBindings {
         &self.bodies
     }
 
+    /// Every Java method TLC installed for the loaded modules, in the order it did, those a
+    /// later scoped replacement covers included
+    pub fn installed_methods(&self) -> impl Iterator<Item = JavaOverride> + '_ {
+        self.bodies.records.iter().filter_map(|b| match b.binding {
+            Binding::Native(id) if b.source == BodySource::Java => Some(id),
+            Binding::Native(_) | Binding::Definition(_) | Binding::Value(_) | Binding::Table(_) => {
+                None
+            }
+        })
+    }
+
     /// The value `id` names
     pub fn value(&self, id: ConstId) -> &PlanValue {
         &self.values[id.0 as usize]
@@ -1188,32 +1199,36 @@ impl Planner<'_> {
 
     /// `processModuleOverrides`: the Java methods of every loaded module TLC has a class
     /// for, on their operators' bodies and by name in the root table, the modules TLC loads
-    /// itself to write a trace included
+    /// itself to write a trace included, in the order TLC installs them
     fn natives(&mut self) -> Result<(), PlanError> {
-        let modules = self.plan.sany.modules.clone();
-        for m in modules.iter().filter(|m| java_module(&m.name)) {
+        let sany = self.plan.sany.clone();
+        let mut methods = Vec::new();
+        for (position, m) in sany.modules.iter().enumerate() {
+            if !java_module(&m.name) {
+                continue;
+            }
             for d in m.definitions.iter().filter(|d| !d.foreign_local) {
-                let Some(id) = JavaOverride::lookup(&m.name, &d.name) else {
+                let Some(id) = installed_method(&m.name, &d.name, d.arity) else {
                     continue;
                 };
-                if !installed(&m.name, &d.name, d.arity) {
-                    continue;
-                }
                 let body = d.body.ok_or_else(|| {
                     PlanError::Refusal(PlanRefusal::UnresolvedModule {
                         module: m.name.clone(),
                     })
                 })?;
-                let binding = Binding::Native(id);
-                let at = self.plan.bodies.set(BodyBinding {
-                    body,
-                    module: m.name.clone(),
-                    name: d.name.clone(),
-                    source: BodySource::Java,
-                    binding,
-                });
-                self.put(&d.name, Meaning::Native(id), Source::Body(at));
+                methods.push((id.install_order(position), m, d, body, id));
             }
+        }
+        methods.sort_by_key(|(order, ..)| *order);
+        for (_, m, d, body, id) in methods {
+            let at = self.plan.bodies.set(BodyBinding {
+                body,
+                module: m.name.clone(),
+                name: d.name.clone(),
+                source: BodySource::Java,
+                binding: Binding::Native(id),
+            });
+            self.put(&d.name, Meaning::Native(id), Source::Body(at));
         }
         Ok(())
     }

@@ -13,7 +13,7 @@ use super::{
     Ignored, Loaded, built_in_texts, defines_no_java_method, holds_built_in_text, is_java_bundled,
     is_java_standard, is_proof_module, is_standard_module, source_only_copy,
 };
-use crate::hir::{BuiltinId, JavaNative};
+use crate::hir::JavaNative;
 
 /// The module TLC generates to track the cfg's `_POSSIBLE` predicates
 pub const POSSIBLE_MODULE: &str = "_Possible";
@@ -171,12 +171,10 @@ impl ModuleResolutions {
     }
 }
 
-/// Whether the engines compute an operator of this name themselves, whatever module defines it
-pub fn is_native_op(op: &str) -> bool {
-    op == "Range"
-        || BuiltinId::named(op).is_some()
-        || JavaNative::has_op_name(op)
-        || crate::resolve::is_java_override_name(op)
+/// Whether some module's catalog entry has this name. A skipped proof module's definition of
+/// it would leave its uses to be read as that entry's operator
+fn is_native_op(op: &str) -> bool {
+    crate::overrides::JavaOverride::is_catalog_name(op)
 }
 
 /// The loaded files, judged by what TLC's Java classes bind in them

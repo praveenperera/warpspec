@@ -103,7 +103,10 @@ impl ModuleNames<'static> for &Module {
         if self.vars.contains(n.as_str()) {
             return Global::Variable;
         }
-        if let Some(op) = JavaOp::named(n) {
+        if let Some(op) = ["TLC", "TLCExt", "IOUtils"]
+            .into_iter()
+            .find_map(|m| JavaOp::in_module(m, n))
+        {
             return Global::Java(op);
         }
         match self.defs.get(n.as_str()) {

@@ -10,7 +10,7 @@ mod resolution;
 use resolution::JavaModules;
 pub use resolution::{
     BuiltInText, Evaluation, JavaBinding, ModuleRefusal, ModuleResolution, ModuleResolutions,
-    POSSIBLE_MODULE, is_native_op,
+    POSSIBLE_MODULE,
 };
 
 use std::fmt;
@@ -70,34 +70,9 @@ pub const PROOF_OR_REALS: &[&str] = &[
     "Reals",
 ];
 
-/// Operators of the modules in [`STANDARD`] evaluated natively rather than from source.
-const STANDARD_OPS: &[&str] = &[
-    "Nat",
-    "Int",
-    "Real",
-    "Infinity",
-    "Seq",
-    "Len",
-    "Head",
-    "Tail",
-    "Append",
-    "SubSeq",
-    "SelectSeq",
-    "Cardinality",
-    "IsFiniteSet",
-    "Print",
-    "PrintT",
-    "Assert",
-    "JavaTime",
-    "TLCGet",
-    "TLCSet",
-    "Permutations",
-    "SortSeq",
-    "RandomElement",
-    "Any",
-    "ToString",
-    "TLCEval",
-];
+/// Operators of `Reals`, the one module of [`STANDARD`] without Java methods whose operators
+/// are evaluated natively or skipped
+const REALS_OPS: &[&str] = &["Real", "Infinity"];
 
 /// Whether `name` is one of [`STANDARD`].
 #[inline]
@@ -117,10 +92,14 @@ pub fn is_proof_module(name: &str) -> bool {
     PROOF.contains(&name)
 }
 
-/// Whether `name` is one of `STANDARD_OPS`.
-#[inline]
+/// Whether `name` is an identifier that names an operator of a module in [`STANDARD`], which
+/// the engines evaluate natively or skip
 pub fn is_standard_op(name: &str) -> bool {
-    STANDARD_OPS.contains(&name)
+    REALS_OPS.contains(&name)
+        || warpspec_syntax::lower::spelling(name).is_none()
+            && JAVA_STANDARD
+                .iter()
+                .any(|m| crate::overrides::JavaOverride::lookup(m, name).is_some())
 }
 
 pub use warpspec_syntax::same_module_text;

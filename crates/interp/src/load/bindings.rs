@@ -452,7 +452,7 @@ impl<'a> Sites<'a> {
         };
         let target = match symbol.written() {
             Some((m, n)) if scopes.standard_module(m) => {
-                let (bi, k) = builtin(n).ok_or_else(missing)?;
+                let (bi, k) = BuiltinId::of_standard(m, n).ok_or_else(missing)?;
                 Target::Native(bi, k)
             }
             Some((m, n)) if self.written.contains_key(name.as_str()) => {
@@ -544,14 +544,6 @@ fn caller_operator(name: &str, arity: usize) -> Ast {
     Ast::Lambda(params, Box::new(Ast::Apply(read, args)))
 }
 
-fn builtin(name: &str) -> Option<(BuiltinId, usize)> {
-    match lower::spelling(name) {
-        Some("-.") => Some((BuiltinId::Neg, 1)),
-        Some(symbol) => BuiltinId::infix(symbol).map(|bi| (bi, 2)),
-        None => BuiltinId::named(name),
-    }
-}
-
 impl Loader<'_> {
     /// The definition loaded under `name`, where it computes what `module` wrote as `original`.
     /// An INSTANCE can copy one declaration several times, so each loaded copy must agree
@@ -591,8 +583,7 @@ impl Loader<'_> {
     /// What computes the Java method `java` for the occurrence `site`: the evaluator's
     /// builtin, else the loaded definition of the module's that the evaluator computes as it
     pub(super) fn native_target(&self, java: JavaOverride, site: &str) -> Option<Target> {
-        let op = java.operator();
-        match builtin(op.name) {
+        match BuiltinId::of_method(java) {
             Some((bi, k)) => Some(Target::Native(bi, k)),
             None => self.native_definition(java, site).map(Target::Operator),
         }

@@ -90,7 +90,9 @@ impl<'b> ModuleNames<'b> for &'b Loader<'_> {
                 }
             }
             // a built-in operator, its arguments counted
-            None => JavaOp::named(n).map_or(Global::Opaque(Level::Constant), Global::Java),
+            None => (self.standard_ops.get(n))
+                .and_then(|op| JavaOp::of(op.method?))
+                .map_or(Global::Opaque(Level::Constant), Global::Java),
         }
     }
 }

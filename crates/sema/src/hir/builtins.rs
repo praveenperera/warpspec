@@ -175,6 +175,30 @@ impl BuiltinId {
         self.facts().observes_run()
     }
 
+    /// The built-in operator that computes the Java method `id`, with its arity, where `id`
+    /// is a standard module's or `STRING`
+    pub fn of_method(id: JavaOverride) -> Option<(BuiltinId, usize)> {
+        if !id.standard() && id != JavaOverride::Strings {
+            return None;
+        }
+        let op = id.operator();
+        let bi = match warpspec_syntax::lower::spelling(op.name) {
+            Some("-.") => Self::Neg,
+            Some(symbol) => Self::infix(symbol)?,
+            None => Self::named(op.name)?.0,
+        };
+        Some((bi, op.arity))
+    }
+
+    /// The built-in operator that computes the definition `name` the standard module `module`
+    /// writes, with its arity
+    pub fn of_standard(module: &str, name: &str) -> Option<(BuiltinId, usize)> {
+        match (module, name) {
+            ("Reals", "Real") => Some((Self::Real, 0)),
+            _ => Self::of_method(JavaOverride::lookup(module, name)?),
+        }
+    }
+
     /// The built-in operator a name means, with its arity, when the name is one
     pub fn named(name: &str) -> Option<(BuiltinId, usize)> {
         Some(match name {
@@ -359,13 +383,6 @@ impl JavaNative {
         })
     }
 
-    /// Whether any natively computed Java method has this unqualified name
-    pub fn has_op_name(op: &str) -> bool {
-        JavaOverride::ALL
-            .iter()
-            .any(|&id| id.operator().name == op && Self::implementation(id).is_some())
-    }
-
     /// The module and operator name of the method, none for an IOEnv projection
     pub fn source(self) -> Option<(&'static str, &'static str)> {
         let op = self.id().operator();
@@ -416,5 +433,77 @@ impl JavaNative {
     /// The effects and external dependencies that constrain evaluation order and reuse
     pub fn reach(self) -> OverrideEffect {
         self.id().operator().effect
+    }
+}
+
+/// The operators of the standard modules one spec loads that an identifier names, which no
+/// lowered definition implements. Only what the plan installed is here, so a name no loaded
+/// module supplies means nothing
+#[derive(Clone, Debug, Default)]
+pub struct StandardOperators(std::collections::HashMap<&'static str, StandardOperator>);
+
+/// One of [`StandardOperators`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandardOperator {
+    /// The built-in that computes it
+    pub builtin: BuiltinId,
+    /// How many arguments it takes
+    pub arity: usize,
+    /// The Java method TLC installs for it, none for `BOOLEAN` and `Reals`' `Real`
+    pub method: Option<JavaOverride>,
+}
+
+impl StandardOperators {
+    /// Those of the spec `plan` binds
+    pub fn of(plan: &crate::binding::InitialBindings) -> Self {
+        let mut ops = Self::with_methods(plan.installed_methods());
+        if plan.modules().names().any(|m| m == "Reals")
+            && let Some((builtin, arity)) = BuiltinId::of_standard("Reals", "Real")
+        {
+            let method = None;
+            let real = StandardOperator {
+                builtin,
+                arity,
+                method,
+            };
+            ops.0.insert("Real", real);
+        }
+        ops
+    }
+
+    /// Those of a spec that installed `methods`, beside `BOOLEAN` and `STRING`, which every
+    /// spec has
+    pub fn with_methods(methods: impl IntoIterator<Item = JavaOverride>) -> Self {
+        let boolean = StandardOperator {
+            builtin: BuiltinId::Boolean,
+            arity: 0,
+            method: None,
+        };
+        let mut ops = std::collections::HashMap::from([("BOOLEAN", boolean)]);
+        for id in std::iter::once(JavaOverride::Strings).chain(methods) {
+            let name = id.operator().name;
+            if warpspec_syntax::lower::spelling(name).is_none()
+                && let Some((builtin, arity)) = BuiltinId::of_method(id)
+            {
+                let method = Some(id);
+                let op = StandardOperator {
+                    builtin,
+                    arity,
+                    method,
+                };
+                ops.insert(name, op);
+            }
+        }
+        Self(ops)
+    }
+
+    /// The operator the identifier `name` spells
+    pub fn get(&self, name: &str) -> Option<StandardOperator> {
+        self.0.get(name).copied()
+    }
+
+    /// Every identifier among them, with its operator
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, StandardOperator)> + '_ {
+        self.0.iter().map(|(&name, &op)| (name, op))
     }
 }

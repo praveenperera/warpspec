@@ -8,10 +8,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use warpspec_sema::hir::StandardOperators;
 use warpspec_sema::level::{self, Global, JavaOp, Level, LevelSemantics};
+use warpspec_sema::overrides::{JavaOverride, installed_method};
 use warpspec_syntax::lower::{self, Ast, Def, InstanceRole, Module, Name};
 
-use super::{distinct_declarations, is_standard_op};
+use super::distinct_declarations;
 
 /// What a definition is to the first loaded one of its name
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +35,8 @@ pub(super) enum Repeat {
 pub(super) enum Difference {
     /// Their texts
     Text,
+    /// The Java method TLC computes one of them by
+    Method,
     /// The cfg alone, which binds their name. As written they are one operator, which a use
     /// the cfg does not reach may read from either
     Binding,
@@ -50,6 +54,7 @@ impl Difference {
         let distinct = distinct_declarations(name);
         match self {
             Self::Text => distinct,
+            Self::Method => format!("{distinct}, which a Java method of TLC's tells apart"),
             Self::Binding => format!("{distinct}, which the cfg's {name} may tell apart"),
             Self::Bound(bound) => format!("{distinct}, which the cfg's {bound} may tell apart"),
             Self::Reads(read) => format!("{distinct}, which read the distinct ones of {read}"),
@@ -108,11 +113,13 @@ pub(super) struct LoadedNames<'m> {
 impl<'m> LoadedNames<'m> {
     /// The names of `modules`, where `renamed` gives the module and name a LOCAL definition
     /// renamed apart was written as, TLC may compute what a `library` module defines in Java,
-    /// and `cfg` is what the cfg does to each name
-    pub(super) fn of(
+    /// `standard` holds the standard modules' operators, and `cfg` is what the cfg does to
+    /// each name
+    pub(super) fn beside(
         modules: &'m [Module],
         renamed: &HashMap<String, (String, String)>,
         library: &HashSet<String>,
+        standard: &StandardOperators,
         cfg: impl Fn(&str) -> CfgUse,
     ) -> Self {
         let mut constants = HashMap::new();
@@ -136,7 +143,7 @@ impl<'m> LoadedNames<'m> {
                 .flat_map(|m| m.variables.iter().map(String::as_str))
                 .collect(),
         };
-        let places = Comparison::of(&names, library, cfg).places();
+        let places = Comparison::of(&names, library, standard, cfg).places();
         for (declaration, place) in names.declarations.iter_mut().flatten().zip(places) {
             declaration.place = place;
         }
@@ -252,6 +259,7 @@ struct Comparison<'n, 'm, C> {
     /// Each name's first loaded declaration
     first: HashMap<&'m str, &'n Declaration<'m>>,
     library: &'n HashSet<String>,
+    standard: &'n StandardOperators,
     cfg: C,
     /// The names found to have distinct declarations
     distinct: HashMap<&'m str, Apart>,
@@ -270,7 +278,12 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
     /// Compares until no name's answer changes another's. Each name starts as one operator, so
     /// recursive definitions of one text stay one unless what tells them apart is found: their
     /// calls unfold alike
-    fn of(names: &'n LoadedNames<'m>, library: &'n HashSet<String>, cfg: C) -> Self {
+    fn of(
+        names: &'n LoadedNames<'m>,
+        library: &'n HashSet<String>,
+        standard: &'n StandardOperators,
+        cfg: C,
+    ) -> Self {
         let mut first = HashMap::new();
         for declaration in names.declarations.iter().flatten() {
             first
@@ -281,6 +294,7 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
             names,
             first,
             library,
+            standard,
             cfg,
             distinct: HashMap::new(),
         };
@@ -325,6 +339,8 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
             Repeat::SameMeaning
         } else if first.text.def != declaration.text.def {
             Repeat::Distinct(Difference::Text)
+        } else if method(first) != method(declaration) {
+            Repeat::Distinct(Difference::Method)
         } else if let Some(difference) = self.difference(&first.text, &declaration.text) {
             Repeat::Distinct(difference)
         } else if first.def.params.is_empty() && self.is_constant(first.def) {
@@ -368,12 +384,18 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
             Some(Difference::Reads(n))
         } else if self.names.variables.contains(name) || self.first.contains_key(name) {
             None
-        } else if self.names.constants.contains_key(name) || !is_standard_op(name) {
+        } else if self.names.constants.contains_key(name) || self.standard.get(name).is_none() {
             Some(Difference::Declared(n))
         } else {
             None
         }
     }
+}
+
+/// The Java method TLC computes `declaration` by in place of its text
+fn method(declaration: &Declaration<'_>) -> Option<JavaOverride> {
+    let (module, name) = &declaration.origin;
+    installed_method(module, name, lower::pinst::written_arity(declaration.def))
 }
 
 /// The level TLC's startup reads, where a name the cfg binds counts as the value it may have
@@ -388,7 +410,7 @@ impl<'m, C: Fn(&str) -> CfgUse> level::ModuleNames<'m> for &Comparison<'_, 'm, C
             return Global::Variable;
         }
         let Some(declaration) = self.first.get(name) else {
-            return java(JavaOp::named(name));
+            return java((self.standard.get(name)).and_then(|op| JavaOp::of(op.method?)));
         };
         let (module, written) = &declaration.origin;
         match JavaOp::in_module(module, written) {
@@ -401,6 +423,43 @@ impl<'m, C: Fn(&str) -> CfgUse> level::ModuleNames<'m> for &Comparison<'_, 'm, C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<'m> LoadedNames<'m> {
+        fn of(
+            modules: &'m [Module],
+            renamed: &HashMap<String, (String, String)>,
+            library: &HashSet<String>,
+            cfg: impl Fn(&str) -> CfgUse,
+        ) -> Self {
+            Self::beside(
+                modules,
+                renamed,
+                library,
+                &StandardOperators::default(),
+                cfg,
+            )
+        }
+    }
+
+    #[test]
+    fn a_text_repeated_beside_the_module_tlc_computes_in_java_is_another_operator() {
+        let text = "TLCFP(var) == CHOOSE i \\in Int: TRUE\nG(a) == TLCFP(a)";
+        let modules = [module("TLCExt", text), module("B", text)];
+        let names = LoadedNames::of(&modules, &HashMap::new(), &HashSet::new(), |_| {
+            CfgUse::Unbound
+        });
+        let places: Vec<Place> = names.into_declarations()[1]
+            .iter()
+            .map(|d| d.place.clone())
+            .collect();
+        assert_eq!(
+            places,
+            [
+                distinct(Difference::Method),
+                distinct(Difference::Reads("TLCFP".to_owned()))
+            ]
+        );
+    }
 
     fn module(name: &str, body: &str) -> Module {
         let text = format!("---- MODULE {name} ----\n{body}\n====\n");

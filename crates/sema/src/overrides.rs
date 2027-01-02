@@ -6,6 +6,8 @@
 //! responsible for rejecting modified standard copies and checking source equivalence
 //! before optimizing any TLA+ wrapper
 
+mod signatures;
+
 use std::path::PathBuf;
 use warpspec_syntax::lower::canonical_name;
 
@@ -522,7 +524,13 @@ impl JavaOverride {
             Self::TlcFp => {
                 "synchronized tlc2.value.impl.IntValue tlc2.module.TLCExt.tlcFingerprint(tlc2.value.impl.Value)"
             }
-            _ => self.java_method()?,
+            _ => match self.java_method() {
+                Some(method) => method,
+                None => {
+                    let method = signatures::shown(self)?;
+                    return Some(format!("<Java Method: public static {method}>"));
+                }
+            },
         };
         Some(format!("<Java Method: public static {method}>"))
     }
@@ -589,6 +597,77 @@ impl JavaOverride {
     /// Whether TLC replaces the definition itself, rather than a helper it calls
     pub const fn direct(self) -> bool {
         !matches!(self.operator().binding, Binding::Wrapper)
+    }
+
+    /// The least level TLC gives a call of this method whatever its arguments, the `minLevel`
+    /// its annotation declares, where that is above constant
+    pub const fn min_level(self) -> Option<crate::Level> {
+        use crate::Level::{Action, State};
+        Some(match self {
+            Self::TlcGet
+            | Self::Trace
+            | Self::CounterExample
+            | Self::TraceState
+            | Self::JsonState
+            | Self::Counts
+            | Self::IoExec
+            | Self::IoEnvExec
+            | Self::IoExecTemplate
+            | Self::IoEnvExecTemplate => State,
+            Self::PickSuccessor => Action,
+            _ => return None,
+        })
+    }
+
+    /// When TLC installs this method among those of the loaded modules, the `position`th in
+    /// SANY's order: `processModuleOverrides` installs the methods of each module's own class
+    /// in module order, then the annotated ones in the order the classes of
+    /// `TLCBuiltInOverrides` and `tlc2.overrides.TLCOverrides` list them. Of two methods of
+    /// one name, the root table keeps the later
+    pub fn install_order(self, position: usize) -> (usize, usize) {
+        const INDEX: [&str; 22] = [
+            "TLC",
+            "TLCExt",
+            "_TLCTrace",
+            "_JsonTrace",
+            "_Possible",
+            "IOUtils",
+            "SVG",
+            "SequencesExt",
+            "Json",
+            "Bitwise",
+            "FiniteSetsExt",
+            "Functions",
+            "CSV",
+            "Combinatorics",
+            "BagsExt",
+            "DyadicRationals",
+            "Statistics",
+            "VectorClocks",
+            "GraphViz",
+            "Graphs",
+            "UndirectedGraphs",
+            "CBOR",
+        ];
+        let op = self.operator();
+        match op.binding {
+            Binding::Method => (0, position),
+            Binding::Operator | Binding::Evaluation | Binding::Wrapper => {
+                let class = match self {
+                    Self::TlcEval => 1,
+                    _ => 0,
+                };
+                let listed = INDEX.iter().position(|m| *m == op.module);
+                (1 + listed.unwrap_or(INDEX.len()), class)
+            }
+        }
+    }
+
+    /// Whether some module's catalog entry has this name, for a definition whose uses would be
+    /// read by spelling alone
+    pub fn is_catalog_name(name: &str) -> bool {
+        let name = canonical_name(name).unwrap_or(name);
+        Self::ALL.iter().any(|id| id.operator().name == name)
     }
 
     /// Whether this declaration belongs to a standard module with a Java class
@@ -733,12 +812,18 @@ pub fn resolve_declaration(
     }
 }
 
+/// The Java method TLC installs on this declaration, including unsupported ones
+pub fn installed_method(module: &str, name: &str, arity: usize) -> Option<JavaOverride> {
+    match resolve_declaration(module, name, arity, ConfigBinding::None) {
+        OverrideResolution::Native(id) => Some(id),
+        OverrideResolution::Refused(_) => JavaOverride::lookup(module, name),
+        OverrideResolution::SourceDefinition | OverrideResolution::ReplacedByCfg => None,
+    }
+}
+
 /// Whether TLC installs Java on this declaration, including unsupported methods
 pub fn installed(module: &str, name: &str, arity: usize) -> bool {
-    matches!(
-        resolve_declaration(module, name, arity, ConfigBinding::None),
-        OverrideResolution::Native(_) | OverrideResolution::Refused(_)
-    )
+    installed_method(module, name, arity).is_some()
 }
 
 /// Java string callbacks for SequencesExt, with arguments in TLA+ order

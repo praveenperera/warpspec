@@ -24,7 +24,7 @@ mod lexical;
 mod walk;
 
 pub use ast::{AstHost, AstLevelContext, AstNode, Resolved, ast_level};
-pub use java::{JavaOp, java_min_level, java_min_level_in, sany_ignores, sany_ignores_in};
+pub use java::{JavaOp, java_min_level_in, sany_ignores, sany_ignores_in};
 pub use lexical::{Global, LexScope, ModuleLevels, ModuleNames, module_level};
 pub use walk::{Form, LevelHost, LevelWalk, Unfold, level_of, reads_by_args};
 
@@ -46,7 +46,7 @@ pub enum LevelSemantics {
     /// constants; a parameter the context binds to an argument counts as that argument
     /// (`LazyValue`); `ENABLED` is a state level, the action forms an action level and the
     /// temporal forms a temporal level, without reading their operands; an operator TLC
-    /// implements in Java counts at least its declared `minLevel` ([`java_min_level`]),
+    /// implements in Java counts at least its declared `minLevel` ([`java_min_level_in`]),
     /// where SANY reads the operator's TLA+ definition ([`JavaOp`])
     TlcBound,
 }

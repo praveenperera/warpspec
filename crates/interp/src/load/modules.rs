@@ -357,13 +357,13 @@ pub(crate) fn load_under(
         PlanError::Refusal(m) => unsupported(m.to_string()),
     };
     let (loaded, option_only) = inputs.loaded_modules(opts)?;
-    let clashes = locals::Clashes::of(&sources, checked.root(), &option_only);
     let resolved = checked
         .spec()
         .ok_or_else(|| Stop::Spec("the spec SANY accepted has no resolved graph".into()))?;
     let sany = LoadedModules::of(&resolved, &loaded).map_err(plan_error)?;
     let plan =
         SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
+    let clashes = locals::Clashes::of(&sources, checked.root(), &option_only, &plan);
     let parsed = parsed_modules(checked);
     let bindings = bindings::Bindings::new(&scopes, &plan, &option_only);
     let mut scope = LoadScope {
