@@ -3,9 +3,11 @@
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Name};
+use warpspec_sema::overrides::call::JavaCall;
 use warpspec_value::canon::{Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
+use super::super::builtin::Operand;
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Callable, Env};
 use super::super::varying::varies;
@@ -389,86 +391,28 @@ impl<'a> Spec<'a> {
     /// SelectSeq returns its empty argument before checking the operator
     pub(in crate::pipeline::specialize) fn select_sequence(
         &mut self,
-        seq: &'a Expr,
-        test: &'a Expr,
+        call: &JavaCall,
+        args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let value = self.value(seq, env, st)?;
-        // the binding is resolved even if the method never invokes the predicate
-        let c = self.callable(test, env)?;
-        let (body, outer, literal) = self.method_operand(c);
-        // it converts its operand to a tuple, which a string is not, before it asks the length
-        let error = "SelectSeq expected a sequence";
-        match &value {
-            CoreVal::Static(v) => match v.node() {
-                Node::Seq([]) => return Ok(value),
-                Node::Seq(_) => {}
-                Node::Bool(_)
-                | Node::Int(_)
-                | Node::Str(_)
-                | Node::Model(_)
-                | Node::Set(_)
-                | Node::Rec(_)
-                | Node::Fun(_) => return self.fail(FaultCause::ModuleError, error.into(), id),
-            },
-            CoreVal::Dynamic(_, Sort::Symbol) => {
-                return self.fail(FaultCause::ModuleError, error.into(), id);
-            }
-            CoreVal::Dynamic(..) => {}
-        }
-        if literal {
-            return unsupported("SelectSeq with a literal instead of an operator");
-        }
-        if !matches!(
-            sorts::of(&value),
-            Sort::Seq(_) | Sort::Tuple(_) | Sort::Dynamic
-        ) {
-            return unsupported("SelectSeq of a value whose sort is no sequence");
-        }
-        let shape = self.shape(&value);
-        let cap = self.shapes.run(shape).1;
-        let len = match &value {
-            CoreVal::Dynamic(_, Sort::Dynamic) => {
-                let site = self.site(FaultCause::ModuleError, error.into(), id);
-                let tuple = CoreExpr::Arena {
-                    op: ArenaOp::TupleLen,
-                    args: vec![value.clone()],
-                    site,
-                };
-                self.bind(tuple, Sort::Int)
-            }
-            CoreVal::Static(_) | CoreVal::Dynamic(..) => self.length(&value, id)?,
+        let operands = self.java_operands(call, args, env, st, id)?;
+        let [Operand::Value(_, seq), Operand::Operator(test)] = operands.as_slice() else {
+            return unsupported("SelectSeq without a sequence and an operator");
         };
+        let value = &seq.value;
+        if matches!(value, CoreVal::Static(v) if matches!(v.node(), Node::Seq([]))) {
+            return Ok(value.clone());
+        }
+        let shape = self.shape(value);
+        let cap = self.shapes.run(shape).1;
+        let len = self.length(value, id)?;
         let limit = self.vector_limit();
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let within = static_int(&i).is_some_and(|i| u64::try_from(i).is_ok_and(|i| i <= limit));
             let x = s.apply(value.clone(), i, id)?;
-            let inner = s.push_env(&outer, vec![Bound::value(x.clone())]);
-            let keep = s.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
-            // the module checks the return type after the callback has returned
-            let error = (
-                FaultCause::ModuleError,
-                "SelectSeq expected a Boolean result".into(),
-            );
-            let keep = match sorts::of(&keep) {
-                Sort::Bool => keep,
-                Sort::Dynamic if s.has_arena() => s.of_kind(keep, Sort::Bool, error, id),
-                Sort::Dynamic | Sort::Bottom => {
-                    return unsupported("an unknown SelectSeq predicate result");
-                }
-                Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. } => return s.fail(error.0, error.1, id),
-            };
+            let keep = s.asked(call, test, vec![Bound::value(x.clone())], st, id)?;
             s.cond(
                 keep,
                 |s| {
@@ -515,8 +459,20 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         step: impl Fn(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
+        let seed = self.make_seq(vec![], id)?;
+        self.position_walk(seed, len, cap, id, step)
+    }
+
+    /// [`Self::sequence_walk`] from the accumulator `seed`
+    pub(in crate::pipeline::specialize) fn position_walk(
+        &mut self,
+        seed: CoreVal,
+        len: CoreVal,
+        cap: Option<u32>,
+        id: Option<ExprId>,
+        step: impl Fn(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
         let Some(cap) = cap else {
-            let seed = self.make_seq(vec![], id)?;
             let lo = self.int(1)?;
             let (bound, i) = self.bound(Domain::Interval { lo, hi: len });
             let bounds = vec![bound];
@@ -541,7 +497,7 @@ impl<'a> Spec<'a> {
                 id,
             )?;
         }
-        let mut acc = self.make_seq(vec![], id)?;
+        let mut acc = seed;
         for j in 1..=cap {
             let i = CoreVal::Static(self.tree.int(j as i32));
             let live = self.compare(CoreBinOp::Le, i.clone(), len.clone(), id)?;

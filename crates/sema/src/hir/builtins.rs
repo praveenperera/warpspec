@@ -84,6 +84,35 @@ pub enum BuiltinId {
 }
 
 impl BuiltinId {
+    /// The Java method TLC computes it with, for one whose operands the table of Java calls
+    /// may check
+    pub fn java_method(self) -> Option<JavaOverride> {
+        use JavaOverride as Id;
+        Some(match self {
+            Self::Java(j) => j.id(),
+            Self::BagMethod(check) => check.method(),
+            Self::SelectSeq => Id::SelectSeq,
+            Self::SortSeq => Id::SortSeq,
+            Self::FoldSet => Id::FoldSet,
+            Self::Quantify => Id::Quantify,
+            Self::FoldFunction => Id::FoldFunction,
+            Self::FoldFunctionOnSet => Id::FoldFunctionOnSet,
+            Self::FoldSeq => Id::FoldSeq,
+            Self::FoldLeft => Id::FoldLeft,
+            Self::FoldRight => Id::FoldRight,
+            Self::FoldLeftDomain => Id::FoldLeftDomain,
+            Self::FoldRightDomain => Id::FoldRightDomain,
+            Self::FoldBag => Id::FoldBag,
+            Self::SelectInSeq => Id::SelectInSeq,
+            Self::SelectInSubSeq => Id::SelectInSubSeq,
+            Self::SelectLastInSeq => Id::SelectLastInSeq,
+            Self::SelectLastInSubSeq => Id::SelectLastInSubSeq,
+            Self::RemoveFirstMatch => Id::RemoveFirstMatch,
+            Self::DotDiGraph => Id::DotDiGraph,
+            _ => return None,
+        })
+    }
+
     /// The catalog identity of a built-in whose value can depend on evaluation order
     pub fn effect_source(self) -> Option<JavaOverride> {
         use JavaOverride as Id;
@@ -300,6 +329,7 @@ implemented! {
     SetToSeqs,
     DyadicReduce,
     ConnectedComponents,
+    IsStronglyConnected,
     CausalOrder,
     LongestCommonPrefix,
     IsABag,
@@ -404,6 +434,7 @@ impl JavaNative {
             | PointOnLine
             | DyadicReduce
             | ConnectedComponents
+            | IsStronglyConnected
             | AreConnectedIn
             | UndirectedAreConnectedIn => false,
             // it interns the name of each option it looks up, whether or not the options have it

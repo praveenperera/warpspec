@@ -30,6 +30,7 @@
 mod checked;
 mod fault;
 mod fmt;
+pub mod method;
 mod name;
 pub mod ops;
 mod order;

@@ -2,18 +2,18 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
+use warpspec_sema::overrides::call::JavaCall;
 use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, Repeats};
 use super::super::env::{Bound, Env};
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
-use super::sequence::is_sequence;
+use super::java::{Operand, Operator};
 use crate::pipeline::analysis::{
     FoldMethod, FuncKind, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval,
 };
 use crate::pipeline::core_ir::{
-    ArenaOp, CoreBinOp, CoreVal, Domain, EffectPhase, End, FoldPlan, FoldSource, IterPlan, Sort,
-    Stmt,
+    ArenaOp, CoreBinOp, CoreVal, Domain, End, FoldPlan, FoldSource, IterPlan, Sort, Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -55,102 +55,43 @@ impl<'a> Spec<'a> {
     /// Bind the Java operands exactly once, including arguments the body never reads
     pub(in crate::pipeline::specialize) fn fold(
         &mut self,
-        method: FoldMethod,
+        (method, call): (FoldMethod, &'static JavaCall),
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
         site: ExprId,
     ) -> R<Evaluated> {
         let id = Some(site);
-        let [op, rest @ ..] = args else {
+        let operands = self.java_operands(call, args, env, st, id)?;
+        let Some((op, operands)) = operands.split_first() else {
             return unsupported("a fold without an operator");
         };
-        let values = rest
-            .iter()
-            .map(|a| self.operand(a, env, st))
+        let values = (operands.iter())
+            .map(|operand| match operand {
+                Operand::Value(source, v) => Ok((*source, v)),
+                Operand::Operator(_) => unsupported("a fold with two operators"),
+            })
             .collect::<R<Vec<_>>>()?;
-        let (Some((base, input, keys)), Some((_, source, _))) =
-            (method.operands(&values), method.operands(rest))
-        else {
+        let Some((&(_, base), &(source, input), keys)) = method.operands(&values) else {
             return unsupported("invalid fold arity");
         };
-        let (seed, input, keys) = (&base.value, &input.value, keys.map(|k| &k.value));
-        let c = self.callable(op, env)?;
-        let (body, outer, literal) = self.method_operand(c);
-        if literal {
-            return self.fail(
-                FaultCause::EvalError,
-                "Expected an operator as the first fold argument".into(),
-                id,
-            );
-        }
+        let (seed, input, keys) = (&base.value, &input.value, keys.map(|(_, k)| &k.value));
+        let Operator { body, outer, .. } = op.operator()?.clone();
         let shape = sorts::of(input);
-        let varies = shape == Sort::Dynamic && matches!(input, CoreVal::Dynamic(..));
-        if varies && method != FoldMethod::Set {
-            // the methods refuse a value of another kind than they walk before any step
-            let sequence = matches!(
-                method,
-                FoldMethod::Left
-                    | FoldMethod::Right
-                    | FoldMethod::LeftDomain
-                    | FoldMethod::RightDomain
-            );
-            let op = match sequence {
-                true => ArenaOp::Len,
-                false => ArenaOp::ModuleDomain,
-            };
-            self.on_arena(op, [input.clone()], id)?;
-        } else if matches!(
-            method,
-            FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
-        ) && !is_sequence(&shape)
-        {
-            return self.fail(
-                FaultCause::ModuleError,
-                "Expected a sequence as the fold argument".into(),
-                id,
-            );
-        }
-        if method != FoldMethod::Set && !varies && !shape.is_function() {
-            let name = if method == FoldMethod::Bag {
-                "FoldBag"
-            } else if method == FoldMethod::OnSet {
-                "FoldFunctionOnSet"
-            } else {
-                "FoldFunction"
-            };
-            return self.fail(
-                FaultCause::ModuleError,
-                format!("Invalid third argument of {name}"),
-                id,
-            );
-        }
         let domain = match (method, keys) {
-            (FoldMethod::Set, _) => self.enumerable(input.clone(), id)?,
-            (_, Some(keys)) => {
-                let sort = sorts::of(keys);
-                if sort == Sort::Dynamic && matches!(keys, CoreVal::Dynamic(..)) {
-                    self.cardinality(keys.clone(), id)?;
-                } else if !matches!(sort, Sort::Set(_)) {
-                    return self.fail(
-                        FaultCause::ModuleError,
-                        "Expected a set as the fourth argument of FoldFunctionOnSet".into(),
-                        id,
-                    );
-                }
-                keys.clone()
-            }
+            (FoldMethod::Set, _) => input.clone(),
+            (_, Some(keys)) => keys.clone(),
             (_, None) => self.domain(input.clone(), id)?,
         };
         if self.most(&domain) == Some(0) {
             return Ok(base.clone());
         }
-        if let (FoldMethod::Bag, [_, bag]) = (method, rest)
+        if method == FoldMethod::Bag
             && !over_interval(
                 self.input,
                 self.form_scope(st),
                 self.active_frozen(),
-                bag,
+                source,
                 env,
             )
             && !self.free_of_order(body, seed, input, &domain)
@@ -171,13 +112,8 @@ impl<'a> Spec<'a> {
             enumerated: method != FoldMethod::Bag
                 && self.form_scope(st).enumerated(self.input, source, env),
         };
-        // Init has no run-time locals. Static keys also let numbered effects and
-        // heterogeneous record fields use their ordinary straight-line paths
         if let CoreVal::Static(d) = &domain
-            && (matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
-                || matches!(&shape, Sort::Record(_) if sorts::has_dynamic(&sorts::apply(&shape)))
-                || matches!(&shape, Sort::Tuple(parts) if parts.windows(2).any(|p| p[0] != p[1]))
-                || self.facts.effects.at(body.id()).any())
+            && self.apart(Some(&shape), Some(body))
         {
             let mut keys = self.set_members(d, id)?.to_vec();
             if method.reverse() {

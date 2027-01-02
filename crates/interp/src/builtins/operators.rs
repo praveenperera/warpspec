@@ -1,172 +1,36 @@
-//! Operators passed as arguments to the operators TLC computes in Java, and the Java
-//! signatures that say where and how each is checked
+//! The arguments of the operators TLC computes in Java, operators among them, evaluated and
+//! checked as the table of Java calls states ([`JavaCall`])
 
 use warpspec_sema::evaluation::{JavaOperator, OperatorSource, undefined_operator};
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative};
-use warpspec_sema::overrides::BagCheck;
+use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::overrides::call::{JavaCall, Wants};
+use warpspec_tlc_value::java_call;
 
-use super::arg_error;
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Env, Machine, lookup, undefined_java_operand};
+use crate::eval::{Binding, Closure, Ctx, Env, Machine, lookup, undefined_java_operand};
 use crate::value::Value;
 
-/// How a Java method takes an operator. CommunityModules casts `OpValue` parameters before
-/// entering Java. The standard modules take `Value` and check it themselves, after the empty
-/// return in SelectSeq
-enum Entry {
-    Cast,
-    Bag,
-    Sequence,
-    Nonempty,
+/// One argument of a Java method as TLC passes it
+pub(crate) enum Operand<'p> {
+    Value(Value),
+    Operator(Closure<'p>),
 }
 
-enum JavaParam {
-    Value,
-    Enumerable,
-    Tuple,
-    Operator(Entry),
-}
-
-impl JavaParam {
-    /// The Java type of the parameter
-    fn class(&self) -> &'static str {
+impl<'p> Operand<'p> {
+    /// The value of a parameter that takes no operator
+    pub(crate) fn value(&self) -> &Value {
         match self {
-            JavaParam::Value
-            | JavaParam::Operator(Entry::Bag | Entry::Sequence | Entry::Nonempty) => {
-                "tlc2.value.impl.Value"
-            }
-            JavaParam::Operator(Entry::Cast) => "tlc2.value.impl.OpValue",
-            JavaParam::Enumerable => "tlc2.value.impl.Enumerable",
-            JavaParam::Tuple => "tlc2.value.impl.TupleValue",
-        }
-    }
-}
-
-/// A Java method that takes an operator, as its module of overrides declares it
-pub(super) struct JavaSignature {
-    class: &'static str,
-    method: &'static str,
-    /// The TLA+ operator it computes, which its own errors name
-    pub(super) operator: &'static str,
-    params: &'static [JavaParam],
-}
-
-impl JavaSignature {
-    /// The signature of the method TLC binds to `bi`, one of the operators this module lists
-    pub(super) fn of(bi: BuiltinId) -> Self {
-        use JavaParam::{Enumerable, Operator, Tuple, Value as V};
-        const OP: JavaParam = Operator(Entry::Cast);
-        type Row = (
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static [JavaParam],
-        );
-        let (class, method, operator, params): Row = match bi {
-            BuiltinId::SelectSeq => (
-                "Sequences",
-                "SelectSeq",
-                "SelectSeq",
-                &[V, Operator(Entry::Nonempty)],
-            ),
-            BuiltinId::SortSeq => ("TLC", "SortSeq", "SortSeq", &[V, Operator(Entry::Sequence)]),
-            BuiltinId::BagMethod(BagCheck::Image) => {
-                ("Bags", "BagOfAll", "BagOfAll", &[Operator(Entry::Bag), V])
-            }
-            BuiltinId::FoldSet => ("FiniteSetsExt", "foldSet", "FoldSet", &[OP, V, Enumerable]),
-            BuiltinId::Quantify => ("FiniteSetsExt", "quantify", "Quantify", &[V, OP]),
-            BuiltinId::FoldFunction => ("Functions", "foldFunction", "FoldFunction", &[OP, V, V]),
-            BuiltinId::FoldFunctionOnSet => (
-                "Functions",
-                "foldFunctionOnSet",
-                "FoldFunctionOnSet",
-                &[OP, V, V, V],
-            ),
-            BuiltinId::FoldSeq => ("SequencesExt", "foldSeq", "FoldSeq", &[OP, V, V]),
-            BuiltinId::FoldLeft => ("SequencesExt", "foldLeft", "FoldLeft", &[OP, V, V]),
-            BuiltinId::FoldRight => ("SequencesExt", "foldRight", "FoldRight", &[OP, V, V]),
-            BuiltinId::FoldLeftDomain => (
-                "SequencesExt",
-                "foldLeftDomain",
-                "FoldLeftDomain",
-                &[OP, V, V],
-            ),
-            BuiltinId::FoldRightDomain => (
-                "SequencesExt",
-                "foldRightDomain",
-                "FoldRightDomain",
-                &[OP, V, V],
-            ),
-            BuiltinId::SelectInSeq => ("SequencesExt", "selectInSeq", "SelectInSeq", &[V, OP]),
-            BuiltinId::SelectInSubSeq => (
-                "SequencesExt",
-                "SelectInSubSeq",
-                "SelectInSubSeq",
-                &[V, V, V, OP],
-            ),
-            BuiltinId::SelectLastInSeq => (
-                "SequencesExt",
-                "selectLastInSeq",
-                "SelectLastInSeq",
-                &[V, OP],
-            ),
-            BuiltinId::SelectLastInSubSeq => (
-                "SequencesExt",
-                "SelectLastInSubSeq",
-                "SelectLastInSubSeq",
-                &[V, V, V, OP],
-            ),
-            BuiltinId::RemoveFirstMatch => (
-                "SequencesExt",
-                "removeFirstMatch",
-                "RemoveFirstMatch",
-                &[V, OP],
-            ),
-            BuiltinId::FoldBag => ("BagsExt", "foldBag", "FoldBag", &[OP, V, V]),
-            BuiltinId::DotDiGraph => ("GraphViz", "dotDiGraph", "DotDiGraph", &[V, OP, OP]),
-            BuiltinId::Java(JavaNative::CausalOrder) => (
-                "VectorClocks",
-                "causalOrder",
-                "CausalOrder",
-                &[Tuple, OP, OP, OP],
-            ),
-            _ => unreachable!("not a higher-order Java method: {bi:?}"),
-        };
-        JavaSignature {
-            class,
-            method,
-            operator,
-            params,
+            Self::Value(v) => v,
+            Self::Operator(_) => unreachable!("the table states a value here"),
         }
     }
 
-    /// Whether parameter `i` takes an operator
-    pub(super) fn takes_operator(&self, i: usize) -> bool {
-        matches!(self.params[i], JavaParam::Operator(_))
-    }
-
-    pub(super) fn arity(&self) -> usize {
-        self.params.len()
-    }
-
-    /// The error of a method that threw `message`, naming the method as TLC prints it
-    pub(super) fn exception(&self, message: &str) -> Fault {
-        let params: Vec<_> = self.params.iter().map(JavaParam::class).collect();
-        // only DotDiGraph's method declares what it throws
-        let throws = if self.class == "GraphViz" {
-            " throws java.lang.Exception"
-        } else {
-            ""
-        };
-        Fault::eval(format!(
-            "Attempted to apply the operator overridden by the Java method\n\
-             public static {} tlc2.overrides.{}.{}({}){throws},\n\
-             but it produced the following error:\n{message}",
-            JavaParam::Value.class(),
-            self.class,
-            self.method,
-            params.join(",")
-        ))
+    /// The operator of a parameter that takes one
+    pub(crate) fn operator(&self) -> &Closure<'p> {
+        match self {
+            Self::Operator(op) => op,
+            Self::Value(_) => unreachable!("the table states an operator here"),
+        }
     }
 }
 
@@ -217,50 +81,89 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Check operator arguments after argument evaluation and before iteration
-    pub(crate) fn check_java_operators<const N: usize>(
+    /// The operands of the Java method `call`, evaluated in order and then checked as it does
+    pub(crate) fn java_operands(
         &self,
-        bi: BuiltinId,
-        ops: [&Closure<'p>; N],
-        sequence_len: Option<usize>,
-    ) -> R<()> {
-        let mut ops = ops.into_iter();
-        let signature = JavaSignature::of(bi);
-        for param in signature.params {
-            let JavaParam::Operator(check) = param else {
-                continue;
-            };
-            let op = ops.next().expect("operator argument for Java parameter");
-            if matches!(check, Entry::Nonempty) && sequence_len.expect("sequence argument") == 0 {
-                continue;
+        call: &JavaCall,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Operand<'p>>> {
+        let operands = self.java_arguments(call, args, env, cx)?;
+        self.check_operands(call, &operands)?;
+        Ok(operands)
+    }
+
+    /// The arguments of `call` in the order TLC evaluates them, not checked yet
+    pub(crate) fn java_arguments(
+        &self,
+        call: &JavaCall,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Operand<'p>>> {
+        assert_eq!(args.len(), call.params.len());
+        (args.iter().zip(call.params))
+            .map(|(a, param)| {
+                if param.takes_operator() {
+                    self.closure_of(a, env).map(Operand::Operator)
+                } else {
+                    self.eval(a, env, cx).map(Operand::Value)
+                }
+            })
+            .collect()
+    }
+
+    /// Makes the checks of `call`, before it computes anything of `operands`
+    pub(crate) fn check_operands(&self, call: &JavaCall, operands: &[Operand<'p>]) -> R<()> {
+        let budget = self.budget();
+        for check in call.checks() {
+            match &operands[check.operand] {
+                Operand::Value(v) if check.wants == Wants::Sequence => {
+                    self.sequence_argument(v, call.operator(), || {
+                        java_call::rejected(call, check.fails, v, budget)
+                    })?;
+                }
+                Operand::Value(v) => java_call::checked(call, check, v, budget)?,
+                Operand::Operator(op) => {
+                    let skipped = check.wants == Wants::OperatorUnlessEmpty
+                        && self
+                            .to_tuple(operands[0].value())?
+                            .is_some_and(|xs| xs.is_empty());
+                    if !skipped && let Some(literal) = self.operator_literal(op) {
+                        return Err(java_call::rejected(call, check.fails, &literal, budget));
+                    }
+                }
             }
-            let Some(value) = self.operator_literal(op) else {
-                continue;
-            };
-            return Err(match check {
-                Entry::Cast => {
-                    let class = match value {
-                        Value::Int(_) => "IntValue",
-                        Value::Str(_) => "StringValue",
-                        _ => unreachable!("startup literals are numerals or strings"),
-                    };
-                    signature.exception(&format!(
-                        "Cannot cast tlc2.value.impl.{class} to tlc2.value.impl.OpValue"
-                    ))
-                }
-                Entry::Sequence | Entry::Nonempty => {
-                    arg_error("second", signature.operator, "operator", &value)
-                }
-                Entry::Bag => Value::module_fault(
-                    &value,
-                    format!(
-                        "The first argument of {} should be an operator, but instead it is:\n{value}",
-                        signature.operator
-                    ),
-                ),
-            });
         }
-        assert!(ops.next().is_none());
         Ok(())
+    }
+
+    /// `test(x)` as the Java method `call` asks it, whose error for a value that is no
+    /// Boolean prints the operator
+    pub(crate) fn java_test(
+        &self,
+        call: &JavaCall,
+        test: &Closure<'p>,
+        vals: Vec<Value>,
+        cx: &Ctx,
+    ) -> R<bool> {
+        match self.apply_closure(test, vals, cx)? {
+            Value::Bool(holds) => Ok(holds),
+            _ => {
+                let name = match test {
+                    Closure::Global(id) => &self.prog.hir.ops[*id].name,
+                    Closure::Let(d, _) => &d.name,
+                    Closure::Lambda(..) | Closure::Undefined => "LAMBDA",
+                };
+                let printed = format!("<Operator {name}>");
+                Err(java_call::failed(
+                    call,
+                    call.no_boolean(),
+                    "OpLambdaValue",
+                    &printed,
+                ))
+            }
+        }
     }
 }

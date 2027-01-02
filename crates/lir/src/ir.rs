@@ -587,13 +587,15 @@ pub enum ArenaFn {
     FunOfVec,
     /// `is_a_bag(x: u32) -> (bool, bool)`
     IsABag,
+    /// `method(m: u32, x: u32) -> (u32, bool)`: the value method numbered `m` of `x`
+    Method,
 }
 
 impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 44] = [
+    pub const ALL: [ArenaFn; 45] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -638,6 +640,7 @@ impl ArenaFn {
         ArenaFn::RecOfVec,
         ArenaFn::FunOfVec,
         ArenaFn::IsABag,
+        ArenaFn::Method,
     ];
 
     /// Its name after `gm::`: the generated model's own for the operations it calls by name,
@@ -688,6 +691,7 @@ impl ArenaFn {
             ArenaFn::RecOfVec => "rec_of_vec",
             ArenaFn::FunOfVec => "fun_of_vec",
             ArenaFn::IsABag => "is_a_bag",
+            ArenaFn::Method => "method",
         }
     }
 
@@ -717,7 +721,8 @@ impl ArenaFn {
             | ArenaFn::Apply
             | ArenaFn::Field
             | ArenaFn::FuncMerge
-            | ArenaFn::Single => (vec![h.clone(), h.clone()], ok(h)),
+            | ArenaFn::Single
+            | ArenaFn::Method => (vec![h.clone(), h.clone()], ok(h)),
             ArenaFn::BigUnion
             | ArenaFn::Powerset
             | ArenaFn::Head

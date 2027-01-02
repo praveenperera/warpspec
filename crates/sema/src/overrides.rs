@@ -6,6 +6,8 @@
 //! responsible for rejecting modified standard copies and checking source equivalence
 //! before optimizing any TLA+ wrapper
 
+pub mod call;
+
 use std::path::PathBuf;
 use warpspec_syntax::lower::canonical_name;
 
@@ -804,6 +806,18 @@ pub enum BagCheck {
 }
 
 impl BagCheck {
+    /// The Java method, which checks its arguments before the definition is evaluated
+    pub fn method(self) -> JavaOverride {
+        match self {
+            Self::Image => JavaOverride::BagOfAll,
+            Self::Difference => JavaOverride::BagDiff,
+            Self::Subset => JavaOverride::SubBagEq,
+            Self::Union => JavaOverride::BagUnion,
+            Self::Set => JavaOverride::SetToBag,
+            Self::Function => JavaOverride::BagToSet,
+        }
+    }
+
     /// Arguments evaluated as values, excluding the mapping operator of BagOfAll
     pub fn values<T>(self, params: &[T]) -> &[T] {
         match self {

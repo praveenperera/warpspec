@@ -161,6 +161,11 @@ impl CompiledArena {
         gm::is_a_bag(self.get(), x)
     }
 
+    /// The value method numbered `method` of `x`
+    pub fn method(&self, method: u32, x: u32) -> (u32, bool) {
+        gm::method(self.get(), method, x)
+    }
+
     pub fn eq(&self, x: u32, y: u32) -> (bool, bool) {
         gm::eq(self.get(), x, y)
     }

@@ -30,7 +30,7 @@ use warpspec_value::canon::CanonValue;
 use super::entries::{Evaluated, RawEntries};
 use super::env::Env;
 use super::{Halt, R, Spec, St, admission, decline, sorts, unsupported};
-use crate::pipeline::analysis::FoldMethod;
+use crate::pipeline::analysis::{FoldMethod, java_call};
 use crate::pipeline::core_ir::{CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -269,7 +269,11 @@ impl<'a> Spec<'a> {
                 self.combine_sets(b, [x, y], env, st, id)
             }
             (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, id),
-            _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
+            _ if let Some(method) = FoldMethod::of(b)
+                && let Some(call) = java_call(b) =>
+            {
+                self.fold((method, call), args, env, st, e.id())
+            }
             (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
             _ if b.facts().replay() == Replay::ReadRegister => self

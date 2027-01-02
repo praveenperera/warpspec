@@ -2,14 +2,45 @@
 
 use std::collections::HashMap;
 
-use warpspec_tlc_value::RecordForm;
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_tlc_value::java_call::check_values;
+use warpspec_tlc_value::{Items, RecordForm, search_set, tlc_enumerable, to_set_enum};
 
 use super::Call;
 use crate::error::{Fault, R};
 use crate::eval::{Machine, concrete_function};
 use crate::value::Value;
 
+/// The nodes and edges of a graph record, both listed in TLC's order
+struct Graph {
+    nodes: Items<Value>,
+    edges: Value,
+}
+
 impl<'p> Machine<'p> {
+    /// Graphs!IsStronglyConnected: whether the first node reaches every node, and every node
+    /// reaches it
+    pub(super) fn is_strongly_connected(&self, g: &Value) -> R<Value> {
+        check_values(JavaOverride::IsStronglyConnected, &[g], self.budget())?;
+        let graph = self.graph("IsStronglyConnected", "first", g)?;
+        if graph.nodes.is_empty() {
+            return Ok(Value::TRUE);
+        }
+        let forward = self.adjacency(&graph, false)?;
+        let mut back = vec![Vec::new(); forward.len()];
+        for (from, ends) in forward.iter().enumerate() {
+            for &to in ends {
+                back[to].push(from);
+            }
+        }
+        for adj in [forward, back] {
+            if self.reached(0, &adj)?.contains(&false) {
+                return Ok(Value::FALSE);
+            }
+        }
+        Ok(Value::TRUE)
+    }
+
     /// Shared reachability for the Graphs and UndirectedGraphs overrides.
     pub(super) fn are_connected_in(
         &self,
@@ -18,8 +49,25 @@ impl<'p> Machine<'p> {
         g: &Value,
         undirected: bool,
     ) -> R<Value> {
-        use warpspec_tlc_value::{search_set, tlc_enumerable, to_set_enum};
+        let budget = self.budget();
+        let graph = self.graph("AreConnectedIn", "third", g)?;
+        let Some(start) = self.find_node(&graph, m)? else {
+            return Ok(Value::FALSE);
+        };
+        let Some(goal) = self.find_node(&graph, n)? else {
+            return Ok(Value::FALSE);
+        };
+        if crate::value::eq(m, n, budget)? {
+            return Ok(Value::TRUE);
+        }
+        // TLC builds all adjacency lists before searching, so even a disconnected
+        // edge can raise an error when it compares its endpoints with the nodes.
+        let adj = self.adjacency(&graph, undirected)?;
+        Ok(Value::Bool(self.reached(start, &adj)?[goal]))
+    }
 
+    /// The graph record `g`, the argument of `op` at `place`, with both fields converted
+    fn graph(&self, op: &str, place: &str, g: &Value) -> R<Graph> {
         let budget = self.budget();
         let graph = concrete_function(g, budget)?;
         let g = graph.as_ref();
@@ -36,14 +84,12 @@ impl<'p> Machine<'p> {
                     .map(|(_, v)| v),
                 _ => {
                     return Err(Fault::module(format!(
-                        "AreConnectedIn: third argument {g} is not a graph record"
+                        "{op}: {place} argument {g} is not a graph record"
                     )));
                 }
             };
             let value = value.filter(|v| tlc_enumerable(v)).ok_or_else(|| {
-                Fault::module(format!(
-                    "AreConnectedIn: graph record requires a set field '{name}'"
-                ))
+                Fault::module(format!("{op}: graph record requires a set field '{name}'"))
             })?;
             // toGraph converts both fields before checking reachability. A conversion
             // that encounters an evaluation error keeps its original error class.
@@ -51,21 +97,22 @@ impl<'p> Machine<'p> {
         };
         let nodes = field("node")?;
         let edges = field("edge")?;
-        let nodes = nodes.members(budget)?;
-        let find_node = |target: &Value| search_set(target, &nodes, budget).map(Result::ok);
-        let Some(start) = find_node(m)? else {
-            return Ok(Value::FALSE);
-        };
-        let Some(goal) = find_node(n)? else {
-            return Ok(Value::FALSE);
-        };
-        if crate::value::eq(m, n, budget)? {
-            return Ok(Value::TRUE);
-        }
-        // TLC builds all adjacency lists before searching, so even a disconnected
-        // edge can raise an error when it compares its endpoints with the nodes.
-        let edges = edges.members(budget)?;
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        Ok(Graph {
+            nodes: nodes.members(budget)?,
+            edges,
+        })
+    }
+
+    fn find_node(&self, graph: &Graph, x: &Value) -> R<Option<usize>> {
+        search_set(x, &graph.nodes, self.budget()).map(Result::ok)
+    }
+
+    /// The nodes each node has an edge to, either way where the graph is `undirected`. The
+    /// Java skips an edge of another form, and one that leaves the graph
+    fn adjacency(&self, graph: &Graph, undirected: bool) -> R<Vec<Vec<usize>>> {
+        let budget = self.budget();
+        let edges = graph.edges.members(budget)?;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
         for edge in edges.iter() {
             budget.tick()?;
             let endpoints = if undirected {
@@ -88,10 +135,10 @@ impl<'p> Machine<'p> {
                 [node] if undirected => (node, node),
                 _ => continue,
             };
-            let Some(u) = find_node(from)? else {
+            let Some(u) = self.find_node(graph, from)? else {
                 continue;
             };
-            let Some(v) = find_node(to)? else {
+            let Some(v) = self.find_node(graph, to)? else {
                 continue;
             };
             adj[u].push(v);
@@ -99,23 +146,23 @@ impl<'p> Machine<'p> {
                 adj[v].push(u);
             }
         }
-        let mut visited = vec![false; nodes.len()];
-        let mut queue = std::collections::VecDeque::new();
+        Ok(adj)
+    }
+
+    /// Which nodes `start` reaches, itself among them
+    fn reached(&self, start: usize, adj: &[Vec<usize>]) -> R<Vec<bool>> {
+        let mut visited = vec![false; adj.len()];
+        let mut next = vec![start];
         visited[start] = true;
-        queue.push_back(start);
-        while let Some(u) = queue.pop_front() {
-            budget.tick()?;
+        while let Some(u) = next.pop() {
+            self.budget().tick()?;
             for &v in &adj[u] {
-                if v == goal {
-                    return Ok(Value::TRUE);
-                }
-                if !visited[v] {
-                    visited[v] = true;
-                    queue.push_back(v);
+                if !std::mem::replace(&mut visited[v], true) {
+                    next.push(v);
                 }
             }
         }
-        Ok(Value::FALSE)
+        Ok(visited)
     }
 }
 
@@ -132,6 +179,7 @@ impl Call<'_> {
             )))
         };
         let budget = self.budget;
+        check_values(JavaOverride::ConnectedComponents, &[g], budget)?;
         let i = self.interner;
         let graph = concrete_function(g, budget)?;
         let Value::Rec(fs, _) = graph.as_ref() else {
@@ -142,7 +190,7 @@ impl Call<'_> {
             fs.iter().find(|(k, _)| *k == a).map(|(_, v)| v)
         };
         let (Some(nodes), Some(edges)) = (field("node"), field("edge")) else {
-            return decline("a record without node and edge fields");
+            unreachable!("a checked graph record")
         };
         let listed = |v: &Value| match v {
             Value::Set(_) | Value::Lazy(_) => v.members(budget).ok(),

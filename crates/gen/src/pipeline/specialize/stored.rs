@@ -399,6 +399,16 @@ impl Spec<'_> {
         }
     }
 
+    /// `v`, whose every value `shape` holds too
+    pub(super) fn held_as(&mut self, v: CoreVal, shape: ProvenShape) -> CoreVal {
+        let own = self.shape(&v);
+        if let CoreVal::Dynamic(t, _) = v {
+            let shape = self.shapes.meet(own, shape);
+            self.holds(t, shape);
+        }
+        v
+    }
+
     /// Binds the node `expr` of `sort` with the shape its operands give it, or folds a pure
     /// non-failing node to the single value its shape has
     pub(super) fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
@@ -662,6 +672,7 @@ impl Spec<'_> {
             | ArenaOp::IsABag => {
                 return self.shapes.booleans();
             }
+            ArenaOp::Method(method) => return self.shapes.method(method, xs[0]),
             ArenaOp::First => return self.shapes.elem(xs[0]),
             ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
             ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),

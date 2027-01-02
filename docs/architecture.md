@@ -62,6 +62,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** `crates/host/src/trace.rs`, `crates/gpu/src/trace.rs`, and the Metal, CUDA and PTX trace kernels.
 - **Tests:** the fixtures in `crates/ptx/fixtures/`, `crates/cranelift/tests/traced.rs`, `tests/device_result.rs` and `tests/soundness_audit/first_failure.rs`.
 
+### Library operators computed in Java
+
+- **Must hold:** the operands of an operator TLC computes in Java are evaluated in order, then checked in the order and with the errors of its method, by every engine.
+- **Owners:** the table of `JavaCall` rows in `crates/sema/src/overrides/call.rs`, taken from TLC's standard modules and CommunityModules. `ValueMethod` in `crates/value/src/canon/method.rs` computes the methods that walk a whole value.
+- **On failure:** the operand that fails first raises TLC's error, with exit 255 where the method raises it and 75 where Java does. A result that depends on an order TLC does not settle stops the run.
+- **Affects:** `crates/interp/src/builtins/operators.rs` and `crates/tlc-value/src/java_call.rs` for the interpreter, and `crates/gen/src/pipeline/specialize/builtin/java.rs` for compiled code.
+- **Tests:** `tests/java_operators.rs` and the unit tests beside the table.
+
 ### Startup checks
 
 - **Must hold:** startup resolves each INVARIANT and PROPERTY once, and every engine names a check by its place among the active checks.

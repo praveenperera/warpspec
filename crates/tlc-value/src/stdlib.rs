@@ -1,14 +1,15 @@
 //! Pure standard operators with caller-supplied TLA+ operator arguments
 use crate::diagnostic::{Method, Position, argument};
+use crate::java_call::{check_values, rejected};
 use crate::vect::ValueVec;
 use crate::{Budget, Dom, Lazy, Value, eq, fun_sorted, member};
+use warpspec_sema::overrides::JavaOverride as Id;
+use warpspec_sema::overrides::call::Fails;
 use warpspec_value::{Fault, R};
 
 /// All permutations of a finite set as sequences
 pub fn set_to_seqs(set: &Value, b: Budget<'_>) -> R<Value> {
-    if !crate::tlc_enumerable(set) {
-        return Err(crate::module_argument("SetToSeqs", "a finite set", set, b));
-    }
+    check_values(Id::SetToSeqs, &[set], b)?;
     permutations(set, true, b)
 }
 
@@ -272,30 +273,14 @@ pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
 
 /// SetToSeq lists a set in TLC order
 pub fn set_to_seq(set: &Value, b: Budget<'_>) -> R<Value> {
-    if !crate::tlc_enumerable(set) {
-        return Err(Method::SetToSeq.null(r#"Cannot invoke "tlc2.value.impl.Value.normalize()" because the return value of "tlc2.value.impl.Value.toSetEnum()" is null"#));
-    }
+    check_values(Id::SetToSeq, &[set], b)?;
     set.members(b).map(Value::tuple)
 }
 
-fn remove_matching(
-    seq: &Value,
-    b: Budget<'_>,
-    op: &'static str,
-    mut predicate: impl FnMut(&Value) -> R<bool>,
-) -> R<Value> {
-    let xs = seq
-        .tuple_items(b)?
-        .ok_or_else(|| argument(Position::First, op, "sequence", seq, b))?;
-    for (i, x) in xs.iter().enumerate() {
-        b.tick()?;
-        if predicate(x)? {
-            let mut out = b.vec_of(&xs)?;
-            out.remove(i);
-            return Ok(Value::tuple(b.items(out)?));
-        }
-    }
-    Ok(Value::tuple(xs))
+/// The elements of the first operand, which the checks of `id` want as a sequence
+fn checked_sequence(id: Id, vals: &[&Value], b: Budget<'_>) -> R<crate::Items<Value>> {
+    check_values(id, vals, b)?;
+    Ok(vals[0].tuple_items(b)?.expect("a checked sequence"))
 }
 
 /// LongestCommonPrefix of a nonempty set of tuples or strings
@@ -303,20 +288,9 @@ fn remove_matching(
 /// Refuses a string prefix if Java indexes past the end of a shorter operand
 /// or the result would contain half of a UTF-16 surrogate pair
 pub fn longest_common_prefix(s: &Value, interner: &crate::Interner, b: Budget<'_>) -> R<Value> {
-    let invalid = |kind| {
-        Method::LongestCommonPrefix.wrap(argument(
-            Position::Only,
-            "LongestCommonPrefix",
-            kind,
-            s,
-            b,
-        ))
-    };
-    if !crate::tlc_enumerable(s) {
-        return Err(invalid("non-empty set"));
-    }
+    let call = check_values(Id::LongestCommonPrefix, &[s], b)?;
     let xs = s.members(b)?;
-    let (first, rest) = xs.split_first().ok_or_else(|| invalid("non-empty set"))?;
+    let (first, rest) = xs.split_first().expect("a checked nonempty set");
     if let Value::Str(text) = first {
         // Java compares UTF-16 code units against the first interned string
         let mut prefix = b.collect(text.as_str().encode_utf16())?;
@@ -343,7 +317,14 @@ pub fn longest_common_prefix(s: &Value, interner: &crate::Interner, b: Budget<'_
             .map_err(|_| Fault::unsupported("prefix ends within a surrogate pair"))?;
         return Ok(Value::Str(interner.atom(&text)));
     }
-    let sequence = |v: &Value| v.tuple_items(b)?.ok_or_else(|| invalid("sequence"));
+    let sequence = |v: &Value| {
+        let fails = Fails::Argument {
+            place: None,
+            operator: "LongestCommonPrefix",
+            expected: "a sequence",
+        };
+        (v.tuple_items(b)?).ok_or_else(|| rejected(call, fails, s, b))
+    };
     let first = sequence(first)?;
     let mut n = first.len();
     for v in rest {
@@ -497,11 +478,7 @@ pub fn clock_key<'a>(host: &'a Value, budget: Budget<'_>) -> R<warpspec_modules:
 
 /// Contains compares the sequence elements from left to right
 pub fn contains_in_seq(seq: &Value, x: &Value, b: Budget<'_>) -> R<bool> {
-    for v in seq
-        .tuple_items(b)?
-        .ok_or_else(|| argument(Position::Only, "Contains", "sequence", seq, b))?
-        .iter()
-    {
+    for v in checked_sequence(Id::Contains, &[seq, x], b)?.iter() {
         b.tick()?;
         if eq(v, x, b)? {
             return Ok(true);
@@ -512,7 +489,16 @@ pub fn contains_in_seq(seq: &Value, x: &Value, b: Budget<'_>) -> R<bool> {
 
 /// RemoveFirst drops only the first equal element
 pub fn remove_first(seq: &Value, x: &Value, b: Budget<'_>) -> R<Value> {
-    remove_matching(seq, b, "RemoveFirst", |v| eq(v, x, b))
+    let xs = checked_sequence(Id::RemoveFirst, &[seq, x], b)?;
+    for (i, v) in xs.iter().enumerate() {
+        b.tick()?;
+        if eq(v, x, b)? {
+            let mut out = b.vec_of(&xs)?;
+            out.remove(i);
+            return Ok(Value::tuple(b.items(out)?));
+        }
+    }
+    Ok(Value::tuple(xs))
 }
 
 /// IsPrefix compares only the required prefix, after checking the lengths
@@ -544,9 +530,7 @@ pub fn is_prefix(prefix: &Value, seq: &Value, b: Budget<'_>) -> R<bool> {
 
 /// Suffixes includes the empty tuple
 pub fn suffixes(seq: &Value, b: Budget<'_>) -> R<Value> {
-    let xs = seq
-        .tuple_items(b)?
-        .ok_or_else(|| argument(Position::Only, "Suffixes", "sequence", seq, b))?;
+    let xs = checked_sequence(Id::Suffixes, &[seq], b)?;
     let mut out = Vec::new();
     for i in (0..=xs.len()).rev() {
         b.tick()?;
@@ -557,9 +541,7 @@ pub fn suffixes(seq: &Value, b: Budget<'_>) -> R<Value> {
 
 /// AllSubSeqs preserves element order while removing arbitrary positions
 pub fn all_sub_seqs(seq: &Value, b: Budget<'_>) -> R<Value> {
-    let xs = seq
-        .tuple_items(b)?
-        .ok_or_else(|| argument(Position::Only, "AllSubSeqs", "sequence", seq, b))?;
+    let xs = checked_sequence(Id::AllSubSeqs, &[seq], b)?;
     if xs.len() > warpspec_value::MAX_SUBSET_BASE {
         return Err(Fault::unsupported("too many subsequences to list"));
     }
@@ -584,10 +566,9 @@ pub use warpspec_sema::overrides::replace_string;
 
 /// AntiFunction chooses the first preimage in normalized domain order
 pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
+    check_values(Id::AntiFunction, &[f], b)?;
     f.normalize_order_in(b)?;
-    let entries = f
-        .graph(b)?
-        .ok_or_else(|| argument(Position::Only, "AntiFunction", "functions", f, b))?;
+    let entries = f.graph(b)?.expect("a checked function");
     // stable sorting keeps the first preimage in domain order for each image
     let mut inverse = b.collect(entries.into_iter().map(|(k, v)| (v, k)))?;
     sort_images(&mut inverse, |x| &x.0, b)?;
@@ -605,12 +586,7 @@ pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
 }
 
 /// Evaluate pure CommunityModules methods that take only TLA+ values
-pub fn community_method(
-    op: warpspec_sema::overrides::JavaOverride,
-    args: &[Value],
-    b: Budget<'_>,
-) -> Option<R<Value>> {
-    use warpspec_sema::overrides::JavaOverride as Id;
+pub fn community_method(op: Id, args: &[Value], b: Budget<'_>) -> Option<R<Value>> {
     Some(match (op, args) {
         (Id::AllSubSeqs, [seq]) => all_sub_seqs(seq, b),
         (Id::AntiFunction, [f]) => anti_function(f, b),

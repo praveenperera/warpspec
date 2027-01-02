@@ -30,8 +30,10 @@ use std::fmt;
 
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
+use warpspec_sema::overrides::call::JavaCall;
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
+use warpspec_value::canon::method::ValueMethod;
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use self::callgraph::CallGraph;
@@ -253,15 +255,63 @@ impl FoldMethod {
     }
 }
 
-/// The operator of the Java method that makes `check` before its definition is evaluated
-fn bag_method(check: BagCheck) -> JavaOverride {
-    match check {
-        BagCheck::Image => JavaOverride::BagOfAll,
-        BagCheck::Difference => JavaOverride::BagDiff,
-        BagCheck::Subset => JavaOverride::SubBagEq,
-        BagCheck::Union => JavaOverride::BagUnion,
-        BagCheck::Set => JavaOverride::SetToBag,
-        BagCheck::Function => JavaOverride::BagToSet,
+/// How TLC calls the Java method of `b`, for one in the table of Java calls
+pub(super) fn java_call(b: BuiltinId) -> Option<&'static JavaCall> {
+    b.java_method()?.call()
+}
+
+/// What a Java method computes of operands that passed the checks of its
+/// [`JavaCall`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JavaPlan {
+    /// The first position of a sequence, or the `last`, at which a test holds, 0 for none.
+    /// `slice` takes the positions to ask from two more operands
+    Find { last: bool, slice: bool },
+    /// Whether a sequence has a value
+    Contains,
+    /// A sequence without the first element equal to a value
+    RemoveFirst,
+    /// A sequence without the first element a test holds of
+    RemoveMatch,
+    /// How many members of a set a test holds of
+    Count,
+    /// A set's members in TLC's order
+    List,
+    /// An insertion sort that asks the order only of neighbours
+    Sort,
+    /// A bag with each key mapped, the counts of equal results added
+    BagImage,
+    /// Whether no count of a bag exceeds another bag's
+    SubBag,
+    /// What one whole value decides
+    Value(ValueMethod),
+}
+
+impl JavaPlan {
+    pub(super) fn of(b: BuiltinId) -> Option<Self> {
+        use BuiltinId as B;
+        use JavaNative as J;
+        let find = |last, slice| Self::Find { last, slice };
+        Some(match b {
+            B::SelectInSeq => find(false, false),
+            B::SelectInSubSeq => find(false, true),
+            B::SelectLastInSeq => find(true, false),
+            B::SelectLastInSubSeq => find(true, true),
+            B::Java(J::Contains) => Self::Contains,
+            B::Java(J::RemoveFirst) => Self::RemoveFirst,
+            B::RemoveFirstMatch => Self::RemoveMatch,
+            B::Quantify => Self::Count,
+            B::Java(J::SetToSeq) => Self::List,
+            B::SortSeq => Self::Sort,
+            B::BagMethod(BagCheck::Image) => Self::BagImage,
+            B::BagMethod(BagCheck::Subset) => Self::SubBag,
+            B::Java(J::SetToSeqs) => Self::Value(ValueMethod::SetToSeqs),
+            B::Java(J::LongestCommonPrefix) => Self::Value(ValueMethod::LongestCommonPrefix),
+            B::Java(J::DyadicReduce) => Self::Value(ValueMethod::DyadicReduce),
+            B::Java(J::ConnectedComponents) => Self::Value(ValueMethod::ConnectedComponents),
+            B::Java(J::IsStronglyConnected) => Self::Value(ValueMethod::StronglyConnected),
+            _ => return None,
+        })
     }
 }
 
@@ -278,20 +328,13 @@ fn unplanned(java: JavaOverride) -> String {
 pub(super) fn unplanned_builtin(b: BuiltinId) -> String {
     match b {
         BuiltinId::Java(method) => unplanned(method.id()),
-        BuiltinId::BagMethod(check) => unplanned(bag_method(check)),
+        BuiltinId::BagMethod(check) => unplanned(check.method()),
         BuiltinId::Nat
         | BuiltinId::IntSet
         | BuiltinId::Real
         | BuiltinId::Strings
         | BuiltinId::Seq => "an infinite set as a value".into(),
-        BuiltinId::SortSeq
-        | BuiltinId::Quantify
-        | BuiltinId::SelectInSeq
-        | BuiltinId::SelectInSubSeq
-        | BuiltinId::SelectLastInSeq
-        | BuiltinId::SelectLastInSubSeq
-        | BuiltinId::RemoveFirstMatch
-        | BuiltinId::DotDiGraph => "a Java method without a proven operand plan".into(),
+        BuiltinId::DotDiGraph => "a Java method without a proven operand plan".into(),
         BuiltinId::Permutations => "the module operator Permutations".into(),
         b => format!("the operator {b:?}"),
     }
@@ -338,6 +381,7 @@ pub(crate) fn application<'p>(
             if entry == Entry::Value
                 && let ExprKind::Builtin(b, slots) = &op.body.kind
                 && (FoldMethod::of(*b).is_some()
+                    || JavaPlan::of(*b).is_some()
                     || BagCall::of(*b, args).is_some()
                     || matches!(
                         b,

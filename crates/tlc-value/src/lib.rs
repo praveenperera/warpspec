@@ -35,6 +35,7 @@ pub mod draw;
 pub mod file;
 pub mod formats;
 pub mod function;
+pub mod java_call;
 pub mod list;
 pub mod memory;
 pub mod obligation;

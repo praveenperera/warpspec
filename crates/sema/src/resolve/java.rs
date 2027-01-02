@@ -126,7 +126,6 @@ pub fn java_def_body(
         _ if matches!(
             id,
             Id::SimplePath
-                | Id::IsStronglyConnected
                 | Id::UndirectedSimplePath
                 | Id::UndirectedAreConnectedIn
                 | Id::Host

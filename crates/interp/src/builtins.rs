@@ -39,6 +39,7 @@ use crate::eval::{Ctx, Deferral, Effects, Env, Machine};
 use crate::java::Taken;
 use crate::value::{Dom, Items, Lazy, Value};
 
+pub(crate) use operators::Operand;
 pub(crate) use sets::{Keeps, subset_of};
 
 /// The error `fault` is where a standard module's Java raises it: a module `EvalException`

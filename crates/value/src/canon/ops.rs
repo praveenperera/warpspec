@@ -73,7 +73,7 @@ pub fn set_members<'s, S: Read + ?Sized>(
     set_members_as(s, v, op, OpErrorClass::Core)
 }
 
-fn seq_elems_as<'s, S: Read + ?Sized>(
+pub(super) fn seq_elems_as<'s, S: Read + ?Sized>(
     s: &'s S,
     v: S::Ref<'s>,
     op: &'static str,

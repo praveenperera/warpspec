@@ -1,9 +1,11 @@
 //! `Sequences` and `TLC!SortSeq`. TLC's Len, `\o`, Tail and SubSeq take a string as the
 //! sequence of its characters, in Java's UTF-16 units, and the others refuse one
 
-use warpspec_sema::hir::{BuiltinId, Expr};
+use warpspec_sema::hir::Expr;
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_sema::overrides::call::JavaCall;
 
-use super::{arg_error, in_module};
+use super::arg_error;
 use crate::error::{Fault, R};
 use crate::eval::{Closure, Ctx, Env, Machine};
 use crate::value::{Items, Value};
@@ -168,23 +170,32 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `op(vals)` as `Sequences`' Java asks it, which raises a module error for a value that
-    /// is no Boolean
-    fn sequence_test(&self, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<bool> {
-        self.apply_closure(op, vals, cx)?
-            .as_bool()
-            .map_err(in_module)
+    /// The checked sequence and operator of `id`, a method that takes the two
+    fn sequence_and_operator(
+        &self,
+        id: JavaOverride,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<(&'static JavaCall, Items<Value>, Closure<'p>)> {
+        let call = id.call().expect("a method the table states");
+        let operands = self.java_operands(call, args, env, cx)?;
+        let xs = self.to_tuple(operands[0].value())?;
+        Ok((
+            call,
+            xs.expect("a checked sequence"),
+            operands[1].operator().clone(),
+        ))
     }
 
     /// `SelectSeq(s, Test)`
     pub(super) fn select_seq(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let xs = self.sequence_of(&self.eval(&args[0], env, cx)?, "SelectSeq")?;
-        let test = self.closure_of(&args[1], env)?;
-        self.check_java_operators(BuiltinId::SelectSeq, [&test], Some(xs.len()))?;
+        let (call, xs, test) =
+            self.sequence_and_operator(JavaOverride::SelectSeq, args, env, cx)?;
         let budget = self.budget();
         let mut out = Vec::new();
         for x in xs.iter() {
-            if self.sequence_test(&test, vec![x.clone()], cx)? {
+            if self.java_test(call, &test, vec![x.clone()], cx)? {
                 // `Sequences.SelectSeq` keeps each selected element in a growing
                 // `ValueVec`, which -maxSetSize bounds
                 budget.push(&mut out, x.clone())?;
@@ -196,15 +207,16 @@ impl<'p> Machine<'p> {
 
     /// `SortSeq(s, Op)`
     pub(super) fn sort_seq(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let xs = self.sequence_of(&self.eval(&args[0], env, cx)?, "SortSeq")?;
-        let before = self.closure_of(&args[1], env)?;
-        self.check_java_operators(BuiltinId::SortSeq, [&before], Some(xs.len()))?;
+        let (call, xs, before) =
+            self.sequence_and_operator(JavaOverride::SortSeq, args, env, cx)?;
         let budget = self.budget();
         let mut v = budget.vec_of(&xs)?;
         // an insertion sort: stable, and asks the order only of neighbours
         for i in 1..v.len() {
             let mut j = i;
-            while j > 0 && self.sequence_test(&before, vec![v[j].clone(), v[j - 1].clone()], cx)? {
+            while j > 0
+                && self.java_test(call, &before, vec![v[j].clone(), v[j - 1].clone()], cx)?
+            {
                 v.swap(j, j - 1);
                 j -= 1;
             }

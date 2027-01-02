@@ -86,6 +86,10 @@ impl Ctx<'_> {
             ArenaOp::ProductArity(n) => membership(LazySet::Product(vec![LazySet::Any; n]))?,
             ArenaOp::RecordKey => membership(LazySet::Str)?,
             ArenaOp::IsABag => ArenaFn::IsABag,
+            ArenaOp::Method(method) => {
+                xs.insert(0, StagedVal::u32(method.index()));
+                ArenaFn::Method
+            }
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,

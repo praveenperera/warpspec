@@ -4,10 +4,11 @@
 use std::collections::HashSet;
 
 use super::{Claim, MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, joined, text};
-use crate::pipeline::analysis::BitCall;
+use crate::pipeline::analysis::{BitCall, JavaPlan};
 use crate::pipeline::types::BitOp;
 use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_sema::overrides::BagCheck;
+use warpspec_value::canon::method::ValueMethod;
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 /// The sets among the values of a shape, as one shape of set would hold them
@@ -22,6 +23,9 @@ impl<C: Claim> Shapes<'_, C> {
         use BuiltinId as B;
         if let Some(call) = BitCall::of(b, xs) {
             return self.bitwise(call);
+        }
+        if let Some(plan) = JavaPlan::of(b) {
+            return self.java(plan, xs);
         }
         if let Some(vs) = self.known_all(xs)
             && let Some(v) = self.computed(b, &vs)
@@ -430,7 +434,7 @@ impl<C: Claim> Shapes<'_, C> {
                 *v
             }
             // TLC gives a lone bag or count back unread where the source body would fail
-            (B::BagMethod(BagCheck::Image | BagCheck::Union), _) => Shapes::DYNAMIC,
+            (B::BagMethod(BagCheck::Union), _) => Shapes::DYNAMIC,
             (B::TlcGet, _) => match C::REGISTER {
                 Some(span) => self.int(span),
                 None => Shapes::DYNAMIC,
@@ -444,11 +448,81 @@ impl<C: Claim> Shapes<'_, C> {
                 | B::IsFiniteSet
                 | B::PrintT
                 | B::Assert
-                | B::TlcSet
-                | B::BagMethod(BagCheck::Subset),
+                | B::TlcSet,
                 _,
             ) => self.booleans(),
             _ => Shapes::DYNAMIC,
+        }
+    }
+
+    /// What the Java method of `plan` computes of operands of the shapes `xs`, which passed its
+    /// checks
+    pub(in crate::pipeline) fn java(&mut self, plan: JavaPlan, xs: &[ShapeId<C>]) -> ShapeId<C> {
+        let Some(&x) = xs.first() else {
+            return Shapes::DYNAMIC;
+        };
+        match plan {
+            JavaPlan::Contains | JavaPlan::SubBag => self.booleans(),
+            JavaPlan::Find { .. } => {
+                let (_, len) = self.run(x);
+                self.up_to(len)
+            }
+            JavaPlan::Count => {
+                let most = self.most(x);
+                self.up_to(most)
+            }
+            JavaPlan::List => {
+                let (elem, len) = (self.elem(x), self.most(x));
+                self.add(Shape::Seq { elem, len })
+            }
+            JavaPlan::Sort | JavaPlan::RemoveFirst | JavaPlan::RemoveMatch => {
+                let (elem, len) = self.run(x);
+                self.add(Shape::Seq { elem, len })
+            }
+            // a count no other key shares is copied, of any kind
+            JavaPlan::BagImage => Shapes::DYNAMIC,
+            JavaPlan::Value(method) => self.method(method, x),
+        }
+    }
+
+    /// The numbers from 0 to `most`
+    fn up_to(&mut self, most: Option<u32>) -> ShapeId<C> {
+        self.int(Span::new(0, most.map_or(i32::MAX.into(), i64::from)))
+    }
+
+    /// What `method` gives for a value of the shape `x`
+    pub(in crate::pipeline) fn method(&mut self, method: ValueMethod, x: ShapeId<C>) -> ShapeId<C> {
+        match method {
+            ValueMethod::StronglyConnected => self.booleans(),
+            ValueMethod::SetToSeqs => {
+                let (elem, len) = (self.elem(x), self.most(x));
+                let order = self.add(Shape::Seq { elem, len });
+                let card = len.and_then(|n| (1..=n).try_fold(1, u32::checked_mul));
+                self.add(Shape::Set { elem: order, card })
+            }
+            ValueMethod::LongestCommonPrefix => {
+                let seq = self.elem(x);
+                if self.may_be_str(seq) {
+                    return Shapes::DYNAMIC;
+                }
+                let (elem, len) = self.run(seq);
+                self.add(Shape::Seq { elem, len })
+            }
+            ValueMethod::ConnectedComponents => {
+                let node = self
+                    .tree
+                    .names()
+                    .get("node")
+                    .and_then(|n| self.tree.str(n).ok());
+                let Some(node) = node.map(|n| self.value(n)) else {
+                    return Shapes::DYNAMIC;
+                };
+                let nodes = self.apply(x, node);
+                let (elem, card) = (self.elem(nodes), self.most(nodes));
+                let part = self.add(Shape::Set { elem, card });
+                self.add(Shape::Set { elem: part, card })
+            }
+            ValueMethod::DyadicReduce => Shapes::DYNAMIC,
         }
     }
 

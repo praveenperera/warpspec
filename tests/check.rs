@@ -16363,8 +16363,6 @@ enum Decline {
     CheckWrite,
     /// It builds, and its runner stops at the effect it reaches
     EffectReached,
-    /// It calls an operator TLC computes in Java, with no known order for its operands
-    JavaMethod,
     /// It builds a set whose members TLC cannot all compare
     MixedSet,
 }
@@ -16379,7 +16377,6 @@ impl Decline {
                 "TLCSet in an invariant, a PROPERTY or the VIEW",
             ),
             Self::EffectReached => ("runner", "unsupported construct in compiled model"),
-            Self::JavaMethod => ("generation", "a Java method without a proven operand plan"),
             Self::MixedSet => (
                 "generation",
                 "TLC's order cannot compare every pair of its members",
@@ -16451,25 +16448,28 @@ Const == ConnectedComponents(Fixed) = {{1, 2}, {3}, {4}}
 ====
 ";
     let dir = tempfile::tempdir().expect("a temporary directory");
-    let spec = dir.path().join("Cc.tla");
-    let spec = spec.to_str().expect("a UTF-8 path");
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        connected_components_on(dir.path(), tla, backend);
+    }
+}
+
+fn connected_components_on(dir: &Path, tla: &str, backend: &str) {
     let (code, v) = check_text(
-        dir.path(),
+        dir,
         "Cc",
         tla,
         "INIT Init\nNEXT Next\nINVARIANT Split Const\nCHECK_DEADLOCK FALSE\n",
-        AUTO_COLD,
+        backend,
     );
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(counts(&v), (64, 193, 7), "{v}");
-    assert_compiled_declines(&[spec], Decline::JavaMethod, &[]);
 
     let (code, v) = check_text(
-        dir.path(),
+        dir,
         "Cc",
         tla,
         "INIT Init\nNEXT Next\nINVARIANT Apart\n",
-        AUTO_COLD,
+        backend,
     );
     assert_eq!(code, Some(12), "{v}");
     assert_eq!(v["violation"]["property"], "Apart", "{v}");
@@ -16490,7 +16490,6 @@ Const == ConnectedComponents(Fixed) = {{1, 2}, {3}, {4}}
         ],
         "{v}"
     );
-    assert_compiled_declines(&[spec], Decline::JavaMethod, &[]);
 }
 
 /// An IF between two sequences of records whose joined type needs more words than either

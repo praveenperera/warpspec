@@ -207,6 +207,7 @@ impl<'p> Machine<'p> {
                     let form = self.java_form_of(v, &args[0], env);
                     call.sequence_to_json_object(v, form)
                 }
+                (JavaNative::IsStronglyConnected, [g]) => self.is_strongly_connected(g),
                 (JavaNative::AreConnectedIn | JavaNative::UndirectedAreConnectedIn, [m, n, g]) => {
                     self.are_connected_in(m, n, g, op == JavaNative::UndirectedAreConnectedIn)
                 }

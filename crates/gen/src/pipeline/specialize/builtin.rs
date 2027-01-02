@@ -13,9 +13,11 @@ mod arithmetic;
 mod effects;
 mod fold;
 mod injective;
+mod java;
 mod sequence;
 mod union;
 
+pub(super) use java::Operand;
 use sequence::is_sequence;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
@@ -30,7 +32,9 @@ use super::value::{Demand, all_static, comparable};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
 use crate::pipeline::admission::Decline;
-use crate::pipeline::analysis::{BagCall, BitCall, FoldMethod, SetClass, unplanned_builtin};
+use crate::pipeline::analysis::{
+    BagCall, BitCall, FoldMethod, JavaPlan, SetClass, java_call, unplanned_builtin,
+};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Effect, FoldSource, IterPlan,
     SetSource, Sort, Stmt,
@@ -65,18 +69,23 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         use BuiltinId as B;
-        if let Some(method) = FoldMethod::of(b) {
-            return self
-                .fold(method, args, env, st, e.id())
-                .map(|folded| folded.value);
-        }
-        if let (B::SelectSeq, [seq, test]) = (b, args) {
-            return self.select_sequence(seq, test, env, st, id);
-        }
-        if let (B::BagMethod(check @ (BagCheck::Set | BagCheck::Function)), [operand, body]) =
-            (b, args)
-        {
-            return self.bag_method(check, operand, body, env, st, id);
+        if let Some(call) = java_call(b) {
+            if let Some(method) = FoldMethod::of(b) {
+                return self
+                    .fold((method, call), args, env, st, e.id())
+                    .map(|folded| folded.value);
+            }
+            if b == B::SelectSeq {
+                return self.select_sequence(call, args, env, st, id);
+            }
+            if let (B::BagMethod(BagCheck::Set | BagCheck::Function), [.., body]) = (b, args) {
+                // once the operand passes the method's check, the source body gives the result
+                self.java_operands(call, args, env, st, id)?;
+                return self.value(body, env, st);
+            }
+            if let Some(plan) = JavaPlan::of(b) {
+                return self.java_method((call, plan), args, env, st, id);
+            }
         }
         if let (B::Java(JavaNative::BagCup), [a, b]) = (b, args) {
             return self.combine_bags(Combine::Sum, [a, b], env, st, id);
@@ -543,48 +552,6 @@ impl<'a> Spec<'a> {
         }
         let value = self.value(f, env, st)?;
         self.domain(value, id)
-    }
-
-    /// `SetToBag(S)` and `BagToSet(B)`: TLC converts the operand in Java, failing on a value
-    /// of another kind, and the source body gives the result
-    fn bag_method(
-        &mut self,
-        check: BagCheck,
-        operand: &'a Expr,
-        body: &'a Expr,
-        env: &Env<'a>,
-        st: &St,
-        id: Option<ExprId>,
-    ) -> R<CoreVal> {
-        let given = self.value(operand, env, st)?;
-        let sort = sorts::of(&given);
-        let (converts, what) = match check {
-            BagCheck::Set => (matches!(sort, Sort::Set(_)), "a finite set"),
-            BagCheck::Function => (sort.is_function(), "a function with a finite domain"),
-            BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
-                return unsupported("a Bags operator without a proven operand plan");
-            }
-        };
-        if sort == Sort::Dynamic && matches!(given, CoreVal::Dynamic(..)) {
-            // counting the set or listing the keys fails on just the values TLC does not convert
-            let op = match check == BagCheck::Set {
-                true => ArenaOp::Card,
-                false => ArenaOp::ModuleDomain,
-            };
-            self.on_arena(op, [given], id)?;
-            return self.value(body, env, st);
-        }
-        if converts {
-            return self.value(body, env, st);
-        }
-        if matches!(sort, Sort::Bottom | Sort::Dynamic) {
-            return unsupported("a Bags operator on a value whose shape varies across states");
-        }
-        self.fail(
-            FaultCause::ModuleError,
-            format!("A Bags operator was applied to a value that is not {what}"),
-            id,
-        )
     }
 
     /// An operator computed only on values known at compile time

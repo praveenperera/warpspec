@@ -19,6 +19,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
+- The library operators TLC computes in Java, such as `SetToSeq`, `SortSeq`, `Contains`, `SelectInSeq`, `Quantify`, `LongestCommonPrefix`, `ConnectedComponents`, `BagOfAll` and the folds, compile again. One table gives the order and errors of their operands to every engine. `IsStronglyConnected` now works, and a test or operand of the wrong kind gives TLC's error instead of stopping.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
 - The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
 - More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.

@@ -1,10 +1,12 @@
 //! VectorClocks' `CausalOrder`, which applies its operator arguments as the Java does and
 //! orders the log under the check's fingerprint function
 
-use warpspec_sema::hir::{BuiltinId, Expr, JavaNative};
+use warpspec_sema::hir::{Expr, JavaNative};
+use warpspec_sema::overrides::JavaOverride;
 use warpspec_tlc_value::stdlib;
 
 use super::java_form::{JavaForm, unheld};
+use crate::builtins::Operand;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Env, Machine};
 use crate::value::Value;
@@ -19,28 +21,28 @@ impl<'p> Machine<'p> {
         use warpspec_modules::causal_order::{Line, causal_order};
         use warpspec_modules::fp64::Key;
         let decline = |why: String| Fault::unsupported(format!("VectorClocks!CausalOrder {why}"));
-        let log = self.eval(&args[0], env, cx)?;
-        let [clock, node, domain] = [&args[1], &args[2], &args[3]];
-        let (clock, node, domain) = (
-            self.closure_of(clock, env)?,
-            self.closure_of(node, env)?,
-            self.closure_of(domain, env)?,
-        );
+        let call = (JavaOverride::CausalOrder.call()).expect("a method the table states");
+        let operands = self.java_arguments(call, args, env, cx)?;
+        let [
+            Operand::Value(log),
+            Operand::Operator(clock),
+            Operand::Operator(node),
+            Operand::Operator(domain),
+        ] = operands.as_slice()
+        else {
+            unreachable!("the table states a log and three operators")
+        };
         // the Java takes the log only as a tuple
-        match self.java_form_of(&log, &args[0], env) {
+        match self.java_form_of(log, &args[0], env) {
             JavaForm::Plain => {}
             JavaForm::Function | JavaForm::Unknown => {
-                return Err(unheld(JavaNative::CausalOrder, &log));
+                return Err(unheld(JavaNative::CausalOrder, log));
             }
         }
-        let Value::Seq(xs, _) = &log else {
+        let Value::Seq(xs, _) = log else {
             return Err(decline(format!("of {log}, which is no tuple")));
         };
-        self.check_java_operators(
-            BuiltinId::Java(JavaNative::CausalOrder),
-            [&clock, &node, &domain],
-            None,
-        )?;
+        self.check_operands(call, &operands)?;
         // an operator argument's error is the Java's exception, whose text TLC wraps
         let apply = |c, v: Value| {
             self.apply_closure(c, vec![v], cx).map_err(|f| match f {
@@ -68,11 +70,11 @@ impl<'p> Machine<'p> {
         let mut clocks = Vec::with_capacity(xs.len());
         for x in xs.iter() {
             budget.tick()?;
-            let id = apply(&node, x.clone())?;
+            let id = apply(node, x.clone())?;
             stdlib::clock_key(&id, budget)?;
-            let vc = apply(&clock, x.clone())?;
+            let vc = apply(clock, x.clone())?;
             let time = time_of(&vc, &id)?;
-            let dom = apply(&domain, vc.clone())?;
+            let dom = apply(domain, vc.clone())?;
             if !dom.is_set() {
                 return Err(decline(format!("with a clock domain {dom} that is no set")));
             }

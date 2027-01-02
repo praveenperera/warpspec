@@ -2,12 +2,13 @@
 //! evaluates their arguments, then runs a Java method that walks the elements in its own order
 
 use warpspec_sema::hir::{BuiltinId, Expr};
+use warpspec_sema::overrides::JavaOverride;
+use warpspec_sema::overrides::call::JavaCall;
 
-use super::arg_error;
-use super::operators::JavaSignature;
+use super::operators::Operand;
 use crate::error::{Fault, R};
 use crate::eval::{Closure, Ctx, Env, Machine, Members, apply};
-use crate::value::{self, Budget, Lazy, Value, is_unlisted};
+use crate::value::{self, Lazy, Value};
 
 impl<'p> Machine<'p> {
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
@@ -22,46 +23,40 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let signature = JavaSignature::of(bi);
-        assert_eq!(args.len(), signature.arity());
-        let mut vals = Vec::with_capacity(args.len());
-        let mut op = None;
-        for (i, a) in args.iter().enumerate() {
-            if signature.takes_operator(i) {
-                op = Some(self.closure_of(a, env)?);
-            } else {
-                vals.push(self.eval(a, env, cx)?);
-            }
-        }
-        let op = op.expect("every Java override with an operator takes one");
-        self.check_java_operators(bi, [&op], None)?;
-        self.java_run(bi, signature.operator, &op, &vals, cx)
+        let call = (bi.java_method().and_then(JavaOverride::call))
+            .expect("a higher-order Java method the table states");
+        let operands = self.java_operands(call, args, env, cx)?;
+        let (ops, vals): (Vec<_>, Vec<_>) =
+            (operands.iter()).partition(|operand| matches!(operand, Operand::Operator(_)));
+        let [op] = ops.as_slice() else {
+            unreachable!("each method run here takes one operator")
+        };
+        let vals: Vec<&Value> = vals.into_iter().map(Operand::value).collect();
+        self.java_run((bi, call), op.operator(), &vals, cx)
             .map_err(|f| match f {
                 Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => {
-                    signature.exception(&m)
+                    Fault::eval(call.exception(&m))
                 }
                 other => other,
             })
     }
 
-    /// The body of the Java method `bi`, which its errors call `name`, on its operator and its
-    /// other arguments' values
+    /// What the Java method `call` of `bi` computes with its operator and its other arguments,
+    /// which passed its checks
     fn java_run(
         &self,
-        bi: BuiltinId,
-        name: &str,
+        (bi, call): (BuiltinId, &JavaCall),
         op: &Closure<'p>,
-        vals: &[Value],
+        vals: &[&Value],
         cx: &Ctx,
     ) -> R<Value> {
         let budget = self.budget();
-        let java_tuple = |v: &Value, which: &str| {
-            self.sequence_argument(v, name, || arg_error(which, name, "sequence", v))
-        };
+        let name = call.operator();
+        let sequence = |v: &Value| -> R<_> { Ok(self.to_tuple(v)?.expect("a checked sequence")) };
         match (bi, vals) {
             (BuiltinId::FoldSet, [base, set]) => {
-                let xs = java_enumerable(set, name, budget)?;
-                let mut acc = base.clone();
+                let xs = Members::of(set, budget)?;
+                let mut acc = (*base).clone();
                 for i in 0..xs.len() {
                     budget.tick()?;
                     let x = xs.get(i, budget)?;
@@ -70,8 +65,6 @@ impl<'p> Machine<'p> {
                 Ok(acc)
             }
             (BuiltinId::FoldFunction | BuiltinId::FoldSeq, [base, fun]) => {
-                // FoldSeq's method is FoldFunction's, whose message it raises
-                java_function(fun, "third", "FoldFunction")?;
                 // TLC folds over the domain `getDomain` gives, normalized for a function it
                 // built and the set as written for one it holds unbuilt, which the interpreter
                 // does not keep
@@ -81,19 +74,15 @@ impl<'p> Machine<'p> {
                     )));
                 }
                 let dom = Members::of(&fun.domain(budget)?, budget)?;
-                self.fold_function(op, base.clone(), fun, &dom, cx)
+                self.fold_function(op, (*base).clone(), fun, &dom, cx)
             }
             (BuiltinId::FoldFunctionOnSet, [base, fun, set]) => {
-                java_function(fun, "third", name)?;
-                if !set.is_set() {
-                    return Err(arg_error("fourth", name, "set", set));
-                }
-                let xs = java_enumerable(set, name, budget)?;
-                self.fold_function(op, base.clone(), fun, &xs, cx)
+                let xs = Members::of(set, budget)?;
+                self.fold_function(op, (*base).clone(), fun, &xs, cx)
             }
             (BuiltinId::FoldLeft | BuiltinId::FoldLeftDomain, [base, seq]) => {
-                let xs = java_tuple(seq, "third")?;
-                let mut acc = base.clone();
+                let xs = sequence(seq)?;
+                let mut acc = (*base).clone();
                 for (i, x) in xs.iter().enumerate() {
                     budget.tick()?;
                     let x = if bi == BuiltinId::FoldLeft {
@@ -106,8 +95,8 @@ impl<'p> Machine<'p> {
                 Ok(acc)
             }
             (BuiltinId::FoldRight | BuiltinId::FoldRightDomain, [seq, base]) => {
-                let xs = java_tuple(seq, "second")?;
-                let mut acc = base.clone();
+                let xs = sequence(seq)?;
+                let mut acc = (*base).clone();
                 for (i, x) in xs.iter().enumerate().rev() {
                     budget.tick()?;
                     let x = if bi == BuiltinId::FoldRight {
@@ -120,10 +109,6 @@ impl<'p> Machine<'p> {
                 Ok(acc)
             }
             (BuiltinId::Quantify, [set]) => {
-                if !set.is_set() {
-                    return Err(arg_error("first", name, "set", set));
-                }
-                refuse_unlisted(set, name)?;
                 // Only intervals can skip toSetEnum's ordering and size checks.
                 let xs = if matches!(set, Value::Lazy(l) if matches!(**l, Lazy::Interval(..))) {
                     let interval = Members::of(set, budget)?;
@@ -140,7 +125,7 @@ impl<'p> Machine<'p> {
                 let mut n: u64 = 0;
                 for i in 0..xs.len() {
                     budget.tick()?;
-                    if self.java_test(op, xs.get(i, budget)?, name, cx)? {
+                    if self.java_test(call, op, vec![xs.get(i, budget)?], cx)? {
                         n += 1;
                     }
                 }
@@ -150,20 +135,17 @@ impl<'p> Machine<'p> {
                     .map(Value::Int)
             }
             (BuiltinId::SelectInSeq | BuiltinId::SelectLastInSeq, [seq]) => {
-                let xs = java_tuple(seq, "first")?;
+                let xs = sequence(seq)?;
                 let mut at = budget.collect(0..xs.len())?;
                 if bi == BuiltinId::SelectLastInSeq {
                     at.reverse();
                 }
-                self.select_first(op, &xs, at, name, cx)
+                self.select_first(call, op, &xs, at, cx)
             }
             (BuiltinId::SelectInSubSeq | BuiltinId::SelectLastInSubSeq, [seq, from, to]) => {
-                let xs = java_tuple(seq, "first")?;
-                let Value::Int(f) = *from else {
-                    return Err(arg_error("second", name, "natural", from));
-                };
-                let Value::Int(t) = *to else {
-                    return Err(arg_error("third", name, "natural", to));
+                let xs = sequence(seq)?;
+                let (&Value::Int(f), &Value::Int(t)) = (*from, *to) else {
+                    unreachable!("checked integers")
                 };
                 if f > t {
                     return Ok(Value::Int(0));
@@ -183,16 +165,16 @@ impl<'p> Machine<'p> {
                 if bi == BuiltinId::SelectLastInSubSeq {
                     at.reverse();
                 }
-                self.select_first(op, &xs, at, name, cx)
+                self.select_first(call, op, &xs, at, cx)
             }
             (BuiltinId::FoldBag, [base, bag]) => self.fold_bag(op, base, bag, cx),
             (BuiltinId::RemoveFirstMatch, [seq]) => {
-                let xs = java_tuple(seq, "first")?;
+                let xs = sequence(seq)?;
                 let mut out = budget.vec(xs.len())?;
                 let mut found = false;
                 for x in xs.iter() {
                     budget.tick()?;
-                    if !found && self.java_test(op, x.clone(), name, cx)? {
+                    if !found && self.java_test(call, op, vec![x.clone()], cx)? {
                         found = true;
                         continue;
                     }
@@ -228,30 +210,19 @@ impl<'p> Machine<'p> {
         Ok(acc)
     }
 
-    /// `test(x)` as a Java override asks it, which must be a Boolean: TLC's error for another
-    /// value prints the operator, which the interpreter does not reproduce
-    fn java_test(&self, test: &Closure<'p>, x: Value, name: &str, cx: &Ctx) -> R<bool> {
-        match self.apply_closure(test, vec![x], cx)? {
-            Value::Bool(b) => Ok(b),
-            v => Err(Fault::unsupported(format!(
-                "{name}'s test giving the non-Boolean {v}, whose error TLC prints with the operator"
-            ))),
-        }
-    }
-
     /// The 1-based index of the first element of `xs`, walked at `at` in turn, that `test`
     /// holds of, or 0, as TLC's `SelectInSeq` and its kin stop at the first
     fn select_first(
         &self,
+        call: &JavaCall,
         test: &Closure<'p>,
         xs: &[Value],
         at: Vec<usize>,
-        name: &str,
         cx: &Ctx,
     ) -> R<Value> {
         for i in at {
             self.budget().tick()?;
-            if self.java_test(test, xs[i].clone(), name, cx)? {
+            if self.java_test(call, test, vec![xs[i].clone()], cx)? {
                 return index(i);
             }
         }
@@ -264,37 +235,4 @@ fn index(i: usize) -> R<Value> {
     i64::try_from(i + 1)
         .map(Value::Int)
         .map_err(|_| Fault::unsupported("a sequence longer than TLC's integers"))
-}
-
-/// Checks `v`, an argument a Java override takes as a function (`FunctionValue`)
-fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
-    if v.is_fcn() {
-        Ok(())
-    } else {
-        Err(arg_error(which, name, "function", v))
-    }
-}
-
-/// The members of `set`, an argument a Java override takes as an `Enumerable`, in the order
-/// its `elements()` walks them. TLC fails the call on a value that is no `Enumerable`, with a
-/// message from Java's reflection, which the interpreter does not reproduce
-fn java_enumerable(set: &Value, name: &str, budget: Budget<'_>) -> R<Members> {
-    refuse_unlisted(set, name)?;
-    match set {
-        Value::Set(_) | Value::Lazy(_) => Members::of(set, budget),
-        v => Err(Fault::unsupported(format!(
-            "{name} of {} {v}, which is no set",
-            v.describe()
-        ))),
-    }
-}
-
-/// Refuses a set that Java lists no members of, which `name` would walk
-fn refuse_unlisted(set: &Value, name: &str) -> R<()> {
-    if matches!(set, Value::Lazy(l) if is_unlisted(l)) {
-        return Err(Fault::unsupported(format!(
-            "{name} of the non-enumerable set {set}"
-        )));
-    }
-    Ok(())
 }

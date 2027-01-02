@@ -6,7 +6,6 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LocalSlot, OpDef};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_tlc_value::bags;
 
-use super::arg_error;
 use crate::error::{Fault, R};
 use crate::eval::{Closure, Ctx, Env, Machine};
 use crate::value::{self, Value};
@@ -21,20 +20,20 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         let (_, params) = args.split_last().expect("Bags source body");
+        let budget = self.budget();
+        if check == BagCheck::Image {
+            let call = (check.method().call()).expect("a method the table states");
+            let operands = self.java_operands(call, params, env, cx)?;
+            let (op, bag) = (operands[0].operator(), operands[1].value());
+            return bags::bag_of_all(bag, budget, |k| self.apply_closure(op, vec![k.clone()], cx));
+        }
         let values = check
             .values(params)
             .iter()
             .map(|a| self.eval(a, env, cx))
             .collect::<R<Vec<_>>>()?;
-        let budget = self.budget();
         match check {
-            BagCheck::Image => {
-                let op = self.closure_of(&params[0], env)?;
-                self.check_java_operators(BuiltinId::BagMethod(check), [&op], None)?;
-                bags::bag_of_all(&values[0], budget, |k| {
-                    self.apply_closure(&op, vec![k.clone()], cx)
-                })
-            }
+            BagCheck::Image => unreachable!("the method with an operator ran above"),
             BagCheck::Difference => bags::bag_diff(&values[0], &values[1], budget),
             BagCheck::Subset => bags::sq_subseteq(&values[0], &values[1], budget).map(Value::Bool),
             // BagToSet reads the converted graph's domain, even for a lazy function
@@ -55,7 +54,7 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let name = "FoldBag";
         let Some(entries) = bag.graph(budget)? else {
-            return Err(arg_error("third", name, "bag", bag));
+            unreachable!("a checked function")
         };
         // TLC's FoldBag walks the bag's domain in construction order (e.g. `(2 :> 1) @@ (1 :> 1)`
         // visits 2 before 1). A multi-key bag whose order is uncertain is therefore only

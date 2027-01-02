@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use crate::arena::InternArena;
+use warpspec_value::canon::method::ValueMethod;
 use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
 
 use crate::Decline;
@@ -282,6 +283,16 @@ pub fn is_a_bag(a: &InternArena, x: u32) -> (bool, bool) {
         Ok(graph.is_some_and(|g| {
             (0..g.len()).all(|i| matches!(Read::node(a, g.val(a, i)), Node::Int(1..)))
         }))
+    })
+}
+
+/// The value method numbered `method` of `x` ([`ValueMethod::from_index`])
+pub fn method(a: &InternArena, method: u32, x: u32) -> (u32, bool) {
+    hon(a, [x], |[x]| {
+        let Some(method) = ValueMethod::from_index(method) else {
+            return Err(Decline::Layout(format!("no value method is numbered {method}")).into());
+        };
+        method.run(a, a.checked(x)?)
     })
 }
 

@@ -3,7 +3,8 @@
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage, TrapReason};
 use warpspec_sema::hir::{ExprId, VarId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::method::ValueMethod;
+use warpspec_value::canon::{CanonValue, OpErrorClass};
 
 use super::{Block, IterPlan};
 use crate::pipeline::schema::Sort;
@@ -268,6 +269,8 @@ pub enum ArenaOp {
     Single,
     /// `f @@ g`
     Merge,
+    /// A Java method computed from one whole value, which has passed the method's own checks
+    Method(ValueMethod),
 }
 
 impl ArenaOp {
@@ -285,6 +288,7 @@ impl ArenaOp {
             | Self::First
             | Self::Domain
             | Self::ModuleDomain
+            | Self::Method(_)
             | Self::Head
             | Self::Tail => (&[ANY], ANY),
             Self::Combine(_)
@@ -301,6 +305,10 @@ impl ArenaOp {
     /// The TLC fault cause owned by this operator when it fails at run time
     pub const fn fault_cause(self) -> FaultCause {
         match self {
+            Self::Method(method) => match method.error_class() {
+                OpErrorClass::Core => FaultCause::EvalError,
+                OpErrorClass::Module | OpErrorClass::Overflow => FaultCause::ModuleError,
+            },
             Self::Eq
             | Self::IsABag
             | Self::In

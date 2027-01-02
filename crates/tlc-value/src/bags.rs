@@ -3,9 +3,11 @@ use crate::{
     Budget, Dom, Normalization, RecordForm, Value, check_diagnostic, eq, fun_sorted,
     module_argument, tlc_enumerable,
 };
+use warpspec_sema::overrides::JavaOverride as Id;
 use warpspec_value::{Fault, R};
 
 use crate::diagnostic::{Method, Position, argument};
+use crate::java_call::{check_values, checked, rejected, row};
 use crate::order::Order;
 use crate::vect::{ValueVec, Vect};
 
@@ -29,7 +31,9 @@ fn operands(
         if matches!(op, Method::BagDiff) {
             argument(pos, "(-)", "bag", v, b)
         } else {
-            module_argument("\\sqsubseteq", "a function with a finite domain", v, b)
+            let call = row(Id::SubBagEq);
+            let check = call.checks().next().expect("both operands have one check");
+            rejected(call, check.fails, v, b)
         }
     };
     let lhs = lhs.ok_or_else(|| invalid(Position::First, left))?;
@@ -313,15 +317,11 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
 /// BagOfAll applies the operator once per key, coalescing equal results
 pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Value>) -> R<Value> {
     let mut out = ValueVec::new();
-    let entries = bag.fcn_entries(b)?.ok_or_else(|| {
-        argument(
-            Position::Second,
-            "BagOfAll",
-            "function with a finite domain",
-            bag,
-            b,
-        )
-    })?;
+    let call = row(Id::BagOfAll);
+    for check in call.checks().filter(|check| check.operand == 1) {
+        checked(call, check, bag, b)?;
+    }
+    let entries = bag.fcn_entries(b)?.expect("a checked function");
     if uncertain_order(bag, &entries) {
         return Err(Fault::unsupported(
             "BagOfAll with unknown domain insertion order",
@@ -336,9 +336,8 @@ pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Va
 
 /// BagToSet returns the domain without inspecting multiplicities
 pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
-    let bag = bag
-        .to_fcn_rcd(b)?
-        .ok_or_else(|| module_argument("BagToSet", "a function with a finite domain", bag, b))?;
+    check_values(Id::BagToSet, &[bag], b)?;
+    let bag = bag.to_fcn_rcd(b)?.expect("a checked function");
     if bag.normalization() == Normalization::Insertion {
         bag.normalize_keys(b)?;
         let entries = bag.graph(b)?.expect("converted function has a graph");
@@ -351,15 +350,7 @@ pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
 
 /// SetToBag lists and normalizes the set, whatever its form, and gives each member one copy
 pub fn set_to_bag(set: &Value, b: Budget<'_>) -> R<Value> {
-    // TLC's SetToBag uses the BagToSet diagnostic
-    if !tlc_enumerable(set) {
-        return Err(module_argument(
-            "BagToSet",
-            "a function with a finite domain",
-            set,
-            b,
-        ));
-    }
+    check_values(Id::SetToBag, &[set], b)?;
     let xs = set.members(b)?;
     let ones = xs.iter().cloned().map(|k| (k, Value::Int(1)));
     fun_sorted(b.collect(ones)?, Dom::Listed, b)

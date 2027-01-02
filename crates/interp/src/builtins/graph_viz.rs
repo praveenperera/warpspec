@@ -1,6 +1,7 @@
 //! `GraphViz!DotDiGraph`, the text of a graph whose nodes are named by their fingerprints
 
-use warpspec_sema::hir::{BuiltinId, Expr};
+use warpspec_sema::hir::Expr;
+use warpspec_sema::overrides::JavaOverride;
 
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Env, Machine, concrete_function};
@@ -10,13 +11,16 @@ impl<'p> Machine<'p> {
     /// Builds GraphViz text with `"digraph MyGraph {"`, then each node `n \in G.node` as `{fp64(n)}[label={VL(n)}];`,
     /// then each edge `<<u, v>> \in G.edge` as `{fp64(u)}->{fp64(v)}[label={EL(e)}];`, then `"}"`.
     pub(super) fn dot_di_graph(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let g = self.eval(&args[0], env, cx)?;
-        let vl = self.closure_of(&args[1], env)?;
-        let el = self.closure_of(&args[2], env)?;
-        self.check_java_operators(BuiltinId::DotDiGraph, [&vl, &el], None)?;
+        let call = (JavaOverride::DotDiGraph.call()).expect("a method the table states");
+        let operands = self.java_operands(call, args, env, cx)?;
+        let (g, vl, el) = (
+            operands[0].value(),
+            operands[1].operator(),
+            operands[2].operator(),
+        );
         let budget = self.budget();
         let i = &self.prog.interner;
-        let graph = concrete_function(&g, budget)?;
+        let graph = concrete_function(g, budget)?;
         let Value::Rec(fs, _) = graph.as_ref() else {
             return Err(Fault::eval(format!(
                 "DotDiGraph: first argument {g} is not a graph record"
@@ -41,7 +45,7 @@ impl<'p> Machine<'p> {
         for n in nodes.iter() {
             budget.tick()?;
             let id = fp64.fingerprint(n, budget)?;
-            let label = self.apply_closure(&vl, vec![n.clone()], cx)?;
+            let label = self.apply_closure(vl, vec![n.clone()], cx)?;
             let piece = format!("{id}[label={label}];");
             budget.reserve_str(&mut out, piece.len())?;
             out.push_str(&piece);
@@ -57,7 +61,7 @@ impl<'p> Machine<'p> {
             };
             let u = fp64.fingerprint(from, budget)?;
             let v = fp64.fingerprint(to, budget)?;
-            let label = self.apply_closure(&el, vec![e.clone()], cx)?;
+            let label = self.apply_closure(el, vec![e.clone()], cx)?;
             let piece = format!("{u}->{v}[label={label}];");
             budget.reserve_str(&mut out, piece.len())?;
             out.push_str(&piece);
