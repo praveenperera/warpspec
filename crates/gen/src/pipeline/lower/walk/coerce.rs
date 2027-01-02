@@ -2,8 +2,10 @@
 //! lose a value writes the check that stops the run first
 
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
+use warpspec_lir::ir::Int;
 use warpspec_value::canon::CanonValue;
 
+use super::super::mask::Bits;
 use super::super::rep::{Keys, Kind, Rep};
 use super::super::stop::{LR, bug, carry};
 use super::{Ctx, u64v};
@@ -196,6 +198,17 @@ impl<'m> Ctx<'m> {
                     self.guard_fail(b, inside, None)?;
                 }
                 Ok(bits)
+            }
+            // a set with room for no member has no form for one either, so there is none to convert
+            (Rep::Members(_, 0), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) => Ok(rep.zero(u)?),
+            (Rep::Set(_) | Rep::Mask(_) | Rep::Members(..), Rep::Members(_, 0)) => {
+                let src = b.share("set_src", val)?;
+                let count = match Bits::of(from, &src, u)? {
+                    Some(bits) => bits.count()?,
+                    None => src.field(0)?.cast(Int::I64)?,
+                };
+                self.guard_fail(b, count.eq(StagedVal::i64(0))?, None)?;
+                Ok(rep.zero(u)?)
             }
             (Rep::Set(_) | Rep::Mask(_), Rep::Members(..)) | (Rep::Members(..), Rep::Mask(_)) => {
                 let Sort::Set(elem) = sort else {

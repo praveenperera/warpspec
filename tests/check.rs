@@ -9367,7 +9367,7 @@ fn interned_action_exists_follows_tlc() {
 /// 75 for an untyped model value (`InternActionRecKey`), a compiled search asked for by name
 /// stopping where its layout has no room for the bad value, and neither an invariant union nor a
 /// set difference dropping out-of-universe members falsely overflows against a wide bitset
-/// variable's universe (`SparseBitsetTransientUnion`)
+/// variable's universe (`SparseBitsetTransientUnion` and `SparseTupleTransientUnion`)
 #[test]
 fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
     for backend in ["auto", "jit", "rustc"] {
@@ -9457,20 +9457,23 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
         assert_eq!(out.status.code(), Some(0), "RecKeyGood {backend}: {v}");
         assert_eq!(counts(&v), (34, 34, 6), "RecKeyGood {backend}: {v}");
 
-        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds
-        let out = run(&[
-            "check",
-            "tests/specs/SparseBitsetTransientUnion.tla",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "TransientUnion {backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "TransientUnion {backend}: {v}");
+        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds, where the
+        // difference leaves a set that never has a member
+        for name in ["SparseBitsetTransientUnion", "SparseTupleTransientUnion"] {
+            let out = run(&[
+                "check",
+                &format!("tests/specs/{name}.tla"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
+        }
     }
 }
 
