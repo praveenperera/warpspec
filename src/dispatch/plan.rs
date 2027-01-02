@@ -126,7 +126,7 @@ impl Unprobed {
             Mode::Walk(_) => return Some(Self::Walk),
         }
         let compile = asked.compile;
-        if asked.features.build_only || asked.features.gpu_report {
+        if asked.features.build_only || asked.features.gpu_report.is_some() {
             Some(Self::NoSearch)
         } else if asked.dumps.graph_flag().is_some() {
             Some(Self::Graph)

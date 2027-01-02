@@ -176,7 +176,7 @@ impl RacePolicy {
                     ));
                 }
             }
-            Some(Self::Named(RaceEngine::Tier0)) if asked.features.gpu_report => {
+            Some(Self::Named(RaceEngine::Tier0)) if asked.features.gpu_report.is_some() => {
                 return Err(format!(
                     "{ENV_POLICY}=tier0-only conflicts with --gpu-report"
                 ));

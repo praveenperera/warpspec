@@ -1,7 +1,7 @@
 //! Resolve CLI and environment choices before loading a specification
 pub(crate) mod dumps;
 mod limits;
-use crate::dispatch::tier0::RacePolicy;
+use crate::dispatch::{eligibility::Platform, tier0::RacePolicy};
 use crate::{nvrtc, pcal, upgrade};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 pub(crate) use limits::tlc_options;
@@ -917,16 +917,19 @@ pub(crate) struct Features {
     /// Generate and compile the model into the cache without running it
     #[arg(long, conflicts_with = "no_cache")]
     pub build_only: bool,
-    /// Report whether this build's GPU backend can check the spec, and why not, without checking it
+    /// Report whether a GPU can check the spec, and why not, without checking it [default: the
+    /// GPU a check here uses]
     #[arg(
         long,
+        value_name = "GPU",
+        require_equals = true,
         conflicts_with_all = [
             "cpu", "cpu_backend", "gpu", "install_nvrtc", "build_only", "dfid", "generate",
             "replay", "checkpoint", "recover", "dump_dot", "dump_states", "coverage",
             "dump_trace_json", "dump_trace_tla", "diff_trace", "no_trace", "trace_limit",
         ]
     )]
-    pub gpu_report: bool,
+    pub gpu_report: Option<Option<Platform>>,
 }
 
 #[cfg(test)]
