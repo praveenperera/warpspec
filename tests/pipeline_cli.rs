@@ -138,63 +138,75 @@ Next == x' \in Z \cup {1}"#,
     }
 }
 
+/// The compiler cannot tell what TLC does here, so no compiled search answers. Where an initial
+/// state already meets it, the interpreter's error there is TLC's answer on every backend
 #[test]
 fn an_empty_interval_function_cannot_prove_record_nonmembership() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Interval.tla");
     fs::write(
-        &spec,
-        r#"---- MODULE Interval ----
-EXTENDS Integers
-VARIABLE x
-Init == x = 0
-Next == x' = IF x = 0 THEN 1 ELSE x
-Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
-===="#,
-    )
-    .unwrap();
-    fs::write(
         spec.with_extension("cfg"),
         "INIT Init NEXT Next INVARIANT Inv",
     )
     .unwrap();
-    for backend in active_backends(&["jit", "rustc", "auto"]) {
-        let out = tier0(&[
-            "check",
-            "--json",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            spec.to_str().unwrap(),
-        ])
-        .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .output()
-        .unwrap();
-        let result = json(&out);
-        assert_eq!(result["prints"], json!([]), "{backend}: {result}");
-        assert!(result["violation"].is_null() && result["lasso_trace"].is_null());
-        if backend == "auto" {
-            assert_eq!(out.status.code(), Some(75), "{backend}: {result}");
-            assert_eq!(result["result"], "error");
-            assert_eq!(result["error"]["kind"], "evaluation");
-            assert_eq!(result["error"]["invariant"], "Inv");
-            assert_counts(&result, 1, 1, 1);
-            assert_eq!(search_counts(&result)["queue"], 1);
-            let trace = result["trace"].as_array().unwrap();
-            assert_eq!(trace.len(), 1);
-            assert_eq!(trace[0]["vars"], json!({"x": 0}));
-            continue;
-        }
-        assert_eq!(out.status.code(), Some(1), "{backend}: {result}");
-        assert_eq!(result["result"], "stopped");
-        assert_eq!(result["error"]["kind"], "generation");
-        assert_eq!(result["error"]["reason"], "unsupported");
-        assert_eq!(
-            result["error"]["message"],
-            "identity-sensitive: testing an empty function whose domain may be an interval against a record set"
+    let untold = "identity-sensitive: testing an empty function whose domain may be an interval \
+                  against a record set";
+    for (first, exit, states) in [(r"x \in 0..1 /\", 75, 1_u64), (r"x = 0 \/", 76, 2)] {
+        let tla = format!(
+            r#"---- MODULE Interval ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE x
+Inv == {first} ([i \in 2..1 |-> x] \notin [a: {{0}}])
+===="#
         );
-        assert!(result["trace"].is_null());
-        assert_eq!(result.get("stats"), Some(&Value::Null));
+        fs::write(&spec, tla).unwrap();
+        for backend in active_backends(&["jit", "rustc", "auto"]) {
+            let out = tier0(&[
+                "check",
+                "--json",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                spec.to_str().unwrap(),
+            ])
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .output()
+            .unwrap();
+            let result = json(&out);
+            let at = format!("{first} {backend}: {result}");
+            assert_eq!(result["prints"], json!([]), "{at}");
+            assert!(result["violation"].is_null() && result["lasso_trace"].is_null());
+            if backend != "auto" && states == 2 {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(result["result"], "stopped", "{at}");
+                assert!(result["trace"].is_null(), "{at}");
+                assert_eq!(result.get("stats"), Some(&Value::Null), "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            assert_eq!(result["result"], "error", "{at}");
+            assert_eq!(result["error"]["kind"], "evaluation", "{at}");
+            assert_eq!(result["error"]["invariant"], "Inv", "{at}");
+            // the interpreter's own counts, whichever engine was asked for
+            for count in ["generated", "distinct", "depth"] {
+                assert_eq!(result["stopped_bfs"][count], states, "{at}");
+            }
+            let trace = result["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), states as usize, "{at}");
+            for (x, state) in trace.iter().enumerate() {
+                assert_eq!(state["vars"], json!({"x": x}), "{at}");
+            }
+            assert_eq!(result["stopped_bfs"]["queue"], 2 - states, "{at}");
+            if backend != "auto" {
+                let declined = json!(format!(
+                    "The interpreter checked the initial states alone: {untold}"
+                ));
+                let notes = result["notes"].as_array().unwrap();
+                assert!(notes.contains(&declined), "{at}");
+            }
+        }
     }
 }
 
@@ -287,10 +299,10 @@ fn liveness_counterexample_shows_alias() {
 #[test]
 fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("BigFnSet.tla");
+    let spec = dir.path().join("BigPowerSet.tla");
     fs::write(
         &spec,
-        "---- MODULE BigFnSet ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E f \\in [1..4 -> 1..9] : f[1] = x + 1\n====\n",
+        "---- MODULE BigPowerSet ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E s \\in SUBSET (1..17) : Cardinality(s) = x + 1\n====\n",
     )
     .unwrap();
     fs::write(
@@ -517,19 +529,18 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
 fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("InvOverflow.tla");
-    // no stored form bounds the join by the 64 elements a register may hold: 24 copies of q
-    // fit where it has 2 elements, and overflow on the pruned successor where it has 3
+    // no form bounds the fold by the 32 elements a register may hold: 14 copies of q fit
+    // where it has 2 elements, and 15 overflow on the pruned successor where it has 3
     fs::write(
         &spec,
         "---- MODULE InvOverflow ----\n\
-         EXTENDS Sequences, Integers\n\
+         EXTENDS Sequences, Integers, FiniteSetsExt\n\
          VARIABLES x, q\n\
          Init == x \\in 1..257 /\\ q = <<1, 2>>\n\
          Next == x' = x /\\ q' = IF x = 99 THEN Append(q, x * 1000000)\n\
          ELSE IF (Len(q) * x * 501) % 1000 < 2 THEN Append(q, x) ELSE q\n\
          Constraint == q[Len(q)] <= 2\n\
-         Six(s) == s \\o s \\o s \\o s \\o s \\o s\n\
-         Inv == Len(Six(q) \\o Six(q) \\o Six(q) \\o Six(q)) >= 48\n\
+         Inv == Len(FoldSet(LAMBDA i, acc : acc \\o q, <<>>, 1..(12 + Len(q)))) >= 28\n\
          ====\n",
     )
     .unwrap();
@@ -1494,7 +1505,7 @@ Inv == s \in SUBSET M",
     let mixed_sparse = InitCase {
         name: "MaskMixedSparse",
         body: r"VARIABLES b, sparse
-Init == b = {0, 1} /\ sparse = {10, 150}
+Init == b = {0, 1} /\ sparse = {10, 15000}
 Next == /\ b' = b \cup {2}
         /\ \E x \in {m \in sparse : m < 100} :
                sparse' = IF x < 12 THEN sparse \cup {x + 1} ELSE sparse",

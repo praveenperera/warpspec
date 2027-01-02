@@ -27,20 +27,15 @@
 //! warpspec-lir writes once for every backend) and differ only in the sink their events go to.
 //! A pruned successor's invariants are never computed: the walk's `pruned` gives its code
 
-use warpspec_abi::TracedBuild;
+use warpspec_abi::{NO_SITE, SATURATED, TRUNCATED_SITE, TracedBuild};
 use warpspec_lir::traced::TraceWalk;
 
 use crate::isa::{Body, Class, Cmp, Function, Inst, It, Mt, Op2, PLogic, Reg, Space, Src};
 use crate::kernels::{
-    Kernels, Key, entry, entry_addr, invariant_code, kernel_params, load_state, mov, state_val,
+    Kernels, entry, entry_addr, kernel_params, key_and_code, load_state, mov, state_val,
     store_state, tid, update,
 };
 use crate::lower::{DataSet, Output, PrunedCodes, R, TraceArgs, TraceSink, Val, translate_out};
-
-/// The overflow sites the count kernel names beside the generator's own, from `warpspec-abi`:
-/// no overflow, and a sequence a pruned successor cut short
-pub(crate) const NO_SITE: u64 = warpspec_abi::NO_SITE;
-pub(crate) const TRUNCATED_SITE: u64 = warpspec_abi::TRUNCATED_SITE;
 
 /// `acc += add` on u32s, held at `u32::MAX` once the sum passes it
 fn saturating_add(b: &mut Body, acc: Reg, add: impl Into<Src>) {
@@ -49,7 +44,7 @@ fn saturating_add(b: &mut Body, acc: Reg, add: impl Into<Src>) {
     b.push(Inst::Selp {
         t: It::U32,
         d: acc,
-        a: Src::Imm(u64::from(warpspec_abi::SATURATED)),
+        a: Src::Imm(u64::from(SATURATED)),
         b: Src::Reg(sum),
         p: wrapped,
     });
@@ -161,8 +156,7 @@ impl TraceSink for EmitSink {
                 copies,
                 state,
             } => {
-                let key = Key::of(b, &state);
-                let code = invariant_code(b, &state);
+                let (key, code) = key_and_code(b, &state);
                 // one record per copy TLC counts, as `successors` emits each
                 let left = b.copy(copies);
                 let (top, end) = (b.label(), b.label());
@@ -172,7 +166,8 @@ impl TraceSink for EmitSink {
                 update(b, Op2::Sub, It::U32, left, 1);
                 let a = entry_addr(b, self.out, self.at, self.w);
                 store_state(b, a, &state);
-                key.store(b, self.fp, self.at);
+                let a = entry_addr(b, self.fp, self.at, 1);
+                store_state(b, a, &[key]);
                 store_u32(b, self.code, self.at, code);
                 store_u32(b, self.slot, self.at, slot);
                 update(b, Op2::Add, It::U64, self.at, 1);
@@ -187,7 +182,7 @@ impl TraceSink for EmitSink {
                 store_u32(b, self.pcode, self.pat, code);
                 store_u32(b, self.pslot, self.pat, slot);
                 let diff = b.op2(Op2::Sub, It::U64, self.at, self.base_at);
-                let capped = b.op2(Op2::Min, It::U64, diff, u64::from(warpspec_abi::SATURATED));
+                let capped = b.op2(Op2::Min, It::U64, diff, u64::from(SATURATED));
                 let after = b.cvt(It::U32, It::U64, capped);
                 store_u32(b, self.pafter, self.pat, after);
                 let a = entry_addr(b, self.pit, self.pat, cursor.len() as u64);
@@ -246,9 +241,8 @@ impl TraceSink for OrderedSink {
             u64::from(TracedBuild::Kept.as_wire()),
         );
         b.branch(kept, false, other);
-        let kept_key = Key::of(b, &state);
-        mov(b, key, kept_key.reg());
-        let c = invariant_code(b, &state);
+        let (k, c) = key_and_code(b, &state);
+        mov(b, key, k);
         mov(b, inv, c);
         b.place(other);
         // one record per copy TLC counts, as the count pass counts them generated
@@ -290,7 +284,7 @@ impl<'m> Kernels<'_, 'm> {
     }
 
     /// The model's trace walk from the state `s`, its events to `sink`: what `successors`
-    /// returns
+    /// returns, or [`SATURATED`] for a walk that trapped, which the host refuses to lay out
     pub(crate) fn walk(
         &self,
         data: &mut DataSet,
@@ -299,6 +293,7 @@ impl<'m> Kernels<'_, 'm> {
         sink: &dyn TraceSink,
     ) -> R<Reg> {
         let f = self.cx.func(sink.walk().name())?;
+        let trapped = b.label();
         match translate_out(
             self.cx,
             data,
@@ -306,10 +301,13 @@ impl<'m> Kernels<'_, 'm> {
             f,
             vec![state_val(s)],
             Some(Output::Trace(sink)),
+            trapped,
         )?
         .0
         {
-            Val::S(n) if n.class == Class::B32 => Ok(n),
+            Val::S(n) if n.class == Class::B32 => {
+                Ok(b.on_trap(trapped, &[(n, SATURATED.into())], |_| {})[0])
+            }
             _ => Err("the trace walk returns no u32".into()),
         }
     }
@@ -322,8 +320,9 @@ impl<'m> Kernels<'_, 'm> {
         );
         let done = b.label();
         let (t, s) = self.state_of(&mut b, cur, n, done);
-        Key::of(&mut b, &s).store(&mut b, fp, t);
-        let c = invariant_code(&mut b, &s);
+        let (key, c) = key_and_code(&mut b, &s);
+        let a = entry_addr(&mut b, fp, t, 1);
+        store_state(&mut b, a, &[key]);
         store_u32(&mut b, code, t, c);
         b.place(done);
         b.push(Inst::Ret);

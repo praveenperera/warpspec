@@ -5,12 +5,14 @@ mod components;
 mod fairness;
 mod lasso;
 
+use warpspec_abi::kernel::{P_CHANGED, fair_bit, flag_words};
 use warpspec_lir::meta::{Check, LiveMeta};
 
 use crate::isa::{Body, Class, Cmp, Function, Inst, It, Mt, Op2, Reg, Space, Src};
 use crate::kernels::{entry, mov, params, tid};
 use crate::live::words::{at32, cas32, eq32, ld32, lits_ok, ne32, st32, when, when_opt, words_at};
-use crate::live::{P_CHANGED, PROD_PARAMS, PROD_PTRS, Sweep, fair_bit, flag_words};
+use crate::live::{PROD_PARAMS, PROD_PTRS, Sweep};
+use crate::lower::R;
 
 /// One liveness check's sweeps: its tableau and the model's fairness, unrolled
 pub(super) struct Prod<'a> {
@@ -96,7 +98,7 @@ impl SweepBody<'_> {
 }
 
 impl<'a> Prod<'a> {
-    pub(super) fn new(c: usize, chk: &'a Check, live: &'a LiveMeta) -> Self {
+    pub(super) fn new(c: usize, chk: &'a Check, live: &'a LiveMeta) -> R<Self> {
         let k = chk.nodes.len() as u32;
         let n_acc = chk.accept.len() as u32;
         let mut acc = vec![Vec::new(); k as usize];
@@ -105,17 +107,23 @@ impl<'a> Prod<'a> {
                 acc[q as usize].push(i as u32);
             }
         }
-        Prod {
+        let fw = flag_words(chk.accept.len(), live.fair.len()).ok_or_else(|| {
+            format!(
+                "{} has more component flags than a kernel numbers",
+                chk.property
+            )
+        })?;
+        Ok(Prod {
             c,
             chk,
             live,
             k,
             n_acc,
-            fw: flag_words(n_acc, live.fair.len() as u32),
+            fw,
             sw: live.state_words() as u64,
             ew: live.step_words() as u64,
             acc,
-        }
+        })
     }
 
     fn lits(&self, q: u32) -> &[u32] {

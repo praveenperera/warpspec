@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use warpspec_lir::build::{BlockBuilder, BuildResult as R, StagedVal as V};
 use warpspec_lir::ir::{Int, Pass, Ty};
-use warpspec_lir::{Dialect, GpuModule, emit, verify_probe};
+use warpspec_lir::{Dialect, GpuModule, emit, program_head, verify_probe};
 use warpspec_metal::PRELUDE;
 use warpspec_metal::runtime::{Arg, Gpu};
 
@@ -232,7 +232,11 @@ fn a_branch_on_a_masked_word_compiles_and_selects_the_right_rows() {
     let verified = verify_probe(builder.finish().unwrap()).expect("a verified module");
     let module = GpuModule::try_from(verified).expect("a GPU module");
     let code = emit(&module, Dialect::Msl).unwrap_or_else(|b| panic!("{b}"));
-    let program = format!("#define WS_W 1\n{PRELUDE}\n{code}\n{}", kernels(&cases));
+    let program = format!(
+        "{}{PRELUDE}\n{code}\n{}",
+        program_head(1, Dialect::Msl),
+        kernels(&cases)
+    );
 
     let gpu = Gpu::new().expect("a Metal device");
     let lib = gpu

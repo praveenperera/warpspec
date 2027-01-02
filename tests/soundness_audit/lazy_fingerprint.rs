@@ -52,7 +52,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(1, 2),
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         (
             "PrunedNextDiff",
@@ -60,7 +60,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(1, 2),
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         (
             "PrunedActionCap",
@@ -68,7 +68,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "ACTION_CONSTRAINT Keep",
             "Keep == x' = 0",
             Want::Passes(1, 2),
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         // TLC checks the invariant on a pruned successor, which reads no lazy set here
         (
@@ -77,7 +77,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep\nINVARIANT Inv",
             "Keep == x = 0\nInv == x \\in 0..1",
             Want::Passes(1, 2),
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         // TLC generates the initial state, prunes it and reports 0 distinct
         (
@@ -86,7 +86,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Passes(0, 1),
-            Decline::Receiver(r"\cap"),
+            Some(Decline::MemberOrder),
         ),
         // a kept successor is fingerprinted, which raises
         (
@@ -95,7 +95,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "",
             "",
             Want::Raises("next_evaluation"),
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         (
             "KeptActionDiff",
@@ -103,7 +103,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "ACTION_CONSTRAINT Keep",
             "Keep == x' = 1",
             Want::Raises("next_evaluation"),
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         // a CONSTRAINT that reads the set raises before anything prunes
         (
@@ -112,7 +112,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == y = {} /\\ x = 0",
             Want::ConstraintError,
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
         (
             "KeptInitCap",
@@ -120,7 +120,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep",
             "Keep == x = 0",
             Want::Raises("init_evaluation"),
-            Decline::Receiver(r"\cap"),
+            None,
         ),
         // the invariant fails on the pruned successor, which TLC cannot rebuild for the trace: it
         // prints the initial state and stops there
@@ -130,7 +130,7 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             "CONSTRAINT Keep\nINVARIANT Inv",
             "Keep == x = 0\nInv == x = 0",
             Want::Violated,
-            Decline::SetOrder,
+            Some(Decline::SetOrder),
         ),
     ];
     for (name, defs, cfg, extra, want, decline) in cases {
@@ -147,7 +147,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                 if tier0_stops(backend, code, &v) {
                     continue;
                 }
-                if forced(backend) || mode.iter().any(|arg| arg == "--compact") {
+                if let Some(decline) = decline
+                    && (forced(backend) || mode.iter().any(|arg| arg == "--compact"))
+                {
                     assert_declined(&what, code, &v, decline);
                     assert!(v["compiled_bfs"].is_null(), "{what}");
                     continue;
@@ -201,7 +203,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             next("x' = x + 1 /\\ "),
             "",
             Some((1, 2)),
-            Decline::Receiver(r"\cap"),
+            Decline::MemberOrder,
         ),
         (
             "PrunedConst",
@@ -222,7 +224,7 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
             next("x' = x + 1 /\\ "),
             "INVARIANT TypeOK",
             None,
-            Decline::Receiver(r"\cap"),
+            Decline::MemberOrder,
         ),
     ];
     for (name, defs, cfg, passes, decline) in cases {
@@ -365,12 +367,11 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
     );
-    let why = Some(Decline::Receiver(r"\cap"));
     check_lazy(
         &inc_tla,
         &inc_cfg,
         &modes(dir.path(), "IncompleteInit"),
-        why,
+        None,
         Answer::initial(255, &[r"x = 1, y = {{}, {0}} \cap {<<0, 0>>}, z = null"]),
         Some("init_evaluation"),
     );
@@ -378,7 +379,7 @@ fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
         &ok_tla,
         &ok_cfg,
         &modes(dir.path(), "CompletePrunedInit"),
-        why,
+        Some(Decline::MemberOrder),
         Answer::new(0, (1, 3, 1)),
         None,
     );
@@ -633,12 +634,11 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
         let (tla, cfg) = write_spec(dir.path(), &name, &spec(&name, &defs), UNION_PRUNED);
         let kname = format!("InitKept{set}");
         let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), UNION_KEPT);
-        let why = Some(Decline::Receiver(r"\cap"));
         check_lazy(
             &tla,
             &cfg,
             &modes(dir.path(), &name),
-            why,
+            Some(Decline::MemberOrder),
             Answer::new(0, (0, 1, 1)),
             None,
         );
@@ -646,7 +646,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
             &ktla,
             &kcfg,
             &modes(dir.path(), &kname),
-            why,
+            None,
             Answer::new(75, (0, 1, 1)).trace(&[r"x = 1, y = {{}, {0}} \cap {<<0, 0>>}"]),
             Some("init_evaluation"),
         );
@@ -772,7 +772,7 @@ fn an_error_past_building_a_successor_counts_it_and_comes_in_tlcs_order() {
                 let what = format!("{name} {backend} {mode:?}: {v}");
                 let why = match name {
                     "FingerprintCount" => Some(Decline::SetOrder),
-                    "FingerprintFirst" => Some(Decline::Receiver(r"\cap")),
+                    "FingerprintFirst" => Some(Decline::MemberOrder),
                     _ => None,
                 };
                 if let Some(why) = why

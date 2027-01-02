@@ -1,0 +1,294 @@
+{
+  "case": {
+    "id": "AutoDropsStep",
+    "spec": "tests/specs/AutoDropsStep.tla",
+    "cfg": "AutoDropsStep"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AutoDropsStep.cfg": "bb04ba31b96d70b8f80ccacbc32363679b74507f7e12e1325f60463b565622e3",
+    "AutoDropsStep.tla": "bde95003f60030cf21d98cfa96b9217966c5ede554827ab3853f7bda7eb9826b"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "0"
+          },
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          },
+          {
+            "s": "<<1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "0"
+          },
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          },
+          {
+            "s": "<<1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "0"
+          },
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          },
+          {
+            "s": "<<1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "0"
+          },
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          },
+          {
+            "s": "<<1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "0"
+          },
+          {
+            "s": "<<0, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          },
+          {
+            "s": "<<1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023>>",
+            "x": "40"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Start: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Start: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Start: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Start: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

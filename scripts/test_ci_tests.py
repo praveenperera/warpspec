@@ -1090,6 +1090,67 @@ class Preflight(unittest.TestCase):
                 self.assertIn("case.rs", err.getvalue())
 
 
+class WorkflowTestNames(unittest.TestCase):
+    """A planted crate, and commands that do and do not name its tests"""
+
+    SOURCES = {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+        "crates/one/Cargo.toml": '[package]\nname = "one"\n',
+        "crates/one/src/lib.rs": "#[cfg(test)]\nmod tests;\n",
+        "crates/one/src/tests.rs": "#[test]\nfn kept() {}\n\n// fn gone()\nfn helper() {}\n",
+        "crates/one/tests/outer.rs": "#[test]\nfn outside() {}\n",
+    }
+
+    def wrong(self, command: str) -> str | None:
+        """What `validate` says of a workflow that runs `command`, or None when it passes"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in self.SOURCES.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            try:
+                with redirect_stderr(io.StringIO()) as err:
+                    ci.validate_test_names(root, {"planted.yml": f"      - run: |\n          {command}\n"})
+            except SystemExit:
+                return err.getvalue()
+        return None
+
+    def test_a_command_that_names_a_test_that_exists_passes(self):
+        for command in [
+            "cargo miri test -p one --lib -- tests::ke",
+            "cargo miri test --locked --manifest-path crates/one/Cargo.toml --lib -- --exact tests::kept",
+            "MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p one -- --test-threads 1 outside # why",
+            "cargo miri test -p one --test outer",
+            "cargo miri test -p one --lib -- \\\n            --skip tests::kept",
+            "cargo test -p one --test outer -- --exact outside",
+            # a plain run's filter is not checked
+            "cargo test -p one -- metal",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.wrong(command))
+
+    def test_a_command_that_names_no_test_fails(self):
+        for command, name in [
+            ("cargo miri test -p one --lib -- tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- tests::kept tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- --exact tests::ke", "tests::ke"),
+            ("cargo miri test -p one --lib -- --exact tests::helper", "tests::helper"),
+            ("cargo miri test -p one --lib -- outside", "outside"),
+            ("cargo miri test -p one --lib -- --skip tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- \\\n            tests::gone", "tests::gone"),
+            ("cargo miri test -p one --test missing", "missing.rs"),
+            ("cargo miri test -p two --lib -- tests::kept", "two"),
+            ("cargo test -p one --lib -- --exact $NAME", "$NAME"),
+            ("cargo test -p one --lib -- --exact", "no name"),
+            ("cargo test --workspace -- --exact tests::kept", "more than one package"),
+        ]:
+            with self.subTest(command=command):
+                message = self.wrong(command)
+                self.assertIsNotNone(message)
+                self.assertIn("planted.yml", message)
+                self.assertIn(name, message)
+
+
 def package_names():
     """Each package's directory and name, read without the planner's model"""
     manifests = [*ci.ROOT.glob("crates/*/Cargo.toml"), ci.ROOT / "xtask/Cargo.toml",
@@ -2294,6 +2355,48 @@ class JobShards(unittest.TestCase):
                     self.assertIn(refused, log.getvalue())
                 else:
                     ci.validate_metal(*planted)
+
+    def test_no_cuda_test_that_did_not_run_shows_as_passed(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        sources = ci.cuda_sources()
+        ci.validate_cuda(releasing, sources)
+        live = sources["crates/cuda/tests/live.rs"]
+        ignore = '#[ignore = "needs NVRTC: run with --ignored where it is installed"]'
+        skips = "has to fail, not skip"
+        quiet = {
+            "let Ok(nvrtc) = Nvrtc::load() else { return; };": True,
+            "let probe = Driver::load().and_then(|d| d.device(0));": True,
+            "let Some(ptxas) = ptxas() else { return };": True,
+            'if v["error"]["kind"] == "gpu_unavailable" { return; }': True,
+            'eprintln!("no NVRTC on this machine ({e}): its half is skipped");': True,
+            'let dev = Driver::load().and_then(|d| d.device(0)).unwrap_or_else(|e| panic!("{e}"));': False,
+            'let nvrtc = Nvrtc::load().expect("NVRTC");': False,
+            'assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");': False,
+            'eprintln!("skipped: no TLC (set TLA2TOOLS_JAR) or no java");': False,
+        }
+        for text, tests, refused in [
+            *((releasing, {"tests/new.rs": text}, skips if bad else None) for text, bad in quiet.items()),
+            (releasing, {"tests/new.rs": ignore}, "warpspec new"),
+            (releasing, {"crates/gen/src/new.rs": ignore}, "warpspec-gen --lib"),
+            (releasing, {"crates/cuda/tests/live.rs": live.replace("#[ignore", "#[cfg")}, "warpspec-cuda live"),
+            (releasing.replace(" --test live", ""), {}, "warpspec-cuda live"),
+            (releasing.replace(" -- --ignored --test-threads=1", " -- --test-threads=1"), {}, "every ignored test"),
+        ]:
+            with self.subTest(text=text[:60], tests=list(tests.values())), redirect_stderr(io.StringIO()) as log:
+                if refused:
+                    with self.assertRaises(SystemExit):
+                        ci.validate_cuda(text, sources | tests)
+                    self.assertIn(refused, log.getvalue())
+                else:
+                    ci.validate_cuda(text, sources | tests)
+
+    def test_the_cuda_run_expects_every_binary_it_starts(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        binaries = sum(len(re.findall(r" --(?:test|lib)\b", run.partition(" -- ")[0]))
+                       for run in ci.gpu_runs(releasing, "CUDA"))
+        expected = re.findall(r'cuda\S*\.log"\)" -eq ([1-9]\d*)\n', releasing)
+        self.assertEqual(sum(map(int, expected)), binaries)
+        self.assertIn(f"- {expected[0]} test binaries passed in the first log and {expected[1]} in the second", releasing)
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         opens = []

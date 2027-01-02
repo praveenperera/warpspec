@@ -1488,16 +1488,11 @@ fn cardinality_forces_mixed_literals_in_invariants() {
             assert_eq!(code, Some(75), "{case}");
             assert_eq!(v["result"], "error", "{case}");
             assert!(v["stats"].is_null(), "{case}");
-            if v["cpu_backend"] == "interp" {
-                assert_eq!(v["error"]["kind"], "evaluation", "{case}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{case}");
-                if names_state {
-                    assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
-                } else {
-                    assert!(v["trace"].is_null(), "{case}");
-                }
+            assert_eq!(v["error"]["kind"], "evaluation", "{case}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{case}");
+            if names_state {
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
             } else {
-                assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
                 assert!(v["trace"].is_null(), "{case}");
             }
         }
@@ -1758,11 +1753,7 @@ fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
-            if matches!(name, "ByIf" | "ByCase") && forces_compiled(b) {
-                assert_declined(name, code, &v, UNBUILT);
-            } else {
-                assert_answer(name, code, &v, &Answer::passed(want));
-            }
+            assert_answer(name, code, &v, &Answer::passed(want));
         }
     }
 }
@@ -2530,7 +2521,7 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         let (why, prints): (_, &[&str]) = match name {
             "PrintReturn" => (Decline::SetOrder, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
             "PrintTArgLazy" => (Decline::SetOrder, &["({} :> 0 @@ {1} :> 0)"]),
-            "FuncDomainNorm" | "SubsetFirstHitNorm" => (Decline::SetOrder, &[]),
+            "FuncDomainNorm" => (Decline::SetOrder, &[]),
             _ => (UNBUILT, &[]),
         };
         let trace = [json!({"v":"0"}), json!({"v":"1"})];
@@ -2733,7 +2724,7 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         ("SortFnModelThenTuple", "{f, m, <<1>>}"),
     ] {
         let why = match name {
-            "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
+            "SortFnModelThenTuple" => Refusals {
                 compiled: Decline::SetOrder,
                 ..WRONG_WIDTH
             },
@@ -3309,19 +3300,13 @@ Inv == Len(q) = 0 \/ Push(MkSeq(1), 7)[2] = 7
     }
 }
 
-// the interpreter checks Inv on the initial state. A constant failure during
-// generation precedes the search and cannot carry a trace
+// every engine checks Inv on the initial state and names both
 fn initial_invariant_error(at: &str, v: &Value) {
     assert!(v["stats"].is_null(), "{at}: {v}");
-    if v["cpu_backend"] == "interp" {
-        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
-        assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
-    } else {
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-        assert!(v["trace"].is_null(), "{at}: {v}");
-    }
+    assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+    assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
 }
 
 /// A tuple needs every entry on 1..n, even when the caller reads only the appended value

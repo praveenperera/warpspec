@@ -76,7 +76,10 @@ pub(super) fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                         op_arity: d.op_arity.clone(),
                         body: d.body.clone(),
                         in_recursive: d.in_recursive,
-                        origin: Some((name.clone(), d.name.clone())),
+                        origin: Some(Arc::new(lower::CopyOrigin::of(
+                            name.as_str(),
+                            d.name.as_str(),
+                        ))),
                         instance: lower::InstanceRole::LetLevelOnly,
                     }));
                 }

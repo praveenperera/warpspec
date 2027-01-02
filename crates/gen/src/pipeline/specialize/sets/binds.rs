@@ -1,11 +1,16 @@
 //! The domains a binder ranges over and the locals each of its members opens
 
+use std::rc::Rc;
+
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Name};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
+use super::super::undo::Trial;
+use super::super::value::{Demand, Factored};
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
+use super::each::walked;
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -42,37 +47,163 @@ impl TupleWidth {
     }
 }
 
+/// What one bound of a quantifier ranges over
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) enum BoundWalk {
+    Each(Domain),
+    /// Every choice of one member from each part, joined to one value: a product or a record
+    /// set. TLC lists it first, so its members count against `-maxSetSize`, but they come in
+    /// this order and the walk holds one at a time
+    Joined(Vec<Domain>, Join),
+}
+
+/// How the parts of a member of a product, a record set or a set of functions make that member
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) enum Join {
+    Tuple,
+    /// The names of the fields, one for each part
+    Record(Rc<[Name]>),
+    /// The keys of the function, one for each part
+    Function(Rc<[CanonValue]>),
+}
+
+/// The member one bound has in a loop's body
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) enum BoundMember {
+    Whole(CoreVal),
+    Parts(Vec<CoreVal>, Join),
+}
+
+impl BoundWalk {
+    /// What the walk ranges over, one domain for each part of a member
+    pub(in crate::pipeline::specialize) fn domains(&self) -> &[Domain] {
+        match self {
+            Self::Each(domain) => std::slice::from_ref(domain),
+            Self::Joined(parts, _) => parts,
+        }
+    }
+}
+
+impl BoundMember {
+    /// The values that tell one member of a bound from another
+    pub(in crate::pipeline::specialize) fn parts(&self) -> &[CoreVal] {
+        match self {
+            Self::Whole(x) => std::slice::from_ref(x),
+            Self::Parts(parts, _) => parts,
+        }
+    }
+}
+
 impl<'a> Spec<'a> {
     /// Each bound's domain, evaluated once in source order, each checked enumerable before
-    /// the next is evaluated
+    /// the next is evaluated. TLC lists them at once where demand `d` says so
     pub(in crate::pipeline::specialize) fn bind_sets(
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        self.bound_sets(binds, env, st, id, |s, set| {
+            s.domain_set(set, env, st, d, id)
+        })
+    }
+
+    /// [`Self::bind_sets`] for a quantifier of Init. TLC lists every domain before it binds a
+    /// member, so a lazy set's test that fails ends the walk before any state
+    pub(in crate::pipeline::specialize) fn listed_domains(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        self.bound_sets(binds, env, st, id, |s, set| {
+            let whole = match s.attempt(|s| s.domain_set(set, env, st, Demand::Listed, id)) {
+                Err(Halt::Decline(whole)) => whole,
+                r => return r,
+            };
+            let listed = s.attempt(|s| {
+                let stream = s.stream(set, env, st)?;
+                s.exhaust(&stream, None, st, set.id())
+            });
+            match listed {
+                Ok(()) | Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
+            }
+        })
+    }
+
+    /// [`Self::listed_domains`] as what a walk of Init visits
+    pub(in crate::pipeline::specialize) fn listed_walks(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Vec<BoundWalk>> {
+        let sets = self.listed_domains(binds, env, st, id)?;
+        let walks = sets.into_iter().map(|s| BoundWalk::Each(Domain::Set(s)));
+        Ok(walks.collect())
+    }
+
+    fn bound_sets(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+        mut value: impl FnMut(&mut Self, &'a Expr) -> R<CoreVal>,
     ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                Some(_) | None => {
-                    let v = match self.kept_domains.get(&b.set.id()) {
-                        Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
-                    };
-                    self.enumerable(v, id)?
-                }
+                Some(_) | None => match self.kept_domains.get(&b.set.id()) {
+                    Some(kept) => {
+                        let kept = CoreVal::Static(kept.clone());
+                        self.enumerable(kept, id)?
+                    }
+                    None => value(self, &b.set)?,
+                },
             };
             sets.push(s);
         }
         Ok(sets)
     }
 
+    /// The value of the domain `set`, TLC's error for one it cannot list. Where demand `d` does
+    /// not say that TLC lists it, one that is no set stops the run
+    pub(in crate::pipeline::specialize) fn domain_set(
+        &mut self,
+        set: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let class = self.value_class(st, set, env);
+        let v = self.value_by(set, env, st, d.of_operand())?;
+        if !d.tests_empty() || class.class.reduces() == Some(true) {
+            let is_set = match class.class.reduces() == Some(true) {
+                true => self.reduces(&v, class.basis, id)?,
+                false => self.is_set(&v, id)?,
+            };
+            self.kept_at_once(is_set, d, id)?;
+        }
+        self.enumerable(v, id)
+    }
+
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,
     /// which it refuses to take apart. Only CHOOSE and a function's application convert it
-    pub(super) fn binds_tuples(&self, st: &St, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
+    pub(in crate::pipeline::specialize) fn binds_tuples(
+        &self,
+        st: &St,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+    ) -> R<()> {
         let mut bounds = binds.iter().filter(|b| b.tuple);
         let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(st), &b.set, env));
         match refused {
@@ -85,18 +216,19 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The domains a quantifier's bounds range over, evaluated as [`Self::bind_sets`] does.
-    /// An interval written as `lo..hi` whose bounds are known only at run time, or which is
-    /// too long to unroll, is walked without ever being a set, as TLC walks it
+    /// What a quantifier's bounds range over, evaluated as [`Self::bind_sets`] does. An
+    /// interval `lo..hi` whose bounds are known only at run time, or which is too long to
+    /// unroll, is walked without ever being a set, as TLC walks it. A product or a record set
+    /// with a part known only at run time is counted as TLC lists it, and walked part by part
     pub(in crate::pipeline::specialize) fn bind_domains(
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
-    ) -> R<Vec<Domain>> {
+    ) -> R<Vec<BoundWalk>> {
         self.binds_tuples(st, binds, env)?;
-        let mut domains: Vec<Domain> = Vec::with_capacity(binds.len());
+        let mut domains: Vec<BoundWalk> = Vec::with_capacity(binds.len());
         for b in binds {
             let domain = match (domains.last(), &b.set.kind) {
                 (Some(prev), _) if b.shares_set => prev.clone(),
@@ -105,20 +237,60 @@ impl<'a> Spec<'a> {
                     let at = Some(b.set.id());
                     let lo = self.value(&args[0], env, st)?;
                     let hi = self.value(&args[1], env, st)?;
-                    self.walked_interval(lo, hi, at)?
+                    BoundWalk::Each(self.walked_interval(lo, hi, at)?)
                 }
-                _ => {
-                    let v = self.value(&b.set, env, st)?;
-                    Domain::Set(self.enumerable(v, id)?)
-                }
+                _ => match self.walked_product(&b.set, env, st)? {
+                    Some(Factored::Parts(parts, join)) => {
+                        self.charge_parts(&parts, Some(b.set.id()))?;
+                        let parts = parts.into_iter().map(|v| Domain::Set(v.into_set()));
+                        BoundWalk::Joined(parts.collect(), join)
+                    }
+                    Some(Factored::Listed(set)) => BoundWalk::Each(Domain::Set(set)),
+                    // TLC sorts a domain before it takes its first member
+                    Some(Factored::Unsorted { .. }) | None => {
+                        let set = self.domain_set(&b.set, env, st, Demand::Sorted, id)?;
+                        BoundWalk::Each(Domain::Set(set))
+                    }
+                },
             };
             domains.push(domain);
         }
         Ok(domains)
     }
 
+    /// The product or record set `e` is, under the definitions around it, with its parts
+    /// evaluated. None for any other set, and where a part fails or has no one value, which
+    /// [`Self::domain_set`] settles
+    fn walked_product(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<Factored>> {
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return Ok(None);
+        };
+        let id = Some(e.id());
+        let demand = Demand::Sorted.of_operand();
+        let factors = self.probe(|s| {
+            let factors = match &e.kind {
+                ExprKind::Product(xs) => s.product_factors(xs, id, &env, st, demand)?,
+                ExprKind::RecordSet(fs) => s.record_factors(fs, id, &env, st, demand)?,
+                _ => return Ok(Trial::Proof(None)),
+            };
+            Ok(match factors {
+                Factored::Listed(_) | Factored::Parts(..) => Trial::Kept(Some(factors)),
+                Factored::Unsorted { .. } => Trial::Proof(None),
+            })
+        });
+        match factors {
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            factors => factors,
+        }
+    }
+
     /// `lo..hi`, a set where both bounds are known and few enough members lie between them
-    fn walked_interval(&mut self, lo: CoreVal, hi: CoreVal, id: Option<ExprId>) -> R<Domain> {
+    pub(super) fn walked_interval(
+        &mut self,
+        lo: CoreVal,
+        hi: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<Domain> {
         let lo = self.integer(lo, FaultCause::EvalError, id)?;
         let hi = self.integer(hi, FaultCause::EvalError, id)?;
         let (Some(l), Some(h)) = (static_int(&lo), static_int(&hi)) else {
@@ -144,7 +316,7 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|s| self.set_members(s, None))
             .collect::<R<_>>()?;
-        let rows = ops::product_rows(dims, MAX_UNROLL, "the contexts of a bound");
+        let rows = ops::product_rows(dims, self.max_listed(), "the contexts of a bound");
         Ok(self.op(rows, None)?.collect())
     }
 
@@ -189,6 +361,7 @@ impl<'a> Spec<'a> {
         &mut self,
         domain: Domain,
     ) -> (PlanBound, CoreVal) {
+        let domain = walked(self.tree, domain);
         let sort = match &domain {
             Domain::Set(set) => sorts::elem(&sorts::of(set)),
             Domain::Interval { .. } => Sort::Int,
@@ -208,14 +381,64 @@ impl<'a> Spec<'a> {
         (IterPlan { bounds }, members)
     }
 
+    /// [`Self::plan`] for what a quantifier's bounds range over
+    pub(in crate::pipeline::specialize) fn walk_plan(
+        &mut self,
+        walks: Vec<BoundWalk>,
+    ) -> (IterPlan, Vec<BoundMember>) {
+        let mut bounds = Vec::with_capacity(walks.len());
+        let mut members = Vec::with_capacity(walks.len());
+        for walk in walks {
+            members.push(match walk {
+                BoundWalk::Each(domain) => {
+                    let (bound, x) = self.bound(domain);
+                    bounds.push(bound);
+                    BoundMember::Whole(x)
+                }
+                BoundWalk::Joined(parts, join) => {
+                    let (inner, parts) = self.plan(parts);
+                    // the last part of a product varies fastest, the first bound of a plan does
+                    bounds.extend(inner.bounds.into_iter().rev());
+                    BoundMember::Parts(parts, join)
+                }
+            });
+        }
+        (IterPlan { bounds }, members)
+    }
+
+    /// A member of a product or a record set from its parts
+    pub(in crate::pipeline::specialize) fn join(
+        &mut self,
+        parts: Vec<CoreVal>,
+        join: &Join,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match join {
+            Join::Tuple => self.make_seq(parts, id),
+            Join::Record(names) => {
+                let fields = names.iter().copied().zip(parts).collect();
+                self.make_record(fields, id)
+            }
+            Join::Function(keys) => {
+                self.make_function(keys.iter().cloned().zip(parts).collect(), id)
+            }
+        }
+    }
+
     /// The environment of a loop's body, each tuple bound taken apart now
     pub(in crate::pipeline::specialize) fn bind_members(
         &mut self,
         binds: &'a [Bind],
-        members: Vec<CoreVal>,
+        members: Vec<BoundMember>,
         env: &Env<'a>,
         id: Option<ExprId>,
     ) -> R<Env<'a>> {
+        let members = (members.into_iter())
+            .map(|x| match x {
+                BoundMember::Whole(x) => Ok(x),
+                BoundMember::Parts(parts, join) => self.join(parts, &join, id),
+            })
+            .collect::<R<_>>()?;
         self.bind_loop(binds, members, TupleWidth::Exact, env, id)
     }
 

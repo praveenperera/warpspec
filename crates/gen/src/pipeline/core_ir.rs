@@ -40,12 +40,14 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod emission;
+pub(crate) mod eval;
 mod term;
 mod unread;
 mod verify;
 pub(crate) mod visit;
 
 use crate::pipeline::DeclineRule;
+use eval::{Evaluator, Stop};
 use visit::{Seen, Visit};
 
 use std::collections::HashMap;
@@ -56,14 +58,14 @@ use std::rc::Rc;
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::ResourceStop;
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Tree};
 
 use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
 pub use super::schema::Sort;
 pub use term::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
-    SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
+    PutKeys, SLOTS, SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
 };
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
@@ -204,18 +206,80 @@ pub enum FoldPlan {
         seed: CoreVal,
         source: FoldSource,
     },
+    /// A function with a value of the sort `elem` at each of `keys`, each what the body yields
+    /// where `at` is its key, from the first to the last. The accumulator is visible once all
+    /// are written, so no step copies the entries before it
+    Entries {
+        elem: Sort,
+        at: TempId,
+        keys: EntryKeys,
+    },
 }
 
-/// A value fold visits a domain or repeats the body for each copy of one bag key
+/// The keys a loop over the entries of a function visits
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EntryKeys {
+    /// The positions of a sequence of this length, which has at least one
+    Positions(u32),
+    /// Integers or model values, every one once, in TLC's order. They are not the positions of
+    /// a sequence
+    Listed(Vec<CanonValue>),
+}
+
+impl EntryKeys {
+    /// How many keys there are
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Positions(len) => *len as usize,
+            Self::Listed(keys) => keys.len(),
+        }
+    }
+
+    /// The sort of each key
+    pub fn sort(&self) -> Sort {
+        match self {
+            Self::Positions(_) => Sort::Int,
+            Self::Listed(keys) => keys
+                .first()
+                .map_or(Sort::Bottom, super::specialize::sorts::of_value),
+        }
+    }
+}
+
+impl FoldPlan {
+    /// The sort of the accumulator
+    pub fn sort(&self) -> Sort {
+        match self {
+            Self::Quantifier { .. } => Sort::Bool,
+            Self::Value { sort, .. } => sort.clone(),
+            Self::Entries { elem, keys, .. } => match keys {
+                EntryKeys::Positions(_) => Sort::Seq(Box::new(elem.clone())),
+                EntryKeys::Listed(_) => Sort::Function {
+                    dom: Box::new(keys.sort()),
+                    range: Box::new(elem.clone()),
+                },
+            },
+        }
+    }
+}
+
+/// A value fold visits a domain, or repeats the body for each copy of one bag key or while its
+/// accumulator says so
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FoldSource {
     /// The members in the order of a proven listing
     Members(IterPlan),
+    /// The contexts from the last to the first, as TLC walks those of a universal action that
+    /// follow the first
+    Backward(IterPlan),
     /// Raise at this key if its multiplicity is not positive
     Copies {
         count: CoreVal,
         invalid: FaultSiteId,
     },
+    /// Again while the accumulator, a tuple, holds `TRUE` at its first position, but no more
+    /// than `most` times
+    While { most: u32 },
 }
 
 /// Ordered statements and the one way they end
@@ -223,6 +287,53 @@ pub enum FoldSource {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub end: End,
+}
+
+impl Block {
+    /// The last statement where it computes, from what the accumulator `acc` holds, the value the
+    /// block yields: its temporary with its sort and what it adds
+    pub fn growth_of(&self, acc: TempId) -> Option<(TempId, &Sort, Growth<'_>)> {
+        let (End::Yield(CoreVal::Dynamic(last, _)), Some(Stmt::Let { dst, sort, def })) =
+            (&self.end, self.stmts.last())
+        else {
+            return None;
+        };
+        let Def::Expr(def) = def else {
+            return None;
+        };
+        let (from, step) = match def {
+            CoreExpr::Binary(CoreBinOp::Append, from, x) => (from, Growth::Append(x)),
+            CoreExpr::Put {
+                base, key, value, ..
+            } => (base, Growth::Put { key, value }),
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::Set(_)
+            | CoreExpr::First(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::Insert { .. }
+            | CoreExpr::Convert { .. }
+            | CoreExpr::Arena { .. } => return None,
+        };
+        let grows = dst == last && matches!(from, CoreVal::Dynamic(from, _) if *from == acc);
+        grows.then_some((*dst, sort, step))
+    }
+}
+
+/// What one turn of a loop adds to a sequence or a function it builds
+#[derive(Clone, Copy, Debug)]
+pub enum Growth<'a> {
+    Append(&'a CoreVal),
+    Put {
+        key: &'a CoreVal,
+        value: &'a CoreVal,
+    },
 }
 
 /// How a block ends: a normal edge with its value, a fault, which has no value, or a
@@ -381,84 +492,71 @@ pub(crate) enum InitDecision {
     Raise { index: usize, site: FaultSiteId },
 }
 
-type Temps = HashMap<TempId, CanonValue>;
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
 
 fn dynamic_init() -> DeclineReason {
     DeclineRule::RuntimeOperand.with_detail("an Init value known only at run time")
 }
 
-fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
-    match v {
-        CoreVal::Static(c) => Ok(c.clone()),
-        CoreVal::Dynamic(t, _) => p.get(t).cloned().ok_or_else(dynamic_init),
-    }
+fn known<T>(x: Result<T, Stop>) -> Result<T, DeclineReason> {
+    x.map_err(|_| dynamic_init())
 }
 
-fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
-    let Node::Bool(b) = value(p, v)?.node() else {
-        return Err(DeclineRule::OperandSort.with_detail("an Init condition that is no Boolean"));
-    };
-    Ok(b)
+/// Whether the walk reads a register as it goes, which only a run has the value of
+fn reads_register(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s,
+            Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            }
+        )
+    })
 }
 
 fn init_stmts(
     stmts: &[Stmt],
-    p: &mut Temps,
+    p: &mut Evaluator<'_>,
     mut emit: impl FnMut(InitAction) -> Result<(), DeclineReason>,
 ) -> Step {
-    for s in stmts {
-        match s {
-            Stmt::Let {
-                dst,
-                def: Def::Expr(CoreExpr::Val(v)),
-                ..
-            } => {
-                p.insert(*dst, value(p, v)?);
-            }
-            Stmt::Let {
-                def: Def::Expr(_), ..
-            }
-            | Stmt::If { .. }
-            | Stmt::Fold { .. }
-            | Stmt::Witness { .. } => {
-                return Err(dynamic_init());
-            }
-            Stmt::Let {
-                def: Def::ReadRegister { .. },
-                ..
-            } => {
-                return Err(DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: "an Init that reads a register as it runs".into(),
-                });
-            }
-            Stmt::Check { cond, site } => {
-                if !truth(p, cond)? {
-                    return Ok(ControlFlow::Break(*site));
-                }
-            }
-            Stmt::Effect { effect, .. } => emit(match effect {
-                Effect::WriteRegister { key, value: v } => InitAction::WriteRegister {
-                    key: key.clone(),
-                    value: value(p, v)?,
-                },
-                Effect::Print { label, value: v } => InitAction::Print {
-                    label: value(p, label)?,
-                    value: value(p, v)?,
-                },
-                Effect::PrintT { value: v } => InitAction::PrintT {
-                    value: value(p, v)?,
-                },
-            })?,
-        }
+    let mut refused = None;
+    let ran = p.stmts(stmts, &mut |p, effect| {
+        emit(match effect {
+            Effect::WriteRegister { key, value } => InitAction::WriteRegister {
+                key: key.clone(),
+                value: p.value(value)?,
+            },
+            Effect::Print { label, value } => InitAction::Print {
+                label: p.value(label)?,
+                value: p.value(value)?,
+            },
+            Effect::PrintT { value } => InitAction::PrintT {
+                value: p.value(value)?,
+            },
+        })
+        .map_err(|why| {
+            refused = Some(why);
+            Stop::Unknown
+        })
+    });
+    match ran {
+        Ok(()) => Ok(ControlFlow::Continue(())),
+        Err(Stop::Fails(site)) => Ok(ControlFlow::Break(site)),
+        Err(Stop::Unknown) => Err(match refused {
+            Some(why) => why,
+            None if reads_register(stmts) => DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "an Init that reads a register as it runs".into(),
+            },
+            None => dynamic_init(),
+        }),
     }
-    Ok(ControlFlow::Continue(()))
 }
 
 fn init_judge(
     mut judge: &Judge,
-    p: &mut Temps,
+    p: &mut Evaluator<'_>,
     checks: &mut Vec<InitAction>,
 ) -> Result<InitDecision, DeclineReason> {
     let mut current = None;
@@ -485,7 +583,7 @@ fn init_judge(
                 rest
             }
             Judge::If { cond, then, els } => {
-                if truth(p, cond)? {
+                if known(p.truth(cond))? {
                     then
                 } else {
                     els
@@ -498,12 +596,14 @@ fn init_judge(
 /// Bound every pass over the same occurrences, including the proofs before packing
 fn init_events(
     init: &Action,
+    tree: &Tree,
     control: Polling<'_>,
     mut emit: impl FnMut(InitEvent) -> Result<(), DeclineReason>,
 ) -> Result<(), ControlledError> {
     const MAX_INIT_STATES: u64 = 1 << 20;
     let mut generated = 0;
-    let _ = walk_init(init, HashMap::new(), control, &mut |event| {
+    let mut p = Evaluator::new(tree, TempId(0));
+    let _ = walk_init(init, &mut p, control, &mut |event| {
         generated += u64::from(matches!(event, InitEvent::Generated { .. }));
         if generated > MAX_INIT_STATES {
             return Err(DeclineReason::ResourceLimit {
@@ -519,11 +619,12 @@ fn init_events(
     Ok(())
 }
 
+/// Every temporary is bound once on a path, before its first use there, so the paths share `p`
 fn walk_init(
     a: &Action,
-    mut p: Temps,
+    p: &mut Evaluator<'_>,
     control: Polling<'_>,
-    emit: &mut impl FnMut(InitEvent) -> Result<(), DeclineReason>,
+    emit: &mut dyn FnMut(InitEvent) -> Result<(), DeclineReason>,
 ) -> Result<ControlFlow<()>, ControlledError> {
     control.tick()?;
     let event = match a {
@@ -532,52 +633,40 @@ fn walk_init(
         Action::Raise(site) | Action::Generate(Generated::Incomplete { site, .. }) => {
             InitEvent::Raise(*site)
         }
-        Action::Do(stmts, rest) => {
-            match init_stmts(stmts, &mut p, |e| emit(InitEvent::Effect(e)))? {
-                ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
-                ControlFlow::Break(site) => InitEvent::Raise(site),
-            }
-        }
+        Action::Do(stmts, rest) => match init_stmts(stmts, p, |e| emit(InitEvent::Effect(e)))? {
+            ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
+            ControlFlow::Break(site) => InitEvent::Raise(site),
+        },
         Action::Choose(xs) => {
             for x in xs {
-                if walk_init(x, p.clone(), control, emit)?.is_break() {
+                if walk_init(x, p, control, emit)?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             }
             return Ok(ControlFlow::Continue(()));
         }
         Action::If { cond, then, els } => {
-            return walk_init(if truth(&p, cond)? { then } else { els }, p, control, emit);
+            let taken = if known(p.truth(cond))? { then } else { els };
+            return walk_init(taken, p, control, emit);
         }
         Action::ForEach { plan, body } => {
-            let mut domains = Vec::with_capacity(plan.bounds.len());
-            for b in &plan.bounds {
-                let Domain::Set(set) = &b.domain else {
-                    return Err(dynamic_init().into());
-                };
-                match value(&p, set)?.node() {
-                    Node::Set(xs) => domains.push((b.elem, xs.to_vec())),
-                    Node::Bool(_)
-                    | Node::Int(_)
-                    | Node::Str(_)
-                    | Node::Model(_)
-                    | Node::Seq(_)
-                    | Node::Rec(_)
-                    | Node::Fun(_) => return Err(dynamic_init().into()),
-                }
-            }
-            return each_context(&domains, &mut p, &mut |p| {
-                walk_init(body, p.clone(), control, emit)
+            let walked = p.contexts(plan, eval::Way::Ahead, &mut |p| {
+                Ok(match walk_init(body, p, control, emit) {
+                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+                    ended => ControlFlow::Break(ended),
+                })
             });
+            return match known(walked)? {
+                ControlFlow::Continue(()) => Ok(ControlFlow::Continue(())),
+                ControlFlow::Break(ended) => ended,
+            };
         }
         Action::Found => return Err(dynamic_init().into()),
         Action::Generate(Generated::Complete { state, judge }) => {
-            let values = state
-                .iter()
-                .map(|v| value(&p, v))
-                .collect::<Result<_, _>>()?;
+            let values = state.iter().map(|v| known(p.value(v)));
+            let values = values.collect::<Result<_, _>>()?;
             let mut checks = Vec::new();
-            let decision = init_judge(judge, &mut p, &mut checks)?;
+            let decision = init_judge(judge, p, &mut checks)?;
             InitEvent::Generated {
                 values,
                 checks,
@@ -601,31 +690,14 @@ fn walk_init(
     })
 }
 
-/// Runs `f` once per member of the product of `domains`, the first of which varies fastest
-fn each_context(
-    domains: &[(TempId, Vec<CanonValue>)],
-    p: &mut Temps,
-    f: &mut dyn FnMut(&mut Temps) -> Result<ControlFlow<()>, ControlledError>,
-) -> Result<ControlFlow<()>, ControlledError> {
-    let Some(((elem, members), inner)) = domains.split_last() else {
-        return f(p);
-    };
-    for m in members {
-        p.insert(*elem, m.clone());
-        if each_context(inner, p, f)?.is_break() {
-            return Ok(ControlFlow::Break(()));
-        }
-    }
-    Ok(ControlFlow::Continue(()))
-}
-
 /// Whether the walk of Init ends with an error before it generates a state
 pub(super) fn init_only_fails(
     init: &Action,
+    tree: &Tree,
     control: Polling<'_>,
 ) -> Result<bool, ControlledError> {
     let mut first = None;
-    init_events(init, control, |event| {
+    init_events(init, tree, control, |event| {
         match event {
             InitEvent::Effect(_) => {}
             InitEvent::Generated { .. } => first = first.or(Some(false)),
@@ -640,10 +712,11 @@ pub(super) fn init_only_fails(
 pub(super) fn agreed(
     init: &Action,
     vars: &[VarId],
+    tree: &Tree,
     control: Polling<'_>,
 ) -> Result<Vec<Option<CanonValue>>, ControlledError> {
     let mut seen: Option<Vec<Option<CanonValue>>> = None;
-    init_events(init, control, |event| {
+    init_events(init, tree, control, |event| {
         if let InitEvent::Generated { values, .. } = event {
             let here = vars.iter().map(|v| values.get(v.index()).cloned());
             seen = Some(match seen.take() {
@@ -659,9 +732,13 @@ pub(super) fn agreed(
 }
 
 /// Prove every initial row is discarded before specializing an unreachable VIEW
-pub(super) fn all_pruned(init: &Action, control: Polling<'_>) -> Result<bool, ControlledError> {
+pub(super) fn all_pruned(
+    init: &Action,
+    tree: &Tree,
+    control: Polling<'_>,
+) -> Result<bool, ControlledError> {
     let mut pruned = true;
-    init_events(init, control, |event| {
+    init_events(init, tree, control, |event| {
         if let InitEvent::Generated {
             decision: InitDecision::Keep,
             ..
@@ -839,7 +916,7 @@ fn digest(expr: &CoreExpr) -> u64 {
         CoreExpr::Unary(op, _) => op.hash(&mut h),
         CoreExpr::Binary(op, ..) => op.hash(&mut h),
         CoreExpr::Insert { key, .. } => key.hash(&mut h),
-        CoreExpr::Arena { op, .. } => op.hash(&mut h),
+        CoreExpr::Arena { op, held, .. } => (op, held).hash(&mut h),
         CoreExpr::Val(_)
         | CoreExpr::Select { .. }
         | CoreExpr::Set(_)
@@ -847,6 +924,7 @@ fn digest(expr: &CoreExpr) -> u64 {
         | CoreExpr::MakeSeq(_)
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. } => {}
     }
     each_operand(expr, &mut |v| match v {
@@ -882,11 +960,14 @@ fn same(a: &CoreExpr, b: &CoreExpr) -> bool {
     match (a, b) {
         (CoreExpr::Convert { value: x, .. }, CoreExpr::Convert { value: y, .. }) => x == y,
         (
-            CoreExpr::Arena { op, args, .. },
+            CoreExpr::Arena { op, held, args, .. },
             CoreExpr::Arena {
-                op: o, args: xs, ..
+                op: o,
+                held: h,
+                args: xs,
+                ..
             },
-        ) => op == o && args == xs,
+        ) => op == o && held == h && args == xs,
         _ => a == b,
     }
 }
@@ -1095,6 +1176,11 @@ impl CoreBuilder {
         &self.sites
     }
 
+    /// The recorded fault site `id`
+    pub fn fault_site(&self, id: FaultSiteId) -> &FaultSite {
+        &self.sites[usize::try_from(id.0).expect("site index fits usize")]
+    }
+
     /// Where the builder stands, to take back what a trial walk writes from here
     pub fn mark(&self) -> Mark {
         Mark {
@@ -1103,6 +1189,20 @@ impl CoreBuilder {
             scopes: self.scopes.len(),
             effects: self.effects,
             lift: self.lift,
+        }
+    }
+
+    /// Whether no temporary, site or effect was written since `mark`
+    pub fn wrote_nothing(&self, mark: Mark) -> bool {
+        (self.temps.len(), self.sites.len(), self.effects) == (mark.temps, mark.sites, mark.effects)
+    }
+
+    /// The fault a walk since `mark` ended with at `site`, where it wrote nothing else
+    pub fn only_raised(&self, mark: Mark, site: FaultSiteId) -> Option<&FaultSite> {
+        let quiet = (self.temps.len(), self.effects) == (mark.temps, mark.effects);
+        match self.sites.get(mark.sites..)? {
+            [only] if quiet && only.id == site => Some(only),
+            _ => None,
         }
     }
 
@@ -1202,6 +1302,7 @@ impl CoreBuilder {
             | CoreExpr::MakeSeq(_)
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => None,
         };
@@ -1415,6 +1516,45 @@ pub(super) fn stmts_need_runtime(stmts: &[Stmt]) -> bool {
     found
 }
 
+/// Whether a constant in `stmts`, or the `result` after them, holds a set TLC fails to sort
+pub(super) fn holds_unsorted(stmts: &[Stmt], result: Option<&CoreVal>) -> bool {
+    #[derive(Default)]
+    struct Unsorted(bool);
+    impl Unsorted {
+        fn constant(&mut self, v: &CanonValue) {
+            self.0 |= v.sort().holds_unsorted();
+        }
+    }
+    impl<'a> Visit<'a> for Unsorted {
+        fn seen(&mut self, event: Seen<'a>) {
+            match event {
+                Seen::State(_, CoreVal::Static(v))
+                | Seen::Coerce(CoreVal::Static(v), _)
+                | Seen::Key(v)
+                | Seen::Val(CoreVal::Static(v), _) => self.constant(v),
+                Seen::Let(..)
+                | Seen::Producer(..)
+                | Seen::State(_, CoreVal::Dynamic(..))
+                | Seen::Coerce(CoreVal::Dynamic(..), _)
+                | Seen::Val(CoreVal::Dynamic(..), _) => {}
+            }
+        }
+
+        fn image(&mut self, graph: &'a [(CanonValue, CanonValue)]) {
+            for (k, v) in graph {
+                self.constant(k);
+                self.constant(v);
+            }
+        }
+    }
+    let mut found = Unsorted::default();
+    found.stmts(stmts);
+    if let Some(v) = result {
+        found.read(v);
+    }
+    found.0
+}
+
 /// Whether evaluating a state check needs the checker's runtime
 pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
     block_needs_runtime(&inv.body)
@@ -1474,6 +1614,7 @@ mod tests {
         let mut received = 0;
         let result = init_events(
             &init,
+            &tree,
             Polling::new(&Unbounded, &PollState::default()),
             |_| {
                 received += 1;
@@ -1528,6 +1669,7 @@ mod tests {
         };
         let expr = CoreExpr::Set(Box::new(SetExpr {
             capacity: 1,
+            held: warpspec_value::canon::Held::ANY,
             source: SetSource::Comprehension {
                 kind: Collect::Map,
                 plan: IterPlan {

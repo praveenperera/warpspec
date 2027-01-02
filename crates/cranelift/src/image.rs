@@ -130,6 +130,7 @@ imports! {
     105 => Arena(ArenaFn::RecOfVec),
     106 => Arena(ArenaFn::FunOfVec),
     107 => Arena(ArenaFn::IsABag),
+    108 => Arena(ArenaFn::IsInjective),
     254 => ArenaCtx,
     255 => I128,
 }
@@ -287,38 +288,12 @@ enum Target {
     Internal(u32),
 }
 
-/// A function an image exports
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Export<'a> {
-    pub(crate) name: &'a str,
-    /// Whether its native signature starts with a context pointer it ignores, as the model
-    /// ABI's table calls it, so the host's table points at the code itself
-    pub(crate) ctx: bool,
-}
-
-impl<'a> Export<'a> {
-    /// `name` called with its own parameters only
-    pub(crate) const fn plain(name: &'a str) -> Self {
-        Export { name, ctx: false }
-    }
-
-    /// `name` called as the model ABI calls a table entry, with the context pointer first
-    pub(crate) const fn abi(name: &'a str) -> Self {
-        Export { name, ctx: true }
-    }
-}
-
 impl Image {
     /// Compiles the functions `exports` of `m` and their private callees, as functions
     /// whose by-value parameters are scalars, references are pointers and the sink is a
-    /// [`crate::Sink`] pointer last, after an ignored context pointer for an [`Export::abi`];
-    /// `runtime` says whether the code may call the checker's runtime, which it must then be
-    /// loaded with
-    pub(crate) fn compile(
-        m: &Module,
-        exports: &[Export<'_>],
-        runtime: bool,
-    ) -> Result<Self, Error> {
+    /// [`crate::Sink`] pointer last; `runtime` says whether the code may call the checker's
+    /// runtime, which it must then be loaded with
+    pub(crate) fn compile(m: &Module, exports: &[&str], runtime: bool) -> Result<Self, Error> {
         let isa = host_isa()?;
         let call_conv = isa.default_call_conv();
         let consts = consts(m)?;
@@ -341,7 +316,7 @@ impl Image {
         while funcs.len() < exports.len() + syms.internal.len() {
             let k = funcs.len();
             let (name, entry) = match exports.get(k) {
-                Some(export) => (export.name, lower::Entry::Export { ctx: export.ctx }),
+                Some(&export) => (export, lower::Entry::Export),
                 None => (
                     syms.internal[k - exports.len()].as_str(),
                     lower::Entry::Internal,
@@ -352,8 +327,8 @@ impl Image {
                 .ok_or_else(|| Error::new(name, "the model has no such function"))?;
             let name = f.name.as_str();
             let sig = match entry {
-                lower::Entry::Export { ctx } => {
-                    crate::signature(f, call_conv, ctx).map_err(|e| Error::new(name, e))?
+                lower::Entry::Export => {
+                    crate::signature(f, call_conv).map_err(|e| Error::new(name, e))?
                 }
                 lower::Entry::Internal => lower::internal_signature(f, &syms),
             };
@@ -822,7 +797,7 @@ mod tests {
 
     #[test]
     fn import_ids_are_unique_and_reversible() {
-        assert_eq!(IMPORT_HASH, 0x028d_12b4_80c4_99ff);
+        assert_eq!(IMPORT_HASH, 0x83ae_dbfe_5a1f_ee65);
         let mut seen = [false; 256];
         for import in HostFn::ALL
             .into_iter()

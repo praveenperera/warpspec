@@ -2,7 +2,7 @@
 //
 //   template <typename S> ws_u32 successors(const State& s, S& sink);
 //   ws_u32 invariants_hold(const State& s);   // 0, or the code of the first that fails
-//   ws_u64 fingerprint(const State& s);       // never 0; only ws_key calls it
+//   bool fingerprint(const State& s, ws_u64& key);  // false where the key trapped; never 0
 //
 // and `successors` calls sink.generated(), sink.emit(t) and sink.overflow(), the Sink of the
 // Rust models, and sink.pruned(code) for a successor CONSTRAINT or ACTION_CONSTRAINT pruned
@@ -21,42 +21,28 @@
 
 #define WS_KERNEL extern "C" __global__ void
 
-// a probe sequence this long means the table is effectively full
-#define WS_MAX_PROBE (1u << 16)
+// WS_ERR_*, WS_ST_*, WS_CTL_*, WS_STOP_*, WS_FLAG_*, WS_CSET_* and the other WS_ constants no line
+// here defines are those of abi/src/kernel.rs, which the host writes ahead of the prelude
 
-#define WS_ERR_INVARIANT 1ull
-#define WS_ERR_FRONTIER_FULL 2ull
-#define WS_ERR_ENCODING 4ull
-#define WS_ERR_TABLE_FULL 8ull
-#define WS_ERR_DEADLOCK 16ull
-#define WS_ERR_SET_FULL 32ull
+// `fingerprint` returns false when evaluating the key trapped, and then `key` is not the
+// state's: looked up or inserted, it could be another state's and drop this one unchecked. No
+// kernel calls `fingerprint` itself, so every trapped key goes one of these two ways
 
-// the control words, warpspec_ptx::abi: the states in the level, whether the search stopped
-// (1) or paused for the host to grow a buffer (2), the depth and widest level so far, and the
-// generated counters as they stood before the level
-#define WS_CTL_N 0
-#define WS_CTL_STOPPED 1
-#define WS_CTL_DEPTH 2
-#define WS_CTL_WIDEST 3
-#define WS_CTL_SNAP 4
-#define WS_STOP_DONE 1ull
-#define WS_STOP_PAUSE 2ull
-// the level kernels' flags: a state with no successor is a deadlock; a new state's invariants
-// are left to ws_check, which the compact and spill searches run once the visited set has
-// dropped the states it holds
-#define WS_FLAG_DEADLOCK 1ull
-#define WS_FLAG_DEFER_INV 2ull
-// visited pointer in ws_expand_sym is a compact set (nb buckets) rather than an FpTable
-#define WS_FLAG_CSET 4ull
-// the plain search's table is a dense bitmap of `cap` words indexed by a one-word state itself
-// (warpspec_ptx::abi::FLAG_DENSE): the host sets it only for a model whose fingerprint is a
-// bijection of that word, so a bit stands for exactly the state a fingerprint would
-#define WS_FLAG_DENSE 8ull
+/// The key a kernel looks up or inserts. False, with WS_ERR_ENCODING in `err`, for a state that has
+/// none, which the kernel must neither look up nor store
+WS_FN bool ws_key(const State& s, ws_u64& key, ws_u64& err) {
+    if (fingerprint(s, key)) {
+        return true;
+    }
+    err |= WS_ERR_ENCODING;
+    return false;
+}
 
-/// The key a kernel looks up, inserts or writes back: the one call of the model's
-/// `fingerprint`. Where evaluating the key fails the model traps, which ends the launch with
-/// an error before this returns, so no kernel holds a key for a state that has none
-WS_FN ws_u64 ws_key(const State& s) { return fingerprint(s); }
+/// The key and invariant code of a state the host reads back. WS_INV_OVERFLOW stands for a
+/// trapped key, and the host refuses it before it reads `key`
+WS_FN ws_u32 ws_key_and_code(const State& s, ws_u64& key) {
+    return fingerprint(s, key) ? invariants_hold(s) : WS_INV_OVERFLOW;
+}
 
 // a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
 // plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
@@ -83,8 +69,8 @@ WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp, const ws_u64* err_w
     ws_u64 window = cap < WS_MAX_PROBE ? cap : WS_MAX_PROBE;
     for (ws_u64 probes = 0; probes < window; probes++) {
         // near full every probe walks most of the window, so a thread polls the shared bits
-        // every 256 probes to stop with the rest; short probes never reach the load
-        if ((probes & 255u) == 255u && err_word != 0
+        // as WS_POLL_MASK spaces them to stop with the rest; short probes never reach the load
+        if ((probes & WS_POLL_MASK) == WS_POLL_MASK && err_word != 0
             && (ws_load_relaxed(err_word) & WS_ERR_TABLE_FULL) != 0) {
             return 2;
         }
@@ -123,7 +109,7 @@ WS_FN ws_u32 ws_dense_insert(ws_u64* bits, ws_u64 words, ws_u64 key) {
     return (old & mask) == 0 ? 1u : 0u;
 }
 
-/// Warp-reduces the four counters and adds them into stats[0..4] from lane 0; every lane of
+/// Warp-reduces the four counters and adds them into the stats words from lane 0; every lane of
 /// the warp must reach this, so callers guard work with `if`, not `return`
 WS_FN void ws_flush(ws_u64* stats, ws_u64 a, ws_u64 b, ws_u64 c, ws_u64 e) {
     for (int o = 16; o > 0; o >>= 1) {
@@ -133,30 +119,31 @@ WS_FN void ws_flush(ws_u64* stats, ws_u64 a, ws_u64 b, ws_u64 c, ws_u64 e) {
         e |= __shfl_xor_sync(0xffffffffu, e, o);
     }
     if ((threadIdx.x & 31u) == 0) {
-        atomicAdd(stats, a);
-        atomicAdd(stats + 1, b);
-        atomicAdd(stats + 2, c);
-        atomicOr(stats + 3, e);
+        atomicAdd(stats + WS_ST_GEN_ALL, a);
+        atomicAdd(stats + WS_ST_GEN_IN, b);
+        atomicAdd(stats + WS_ST_ADDED, c);
+        atomicOr(stats + WS_ST_ERR, e);
     }
 }
 
-/// Adds a thread's lowest failed-invariant code to stats[4] as `u32::MAX - inv`, so the most
+/// Adds a thread's lowest failed-invariant code to WS_ST_INV as `WS_INV_KEY_TOP - inv`, so the most
 /// of them is the lowest code and zero means none
 WS_FN void ws_flush_inv(ws_u64* stats, ws_u32 inv) {
     if (inv != 0) {
-        atomicMax(stats + 4, (ws_u64)(0xffffffffu - inv));
+        atomicMax(stats + WS_ST_INV, (ws_u64)(WS_INV_KEY_TOP - inv));
     }
 }
 
 /// The single emit site: insert the fingerprint, and on a new state check the invariants
-/// (unless WS_FLAG_DEFER_INV leaves them to ws_check) and append it to the next frontier
+/// (unless WS_FLAG_DEFER_INV leaves them to ws_check) and append it to the next frontier. A
+/// state whose fingerprint trapped stops the search
 struct DevSink {
     ws_u64* table;
     ws_u64 cap;
     ws_u64* next;
     ws_u64* next_len;
     ws_u64 next_cap;
-    // the launch's error bits, stats[3], where a full table is published at once
+    // the launch's error bits, WS_ST_ERR, where a full table is published at once
     ws_u64* err_word;
     bool check_inv;
     // `table` is a dense bitmap of `cap` words keyed by the state's one word
@@ -201,11 +188,19 @@ struct DevSink {
         // being the state the thread expands, so a liveness pass would record the edge (the
         // two fingerprints, and the action for fairness) before the duplicate check below
         // drops it
+        ws_u32 r;
 #if WS_W == 1
-        ws_u32 r = dense ? ws_dense_insert(table, cap, s[0]) : ws_insert(table, cap, ws_key(s), err_word);
-#else
-        ws_u32 r = ws_insert(table, cap, ws_key(s), err_word);
+        if (dense) {
+            r = ws_dense_insert(table, cap, s[0]);
+        } else
 #endif
+        {
+            ws_u64 fp;
+            if (!ws_key(s, fp, err)) {
+                return;
+            }
+            r = ws_insert(table, cap, fp, err_word);
+        }
         if (r == 2) {
             err |= WS_ERR_TABLE_FULL;
             // published now rather than at the flush, so every other warp stops probing
@@ -240,7 +235,7 @@ WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len,
     s.next = next;
     s.next_len = next_len;
     s.next_cap = next_cap;
-    s.err_word = stats + 3;
+    s.err_word = stats + WS_ST_ERR;
     s.check_inv = (flags & WS_FLAG_DEFER_INV) == 0;
     s.dense = (flags & WS_FLAG_DENSE) != 0;
     s.gen_all = 0;
@@ -343,17 +338,17 @@ WS_KERNEL ws_step(ws_u64* next_len, const ws_u64* stats, ws_u64* ctl, ws_u64 gro
         return;
     }
     ws_u64 n = *next_len;
-    if (stats[3] != 0 || n == 0) {
+    if (stats[WS_ST_ERR] != 0 || n == 0) {
         ctl[WS_CTL_STOPPED] = WS_STOP_DONE;
         return;
     }
     ctl[WS_CTL_N] = n;
     ctl[WS_CTL_DEPTH] += 1;
     ctl[WS_CTL_WIDEST] = ctl[WS_CTL_WIDEST] > n ? ctl[WS_CTL_WIDEST] : n;
-    ctl[WS_CTL_SNAP] = stats[0];
-    ctl[WS_CTL_SNAP + 1] = stats[1];
+    ctl[WS_CTL_SNAP] = stats[WS_ST_GEN_ALL];
+    ctl[WS_CTL_SNAP + 1] = stats[WS_ST_GEN_IN];
     *next_len = 0;
-    if (stats[2] >= grow_at || n >= front_at) {
+    if (stats[WS_ST_ADDED] >= grow_at || n >= front_at) {
         ctl[WS_CTL_STOPPED] = WS_STOP_PAUSE;
     }
 }
@@ -402,24 +397,21 @@ WS_KERNEL ws_check(const ws_u64* states, ws_u64 n, ws_u64* stats) {
     ws_flush_inv(stats, inv);
 }
 
-/// Each state's fingerprint, for a host that keeps the visited set itself (--spill)
-WS_KERNEL ws_fingerprints(const ws_u64* states, ws_u64 n, ws_u64* out) {
+/// Each state's fingerprint, for a host that keeps the visited set itself (--spill). A state
+/// whose key trapped sets WS_ERR_ENCODING in stats' error bits and writes none
+WS_KERNEL ws_fingerprints(const ws_u64* states, ws_u64 n, ws_u64* out, ws_u64* stats) {
     ws_u64 tid = ws_tid();
     if (tid < n) {
-        out[tid] = ws_key(ws_load(states + tid * WS_W));
+        ws_u64 fp, err = 0;
+        if (ws_key(ws_load(states + tid * WS_W), fp, err)) {
+            out[tid] = fp;
+        } else {
+            atomicOr(stats + WS_ST_ERR, err);
+        }
     }
 }
 
 // ---- the compact visited set (--compact), store/src/cset.rs on the device ----
-
-#define WS_CSET_WORDS 8u
-#define WS_CSET_MAX_D 7ull
-#define WS_CSET_COUNT_SHIFT 56u
-#define WS_CSET_WIDE_BITS 40u
-#define WS_CSET_WIDE_NB (1ull << 28)
-#define WS_CSET_ENTRY_BITS (7u * 64u + WS_CSET_COUNT_SHIFT)
-// most entries that start in one word: every layout's entries are at least WIDE_BITS wide
-#define WS_CSET_PER_WORD 2u
 
 struct WsGeo {
     ws_u64 nb;
@@ -432,9 +424,9 @@ WS_FN ws_u64 ws_mask(ws_u32 bits) { return bits >= 64 ? ~0ull : (1ull << bits) -
 
 WS_FN ws_u64 ws_cset_mix(ws_u64 x) {
     x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
+    x *= WS_CSET_MIX_1;
     x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ull;
+    x *= WS_CSET_MIX_2;
     return x ^ (x >> 33);
 }
 
@@ -572,7 +564,8 @@ WS_FN bool ws_cset_add(ws_u64* v, const WsGeo& g, ws_u64 fp) {
     return false;
 }
 
-/// Appends each candidate the compact set lacks to `next`
+/// Appends each candidate the compact set lacks to `next`, and records in `stats` one whose
+/// key trapped
 WS_KERNEL ws_filter(const ws_u64* cand, ws_u64 n_cand, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
                     const ws_u64* v, ws_u64 nb, ws_u64* stats) {
     ws_u64 tid = ws_tid();
@@ -580,13 +573,14 @@ WS_KERNEL ws_filter(const ws_u64* cand, ws_u64 n_cand, ws_u64* next, ws_u64* nex
     if (tid < n_cand) {
         WsGeo g = ws_geo(nb);
         State s = ws_load(cand + tid * WS_W);
-        if (!ws_cset_has(v, g, ws_key(s))) {
+        ws_u64 fp;
+        if (ws_key(s, fp, err) && !ws_cset_has(v, g, fp)) {
             added = 1;
             ws_u64 k = atomicAdd(next_len, 1ull);
             if (k < next_cap) {
                 ws_store(next + k * WS_W, s);
             } else {
-                err = WS_ERR_FRONTIER_FULL;
+                err |= WS_ERR_FRONTIER_FULL;
             }
         }
     }
@@ -599,7 +593,8 @@ WS_KERNEL ws_vinsert(const ws_u64* cur, ws_u64 n, ws_u64* v, ws_u64 nb, ws_u64* 
     ws_u64 lost = 0, err = 0;
     if (tid < n) {
         WsGeo g = ws_geo(nb);
-        if (!ws_cset_add(v, g, ws_key(ws_load(cur + tid * WS_W)))) {
+        ws_u64 fp;
+        if (ws_key(ws_load(cur + tid * WS_W), fp, err) && !ws_cset_add(v, g, fp)) {
             lost = 1;
             err = WS_ERR_SET_FULL;
         }
@@ -663,7 +658,10 @@ struct SymSink {
 
     WS_FN void emit(const State& s) {
         gen_in += 1;
-        ws_u64 fp = ws_key(s);
+        ws_u64 fp;
+        if (!ws_key(s, fp, err)) {
+            return;
+        }
         if (cap_or_nb != 0) {
             bool hit = use_cset ? ws_cset_has(visited, geo, fp) : ws_contains(visited, cap_or_nb, fp);
             if (hit) {
@@ -671,7 +669,7 @@ struct SymSink {
             }
         }
         ws_u32 my_ord = ord;
-        if (ord < 0xffffffffu) {
+        if (ord < WS_SATURATED) {
             ord += 1;
         }
         ws_u64 k = atomicAdd(cand_len, 1ull);
@@ -738,10 +736,10 @@ WS_KERNEL ws_sym_commit(const ws_u64* cand, const ws_u64* cand_fp, const ws_u32*
         ws_u64 src = (ws_u64)winners[tid];
         State s = ws_load(cand + src * WS_W);
         if (cap != 0) {
-            ws_u32 r = ws_insert(table, cap, cand_fp[src], stats + 3);
+            ws_u32 r = ws_insert(table, cap, cand_fp[src], stats + WS_ST_ERR);
             if (r == 2) {
                 err |= WS_ERR_TABLE_FULL;
-                atomicOr(stats + 3, WS_ERR_TABLE_FULL);
+                atomicOr(stats + WS_ST_ERR, WS_ERR_TABLE_FULL);
                 continue;
             }
             if (r == 0) {
@@ -792,12 +790,6 @@ WS_KERNEL ws_sym_commit(const ws_u64* cand, const ws_u64* cand_fp, const ws_u32*
 // outcome reads, and ws_tr_ordered writes one record per copy of each from the offsets the
 // count pass's generated counts give
 
-#define WS_TR_NO_SLOT 0xffffffffu
-
-/// Where ws_tr_count's counts stop: the host refuses a state that reaches it rather than lay
-/// out a wrapped count that ws_tr_emit would write past
-#define WS_TR_SATURATED 0xffffffffu
-
 /// Whether a pruned successor's failed check is a sequence cut short, which the trace reads
 /// as a successor that overflowed
 WS_FN bool ws_tr_truncated(ws_u32 code) { return PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED; }
@@ -806,6 +798,8 @@ WS_FN bool ws_tr_truncated(ws_u32 code) { return PRUNED_TRUNCATED != 0u && code 
 WS_FN bool ws_tr_pruned_inv(ws_u32 code) { return !ws_tr_truncated(code) && (code & PRUNED_PROPERTY) == 0u; }
 
 /// Counts a state's kept successors and failed pruned ones, and finds its first overflow
+/// A count stops at WS_SATURATED: the host refuses a state that reaches it rather than lay out a
+/// wrapped count that ws_tr_emit would write past
 struct WsTrCount {
     ws_u32 kids;
     ws_u32 over;
@@ -817,13 +811,13 @@ struct WsTrCount {
     ws_u32 pruned_n;
 
     WS_FN bool trace_kept(ws_u32 k, ws_u32 j, const State& t) {
-        kids = j > WS_TR_SATURATED - kids ? WS_TR_SATURATED : kids + j;
+        kids = j > WS_SATURATED - kids ? WS_SATURATED : kids + j;
         return false;
     }
 
     template <unsigned long long N>
     WS_FN bool trace_overflow(ws_u32 k, ws_u64 at, bool check, const ws_array<ws_u64, N>& from) {
-        if (over == WS_TR_NO_SLOT && trunc == WS_TR_NO_SLOT) {
+        if (over == WS_NO_SLOT && trunc == WS_NO_SLOT) {
             over = k;
             site = at;
         }
@@ -832,10 +826,10 @@ struct WsTrCount {
 
     template <unsigned long long N> WS_FN bool trace_pruned(ws_u32 k, ws_u32 code, const ws_array<ws_u64, N>& from) {
         if (ws_tr_truncated(code)) {
-            if (over == WS_TR_NO_SLOT && trunc == WS_TR_NO_SLOT) {
+            if (over == WS_NO_SLOT && trunc == WS_NO_SLOT) {
                 trunc = k;
             }
-        } else if (ws_tr_pruned_inv(code) && pruned_n != WS_TR_SATURATED) {
+        } else if (ws_tr_pruned_inv(code) && pruned_n != WS_SATURATED) {
             pruned_n += 1;
         }
         return false;
@@ -859,8 +853,8 @@ struct WsTrEmit {
     ws_u64 pat;
 
     WS_FN bool trace_kept(ws_u32 k, ws_u32 j, const State& t) {
-        ws_u64 h = ws_key(t);
-        ws_u32 c = invariants_hold(t);
+        ws_u64 h;
+        ws_u32 c = ws_key_and_code(t, h);
         for (ws_u32 i = 0; i < j; i++) {
             ws_store(out + at * WS_W, t);
             fp[at] = h;
@@ -882,7 +876,7 @@ struct WsTrEmit {
             pcode[pat] = c;
             pslot[pat] = k;
             // capped as the count is and as the PTX kernel stores it, never wrapped
-            pafter[pat] = at - at0 < WS_TR_SATURATED ? (ws_u32)(at - at0) : WS_TR_SATURATED;
+            pafter[pat] = at - at0 < WS_SATURATED ? (ws_u32)(at - at0) : WS_SATURATED;
             for (unsigned long long j = 0; j < N; j++) {
                 pit[pat * N + j] = from[j];
             }
@@ -915,8 +909,7 @@ struct WsTrOrdered {
         ws_u64 h = 0;
         ws_u32 v = 0;
         if (o == TRACED_KEPT) {
-            h = ws_key(t);
-            v = invariants_hold(t);
+            v = ws_key_and_code(t, h);
         }
         for (ws_u32 i = 0; i < j; i++) {
             slot[at] = k;
@@ -941,13 +934,14 @@ WS_KERNEL ws_tr_eval(const ws_u64* cur, ws_u64 n, ws_u64* fp, ws_u32* code) {
     ws_u64 tid = ws_tid();
     if (tid < n) {
         State s = ws_load(cur + tid * WS_W);
-        fp[tid] = ws_key(s);
-        code[tid] = invariants_hold(s);
+        ws_u64 key;
+        code[tid] = ws_key_and_code(s, key);
+        fp[tid] = key;
     }
 }
 
 /// Per state of `cur`: its kept successors, what `successors` returns, the slot of its first
-/// build that overflows (WS_TR_NO_SLOT for none) and its overflow site, as the CPU runner's
+/// build that overflows (WS_NO_SLOT for none) and its overflow site, as the CPU runner's
 /// `overflow_action` names them, a sequence a pruned successor cuts short included, and its
 /// failed pruned successors
 WS_KERNEL ws_tr_count(const ws_u64* cur, ws_u64 n, ws_u32* kids, ws_u32* generated, ws_u32* over,
@@ -957,16 +951,15 @@ WS_KERNEL ws_tr_count(const ws_u64* cur, ws_u64 n, ws_u32* kids, ws_u32* generat
         State s = ws_load(cur + tid * WS_W);
         WsTrCount c;
         c.kids = 0;
-        c.over = WS_TR_NO_SLOT;
-        c.site = 0xffffffffffffffffull;
-        c.trunc = WS_TR_NO_SLOT;
+        c.over = WS_NO_SLOT;
+        c.site = WS_NO_SITE;
+        c.trunc = WS_NO_SLOT;
         c.pruned_n = 0;
         generated[tid] = traced_successors(s, c);
         kids[tid] = c.kids;
-        over[tid] = c.over != WS_TR_NO_SLOT ? c.over : c.trunc;
-        // host/src/generated.rs's TRUNCATED_SITE for a cut, and its NO_SITE for no overflow
-        over_site[tid] = c.over != WS_TR_NO_SLOT ? c.site
-            : (c.trunc != WS_TR_NO_SLOT ? 0xfffffffffffffffeull : 0xffffffffffffffffull);
+        over[tid] = c.over != WS_NO_SLOT ? c.over : c.trunc;
+        over_site[tid] = c.over != WS_NO_SLOT ? c.site
+            : (c.trunc != WS_NO_SLOT ? WS_TRUNCATED_SITE : WS_NO_SITE);
         npruned[tid] = c.pruned_n;
     }
 }

@@ -23,11 +23,16 @@ fn build(name: &str, defines: &[&str]) -> PathBuf {
 
 /// The fixture `source` built into a shared library named `name`, as [`build`]
 fn build_from(source: &str, name: &str, defines: &[&str]) -> PathBuf {
+    build_against("../../include", source, name, defines)
+}
+
+/// [`build_from`] with the header in `include`, a directory under the fixtures
+fn build_against(include: &str, source: &str, name: &str, defines: &[&str]) -> PathBuf {
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("model_abi").join(format!("{name}.{}", std::env::consts::DLL_EXTENSION));
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let mut cmd = Command::new(&cc);
-    cmd.args(["-std=c99", "-O2", "-shared", "-fPIC", "-I"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("include")).args(defines).arg(fixtures().join(source)).arg("-o").arg(&out);
+    cmd.args(["-std=c11", "-O2", "-shared", "-fPIC", "-I"]).arg(fixtures().join(include)).args(defines).arg(fixtures().join(source)).arg("-o").arg(&out);
     let res = cmd.output().unwrap_or_else(|e| panic!("run {cc}: {e}"));
     assert!(res.status.success(), "{cc} failed: {}", String::from_utf8_lossy(&res.stderr));
     out
@@ -39,7 +44,7 @@ fn host(args: &[&str]) -> (bool, Value, String) {
 
 /// `warpspec-host` with `args`, run in `dir`
 fn host_in(dir: &Path, args: &[&str]) -> (bool, Value, String) {
-    let out = warpspec_host().args(args).current_dir(dir).output().expect("run warpspec-host");
+    let out = warpspec_host().args(args).current_dir(dir).env_remove("RUST_BACKTRACE").output().expect("run warpspec-host");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let json = stdout.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     (out.status.success(), json, String::from_utf8_lossy(&out.stderr).into_owned())
@@ -135,15 +140,32 @@ fn startup_effects_run_before_the_first_check() {
     assert_eq!(xs, [0, 1, 2], "{v}");
 }
 
-/// A library built before the ordered walk cannot say which failure TLC meets first, so the
-/// breadth-first search refuses it with no answer rather than find one it cannot place
+/// Version 11 numbers no effect by its place in Init's order, so a search that checks each
+/// state as Init generates it has no order to follow. A simulation does all of Init before its
+/// first check, so that one answers, and a depth-first search of a model that writes registers
+/// is refused whatever the version
 #[test]
-fn a_library_without_the_ordered_walk_is_refused() {
+fn an_older_runtime_library_answers_where_its_start_comes_first() {
     let old = build_from("runtime_start.c", "runtime_start_v11", &["-DABI_V11"]);
-    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", old.to_str().unwrap(), "--threads", "1"]);
-    assert!(!ok, "{v}");
-    assert!(stderr.contains("model ABI version 21"), "{stderr}");
-    assert!(v["distinct"].is_null() && v["violation"].is_null(), "{v}");
+    let old = old.to_str().unwrap();
+    let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", old, "--threads", "1"]);
+    assert!(!ok && v["distinct"].is_null(), "{v}");
+    assert!(stderr.contains("Init prints or writes registers, and a library of a model ABI version before 12"), "{stderr}");
+    let new = build_from("runtime_start.c", "runtime_start_simulated", &[]);
+    let new = new.to_str().unwrap();
+    let walk = |lib: &str| {
+        let (ok, mut v, stderr) = host(&["gen-cpu-simulate", "--lib", lib, "--threads", "1", "--num-traces", "5", "--depth", "4", "--seed", "3"]);
+        assert!(ok, "{v} {stderr}");
+        let mut walk = v["simulation"].take();
+        assert!(walk.as_object_mut().unwrap().remove("states_per_s").is_some(), "{walk}");
+        walk
+    };
+    assert_eq!(walk(old), walk(new));
+    for lib in [old, new] {
+        let (ok, v, stderr) = host(&["gen-cpu-dfid", "--lib", lib, "--max-depth", "3"]);
+        assert!(!ok && v["distinct"].is_null(), "{v}");
+        assert!(stderr.contains("writes TLC's registers"), "{stderr}");
+    }
 }
 
 /// Filling the small jug raises TLC's error where the big one holds 4 gallons, the seventh
@@ -310,4 +332,187 @@ fn view_liveness_needs_the_tableau_atoms_of_version_11() {
     assert!(ok, "{stderr}");
     assert_eq!(v["status"], "ok", "{v}");
     assert_eq!(counts(&v), (2, 2, 2), "{v}");
+}
+
+/// The releases that read model libraries, each with the version its header defines
+const RELEASES: [(&str, u32); 3] = [("v0.2.1", 6), ("v0.3.2", 15), ("v0.4.0", 17)];
+
+/// The builds of `ring.c` every release's header compiles, by what they make the model do
+const RINGS: [(&str, &[&str]); 15] = [
+    ("plain", &[]),
+    ("violation", &["-DBELOW"]),
+    ("error", &["-DRAISES"]),
+    ("pruned_checked", &["-DBELOW", "-DPRUNES", "-DCHECKS"]),
+    ("pruned_unchecked", &["-DBELOW", "-DPRUNES"]),
+    ("pruned_nothing_to_check", &["-DPRUNES"]),
+    ("one_name_violation", &["-DBELOW", "-DONE_NAME"]),
+    ("one_name_error", &["-DRAISES", "-DONE_NAME"]),
+    ("one_name_pruned_checked", &["-DBELOW", "-DPRUNES", "-DCHECKS", "-DONE_NAME"]),
+    ("prints", &["-DRUNTIME"]),
+    ("prints_violation", &["-DBELOW", "-DRUNTIME"]),
+    ("prints_pruned_checked", &["-DBELOW", "-DPRUNES", "-DCHECKS", "-DRUNTIME"]),
+    ("stutters", &["-DEVENTUALLY"]),
+    ("returns", &["-DEVENTUALLY", "-DFAIR"]),
+    ("prints_stutters", &["-DEVENTUALLY", "-DRUNTIME"]),
+];
+
+/// The builds only a header of version 9 and later compiles
+const LATER_RINGS: [(&str, &[&str]); 4] = [
+    ("batch", &["-DBELOW", "-DPRUNES", "-DCHECKS", "-DBATCH"]),
+    ("batch_error", &["-DRAISES", "-DBATCH"]),
+    ("arena", &["-DBELOW", "-DARENA"]),
+    ("arena_error", &["-DRAISES", "-DARENA"]),
+];
+
+const RING_RUNS: [(&str, &[&str]); 5] = [
+    ("bfs", &["gen-cpu-bfs", "--threads", "1"]),
+    ("bfs_untraced", &["gen-cpu-bfs", "--threads", "1", "--no-trace"]),
+    ("compact", &["gen-cpu-bfs", "--threads", "1", "--compact", "1024"]),
+    ("dfid", &["gen-cpu-dfid", "--max-depth", "9"]),
+    ("simulate", &["gen-cpu-simulate", "--threads", "1", "--num-traces", "50", "--depth", "9", "--seed", "3"]),
+];
+
+/// What `runner` answers about the model in `lib`: its exit, what it printed and the parts of
+/// its report that are about the model
+fn answer(runner: &Path, lib: &Path, run: &[&str]) -> Value {
+    let out = Command::new(runner).args(run).arg("--lib").arg(lib).env_remove("RUST_BACKTRACE").output().expect("run a runner");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    let report: Value = lines.last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+    if !report.is_null() {
+        lines.pop();
+    }
+    let told = ["distinct", "generated_all", "depth", "status", "violation", "trace", "stopped_bfs", "lasso"];
+    // where in its source a runner raised a stop, and how it colors one, are its own
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let told_error = stderr.split("\nLocation:\n").next().unwrap_or_default();
+    let plain: String = told_error.split('\x1b').enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once('m').map_or("", |(_, text)| text) }).collect();
+    serde_json::json!({
+        "exit": out.status.code(),
+        "printed": lines,
+        "report": told.iter().filter(|k| !report[**k].is_null()).map(|k| ((*k).to_owned(), report[*k].clone())).collect::<serde_json::Map<_, _>>(),
+        "stderr": plain.lines().collect::<Vec<_>>(),
+    })
+}
+
+/// How a run of a released library answers now, beside how v0.4.0's runner answered it
+enum Now {
+    /// The same way
+    Same,
+    /// With no verdict as the library leaves out the fact this names, after the search printed
+    /// these, and with the advice to check the spec itself
+    Withheld(&'static str, &'static [&'static str]),
+    /// With the refusal any library gets, which contains this
+    Refused(&'static str),
+    /// As v0.4.0 answered another run of the library
+    As(&'static str),
+    /// With the counterexample TLC gives to `Returns` under `-workers 1 -fp 0`, where v0.4.0
+    /// stuttered from x = 1
+    TlcCycle,
+}
+
+const TLC_CYCLE: &str = "Error: Temporal property Returns was violated.\n\n\
+Error: The following behavior constitutes a counter-example:\n\n\
+State 1: <Initial predicate>\nx = 0\n\n\
+State 2: <Step>\nx = 1\n\n\
+State 3: <Jump>\nx = 3\n\n\
+State 4: <Jump>\nx = 5\n\n\
+State 5: Stuttering";
+
+/// What `ring.c` prints up to the violation of Below, breadth first and depth first
+const PRINTED: &[&str] = &["print: \"start\"", "print: 1", "print: 2", "print: 3"];
+const PRINTED_DEEPENING: &[&str] = &["print: \"start\"", "print: 1", "print: 1", "print: 2", "print: 3"];
+
+/// Each answer that is not v0.4.0's. It answered past what the library says, printed less than
+/// TLC or refused what this runner checks
+fn now(release: &str, ring: &str, run: &str) -> Now {
+    match (ring, run) {
+        ("pruned_unchecked", _) => Now::Withheld("does not say that it checks them", &[]),
+        ("arena_error", _) => Now::Withheld("arena", &[]),
+        ("prints_violation" | "prints_pruned_checked", "bfs" | "bfs_untraced" | "compact") | ("prints_stutters", "bfs" | "bfs_untraced") if release == "v0.2.1" => {
+            Now::Withheld("does not say between which of the initial states", &[])
+        }
+        // TLC prints "start", 1 and 3 once more as it rebuilds the trace, which v0.4.0 left out
+        ("prints_violation" | "prints_pruned_checked", "bfs" | "bfs_untraced" | "compact") => Now::Withheld("does not say what that prints", PRINTED),
+        ("prints" | "prints_violation" | "prints_pruned_checked", "dfid") if release == "v0.2.1" => Now::Refused("writes TLC's registers"),
+        // TLC generates the whole of each action before it checks a state, so it prints in
+        // another order than the library's one pass over them, which v0.4.0 kept
+        ("prints_violation" | "prints_pruned_checked", "dfid") => Now::Withheld("cannot reproduce prints in TLC's action order", PRINTED_DEEPENING),
+        ("prints", "compact") => Now::As("bfs"),
+        ("prints_stutters", "compact") => Now::Refused("--compact needs --skip-liveness"),
+        ("stutters" | "prints_stutters", "bfs" | "bfs_untraced" | "simulate") => Now::TlcCycle,
+        _ => Now::Same,
+    }
+}
+
+/// Whether `got` has no verdict, for the reason that contains `why`, after the search printed
+/// `printed`, and tells to check the spec itself only where that gives the answer, as `advised`
+fn stopped(got: &Value, why: &str, printed: &[&str], advised: bool) -> bool {
+    let stderr = got["stderr"].to_string();
+    got["exit"] == 1
+        && got["printed"] == serde_json::json!(printed)
+        && got["report"] == serde_json::json!({})
+        && stderr.contains(why)
+        && stderr.contains("Check the spec itself with this version of WarpSpec") == advised
+}
+
+/// A library built against the header of each release answers as v0.4.0's runner answered it,
+/// prints and counterexamples included, except as [`now`] lists.
+/// `MODEL_ABI_V040=<runner>` rewrites the answers with those of a v0.4.0 runner built with the
+/// `dynamic` feature
+#[test]
+fn released_libraries_answer_as_their_runner_answered() {
+    let recorded = fixtures().join("released/answers.json");
+    let oracle = std::env::var_os("MODEL_ABI_V040").map(PathBuf::from);
+    let runner = oracle.clone().unwrap_or_else(|| env!("CARGO_BIN_EXE_warpspec-host").into());
+    let mut answers = serde_json::Map::new();
+    for (release, version) in RELEASES {
+        let later = LATER_RINGS.iter().filter(|_| version >= 9);
+        for (ring, defines) in RINGS.iter().chain(later) {
+            let lib = build_against(&format!("released/{release}"), "ring.c", &format!("ring_{release}_{ring}"), defines);
+            for (run, args) in RING_RUNS {
+                answers.insert(format!("{release} {ring} {run}"), answer(&runner, &lib, args));
+            }
+        }
+    }
+    if oracle.is_some() {
+        std::fs::write(&recorded, serde_json::to_string_pretty(&answers).unwrap() + "\n").unwrap();
+        return;
+    }
+    let want: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&recorded).unwrap()).unwrap();
+    assert!(answers.keys().eq(want.keys()), "the recorded answers are for other builds or runs");
+    let mut wrong = Vec::new();
+    for (at, got) in &answers {
+        let [release, ring, run] = at.split(' ').collect::<Vec<_>>()[..] else { unreachable!("{at}") };
+        let right = match now(release, ring, run) {
+            Now::Same => *got == want[at],
+            Now::Withheld(why, printed) => stopped(got, why, printed, true),
+            Now::Refused(why) => stopped(got, why, &[], false),
+            Now::As(other) => *got == want[&format!("{release} {ring} {other}")],
+            Now::TlcCycle => {
+                let mut tlc = want[at].clone();
+                assert_eq!(tlc["report"]["lasso"], serde_json::json!({"stem": 1, "cycle": 1}), "{at}");
+                tlc["report"]["lasso"] = serde_json::json!({"stem": 3, "cycle": 1});
+                if tlc["stderr"] != serde_json::json!([]) {
+                    tlc["stderr"] = TLC_CYCLE.lines().collect::<Vec<_>>().into();
+                }
+                *got == tlc
+            }
+        };
+        if !right {
+            wrong.push(format!("{at}\n  v0.4.0: {}\n  now:    {got}", want[at]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} answers differ\n{}", wrong.len(), answers.len(), wrong.join("\n"));
+}
+
+#[test]
+fn a_version_no_release_had_is_refused() {
+    for version in [0, 18, 20, 22] {
+        let lib = build_from("ring.c", &format!("ring_{version}"), &[&format!("-DVERSION={version}")]);
+        let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib.to_str().unwrap()]);
+        assert!(!ok && v["distinct"].is_null(), "{v}");
+        let want = format!("built for model ABI version {version}, this runner reads versions 1 to 17 and 21");
+        assert!(stderr.contains(&want), "{stderr}");
+    }
 }

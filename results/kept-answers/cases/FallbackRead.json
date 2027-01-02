@@ -1,0 +1,308 @@
+{
+  "case": {
+    "id": "FallbackRead",
+    "spec": "tests/specs/tier0/FallbackRead.tla",
+    "cfg": "FallbackRead"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "FallbackRead.cfg": "31cf348b87e966731ffa5cb7cd06b75d1e8e2d935c7eacbb353ecf3ce076cca9",
+    "FallbackRead.tla": "cb97a56c0a3b02678bc2a60120c506490b0a4bfc5c6177809be2ad354af6c896",
+    "Unbounded.tla": "640fc62b25f129bacd3a2cabd9d1b70a78104602615f37a4c8d06d10fc2cd485"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 7,
+          "distinct": 6,
+          "depth": 6
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "0"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 7,
+          "distinct": 6,
+          "depth": 6
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "0"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "0"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "n": "0",
+            "s": "<<>>",
+            "seen": "{}"
+          },
+          {
+            "n": "1",
+            "s": "<<-2>>",
+            "seen": "{0}"
+          },
+          {
+            "n": "2",
+            "s": "<<-2, -1>>",
+            "seen": "{0, 1}"
+          },
+          {
+            "n": "3",
+            "s": "<<-2, -1, 0>>",
+            "seen": "{0, 1, 2}"
+          },
+          {
+            "n": "4",
+            "s": "<<-2, -1, 0, 1>>",
+            "seen": "{0, 1, 2, 3}"
+          },
+          {
+            "n": "5",
+            "s": "<<-2, -1, 0, 1, 2>>",
+            "seen": "{0, 1, 2, 3, 4}"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "0"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "n": "0",
+            "s": "<<>>",
+            "seen": "{}"
+          },
+          {
+            "n": "1",
+            "s": "<<-2>>",
+            "seen": "{0}"
+          },
+          {
+            "n": "2",
+            "s": "<<-2, -1>>",
+            "seen": "{0, 1}"
+          },
+          {
+            "n": "3",
+            "s": "<<-2, -1, 0>>",
+            "seen": "{0, 1, 2}"
+          },
+          {
+            "n": "4",
+            "s": "<<-2, -1, 0, 1>>",
+            "seen": "{0, 1, 2, 3}"
+          },
+          {
+            "n": "5",
+            "s": "<<-2, -1, 0, 1, 2>>",
+            "seen": "{0, 1, 2, 3, 4}"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "0"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with seen held as interned handles either: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot enumerate the infinite set Nat: n'=6: invariant TypeOK on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: cannot list the members of a sparse set as constants here"
+      }
+    }
+  }
+}

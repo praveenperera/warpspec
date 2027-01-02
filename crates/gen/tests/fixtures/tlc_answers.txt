@@ -135,7 +135,7 @@ Next == hr' = IF hr # 12 THEN hr + 1 ELSE 1
 @ cfg
 INIT Init
 NEXT Next
-@@ DiffEmptyFun may_stop 0 3 2
+@@ DiffEmptyFun compiles 0 3 2
 EXTENDS Naturals, Sequences
 VARIABLE x
 Init == x = 1
@@ -289,7 +289,7 @@ INIT Init
 NEXT Next
 CONSTRAINT Bound
 ACTION_CONSTRAINT Step
-@@ EagerDomain may_stop 75 1 1
+@@ EagerDomain compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -297,7 +297,7 @@ Next == (x = 0 /\ x' = Head(<<1, DOMAIN x>>)) \/ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ EagerMap may_stop 75 1 1
+@@ EagerMap compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -305,7 +305,7 @@ Next == (x = 0 /\ x' = Head(<<1, {1 : i \in x}>>)) \/ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ EagerRange may_stop 75 1 1
+@@ EagerRange compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -450,7 +450,7 @@ Next == \A i \in {"z", "b", "a"} : IF i = "a" THEN x' = 1 ELSE x' > 0
 @ cfg
 INIT Init
 NEXT Next
-@@ FullFun may_stop 255 1 1
+@@ FullFun compiles 255 1 1
 EXTENDS Naturals, Sequences
 VARIABLE x
 Init == x=1
@@ -470,7 +470,7 @@ Next == \E p \in P : f' = [f EXCEPT ![p] = 1 - @]
 CONSTANT P = {p1, p2}
 INIT Init
 NEXT Next
-@@ Growing may_stop 0 3 2
+@@ Growing compiles 0 3 2
 EXTENDS Integers
 VARIABLES x, y
 Init == x = 0 /\ y = {}
@@ -480,7 +480,7 @@ Inv == x \in {0, 1}
 INIT Init
 NEXT Next
 INVARIANT Inv
-@@ Growing_2 may_stop 0 3 2
+@@ Growing_2 compiles 0 3 2
 EXTENDS Integers
 VARIABLES x, y
 Init == x = 0 /\ y = {}
@@ -564,7 +564,7 @@ Inv == x = 0 => ~((A \cup B) \subseteq [a : {1}, b : {"bad"}])
 INIT Init
 NEXT Next
 INVARIANT Inv
-@@ Hetero may_stop 0 3 2
+@@ Hetero compiles 0 3 2
 VARIABLE m
 Init == m = [t |-> "a"]
 Next == m' = IF m.t = "a" THEN [t |-> "b", v |-> 1] ELSE [t |-> "a"]
@@ -757,7 +757,7 @@ Next == (x = 0 /\ x' = Head(<<1, x \cup 2>>)) \/ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ LazyCupMixed may_stop 75 1 1
+@@ LazyCupMixed compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -789,7 +789,7 @@ Next == (x = 0 /\ x' = Head(<<1, [x -> 2]>>)) \/ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ LazyPowersetMember may_stop 0 4 2
+@@ LazyPowersetMember compiles 0 4 2
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -908,7 +908,7 @@ Next == (x = 0 /\ x' = IF {1} \in Nat THEN 1 ELSE 2) \/ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ Member_3 may_stop 255 1 1
+@@ Member_3 compiles 255 1 1
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -916,7 +916,7 @@ Next == (x = 0 /\ x' = IF [i \in {2, 3} |-> 1] \in Seq({1}) THEN 1 ELSE 2) \/ UN
 @ cfg
 INIT Init
 NEXT Next
-@@ Member_4 may_stop 255 1 1
+@@ Member_4 compiles 255 1 1
 EXTENDS Integers, Sequences, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -964,7 +964,7 @@ Next == (x = 0 /\ x' = IF <<2, "a">> \in Seq({1}) THEN 1 ELSE 2) \/ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ Mixed may_stop 75 1 1
+@@ Mixed compiles 75 1 1
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
@@ -972,7 +972,7 @@ Next == x' = IF x = "a" THEN 1 ELSE (x + 1) % 3
 @ cfg
 INIT Init
 NEXT Next
-@@ NatFinite may_stop 0 3 2
+@@ NatFinite compiles 0 3 2
 EXTENDS Naturals, FiniteSets
 VARIABLE x
 Init == x = 0
@@ -1017,7 +1017,7 @@ Next == UNCHANGED <<x, y>>
 @ cfg
 INIT Init
 NEXT Next
-@@ PrunedInit may_stop 75 2 1
+@@ PrunedInit compiles 75 2 1
 EXTENDS Naturals
 VARIABLE x
 Init == x \in {0, 5}
@@ -1147,7 +1147,7 @@ Next == (x = 0 /\ x' = 1 /\ LET v == y IN UNCHANGED v) \/ UNCHANGED <<x, y>>
 CONSTANT N = 1
 INIT Init
 NEXT Next
-@@ StringLen may_stop 0 4 3
+@@ StringLen compiles 0 4 3
 EXTENDS Naturals, Sequences
 VARIABLE x
 Init == x = 0
@@ -1267,7 +1267,7 @@ Next == x' = Len(IF x = 0 THEN <<1, 2, 3>> ELSE <<1, 2>>)
 @ cfg
 INIT Init
 NEXT Next
-@@ Typed may_stop 75 1 1
+@@ Typed compiles 75 1 1
 EXTENDS Naturals
 VARIABLE x
 Init == x = "a"
@@ -1355,7 +1355,7 @@ Next == A([b \in 1..2 |-> TRUE \/ TRUE]) /\ UNCHANGED x
 @ cfg
 INIT Init
 NEXT Next
-@@ UnchArgs may_stop 75 1 1
+@@ UnchArgs compiles 75 1 1
 EXTENDS Naturals
 VARIABLES x, y
 Pair(a, b) == <<a, b>>
@@ -1364,7 +1364,7 @@ Next == x' = 1 - x /\ UNCHANGED Pair(y, y)
 @ cfg
 INIT Init
 NEXT Next
-@@ UnchBound may_stop 0 3 2
+@@ UnchBound compiles 0 3 2
 EXTENDS Naturals
 CONSTANT N
 VARIABLES x, y
@@ -1375,7 +1375,7 @@ Next == x' = 1 - x /\ \E v \in {1} : UNCHANGED <<y, v>>
 CONSTANT N = 1
 INIT Init
 NEXT Next
-@@ UnchConst may_stop 0 3 2
+@@ UnchConst compiles 0 3 2
 EXTENDS Naturals
 CONSTANT N
 VARIABLES x, y
@@ -1394,7 +1394,7 @@ Next == x' = 1 - x /\ y' = y /\ UNCHANGED (x + y)
 @ cfg
 INIT Init
 NEXT Next
-@@ UnchKept may_stop 0 3 2
+@@ UnchKept compiles 0 3 2
 EXTENDS Naturals
 CONSTANT N
 VARIABLES x, y
@@ -1405,7 +1405,7 @@ Next == x' = 1 - x /\ UNCHANGED <<y, K>>
 CONSTANT N = 1
 INIT Init
 NEXT Next
-@@ UnchLet may_stop 0 3 2
+@@ UnchLet compiles 0 3 2
 EXTENDS Naturals
 CONSTANT N
 VARIABLES x, y
@@ -2104,7 +2104,7 @@ Next == x < 2 /\ y' = y /\ f[1] /\ f = f /\ f[1] /\ x' = x + 1
 INIT Init
 NEXT Next
 CHECK_DEADLOCK FALSE
-@@ Hg12 may_stop 75 1 1
+@@ Hg12 compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 f == [b \in 1..2 |-> TRUE \/ TRUE]
@@ -2458,7 +2458,7 @@ Next == x < 2 /\ P[3] = 6 /\ x' = x + 1
 INIT Init
 NEXT Next
 CHECK_DEADLOCK FALSE
-@@ Rr1 may_stop 0 5 3
+@@ Rr1 compiles 0 5 3
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -2788,7 +2788,7 @@ Next == ((CHOOSE <<a, b>> \in {[[i \in 1..2 |-> x + i] EXCEPT ![1] = x]} : a + b
 @ cfg
 INIT Init
 NEXT Next
-@@ TbChoApp may_stop 0 4 3
+@@ TbChoApp compiles 0 4 3
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x, t, u
 D == [i \in 1..2 |-> x + i]
@@ -2888,7 +2888,7 @@ Next == ([<<a, b>> \in {[t EXCEPT ![1] = x]} |-> a + b] # <<>>) /\ x' = (x+1)%3 
 @ cfg
 INIT Init
 NEXT Next
-@@ TsSet may_stop 0 4 4
+@@ TsSet compiles 0 4 4
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x, s
 Init == x = 0 /\ s = {<<1,2>>}
@@ -3165,7 +3165,7 @@ INIT Init
 NEXT Next
 CONSTANT mv = mv
 CONSTANT mt = A_1
-@@ InStrU may_stop 0 2 1
+@@ InStrU compiles 0 2 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 CONSTANT mv, mt
 VARIABLE x
@@ -3176,7 +3176,7 @@ INIT Init
 NEXT Next
 CONSTANT mv = mv
 CONSTANT mt = A_1
-@@ InSeqNU may_stop 0 2 1
+@@ InSeqNU compiles 0 2 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 CONSTANT mv, mt
 VARIABLE x
@@ -3415,7 +3415,7 @@ Next == x < 3 /\ x' = Op(<<x>>) + Op([i \in {1,2} |-> 1 \div (2-i)])
 @ cfg
 INIT Init
 NEXT Next
-@@ RecD may_stop 75 1 1
+@@ RecD compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLE s
 Init == s = [b |-> 1, a |-> 2]
@@ -3529,7 +3529,7 @@ Inv == {} \in ((SUBSET s) \cup (SUBSET s))
 INIT Init
 NEXT Next
 INVARIANT Inv
-@@ Set5 may_stop 0 2 1
+@@ Set5 compiles 0 2 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLE s
 Init == s = 1..10
@@ -3549,7 +3549,7 @@ Inv == Cardinality({x % 2 : x \in s, y \in s}) = 2
 INIT Init
 NEXT Next
 INVARIANT Inv
-@@ SubGuard may_stop 0 2 1
+@@ SubGuard compiles 0 2 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES s
 Init == s = <<>>
@@ -3575,7 +3575,7 @@ Next == s' = IF s = <<>> THEN s ELSE Tail(s)
 @ cfg
 INIT Init
 NEXT Next
-@@ DomE may_stop 75 1 1
+@@ DomE compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES n
 F == [k \in {1} |-> 1 \div n]
@@ -3585,7 +3585,7 @@ Next == n' = n /\ DOMAIN ([k \in {1} |-> 1 \div n]) # {5}
 @ cfg
 INIT Init
 NEXT Next
-@@ DomIL may_stop 75 1 1
+@@ DomIL compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES n
 F == [k \in {1} |-> 1 \div n]
@@ -3597,7 +3597,7 @@ Inv == 5 \notin DOMAIN ([k \in SUBSET {1} |-> 1 \div n])
 INIT Init
 NEXT Next
 INVARIANT Inv
-@@ DomQA may_stop 75 1 1
+@@ DomQA compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES n
 F == [k \in {1} |-> 1 \div n]
@@ -3607,7 +3607,7 @@ Next == n' = n /\ \A j \in DOMAIN (G(n)) : j # 5
 @ cfg
 INIT Init
 NEXT Next
-@@ DomIf may_stop 75 1 1
+@@ DomIf compiles 75 1 1
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES n
 F == [k \in {1} |-> 1 \div n]
@@ -3817,7 +3817,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K2x23 may_stop 76 2 2
+@@ K2x23 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -3853,7 +3853,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K3x14 may_stop 76 2 2
+@@ K3x14 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -3865,7 +3865,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K3x22 may_stop 76 2 2
+@@ K3x22 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -3913,7 +3913,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ KW4 may_stop 76 2 2
+@@ KW4 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x, s
 
@@ -4021,7 +4021,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K6x13 may_stop 76 2 2
+@@ K6x13 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -4033,7 +4033,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K6x21 may_stop 76 2 2
+@@ K6x21 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -4213,7 +4213,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K9x5 may_stop 76 2 2
+@@ K9x5 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -4225,7 +4225,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K9x13 may_stop 76 2 2
+@@ K9x13 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -4237,7 +4237,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K9x21 may_stop 76 2 2
+@@ K9x21 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 
@@ -4393,7 +4393,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ KV11 may_stop 12 2 2
+@@ KV11 compiles 12 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x, s
 
@@ -4549,7 +4549,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 CHECK_DEADLOCK FALSE
-@@ K13x23 may_stop 76 2 2
+@@ K13x23 compiles 76 2 2
 EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x
 

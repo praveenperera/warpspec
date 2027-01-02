@@ -955,7 +955,7 @@ crate::support::case_tests! {
     product => (r"Len(({1} \X {1}) \cup {TRUE})", 255, Decline::MemberOrder),
     records => (r"Len(([a : {1}]) \cup {TRUE})", 255, Decline::MemberOrder),
     functions => (r"Len(([1..1 -> {1}]) \cup {TRUE})", 255, Decline::MemberOrder),
-    bag => (r"BagToSet((SUBSET {1}) \cup {TRUE})", 255, Decline::Receiver(r"\cup")),
+    bag => (r"BagToSet((SUBSET {1}) \cup {TRUE})", 255, Decline::MemberOrder),
     union => (r"Len(UNION ((SUBSET {1}) \cup {{TRUE}}))", 75, Decline::Receiver(r"\cup")),
     selected_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 0})", 75, Decline::Receiver(r"\cup")),
     clean_union => (r"Len(UNION ((SUBSET {1}) \cup {{2}}))", 255),
@@ -968,9 +968,9 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     nested_operations, checked_argument;
-    slice => (r"SubSeq(<<(SUBSET {1}) \cup {TRUE}>>, 2, 2)", 255, Decline::Receiver(r"\cup")),
+    slice => (r"SubSeq(<<(SUBSET {1}) \cup {TRUE}>>, 2, 2)", 255, Decline::MemberOrder),
     count => (r"BagCardinality(1 :> ((SUBSET {1}) \cup {TRUE}))", 255, Decline::JavaMethod("Bags!BagCardinality")),
-    cardinality => (r"Cardinality(<<((SUBSET {1}) \cup {TRUE})>>)", 255, Decline::Receiver(r"\cup")),
+    cardinality => (r"Cardinality(<<((SUBSET {1}) \cup {TRUE})>>)", 255, Decline::MemberOrder),
     intersection => (r"Len((SUBSET {1}) \cap (SUBSET {TRUE}))", 255, Decline::MemberOrder),
     difference => (r"Len((SUBSET {1}) \ (SUBSET {TRUE}))", 255, Decline::MemberOrder),
 }
@@ -1060,7 +1060,7 @@ crate::support::case_tests! {
     concat => (r"<<1>> \o {1, TRUE}", 75, Decline::Incomparable),
     copies => ("CopiesIn(1, <<FALSE, {1, TRUE}>>)", 75, Decline::JavaMethod("Bags!CopiesIn")),
     sum => ("(1 :> FALSE @@ 2 :> {1, TRUE}) (+) EmptyBag", 75, Decline::Incomparable),
-    difference => (r"{1, TRUE} \ominus EmptyBag", 75, Decline::Incomparable),
+    difference => (r"{1, TRUE} \ominus EmptyBag", 75, Decline::UncertainBagCount),
     subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
     cardinality => ("Cardinality(<<{1, TRUE}>>)", 75, Decline::Incomparable),
     permutations => ("Permutations(<<{1, TRUE}>>)", 75, Decline::Incomparable),

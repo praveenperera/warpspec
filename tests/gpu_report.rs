@@ -394,6 +394,72 @@ fn flags_for_running_a_check_are_refused_beside_the_report() {
     }
 }
 
+/// A GPU search sets no register, so a POSTCONDITION or an ALIAS that reads one reads what
+/// startup left, as after a CPU search
+#[test]
+fn finalizers_read_the_registers_startup_left() {
+    let refused: Vec<String> = [
+        ("specs/regress/AliasLevel", "specs/regress/AliasLevel"),
+        ("specs/regress/AliasLevel", "specs/regress/AliasLevelNext"),
+        ("specs/sentinel/Post", "specs/sentinel/Post"),
+        (
+            "tests/specs/AliasShapes",
+            "tests/specs/AliasShapesLaterRefused",
+        ),
+        ("tests/specs/TraceLog", "tests/specs/TraceLogMatched"),
+        ("tests/specs/TraceLog", "tests/specs/TraceLogUnmatched"),
+        ("tests/specs/tlc/AllPruned", "tests/specs/tlc/AllPruned"),
+        (
+            "tests/specs/tlc/Fingerprint",
+            "tests/specs/tlc/FingerprintShow",
+        ),
+        (
+            "tests/specs/tlc/NamedWorkerRange",
+            "tests/specs/tlc/NamedWorkerRange",
+        ),
+        (
+            "tests/specs/tlc/PossibleSeed",
+            "tests/specs/tlc/PossibleSeedShow",
+        ),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/Post"),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/PostConfig"),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/PostConfigFields"),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/PostContinue"),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/PostFailed"),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/PostFalse"),
+        (
+            "tests/specs/tlc/PostLiveStats",
+            "tests/specs/tlc/PostLiveStats",
+        ),
+        ("tests/specs/tlc/PostMode", "tests/specs/tlc/PostMode"),
+        ("tests/specs/tlc/PostNamed", "tests/specs/tlc/PostNamed"),
+        (
+            "tests/specs/tlc/PostNamedHelper",
+            "tests/specs/tlc/PostNamedHelper",
+        ),
+        (
+            "tests/specs/tlc/PostNamedRead",
+            "tests/specs/tlc/PostNamedRead",
+        ),
+        ("tests/specs/tlc/Post", "tests/specs/tlc/PostSimFields"),
+        (
+            "tests/specs/tlc/SimWalkStats",
+            "tests/specs/tlc/SimWalkStats",
+        ),
+        (
+            "tests/specs/tlc/SimWorkerActual",
+            "tests/specs/tlc/SimWorkerActual",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(spec, cfg)| {
+        let v = report_json(&format!("{spec}.tla"), &[&format!("{cfg}.cfg")]);
+        (v["eligible"] != true).then(|| format!("{cfg}: {}", v["blockers"]))
+    })
+    .collect();
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
 /// A cfg's `_POSSIBLE` predicates send a check to the CPU, whose labeled search counts them,
 /// so the report names each one as a blocker
 #[test]

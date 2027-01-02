@@ -156,19 +156,27 @@ fn snapshots_and_normalized_identity_are_distinct() {
     assert_eq!(rec.domain(B).unwrap().to_string(), r#"{"a", "b"}"#);
     assert_eq!(rec.to_string(), "[a |-> 2, b |-> 1]");
 
-    // a record as the first probe would fail to compare to a tuple. Below
-    // 32 keys TLC scans from the start, then it probes the lower midpoint
-    for tuples in [15, 16] {
-        let mut entries: Vec<_> = (0..tuples).map(|j| (tuple(vec![Int(j)]), Int(j))).collect();
-        for j in 0..16 {
-            let rec =
-                Value::insertion_record(vec![(i.atom("a"), Int(j)), (i.atom("b"), Int(0))], B)
-                    .unwrap();
-            entries.push((rec, Int(99)));
-        }
+    // an integer as the first probe would fail to compare to a typed model value. Below
+    // 32 keys TLC scans from the start, then it probes the lower midpoint. Untyped model
+    // values keep the two apart where TLC sorts the keys
+    for models in [15, 16] {
+        let names: Vec<String> = (0..models)
+            .map(|j| {
+                if j == 1 {
+                    "A_1".into()
+                } else {
+                    format!("z{j:02}")
+                }
+            })
+            .collect();
+        let i = Interner::with_order(names.clone());
+        let entries: Vec<_> = (names.iter().map(|name| Value::Model(i.atom(name))))
+            .chain((0..16).map(Int))
+            .zip((0..).map(Int))
+            .collect();
         let f = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
-        let last = Int(tuples - 1);
-        assert_eq!(f.apply(&tuple(vec![last.clone()]), B).unwrap(), Some(last));
+        let typed = Value::Model(i.atom("A_1"));
+        assert_eq!(f.apply(&typed, B).unwrap(), Some(Int(1)));
     }
 }
 

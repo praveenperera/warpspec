@@ -74,8 +74,12 @@ pub enum OpFault {
     },
     /// A record with a field twice, or a function graph with one key mapped to two values
     DuplicateKey { key: String },
-    /// Two values of kinds TLC never compares, whichever is the receiver
-    /// ([`super::Sorts::clash`])
+    /// An operation that sorts a set two of whose members TLC never compares
+    Unsorted {
+        /// The set, as TLC would print it
+        value: String,
+    },
+    /// Two values TLC fails to compare, such as `1` and `"a"` ([`super::Compared::Fails`])
     KindClash {
         /// What compared them
         op: &'static str,
@@ -95,6 +99,7 @@ impl OpFault {
             OpFault::ChooseEmpty
             | OpFault::NotInDomain { .. }
             | OpFault::DuplicateKey { .. }
+            | OpFault::Unsorted { .. }
             | OpFault::KindClash { .. } => OpErrorClass::Core,
             OpFault::TypeMismatch { class, .. } => *class,
         }
@@ -139,8 +144,12 @@ impl fmt::Display for OpFault {
                 write!(f, "{op} expects {expected}, but got {got}")
             }
             OpFault::DuplicateKey { key } => write!(f, "{key} is given twice"),
+            OpFault::Unsorted { value } => write!(
+                f,
+                "attempted to sort the set {value}, whose members do not all compare"
+            ),
             OpFault::KindClash { op, a, b } => {
-                write!(f, "attempted to {op} {a} with {b}, a value of another kind")
+                write!(f, "attempted to {op} {a} with {b}, which do not compare")
             }
         }
     }
@@ -153,8 +162,8 @@ impl std::error::Error for OpFault {}
 /// what TLC's heap keeps, must answer instead
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decline {
-    /// Two values whose sorts do not join: TLC's comparison of them may fail, or answer
-    /// differently by which one is the receiver (see [`super::sort`])
+    /// Two values TLC's comparison of which depends on the classes it holds them in
+    /// ([`super::Compared::Unfixed`])
     Incomparable {
         /// What compared them
         op: &'static str,
@@ -162,8 +171,8 @@ pub enum Decline {
         a: String,
         b: String,
     },
-    /// Members of a set, or keys of a function, that are not all comparable, so whether TLC's
-    /// sort of them fails depends on which pairs it happens to compare
+    /// Members of a set, or keys of a function, that are not all comparable, where whether
+    /// TLC's sort of them fails depends on the order it meets them in
     Mixed {
         /// What was being built
         what: &'static str,

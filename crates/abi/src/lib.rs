@@ -2,10 +2,10 @@
 //! generator, Cranelift JIT, LIR lowering, PTX emitter, counterexample tracer, and CLI.
 //!
 //! Every packed bit-layout (`(count << 2) | outcome`), fault code, invariant code, search
-//! error bit, overflow site sentinel and stop reason lives here once so no two subsystems can
-//! silently drift, as does TLC's check order for each search mode ([`check_order`]), trace
-//! recovery ([`trace_recovery`]), and the single owner of a check's external effects from
-//! startup to publication ([`effect_gate`])
+//! error bit, overflow site sentinel, stop reason and GPU kernel constant ([`kernel`]) lives
+//! here once so no two subsystems can silently drift, as does TLC's check order for each search
+//! mode ([`check_order`]), trace recovery ([`trace_recovery`]), and the single owner of a
+//! check's external effects from startup to publication ([`effect_gate`])
 //!
 //! `cargo xtask check-arch` fails on a `pub fn` here that no production code reaches
 //!
@@ -60,6 +60,7 @@ pub mod hash;
 mod kani_proofs;
 #[cfg(kani)]
 mod kani_stop_isolation;
+pub mod kernel;
 pub mod packed;
 pub mod search_counts;
 pub mod stop;
@@ -82,16 +83,18 @@ pub use fault::{
     RaisedKind, TrapClass, TrapReason, ViolationKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
+pub use kernel::{
+    ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT,
+    ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL, NEED_DISABLED,
+};
 pub use packed::{
     BUILT, BuildOutcome, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, DecodedBuild,
-    DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING,
-    ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT, ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL,
-    FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW,
-    INV_TRAP_MASK, INV_TRAP_SHIFT, InvFailure, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ,
-    KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK,
-    OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, PrunedCodes,
-    SATURATED, SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef,
-    StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_raw_count,
+    DecodedInvCode, DecodedPrunedCode, FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK,
+    INV_EVAL_ERROR, INV_OVERFLOW, INV_TRAP_MASK, INV_TRAP_SHIFT, InvFailure, InvFailureKind,
+    KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NO_SITE, NO_SLOT,
+    OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED,
+    PrunedCodes, SATURATED, SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
+    SiteRef, StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_raw_count,
     classify_site, decode_build, decode_inv_code, decode_pruned_code, pack_build,
     saturating_copies_add,
 };
@@ -112,9 +115,6 @@ pub use trace_recovery::{
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).
 pub const ABI_VERSION: u32 = 21;
-
-/// Oldest C model ABI table version the host runner still loads.
-pub const MIN_ABI_VERSION: u32 = 1;
 
 /// Symbol a dynamic model library exports.
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";

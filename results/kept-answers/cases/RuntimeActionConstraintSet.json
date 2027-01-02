@@ -1,0 +1,239 @@
+{
+  "case": {
+    "id": "RuntimeActionConstraintSet",
+    "spec": "tests/specs/RuntimeActionConstraintSet.tla",
+    "cfg": "RuntimeActionConstraintSet"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimeActionConstraintSet.cfg": "a37fadb0d0a775c19280b3e97b8f4a0afb8ab3d1a985d6c7038852c97f9ca36e",
+    "RuntimeActionConstraintSet.tla": "39fc73d72b68921833d2838252f42dc18ad674458213e157365aec236fcc9662"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an ACTION_CONSTRAINT that runs TLC's TLCSet, Print or PrintT beside a CONSTRAINT is not supported: TLC runs it only on a successor the CONSTRAINT keeps"
+      }
+    }
+  }
+}

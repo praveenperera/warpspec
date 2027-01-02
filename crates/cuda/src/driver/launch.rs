@@ -27,7 +27,7 @@ impl Device {
     /// `ws_u64` or a pointer), since the driver reads one parameter pointer per declared
     /// parameter; and every buffer must be large enough for what the kernel reads and
     /// writes through it given the other arguments
-    pub unsafe fn launch(
+    pub(crate) unsafe fn launch(
         &self,
         f: &Function,
         grid: u32,

@@ -519,12 +519,7 @@ fn replay_step<P: Spec>(
                 bad = Some("missing original build evidence");
                 return true;
             }
-            let Some(action) = meta
-                .tlc_action_ids
-                .get(b.slot as usize)
-                .copied()
-                .filter(|a| *a != warpspec_abi::NO_SLOT)
-            else {
+            let Some(action) = meta.build_action(b.slot) else {
                 bad = Some("missing TLC action evidence");
                 return true;
             };
@@ -1005,7 +1000,7 @@ mod tests {
     #[test]
     fn temporal_counterexample_rebuild_from_lineage_is_linear() {
         use super::super::evidence::{finite_path_from_lineage, lasso_from_lineage};
-        use crate::liveness::claim::Cycle;
+        use crate::liveness::claim::{Cycle, CycleWalk};
 
         const N: u32 = 600;
         let storage = Storage { table: Table::Exact, ..Default::default() };
@@ -1030,12 +1025,12 @@ mod tests {
         // lasso stem 0..=600 closing by stutter on node 600: O(N) calls (quadratic would be >180k)
         let cycle = Cycle {
             check: 0,
-            nodes: (0..=N).map(|id| (id, 0)).collect(),
+            walk: CycleWalk::Found((0..=N).map(|id| (id, 0)).collect()),
             close: N as usize,
             witnesses: vec![],
         };
         DEEP_CHAIN_CALLS.with(|c| c.set(0));
-        let lasso = lasso_from_lineage::<DeepChain>(&log, &visited, "Live", &cycle).unwrap();
+        let lasso = lasso_from_lineage::<DeepChain>(&log, &visited, "Live", cycle).unwrap();
         let calls = DEEP_CHAIN_CALLS.with(std::cell::Cell::get);
         assert_eq!(lasso.nodes.len(), N as usize + 1);
         assert_eq!(lasso.close_to, u64::from(N));

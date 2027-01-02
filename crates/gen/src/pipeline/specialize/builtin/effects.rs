@@ -41,7 +41,9 @@ impl<'a> Spec<'a> {
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.caught(), |s| s.operand(operand, env, st));
+        let result = self.raising(self.raising.caught(), |s| {
+            s.operand_by(operand, env, st, super::super::value::Demand::Normalized)
+        });
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {
@@ -63,7 +65,7 @@ impl<'a> Spec<'a> {
             );
         }
         if let Err(Halt::Fails(Fails::Raise(id))) = &result {
-            let site = &self.b.sites()[usize::try_from(id.0).expect("site index fits usize")];
+            let site = self.b.fault_site(*id);
             if wraps(site) {
                 return self.fail(FaultCause::EvalError, site.label.clone(), site.expr);
             }

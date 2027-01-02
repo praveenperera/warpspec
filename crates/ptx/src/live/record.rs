@@ -1,21 +1,20 @@
 //! The recording: the kernels that search the state graph and store its states, edges and atom
 //! bits
 
-use warpspec_lir::meta::LiveMeta;
+use warpspec_abi::INV_OVERFLOW;
+use warpspec_abi::kernel::cuda::{FLAG_DEADLOCK, R_ACT_MIN, R_EDGES, R_ERR, R_STATES};
+use warpspec_abi::kernel::{ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL};
+use warpspec_lir::meta::{LIVE_TRAPPED, LiveMeta};
 
 use crate::isa::{Atom, Body, Class, Cmp, Function, Inst, It, Mt, Op2, Reg, Space, Src};
-use crate::kernels::abi::FLAG_DEADLOCK;
 use crate::kernels::{
-    BfsSink, ERR_INVARIANT, ERR_TABLE_FULL, Kernels, Key, MAX_PROBE, Tally, entry, entry_addr,
-    func, invariant_code, mov, params, poll_full, publish_full, ret_with, slot_of, state_val,
-    store_state, tid, update,
+    BfsSink, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, Kernels, Key, MAX_PROBE, Tally, entry,
+    entry_addr, func, invariant_code, mov, params, poll_full, publish_full, ret_with, slot_of,
+    state_val, store_state, tid, update,
 };
 use crate::live::words::{at32, atom, bit, eq32, if_else, min_max, ne32, st32_plain, unless, when};
-use crate::live::{
-    ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL, EXPAND, FULL, R_ACT_MIN, R_EDGES, R_ERR, R_STATES,
-    REC_PARAMS, REC_PTRS, RESOLVE, RESOLVE_PARAMS, SEED,
-};
-use crate::lower::{DataSet, R, Sink, Val, translate, translate_out};
+use crate::live::{EXPAND, FULL, REC_PARAMS, REC_PTRS, RESOLVE, RESOLVE_PARAMS, SEED};
+use crate::lower::{DataSet, ModuleCx, R, Sink, Val, translate_out};
 
 const INSERT_FN: &str = "lv_insert";
 
@@ -152,6 +151,29 @@ pub(super) struct Rec<'a, 'm> {
     pub(super) ew: u64,
 }
 
+/// Inlines the atom function `name`, whose last argument takes its `words` words of bits: its
+/// error code and the bits. Atoms that trapped give [`LIVE_TRAPPED`], which the host never reads
+/// as an atom's error, and no bits
+fn atoms(
+    cx: &ModuleCx<'_>,
+    data: &mut DataSet,
+    b: &mut Body,
+    name: &str,
+    args: Vec<Val>,
+    words: u64,
+) -> R<(Reg, Vec<Reg>)> {
+    let trapped = b.label();
+    let (code, outs) = translate_out(cx, data, b, cx.func(name)?, args, None, trapped)?;
+    let Val::S(code) = code else {
+        return Err(format!("{name} returns no code"));
+    };
+    let mut regs = vec![(code, u64::from(LIVE_TRAPPED))];
+    regs.extend(out_words(outs, words, name)?.into_iter().map(|w| (w, 0)));
+    let mut regs = b.on_trap(trapped, &regs, |_| {});
+    let bits = regs.split_off(1);
+    Ok((regs[0], bits))
+}
+
 /// The u64 registers of the one `&mut` parameter a translated atom function left
 fn out_words(outs: Vec<Val>, words: u64, what: &str) -> R<Vec<Reg>> {
     let [out] = <[Val; 1]>::try_from(outs).map_err(|_| format!("{what}: one out parameter"))?;
@@ -179,20 +201,10 @@ impl Rec<'_, '_> {
         let zero = b.imm(Class::B64, 0);
         let out = Val::Agg(vec![Val::S(zero); self.sw as usize]);
         let cx = self.k.cx;
-        let (code, outs) = translate_out(
-            cx,
-            data,
-            b,
-            cx.func("live_state")?,
-            vec![state_val(s), Val::S(init), out],
-            None,
-        )?;
-        let words = out_words(outs, self.sw, "live_state")?;
+        let args = vec![state_val(s), Val::S(init), out];
+        let (code, words) = atoms(cx, data, b, "live_state", args, self.sw)?;
         let a = entry_addr(b, sbits, id, self.sw);
         store_state(b, a, &words);
-        let Val::S(code) = code else {
-            return Err("live_state returns no code".into());
-        };
         ret_with(b, ret, code);
         Ok(f)
     }
@@ -212,24 +224,14 @@ impl Rec<'_, '_> {
         let zero = b.imm(Class::B64, 0);
         let out = Val::Agg(vec![Val::S(zero); self.ew as usize]);
         let cx = self.k.cx;
-        let (code, outs) = translate_out(
-            cx,
-            data,
-            b,
-            cx.func("live_step")?,
-            vec![state_val(s), state_val(t), Val::S(real), out],
-            None,
-        )?;
-        let bits = out_words(outs, self.ew, "live_step")?;
+        let args = vec![state_val(s), state_val(t), Val::S(real), out];
+        let (code, bits) = atoms(cx, data, b, "live_step", args, self.ew)?;
         let a = entry_addr(b, ebits, e, self.ew);
         store_state(b, a, &bits);
-        let Val::S(code) = code else {
-            return Err("live_step returns no code".into());
-        };
         let erred = ne32(b, code, 0);
         when(b, erred, |b| {
             let c = b.cvt(It::U64, It::U32, code);
-            min_max(b, ctl, R_ACT_MIN + 2, c);
+            min_max(b, ctl, R_ACT_MIN.after(2), c);
         });
         if !self.live.action.is_empty() {
             when(b, real, |b| {
@@ -263,7 +265,8 @@ impl Rec<'_, '_> {
     /// cur_id, cur..., t...)`: the recording sink's emit, msl/live.metal's `LiveSink::emit`.
     /// Inserts `t`, and when it is new gives it the next id, stores it and its atoms and checks
     /// its invariants; then records the step `cur -> t` as the next real edge. Returns what it
-    /// did packed as the search's `ws_emit` does
+    /// did packed as the search's `ws_emit` does. A `t` whose key trapped is neither stored nor
+    /// recorded
     pub(super) fn emit_fn(&self) -> Function {
         let w = self.k.w as usize;
         let (mut f, p, r) = func(EMIT_FN, &vec![Class::B64; 12 + 2 * w], Some(Class::B64));
@@ -286,8 +289,9 @@ impl Rec<'_, '_> {
             p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
         ];
         let (cur, t) = (&p[12..12 + w], &p[12 + w..]);
-        let key = Key::of(b, t);
-        let err_word = b.op2(Op2::Add, It::U64, ctl, 8 * R_ERR as u64);
+        let missing = b.label();
+        let key = Key::of(b, t, missing);
+        let err_word = b.op2(Op2::Add, It::U64, ctl, R_ERR.offset());
         let Inserted { kind, slot } = insert(b, table, cap, key, err_word);
         let full = b.setp(Cmp::Eq, It::U64, kind, INSERT_FULL);
         when(b, full, |b| ret_with(b, ret, ERR_TABLE_FULL << 8));
@@ -296,7 +300,7 @@ impl Rec<'_, '_> {
         let new = b.imm(Class::B64, 0);
         let is_new = b.setp(Cmp::Eq, It::U64, kind, INSERT_ADDED);
         when(b, is_new, |b| {
-            let id = atom(b, Atom::Add, Class::B64, ctl, 8 * R_STATES as u64, 1u64);
+            let id = atom(b, Atom::Add, Class::B64, ctl, R_STATES.offset(), 1u64);
             let over = b.setp(Cmp::Ge, It::U64, id, cap_states);
             when(b, over, |b| ret_with(b, ret, ERR_STATES_FULL << 8));
             mov(b, new, 1u64);
@@ -320,7 +324,7 @@ impl Rec<'_, '_> {
             let erred = ne32(b, ec, 0);
             when(b, erred, |b| {
                 let c = b.cvt(It::U64, It::U32, ec);
-                min_max(b, ctl, R_ACT_MIN + 4, c);
+                min_max(b, ctl, R_ACT_MIN.after(4), c);
             });
         });
         let pack = |b: &mut Body, err: Reg| {
@@ -330,7 +334,7 @@ impl Rec<'_, '_> {
             let v = b.op2(Op2::Or, It::U64, hi, e);
             b.op2(Op2::Or, It::U64, v, new)
         };
-        let e = atom(b, Atom::Add, Class::B64, ctl, 8 * R_EDGES as u64, 1u64);
+        let e = atom(b, Atom::Add, Class::B64, ctl, R_EDGES.offset(), 1u64);
         let over = b.setp(Cmp::Ge, It::U64, e, cap_edges);
         when(b, over, |b| {
             let full = b.op2(Op2::Or, It::U64, err, ERR_EDGES_FULL);
@@ -351,6 +355,8 @@ impl Rec<'_, '_> {
         b.call(STEP_FN, None, args);
         let v = pack(b, err);
         ret_with(b, ret, v);
+        b.place(missing);
+        ret_with(b, ret, ERR_ENCODING << 8);
         f
     }
 
@@ -368,15 +374,32 @@ impl Rec<'_, '_> {
         let [table, cap, ids, states, sbits, ctl, n] = [p[0], p[1], p[2], p[3], p[4], p[8], p[12]];
         let k = Tally::new(&mut b);
         let t = tid(&mut b);
-        let done = b.label();
+        let (done, missing) = (b.label(), b.label());
         let out = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(out, true, done);
         let a = entry_addr(&mut b, states, t, self.k.w);
         let s: Vec<Reg> = (0..self.k.w)
             .map(|j| b.ld(Space::Global, Mt::U64, a, 8 * j as i64))
             .collect();
-        let key = Key::of(&mut b, &s);
-        let err_word = b.op2(Op2::Add, It::U64, ctl, 8 * R_ERR as u64);
+        // (temporal atom error, init+temporal atom error, invariant code) per initial state, so
+        // the host evaluates temporal atoms before invariants and initial-state properties in
+        // Init's order, as TLC does
+        let codes = |b: &mut Body, of: [Src; 3]| {
+            let twice = b.op2(Op2::Shl, It::U64, t, 1u64);
+            let at = b.op2(Op2::Add, It::U64, twice, t);
+            let a = at32(b, ie, at);
+            for (k, v) in (0..).zip(of) {
+                b.push(Inst::St {
+                    sp: Space::Global,
+                    mt: Mt::U32,
+                    a,
+                    off: 4 * k,
+                    v,
+                });
+            }
+        };
+        let key = Key::of(&mut b, &s, missing);
+        let err_word = b.op2(Op2::Add, It::U64, ctl, R_ERR.offset());
         let Inserted { kind, slot } = insert(&mut b, table, cap, key, err_word);
         let full = b.setp(Cmp::Eq, It::U64, kind, INSERT_FULL);
         let seen = b.setp(Cmp::Eq, It::U64, kind, INSERT_PRESENT);
@@ -409,21 +432,15 @@ impl Rec<'_, '_> {
                         let ec = b
                             .call(ATOMS_FN, Some(Class::B32), args)
                             .expect("a return register");
-                        // store (temporal atom error, init+temporal atom error, invariant code)
-                        // per initial state so the host evaluates temporal atoms before invariants
-                        // and initial-state properties in Init's order, as TLC does
-                        let t2 = b.op2(Op2::Shl, It::U64, t, 1u64);
-                        let t3 = b.op2(Op2::Add, It::U64, t2, t);
-                        let ea = at32(b, ie, t3);
-                        st32_plain(b, ea, temp_ec);
-                        let sa = b.op2(Op2::Add, It::U64, ea, 4u64);
-                        st32_plain(b, sa, ec);
-                        let ca = b.op2(Op2::Add, It::U64, ea, 8u64);
-                        st32_plain(b, ca, c);
+                        codes(b, [temp_ec, ec, c].map(Src::Reg));
                     },
                 )
             },
         );
+        b.goto(done);
+        b.place(missing);
+        k.fail.add(&mut b, ERR_ENCODING);
+        codes(&mut b, [0, 0, INV_OVERFLOW.into()].map(Src::Imm));
         b.place(done);
         k.flush(&mut b, ctl);
         b.push(Inst::Ret);
@@ -450,7 +467,7 @@ impl Rec<'_, '_> {
         b.push(Inst::LdRelaxed {
             d: e3,
             a: ctl,
-            off: 8 * R_ERR as i64,
+            off: R_ERR.offset() as i64,
         });
         let full = b.op2(Op2::And, It::U64, e3, FULL);
         let stop = b.setp(Cmp::Ne, It::U64, full, 0);
@@ -479,11 +496,7 @@ impl Rec<'_, '_> {
             tally: k,
             pruned: self.k.pruned,
         });
-        let f = self.k.cx.func("successors")?;
-        let count = translate(self.k.cx, data, &mut b, f, vec![state_val(&s)], Some(&sink))?;
-        let Val::S(count) = count else {
-            return Err("successors returns no count".into());
-        };
+        let count = self.k.successors(data, &mut b, &s, &sink)?;
         let dl = b.op2(Op2::And, It::U64, flags, FLAG_DEADLOCK);
         let check = b.setp(Cmp::Ne, It::U64, dl, 0);
         k.fail.deadlock(&mut b, count, check);

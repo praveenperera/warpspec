@@ -17,6 +17,7 @@ use warpspec_cranelift::{
     CompiledModel, FirstFailure, Hosts, LiveModel, StateBuf, TracedModel, bfs,
 };
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::rust_emit::{RunnerSource, RustOptions, emit_runner, emit_rust_with};
 use warpspec_lir::{VerifiedModule, verify_probe};
 
@@ -35,7 +36,10 @@ fn jit_graph(module: &VerifiedModule, reach: Reach, want: &str) -> Walked {
             .map(<[u64]>::to_vec)
             .collect(),
         generated: meta.init_generated,
-        pruned: meta.init_pruned.clone(),
+        pruned: meta
+            .checks
+            .pruned_codes()
+            .map_or_else(Vec::new, |codes| codes.init.clone()),
         places: meta.init_at.clone(),
     };
     let mut flipped = want
@@ -373,7 +377,7 @@ fn liveness_atoms() {
 
 #[test]
 fn outlined_helpers() {
-    let mut builder = warpspec_lir::build::ModuleBuilder::new();
+    let mut builder = warpspec_lir::build::ModuleBuilder::new(CheckCoverage::UNPRUNED);
     outlined::build(&mut builder).unwrap();
     let code = warpspec_cranelift::compile_functions(
         &verify_probe(builder.finish().unwrap()).unwrap(),

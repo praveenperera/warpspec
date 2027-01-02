@@ -13,7 +13,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompileRequest, CompileTarget};
-use warpspec_interp::{Options, PackedModel, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_interp::{
+    MemoryLimit, Options, PackedModel, RunConfig, StartupOutcome, Stop, startup,
+};
 use warpspec_lir::{Dialect, wire};
 
 pub(crate) fn run(mut args: Gen) -> Result<()> {
@@ -32,6 +34,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         seq_words: args.seq_words,
         set_cap: args.set_cap,
         seq_cap_room: args.seq_cap_room,
+        max_listed: crate::request::max_listed(MemoryLimit::process().address_space),
         ..CompileOptions::default()
     };
     // startup is the only reader of the spec and cfg, either of which may be a pipe, so the key

@@ -29,26 +29,9 @@
 // again; an edge counts only between cells of one label. Every atomic is 32 bits, as Apple GPUs
 // have no 64-bit compare-and-swap.
 
-constant uint LV_ERR_STATES_FULL = 64;
-constant uint LV_ERR_EDGES_FULL = 128;
-// two of Init's distinct states share a fingerprint
-constant uint LV_ERR_INIT = 256;
-
-// recording control words: the next state id, real edges so far, generated and generated in
+// recording control words, WS_R_*: the next state id, real edges so far, generated and generated in
 // the model (lo, hi), error bits, max of (0xffffffff - failed invariant code), then the least
 // and greatest `[][A]_v` failure key + 1, step atom error and state atom error of the level
-constant uint R_STATES = 0;
-constant uint R_EDGES = 1;
-constant uint R_GEN_ALL = 2;
-constant uint R_GEN_IN = 4;
-constant uint R_ERR = 6;
-constant uint R_INV = 7;
-constant uint R_ACT_MIN = 8;
-constant uint R_ACT_MAX = 9;
-constant uint R_STEP_MIN = 10;
-constant uint R_STEP_MAX = 11;
-constant uint R_STATE_MIN = 12;
-constant uint R_STATE_MAX = 13;
 
 /// A recording dispatch's scalar arguments
 struct RecArgs {
@@ -107,13 +90,13 @@ struct LiveSink {
     }
 
     void overflow() {
-        err |= ERR_ENCODING;
+        err |= WS_ERR_ENCODING;
     }
 
     uint check(thread const State& t) {
         uint c = invariants_hold(t);
         if (c != 0) {
-            err |= ERR_INVARIANT;
+            err |= WS_ERR_INVARIANT;
             inv = inv == 0 ? c : min(inv, c);
         }
         return c;
@@ -179,7 +162,7 @@ struct LiveSink {
 
     void emit(thread const State& t) {
         gen_in += 1;
-        if ((err & (ERR_TABLE_FULL | LV_ERR_STATES_FULL | LV_ERR_EDGES_FULL)) != 0) {
+        if ((err & (WS_ERR_TABLE_FULL | WS_ERR_STATES_FULL | WS_ERR_EDGES_FULL)) != 0) {
             return;
         }
         ulong fp;
@@ -187,17 +170,17 @@ struct LiveSink {
             return;
         }
         ulong slot;
-        uint r = ws_insert_at(table, k, fp, slot, ctl + R_ERR);
+        uint r = ws_insert_at(table, k, fp, slot, ctl + WS_R_ERR);
         if (r == 2) {
-            err |= ERR_TABLE_FULL;
+            err |= WS_ERR_TABLE_FULL;
             // published now rather than at the flush, so every other SIMD group stops probing
-            atomic_fetch_or_explicit(ctl + R_ERR, ERR_TABLE_FULL, memory_order_relaxed);
+            atomic_fetch_or_explicit(ctl + WS_R_ERR, WS_ERR_TABLE_FULL, memory_order_relaxed);
             return;
         }
         if (r == 1) {
-            uint id = atomic_fetch_add_explicit(ctl + R_STATES, 1u, memory_order_relaxed);
+            uint id = atomic_fetch_add_explicit(ctl + WS_R_STATES, 1u, memory_order_relaxed);
             if (id >= cap_states) {
-                err |= LV_ERR_STATES_FULL;
+                err |= WS_ERR_STATES_FULL;
                 return;
             }
             ws_store(states + ulong(id) * WS_W, t);
@@ -209,9 +192,9 @@ struct LiveSink {
                 state_max = max(state_max, e);
             }
         }
-        uint e = atomic_fetch_add_explicit(ctl + R_EDGES, 1u, memory_order_relaxed);
+        uint e = atomic_fetch_add_explicit(ctl + WS_R_EDGES, 1u, memory_order_relaxed);
         if (e >= cap_edges) {
-            err |= LV_ERR_EDGES_FULL;
+            err |= WS_ERR_EDGES_FULL;
             return;
         }
         ulong at = ulong(cap_states) + ulong(e);
@@ -258,31 +241,31 @@ inline LiveSink lv_sink(
 /// SIMD group must reach this
 inline void lv_flush(device atomic_uint* ctl, thread const LiveSink& s) {
     if (simd_any((s.gen_all | s.gen_in) >= (1ul << 26))) {
-        ws_add64_u64(ctl + R_GEN_ALL, s.gen_all);
-        ws_add64_u64(ctl + R_GEN_IN, s.gen_in);
+        ws_add64_u64(ctl + WS_R_GEN_ALL, s.gen_all);
+        ws_add64_u64(ctl + WS_R_GEN_IN, s.gen_in);
     } else {
         uint ga = simd_sum(uint(s.gen_all));
         uint gi = simd_sum(uint(s.gen_in));
         if (simd_is_first()) {
-            ws_add64(ctl + R_GEN_ALL, ga);
-            ws_add64(ctl + R_GEN_IN, gi);
+            ws_add64(ctl + WS_R_GEN_ALL, ga);
+            ws_add64(ctl + WS_R_GEN_IN, gi);
         }
     }
     uint e = simd_or(s.err);
-    uint m = simd_max(s.inv == 0 ? 0u : 0xffffffffu - s.inv);
+    uint m = simd_max(s.inv == 0 ? 0u : WS_INV_KEY_TOP - s.inv);
     uint mins[3] = {simd_min(s.act_min), simd_min(s.step_min), simd_min(s.state_min)};
     uint maxs[3] = {simd_max(s.act_max), simd_max(s.step_max), simd_max(s.state_max)};
     if (simd_is_first()) {
         if (e != 0) {
-            atomic_fetch_or_explicit(ctl + R_ERR, e, memory_order_relaxed);
+            atomic_fetch_or_explicit(ctl + WS_R_ERR, e, memory_order_relaxed);
         }
         if (m != 0) {
-            atomic_fetch_max_explicit(ctl + R_INV, m, memory_order_relaxed);
+            atomic_fetch_max_explicit(ctl + WS_R_INV, m, memory_order_relaxed);
         }
         for (uint i = 0; i < 3; i++) {
             if (maxs[i] != 0) {
-                atomic_fetch_min_explicit(ctl + R_ACT_MIN + 2 * i, mins[i], memory_order_relaxed);
-                atomic_fetch_max_explicit(ctl + R_ACT_MAX + 2 * i, maxs[i], memory_order_relaxed);
+                atomic_fetch_min_explicit(ctl + WS_R_ACT_MIN + 2 * i, mins[i], memory_order_relaxed);
+                atomic_fetch_max_explicit(ctl + WS_R_ACT_MAX + 2 * i, maxs[i], memory_order_relaxed);
             }
         }
     }
@@ -293,7 +276,7 @@ inline void lv_flush(device atomic_uint* ctl, thread const LiveSink& s) {
 /// full state atom error code, and invariant code go to `init_err[3 * i .. 3 * i + 2]`, so
 /// the host evaluates temporal atoms before invariants and initial-state properties in Init's
 /// order, as TLC does. A state whose fingerprint trapped has no slot, and the invariant code
-/// WS_INV_TRAPPED, which the host refuses
+/// WS_INV_OVERFLOW, which the host refuses
 kernel void lv_seed(
     LV_REC_PARAMS,
     device uint* init_err [[buffer(10)]],
@@ -307,14 +290,14 @@ kernel void lv_seed(
         if (!ws_key(s, fp, sink.err)) {
             init_err[at] = 0;
             init_err[at + 1ul] = 0;
-            init_err[at + 2ul] = WS_INV_TRAPPED;
+            init_err[at + 2ul] = WS_INV_OVERFLOW;
         } else {
             ulong slot;
             uint r = ws_insert_at(table, a.k, fp, slot);
             if (r == 2) {
-                sink.err |= ERR_TABLE_FULL;
+                sink.err |= WS_ERR_TABLE_FULL;
             } else if (r == 0) {
-                sink.err |= LV_ERR_INIT;
+                sink.err |= WS_ERR_INIT;
             } else {
                 ids[slot] = tid;
                 uint inv = sink.check(s);
@@ -335,8 +318,8 @@ kernel void lv_expand(
 {
     LiveSink sink = lv_sink(table, ids, states, sbits, src, dst, ebits, ctl, a, act);
     // a full buffer stops the search, so the rest of the level need not be expanded
-    uint full = atomic_load_explicit(ctl + R_ERR, memory_order_relaxed)
-        & (ERR_TABLE_FULL | LV_ERR_STATES_FULL | LV_ERR_EDGES_FULL);
+    uint full = atomic_load_explicit(ctl + WS_R_ERR, memory_order_relaxed)
+        & (WS_ERR_TABLE_FULL | WS_ERR_STATES_FULL | WS_ERR_EDGES_FULL);
     if (tid < a.n && full == 0) {
         uint id = a.lo + tid;
         State s = ws_load(states + ulong(id) * WS_W);
@@ -344,7 +327,7 @@ kernel void lv_expand(
         sink.cur = s;
         sink.stutter();
         if (successors(s, sink) == 0 && a.deadlock != 0) {
-            sink.err |= ERR_DEADLOCK;
+            sink.err |= WS_ERR_DEADLOCK;
         }
     }
     lv_flush(ctl, sink);
@@ -364,37 +347,17 @@ kernel void lv_resolve(
 
 // ---------------------------------------------------------------- the product
 
-// product control words: set by a sweep that changed something, the least root of a fair
+// product control words, WS_P_*: set by a sweep that changed something, the least root of a fair
 // accepting component (0xffffffff for none), set by a verdict that pruned a component, set
 // while cells remain to decompose, reachable cells, the lasso's component root, a seek's start
 // cell, the lasso's start cell, and a seek's hit: claimed, its cell and the cell before it
-constant uint P_CHANGED = 0;
-constant uint P_FOUND = 1;
-constant uint P_AGAIN = 2;
-constant uint P_ACTIVE = 3;
-constant uint P_NODES = 4;
-constant uint P_ROOT = 5;
-constant uint P_CUR = 6;
-constant uint P_START = 7;
-constant uint P_HIT = 8;
-constant uint P_HIT_V = 9;
-constant uint P_HIT_U = 10;
-/// A hit's `from` saying the seek's start already met its need
-constant uint HERE = 0xffffffffu;
+// A hit's `from` is WS_HERE when the seek's start already met its need
 
-// component flag bits, read at roots: the component has an internal edge, the verdict to
-// discard it, acceptance set i met at F_ACCEPT + i, then four bits per fairness constraint
-constant uint F_CYCLIC = 0;
-constant uint F_DISCARD = 1;
-constant uint F_ACCEPT = 2;
+// component flag bits, WS_F_*, read at roots: the component has an internal edge, the verdict to
+// discard it, acceptance set i met at WS_F_ACCEPT + i, then four bits per fairness constraint
 
-// what a seek looks for: a cell in acceptance set x, a cell where constraint x's A is
+// what a seek looks for, WS_NEED_*: a cell in acceptance set x, a cell where constraint x's A is
 // disabled, an edge that is constraint x's <<A>>_v step, any edge, or cell x
-constant uint NEED_ACCEPT = 0;
-constant uint NEED_DISABLED = 1;
-constant uint NEED_TAKEN = 2;
-constant uint NEED_ANY_EDGE = 3;
-constant uint NEED_CELL = 4;
 
 /// A product dispatch's scalar arguments
 struct ProdArgs {
@@ -471,7 +434,7 @@ inline bool flag(device atomic_uint* f, uint b) {
 /// The bit of fairness constraint j: 0 a state where A is enabled, 1 one where it is
 /// disabled, 2 an internal <<A>>_v edge, 3 the verdict to prune its enabled states
 inline uint fair_bit(uint n_acc, uint j, uint which) {
-    return F_ACCEPT + n_acc + 4 * j + which;
+    return WS_F_ACCEPT + n_acc + 4 * j + which;
 }
 
 /// The recorded graph and the current check's tableau, as the sweeps read them
@@ -582,7 +545,7 @@ kernel void lv_reach_step(LV_PROD_PARAMS) {
         }
     }
     if (changed) {
-        st(pctl + P_CHANGED, 1);
+        st(pctl + WS_P_CHANGED, 1);
     }
 }
 
@@ -601,7 +564,7 @@ kernel void lv_lab_init(LV_PROD_PARAMS) {
     }
     uint sum = simd_sum(cnt);
     if (simd_is_first() && sum != 0) {
-        atomic_fetch_add_explicit(pctl + P_NODES, sum, memory_order_relaxed);
+        atomic_fetch_add_explicit(pctl + WS_P_NODES, sum, memory_order_relaxed);
     }
 }
 
@@ -647,7 +610,7 @@ kernel void lv_col_step(LV_PROD_PARAMS) {
         }
     }
     if (changed) {
-        st(pctl + P_CHANGED, 1);
+        st(pctl + WS_P_CHANGED, 1);
     }
 }
 
@@ -698,7 +661,7 @@ kernel void lv_mark_step(LV_PROD_PARAMS) {
         }
     }
     if (changed) {
-        st(pctl + P_CHANGED, 1);
+        st(pctl + WS_P_CHANGED, 1);
     }
 }
 
@@ -724,7 +687,7 @@ kernel void lv_settle(LV_PROD_PARAMS) {
         }
     }
     if (active) {
-        st(pctl + P_ACTIVE, 1);
+        st(pctl + WS_P_ACTIVE, 1);
     }
 }
 
@@ -801,10 +764,10 @@ kernel void lv_trim_cell(LV_PROD_PARAMS) {
         }
     }
     if (changed) {
-        st(pctl + P_CHANGED, 1);
+        st(pctl + WS_P_CHANGED, 1);
     }
     if (active) {
-        st(pctl + P_ACTIVE, 1);
+        st(pctl + WS_P_ACTIVE, 1);
     }
 }
 
@@ -822,7 +785,7 @@ kernel void lv_flags_cell(LV_PROD_PARAMS) {
             device atomic_uint* f = flags + ulong(r - 1) * a.fw;
             for (uint i = 0; i < a.n_acc; i++) {
                 if (p.accepts(q, i)) {
-                    set_flag(f, F_ACCEPT + i);
+                    set_flag(f, WS_F_ACCEPT + i);
                 }
             }
             for (uint j = 0; j < a.n_fair; j++) {
@@ -854,7 +817,7 @@ kernel void lv_flags_edge(LV_PROD_PARAMS) {
             p.succ(e, q, f);
             if (inside) {
                 device atomic_uint* fl = flags + ulong(r - 1) * a.fw;
-                set_flag(fl, F_CYCLIC);
+                set_flag(fl, WS_F_CYCLIC);
                 for (uint j = 0; j < a.n_fair; j++) {
                     if (p.step_bit(e, fair[3 * j + 2])) {
                         set_flag(fl, fair_bit(a.n_acc, j, 2));
@@ -878,9 +841,9 @@ kernel void lv_verdict(LV_PROD_PARAMS) {
             continue;
         }
         device atomic_uint* f = flags + ulong(v) * a.fw;
-        bool discard = !flag(f, F_CYCLIC);
+        bool discard = !flag(f, WS_F_CYCLIC);
         for (uint i = 0; i < a.n_acc; i++) {
-            if (!flag(f, F_ACCEPT + i)) {
+            if (!flag(f, WS_F_ACCEPT + i)) {
                 discard = true;
             }
         }
@@ -900,11 +863,11 @@ kernel void lv_verdict(LV_PROD_PARAMS) {
             }
         }
         if (discard) {
-            set_flag(f, F_DISCARD);
+            set_flag(f, WS_F_DISCARD);
         } else if (prune) {
-            st(pctl + P_AGAIN, 1);
+            st(pctl + WS_P_AGAIN, 1);
         } else {
-            atomic_fetch_min_explicit(pctl + P_FOUND, v, memory_order_relaxed);
+            atomic_fetch_min_explicit(pctl + WS_P_FOUND, v, memory_order_relaxed);
         }
     }
 }
@@ -926,7 +889,7 @@ kernel void lv_prune(LV_PROD_PARAMS) {
             continue;
         }
         device atomic_uint* f = flags + ulong(r - 1) * a.fw;
-        bool keep = !flag(f, F_DISCARD);
+        bool keep = !flag(f, WS_F_DISCARD);
         bool pruned = false;
         for (uint j = 0; j < a.n_fair && keep; j++) {
             if (flag(f, fair_bit(a.n_acc, j, 3))) {
@@ -943,7 +906,7 @@ kernel void lv_prune(LV_PROD_PARAMS) {
         }
     }
     if (active) {
-        st(pctl + P_ACTIVE, 1);
+        st(pctl + WS_P_ACTIVE, 1);
     }
 }
 
@@ -955,11 +918,11 @@ kernel void lv_start(LV_PROD_PARAMS) {
         return;
     }
     uint s = a.lo + tid;
-    uint r = ld(pctl + P_ROOT) + 1;
+    uint r = ld(pctl + WS_P_ROOT) + 1;
     for (uint q = 0; q < a.k; q++) {
         uint v = s * a.k + q;
         if (ld(comp + v) == r) {
-            atomic_fetch_min_explicit(pctl + P_START, v, memory_order_relaxed);
+            atomic_fetch_min_explicit(pctl + WS_P_START, v, memory_order_relaxed);
         }
     }
 }
@@ -967,11 +930,11 @@ kernel void lv_start(LV_PROD_PARAMS) {
 /// Whether cell v = (s, q) meets the seek's need
 inline bool cell_meets(thread const Prod& p, constant ProdArgs& a, uint v, uint s, uint q) {
     switch (a.need) {
-        case NEED_ACCEPT:
+        case WS_NEED_ACCEPT:
             return p.accepts(q, a.need_x);
-        case NEED_DISABLED:
+        case WS_NEED_DISABLED:
             return !p.state_bit(s, p.fair[3 * a.need_x + 1]);
-        case NEED_CELL:
+        case WS_NEED_CELL:
             return v == a.need_x;
         default:
             return false;
@@ -980,9 +943,9 @@ inline bool cell_meets(thread const Prod& p, constant ProdArgs& a, uint v, uint 
 
 inline bool edge_meets(thread const Prod& p, constant ProdArgs& a, uint e) {
     switch (a.need) {
-        case NEED_TAKEN:
+        case WS_NEED_TAKEN:
             return p.step_bit(e, p.fair[3 * a.need_x + 2]);
-        case NEED_ANY_EDGE:
+        case WS_NEED_ANY_EDGE:
             return true;
         default:
             return false;
@@ -991,9 +954,9 @@ inline bool edge_meets(thread const Prod& p, constant ProdArgs& a, uint e) {
 
 /// Reports `v`, reached from `u`, as the seek's hit unless another thread already did
 inline void hit(device atomic_uint* pctl, uint v, uint u) {
-    if (ld(pctl + P_HIT) == 0 && lv_cas(pctl + P_HIT, 0, 1)) {
-        st(pctl + P_HIT_V, v);
-        st(pctl + P_HIT_U, u);
+    if (ld(pctl + WS_P_HIT) == 0 && lv_cas(pctl + WS_P_HIT, 0, 1)) {
+        st(pctl + WS_P_HIT_V, v);
+        st(pctl + WS_P_HIT_U, u);
     }
 }
 
@@ -1005,15 +968,15 @@ kernel void lv_seek_init(LV_PROD_PARAMS) {
         return;
     }
     uint s = a.lo + tid;
-    uint r = ld(pctl + P_ROOT) + 1;
-    uint cur = ld(pctl + P_CUR);
+    uint r = ld(pctl + WS_P_ROOT) + 1;
+    uint cur = ld(pctl + WS_P_CUR);
     for (uint q = 0; q < a.k; q++) {
         uint v = s * a.k + q;
         if (ld(comp + v) == r) {
             bool here = v == cur;
             st(mark + v, here ? 1u : 0u);
             if (here && cell_meets(p, a, v, s, q)) {
-                hit(pctl, v, HERE);
+                hit(pctl, v, WS_HERE);
             }
         }
     }
@@ -1028,7 +991,7 @@ kernel void lv_seek_step(LV_PROD_PARAMS) {
         return;
     }
     uint e = a.lo + tid;
-    uint r = ld(pctl + P_ROOT) + 1;
+    uint r = ld(pctl + WS_P_ROOT) + 1;
     uint s = src[e];
     // the start sits at depth 1 and round 1 expands it
     uint depth = a.round;
@@ -1056,6 +1019,6 @@ kernel void lv_seek_step(LV_PROD_PARAMS) {
         }
     }
     if (changed) {
-        st(pctl + P_CHANGED, 1);
+        st(pctl + WS_P_CHANGED, 1);
     }
 }

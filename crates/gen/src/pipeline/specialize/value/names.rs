@@ -2,17 +2,22 @@
 //! with the values earlier reads on the same path left
 
 use crate::pipeline::DeclineRule;
-use warpspec_abi::FaultCause;
+use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
-use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, VarId};
+use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, OpId, VarId};
 
-use super::super::entries::Evaluated;
+use super::super::deep::Call;
+use super::super::entries::{Evaluated, LazyListings};
 use super::super::env::{
-    Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
+    Bound, Callable, Env, LazyArgument, LookupCtx, NameId, Named, NamedKey, lookup,
 };
-use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
+use super::super::outcome::Fails;
+use super::super::sites::Raising;
+use super::super::{
+    Before, Binding, Halt, MAX_UNFOLD, Mode, R, Spec, St, detached, static_bool, unsupported,
+};
 use super::Demand;
-use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
+use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, EffectPhase, FaultSiteId, Seek, Stmt};
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
 /// A form whose value is that of the arm or body it enters, under the same demand
@@ -39,12 +44,7 @@ impl<'a> Entered<'a> {
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
             | ExprKind::Builtin(..) => Self::Application,
-            ExprKind::Fresh(f)
-                if !(matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
-                    && (f.slot as usize) < st.primed.len()) =>
-            {
-                Self::Body(&f.sub)
-            }
+            ExprKind::Fresh(f) if !st.holds_apart(f) => Self::Body(&f.sub),
             ExprKind::Fresh(_)
             | ExprKind::SetEnum(_)
             | ExprKind::SetFilter(..)
@@ -86,19 +86,45 @@ impl<'a> Entered<'a> {
     }
 }
 
+/// Everything but its body that a value of a definition which reads no variable depends on
+type Context = (
+    Mode,
+    Demand,
+    FunctionTarget,
+    Raising,
+    FaultStage,
+    EffectPhase,
+);
+
+/// What the body of a definition that reads no variable gave, which no run has to compute
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) struct Constant {
+    context: Context,
+    value: Evaluated,
+    /// The largest listing its evaluation left to a later enumeration
+    entries: LazyListings,
+}
+
 /// The state an `ENABLED` met in each [`Mode`] searches for a successor of
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnabledState {
     /// The one stored state the unprimed variables are read from
     Stored,
-    /// The state an action starts from. Its successors are searched from no assigned variable,
-    /// which an intermediate state of the action would assign, and its effects not repeated
+    /// The state an action starts from, which may be between two composed actions. Its
+    /// successors are searched with no effects, as the walk may evaluate the ENABLED again
     ActionSource,
+    /// The stored state an ACTION_CONSTRAINT judges a step from
+    StepSource,
+    /// The state the walk has assigned so far: Init's, a successor a CONSTRAINT judges, or the
+    /// second state of an action's step
+    Assigned,
     /// The least image of a stored state under SYMMETRY, which is not the state itself
     LeastImage,
-    /// A state still being assigned, a successor the search has not stored, or the second
-    /// state of a step
-    NotStored,
+    /// The second state of a step between two stored states
+    StepEnd,
+    /// The successor an ENABLED's own search assigns. How TLC holds its values is known to that
+    /// search alone
+    Witness,
 }
 
 impl EnabledState {
@@ -106,14 +132,28 @@ impl EnabledState {
         match mode {
             Mode::View if symmetry => Self::LeastImage,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
-            Mode::Next | Mode::Witness => Self::ActionSource,
-            Mode::Init
-            | Mode::Candidate
-            | Mode::Step
-            | Mode::Primed
-            | Mode::WitnessPrime
-            | Mode::Post => Self::NotStored,
+            Mode::Next | Mode::Collect | Mode::Witness => Self::ActionSource,
+            Mode::Step => Self::StepSource,
+            Mode::Init | Mode::Candidate | Mode::Primed => Self::Assigned,
+            Mode::Post => Self::StepEnd,
+            Mode::WitnessPrime => Self::Witness,
         }
+    }
+}
+
+/// The operator `a`, an argument of an operator parameter written in `env`, stands for
+pub(in crate::pipeline::specialize) fn operator<'a>(
+    a: &'a Expr,
+    env: &Env<'a>,
+) -> Option<Callable<'a>> {
+    match OperatorSource::of(a)? {
+        OperatorSource::Global(id) => Some(Callable::Global(id)),
+        OperatorSource::Lambda(l) => Some(Callable::Lambda(l, env.clone())),
+        OperatorSource::Local(slot) => match lookup(env, slot)? {
+            (Bound::Op(c), _) => Some(c),
+            (Bound::Let(def), at) => Some(Callable::Let(def, at)),
+            (Bound::Val(_) | Bound::Lazy(..), _) => None,
+        },
     }
 }
 
@@ -148,33 +188,64 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
-            EnabledState::Stored => return self.enabled(a, None, env),
-            EnabledState::ActionSource => {
-                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() {
-                    return self.enabled(a, None, env);
-                }
-                "an ENABLED outside a predicate over a stored state"
+        let outside = "an ENABLED outside a predicate over a stored state";
+        let before = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
+            EnabledState::Stored => return self.enabled(a, None, env, &st.before),
+            EnabledState::ActionSource | EnabledState::StepSource => st.before.detached(),
+            EnabledState::Assigned => self.assigned_source(st),
+            EnabledState::LeastImage => {
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "an ENABLED in a VIEW under SYMMETRY",
+                );
             }
-            EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
-            EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
+            EnabledState::StepEnd => self.step_end(),
+            EnabledState::Witness => {
+                return unsupported(DeclineRule::UnsupportedActionEntry, outside);
+            }
         };
-        unsupported(DeclineRule::UnsupportedActionEntry, why)
+        if self.facts.effects.at(a.id()).any() {
+            return unsupported(DeclineRule::UnsupportedActionEntry, outside);
+        }
+        self.enabled(a, None, env, &before)
+    }
+
+    /// The variables `st` has assigned, as the state an ENABLED searches from. The value of the
+    /// ENABLED may depend on each of them
+    fn assigned_source(&mut self, st: &St) -> Before<'a> {
+        let vars = self.vars();
+        if let Some(reads) = self.primed_reads.last_mut() {
+            (0..vars).for_each(|v| reads.record_slot(v));
+        }
+        Before::Walked {
+            id: self.frames.next(),
+            state: st.primed[..vars].iter().map(detached).collect(),
+        }
+    }
+
+    /// The second state of a step between two stored states, as the state an ENABLED searches from
+    fn step_end(&mut self) -> Before<'a> {
+        let state = (0..self.vars())
+            .map(|v| Some(Binding::Stored.bind(self.read_post(VarId::from_index(v)))))
+            .collect();
+        Before::Walked {
+            id: self.frames.next(),
+            state,
+        }
     }
 
     /// A dominating value with the same evaluation context and primed reads
-    pub(in crate::pipeline::specialize) fn cached_local(
+    pub(in crate::pipeline::specialize) fn cached_name(
         &mut self,
-        frame: FrameId,
-        idx: u32,
+        name: NameId,
         st: &St,
         demand: Demand,
     ) -> Option<Evaluated> {
         let ctx = LookupCtx {
-            frame,
-            idx,
+            name,
             mode: st.mode,
             demand,
+            target: self.target,
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
@@ -208,29 +279,41 @@ impl<'a> Spec<'a> {
         };
         if let Bound::Val(v) = b {
             return match d {
-                Demand::Value | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+                Demand::Value
+                | Demand::Evaluated
+                | Demand::Listed
+                | Demand::Opened
+                | Demand::Normalized
+                | Demand::Sorted
+                | Demand::SameKind
+                | Demand::Assignment => Ok(v),
+                Demand::Truth(_) | Demand::Injectivity(..) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
         }
         if let Bound::Lazy(arg) = &b
-            && matches!(st.mode, Mode::Init | Mode::Next)
+            && matches!(st.mode, Mode::Init | Mode::Next | Mode::Collect)
         {
             arg.read(self, st)?;
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
-            _ if self.target == FunctionTarget::KeepLazy => None,
-            // the members an assignment walks depend on how the set is written, and
-            // untracked analysis frames have no specialization FrameId
-            (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
+            // the members an assignment walks depend on how the set is written, Evaluated
+            // returns a discarded placeholder, and untracked analysis frames have no FrameId
+            (Demand::Assignment | Demand::Injectivity(..) | Demand::Evaluated, _) | (_, None) => {
+                None
+            }
+            (
+                Demand::Value
+                | Demand::Listed
+                | Demand::Opened
+                | Demand::Normalized
+                | Demand::Sorted
+                | Demand::SameKind
+                | Demand::Truth(_),
+                Some(frame),
+            ) => Some(frame),
         };
-        if let Some(frame) = cache_frame
-            && let Some(value) = self.cached_local(frame, slot.idx, st, d)
-        {
-            return Ok(value);
-        }
         let eval = |s: &mut Self| match b {
             Bound::Val(_) => unreachable!("handled above"),
             Bound::Lazy(scoped) => s.evaluated(scoped.expr, &scoped.env, st, d),
@@ -243,22 +326,39 @@ impl<'a> Spec<'a> {
                 "an operator used as a value",
             ),
         };
-        // the name stands for one value on the rest of this path wherever its context and any
-        // primed variables it actually read still match
-        let Some(frame) = cache_frame.filter(|_| !self.names.is_empty()) else {
+        match cache_frame {
+            Some(frame) => self.named(NameId::Local(frame, slot.idx), st, d, eval),
+            None => eval(self),
+        }
+    }
+
+    /// The value of `name`, which `eval` gives: the one it has on the rest of this path
+    /// wherever its context and any primed variables it actually read still match
+    fn named(
+        &mut self,
+        name: NameId,
+        st: &St,
+        d: Demand,
+        eval: impl FnOnce(&mut Self) -> R<Evaluated>,
+    ) -> R<Evaluated> {
+        if let Some(value) = self.cached_name(name, st, d) {
+            return Ok(value);
+        }
+        if self.names.is_empty() {
             return eval(self);
-        };
+        }
         let (res, reads) = self.track_primed_reads(eval);
         let v = res?;
         let primed = reads.into_deps(st, self.changing);
         let key = NamedKey {
-            frame,
-            idx: slot.idx,
+            name,
             mode: st.mode,
             demand: d,
+            target: self.target,
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
+            before: st.before.id(),
             primed,
         };
         if let Some(scope) = self.names.last_mut() {
@@ -283,6 +383,54 @@ impl<'a> Spec<'a> {
             }));
         }
         Ok(())
+    }
+
+    /// The value of the global definition `op`, which takes no argument
+    ///
+    /// A body that reads no variable has one value. Where it came out known, with nothing
+    /// written that a run has to do first, it is the value of every use in the same context,
+    /// as it is for TLC, which computes such a definition once. One that reads the state has
+    /// one value on the rest of a path, like a local name
+    pub(super) fn defined(&mut self, op: OpId, st: &St, d: Demand) -> R<Evaluated> {
+        let def = &self.input.program.ops[op];
+        let body = |s: &mut Self| s.call(&Callable::Global(op), &[], &None, st, d);
+        let one_value = d.has_one_value()
+            && !def.startup_reads_state
+            && !self.in_method
+            && !self.unlisted
+            && !self.facts.effects.op(op).any();
+        if !one_value {
+            return body(self);
+        }
+        if !def.constant {
+            return self.named(NameId::Global(op), st, d, body);
+        }
+        let target = self.target;
+        let context = (st.mode, d, target, self.raising, self.stage, self.phase);
+        let known = self.constants.get(&op).into_iter().flatten();
+        if let Some(known) = known.into_iter().find(|known| known.context == context) {
+            let Constant { value, entries, .. } = known.clone();
+            self.charge(1)?;
+            self.entries.join(entries);
+            return Ok(value);
+        }
+        let (mark, joined) = (self.b.mark(), self.joined);
+        let before = std::mem::take(&mut self.entries);
+        let made = body(self);
+        let entries = std::mem::replace(&mut self.entries, before);
+        self.entries.join(entries);
+        let value = made?;
+        if matches!(value.value, CoreVal::Static(_))
+            && self.b.wrote_nothing(mark)
+            && self.joined == joined
+        {
+            self.constants.entry(op).or_default().push(Constant {
+                context,
+                value: value.clone(),
+                entries,
+            });
+        }
+        Ok(value)
     }
 
     pub(super) fn call_local(
@@ -317,7 +465,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The one value every state gives `v`, where no step changes it
-    pub(super) fn fixed(&self, v: VarId) -> Option<CoreVal> {
+    pub(in crate::pipeline::specialize) fn fixed(&self, v: VarId) -> Option<CoreVal> {
         self.fixed.get(&v).cloned().map(CoreVal::Static)
     }
 
@@ -331,11 +479,21 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
-                .as_ref()
-                .expect("complete intermediate")
-                .observe()
-                .clone()),
+            Mode::Next
+            | Mode::Collect
+            | Mode::Witness
+            | Mode::State
+            | Mode::View
+            | Mode::Step
+            | Mode::Atom
+            | Mode::Edge
+                if let Before::Walked { state, .. } = &st.before =>
+            {
+                match &state[v.index()] {
+                    Some(x) => Ok(x.observe().clone()),
+                    None => self.unassigned(v, e),
+                }
+            }
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -345,21 +503,19 @@ impl<'a> Spec<'a> {
                 Ok(self.bind(CoreExpr::ReadVar(v), sort))
             }
             Mode::Next
+            | Mode::Collect
             | Mode::Witness
             | Mode::State
             | Mode::View
             | Mode::Step
             | Mode::Atom
-            | Mode::Edge => Ok(self.fixed(v).unwrap_or_else(|| {
-                let sort = self.var_sort(v);
-                self.bind(CoreExpr::ReadVar(v), sort)
-            })),
+            | Mode::Edge => Ok(self.fixed(v).unwrap_or_else(|| self.read_state(v, st))),
         }
     }
 
     pub(super) fn read_primed(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
+            Mode::Next | Mode::Collect | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
             Mode::Candidate => self.fail(
                 FaultCause::UndefinedIdent,
@@ -389,27 +545,31 @@ impl<'a> Spec<'a> {
                 reads.record_changing();
             }
         }
-        let program = &self.input.program;
-        let name = match v.index().checked_sub(self.vars()) {
-            None => program.var_name(v),
-            Some(apart) => &program.fresh[apart],
-        };
         match st.primed.get(v.index()) {
             Some(Some(x)) => Ok(x.observe().clone()),
-            Some(None) | None if self.changing => self.fail(
-                FaultCause::EvalError,
-                warpspec_sema::messages::subscript_unassigned(name),
-                Some(e.id()),
-            ),
-            Some(None) | None => self.fail(
-                FaultCause::UndefinedIdent,
-                format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    name
-                ),
-                Some(e.id()),
-            ),
+            Some(None) | None if self.changing => {
+                let label = warpspec_sema::messages::subscript_unassigned(self.slot_name(v));
+                self.fail(FaultCause::EvalError, label, Some(e.id()))
+            }
+            Some(None) | None => self.unassigned(v, e),
         }
+    }
+
+    fn slot_name(&self, v: VarId) -> &str {
+        let program = &self.input.program;
+        match v.index().checked_sub(self.vars()) {
+            None => program.var_name(v),
+            Some(apart) => &program.fresh[apart],
+        }
+    }
+
+    /// TLC's error for a variable the state it is read from leaves unassigned
+    pub(in crate::pipeline::specialize) fn unassigned<T>(&mut self, v: VarId, e: &Expr) -> R<T> {
+        let label = format!(
+            "In evaluation, the identifier {} is either undefined or not an operator",
+            self.slot_name(v)
+        );
+        self.fail(FaultCause::UndefinedIdent, label, Some(e.id()))
     }
 
     /// Runs `f` one operator call deeper, declining recursion no static argument bounds
@@ -418,6 +578,10 @@ impl<'a> Spec<'a> {
         f: impl FnOnce(&mut Self) -> R<T>,
     ) -> R<T> {
         if self.depth >= MAX_UNFOLD {
+            match &mut self.stages {
+                Some(stages) => stages.nests_too_deep(),
+                None => self.has_no_end(),
+            }
             return Err(Halt::from(DeclineReason::UnboundedRecursion {
                 scc: Vec::new(),
                 why: format!("operator calls nest past {MAX_UNFOLD} levels"),
@@ -436,10 +600,11 @@ impl<'a> Spec<'a> {
         args: &'a [Expr],
         env: &Env<'a>,
     ) -> R<(&'a Expr, Env<'a>)> {
-        let (params, body, outer): (&[u32], &'a Expr, Env<'a>) = match c {
+        type Body<'a> = (&'a [u32], &'a [bool], &'a Expr, Env<'a>);
+        let (params, once, body, outer): Body<'a> = match c {
             Callable::Global(id) => {
                 let op = &self.input.program.ops[*id];
-                (&op.params, &op.body, None)
+                (&op.params, &op.read_once, &op.body, None)
             }
             Callable::Lambda(l, lenv) => {
                 if args.len() != l.params as usize {
@@ -449,10 +614,10 @@ impl<'a> Spec<'a> {
                     );
                 }
                 let arity = vec![0; l.params as usize];
-                let slots = self.arg_slots(&arity, args, env)?;
+                let slots = self.arg_slots(&arity, &[], args, env)?;
                 return Ok((&l.body, self.push_env(lenv, slots)));
             }
-            Callable::Let(def, fenv) => (&def.params, &def.body, fenv.clone()),
+            Callable::Let(def, fenv) => (&def.params, &[], &def.body, fenv.clone()),
         };
         if params.len() != args.len() {
             return unsupported(
@@ -460,15 +625,21 @@ impl<'a> Spec<'a> {
                 "an operator applied to the wrong number of arguments",
             );
         }
-        let slots = self.arg_slots(params, args, env)?;
+        let slots = self.arg_slots(params, once, args, env)?;
         Ok((body, self.push_env(&outer, slots)))
     }
 
-    /// How each argument of `args` binds a parameter of arity `params`: an operator for an
-    /// operator parameter, otherwise the argument itself, specialized where the body uses it
-    fn arg_slots(&mut self, params: &[u32], args: &'a [Expr], env: &Env<'a>) -> R<Vec<Bound<'a>>> {
+    /// How each argument of `args` binds a parameter of arity `params`, which the body reads
+    /// `once`: an operator for an operator parameter, otherwise the argument itself, specialized where the body uses it
+    fn arg_slots(
+        &mut self,
+        params: &[u32],
+        once: &[bool],
+        args: &'a [Expr],
+        env: &Env<'a>,
+    ) -> R<Vec<Bound<'a>>> {
         let mut out = Vec::with_capacity(args.len());
-        for (&arity, a) in params.iter().zip(args) {
+        for (i, (&arity, a)) in params.iter().zip(args).enumerate() {
             if arity > 0 {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
@@ -482,7 +653,10 @@ impl<'a> Spec<'a> {
                     },
                 )));
             }
-            out.push(Bound::Lazy(LazyArgument::new(a, env, self.loops)));
+            let once = once.get(i) == Some(&true);
+            out.push(Bound::Lazy(
+                LazyArgument::new(a, env, self.loops).read_once(once),
+            ));
         }
         Ok(out)
     }
@@ -493,23 +667,11 @@ impl<'a> Spec<'a> {
         a: &'a Expr,
         env: &Env<'a>,
     ) -> R<Callable<'a>> {
-        let slot = match OperatorSource::of(a) {
-            Some(OperatorSource::Global(id)) => return Ok(Callable::Global(id)),
-            Some(OperatorSource::Lambda(l)) => return Ok(Callable::Lambda(l, env.clone())),
-            Some(OperatorSource::Local(s)) => s,
-            None => {
-                return unsupported(
-                    DeclineRule::UnprovenOperation,
-                    "an operator argument that names no operator",
-                );
-            }
-        };
-        match lookup(env, slot) {
-            Some((Bound::Op(c), _)) => Ok(c),
-            Some((Bound::Let(def), at)) => Ok(Callable::Let(def, at)),
-            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => unsupported(
+        match operator(a, env) {
+            Some(c) => Ok(c),
+            None => unsupported(
                 DeclineRule::UnprovenOperation,
-                "an operator argument that is no operator",
+                "an operator argument that names no operator",
             ),
         }
     }
@@ -523,9 +685,24 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<Evaluated> {
-        self.called(c, args, env, st, |s, body, env| {
-            s.evaluated(body, env, st, d)
-        })
+        let (body, env) = self.call_frame(c, args, env)?;
+        match self.recursion_plan(c) {
+            Some(plan) => {
+                let constant = match c {
+                    Callable::Global(op) => self.constant_call(*op),
+                    Callable::Lambda(..) | Callable::Let(..) => false,
+                };
+                let call = Call {
+                    plan,
+                    body,
+                    env,
+                    constant,
+                    operator: true,
+                };
+                self.recursive_value(&call, st, d)
+            }
+            None => self.unfold(|s| s.evaluated(body, &env, st, d)),
+        }
     }
 
     /// The body of the operator `c`, the frames outside its own, and whether TLC's conversion
@@ -572,16 +749,20 @@ impl<'a> Spec<'a> {
         Ok(same)
     }
 
-    /// Whether `ENABLED act`, or `ENABLED <<act>>_sub`, holds in the state unprimed variables
-    /// read
+    /// Whether `ENABLED act`, or `ENABLED <<act>>_sub`, holds in the state the unprimed
+    /// variables of `st` read
     pub(in crate::pipeline::specialize) fn enabled(
         &mut self,
         act: &'a Expr,
         sub: Option<&'a Expr>,
         env: &Env<'a>,
+        before: &Before<'_>,
     ) -> R<CoreVal> {
-        let search = self.witnesses(act, sub, env)?;
-        Ok(self.witness(Seek::Any, search))
+        let search = self.witnesses(act, sub, env, before.detached())?;
+        match settled(&search, Seek::Any) {
+            Some(Settled::Raise(site)) => Err(Halt::Fails(Fails::Raise(site))),
+            Some(Settled::Found(_)) | None => Ok(self.witness(Seek::Any, search)),
+        }
     }
 
     /// What `seek` asks of the witnesses of `search`
@@ -590,15 +771,9 @@ impl<'a> Spec<'a> {
         seek: Seek,
         search: Action,
     ) -> CoreVal {
-        let known = match search {
-            Action::Found => Some(true),
-            Action::Disabled => Some(false),
-            Action::Raise(_)
-            | Action::Do(..)
-            | Action::Choose(_)
-            | Action::If { .. }
-            | Action::ForEach { .. }
-            | Action::Generate(_) => None,
+        let known = match settled(&search, seek) {
+            Some(Settled::Found(found)) => Some(found),
+            Some(Settled::Raise(_)) | None => None,
         };
         match (known, seek) {
             (Some(found), Seek::Any) => self.bool(found),
@@ -615,5 +790,35 @@ impl<'a> Spec<'a> {
                 CoreVal::Dynamic(dst, seek.sort())
             }
         }
+    }
+}
+
+/// What the walk of a search comes to in every state
+enum Settled {
+    Found(bool),
+    Raise(FaultSiteId),
+}
+
+/// What the walk of `search` comes to, where that is known with no state. It stops at the first
+/// witness for [`Seek::Any`]
+fn settled(search: &Action, seek: Seek) -> Option<Settled> {
+    match search {
+        Action::Found => Some(Settled::Found(true)),
+        Action::Disabled => Some(Settled::Found(false)),
+        Action::Raise(site) => Some(Settled::Raise(*site)),
+        Action::Choose(alts) if seek == Seek::Any => {
+            for a in alts {
+                match settled(a, seek)? {
+                    Settled::Found(false) => {}
+                    end @ (Settled::Found(true) | Settled::Raise(_)) => return Some(end),
+                }
+            }
+            Some(Settled::Found(false))
+        }
+        Action::Do(..)
+        | Action::Choose(_)
+        | Action::If { .. }
+        | Action::ForEach { .. }
+        | Action::Generate(_) => None,
     }
 }

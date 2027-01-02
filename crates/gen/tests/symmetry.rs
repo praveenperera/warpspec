@@ -226,8 +226,8 @@ Next == \/ x' \in {A_1, A_2, u} /\ y' = y
         "CONSTANTS A_1 = A_1 A_2 = A_2 u = u\nINIT Init\nNEXT Next\nSYMMETRY Sym",
     )
     .compiles(End::Pass, (8, 49, 3));
-    // the states hold atoms of two types, which TLC's order does not number together
-    Case::new(
+    // the states hold atoms of two types, and no image puts one in the place of the other
+    let other_type = Case::new(
         "SymOtherType",
         r"EXTENDS TLC
 CONSTANTS A_1, A_2, B_1, u
@@ -237,7 +237,7 @@ Init == x = u /\ y = B_1
 Next == x' \in {A_1, A_2} /\ y' \in {B_1, u}",
         "CONSTANTS A_1 = A_1 A_2 = A_2 B_1 = B_1 u = u\nINIT Init\nNEXT Next\nSYMMETRY Sym",
     )
-    .declines(End::Pass, (3, 13, 2), Decline::Identity);
+    .compiles(End::Pass, (3, 13, 2));
     let rotations = case(
         "SymRotations",
         r"EXTENDS TLC
@@ -264,7 +264,7 @@ Next == x' \in P",
         "",
     )
     .compiles(End::Pass, (3, 10, 2));
-    rustc_agrees(&[&two, &typed, &rotations, &single]);
+    rustc_agrees(&[&two, &typed, &other_type, &rotations, &single]);
 }
 
 /// TLC compares a SYMMETRY set's size with the number of arguments its definition's outermost

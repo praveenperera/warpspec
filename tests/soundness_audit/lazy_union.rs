@@ -314,11 +314,13 @@ fn unshared_unions_preserve_operand_order_and_multiplicity() {
         let pair = [json!({"x":"<<0, 0>>","s":"{<<5, 5>>}"})];
         let (why, answer) = match name {
             "CupVarBesideBuilt" => (Some(Decline::SetOrder), Answer::passed((3, 4, 2))),
-            "FcnUnion" | "RecurUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
-            "FunctionWitness" | "RecursiveWitness" => (
+            "FcnUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
+            "RecurUnion" => (None, Answer::passed((2, 3, 2))),
+            "FunctionWitness" => (
                 Some(UNBUILT),
                 Answer::invariant_error(75, "Inv", (1, 1, 1), &single),
             ),
+            "RecursiveWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &single)),
             "NestedWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &pair)),
             "EnCupLazyUnknown" => (None, Answer::passed((1, 2, 1))),
             _ => unreachable!(),
@@ -899,16 +901,16 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessMembership",
             r"s' = U /\ <<5,5>> \in s' /\ y' \in s'",
-            Some(Decline::Identity(
-                "membership in a set whose lazy TLC form the syntax does not tell",
+            Some(Decline::Generation(
+                "enumerating a lazy union after another use of the witness",
             )),
             error,
         ),
         (
             "WitnessMembershipPrimed",
             r"s' = U /\ (<<5,5>> \in s)' /\ y' \in s'",
-            Some(Decline::Identity(
-                "membership in a set whose lazy TLC form the syntax does not tell",
+            Some(Decline::Generation(
+                "enumerating a lazy union after another use of the witness",
             )),
             error,
         ),
@@ -1010,14 +1012,7 @@ fn a_lazy_filter_stops_at_the_first_witness() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a lazy set whose member test fails as it enumerates",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]
@@ -1088,12 +1083,7 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
             &spec(&name, "x", &defs.join("\n")),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::SetOrder),
-            Answer::passed((2, 2, 2)),
-        );
+        verify(&tla, &cfg, None, Answer::passed((2, 2, 2)));
     }
 
     // `y = 0` is not syntactically constant, so shape analysis walks both arms of all 28 IFs
@@ -1115,7 +1105,32 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
         &spec(name, "x, y", &defs.join("\n")),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(&tla, &cfg, Some(UNBUILT), Answer::passed((1, 2, 1)));
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
+}
+
+/// Each definition names the one before it in both arms of an `IF` only a run decides, so a
+/// path visits `2^n` calls. The form of the set, its enumeration and the code for it each take
+/// one visit a definition
+#[test]
+fn a_successor_from_repeated_calls_takes_one_visit_each() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (n, arg) in [(14usize, "k"), (120, "k"), (14, "k + 1"), (60, "k + 1")] {
+        let name = format!("RepeatedSuccessorCalls{n}By{}", arg.len());
+        let mut defs = vec!["F0(k) == {<<k, k>>, <<k, k + 1>>}".to_string()];
+        for i in 1..=n {
+            let before = format!("F{}({arg})", i - 1);
+            defs.push(format!("F{i}(k) == IF y = 0 THEN {before} ELSE {before}"));
+        }
+        defs.push("Init == y = 0 /\\ x = <<0, 0>>".to_string());
+        defs.push(format!("Next == y = 0 /\\ y' = 1 /\\ x' \\in F{n}(1)"));
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            &name,
+            &spec(&name, "x, y", &defs.join("\n")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        verify(&tla, &cfg, None, Answer::passed((3, 3, 2)));
+    }
 }
 
 /// `UNION` follows `UnionValue.union`: a `SetEnumValue` of `SetEnumValue`s (or empty `{}`)
@@ -1528,17 +1543,7 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
     ];
     for (name, vars, defs, cfg_src, want) in passing {
         let (tla, cfg) = write_spec(dir.path(), name, &spec(name, vars, defs), cfg_src);
-        let op = if name == "UnusedLazyDiff" {
-            r"\"
-        } else {
-            r"\cap"
-        };
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::Receiver(op)),
-            Answer::passed(want),
-        );
+        verify(&tla, &cfg, Some(Decline::MemberOrder), Answer::passed(want));
     }
 
     let failing_75 = [
@@ -1574,7 +1579,7 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
         let x = [json!({"x":"{}"})];
         let xy = [json!({"x":"{}","y":"0"})];
         let init = [json!({"x":r"{{}, {0}} \cap {<<0, 0>>}"})];
-        let why = (name != "BuiltCapDeadGuarded").then_some(Decline::Receiver(r"\cap"));
+        let why = name.starts_with("Kept").then_some(Decline::MemberOrder);
         let answer = match name {
             "InitLazyCap" => Answer::error(75, "init_evaluation", (0, 1, 1), &init),
             "BuiltCapDeadGuarded" => Answer::error(75, "next_evaluation", (1, 1, 1), &xy),
@@ -1617,18 +1622,12 @@ fn a_cap_with_an_unenumerable_left_operand_lists_the_right() {
             &with_ints(name, init),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = if name == "CapRightRanges" {
-            Decline::Identity(
-                "an assignment from a set TLC may or may not keep lazily over a set that repeats members",
-            )
-        } else {
-            Decline::InfiniteSet
-        };
+        let why = want.map(|_| Decline::InfiniteSet);
         let answer = want.map_or_else(
             || Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
             Answer::passed,
         );
-        verify(&tla, &cfg, Some(why), answer);
+        verify(&tla, &cfg, why, answer);
     }
 }
 

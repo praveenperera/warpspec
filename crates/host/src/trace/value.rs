@@ -25,6 +25,19 @@ pub enum Val {
     Fun(Vec<(Val, Val)>),
 }
 
+impl Kind {
+    /// The kind a `KIND_*` code names, None for a code no decoder opens a value with
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            warpspec_abi::KIND_SET => Some(Self::Set),
+            warpspec_abi::KIND_SEQ => Some(Self::Seq),
+            warpspec_abi::KIND_REC => Some(Self::Rec),
+            warpspec_abi::KIND_FUN => Some(Self::Fun),
+            _ => None,
+        }
+    }
+}
+
 impl Val {
     /// The value as JSON: sets and sequences as arrays, records as objects, a function as
     /// an object when its keys are all numbers, all strings, all model values or all Booleans

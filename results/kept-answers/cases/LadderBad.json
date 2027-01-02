@@ -1,0 +1,563 @@
+{
+  "case": {
+    "id": "LadderBad",
+    "spec": "tests/specs/Ladder.tla",
+    "cfg": "LadderBad"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Ladder.tla": "9ea8145279e807b99ab3e2b96d326f7cca1e8f30ce055db6e8e6485b170e4b8f",
+    "LadderBad.cfg": "7c59cb19fd65e0f6c28f1dd97faafa29db069f6df30b18cbf0889cc52d63a822"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 10422,
+          "distinct": 3934,
+          "depth": 41
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "x": "3",
+            "y": "0"
+          },
+          {
+            "x": "6",
+            "y": "0"
+          },
+          {
+            "x": "9",
+            "y": "0"
+          },
+          {
+            "x": "12",
+            "y": "0"
+          },
+          {
+            "x": "15",
+            "y": "0"
+          },
+          {
+            "x": "18",
+            "y": "0"
+          },
+          {
+            "x": "21",
+            "y": "0"
+          },
+          {
+            "x": "24",
+            "y": "0"
+          },
+          {
+            "x": "27",
+            "y": "0"
+          },
+          {
+            "x": "30",
+            "y": "0"
+          },
+          {
+            "x": "33",
+            "y": "0"
+          },
+          {
+            "x": "36",
+            "y": "0"
+          },
+          {
+            "x": "39",
+            "y": "0"
+          },
+          {
+            "x": "42",
+            "y": "0"
+          },
+          {
+            "x": "45",
+            "y": "0"
+          },
+          {
+            "x": "48",
+            "y": "0"
+          },
+          {
+            "x": "51",
+            "y": "0"
+          },
+          {
+            "x": "54",
+            "y": "0"
+          },
+          {
+            "x": "57",
+            "y": "0"
+          },
+          {
+            "x": "60",
+            "y": "0"
+          },
+          {
+            "x": "63",
+            "y": "0"
+          },
+          {
+            "x": "66",
+            "y": "0"
+          },
+          {
+            "x": "69",
+            "y": "0"
+          },
+          {
+            "x": "72",
+            "y": "0"
+          },
+          {
+            "x": "75",
+            "y": "0"
+          },
+          {
+            "x": "78",
+            "y": "0"
+          },
+          {
+            "x": "81",
+            "y": "0"
+          },
+          {
+            "x": "84",
+            "y": "0"
+          },
+          {
+            "x": "87",
+            "y": "0"
+          },
+          {
+            "x": "90",
+            "y": "0"
+          },
+          {
+            "x": "93",
+            "y": "0"
+          },
+          {
+            "x": "96",
+            "y": "0"
+          },
+          {
+            "x": "99",
+            "y": "0"
+          },
+          {
+            "x": "102",
+            "y": "0"
+          },
+          {
+            "x": "102",
+            "y": "5"
+          },
+          {
+            "x": "102",
+            "y": "10"
+          },
+          {
+            "x": "102",
+            "y": "15"
+          },
+          {
+            "x": "95",
+            "y": "30"
+          },
+          {
+            "x": "98",
+            "y": "30"
+          },
+          {
+            "x": "91",
+            "y": "60"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 16386,
+          "distinct": 5850,
+          "depth": 60
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "x": "3",
+            "y": "0"
+          },
+          {
+            "x": "6",
+            "y": "0"
+          },
+          {
+            "x": "9",
+            "y": "0"
+          },
+          {
+            "x": "12",
+            "y": "0"
+          },
+          {
+            "x": "15",
+            "y": "0"
+          },
+          {
+            "x": "18",
+            "y": "0"
+          },
+          {
+            "x": "21",
+            "y": "0"
+          },
+          {
+            "x": "24",
+            "y": "0"
+          },
+          {
+            "x": "27",
+            "y": "0"
+          },
+          {
+            "x": "30",
+            "y": "0"
+          },
+          {
+            "x": "33",
+            "y": "0"
+          },
+          {
+            "x": "36",
+            "y": "0"
+          },
+          {
+            "x": "39",
+            "y": "0"
+          },
+          {
+            "x": "42",
+            "y": "0"
+          },
+          {
+            "x": "45",
+            "y": "0"
+          },
+          {
+            "x": "48",
+            "y": "0"
+          },
+          {
+            "x": "51",
+            "y": "0"
+          },
+          {
+            "x": "54",
+            "y": "0"
+          },
+          {
+            "x": "57",
+            "y": "0"
+          },
+          {
+            "x": "60",
+            "y": "0"
+          },
+          {
+            "x": "63",
+            "y": "0"
+          },
+          {
+            "x": "66",
+            "y": "0"
+          },
+          {
+            "x": "69",
+            "y": "0"
+          },
+          {
+            "x": "72",
+            "y": "0"
+          },
+          {
+            "x": "75",
+            "y": "0"
+          },
+          {
+            "x": "78",
+            "y": "0"
+          },
+          {
+            "x": "81",
+            "y": "0"
+          },
+          {
+            "x": "84",
+            "y": "0"
+          },
+          {
+            "x": "87",
+            "y": "0"
+          },
+          {
+            "x": "90",
+            "y": "0"
+          },
+          {
+            "x": "93",
+            "y": "0"
+          },
+          {
+            "x": "96",
+            "y": "0"
+          },
+          {
+            "x": "99",
+            "y": "0"
+          },
+          {
+            "x": "102",
+            "y": "0"
+          },
+          {
+            "x": "102",
+            "y": "5"
+          },
+          {
+            "x": "102",
+            "y": "10"
+          },
+          {
+            "x": "102",
+            "y": "15"
+          },
+          {
+            "x": "95",
+            "y": "30"
+          },
+          {
+            "x": "98",
+            "y": "30"
+          },
+          {
+            "x": "91",
+            "y": "60"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Side: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Side: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Side: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Side: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

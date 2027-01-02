@@ -327,3 +327,63 @@ fn records_of_clashing_values_keep_the_checked_fault() {
         case.compiles(parity::invariant_error("Inv"), (3, 3, 3));
     });
 }
+
+/// A map of model values takes a value the compiler knows no form of, so the update converts the
+/// map to one of handles and the state converts it back
+#[test]
+fn a_map_changes_form_entry_by_entry() {
+    const NAMES: &str = "CONSTANTS NIL = NIL\n x = x\n y = y\n";
+    const FIXED: &str = r"EXTENDS Naturals
+CONSTANTS NIL, x, y
+VARIABLES f, args
+N == 1..2
+Init == f = [n \in N, j \in N |-> NIL] /\ args = NIL
+Ask == /\ args = NIL /\ UNCHANGED f
+       /\ \/ \E n \in N, v \in {x, y} : args' = <<n, v>>
+          \/ \E n \in N : args' = <<n>>
+Put == /\ args # NIL /\ args' = NIL
+       /\ f' = IF args \in N \X {x, y}
+               THEN [f EXCEPT ![args[1], 1] = args[2]]
+               ELSE [f EXCEPT ![args[1], 1] = NIL]
+Next == Ask \/ Put
+Inv == \A n \in N : f[n, 2] = NIL /\ f[n, 1] \in {x, y, NIL}";
+    const GROWS: &str = r"EXTENDS Naturals, TLC
+CONSTANTS NIL, x, y
+VARIABLES f, args
+Init == f = (<<1, 1>> :> NIL) /\ args = NIL
+Ask == /\ args = NIL /\ UNCHANGED f
+       /\ \/ \E v \in {x, y} : args' = <<1, v>>
+          \/ args' = <<1>>
+Put == /\ args # NIL /\ args' = NIL
+       /\ f' = IF args \in {1} \X {x, y}
+               THEN [f EXCEPT ![args[1], 1] = args[2]]
+               ELSE f @@ (<<2, 2>> :> NIL)
+Next == Ask \/ Put
+Inv == /\ <<1, 1>> \in DOMAIN f /\ f[1, 1] \in {x, y, NIL}
+       /\ <<2, 2>> \in DOMAIN f => f[2, 2] = NIL";
+
+    on_checker_stack(|| {
+        let cfg = format!("{NAMES}{CFG}");
+        let fixed = Case::new("MapForm", FIXED, &cfg).compiles(End::Pass, (63, 109, 6));
+        Case::new("GrowingMapForm", GROWS, &cfg).compiles(End::Pass, (24, 37, 6));
+        for verified in fixed.modules() {
+            let m = verified.module();
+            let interp = Interp::new(m).expect("LIR interpreter");
+            let mut sink = ArenaWalk::new(m);
+            step(&interp, initial(m), &mut sink);
+            let asked = std::mem::take(&mut sink.emitted);
+            assert_eq!(asked.len(), 6);
+            sink.calls.clear();
+            for state in asked {
+                step(&interp, state, &mut sink);
+            }
+            assert_eq!(sink.emitted.len(), 6);
+            assert_eq!(sink.overflows, 0);
+            assert!(
+                !sink.calls.contains(&ArenaFn::FunOfVec),
+                "arena calls: {:?}",
+                sink.calls
+            );
+        }
+    });
+}

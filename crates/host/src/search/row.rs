@@ -166,14 +166,6 @@ pub(crate) enum RowStop {
 }
 
 impl RowStop {
-    pub(crate) fn encoding(site: u64, origin: EncodingOrigin, reason: Option<TrapReason>) -> Self {
-        let stage = match origin {
-            EncodingOrigin::Next => TrapStage::Next,
-            EncodingOrigin::Property => TrapStage::Property,
-        };
-        Self::trap(site, stage, reason)
-    }
-
     fn invariant_trap(trap: TrapReason) -> Self {
         Self::trap(warpspec_abi::NO_SITE, TrapStage::Invariant, Some(trap))
     }
@@ -470,9 +462,7 @@ impl<P: Spec> Expansion<'_, P> {
         if self.built >= u64::from(u32::MAX) {
             return Err(RowStop::Damaged("missing original build evidence"));
         }
-        let action = P::meta().tlc_action_ids.get(b.slot as usize).copied()
-            .filter(|a| *a != warpspec_abi::NO_SLOT)
-            .ok_or(RowStop::Damaged("missing TLC action evidence"))?;
+        let action = P::meta().build_action(b.slot).ok_or(RowStop::Damaged("missing TLC action evidence"))?;
         if let Some(limit) = self.rows.max_set_size
             && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
         {

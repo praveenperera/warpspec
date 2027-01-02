@@ -14,8 +14,8 @@ use warpspec_sema::level::LevelSemantics;
 use warpspec_sema::liveness::{self, Setup};
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{
-    self, AssembleError, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError,
-    TemporalCheck, Translator,
+    self, AngleOperands, AssembleError, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape,
+    TableauError, TemporalCheck, Translator,
 };
 
 use crate::error::{Fault, R};
@@ -25,7 +25,7 @@ use crate::eval::{
 use crate::level::{Level, Outer};
 use crate::startup::{DomainPhase, ScopedTemporal, constant_error};
 use crate::value::Value;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, FairOperands, OpId, Temporal};
 
 pub(crate) use warpspec_tableau::tlc_schedule::{Fair, Schedule};
 
@@ -271,11 +271,15 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             ExprKind::Temporal(Temporal::LeadsTo, xs) if xs.len() == 2 => {
                 Shape::LeadsTo(&xs[0], &xs[1])
             }
-            ExprKind::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) if xs.len() == 2 => {
+            ExprKind::Temporal(Temporal::Wf | Temporal::Sf, _) if let Some(f) = e.fair() => {
+                let read = |o: FairOperands<'p>| AngleOperands {
+                    sub: o.sub,
+                    act: o.act,
+                };
                 Shape::Fair {
-                    strong: *kind == Temporal::Sf,
-                    sub: &xs[0],
-                    act: &xs[1],
+                    strong: f.strong,
+                    enabled: read(f.enabled),
+                    step: read(f.step),
                 }
             }
             ExprKind::Enabled(x) => Shape::Enabled(x),

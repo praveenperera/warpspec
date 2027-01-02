@@ -27,28 +27,18 @@
 // Everything above the kernels also builds for the host (`WS_HOST`), where
 // lir/tests/host/sim.h walks the behaviors one after another as the oracle of these kernels
 
-#define WS_SIM_GAMMA 0x9E3779B97F4A7C15ull
-/// What separates the retries' seed from the kept-state stream's
-#define WS_SIM_RETRY_SEED 0xA5A55A5A5A5A5A5Aull
-
-#define WS_SIM_RUNNING 0u
-#define WS_SIM_DONE 1u
-#define WS_SIM_FAILED 2u
-#define WS_SIM_ABANDONED 3u
-
-#define WS_SIM_ERR_INVARIANT 1u
-#define WS_SIM_ERR_ENCODING 4u
-#define WS_SIM_ERR_DEADLOCK 16u
+// WS_WALK_*, WS_ERR_*, WS_GAMMA, WS_RETRY_SEED and the other WS_ constants no line here defines are
+// those of abi/src/kernel.rs, which the host writes ahead of the prelude
 
 /// SplitMix64's output function
 WS_FN ws_u64 ws_mix(ws_u64 z) {
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z = (z ^ (z >> 30)) * WS_MIX_1;
+    z = (z ^ (z >> 27)) * WS_MIX_2;
     return z ^ (z >> 31);
 }
 
 WS_FN ws_u64 ws_rng_next(ws_u64& r) {
-    r += WS_SIM_GAMMA;
+    r += WS_GAMMA;
     return ws_mix(r);
 }
 
@@ -92,9 +82,9 @@ struct WsWalk {
 /// device can give, so a sequence cut short or a PROPERTY goes to the host
 WS_FN ws_u32 ws_sim_pruned_err(ws_u32 c) {
     if ((PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) || (c & PRUNED_PROPERTY) != 0u) {
-        return WS_SIM_ERR_ENCODING;
+        return WS_ERR_ENCODING;
     }
-    return WS_SIM_ERR_INVARIANT;
+    return WS_ERR_INVARIANT;
 }
 
 #if WS_SIM_GENERATE
@@ -134,7 +124,7 @@ struct WsSimSink {
     }
 };
 
-/// Takes one step of `w` from `s`: WS_SIM_RUNNING once it moved on, else what ended it
+/// Takes one step of `w` from `s`: WS_WALK_RUNNING once it moved on, else what ended it
 WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     WsSimSink k;
     k.rng = w.rng;
@@ -144,9 +134,9 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     k.lost = false;
     ws_u32 n = traced_ordered(s, k);
     w.rng = k.rng;
-    if (k.lost || n == 0xffffffffu || (k.failing && k.other > WS_SIM_RETRIES)) {
-        w.err = WS_SIM_ERR_ENCODING;
-        return WS_SIM_FAILED;
+    if (k.lost || n == WS_SATURATED || (k.failing && k.other > WS_SIM_RETRIES)) {
+        w.err = WS_ERR_ENCODING;
+        return WS_WALK_FAILED;
     }
     while (k.other != 0) {
         if (k.kept != 0 && ws_below(w.retries, k.kept + k.other) < k.kept) {
@@ -160,25 +150,25 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
             if (c != 0) {
                 w.err = ws_sim_pruned_err(c);
                 w.code = c;
-                return WS_SIM_FAILED;
+                return WS_WALK_FAILED;
             }
             k.codes[i] = k.codes[k.other];
         }
     }
     if (k.kept == 0) {
-        w.err = deadlock ? WS_SIM_ERR_DEADLOCK : 0u;
-        return deadlock ? WS_SIM_FAILED : WS_SIM_DONE;
+        w.err = deadlock ? WS_ERR_DEADLOCK : 0u;
+        return deadlock ? WS_WALK_FAILED : WS_WALK_DONE;
     }
     w.generated += 1;
     ws_u32 c = invariants_hold(k.pick);
     if (c != 0) {
-        w.err = WS_SIM_ERR_INVARIANT;
+        w.err = WS_ERR_INVARIANT;
         w.code = c;
-        return WS_SIM_FAILED;
+        return WS_WALK_FAILED;
     }
     s = k.pick;
     w.steps += 1;
-    return WS_SIM_RUNNING;
+    return WS_WALK_RUNNING;
 }
 
 #else
@@ -224,7 +214,7 @@ struct WsSimSink {
         }
         if (o == TRACED_KEPT) {
             code = invariants_hold(t);
-            err = code != 0 ? WS_SIM_ERR_INVARIANT : 0u;
+            err = code != 0 ? WS_ERR_INVARIANT : 0u;
         } else {
             code = c;
             err = ws_sim_pruned_err(c);
@@ -246,7 +236,7 @@ struct WsSimSink {
     }
 };
 
-/// Takes one step of `w` from `s`: WS_SIM_RUNNING once it moved on, else what ended it
+/// Takes one step of `w` from `s`: WS_WALK_RUNNING once it moved on, else what ended it
 WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     WsSimSink k;
     ws_u32 order[WS_SIM_ACTIONS];
@@ -272,9 +262,9 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     k.lost = false;
     ws_u32 n = traced_ordered(s, k);
     // a lone action's earlier failure stands, since the walk stopped there
-    if (k.lost || (n == 0xffffffffu && k.err == 0)) {
-        w.err = WS_SIM_ERR_ENCODING;
-        return WS_SIM_FAILED;
+    if (k.lost || (n == WS_SATURATED && k.err == 0)) {
+        w.err = WS_ERR_ENCODING;
+        return WS_WALK_FAILED;
     }
     for (ws_u32 i = 0; i < WS_SIM_ACTIONS && i <= k.best; i++) {
         w.generated += k.count[i];
@@ -283,15 +273,15 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
     if (k.err != 0) {
         w.err = k.err;
         w.code = k.code;
-        return WS_SIM_FAILED;
+        return WS_WALK_FAILED;
     }
     if (k.best == WS_SIM_ACTIONS) {
-        w.err = deadlock ? WS_SIM_ERR_DEADLOCK : 0u;
-        return deadlock ? WS_SIM_FAILED : WS_SIM_DONE;
+        w.err = deadlock ? WS_ERR_DEADLOCK : 0u;
+        return deadlock ? WS_WALK_FAILED : WS_WALK_DONE;
     }
     s = k.pick;
     w.steps += 1;
-    return WS_SIM_RUNNING;
+    return WS_WALK_RUNNING;
 }
 
 #endif
@@ -300,13 +290,13 @@ WS_FN ws_u32 ws_sim_step(State& s, WsWalk& w, bool deadlock) {
 /// Init's `n_init`
 WS_FN WsWalk ws_sim_begin(const ws_u64* init, ws_u64 n_init, ws_u64 seed, ws_u64 id, State& s) {
     WsWalk w;
-    ws_u64 behavior = ws_mix(id + WS_SIM_GAMMA);
+    ws_u64 behavior = ws_mix(id + WS_GAMMA);
     w.rng = ws_mix(seed) ^ behavior;
-    w.retries = ws_mix(ws_mix(seed ^ WS_SIM_RETRY_SEED)) ^ behavior;
+    w.retries = ws_mix(ws_mix(seed ^ WS_RETRY_SEED)) ^ behavior;
     s = ws_load(init + ws_below(w.rng, n_init) * WS_W);
     w.generated = 0;
     w.steps = 0;
-    w.status = WS_SIM_RUNNING;
+    w.status = WS_WALK_RUNNING;
     w.err = 0;
     w.code = 0;
     w.pad = 0;
@@ -348,27 +338,27 @@ WS_KERNEL ws_sim_walk(ws_u64* cur, WsWalk* walks, ws_u64 n, ws_u64 depth, ws_u64
                       ws_u64* alive, ws_u64 slot) {
     ws_u64 tid = ws_sim_tid();
     ws_u64 live = 0;
-    if (tid < n && walks[tid].status == WS_SIM_RUNNING) {
+    if (tid < n && walks[tid].status == WS_WALK_RUNNING) {
         WsWalk w = walks[tid];
         State s = ws_load(cur + tid * WS_W);
-        for (ws_u64 i = 0; i < seg && w.status == WS_SIM_RUNNING; i++) {
+        for (ws_u64 i = 0; i < seg && w.status == WS_WALK_RUNNING; i++) {
             if (w.steps >= depth) {
-                w.status = WS_SIM_DONE;
+                w.status = WS_WALK_DONE;
             } else if (ws_sim_load_relaxed(stop) < tid) {
-                w.status = WS_SIM_ABANDONED;
+                w.status = WS_WALK_ABANDONED;
             } else {
                 w.status = ws_sim_step(s, w, deadlock != 0);
-                if (w.status == WS_SIM_FAILED) {
+                if (w.status == WS_WALK_FAILED) {
                     atomicMin(stop, tid);
                 }
             }
         }
-        if (w.status == WS_SIM_RUNNING && w.steps >= depth) {
-            w.status = WS_SIM_DONE;
+        if (w.status == WS_WALK_RUNNING && w.steps >= depth) {
+            w.status = WS_WALK_DONE;
         }
         ws_store(cur + tid * WS_W, s);
         walks[tid] = w;
-        live = w.status == WS_SIM_RUNNING ? 1 : 0;
+        live = w.status == WS_WALK_RUNNING ? 1 : 0;
     }
     for (int o = 16; o > 0; o >>= 1) {
         live += __shfl_xor_sync(0xffffffffu, live, o);
@@ -388,14 +378,14 @@ WS_KERNEL ws_sim_replay(const ws_u64* init, ws_u64 n_init, ws_u64 seed, ws_u64 i
     State s;
     WsWalk w = ws_sim_begin(init, n_init, seed, id, s);
     ws_store(path, s);
-    while (w.status == WS_SIM_RUNNING && w.steps < depth) {
+    while (w.status == WS_WALK_RUNNING && w.steps < depth) {
         w.status = ws_sim_step(s, w, deadlock != 0);
-        if (w.status == WS_SIM_RUNNING) {
+        if (w.status == WS_WALK_RUNNING) {
             ws_store(path + w.steps * WS_W, s);
         }
     }
-    if (w.status == WS_SIM_RUNNING) {
-        w.status = WS_SIM_DONE;
+    if (w.status == WS_WALK_RUNNING) {
+        w.status = WS_WALK_DONE;
     }
     out[0] = w;
 }

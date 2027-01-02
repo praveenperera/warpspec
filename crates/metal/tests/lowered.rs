@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::Admitted;
 use warpspec_lir::gpu::Kind;
 use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options};
@@ -20,7 +21,8 @@ use model::lowered;
 fn check(name: &str, slots_log2: u32, frontier: u64, want: (u64, u64, u64)) {
     let model = lowered(name);
     let opts = Options::fixed(slots_log2, frontier);
-    let out = bfs::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let out = bfs::run(Admitted::check(&model).unwrap(), &opts)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!(
         "{name}: {:?} search {:.3} s gpu {:.3} s compile {:.3} s",
         out.totals, out.seconds, out.gpu_s, out.compile_s
@@ -125,7 +127,8 @@ fn growing_tables_keep_tlc_counts() {
                 grow_load,
                 ..Options::fixed(18, 1 << 22)
             };
-            let out = bfs::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let out = bfs::run(Admitted::check(&model).unwrap(), &opts)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             eprintln!("{name} grow_load {grow_load}: {:?}", out.grows);
             assert_eq!(out.stop, None, "{name}");
             assert_eq!(
@@ -178,7 +181,8 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
                 dense,
                 ..Options::fixed(18, 1 << 20)
             };
-            bfs::run(&model, &opts).unwrap_or_else(|e| panic!("{name} dense {dense}: {e:?}"))
+            bfs::run(Admitted::check(&model).unwrap(), &opts)
+                .unwrap_or_else(|e| panic!("{name} dense {dense}: {e:?}"))
         };
         let (bitmap, table) = (run(true), run(false));
         if bitmap.dense.is_none() || table.dense.is_some() {
@@ -204,7 +208,8 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
 /// The shortest counterexample `model` reaches, found on the GPU expanding at most `run`
 /// states at once
 fn gpu_trace(model: &Model, target: Target, run: usize) -> warpspec_trace::Path {
-    let mut t = Tracer::with_run(model, run).expect("compile the trace kernels");
+    let mut t =
+        Tracer::with_run(Admitted::check(model).unwrap(), run).expect("compile the trace kernels");
     warpspec_trace::reconstruct(&mut t, target, 1 << 20).expect("a trace")
 }
 
@@ -287,7 +292,7 @@ fn init_error_stops_after_inits_level_through_a_growth() {
             grow_load,
             ..Options::fixed(slots_log2, 1024)
         };
-        let out = bfs::run(&model, &opts).expect("the search runs");
+        let out = bfs::run(Admitted::check(&model).unwrap(), &opts).expect("the search runs");
         // TLC stops inside Init with its 42 states generated and the 41 distinct on the queue
         let cut = warpspec_lir::meta::InitCutoff {
             generated: 42,
@@ -337,7 +342,8 @@ fn nested_expression_blocks_compile_and_run_on_metal() {
     );
 
     let model = Model::from_runnable(&runnable).expect("sealed Metal model");
-    let out = bfs::run(&model, &Options::fixed(18, 64)).expect("Metal BFS runs");
+    let out = bfs::run(Admitted::check(&model).unwrap(), &Options::fixed(18, 64))
+        .expect("Metal BFS runs");
     assert_eq!(out.stop, None);
     // States 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 (7 distinct, 7 generated: 1 init + 6 steps, depth 7)
     assert_eq!(

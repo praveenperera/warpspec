@@ -1,0 +1,275 @@
+{
+  "case": {
+    "id": "RuntimeBoundInvariantSet",
+    "spec": "tests/specs/RuntimeBoundInvariantSet.tla",
+    "cfg": "RuntimeBoundInvariantSet"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimeBoundInvariantSet.cfg": "f9e999754336fccaed3ee482832246eca7b8e6583569ff179be7a4ebf46f4a4c",
+    "RuntimeBoundInvariantSet.tla": "563cb8dc717c321c254fdee58790d647a60692d6730b891fc757a1d227a921b0"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Safe"
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Invariant Safe is violated."
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Safe"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Safe"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: a successor Next does not give again where TLC recovers the counterexample's states from their fingerprints"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Safe"
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported)"
+          }
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that a fork of Next writes, or writes one that Next reads: TLC checks each successor's invariants before it evaluates the next branch of Next, which is not supported"
+      }
+    }
+  }
+}

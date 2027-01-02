@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use harness::{compile_and_run_rust, scratch};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::state::{self, Leaf};
 use warpspec_lir::build::words::{Carrier, mask};
 use warpspec_lir::build::{
@@ -24,7 +25,7 @@ use warpspec_lir::build::{
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, Int, Module, Pass, Ty};
 use warpspec_lir::opt::optimize;
-use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with};
+use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with, program_head};
 
 const PRIME: u64 = 0x0000_0100_0000_01b3;
 const MIXK: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -50,7 +51,7 @@ fn u32v(v: u32) -> StagedVal {
 /// A module of plain functions with the one-word model hooks the C-family emitters need
 /// beside them
 fn function_module() -> BuildResult<ModuleBuilder> {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1);
     mb.add_u64_const("W", 1)?;
     let st = words_ty(1);
@@ -445,13 +446,14 @@ fn wide_carrier_ops_match_a_native_reference_across_backends() {
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
+            program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         for &(seed, s) in &inputs {
             for n in CARRIER_WORDS {
                 cpp.push_str(&format!(
-                    "    printf(\"c{n} %016llx\\n\", (unsigned long long)m_carrier_{n}({seed}ull, {s}u));\n"
+                    "    printf(\"c{n} %016llx\\n\", (unsigned long long)m_carrier_{n}({seed}ull, {s}u, ws_trap));\n"
                 ));
             }
         }
@@ -583,7 +585,7 @@ fn ref_bfs() -> (u64, u64, u64, HashSet<Wide>) {
 fn build_wide_model(lay: &WideLayout) -> BuildResult<Module> {
     let w = lay.w;
     let st = words_ty(w);
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let init = lay.encode((0, 0, 0, 0, false));
     mb.set_init(w, init, 1)
         .set_check_deadlock(true)
@@ -1271,7 +1273,8 @@ fn main() {{
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
+            program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         let i32_lit = |x: i32| {
@@ -1283,28 +1286,28 @@ fn main() {{
         };
         for &x in &xs {
             cpp.push_str(&format!(
-                "    printf(\"classify %08x\\n\", (unsigned)m_classify({}));\n",
+                "    printf(\"classify %08x\\n\", (unsigned)m_classify({}, ws_trap));\n",
                 i32_lit(x)
             ));
         }
         for &k in &ks {
             cpp.push_str(&format!(
-                "    printf(\"effects %016llx\\n\", (unsigned long long)m_effects({k}u));\n"
+                "    printf(\"effects %016llx\\n\", (unsigned long long)m_effects({k}u, ws_trap));\n"
             ));
         }
         for &g in &gs {
             cpp.push_str(&format!(
-                "    printf(\"guarded %08x\\n\", (unsigned)m_guarded({g}u));\n"
+                "    printf(\"guarded %08x\\n\", (unsigned)m_guarded({g}u, ws_trap));\n"
             ));
         }
         for &f in &fs {
             cpp.push_str(&format!(
-                "    printf(\"find %016llx\\n\", (unsigned long long)m_find({f}ull));\n"
+                "    printf(\"find %016llx\\n\", (unsigned long long)m_find({f}ull, ws_trap));\n"
             ));
         }
         for &(lo, hi) in &ranges {
             cpp.push_str(&format!(
-                "    printf(\"sum %016llx\\n\", (unsigned long long)m_sum_even((short){lo}, (short){hi}));\n"
+                "    printf(\"sum %016llx\\n\", (unsigned long long)m_sum_even((short){lo}, (short){hi}, ws_trap));\n"
             ));
         }
         cpp.push_str("    return 0;\n}\n");
@@ -1586,12 +1589,13 @@ fn main() {{
         let code = emit(&harness::gpu(&m), Dialect::Cuda).expect("emit CUDA C++");
         let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
         let mut cpp = format!(
-            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            "#include <cstdio>\n#include <cstdint>\n{}#include \"{}\"\n{code}\nint main() {{\n    ws_u32 ws_trap = 0u;\n",
+            program_head(1, Dialect::Cuda),
             host.join("cuda_prelude.h").display()
         );
         for k in ORDER_KS {
             cpp.push_str(&format!(
-                "    printf(\"order %016llx %016llx\\n\", (unsigned long long)m_order_trace({k}ull), (unsigned long long)m_order_hash({k}ull));\n"
+                "    printf(\"order %016llx %016llx\\n\", (unsigned long long)m_order_trace({k}ull, ws_trap), (unsigned long long)m_order_hash({k}ull, ws_trap));\n"
             ));
         }
         cpp.push_str("    return 0;\n}\n");
@@ -1610,7 +1614,7 @@ fn refused<F>(f: F) -> BuildError
 where
     F: FnOnce(&mut BlockBuilder<'_, '_>, &StagedLocal, &StagedLocal) -> BuildResult<()>,
 {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("probe", Ty::Unit, false, |fb| {
         let s = fb.param("s", words_ty(12), Pass::RefMut)?;
         let k = fb.param("k", Ty::Int(Int::U32), Pass::Value)?;
@@ -1849,7 +1853,7 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
         }),
         BuildError::InvalidSwitch(_)
     ));
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("wide_open", Ty::Bool, false, |fb| {
         let x = fb.param("x", Ty::Int(Int::U128), Pass::Value)?;
         let mut b = fb.body();
@@ -1866,7 +1870,7 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
         BuildError::TypeMismatch { .. }
     ));
     // a fallible arena call unwraps to its handle once its flag is checked
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("arena_int", Ty::Int(Int::U32), false, |fb| {
         let v = fb.param("v", Ty::Int(Int::I64), Pass::Value)?;
         let mut b = fb.body();
@@ -2059,7 +2063,7 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
         }
         rust.push_str(&format!("println!(\"{{}}\",m::{name}());\n"));
         cpp.push_str(&format!(
-            "printf(\"%llu\\n\",(unsigned long long)m_{name}(TRAP));\n"
+            "printf(\"%llu\\n\",(unsigned long long)m_{name}(ws_trap));\n"
         ));
         want.push(expected.to_string());
     }
@@ -2073,13 +2077,8 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
     );
     #[cfg(unix)]
     for (dialect, tag) in [(Dialect::Cuda, "cuda"), (Dialect::Msl, "msl")] {
-        // MSL's functions take the flag a failed check sets
-        let trap = match dialect {
-            Dialect::Msl => "static uint ws_trap = 0u;\n#define TRAP ws_trap\n",
-            Dialect::Cuda => "#define TRAP\n",
-        };
         let head = harness::host_source(&m, dialect);
-        let src = format!("{head}\n{trap}{cpp}return TRAP + 0;\n}}");
+        let src = format!("{head}\nstatic unsigned ws_trap = 0u;\n{cpp}return (int)ws_trap;\n}}");
         assert_eq!(harness::compile_and_run_cpp(&dir, tag, &src), want, "{tag}");
     }
     let _ = std::fs::remove_dir_all(dir);

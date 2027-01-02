@@ -5,20 +5,39 @@ use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, Ty};
 use warpspec_value::canon::CanonValue;
 
-use super::super::compare::eq;
+use super::super::compare::{PackedTuple, eq};
 use super::super::mask;
 use super::super::mask::{Bits, UniverseId};
-use super::super::rep::{Kind, Rep, SetRep, Universes};
+use super::super::rep::{Kind, Rep, SetRep};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::coerce::Conversion;
-use super::{Ctx, row_sort, u64v};
-use crate::pipeline::core_ir::{Block, Collect, CoreBinOp, CoreVal, IterPlan, SetOp, SetSource};
+use super::{Course, Ctx, row_sort, u64v};
+use crate::pipeline::core_ir::{
+    Block, Collect, CoreBinOp, CoreVal, IterPlan, SetExpr, SetOp, SetSource,
+};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
 
 /// The most members a set computed at run time may have for its subsets to be listed
 pub(super) const POWER_ROOM: u32 = 12;
+
+/// Whether a form can hold a value, as the run tells
+enum Fit {
+    Always,
+    If(StagedVal),
+    Never,
+}
+
+impl Fit {
+    fn and(self, other: Self) -> LR<Self> {
+        Ok(match (self, other) {
+            (Self::Never, _) | (_, Self::Never) => Self::Never,
+            (Self::Always, fit) | (fit, Self::Always) => fit,
+            (Self::If(a), Self::If(b)) => Self::If(a.and(b)?),
+        })
+    }
+}
 
 impl<'m> Ctx<'m> {
     pub(in crate::pipeline::lower) fn contains(
@@ -136,7 +155,7 @@ impl<'m> Ctx<'m> {
 
     /// [`Self::place`] in the universe `id` for the value `x` of form `rep`, taken first to
     /// the form the universe holds such a value in
-    fn place_form(
+    pub(super) fn place_form(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         id: UniverseId,
@@ -156,13 +175,77 @@ impl<'m> Ctx<'m> {
             (Rep::Variants(rows), _) => rows.iter().find(|row| row.same_fields(rep)),
             _ => Some(listed),
         };
-        if let Some(target) = target
-            && rep != target
-            && let Ok(coerced) = self.coerce(&mut Conversion::Pure, x.clone(), rep, sort, target)
-        {
+        let Some(target) = target else {
+            return self.place_value(b, rep, x, set);
+        };
+        if let Ok(coerced) = self.coerce(&mut Conversion::Pure, x.clone(), rep, sort, target) {
             return self.place_value(b, target, coerced, set);
         }
-        self.place_value(b, rep, x, set)
+        // the universe finds some tuples packed in another form itself
+        if PackedTuple::new(listed, rep, self.u()).is_some() {
+            return self.place_value(b, rep, x, set);
+        }
+        // a part that is a set or a sequence takes statements to convert, as `{<<1, 2>>}` into a
+        // set of sets of sequences
+        let x = b.share("sought", x)?;
+        let place = |b: &mut BlockBuilder<'_, '_>| {
+            let form = self.coerce(&mut Conversion::Block(b), x.clone(), rep, sort, target)?;
+            self.place_value(b, target, form, set)
+        };
+        match self.fits(&x, rep, target)? {
+            Fit::Always => place(b),
+            Fit::Never => Ok((Some(StagedVal::bool(false)), u64v(0))),
+            Fit::If(fits) => {
+                let found = b.let_val("found", StagedVal::bool(false))?;
+                let at = b.let_val("at", u64v(0))?;
+                carry(|held| {
+                    b.if_then(fits, |b| {
+                        let (hit, position) = held.hold(place(b))?;
+                        b.assign_local(&found, hit.unwrap_or_else(|| StagedVal::bool(true)))?;
+                        b.assign_local(&at, position)
+                    })
+                })?;
+                Ok((Some(found.get()), at.get()))
+            }
+        }
+    }
+
+    /// Whether `target` has a form for the value `x` of form `rep`, as far as the tuples in it
+    /// tell: no member of a universe of sequences is longer than its room, or has an element
+    /// past the bits of one
+    fn fits(&self, x: &StagedVal, rep: &Rep, target: &Rep) -> LR<Fit> {
+        let part =
+            |i: usize| -> LR<StagedVal> { Ok(x.clone().field(super::super::rep::index(i)?)?) };
+        let mut all = Fit::Always;
+        match (rep, target) {
+            (Rep::Record(from), Rep::Record(to)) => {
+                for (i, ((_, from), (_, to))) in from.iter().zip(to).enumerate() {
+                    all = all.and(self.fits(&part(i)?, from, to)?)?;
+                }
+            }
+            (Rep::Tuple(from), Rep::Tuple(to)) => {
+                for (i, (from, to)) in from.iter().zip(to).enumerate() {
+                    all = all.and(self.fits(&part(i)?, from, to)?)?;
+                }
+            }
+            (Rep::Tuple(from), Rep::Seq(_, spec)) if from.len() > spec.cap as usize => {
+                return Ok(Fit::Never);
+            }
+            (Rep::Tuple(from), Rep::Seq(to, spec)) => {
+                let code = spec.pack.map(|id| &self.u().seq_pack(id).elem);
+                for (i, from) in from.iter().enumerate() {
+                    let item = part(i)?;
+                    all = all.and(self.fits(&item, from, to)?)?;
+                    if let Some(code) = code.filter(|code| !code.always_fits())
+                        && *from == **to
+                    {
+                        all = all.and(Fit::If(code.fits(&item)?))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(all)
     }
 
     /// [`Self::place_form`] for a record of any of the forms `rows`. A universe that holds no
@@ -255,7 +338,7 @@ impl<'m> Ctx<'m> {
             return bug("a mask without words");
         };
         let mut pairs = Vec::with_capacity(source.len().min(target.len()));
-        super::super::rep::join::ranks(source, target.values(), |i, j| pairs.push((i, j)));
+        super::super::rep::join::ranks(source, |x| target.position(x), |i, j| pairs.push((i, j)));
         let inside = if pairs.len() == source.len() {
             None
         } else {
@@ -332,6 +415,8 @@ impl<'m> Ctx<'m> {
         x: &CoreVal,
     ) -> LR<()> {
         match rep {
+            // only a set of a sort no value has takes no member, and it never meets one
+            Rep::Members(_, 0) => return self.fail(b, None),
             Rep::Members(e, _) => {
                 let item = self.operand_in(b, x, e)?;
                 return self.insert(b, out, rep, item);
@@ -350,6 +435,7 @@ impl<'m> Ctx<'m> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => {}
         }
         let at = self.place(b, x, rep)?;
@@ -402,7 +488,7 @@ impl<'m> Ctx<'m> {
             return bug("the members of a value that is no represented set");
         };
         carry(|held| {
-            mask::each(b, &bits, None, x, &mut |b, at| {
+            mask::each(b, &bits, &mask::Way::Up, x, &mut |b, at| {
                 let member = match rep.as_set() {
                     Some(SetRep::Mask(id)) => u.universe(id).member(b, &at, u)?,
                     Some(SetRep::Bits(k)) => self.member(k, &at)?,
@@ -418,7 +504,7 @@ impl<'m> Ctx<'m> {
     pub(super) fn set(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        source: &SetSource,
+        SetExpr { source, held, .. }: &SetExpr,
         rep: &Rep,
     ) -> LR<StagedVal> {
         let u = self.u();
@@ -436,7 +522,8 @@ impl<'m> Ctx<'m> {
                     return bug("an operation on sets held whole outside the arena");
                 }
             }
-            return self.arena(b, ArenaFn::SetOfVec, vec![out.get()], None);
+            let xs = vec![out.get(), StagedVal::u32(held.bits())];
+            return self.arena(b, ArenaFn::SetOfVec, xs, None);
         }
         let elem = self.elem_rep(rep)?;
         if let SetSource::Combine(op, x, y) = source
@@ -622,7 +709,7 @@ impl<'m> Ctx<'m> {
         out: &StagedLocal,
         rep: &Rep,
     ) -> LR<()> {
-        self.clone().plan(b, &plan.bounds, None, &|cx, b| {
+        self.clone().plan(b, &plan.bounds, Course::Whole, &|cx, b| {
             cx.block_then(b, body, &|cx, b, v| match kind {
                 Collect::Map => cx.collect(b, out, rep, v),
                 Collect::Filter => {
@@ -633,18 +720,5 @@ impl<'m> Ctx<'m> {
                 }
             })
         })
-    }
-}
-
-/// TLC's order on the domains of two functions over one list of keys
-pub(in crate::pipeline::lower) fn bitmask_less(
-    x: StagedVal,
-    y: StagedVal,
-    u: &Universes,
-) -> LR<StagedVal> {
-    let rep = Rep::Set(Kind::Int);
-    match (Bits::of(&rep, &x, u)?, Bits::of(&rep, &y, u)?) {
-        (Some(x), Some(y)) => Ok(x.less(y)?),
-        _ => bug("a set of bits without words"),
     }
 }

@@ -32,8 +32,9 @@ name = "warpspec-host"
 path = "src/main.rs"
 
 [features]
-# loads models built outside the runner through the model ABI (src/model_abi.rs, gen-cpu-bfs
-# --lib), at the cost of compiling the CPU drivers once per state width
+# runs models built outside the runner: those this process compiled (src/compiled.rs) and model
+# libraries (src/model_abi.rs, gen-cpu-bfs --lib), at the cost of compiling the CPU drivers once
+# per state width
 dynamic = ["dep:libloading"]
 # the runner compiles the models listed in the file TLA_SWEEP_MODELS names (a batch of corpus
 # models for cargo xtask verify sweep-check, or warpspec check's one model) instead of the

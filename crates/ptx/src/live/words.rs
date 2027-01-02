@@ -1,5 +1,7 @@
 //! Structured branches, relaxed u32 words and atom bits, as the liveness kernels use them
 
+use warpspec_abi::kernel::cuda::Slot;
+
 use crate::isa::{Atom, Body, Class, Cmp, Inst, It, Mt, Op2, PLogic, Reg, Space, Src};
 use crate::kernels::entry_addr;
 
@@ -199,7 +201,7 @@ pub(super) fn set_flag(b: &mut Body, f: Reg, bit: u32) {
 }
 
 /// Folds the u64 `v` into the (min, max) pair of control words at `at`
-pub(super) fn min_max(b: &mut Body, ctl: Reg, at: usize, v: Reg) {
-    atom(b, Atom::Min, Class::B64, ctl, 8 * at as u64, v);
-    atom(b, Atom::Max, Class::B64, ctl, 8 * (at as u64 + 1), v);
+pub(super) fn min_max(b: &mut Body, ctl: Reg, at: Slot, v: Reg) {
+    atom(b, Atom::Min, Class::B64, ctl, at.offset(), v);
+    atom(b, Atom::Max, Class::B64, ctl, at.after(1).offset(), v);
 }

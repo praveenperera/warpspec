@@ -147,6 +147,19 @@ impl LazySet {
         self.0.order.as_deref()
     }
 
+    /// This filter as TLC builds it for one use that only tests members, which never lists it,
+    /// over `base` of its own base; none for any other set
+    pub fn unlisted_filter(&self, base: Value) -> Option<Self> {
+        let Lazy::Unreduced(xs, walk, Origin::Filter(_, listed)) = &**self else {
+            return None;
+        };
+        if listed.known() {
+            return None;
+        }
+        let origin = Origin::Filter(base, Listed::unlisted());
+        Some(self.normalized(Lazy::Unreduced(xs.clone(), *walk, origin)))
+    }
+
     // normalization changes the representation of the same TLC object
     pub(crate) fn normalized(&self, set: Lazy) -> Self {
         Self(Rc::new(LazyObject {
@@ -395,17 +408,38 @@ pub enum Origin {
 /// set only where the interpreter knows TLC listed the filter: fingerprinting a state that
 /// holds it. Equality, order and hashing ignore it
 #[derive(Clone, Default)]
-pub struct Listed(Rc<Cell<bool>>);
+pub struct Listed(Rc<Cell<Known>>);
+
+/// What the interpreter knows of whether TLC has listed a filter
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Known {
+    /// TLC may have listed it in ways the interpreter does not follow
+    #[default]
+    Unknown,
+    /// TLC builds it for the one use that holds it, which has not listed it
+    Unlisted,
+    Listed,
+}
 
 impl Listed {
     /// Whether TLC is known to have listed the filter or union in place
     pub fn known(&self) -> bool {
-        self.0.get()
+        self.0.get() == Known::Listed
+    }
+
+    /// The mark of a filter TLC builds for one use, which only tests members
+    fn unlisted() -> Self {
+        Self(Rc::new(Cell::new(Known::Unlisted)))
+    }
+
+    /// Whether TLC is known not to have listed the filter
+    pub(super) fn known_unlisted(&self) -> bool {
+        self.0.get() == Known::Unlisted
     }
 
     /// Marks the filter or union as converted and cached in place
     pub fn set(&self) {
-        self.0.set(true);
+        self.0.set(Known::Listed);
     }
 }
 

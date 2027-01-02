@@ -8,6 +8,9 @@ use std::fmt;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
+use warpspec_abi::kernel::cuda::{
+    FLAG_DEADLOCK, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS,
+};
 use warpspec_cachefile::CacheDir;
 use warpspec_gpu::ChecksRefusal;
 use warpspec_gpu::abi::{NONE, P_FOUND, P_WORDS};
@@ -15,21 +18,19 @@ use warpspec_gpu::distinct_init;
 use warpspec_gpu::live::{
     LiveDevice, RecCtl, RunParams, Sweep as SharedSweep, SweepArgs, graph_sizes, run as run_shared,
 };
+use warpspec_lir::admission::{self, Admitted, Live, Mode};
 use warpspec_lir::gpu::Blocker;
 use warpspec_lir::meta::{Check, LiveMeta};
-use warpspec_lir::{GpuModule, VerdictReady};
-use warpspec_ptx::live::{
-    self as abi, R_ACT_MIN, R_EDGES, R_ERR, R_GEN_ALL, R_GEN_IN, R_INV, R_STATES, R_WORDS,
-    Sweep as PtxSweep,
-};
+use warpspec_lir::{Dialect, GpuModule, VerdictReady, kernel_constants};
+use warpspec_ptx::live::{self as abi, Sweep as PtxSweep};
 
 pub use warpspec_gpu::LiveError;
 pub use warpspec_gpu::live::Verdict;
 
-use crate::Model;
 use crate::compile::{CompileError, read_cached_with_prefix, write_cached};
 use crate::driver::{self, Buffer, Driver, DriverError, Function, Image};
 use crate::search::Totals;
+use crate::{Model, ModelMeta};
 
 use warpspec_gpu::launch::{BLOCK, grid};
 /// Fewest visited-set slots the recording takes
@@ -131,6 +132,19 @@ pub struct LiveKernels {
     compile_s: f64,
 }
 
+impl admission::Artifact for LiveKernels {
+    fn meta(&self) -> &ModelMeta {
+        self.model.meta()
+    }
+
+    fn holds(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::Live => true,
+            Mode::Search | Mode::Compact | Mode::Simulate | Mode::Trace => false,
+        }
+    }
+}
+
 impl LiveKernels {
     /// The sealed model these liveness kernels were compiled from
     pub fn model(&self) -> &Model {
@@ -195,13 +209,14 @@ fn compile_direct_live_parts(
     let meta = model.meta();
     let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
     warpspec_gpu::check_model_checks(meta).map_err(|refusal| match refusal {
-        ChecksRefusal::SkippedPruned if lir.meta.pruned_checks => {
+        ChecksRefusal::SkippedPruned if lir.meta.checks.needs_pruned_checks() => {
             CompileError::Direct(Blocker::pruned_checks_in_liveness(warpspec_ptx::BACKEND))
         }
         ChecksRefusal::SkippedPruned
         | ChecksRefusal::Init(_)
         | ChecksRefusal::DroppedChecks
-        | ChecksRefusal::MissingLiveness(_)
+        | ChecksRefusal::NoLiveness
+        | ChecksRefusal::UnsupportedLiveness(_)
         | ChecksRefusal::PrunedLiveness
         | ChecksRefusal::SymmetryLiveness
         | ChecksRefusal::ViewLiveness
@@ -230,25 +245,13 @@ fn compile_direct_live_parts(
     let ir_digest = warpspec_lir::wire::module_digest(lir).map_err(refuse)?;
     let words = meta.words.to_string();
     let tables = serde_json::to_string(live).expect("liveness tables serialize");
-    let key = {
-        let mut h = Sha256::new();
-        for part in [
-            "warpspec-ptx-live-ir",
-            warpspec_ptx::SOURCES,
-            arch,
-            &words,
-            &tables,
-            &ir_digest,
-        ] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
-        let d = h.finalize();
-        d.iter()
-            .take(10)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
+    let key = live_key(
+        arch,
+        &words,
+        &tables,
+        &ir_digest,
+        &kernel_constants(Dialect::Cuda),
+    );
     let header = live_header(&key);
     let kernels = |ptx: String, cached: bool, cache_written: bool| LiveKernels {
         model: model.clone(),
@@ -270,6 +273,34 @@ fn compile_direct_live_parts(
     );
     let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
     Ok(kernels(ptx, false, cache_written))
+}
+
+/// The key the kernels are cached under: everything that decides their PTX
+pub(crate) fn live_key(
+    arch: &str,
+    words: &str,
+    tables: &str,
+    ir_digest: &str,
+    constants: &str,
+) -> String {
+    let mut h = Sha256::new();
+    for part in [
+        "warpspec-ptx-live-ir",
+        warpspec_ptx::SOURCES,
+        constants,
+        arch,
+        words,
+        tables,
+        ir_digest,
+    ] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize()
+        .iter()
+        .take(10)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Every kernel of the liveness module for the tables `live`, with the number of parameters
@@ -304,34 +335,27 @@ fn live_header(key: &str) -> String {
 ///     let _ = live::run(gpu, other, opts);
 /// }
 /// ```
-pub struct Cuda {
+pub struct Cuda<'k> {
+    admitted: Admitted<'k, Live, LiveKernels>,
     dev: driver::Device,
-    model: Model,
     fns: HashMap<String, (Function, usize)>,
 }
 
-struct BoundCuda<'a>(&'a Cuda);
+struct BoundCuda<'a, 'k>(&'a Cuda<'k>);
 
-fn checked_live_meta(model: &Model) -> R<&LiveMeta> {
-    warpspec_gpu::checks_pruned(model.meta()).map_err(|e| LiveError::Load(e.to_string()))?;
-    model
-        .live_meta()
-        .ok_or_else(|| LiveError::Load("the model has no lowered liveness pass".into()))
-}
-
-impl Cuda {
-    /// Opens CUDA device `device` and loads `kernels`' module, every kernel of its checks
-    pub fn open(kernels: &LiveKernels, device: usize) -> R<Self> {
-        let live = checked_live_meta(kernels.model())?;
+impl<'k> Cuda<'k> {
+    /// Opens CUDA device `device` and loads the admitted module, every kernel of its checks
+    pub fn open(admitted: Admitted<'k, Live, LiveKernels>, device: usize) -> R<Self> {
         let drv = Driver::load().map_err(|e| LiveError::Device(e.to_string()))?;
         let dev = drv
             .device(device)
             .map_err(|e| LiveError::Device(e.to_string()))?;
-        let image = Image::ptx(kernels.ptx()).map_err(|e| LiveError::Load(e.to_string()))?;
+        let image =
+            Image::ptx(admitted.program().ptx()).map_err(|e| LiveError::Load(e.to_string()))?;
         let module = dev
             .load_module(image)
             .map_err(|e| LiveError::Load(e.to_string()))?;
-        let fns = kernel_params(live)
+        let fns = kernel_params(admitted.tables())
             .into_iter()
             .map(|(n, params)| {
                 let f = module
@@ -340,28 +364,24 @@ impl Cuda {
                 Ok((n, (f, params)))
             })
             .collect::<R<_>>()?;
-        Ok(Cuda {
-            dev,
-            model: kernels.model().clone(),
-            fns,
-        })
+        Ok(Cuda { admitted, dev, fns })
     }
 
     /// The sealed model bound to this loaded CUDA liveness module
     pub fn model(&self) -> &Model {
-        &self.model
+        self.admitted.program().model()
     }
 
     /// Records the state graph of the bound model on this CUDA device and checks its liveness
     /// properties
     pub fn run(&self, opts: &Options) -> R<Outcome> {
-        run(&BoundCuda(self), &self.model, opts)
+        run(&BoundCuda(self), self.admitted.model(), opts)
     }
 }
 
 // SAFETY: buffers are the driver's allocations of the words asked for, on this device, and
-// the kernels are the liveness module `open` loaded for `self.0.model`
-unsafe impl Device for BoundCuda<'_> {
+// the kernels are the liveness module `open` loaded for `self.0.admitted`
+unsafe impl Device for BoundCuda<'_, '_> {
     type Buf = Buffer;
 
     fn name(&self) -> String {
@@ -585,7 +605,8 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
 
     fn reset_act_mins(&mut self) -> R<()> {
         let pairs = [u64::MAX, 0, u64::MAX, 0, u64::MAX, 0];
-        self.dev.upload(&mut self.ctl, R_ACT_MIN as u64, &pairs)
+        self.dev
+            .upload(&mut self.ctl, R_ACT_MIN.at() as u64, &pairs)
     }
 
     fn seed(&mut self, n_init: u64) -> R<()> {
@@ -593,7 +614,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
     }
 
     fn expand(&mut self, lo: u64, n: u64, deadlock: bool) -> R<()> {
-        let flags = if deadlock { abi::FLAG_DEADLOCK } else { 0 };
+        let flags = if deadlock { FLAG_DEADLOCK } else { 0 };
         self.rec(abi::EXPAND, lo, n, Arg::U64(flags))
     }
 
@@ -614,7 +635,7 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
     }
 
     fn read_rec_ctl(&self) -> R<RecCtl> {
-        let c = self.dev.download(&self.ctl, 0, R_WORDS as u64)?;
+        let c = &self.dev.download(&self.ctl, 0, R_WORDS as u64)?[..];
         Ok(RecCtl {
             states: c[R_STATES],
             edges: c[R_EDGES],
@@ -623,9 +644,9 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
             err: c[R_ERR],
             inv_key: c[R_INV] as u32,
             act_minmax: [
-                (c[R_ACT_MIN], c[R_ACT_MIN + 1]),
-                (c[R_ACT_MIN + 2], c[R_ACT_MIN + 3]),
-                (c[R_ACT_MIN + 4], c[R_ACT_MIN + 5]),
+                (c[R_ACT_MIN], c[R_ACT_MIN.after(1)]),
+                (c[R_ACT_MIN.after(2)], c[R_ACT_MIN.after(3)]),
+                (c[R_ACT_MIN.after(4)], c[R_ACT_MIN.after(5)]),
             ],
         })
     }
@@ -755,14 +776,14 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
     }
 }
 
-/// Records the state graph of `model` with `dev`'s liveness kernels and checks its liveness
+/// Records the state graph of the admitted model with `dev`'s liveness kernels and checks its liveness
 /// properties; `opts` comes from a safety search of the same model.
-pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
-    let live = checked_live_meta(model)?;
+pub fn run<D: Device>(dev: &D, admitted: Admitted<'_, Live>, opts: &Options) -> R<Outcome> {
+    let (meta, live) = (admitted.meta(), admitted.tables());
     let t_setup = Instant::now();
-    let w = model.meta().words as u64;
+    let w = meta.words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let (init, kept_id) = distinct_init(model.meta());
+    let (init, kept_id) = distinct_init(meta);
     let n_init = init.len() as u64;
     let sz = graph_sizes(live, n_init, opts.states, opts.edges, "CUDA")?;
     let slots = opts.slots();
@@ -831,13 +852,12 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     }
     let flat: Vec<u64> = init.concat();
     dev.upload(&mut adapter.states, 0, &flat)?;
-    dev.upload(&mut adapter.ctl, R_STATES as u64, &[n_init])?;
+    dev.upload(&mut adapter.ctl, R_STATES.at() as u64, &[n_init])?;
     let setup_s = t_setup.elapsed().as_secs_f64();
 
     let out = run_shared(
         &mut adapter,
-        model.meta(),
-        live,
+        admitted,
         RunParams {
             cap_states: sz.cap_states,
             cap_edges: sz.cap_edges,
@@ -861,71 +881,33 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     })
 }
 
-/// [`run`] on CUDA device `opts.device` with `kernels`.
-pub fn run_cuda(kernels: &LiveKernels, opts: &Options) -> R<Outcome> {
-    Cuda::open(kernels, opts.device)?.run(opts)
+/// [`run`] on CUDA device `opts.device` with the admitted kernels.
+pub fn run_cuda(admitted: Admitted<'_, Live, LiveKernels>, opts: &Options) -> R<Outcome> {
+    Cuda::open(admitted, opts.device)?.run(opts)
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use warpspec_lir::meta::{ModelMeta, Pruned};
+    use warpspec_lir::meta::ModelMeta;
+    use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 
     use super::{
-        Arg, Blocker, ChecksRefusal, CompileError, Device, GpuModule, LiveError, LiveKernels,
-        Model, Options, R, VerdictReady, compile_direct_live_parts, run, run_cuda,
+        Admitted, Blocker, ChecksRefusal, CompileError, GpuModule, Live, LiveKernels, Model,
+        VerdictReady, compile_direct_live_parts,
     };
-
-    struct Untouched;
-
-    // SAFETY: no operation returns a buffer or launches a kernel
-    unsafe impl Device for Untouched {
-        type Buf = ();
-        fn name(&self) -> String {
-            panic!("device name")
-        }
-        fn free_bytes(&self) -> R<u64> {
-            panic!("device memory")
-        }
-        fn alloc(&self, _: u64) -> R<()> {
-            panic!("allocation")
-        }
-        fn zero(&self, _: &mut ()) -> R<()> {
-            panic!("zero")
-        }
-        fn upload(&self, _: &mut (), _: u64, _: &[u64]) -> R<()> {
-            panic!("upload")
-        }
-        fn download(&self, _: &(), _: u64, _: u64) -> R<Vec<u64>> {
-            panic!("download")
-        }
-        unsafe fn launch(&self, _: &str, _: &[Arg<'_, ()>], _: u64) -> R<()> {
-            panic!("launch")
-        }
-    }
+    use warpspec_lir::admission::Refusal;
 
     #[test]
-    fn incomplete_checks_stop_liveness_before_device_access() {
-        let mut dropped = ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata");
+    fn incomplete_checks_admit_no_liveness_launch() {
+        let mut dropped = ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None);
         let mut skipped = dropped.clone();
-        dropped.dropped_checks = true;
-        skipped.pruned = Pruned::Skipped;
-        let opts = Options {
-            states: 1,
-            edges: 1,
-            deadlock: false,
-            device: 0,
-        };
-        for meta in [dropped, skipped] {
-            let expected = warpspec_gpu::checks_pruned(&meta)
-                .expect_err("incomplete checks")
-                .to_string();
+        dropped.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
+        skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
+        for (meta, expected) in [
+            (dropped, ChecksRefusal::DroppedChecks),
+            (skipped, ChecksRefusal::SkippedPruned),
+        ] {
             let kernels = LiveKernels {
                 model: Model::raw_for_test(meta, String::new()),
                 ptx: String::new(),
@@ -935,15 +917,10 @@ mod tests {
                 cache_written: false,
                 compile_s: 0.0,
             };
-            for result in [
-                run(&Untouched, &kernels.model, &opts),
-                run_cuda(&kernels, &opts),
-            ] {
-                let Err(LiveError::Load(why)) = result else {
-                    panic!("expected a model refusal")
-                };
-                assert_eq!(why, expected);
-            }
+            assert_eq!(
+                Admitted::<Live, _>::check(&kernels).err(),
+                Some(Refusal::Checks(expected))
+            );
         }
     }
 
@@ -951,7 +928,7 @@ mod tests {
         use warpspec_lir::build::{ModuleBuilder, StagedVal};
         use warpspec_lir::ir::{Int, Pass, Ty};
 
-        let mut mb = ModuleBuilder::new();
+        let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         mb.set_init(1, vec![0], 1);
         mb.add_u64_const("W", 1).expect("W");
         let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
@@ -972,8 +949,8 @@ mod tests {
         .expect("fingerprint");
         let mut module = mb.finish().expect("module");
         if pruned_checks {
-            module.meta.pruned_checks = true;
-            module.meta.pruned_lowered = true;
+            module.meta.checks =
+                CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(Vec::new())));
         }
         let verified = warpspec_lir::verify::verify(module).expect("verified");
         GpuModule::try_from(verified).expect("gpu module")
@@ -983,18 +960,13 @@ mod tests {
     fn compile_direct_live_preserves_pruned_and_dropped_refusal_kinds() {
         use warpspec_lir::gpu::Kind;
 
-        let base_meta = ModelMeta::parse(json!({
-            "name": "M", "words": 1, "init": [0], "init_generated": 1,
-            "check_deadlock": false, "invariant_names": [],
-            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
-            "symmetry": false,
-        }))
-        .expect("metadata");
+        let base_meta = ModelMeta::new("M", &warpspec_gen::fixtures::width(1), None);
         let plain_ir = minimal_gpu_module(false);
         let pruned_ir = minimal_gpu_module(true);
 
         let mut dropped = base_meta.clone();
-        dropped.dropped_checks = true;
+        dropped.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
         let dropped_model = Model::raw_for_test(dropped, String::new());
         let Err(CompileError::Direct(blocker)) =
             compile_direct_live_parts(&dropped_model, &plain_ir, "sm_89", None)
@@ -1012,7 +984,7 @@ mod tests {
         );
 
         let mut skipped = base_meta;
-        skipped.pruned = Pruned::Skipped;
+        skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
         let skipped_model = Model::raw_for_test(skipped, String::new());
         let Err(CompileError::Direct(blocker)) =
             compile_direct_live_parts(&skipped_model, &plain_ir, "sm_89", None)

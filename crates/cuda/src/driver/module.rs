@@ -220,7 +220,7 @@ impl Module {
 
 impl Device {
     /// Loads `image` into this device's context
-    pub fn load_module(&self, image: Image) -> Result<Module, DriverError> {
+    pub(crate) fn load_module(&self, image: Image) -> Result<Module, DriverError> {
         self.ctx.bind()?;
         let mut raw: CuModule = std::ptr::null_mut();
         // SAFETY: the image is NUL-terminated PTX or a CUBIN whose ELF tables lie inside it
