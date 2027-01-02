@@ -1,10 +1,10 @@
-//! What TLC holds of a function startup k(steps.iter().map(|e| e.id()))pt unbuilt, at each operation that can tell
+//! What TLC holds of a function it computes at startup, at each operation that can tell
 //!
 //! TLC keeps `[x \in S |-> e]` unbuilt over a set it does not list, until an operation reads
 //! the whole function. From then on every holder of it reads its graph. Three operations tell
 //! the forms apart: a lookup at a key longer than the function's bounds, an `EXCEPT` at a key
-//! whose test against the domain fails, and such a test of `DOMAIN` itself. Every other operation gives the same answer, so
-//! none asks here.
+//! whose test against the domain fails, and such a test of `DOMAIN` itself. Every other
+//! operation gives the same answer, so none asks here.
 //!
 //! The syntax settles the form in two cases. Where no expression of the check hands the whole
 //! function to an operation that reads it, TLC never builds it. Where TLC evaluates such an
