@@ -262,10 +262,7 @@ impl<'p> Machine<'p> {
                 self.eval_node(e, env, cx)
             }
         });
-        self.prog
-            .interner
-            .check_order()
-            .map_err(Fault::unsupported)?;
+        self.prog.check_order().map_err(Fault::unsupported)?;
         result
     }
 }

@@ -31,7 +31,7 @@ pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
     let mut result = Ok(());
     visit_values(v, &mut |v| {
         if let Value::Rec(fs, warpspec_tlc_value::RecordForm::Record) = v {
-            for (name, _) in fs.iter() {
+            for (name, _) in fs.stored() {
                 let key = name.as_str();
                 if key.contains("|->") || key.contains([']', ',']) || key.trim() != key {
                     result = Err(crate::error::Fault::unsupported(format!(
@@ -100,7 +100,7 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
             }
         }
         Value::Rec(fs, _) => {
-            for (_, x) in fs.iter() {
+            for (_, x) in fs.stored() {
                 visit_values(x, f);
             }
         }

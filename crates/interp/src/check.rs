@@ -101,17 +101,9 @@ pub(crate) fn conclude<T>(
             Stop::Unsupported("runtime file writes with a trace that TLC may reconstruct".into()),
         ));
     }
-    let regs = m
-        .registers
-        .values
-        .borrow()
-        .iter()
-        .filter_map(|(k, v)| match k {
-            crate::eval::Register::Index(id) => {
-                let mut s = String::new();
-                v.write_tla(&mut s);
-                Some((*id, s))
-            }
+    let regs = (m.registers.values.borrow().keys())
+        .filter_map(|k| match k {
+            crate::eval::Register::Index(id) => Some(*id),
             crate::eval::Register::Named(_) => None,
         })
         .collect();

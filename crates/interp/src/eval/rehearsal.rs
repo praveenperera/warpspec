@@ -1,7 +1,5 @@
 use std::cell::{Cell, RefCell};
 
-use warpspec_tlc_value::order::SharedNames;
-
 use super::{Fold, Machine, OpCache, Stage};
 use crate::execution::Context;
 
@@ -21,11 +19,6 @@ fn save<T: Clone>(slot: &RefCell<T>) -> impl Drop {
 fn save_copy<T: Copy>(slot: &Cell<T>) -> impl Drop {
     let before = slot.get();
     Restore(move || slot.set(before))
-}
-
-fn save_sorted(names: &SharedNames) -> impl Drop {
-    let before = names.sorted();
-    Restore(move || names.set_sorted(before))
 }
 
 impl OpCache {
@@ -93,7 +86,6 @@ impl Machine<'_> {
                 save_copy(&self.random.draws),
                 save_copy(&self.random.enumerable),
                 save_copy(&self.startup.environment_loaded),
-                save_sorted(&self.startup.exec_names),
                 save_copy(&self.startup.observed_run_config),
                 save_copy(&self.startup.folding),
                 save_copy(&self.search.read_stateless),
@@ -103,7 +95,7 @@ impl Machine<'_> {
                 save(&self.lazy.funs),
                 save(&self.lazy.filters),
             );
-            check()
+            self.prog.exec_names.rehearse(check)
         })
     }
 }

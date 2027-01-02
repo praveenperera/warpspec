@@ -30,7 +30,9 @@ impl<'p> Machine<'p> {
     }
 
     /// The record IOUtils' process and serialization operators give, its fields in the Java's
-    /// order, where [`Machine::admit_result_record`] let the operator run
+    /// order. They all hold them in the one static array `exitValue`, `stdout`, `stderr`, which
+    /// normalizing the first of them (a comparison, a set, a state, a constant) sorts in place
+    /// under the others. That array changes only where TLC's order of the names is not the Java's
     pub(super) fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
         Value::sharing_record(
@@ -39,23 +41,9 @@ impl<'p> Machine<'p> {
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
                 (i.atom("stderr"), Value::Str(i.atom(stderr))),
             ],
-            &self.startup.exec_names,
+            &self.prog.exec_names,
             self.budget(),
         )
-    }
-
-    /// Refuses `op`, whose result record pairs its values with the wrong names. IOUtils gives
-    /// every such record the one static array `exitValue`, `stdout`, `stderr`, which
-    /// normalizing any of them (a comparison, a set, a state, a constant) sorts in place. The
-    /// array changes only where TLC's order of those names is not the Java's
-    pub(super) fn admit_result_record(&self, op: JavaNative) -> R<()> {
-        if !self.startup.exec_names.sorted() {
-            return Ok(());
-        }
-        Err(Fault::unsupported(format!(
-            "{} after TLC normalized an earlier result record of IOUtils, which sorted the array of field names exitValue, stdout, stderr that the Java builds every such record with",
-            op.name()
-        )))
     }
 
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted

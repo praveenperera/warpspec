@@ -307,7 +307,7 @@ pub fn check_with_progress<C: RunGrant + Send, F: FnMut(Progress)>(
             let prog = load::load(spec, cfg, &options, load::LoadMode::Bfs)?;
             let host = capability::host_of(grant);
             let result = check::run(&prog, host.authority(), limits, stack, start);
-            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            prog.check_order().map_err(Stop::Unsupported)?;
             result
         },
         |stop| stop,
@@ -341,7 +341,7 @@ pub fn simulate<C: RunGrant + Send>(
             )?;
             let host = capability::host_of(grant);
             let result = simulate::run(&prog, host.authority(), sim, limits, stack);
-            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            prog.check_order().map_err(Stop::Unsupported)?;
             result
         },
         |stop| stop,
@@ -369,8 +369,7 @@ pub fn conform<C: RunGrant + Send>(
                 .map_err(ConformStop::Stop)?;
             let host = capability::host_of(grant);
             let result = conform::run(&prog, host.authority(), conform, limits, stack);
-            prog.interner
-                .check_order()
+            prog.check_order()
                 .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;
             result
         },

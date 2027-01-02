@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 
 use warpspec_sema::hir::{Bind, Expr, PathEl};
+use warpspec_sema::resolve::names_old_value;
+use warpspec_tlc_value::order::Order;
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
@@ -284,8 +286,14 @@ impl<'p> Machine<'p> {
             return Ok(v.clone());
         };
         self.tests_kind_first(v, k)?;
-        let found = v.apply(k, self.budget()).map_err(|f| v.select_fault(k, f));
-        let Some(old) = found? else {
+        // the value only counts as read for a record whose names others hold
+        let unread =
+            rest.is_empty() && v.order().is_some_and(Order::shares_names) && !names_old_value(x);
+        let found = match unread {
+            true => v.apply_unread(k, self.budget()),
+            false => v.apply(k, self.budget()),
+        };
+        let Some(old) = found.map_err(|f| v.select_fault(k, f))? else {
             return match (v, k) {
                 (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
                 (v, k) if v.is_fcn() => self.outside_domain(v, k).map(|()| v.clone()),
@@ -899,11 +907,15 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             let Value::Str(a) = k else {
                 unreachable!("a record's key is a string")
             };
-            let mut v = budget.vec_of(fs)?;
-            if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
-                slot.1 = new;
-            }
-            Value::Rec(fs.updated(v, budget)?, *form)
+            let mut v = budget.vec_of(fs.stored())?;
+            let entries = match v.iter().position(|(n, _)| n == a) {
+                Some(slot) => {
+                    v[slot].1 = new;
+                    fs.updated_at(slot, v, budget)?
+                }
+                None => fs.updated(v, budget)?,
+            };
+            Value::Rec(entries, *form)
         }
         Value::Fun(kv, dom) => {
             let mut v = budget.vec_of(kv)?;

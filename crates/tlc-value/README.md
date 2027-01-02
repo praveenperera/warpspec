@@ -86,6 +86,12 @@ comparison TLC does not make: `OrderLog::isolated` in `src/order.rs` undoes each
 normalization made inside. An `EXCEPT` update takes `Order::copied`, the current
 order with a normalization state of its own.
 
+Use `Value::sharing_record` for records whose names one Java array holds. The
+first of them that is normalized sorts the names under the others. A read of a
+field that then stands beside another field's value is noted in `SharedNames`,
+whose `check` refuses the answer. Use `Items::stored` for a walk that no answer
+of TLC's depends on, which notes nothing.
+
 - Use `Value::runtime_class`, `domain_form`, and `normalization` for TLC dispatch.
   A tuple and a function on the same integers can share their storage.
   `LazySet::source` reports whether TLC attaches a source to a fault.

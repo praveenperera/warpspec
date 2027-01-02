@@ -25,6 +25,9 @@ pub trait Part {
     fn part_needs_fp(&self) -> bool {
         false
     }
+    /// Notes that the parts of a list TLC holds in `order` are read, where that can matter
+    #[inline(always)]
+    fn read(_order: &crate::order::Order) {}
 }
 
 /// A shared, immutable list of parts: one allocation holding a header and the parts after

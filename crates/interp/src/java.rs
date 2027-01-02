@@ -133,10 +133,6 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         let admitted = self.admit(op)?;
-        // before any effect of the operator
-        if op.gives_result_record() {
-            self.admit_result_record(op)?;
-        }
         if op.id().environment_init() == Some(EnvironmentInit::BeforeArguments) {
             self.initialize_io_utils()?;
         }
