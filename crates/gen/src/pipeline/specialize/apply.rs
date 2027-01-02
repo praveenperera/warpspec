@@ -130,7 +130,7 @@ impl<'a> Spec<'a> {
     pub(super) fn held(&self, c: &Constructor<'a>, at: Option<ExprId>) -> Held {
         match c.kept {
             _ if c.anew => Held::Unbuilt,
-            Some(op) => self.facts.kept_functions.at(op, at),
+            Some(op) => self.facts.held_functions.at(op, at),
             None => Held::Either,
         }
     }

@@ -572,7 +572,7 @@ impl<'a> Spec<'a> {
                 expr,
                 frames,
                 source,
-            } => match self.facts.kept_functions.at(op, Some(expr.id())) {
+            } => match self.facts.held_functions.at(op, Some(expr.id())) {
                 Held::Built => Ok(SetVal::Value(self.value(expr, &frames, st)?)),
                 Held::Unbuilt => self.form_val(*source, st),
                 Held::Either => Ok(SetVal::Unsettled(Box::new(self.form_val(*source, st)?))),
