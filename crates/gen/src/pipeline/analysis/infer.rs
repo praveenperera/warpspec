@@ -45,6 +45,10 @@ pub enum BoundProof {
 /// Calls nested before their arguments lose their known values
 const EXACT_DEPTH: u32 = 24;
 
+/// Calls of definitions within themselves that one outermost call leads to before the rest lose
+/// their known values too. A body that calls itself on two paths doubles them at each level
+const EXACT_CALLS: u32 = 2048;
+
 /// Calls nested before an argument that still grows is left open
 const STEP_DEPTH: u32 = 40;
 
@@ -92,6 +96,8 @@ pub(super) struct Infer<'a, 'c> {
     active: HashMap<(ExprId, Cx), (ShapeId, bool)>,
     /// The same bodies from the outermost in, each with the frame of its arguments
     calls: Vec<(ExprId, EnvId)>,
+    /// How many calls of a body inside itself the outermost call has led to
+    within: u32,
     /// Universally quantified bindings in scope during `assume`, each recording whether its
     /// domain may be empty
     univ: Vec<UnivBind<'a>>,
@@ -124,6 +130,7 @@ pub(super) fn infer<'a>(
         log: Vec::new(),
         active: HashMap::new(),
         calls: Vec::new(),
+        within: 0,
         univ: Vec::new(),
         depth: 0,
         steps: steps(input),

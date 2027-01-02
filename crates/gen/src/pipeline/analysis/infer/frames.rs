@@ -10,7 +10,7 @@ use warpspec_sema::hir::{
 use super::super::callgraph::kept;
 use super::super::search::Capture;
 use super::super::shape::{ShapeId, Shapes};
-use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, STEP_DEPTH, reads_next};
+use super::{Cx, EXACT_CALLS, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, STEP_DEPTH, reads_next};
 
 /// The lexical site that opened a frame of local names, so distinct binders can never alias
 /// in [`Infer::env_ids`] even when their parent environment and slot keys match
@@ -207,6 +207,7 @@ impl<'a> Infer<'a, '_> {
         }
         // a name for a variable, which the definition may prime
         let named = |s: &mut Self, a| s.target(a, Cx { init: true, ..cx }, 0).is_some();
+        let around = self.outer_arguments(body.id());
         let mut slots = Vec::with_capacity(args.len());
         for (at, (arity, a)) in arities.into_iter().zip(args).enumerate() {
             slots.push(if arity > 0 {
@@ -218,11 +219,7 @@ impl<'a> Infer<'a, '_> {
                 })
             } else {
                 let mut shape = self.eval(a, cx);
-                if self.depth > EXACT_DEPTH {
-                    let outer = self.outer_arguments(body.id());
-                    let before = outer.and_then(|slots| slots.get(at).cloned());
-                    shape = self.deep_argument(before.as_ref(), shape);
-                }
+                shape = self.deep_argument(around.as_deref(), at, shape);
                 Slot::Shape(shape)
             });
         }
@@ -239,29 +236,30 @@ impl<'a> Infer<'a, '_> {
         Some(self.frames.get(env.0 as usize)?.slots.clone())
     }
 
-    /// What is taken for an argument of a call nested deep, that holds `shape`. In a recursion
-    /// it holds the argument `before` of the call outside too, and is widened so that one which
-    /// counts up or down is soon the same at every level
-    fn deep_argument(&mut self, before: Option<&Slot<'a>>, shape: ShapeId) -> ShapeId {
+    /// What is taken for the argument `at` of a call, that holds `shape`. One nested deep holds
+    /// no known value. In a recursion it also holds that of the call outside, whose arguments
+    /// are `outer`, and is widened so that one which counts up or down is soon the same at every
+    /// level
+    fn deep_argument(&mut self, outer: Option<&[Slot<'a>]>, at: usize, shape: ShapeId) -> ShapeId {
+        let many = outer.is_some() && self.within > EXACT_CALLS;
+        if self.depth <= EXACT_DEPTH && !many {
+            return shape;
+        }
         let shape = self.s.open(shape);
-        let Some(Slot::Shape(before)) = before else {
+        let Some(Slot::Shape(before)) = outer.and_then(|slots| slots.get(at)) else {
             return shape;
         };
-        let steps = match self.depth < STEP_DEPTH {
+        let steps = match self.depth < STEP_DEPTH && !many {
             true => self.steps.clone(),
             false => Vec::new(),
         };
         self.s.widen(*before, shape, &steps)
     }
 
-    /// As [`Self::deep_argument`], for the `key` a recursive function whose body is `body` is
-    /// applied to
+    /// As [`Self::deep_argument`], for the `key` a function whose body is `body` is applied to
     pub(super) fn deep_key(&mut self, body: ExprId, key: ShapeId) -> ShapeId {
-        if self.depth <= EXACT_DEPTH {
-            return key;
-        }
         match self.outer_arguments(body).as_deref() {
-            Some([before]) => self.deep_argument(Some(before), key),
+            Some(outer @ [_]) => self.deep_argument(Some(outer), 0, key),
             Some(_) | None => key,
         }
     }
@@ -291,6 +289,11 @@ impl<'a> Infer<'a, '_> {
         if self.depth >= MAX_DEPTH {
             return Shapes::DYNAMIC;
         }
+        if self.depth == 0 {
+            self.within = 0;
+        }
+        let inside = self.calls.iter().any(|(id, _)| *id == e.id());
+        self.within = self.within.saturating_add(u32::from(inside));
         self.depth += 1;
         let mut assumed = Shapes::BOTTOM;
         let start = self.log.len();
@@ -439,6 +442,7 @@ mod tests {
             log: Vec::new(),
             active: HashMap::new(),
             calls: Vec::new(),
+            within: 0,
             univ: Vec::new(),
             depth: 0,
             steps: steps(input),
