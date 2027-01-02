@@ -64,10 +64,10 @@ fn unlisted(set: Lazy) -> R<Value> {
 }
 
 impl<'p> Machine<'p> {
-    /// The value of operator `bi` applied to `args`
+    /// The value of `e`, operator `bi` applied to `args`
     pub(crate) fn builtin(
         &self,
-        bi: BuiltinId,
+        (e, bi): (&Expr, BuiltinId),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -156,7 +156,11 @@ impl<'p> Machine<'p> {
             BuiltinId::Len => self.sequence_len(&ev(0)?),
             BuiltinId::Concat => {
                 let (a, b) = both()?;
-                self.concat(&a, &b)
+                let joined = self.concat(&a, &b)?;
+                // TLC gives back one side where the other is empty
+                let holds_any = |v: &Value| matches!(v, Value::Seq(xs, _) if !xs.is_empty());
+                self.note_made(e.id(), holds_any(&a) && holds_any(&b));
+                Ok(joined)
             }
             BuiltinId::Append => {
                 let (s, x) = both()?;

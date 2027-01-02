@@ -239,10 +239,10 @@ impl<'p> Machine<'p> {
         Ok(result)
     }
 
-    /// Applies `target` to `args`, evaluating the body lazily under `result_mode` when `Some`
+    /// Applies `target`, which `f` evaluated to, to `args`, evaluating the body lazily under `result_mode` when `Some`
     pub(super) fn apply_callable(
         &self,
-        target: Callable<'p>,
+        (f, target): (&'p Expr, Callable<'p>),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -319,7 +319,8 @@ impl<'p> Machine<'p> {
                                 | ValueSource::Unknown => self.source_of(&fv),
                             };
                             let unknown = |_: &Value| ValueSource::Unknown;
-                            self.raised_by_lookup((&fv, &k), own, unknown, fault);
+                            let made = self.made(f, env, cx);
+                            self.raised_by_lookup((&fv, &k), (own, &made), unknown, fault);
                         }
                     })
                     .map(|v| {
@@ -644,7 +645,7 @@ impl<'p> Machine<'p> {
                     "an action through a stored unbuilt function without its closure",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+            let Callable::Val(v, _) = self.apply_callable((f, target), args, env, cx, None)? else {
                 unreachable!("a built function returns a value")
             };
             return Ok(ActionApplication::Value(v));

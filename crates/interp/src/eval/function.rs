@@ -11,6 +11,7 @@ use crate::eval::context::{Control, Ctx, SnapCtx};
 use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Env, destructure_slots, push};
 use crate::eval::lazy::MemberSources;
+use crate::eval::made::Made;
 use crate::eval::members::Members;
 use crate::value::{self, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
@@ -284,13 +285,14 @@ impl<'p> Machine<'p> {
 
     pub(super) fn eval_except(
         &self,
-        f: &'p Expr,
+        (e, f): (&Expr, &'p Expr),
         ups: &'p [(Vec<PathEl>, Expr)],
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
         let mut v = self.eval(f, env, cx)?;
-        for (i, (path, x)) in ups.iter().enumerate() {
+        let mut anew = false;
+        for (path, x) in ups {
             let keys = path
                 .iter()
                 .map(|el| match el {
@@ -309,17 +311,37 @@ impl<'p> Machine<'p> {
                 })
                 .collect::<R<Vec<_>>>()?;
             // TLC applies the update through the function it changes, `takeExcept`
-            v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
-                let key_source = |key: &Value| self.key_source(f, key, env, cx);
-                // evaluating a key can give `v` a source, and an update makes a new value
-                let own = match i {
-                    0 => self.own_source(f, &v, env, cx),
-                    _ => self.source_of(&v),
+            let updated = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
+                let key_source = |key: &Value| match anew {
+                    true => ValueSource::Unknown,
+                    false => self.key_source(f, key, env, cx),
                 };
-                self.raised_by_update((&v, &keys), own, key_source, fault)
+                // evaluating a key can give `v` a source, and an update makes a new value
+                let (own, made) = match anew {
+                    false => (self.own_source(f, &v, env, cx), self.made(f, env, cx)),
+                    true if self.adopted(&v) => (ValueSource::Unknown, Made::Unknown),
+                    true => (ValueSource::Parts, Made::Unknown),
+                };
+                self.raised_by_update((&v, &keys), (own, &made), key_source, fault)
             })?;
+            // TLC gives back the value it was to update where it does not hold the key
+            anew |= self.in_diagnostic() && self.holds_path(&v, &keys);
+            v = updated;
         }
+        self.note_made(e.id(), anew);
         Ok(v)
+    }
+
+    /// Whether `v` holds a part at the path `keys`, where the value alone tells
+    fn holds_path(&self, v: &Value, keys: &[Value]) -> bool {
+        let mut at = v.clone();
+        keys.iter().all(|k| match at.apply(k, self.budget()) {
+            Ok(Some(next)) => {
+                at = next;
+                true
+            }
+            Ok(None) | Err(_) => false,
+        })
     }
 
     fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {

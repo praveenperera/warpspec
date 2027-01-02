@@ -36,26 +36,33 @@ fn run(set: &str, inv: &str, named: bool) -> Result<Report, Stop> {
     check(&tla, &cfg, &Options::default(), Limits::default())
 }
 
+/// The totals, distinct then generated, the case reports for its error on an initial state
+#[track_caller]
+fn answered(name: &str, set: &str, inv: &str, named: bool) -> (u64, u64) {
+    let at = format!("{name}, named: {named}");
+    let r = run(set, inv, named).unwrap_or_else(|stop| panic!("{at}: {stop:?}"));
+    let Verdict::InvariantError {
+        at: InvariantErrorAt::Initial(totals),
+        ..
+    } = r.verdict
+    else {
+        panic!("{at}: {:?}", r.verdict)
+    };
+    let generated = match totals {
+        InitTotals::SoFar => r.stats.generated,
+        InitTotals::Replayed(n) => n,
+        InitTotals::Unknown => panic!("{at}: totals the interpreter does not know"),
+    };
+    (r.stats.distinct, generated)
+}
+
 /// The case fails on an initial state with TLC's totals `want`, distinct then generated, however
 /// its set is written
 #[track_caller]
 fn stays(name: &str, set: &str, inv: &str, want: (u64, u64)) {
     for named in [false, true] {
-        let at = format!("{name}, named: {named}");
-        let r = run(set, inv, named).unwrap_or_else(|stop| panic!("{at}: {stop:?}"));
-        let Verdict::InvariantError {
-            at: InvariantErrorAt::Initial(totals),
-            ..
-        } = r.verdict
-        else {
-            panic!("{at}: {:?}", r.verdict)
-        };
-        let generated = match totals {
-            InitTotals::SoFar => r.stats.generated,
-            InitTotals::Replayed(n) => n,
-            InitTotals::Unknown => panic!("{at}: totals the interpreter does not know"),
-        };
-        assert_eq!((r.stats.distinct, generated), want, "{at}");
+        let got = answered(name, set, inv, named);
+        assert_eq!(got, want, "{name}, named: {named}");
     }
 }
 
@@ -85,6 +92,19 @@ fn moves(name: &str, set: &str, inv: &str) {
             "{name}, named: {named}: {got:?}"
         );
     }
+}
+
+/// The case fails with TLC's totals `want`, distinct then generated, when Init holds its set,
+/// whose members the pass then builds with a source the interpreter follows. TLC counts fewer
+/// states once the set is named, where the check stops
+#[track_caller]
+fn counts_past(name: &str, set: &str, inv: &str, want: (u64, u64)) {
+    assert_eq!(answered(name, set, inv, false), want, "{name}, in place");
+    let got = run(set, inv, true);
+    assert!(
+        matches!(got, Err(Stop::Unsupported(_))),
+        "{name}, named: {got:?}"
+    );
 }
 
 /// The functions `(0 :> 1)` and `(0 :> 2)`
@@ -236,22 +256,34 @@ fn an_error_leaving_through_a_tuple_record_or_set_is_refused() {
     );
     moves("a tuple's index", OF_TUPLES, "x[0][7] = 0");
     moves(
-        "an updated tuple",
-        "{<<1>>, <<2>>}",
-        r#"[x EXCEPT !["a"] = 1] = x"#,
-    );
-    moves(
-        "an updated record",
-        "{[a |-> 1], [a |-> 2]}",
-        "[x EXCEPT ![1] = 1] = x",
-    );
-    moves(
         "a set of functions",
         r"[{0} -> {<<1>>, <<2>>}]",
         r#"x = [i \in {0} |-> <<"a">>]"#,
     );
     moves("a pair", r"{<<1>>, <<2>>} \X {2}", r#"x = <<<<"a">>, 2>>"#);
     moves("a record", "[a : {<<1>>, <<2>>}]", r#"x = [a |-> <<"b">>]"#);
+}
+
+/// `Value.select` walks the whole path of an `EXCEPT` under the handler of the value updated, so
+/// a tuple or record the pass built decides the class whatever value of the path refuses its key
+#[test]
+fn an_update_of_a_tuple_or_record_the_pass_built_counts_every_state() {
+    let (tuples, records) = ("{<<1>>, <<2>>}", "{[a |-> 1], [a |-> 2]}");
+    counts_past("a tuple", tuples, r#"[x EXCEPT !["a"] = 1] = x"#, (1, 2));
+    counts_past("a record", records, "[x EXCEPT ![1] = 1] = x", (1, 2));
+    let nested = "{<<<<1>>>>, <<<<2>>>>}";
+    counts_past(
+        "a tuple in a tuple",
+        nested,
+        r#"[x EXCEPT ![1]["a"] = 1] = x"#,
+        (1, 2),
+    );
+    counts_past(
+        "a number in a tuple",
+        tuples,
+        "[x EXCEPT ![1][1] = 1] = x",
+        (1, 2),
+    );
 }
 
 /// With no initial state after the failing one both exceptions count the same

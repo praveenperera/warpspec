@@ -9,7 +9,7 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
 use crate::eval::effects::Effects;
-use crate::eval::env::{Binding, Closure, Env, LetFrom, let_frame, lookup, push};
+use crate::eval::env::{Binding, Closure, Env, LetFrom, let_frame, lookup, push_members};
 use crate::eval::filter::FilterSite;
 use crate::eval::function::{FunctionBuild, concrete_function};
 use crate::eval::lazy::Callable;
@@ -143,11 +143,13 @@ impl<'p> Machine<'p> {
                 let dims = (self.quantifier_bounds(binds, env, cx)?.into_iter())
                     .map(|bound| self.open(bound))
                     .collect::<R<Vec<_>>>()?;
-                return self.each_member_binding(binds, &dims, env, f);
+                let made = self.bounds_made(binds, env, cx);
+                return self.each_member_binding(binds, (&dims, &made), env, f);
             }
         };
         let members = self.open(self.quantifier_bound(&bind.set, env, cx)?)?;
         let budget = self.budget();
+        let made = self.bound_made(bind, env, cx);
         let mut member_env: Env<'p> = None;
         for i in 0..members.len() {
             budget.tick()?;
@@ -155,7 +157,7 @@ impl<'p> Machine<'p> {
             if let Some(frame) = member_env.as_mut().and_then(Rc::get_mut) {
                 frame.slots[0] = binding;
             } else {
-                member_env = push(env, vec![binding]);
+                member_env = push_members(env, vec![binding], &made);
             }
             if !f(&member_env)? {
                 return Ok(false);
@@ -244,8 +246,8 @@ impl<'p> Machine<'p> {
                 | BuiltinId::Domain
                 | BuiltinId::Subset),
                 args,
-            ) => self.builtin(*bi, args, env, cx).map(Value::at_source),
-            ExprKind::Builtin(bi, args) => self.builtin(*bi, args, env, cx),
+            ) => self.builtin((e, *bi), args, env, cx).map(Value::at_source),
+            ExprKind::Builtin(bi, args) => self.builtin((e, *bi), args, env, cx),
             ExprKind::And(xs) => {
                 for x in xs {
                     if !self.bool(x, env, cx)? {
@@ -337,10 +339,11 @@ impl<'p> Machine<'p> {
                 let budget = self.budget();
                 let members = Members::normalized(&set, budget)
                     .inspect_err(|f| self.raised_on(self.listing_source(&set), &[], f))?;
+                let made = self.bound_made(b, env, cx);
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i, budget)?;
-                    let env2 = push(env, self.converted_slots(b, &x)?);
+                    let env2 = push_members(env, self.converted_slots(b, &x)?, &made);
                     if self.bool(body, &env2, cx)? {
                         return Ok(x);
                     }
@@ -414,11 +417,11 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()?;
                 Ok(Value::Lazy(LazySet::new(Lazy::RecSet(fs))))
             }
-            ExprKind::Except(f, ups) => self.eval_except(f, ups, env, cx),
+            ExprKind::Except(f, ups) => self.eval_except((e, f), ups, env, cx),
             ExprKind::App(f, args) => {
                 let _lazy = self.enter_lazy();
                 let target = self.eval_target(f, env, cx)?;
-                match self.apply_callable(target, args, env, cx, None)? {
+                match self.apply_callable((f, target), args, env, cx, None)? {
                     Callable::Val(v, _) => Ok(v),
                     Callable::Lambda { .. } => unreachable!("result mode is None"),
                 }

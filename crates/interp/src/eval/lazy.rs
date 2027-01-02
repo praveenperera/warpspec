@@ -4,9 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, Literal, PathEl};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
+use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
-use warpspec_tlc_value::{RecordForm, SetSource};
 
 use crate::diagnostic::{ValueSource, is_scalar, members_hold_no_source};
 use crate::error::{Fault, R};
@@ -16,6 +16,7 @@ use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
+use crate::eval::made::Made;
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
@@ -194,6 +195,11 @@ impl<'p> Machine<'p> {
             {
                 Ok(Callable::Val(v, ValueSource::Unsourced))
             }
+            Callable::Val(v @ (Value::Seq(..) | Value::Rec(..)), ValueSource::Unknown)
+                if !self.adopted(&v) && self.made(f, env, cx).unsourced() =>
+            {
+                Ok(Callable::Val(v, ValueSource::Parts))
+            }
             target => Ok(target),
         }
     }
@@ -295,7 +301,7 @@ impl<'p> Machine<'p> {
             }
             ExprKind::App(f, args) => {
                 let target = self.eval_target(f, env, cx)?;
-                self.apply_callable(target, args, env, cx, Some(mode))
+                self.apply_callable((f, target), args, env, cx, Some(mode))
             }
             ExprKind::Call(id, args) => self.call_global_lazy(*id, args, env, cx, mode),
             ExprKind::CallLocal(s, args) => {
@@ -354,9 +360,9 @@ impl<'p> Machine<'p> {
             }
             _ => {
                 let v = self.eval_node(e, env, cx)?;
-                let source = match self.in_diagnostic() && self.updates_part(e, &v) {
-                    true => ValueSource::Parts,
-                    false => self.built_by(e, env, cx),
+                let source = match self.built_by(e, env, cx) {
+                    ValueSource::Unknown if self.made(e, env, cx).unsourced() => ValueSource::Parts,
+                    source => source,
                 };
                 Ok(Callable::Val(v, source))
             }
@@ -470,7 +476,8 @@ impl<'p> Machine<'p> {
         let Ok(at) = self.origin(set, env, cx) else {
             return unknown;
         };
-        if self.makes_members(at.e) {
+        // TLC makes each member as it lists the set, so only its parts can hold a source
+        if self.member_made(set, env, cx).unsourced() {
             return MemberSources::All(ValueSource::Parts);
         }
         match &at.e.kind {
@@ -511,24 +518,6 @@ impl<'p> Machine<'p> {
             | ValueSource::Decoded
             | ValueSource::Closure(_)
             | ValueSource::Unknown => self.member_sources(set, env, cx),
-        }
-    }
-
-    /// Whether `set` makes each member as it lists it, outside the evaluator, so that only the
-    /// parts of a member can hold a source. Naming the set in a definition changes no such member
-    fn makes_members(&self, set: &Expr) -> bool {
-        match &set.kind {
-            ExprKind::FuncSet(..)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Product(_)
-            | ExprKind::Builtin(BuiltinId::Subset, _) => true,
-            // a filter passes on the members of its base
-            ExprKind::SetFilter(bind, _) => self.makes_members(&bind.set),
-            ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.prog.hir.ops[*id];
-                op.params.is_empty() && !op.rec_fn && self.makes_members(&op.body)
-            }
-            _ => false,
         }
     }
 
@@ -656,7 +645,11 @@ impl<'p> Machine<'p> {
                     Err(_)
                         if is_scalar(&asked.0)
                             || asked.1 == ValueSource::Parts
-                                && self.equality_meets_no_source(&asked.0, &new.0) =>
+                                && self.equality_meets_no_source(
+                                    &asked.0,
+                                    &new.0,
+                                    &Made::Unknown,
+                                ) =>
                     {
                         return Some([ValueSource::Unsourced; 2]);
                     }
@@ -682,15 +675,13 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> ValueSource {
+        if !self.adopted(key) && self.made(f, env, cx).key().unsourced() {
+            return ValueSource::Parts.of(key);
+        }
         let Ok(at) = self.origin(f, env, cx) else {
             return ValueSource::Unknown;
         };
         match &at.e.kind {
-            // TLC makes the tuple of a key of several bounds with no source
-            ExprKind::FuncCons(binds, _) if binds.len() > 1 => match key {
-                Value::Seq(parts, _) if parts.iter().all(is_scalar) => ValueSource::Unsourced,
-                _ => ValueSource::Unknown,
-            },
             ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
                 let keys = self.key_sources(&binds[0].set, &at.env, &at.cx);
                 self.member_source(&keys, key).of(key)
@@ -715,9 +706,8 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> ValueSource {
         match (self.source_of(v), self.built_by(e, env, cx)) {
-            // updating a field or component the value has makes a new one, which holds none
             (ValueSource::Unknown, ValueSource::Unknown)
-                if self.in_diagnostic() && self.updates_part(e, v) =>
+                if !self.adopted(v) && self.made(e, env, cx).unsourced() =>
             {
                 ValueSource::Parts
             }
@@ -735,30 +725,6 @@ impl<'p> Machine<'p> {
             (ValueSource::Parts, built @ (ValueSource::Unsourced | ValueSource::Decoded)) => built,
             (known, _) => known,
         }
-    }
-
-    /// Whether `e` is an `EXCEPT` whose value `v` shows that it changed the record or tuple it
-    /// was given, as a key that one does not hold leaves it as it was
-    fn updates_part(&self, e: &Expr, v: &Value) -> bool {
-        let ExprKind::Except(_, updates) = &e.kind else {
-            return false;
-        };
-        updates.iter().any(|(path, _)| match (path.first(), v) {
-            (Some(PathEl::Field(name)), Value::Rec(fields, RecordForm::Record)) => {
-                let name = self.prog.atom(*name);
-                fields.iter().any(|(field, _)| field == name)
-            }
-            (Some(PathEl::Idx(key)), Value::Rec(fields, RecordForm::Record)) => {
-                matches!(key.as_slice(), [key] if matches!(&key.kind, ExprKind::Lit(Literal::Str(name))
-                    if fields.iter().any(|(field, _)| field == self.prog.atom(*name))))
-            }
-            (Some(PathEl::Idx(key)), Value::Seq(items, Dom::Tuple)) => match key.as_slice() {
-                [key] => matches!(key.kind, ExprKind::Lit(Literal::Int(i))
-                    if usize::try_from(i).is_ok_and(|i| (1..=items.len()).contains(&i))),
-                _ => false,
-            },
-            _ => false,
-        })
     }
 
     /// Whether TLC's call-stack tool gives `x`, the left operand `a` of a comparison, a source.
@@ -844,7 +810,7 @@ impl<'p> Machine<'p> {
             _ if matches!(
                 self.own_source(a, x, env, cx),
                 ValueSource::Parts | ValueSource::Unsourced
-            ) && self.equality_meets_no_source(x, y) =>
+            ) && self.equality_meets_no_source(x, y, &self.made(a, env, cx)) =>
             {
                 ValueSource::Unsourced
             }

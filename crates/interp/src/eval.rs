@@ -11,6 +11,7 @@ mod filter;
 mod function;
 mod lazy;
 mod levels;
+mod made;
 mod member_of;
 mod members;
 mod memo;
@@ -52,8 +53,8 @@ pub(crate) use env::{
     Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push, reentered,
 };
 pub(crate) use function::{apply, concrete_function};
-pub(crate) use lazy::MemberSources;
 pub(crate) use levels::Callback;
+pub(crate) use made::{Drawn, Made};
 pub(crate) use members::{AssignmentWalk, Members};
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
