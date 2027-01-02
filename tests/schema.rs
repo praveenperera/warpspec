@@ -317,7 +317,7 @@ fn every_kind_of_report_matches_the_schema() {
         0,
         "ok",
     );
-    assert_eq!(diagnosed["cpu_backend"], "interp");
+    assert_eq!(diagnosed["cpu_backend"], "jit");
     assert!(diagnosed["coverage"].is_array(), "{diagnosed}");
 
     let dfid = check(
@@ -1048,6 +1048,13 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         "EXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = 0..0\n\
          Next == x < 3 /\\ x' = x + 1 /\\ s' = 0..x'",
     );
+    let labeled = write_model(
+        dir.path(),
+        "Labeled",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\n\
+         Shown == [x |-> x]",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nALIAS Shown\n",
+    );
     let dot = dir.path().join("graph.dot");
     let graph = ["--dump-dot", dot.to_str().unwrap()];
     let off = &[("WARPSPEC_TIER0", "off")][..];
@@ -1066,6 +1073,7 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         (&unsupported, &[], 7, "unsupported", Some("unsupported")),
         (&unsettled, set_size, 7, "unsettled", Some("set_charge")),
         (&interval, &graph, 4, "declined", None),
+        (&labeled, &graph, 4, "declined", None),
     ] {
         let report = check(model, "auto", extra, off, 0, "ok");
         assert_eq!(report["cpu_backend"], "interp", "{report:#}");
@@ -1098,7 +1106,9 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         } else {
             assert_eq!(compile["outcome"], "routed");
             assert_eq!(compile["reason"], "graph");
-            assert!(compile["state"].is_null());
+            // the set TLC writes as an interval shows only once the compiled search ran
+            let compiled = std::ptr::eq(model, &interval);
+            assert_eq!(compile["state"].is_object(), compiled, "{report:#}");
         }
         let trap = trap.map(Value::from);
         assert_eq!(tier0.get("fallback_trap"), trap.as_ref(), "{report:#}");

@@ -12,9 +12,7 @@ use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use warpspec_abi::wire::graph::{
-    Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, Unread,
-};
+use warpspec_abi::wire::graph::{Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, Unread};
 
 use crate::action::Act;
 use crate::action::split::Planned;

@@ -12,7 +12,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
 - Checkpoints saved by earlier versions are refused. Start those checks again.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
-- `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
+- `--dump-dot` under an `ALIAS` labels each state with the value of the `ALIAS`, as TLC does. It wrote the variables. The `ALIAS` is evaluated for each state, so its prints and register writes count. A forced `jit` or `rustc` stops with exit 1 if the `ALIAS` reads more than the state and its level.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
 
 ### Compiler and backends

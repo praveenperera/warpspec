@@ -33,9 +33,7 @@ use crate::check::{CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Sto
 use crate::diag::{ContinueFailure, ContinueKind, TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
-use crate::execution::{
-    Behavior, Context, Counterexample, Final, Frame, NodeLabel, TraceBinding,
-};
+use crate::execution::{Behavior, Context, Counterexample, Final, Frame, NodeLabel, TraceBinding};
 use crate::fingerprint::{view_uses, view_value};
 use crate::list::List;
 use crate::load::view::ViewLabels;
@@ -1034,7 +1032,9 @@ pub(crate) fn node_label(
     let value = alias_row(m, cfg, |op| {
         let cx = Ctx::succ(None, St::Full(state));
         let value = m.with_levels(label.level, Some(1), || {
-            m.in_context(Context::Label(label), || m.call_written_global(op, &[], &cx))
+            m.in_context(Context::Label(label), || {
+                m.call_written_global(op, &[], &cx)
+            })
         });
         alias_value(m, value)
     })?;

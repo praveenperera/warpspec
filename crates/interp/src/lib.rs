@@ -106,10 +106,10 @@ pub use load::{
 };
 pub use render::ShownState;
 pub use run::{
-    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind, NodeLabels,
-    Phase, Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
-    RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof,
-    VerifiedSearchExit, startup, startup_walk,
+    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind,
+    NodeLabels, Phase, Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity,
+    RunRegisters, RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport,
+    UnusedProof, VerifiedSearchExit, startup, startup_walk,
 };
 pub use simulate::{SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
 pub use snapshot::{

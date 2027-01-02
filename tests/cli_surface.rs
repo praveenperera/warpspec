@@ -1278,7 +1278,7 @@ fn a_cfg_that_reads_only_once_keeps_its_refusals() {
         (
             "ALIAS Shown\n",
             &dot[..],
-            "a DOT state graph under the cfg's ALIAS is not supported",
+            "the cfg's ALIAS labels each node of a DOT state graph",
         ),
         (
             "VIEW Seen\n",

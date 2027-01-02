@@ -122,7 +122,9 @@ impl RuntimeClass {
             C::FcnLambda => "tlc2.value.impl.FcnLambdaValue",
             C::SetEnum => "tlc2.value.impl.SetEnumValue",
             C::Interval => "tlc2.value.impl.IntervalValue",
-            C::Nat | C::Integers | C::Strings | C::Sequences | C::Any => "tlc2.value.impl.UserValue",
+            C::Nat | C::Integers | C::Strings | C::Sequences | C::Any => {
+                "tlc2.value.impl.UserValue"
+            }
             C::Subset => "tlc2.value.impl.SubsetValue",
             C::SetOfFcns => "tlc2.value.impl.SetOfFcnsValue",
             C::SetOfRecords => "tlc2.value.impl.SetOfRcdsValue",
