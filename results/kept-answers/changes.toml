@@ -11,3 +11,9 @@
 # case = "RuntimePrint"
 # modes = ["jit"]  # none for an option list
 # reason = "why losing this answer is accepted for now"
+#
+# A change of what gpu.json says of a case needs the new file's digest:
+#
+# [gpu_record]
+# sha256 = "the new file's SHA-256"
+# reason = "why the release's answer is different now"

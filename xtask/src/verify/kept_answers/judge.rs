@@ -1,17 +1,18 @@
 //! Whether a build's answers keep what the baseline release answered, as TLC decides it
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
 use super::allowed::{Entry, Ground};
 use super::answer::{Answer, Aspect, Fallback, Limit, Part, Run};
 use super::differences::{Differences, Known};
+use super::gpu::{GpuBackend, GpuGave, GpuSaid, Said, Was as GpuWas};
 use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
-use super::record::{CaseId, Mode, Record, Row, Scope, Tlc, Was};
+use super::record::{Case, CaseId, Mode, Record, Row, Scope, Tlc, Was};
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::{CommitSha, Sha256Digest};
 
@@ -25,6 +26,7 @@ pub(super) struct Evidence {
     pub record_sha256: Sha256Digest,
     pub runs: BTreeMap<CaseId, Runs>,
     pub options: BTreeMap<CaseId, Ran>,
+    pub gpu: GpuSaid,
 }
 
 /// What reviewers accepted in place of TLC's answer
@@ -60,6 +62,11 @@ pub(super) enum Failure {
         case: CaseId,
         mode: Mode,
     },
+    /// The build was not asked whether its GPU takes the case
+    NotAsked {
+        case: CaseId,
+        backend: GpuBackend,
+    },
     UnknownCase(CaseId),
     Mode {
         case: CaseId,
@@ -69,6 +76,19 @@ pub(super) enum Failure {
     Options {
         list: CaseId,
         why: Loss,
+    },
+    /// The baseline's GPU search took the case and the build's does not, or nothing shows that it
+    /// does
+    Gpu {
+        case: CaseId,
+        backend: GpuBackend,
+        now: Said,
+    },
+    /// The build takes a case for which the baseline's GPU search gave no right answer
+    FalseYes {
+        case: CaseId,
+        backend: GpuBackend,
+        gave: GpuGave,
     },
     /// `differences.toml` lists a difference from TLC that is gone in these modes
     StaleDifference {
@@ -91,6 +111,8 @@ pub(super) enum Failure {
     },
     /// A release with this many entries in `open-losses.toml`
     OpenLosses(usize),
+    /// A release with a case the baseline was not asked about on Metal, where a loss is not seen
+    MetalUnknown(CaseId),
 }
 
 /// What is wrong with one mode's run
@@ -146,14 +168,18 @@ impl Failure {
             | Self::OtherRecord
             | Self::MissingCase(_)
             | Self::MissingMode { .. }
+            | Self::NotAsked { .. }
             | Self::UnknownCase(_) => true,
             Self::Mode { .. }
             | Self::Options { .. }
+            | Self::Gpu { .. }
+            | Self::FalseYes { .. }
             | Self::StaleDifference { .. }
             | Self::Undocumented { .. }
             | Self::OpenLossGone(_)
             | Self::OpenLossChanged { .. }
-            | Self::OpenLosses(_) => false,
+            | Self::OpenLosses(_)
+            | Self::MetalUnknown(_) => false,
         }
     }
 }
@@ -167,9 +193,28 @@ impl fmt::Display for Failure {
             Self::OtherRecord => f.write_str("STALE: the evidence is of another record"),
             Self::MissingCase(case) => write!(f, "MISSING {case}: no run"),
             Self::MissingMode { case, mode } => write!(f, "MISSING {case} {mode}: no run"),
+            Self::NotAsked { case, backend } => write!(f, "MISSING {case} {backend}: not asked"),
             Self::UnknownCase(case) => write!(f, "UNKNOWN {case}: not in the record"),
             Self::Mode { case, mode, why } => write!(f, "{} {case} {mode}: {why}", why.label()),
             Self::Options { list, why } => write!(f, "{} {list}: {why}", why.label()),
+            Self::Gpu { case, backend, now } => match now {
+                Said::NoReport { .. } => write!(f, "BROKEN {case} {backend}: {now}"),
+                Said::Eligible
+                | Said::Refused { .. }
+                | Said::Stopped { .. }
+                | Said::Settled { .. } => {
+                    write!(f, "LOST {case} {backend}: the baseline took it, now {now}")
+                }
+            },
+            Self::FalseYes {
+                case,
+                backend,
+                gave,
+            } => write!(
+                f,
+                "TAKEN {case} {backend}: the baseline took it and its search gave {gave}; compare the \
+                 build's search with TLC and remove {case} from false_yes of gpu-cases.toml"
+            ),
             Self::StaleDifference { case, part, modes } => write!(
                 f,
                 "STALE {case}: {part} is TLC's now in {}; remove that from differences.toml",
@@ -190,6 +235,10 @@ impl fmt::Display for Failure {
             Self::OpenLosses(count) => write!(
                 f,
                 "OPEN open-losses.toml: a release keeps every answer, and {count} are lost"
+            ),
+            Self::MetalUnknown(case) => write!(
+                f,
+                "UNASKED {case} gpu-metal: the baseline was not asked, so a loss would not be seen"
             ),
         }
     }
@@ -291,6 +340,101 @@ pub(super) fn judge(
             ..Judgement::default()
         };
     }
+    let mut judgement = match scope {
+        Scope::Engines | Scope::Full | Scope::Release => {
+            judge_answers(record, (scope, shard), evidence, reviewed)
+        }
+        Scope::Gpu => Judgement::default(),
+    };
+    (judgement.failures).extend(judge_gpu(record, shard, &evidence.gpu));
+    match scope {
+        Scope::Engines | Scope::Full | Scope::Gpu => {
+            let ran = |cell: &Cell| match cell {
+                Cell::Case(case, mode) => {
+                    (evidence.runs.get(case)).is_some_and(|runs| runs.contains_key(mode))
+                }
+                Cell::Options(list) => evidence.options.contains_key(list),
+                Cell::Gpu(case, backend) => {
+                    (evidence.gpu.get(backend)).is_some_and(|said| said.contains_key(case))
+                }
+            };
+            judgement.open = reviewed.open.settle(&mut judgement.failures, ran);
+        }
+        Scope::Release => {
+            if reviewed.open.len() > 0 {
+                (judgement.failures).push(Failure::OpenLosses(reviewed.open.len()));
+            }
+            let unknown = metal_unknown(record, shard).cloned();
+            (judgement.failures).extend(unknown.map(Failure::MetalUnknown));
+        }
+    }
+    judgement
+}
+
+/// The cases of `shard` whose loss on Metal nothing would show
+pub(super) fn metal_unknown(record: &Record, shard: Shards) -> impl Iterator<Item = &CaseId> {
+    let cases: BTreeSet<_> = shard.of_gpu(record).map(|case| &case.id).collect();
+    (record.gpu.metal_not_asked()).filter(move |case| cases.contains(case))
+}
+
+/// Whether each GPU takes every case it took of the baseline. It gives no answer: the runs on
+/// hardware hold those to TLC's
+pub(super) fn judge_gpu(record: &Record, shard: Shards, gpu: &GpuSaid) -> Vec<Failure> {
+    let none = BTreeMap::new();
+    (GpuBackend::ALL.into_iter())
+        .flat_map(|backend| {
+            let said = gpu.get(&backend).unwrap_or(&none);
+            judge_backend(record, shard, backend, said)
+        })
+        .collect()
+}
+
+fn judge_backend(
+    record: &Record,
+    shard: Shards,
+    backend: GpuBackend,
+    said: &BTreeMap<CaseId, Said>,
+) -> Vec<Failure> {
+    let cases: BTreeSet<_> = shard.of_gpu(record).map(|case| &case.id).collect();
+    let mut failures = Vec::new();
+    for &id in &cases {
+        let case = id.clone();
+        let Some(now) = said.get(id) else {
+            failures.push(Failure::NotAsked { case, backend });
+            continue;
+        };
+        let false_yes = record.false_yes(id, backend);
+        let kept = match (record.gpu.was(id, backend), now) {
+            (_, Said::NoReport { .. }) => false,
+            (_, Said::Eligible) => {
+                let taken = case.clone();
+                failures.extend(false_yes.map(|gave| Failure::FalseYes {
+                    case: taken,
+                    backend,
+                    gave,
+                }));
+                true
+            }
+            (Some(GpuWas::Eligible), _) => false_yes.is_some(),
+            (Some(GpuWas::Refused | GpuWas::Stopped) | None, _) => true,
+        };
+        if !kept {
+            let now = now.clone();
+            failures.push(Failure::Gpu { case, backend, now });
+        }
+    }
+    let unknown = said.keys().filter(|id| !cases.contains(id));
+    failures.extend(unknown.cloned().map(Failure::UnknownCase));
+    failures
+}
+
+/// Judges the searches, where an open loss is still a failure
+pub(super) fn judge_answers(
+    record: &Record,
+    (scope, shard): (Scope, Shards),
+    evidence: &Evidence,
+    reviewed: Reviewed<'_>,
+) -> Judgement {
     let rows: BTreeMap<_, _> = shard.of(record).map(|row| (&row.case.id, row)).collect();
     let mut judgement = Judgement::default();
     for (id, row) in &rows {
@@ -344,22 +488,91 @@ pub(super) fn judge(
             .filter(|id| !lists.contains_key(id))
             .map(|id| Failure::UnknownCase(id.clone())),
     );
-    match scope {
-        Scope::Engines | Scope::Full => {
-            let ran = |cell: &Cell| match cell {
-                Cell::Case(case, mode) => {
-                    (evidence.runs.get(case)).is_some_and(|runs| runs.contains_key(mode))
-                }
-                Cell::Options(list) => evidence.options.contains_key(list),
-            };
-            judgement.open = reviewed.open.settle(&mut judgement.failures, ran);
-        }
-        Scope::Release if reviewed.open.len() > 0 => {
-            (judgement.failures).push(Failure::OpenLosses(reviewed.open.len()));
-        }
-        Scope::Release => {}
-    }
     judgement
+}
+
+/// The cells that evidence of one build covers in full
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kinds {
+    /// Every scope asks about both GPUs, and `gpu` asks nothing else
+    Gpus,
+    AnswersAndGpus,
+}
+
+impl Kinds {
+    pub fn judge(self, cell: &Cell) -> bool {
+        match (self, cell) {
+            (Self::AnswersAndGpus, _) | (Self::Gpus, Cell::Gpu(..)) => true,
+            (Self::Gpus, Cell::Case(..) | Cell::Options(_)) => false,
+        }
+    }
+}
+
+/// What is lost in the kinds of cells that `parts` cover
+#[derive(Debug)]
+pub(super) struct Covered {
+    pub kinds: Kinds,
+    pub failures: Vec<Failure>,
+}
+
+/// The evidence of several parts of one build, as one
+pub(super) fn join(parts: Vec<Evidence>) -> Result<Evidence> {
+    let mut parts = parts.into_iter();
+    let mut all = parts.next().ok_or_else(|| eyre!("no evidence"))?;
+    let cases = |one: &Evidence| {
+        let asked: usize = one.gpu.values().map(BTreeMap::len).sum();
+        one.runs.len() + one.options.len() + asked
+    };
+    for part in parts {
+        ensure!(
+            part.commit == all.commit && part.record_sha256 == all.record_sha256,
+            "the evidence is of several builds or records"
+        );
+        let both = cases(&all) + cases(&part);
+        all.runs.extend(part.runs);
+        all.options.extend(part.options);
+        for (backend, said) in part.gpu {
+            all.gpu.entry(backend).or_default().extend(said);
+        }
+        ensure!(cases(&all) == both, "two parts have the same case");
+    }
+    Ok(all)
+}
+
+/// Judges the evidence of one build in several parts, which together must cover each kind of cell
+/// that one of them has
+pub(super) fn cover(
+    record: &Record,
+    parts: Vec<Evidence>,
+    differences: &Differences,
+) -> Result<Covered> {
+    let build = join(parts)?;
+    ensure!(
+        build.record_sha256 == record.digest()?,
+        "the evidence is of another record"
+    );
+    let kinds = if build.runs.is_empty() && build.options.is_empty() {
+        Kinds::Gpus
+    } else {
+        Kinds::AnswersAndGpus
+    };
+    let mut failures = judge_gpu(record, Shards::ALL, &build.gpu);
+    if kinds == Kinds::AnswersAndGpus {
+        let reviewed = Reviewed {
+            stops: super::allowed::ENTRIES,
+            differences,
+            open: &OpenLosses::default(),
+        };
+        let scope = (Scope::Full, Shards::ALL);
+        failures.extend(judge_answers(record, scope, &build, reviewed).failures);
+    }
+    let incomplete = failures.iter().find(|failure| failure.is_of_evidence());
+    ensure!(
+        incomplete.is_none(),
+        "the evidence does not cover the record: {}",
+        incomplete.map(ToString::to_string).unwrap_or_default()
+    );
+    Ok(Covered { kinds, failures })
 }
 
 enum Finding {
@@ -394,7 +607,8 @@ impl Differences {
                     case: case.clone(),
                     part,
                 }),
-                (Scope::Release, Known::Documented) | (Scope::Engines | Scope::Full, _) => {}
+                (Scope::Release, Known::Documented)
+                | (Scope::Engines | Scope::Full | Scope::Gpu, _) => {}
             }
         }
         problems
@@ -628,6 +842,10 @@ impl Shards {
         record: &Record,
     ) -> impl Iterator<Item = (&CaseId, &super::options::Row)> {
         self.share(record.options.iter())
+    }
+
+    pub fn of_gpu(self, record: &Record) -> impl Iterator<Item = &Case> {
+        self.share(record.gpu_cases())
     }
 
     fn share<T>(self, items: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
