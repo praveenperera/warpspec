@@ -1,0 +1,10 @@
+def w(n,body):
+    open(n+'.tla','w').write(f'---- MODULE {n} ----\nEXTENDS Integers, FiniteSets, Sequences\nVARIABLE x\nWide == 1..10000\nInit == x = 1\nNext == x < 4 /\\ x\' = x + 1\nInv == {body}\n====\n')
+    open(n+'.cfg','w').write('INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n')
+w('TwoKey','LET f == [a \\in 0..64, b \\in 1..64 |-> a + b * x] IN f[64, 64] = 64 + 64 * x')
+w('TwoKeyEx','LET f == [[a \\in 0..64, b \\in 1..64 |-> a + b * x] EXCEPT ![x, x] = 0] IN f[x, x] = 0 /\\ f[64, 64] = 64 + 64 * x')
+w('RecKey','LET f == [r \\in [a : 0..64, b : 1..64] |-> r.a + r.b * x] IN f[[a |-> x, b |-> 64]] = x + 64 * x')
+w('FunEq','[y \\in Wide |-> y * x] = [y \\in Wide |-> y * x + 0]')
+w('FunMiss','LET f == [[y \\in 0..5000 |-> y] EXCEPT ![4997 + x] = 7] IN f[4997 + x] = 7')
+w('SeqL','Len([y \\in Wide |-> y + x]) = 10000')
+w('SeqA','Append([y \\in Wide |-> y + x], x)[10001] = x')

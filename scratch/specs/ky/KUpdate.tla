@@ -1,0 +1,8 @@
+---- MODULE KUpdate ----
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Wide == 1..10000
+Init == x = 1
+Next == x < 4 /\ x' = x + 1
+Inv == LET f == [[y \in 0..5000 |-> y] EXCEPT ![4000 + x] = 7] IN f[4000 + x] = 7 /\ f[3000 + x] = 3000 + x
+====

@@ -1,0 +1,8 @@
+Init20Of4k exit 0 25/8/4 states0 []
+IntInit exit 0 4/4/4 states0 []
+IntInits exit 0 11/11/6 states0 []
+SeqInit exit 0 4/4/4 states0 []
+SeqInitRec exit 0 4/4/4 states0 []
+SetInit exit 0 4/4/4 states0 []
+Wide4k exit 0 4/4/4 states0 []
+Wide4kFn exit 0 13/13/13 states0 []

@@ -1,0 +1,8 @@
+Grows exit 0 4/4/4 states0 []
+InFunction exit 0 2049/256/9 states0 []
+Large exit 0 25/8/4 states0 []
+Operands exit 12 2/2/2 states2 ['Invariant Inv is violated.', 'The behavior up to this point is:']
+PairsOfInit exit 0 4/4/4 states0 []
+Swapped exit 0 41/10/5 states0 []
+Trace exit 12 7/6/3 states3 ['Invariant Inv is violated.', 'The behavior up to this point is:']
+Viewed exit 0 17/4/3 states0 []

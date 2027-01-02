@@ -1,61 +1,80 @@
-WORKING
+HANDOVER: 47dba732cf4670983fe511d25eed446566d510ec
 
-# How much room a compiled value gets
+# How much room a compiled value gets: handover
 
-## Setup
-| Item | State |
+Written for a session that remembers nothing of this one. `DESIGN.md` beside this file holds the design, one section per rule,
+with the owner of each. `scratch/` holds my neighbour specs with TLC's answers and my scripts (see "Tools").
+
+## In short
+- The task is **not finished**. The head `47dba732` is work in progress. It builds and `warpspec-gen` is clippy-clean, but **two `pipeline_e2e`
+  tests fail on it** and most suites have not run on it.
+- All 16 rows of the brief and `Near512` gave TLC's answer on `jit`, `interp`, `auto`, `--compact` and `--spill` on `322a4bd9`. They have **not**
+  been rerun since. Six code commits and the work in progress came after.
+- The retry covers breadth-first search, `--dfid` and tier 0. It does **not** cover `--simulate` and `--generate` yet.
+- No `soundness_audit` module, no xtask clippy, no `check-arch` and no `check-internal-ids` has been run on this branch.
+- Nothing is running and nothing is uncommitted. My last code push before this one was at about 12:12 UTC, so the rule of a push every 30 minutes
+  was broken for about an hour and a half.
+
+## Done, by commit
+Base: `7e32ce302`. The number in brackets is the section of `DESIGN.md`.
+
+| Commit | What it does |
 | --- | --- |
-| Clone | works, `cloud/jit-representation` at `7e32ce302` |
-| Push | works (this file) |
-| Rust | 1.100.1 stable |
-| TLC | built from tlaplus `faafd1753` with Ant 1.10.15 and Java 21, CommunityModules checksum matches the workflow |
-| WarpSpec v0.4.0 | release binary runs, SHA-256 matches |
-| Free disk | 58 GB |
-| `cargo check --locked -p warpspec --tests` | 53.9 s |
-| `jit-representation.tsv` | not on `cloud/data` |
+| `684171a7` Search again with a wider layout on overflow | The retry, in `src/dispatch/widen.rs`, called from `src/dispatch/attempt.rs`. Reported in `auto_widen`, off with `--no-auto-widen` (1) |
+| `ff73359e` Start no wider search for a full row | A full table of successors is not a width (1) |
+| `56464214` Read an action argument where it is used | Row 12, `LockHS` (3) |
+| `acea63dd`, `72af32b9`, `3c9fdf36` | Rows 11 and 13: a computed set has room for its own members (2) |
+| `fd88e466`, `dedfdac1`, `a06e6536` | Rows 9 and 10: a length that never varies is not stored, and an update keeps it (5) |
+| `2b113a69` Count a union's entries as it is built | Rows 14 and 15 (6) |
+| `19d3aaad` Convert to a set that never has a member | A stop found on the way |
+| `89131a09`, `1711d2a5`, `6b17bf84`, `99fef6b8`, `3c880a76` | Rows 1 to 6: functions over more than 64 keys, the sorted list, key tables, loops (4) |
+| `570ca77b` Walk a product's parts where a bound walks it | Row 16 (7) |
+| `97f764e7`, `322a4bd9`, `c9e7e23c`, `4c3192cb` | `Near512`: a width for each slot, first fit (8) |
+| `b4b0e88f`, `d01f671a` | First size of a guessed set (9) |
+| `4d914623`, `d22ac054` | Values of many slots: kept in memory by the JIT, read and written by loops (10) |
+| `47dba732` WIP | Large constants, long sequences and intervals (11). See the next section |
 
-## Before any change (`7e32ce302`, forced `--cpu-backend jit`)
-| Model | v0.4.0 | `7e32ce302` |
-| --- | --- | --- |
-| `Ind`, `IndInt`, `Ninety` | 0, 61/61, 29/29, 91/91 | `encoding_overflow`, exit 1 |
-| rows 1, 2 `RuntimeFcn` | expected answer | no answer within 25 s in a debug build, cause open |
-| rows 3-6 | expected answer | a function over more than 64 values of one kind |
-| rows 7, 8, 11, 12, 13 | expected answer | `encoding_overflow` |
-| rows 9, 10 | expected answer | a state of 513 words |
-| rows 14, 15 | expected answer | set size may exceed `-maxSetSize` |
-| row 16 | expected answer | compiled register or storage capacity |
+## In progress: `47dba732`, exact state
+**Why.** I found a loss outside the brief's table: a set known at compile time with more than 4,096 members was refused ("an interval of 10000 is
+too large"). v0.4.0's `jit` answers. The cause was one constant, `MAX_UNROLL`, that meant both "members that get code of their own" and
+"members that may exist".
 
-"Expected answer" is the exit code and counts of the brief's table. 
+**Two parts in one commit. Split it if you can: one rule per commit was asked for.**
 
-## Now
-Pushed up to `d22ac054`. Done: the retry, rows 11 to 13, the fixed length (section 5), `-maxSetSize` (section 6), functions
-over more than 64 keys, products a bound walks (row 16), a width for each slot (`Near512`), the first size of a guessed
-set, and loops for values of many slots (sections 9 and 10).
-**All 16 rows and `Near512` gave TLC's exit code, counts and depth in every mode asked for on `322a4bd9`.** They have to run
-again on the final tree.
+*Part A, well tested before part B was added:* constants of more than 4,096 members walked by loops (`specialize/sets/binds.rs`, `value/quantify.rs`,
+`value/build.rs`); filters over them decided at compile time (`sets/filter.rs`); bits for sets computed over them (`lower/rep/collect.rs`,
+`universe_room`); proven lengths of sequences as their room (`lower/rep/flow.rs`, `value/access.rs`); intervals with known ends
+(`builtin/arithmetic.rs`); `DOMAIN` of a sequence in words (`lower/walk/unary.rs`). Tests: `tests/large_values.rs`, 8 tests, each on exact and `--compact`.
 
-### Mistakes of mine that were on the pushed branch
-| Commits | What was wrong | Fixed in |
-| --- | --- | --- |
-| `72af32b9` to `3c9fdf36`, about an hour | `SparseGuardedCup` stopped with "a state of 2201 words" | `3c9fdf36` |
-| `b4b0e88f` to `d01f671a`, 11:18 to 12:08 UTC | `SparseComp`, `SparseGuardedCup`, `SparseInts`, `SparseUnion` stopped with "a state of 2182 to 2530 words": the number of members a set could be drawn from counted as a size seen. I pushed without `pipeline_parity`, which covers them | `d01f671a` |
-| `97f764e7` to `c9e7e23c` | a debug line (`eprintln!("DBG ...")`) was printed | `c9e7e23c` |
-| `97f764e7` to `4c3192cb` | states were reordered where that saved no word; three `warpspec-gen` tests caught it | `4c3192cb` |
+*Part B, barely tested:* a lookup table in `Universe` (`lower/mask.rs`, `places`) instead of a linear search, which was quadratic for 100,000
+members; and loops that add to the sequence or function they build in place (`Block::growth_of` and `Growth` in `core_ir.rs`, `grown` in
+`lower/walk.rs`, `push` in `walk/access.rs`, `put_into` in `walk/construct.rs`). Each turn copied the whole value before.
+`join/proofs.rs` (Kani) was changed to match and has not been run.
 
-`7e32ce302` is the base. An earlier timing of mine compared with a build that was not that commit. Those numbers are withdrawn
-and appear nowhere below.
+**The two tests that fail on it.** Both are in `crates/gen/tests/pipeline_e2e.rs` and expect a stop that is now TLC's answer:
+- `invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required`: `jit` answers 514/257. It needs a spec that still
+  overflows in an invariant. `scratch/specs/e2/InvOverflow.tla` (a `FoldSet` that appends) does: `jit` stops with the overflow in `Inv`, and TLC,
+  `auto` and `interp` answer 514/257/1.
+- `resource_limit_falls_back_in_auto_and_stops_when_forced`: `\E f \in [1..4 -> 1..9]` (6,561 members) now answers on `jit`. I had found no
+  replacement: `[1..5 -> 1..9]` answers in 12.4 s (debug; v0.4.0 20.1 s), `[1..6 -> 1..9]` ran out of 60 s on both, and `[1..7 -> 1..9]` is TLC's own
+  size error. `SUBSET (1..17)` and a doubled sequence of 8,192 entries still stop with "is too large" and would do.
+  **Decide first whether `[1..6 -> 1..9]` may run for so long** where the base declined at once. With `auto` the interpreter answers in 0.2 s.
 
-### Found now: sets of more than 4,096 members, a loss, open
-A set known at compile time with more than 4,096 members is refused: "an interval of 10000 is too large", "a set of records of
-10000 is too large". Of 23 small specs (interval and record set under `\in`, `\E`, `\A`, `CHOOSE`, `{x \in S : P}`, `\cup`, `\`, `#`,
-`Cardinality`, in `Init` and in `Next`), v0.4.0's `jit` gives TLC's answer on 22 and runs out of time on one. This branch answers 7.
-From the corpus: `LargeConst`, `CompactFull`, `WorkerFailures`, `ViewPressure`. The default check answers through the
-interpreter. `--compact` stops. This is the next thing I work on.
+Four more tests of that file failed in a second run: `ordered_folds_stop_on_the_first_failing_key_or_copy`, `postcondition_cannot_replace_the_first_failure`,
+`startup_print_is_not_repeated_on_decline`, `stopped_without_snapshot_preserves_startup_output`. They passed in the run before. At the time a probe of mine
+had v0.4.0 list 4.8 million functions, the machine ran out of memory, and two of the four outputs say "no room for the interpreter's 256 MiB
+stack". That is the likely cause of all four. **It is not verified: rerun them on a quiet machine.**
 
-### The rows on `322a4bd9`: exit code, generated/distinct/depth
-TLC itself was run on all 17 models and agrees with the brief's table (`LockHS` and `MCPaxos` with the `tlapm` modules on
-its library path). The states of each trace (rows 2, 4, 8, 10) are equal to
-v0.4.0's and the interpreter's, value by value.
+**Measured on `47dba732`, debug build, forced `jit`:** `Bit100000` 36.6 s, `Sq100000` 9.8 s, `Dy100000` 8.0 s, all TLC's 4/4/4; `Dy1000000` no answer in
+40 s. v0.4.0's release build: 1.6 s, 1.3 s, refused, refused. The 7 specs of `ky` and 4 of `iv3` agree with TLC.
+
+`crates/gen/tests/pipeline_specialize.rs`, `a_store_limit_at_compile_time_keeps_its_typed_cause`: I changed three of its five cases (an interval of
+5,000, a record set and a product of 10,000) from "declined" to "compiles", and the interval that must be declined now has 5,000,000 members. TLC and
+v0.4.0 answer the three. **The changed test has not been run.**
+
+## The rows on `322a4bd9`: exit code, generated/distinct/depth
+TLC was run on all 17 models and agrees with the brief's table (`LockHS` and `MCPaxos` with the `tlapm` modules on its library path). The
+states of each trace (rows 2, 4, 8, 10) equal v0.4.0's and the interpreter's, value by value.
 
 | Model | TLC | v0.4.0 `jit` | `jit` | `interp` | `auto` | `--compact` | `--spill` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -77,152 +96,220 @@ v0.4.0's and the interpreter's, value by value.
 | product | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 | 0, 376/305/23 |
 | Near512 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 | 0, 13/4/3 |
 
-### State sizes against v0.4.0
+## Other results
+### Neighbour specs against TLC, forced `jit`, on part A only
+Only `jit` was run on these. `auto`, `--compact` and `--spill` are still to run.
+
+| Directory in `scratch/specs` | Agree | The others |
+| --- | --- | --- |
+| `iv`, `iv3` large constants | 23 of 23, 39 of 42 | `Cons`, `TwoKeyEx` refused; `Viol` has TLC's exit, but TLC prints no counts for it |
+| `sq` sequences | 63 of 64 | `Rng1000`: node budget, v0.4.0 refuses too |
+| `sq/Dy*` lengths the state tells, 64 to 1,000 | 12 of 12 | v0.4.0 answered none |
+| `sw` | 8 of 8 | |
+| `sw/Iv*` intervals with run-time ends | 14 of 15 | `IvSt5000`, a **loss**, below |
+| `nr` neighbours of `Near512` | 20 of 22 | `Flip` (541 words), `Sets` (1,650 words), refused by v0.4.0 too |
+| `bs` sets over large ranges | 22 of 24 | `Big5000` (layout limit), `SetPairs` |
+| `ini` | 7 of 8 | `Wide4kFn`, as v0.4.0 |
+| `tb` slot tables | 18 of 18 | |
+
+Earlier, for functions over `{p, q}` with 64, 65, 129 and 1,000 keys, 22 shapes at 65 and 1,000 agreed with TLC in all five modes, except those listed under losses.
+
+### State sizes
 `gen` on 937 corpus and regression models. v0.4.0 and this branch both lay out 712 of them, in 1559 and 1209 words in all. Against
 `7e32ce302` none is wider. 31 are wider than in v0.4.0, **all far below 512 words**:
 `MemberOrder` 5 to 37, `MemberSuffix` 5 to 37, `MemberSuffixView` 5 to 37, `SparseNested` 4 to 34, `SparseStoreWide` 2 to 24, `QuantPacked` 4 to 26, `SeqSubset` 1 to 20, `SlidingPuzzles` 1 to 19, `SlidingPuzzles_anim` 1 to 19, `CopySelect` 1 to 12, `SetUnrelated` 2 to 10, `RuntimeFcn` 2 to 9, `SparseMem` 6 to 12, `TraceValues` 2 to 8, `InternActionEarlyInv` 2 to 6, `SparseGuardedCup` 1 to 4, `SeqOfConstSet` 1 to 3, `SparseComp` 2 to 4, `MCCheckpointCoordination` 5 to 6, `MCEWD687a` 1 to 2, `APLamportMutex` 10 to 11, `IdentityInst` 1 to 2, `InternActionError` 1 to 2, `MixedKindLeaf` 1 to 2, `NestedHandles` 1 to 2, `SparseInts` 6 to 7, `SparseUnion` 4 to 5, `SymQueueGrow` 1 to 2, `VariantMsgs` 2 to 3, `PrunedTruncatedWide` 2 to 3, `SeqLimit` 16 to 17.
 Since then a small set of many possible members is a set of bits again (`MemberOrder`, `MemberSuffix`, `MemberSuffixView` 37 to 5
 words, and smaller `TraceValues`, `SetUnrelated`, `CopySelect`, `QuantPacked`). The table is of `322a4bd9` and will be made again.
 
-### Neighbours of `Near512`
-22 specs, compared with TLC on forced `jit`: slots at both ends, keys from 0, pairs as keys, counting down, every value replaced by
-another slot's, `CONSTRAINT`, `SYMMETRY`, `VIEW`, a failing step, a violated invariant, a wide part beside Booleans, and the function in
-a tuple, a record and another function. On `d22ac054` 20 agree, `SymKeys` and `ViewAll` among them. `Flip` (541 words) and `Sets`
-(1,650 words) are refused, as in v0.4.0. 18 more specs of values with many slots agree on `jit`; `--compact` refuses the one
-with a `VIEW`, as v0.4.0 does.
+### Compile time and memory
+Release build of `4d914623` against v0.4.0 on the 689 corpus models both compile, while other builds ran: 67.8 s in all (v0.4.0 179.1 s), summed peak
+memory 29,909 MB (v0.4.0 27,081 MB). Slower than v0.4.0, in seconds: `PConProof` 1.11 to 4.26, `MCYoYoNoPruning` 1.48 to 3.39, `MCFlashWithMutexLive`
+0.97 to 2.74, `RecTreeSplit` 0.04 to 1.03, `MCVoting` 0.45 to 1.34, `SnapshotFold` 0.41 to 1.26, `VoteProof` 0.68 to 1.43, `MC` 1.09 to 1.75,
+`APFlashWithMutex` 0.30 to 0.90, `2PCwithBTM` 0.07 to 0.56. **The comparison with the base `7e32ce302` has not been made**, so whether this branch
+caused any of it, and whether memory grew on this branch, is unknown. The brief forbids growth.
 
-### Compile time
-Values of many slots, debug build: the function in another function 41 s to 2.0 s, in a tuple or a record from no answer in 60 s
-to about 1 s. Still slow: a `VIEW` over such a function spends 32.8 s in the LIR interpreter, which computes the initial views. **Open.**
+### Corpus models where this branch differs from v0.4.0 and TLC agrees with this branch
+`LoopCounts` 341/10/2, `InvBoundCon` 2/1/1, `InitInvariantError`, `InitPrunedInvError`, `RecGuardFork` 2/2/2, `SetClashWide`, `ConstPropError` 1/1/1,
+`LiveInitOrder`, `InitProp`, `LiveDiv`. v0.4.0 was wrong on these.
 
-The corpus, release build of `4d914623` against v0.4.0, while other builds ran: the 689 models both compile take 67.8 s in all
-(v0.4.0: 179.1 s). Summed peak memory is 29,909 MB (v0.4.0: 27,081 MB). Slower than v0.4.0, in seconds: `PConProof` 1.11 to
-4.26, `MCYoYoNoPruning` 1.48 to 3.39, `MCFlashWithMutexLive` 0.97 to 2.74, `RecTreeSplit` 0.04 to 1.03, `MCVoting` 0.45 to 1.34,
-`SnapshotFold` 0.41 to 1.26, `VoteProof` 0.68 to 1.43, `MC` 1.09 to 1.75, `APFlashWithMutex` 0.30 to 0.90, `2PCwithBTM` 0.07 to
-0.56. Whether any of it is this branch's needs the comparison with `7e32ce302`, which is being built.
+## Losses against v0.4.0 still open
+Of this task's class:
+- **`--simulate` and `--generate`** do not widen.
+- **`IvSt5000`**: a state set that grows past 64 members with no bound. v0.4.0 kept it as a handle into an interned arena. Idea, not tried: a last step
+  in `Widening` that has `repr_of` return `interned()` for such sets after `MAX_SET_CAP`.
+- **`IntOverflow`**: TLC exit 76, 129/129/129. This branch stops with an encoding overflow.
+- **`SubsetFilter`, `SubsetFilterEqual`**: "SUBSET of a set of 21 is too large". v0.4.0 built only the subsets of members that pass `\A e \in E : P(e)`.
+  The limit of 16 is in `specialize/builtin/arithmetic.rs`.
+- **Counting without listing** (`scratch/specs/lim`): `Cardinality` of `1..5000000`, of a product and a record set of 9,000,000, of `SUBSET (1..17)`, and `Len` of
+  a doubled sequence of 8,192. TLC and v0.4.0 answer 2/1/1; `jit` stops. The product and record set stop on `-maxSetSize`, which TLC does not apply there.
+- **`RecDataWalk`, `RecTreeSplit`, `RecRunaway`, `RecCacheGuard`, `DeepRecursion`**: recursion depth limits.
+- **`InternActionBadDom`**: TLC exit 75, 5/5/3. This branch stops with "a value left the encoding".
+- Before part A, a function over `<<0..64, 1..64>>` (4,160 keys) was refused. `Cart4160` in `iv3` agrees with TLC now.
 
-`specs/regress/SnapshotFold.tla` stops on forced `jit` ("comparison of mixed value kinds"), as it did before these changes. v0.4.0
-answers 1763/860/9. It belongs to the rule of mixed kinds.
+These were checked and fail at the base too: `IntOverflow`, the recursion specs, `SubsetFilter*`, `InternActionBadDom`.
 
-Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
-written as a product, a record set, a map, a filter, a union, a `LET` or a nested definition give TLC's counts on forced
-`jit`. A set of such functions (`InSet1000`) is refused by the node budget; v0.4.0 gave no answer in 50 s either.
-A literal of 1,000 rows took 24 s to compile, because the register allocator's time grows with the square of the values
-live at once. Storing each part as it is evaluated brings it to 2.1 s.
+Of other rules, left alone with the reason:
+- `((1..3) \ {id}) \cap @` and `x \cap S` for a set read from the state: "comparison of mixed value kinds". TLC and v0.4.0 answer 55/27/5 and 142/51/5.
+  Raised in `specialize/sets/members.rs` for `SetVal::Opaque`. `cloud/union-lazy-operands` rewrites that code.
+- `{f} \subseteq {g, <<2>>}`: "TLC's order cannot compare every pair". TLC and v0.4.0 answer 38/21/7. Same with 64 keys, so no size is involved. `SnapshotFold`
+  (1763/860/9) stops on mixed kinds too, as it did before these changes.
+- `x \cup {[s EXCEPT ![i] = v]}` (`FixInSet` 25/20, `QOne` 13/4) and `[g EXCEPT ![1] = g[2]]` with run-time domains (49/20/7): "unsupported construct".
+  From `specialize/value/update.rs`, "EXCEPT on a possibly unconverted lazy function". It is about function forms, not size.
+- `rustc` with a state of more than 512 words: v0.4.0's `rustc` answered one.
+- `tests/check.rs`: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` fail at the base too.
 
-**Losses against v0.4.0 that are open now**
-- A function over 4,160 keys (`<<0..64, 1..64>>`): "the contexts of a bound of 4160 is too large". v0.4.0 answers 43/38.
-  4,096 keys answer. The compiler lists at most `MAX_UNROLL` members.
-- An intersection whose operand is a set read out of the state, such as `((1..3) \ {id}) \cap @` in an update or `x \cap S`
-  for a bound `x`: "comparison of mixed value kinds depends on TLC's Java class order". TLC and v0.4.0 answer (55/27/5 and
-  142/51/5 on the reduced specs). The stop is raised in `specialize/sets/members.rs` for a set whose lazy form the syntax
-  does not tell (`SetVal::Opaque`, reached by `combine_sets`, `narrow_receiver`, `filter_by_set_val`), and `7e32ce302`
-  stops the same way. `cloud/union-lazy-operands` is rewriting that code, so it is left to that branch.
-- A state of more than 512 words on `rustc`: v0.4.0's `rustc` answered one, `7e32ce302` and this branch refuse it. The
-  `Width` spec that showed this needs 33 words now and answers 3/3/3 on `jit` and `rustc`, where v0.4.0's `jit` refused it
-  at `--int-bits 32`. `PastWidth` (537 words) takes its place in the tests of the limit.
-- `tests/check.rs`, both already so at `7e32ce302` and not caused here: `a_model_value_key_on_an_initial_tuple_is_tlcs_error`
-  (v0.4.0 exits 75, this branch stops) and `random_walks_check_several_temporal_properties` (the walks refuse it).
+None of these may be marked as an expected stop. Only the project owner approves a loss.
 
-What TLC counts against `-maxSetSize` (TLC runs at 11 to 18, and the bytecode of the set classes): the limit in force is
-`max(10, n)`. A union lists the receiver's entries, repeats included, and then each member of the other operand that is
-not listed yet. A mapped set lists one entry for each binding. A difference walks only its left operand, and an intersection
-one of the two, so neither adds entries. An operand that fails does so before the union lists anything.
-WarpSpec gives TLC's answer or error at each limit tried, or its own typed stop where a receiver is only bounded and the
-limit lies between its members and that bound. It never reported TLC's error where TLC answers.
+## Decisions and reasons
+- **The retry has one owner**, `src/dispatch/widen.rs` (`Widening::wider`, `candidates`). A compiled search is denied every effect, so a discarded search has
+  printed and written nothing. Startup runs once and is kept.
+- **The layout names its guesses** (`Guesses`, `schema/guess.rs`). An overflow names its variable and only that variable's guesses grow. Where nothing is named,
+  every guess grows at once, then each alone. A proven size is never retried.
+- **The wider model is compiled before the stopped search is dropped**, so a check that no wider layout holds ends in the same typed stop.
+- **`--checkpoint` and `--recover` keep the stop**, as in v0.4.0: saved states have the first layout.
+- **The default check widens on the JIT before it turns to the interpreter**, as v0.4.0's `tests/tier0.rs` asserts.
+- **An explicit `--int-bits` is where widening starts**, not a ceiling.
+- **Members of a temporary** follow from `MAX_SET_BITS` and the node budget. My limit of 256 was removed, as message 1 asked.
+- **The sorted list** is used only past 64 possible keys and only where it takes less room than a slot for each key. `RuntimeFcn` itself keeps slots.
+- **A stored map whose domain changes, with more than 64 possible keys**, stays an interned value as before. Both forms answer, so this causes no stop.
+- **Row 16 needed no room at all.** A bound walks the parts of the product. The `SetRoom` type proposed in a first draft was not written: sets really built past
+  4,096 entries there are refused by v0.4.0 too.
+- **Own widths for slots are taken only where they save a word**, so other states and their code stay as they are.
+- **`MAX_UNROLL` stays 4,096.** The number of members a constant may have is `MAX_LISTED`, which is the interpreter's `LIST_LIMIT`.
+- **Filters over large constants are decided at compile time and remembered.** A first version decided them at each use and `StaticMemo` hung.
+- **`MAX_WORDS` stays 512.** From the session that measures wider states this design needs only that `MAX_WORDS` in `crates/abi/src/lib.rs` stays the single limit
+  and that a layout past it stays `DeclineReason::LayoutLimit`. The retry reads that as "no wider layout".
+- **GPU forms of functions over more than 64 keys stay refused**, because nothing here can run them.
+- **Test fixtures:** `Wide512` and `Wide70` in `tests/check.rs` got more entries so that they still fill 512 and 70 words; their assertions are unchanged.
+  `a_wide_frontier_spills_within_a_byte_budget` runs `WideFan` on `jit` again beside the generated spec. `WideTrace`, `WideMax` and `Width` expect TLC's answers
+  again. `PastWidth` (537 words) took `Width`'s place in the tests of the limit.
 
-Universes of 255, 256, 257 and 1,001 new members give TLC's counts on forced `jit`. At 3,999 the node budget refuses
-the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,001 or 3,999.
+## What I learned that the code does not show
+- Run `pipeline_parity` before pushing any layout change. I once did not, and four specs stopped for an hour on the pushed branch.
+- TLC's set limit in force is `max(10, n)`. A union counts the receiver's entries with repeats, then each member of the other operand not listed yet. A mapped
+  set counts one entry for each binding. A difference or an intersection adds none. An operand that fails does so before the union lists anything.
+- TLC lists a product before it walks it, so the walk of row 16 still has to count members against the limit (`charge_walk`).
+- v0.4.0 refuses `--compact` with `VIEW` too, so that is no loss.
+- `Len` and `Append` cannot be redefined in a test spec that extends `Sequences`. Use other names.
+- v0.4.0's `gen` drops files into the current directory (`SmokeEWD998_SC*.csv`, `out.cbor`, `out.csv`, `rows.csv`). Remove them, never commit them.
+- Probes that make v0.4.0 list millions of values can exhaust 16 GB and make unrelated tests fail. Do not run them beside a suite.
+- A test that fails "once linking the rustc runner" may be a damaged runner cache. I moved one such cache away. A new machine does not have it.
+- Worker threads have 2 MiB stacks. Generated code for very large arrays or masks has not been checked against that.
+- `LockHS`'s bug, assignments lost when an action is passed as an argument, may affect other corpus models. I did not search for them.
 
-`RuntimeFcn` (rows 1, 2) stopped or ran out of time for three reasons: the 3,093 keys were listed again for each of
-8,039 temporaries, each possible key had its own piece of unrolled code, and a record key was compared with every key in
-code. A loop puts one key at a time now and a table finds the slot. A debug build takes about 15 s, nearly all of it
-compiling, and v0.4.0's release build 0.2 s. The release comparison is still to be done.
+### Mistakes of mine that were on the pushed branch, all fixed
+| Commits | What was wrong | Fixed in |
+| --- | --- | --- |
+| `72af32b9` to `3c9fdf36` | `SparseGuardedCup` stopped with "a state of 2201 words" | `3c9fdf36` |
+| `b4b0e88f` to `d01f671a` | `SparseComp`, `SparseGuardedCup`, `SparseInts`, `SparseUnion` stopped with 2,182 to 2,530 words | `d01f671a` |
+| `97f764e7` to `c9e7e23c` | a debug line (`eprintln!`) was printed | `c9e7e23c` |
+| `97f764e7` to `4c3192cb` | states were reordered where that saved no word | `4c3192cb` |
 
-Neighbours of a function over `{p, q}` with 64, 65, 129 and 1,000 possible keys (22 shapes: read, `EXCEPT`, `IF` with another
-domain, `@@`, `CHOOSE`, in a tuple, record, set and function, tuple, record and set keys, mixed values, `SYMMETRY`, `VIEW`,
-a failing body, a missing key, a violated invariant). Sizes 65 and 1,000 were compared with TLC on `jit`, `interp`,
-`auto`, `--compact` and `--spill`. All agree except:
-- `{f} \subseteq {g, <<2>>}`, a set with a function and a tuple in it: "TLC's order cannot compare every pair of its
-  members" on forced `jit`, `--compact` and `--spill`. TLC and v0.4.0's `jit` answer 38/21/7. It is the same with 64 keys and at
-  `1711d2a5`, so no size is involved. **A loss, open**, and it belongs to the rule of mixed kinds in a set.
-- `VIEW` of such a function is refused on forced `jit`. v0.4.0 refused it too. The default check answers.
+## Checks
+A check holds for the tree in its row only. Later commits touched the same code.
 
-`[g EXCEPT ![1] = g[2]]` on a function of functions whose domain is read at run time stops with "unsupported construct in
-compiled model", with 64 keys as with 1,000, and did so at `7e32ce302`. TLC and v0.4.0 answer 49/20/7. It is the same rule
-as `FixInSet` below, not a size.
+| Tree | Check | Result |
+| --- | --- | --- |
+| `47dba732` | `cargo fmt --all -- --check`; clippy of `warpspec-gen --all-targets` with `-D warnings` | clean |
+| `47dba732` | `warpspec-gen` `maps` | 20 passed |
+| `47dba732` | `warpspec-gen` `pipeline_e2e` | 16 passed, 2 failed; second run 12 passed, 6 failed (see above) |
+| `47dba732` | `pipeline_parity`, `pipeline_specialize`, `pipeline_sparse_core`, `large_values`, `wide_functions`, `inferred_layouts` | **stopped or not started** |
+| part A | `inferred_layouts` 2, `large_values` 8, `set_room` 6, `set_widths` 6, `slot_widths` 9, `wide_functions` 4 | passed |
+| part A | `warpspec-gen --lib` 87, `pipeline_analysis` 16, `pipeline_layout` 16, `pipeline_parity` 53, `pipeline_placement` 11, `pipeline_sparse_core` 12, `pipeline_values` 3 | passed |
+| part A | `pipeline_specialize` | 45 passed, 1 failed: the test whose expectations I then changed |
+| `d22ac054` | `set_widths`, `slot_widths`, clippy of `warpspec-gen` | 6 and 9 passed, clean |
+| `4d914623` | `warpspec-cranelift`, all suites | passed except `compile_fail`: this machine's `rustc` words one diagnostic differently |
+| `2b113a69` | all 21 `warpspec-gen` suites; `set_room`, `inferred_layouts`, `schema`, `bag_bounds_parity`, `v050_boundary_parity`, `trap_reasons` | passed; `io_replay` and `pipeline_init` need the main checkout, not a worktree |
+| first commit | workspace clippy | clean |
+| first commit | `warpspec` unit tests 198, `widen` 25, `schema` 26, `compiled_stop` 1, `dispatch_soundness` 11, `dfid` 41, `cold_selection` 5, `tier0` 42 | passed |
+| first commit | `tests/check.rs` | 225 passed, 2 failed, both at the base too |
+| a later mixed tree | `tests/check.rs` | also failed, not explained: `a_wide_frontier_spills_within_a_byte_budget`, `checkpoints_resume_under_every_cpu_backend`, `cpu_backends_agree_with_each_other_and_tlc`, `dump_dot_and_coverage_agree_across_cpu_backends`, `evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend`, `cpu_backends_agree_on_liveness`. `finite_domains::cpu_modes_keep_the_exit_code_and_the_exact_trace` failed once too. I suspect the damaged runner cache. **Not verified** |
+| - | A checkpoint of a `7e32ce302` build | refused as "of a different model"; one of the new build resumes |
 
-## Expectations put back
-- `tests/check.rs`: `a_wide_frontier_spills_within_a_byte_budget` runs `WideFan` on `jit` again, plain and spilled, beside the
-  generated spec that took its place. `WideFan` takes 256 words now (v0.4.0: 342), so the generated spec stays for the
-  3 KiB state the test is about.
-- The test that expected `WideTrace` and `WideMax` to stop expects TLC's answers on `jit`, `rustc`, `interp` and the default
-  check, `WideMax` also runs under `--compact` and `--compact --spill`, and `Width` answers on each backend.
+**Never run on this branch:** `soundness_audit` modules, xtask clippy, `cargo xtask check-arch`, `cargo xtask check-internal-ids`, Kani proofs, anything on a GPU.
 
-## Test fixtures changed
-- `Wide512` and `Wide70` in `tests/check.rs` were 511 and 69 words once a length that never varies took no room. They have a few
-  more entries so they still fill 512 and 70 words. The assertions are as they were.
+## Remaining steps, in order
+1. Build `47dba732`. Run `bash scratch/tools/mat.sh jit` (after fixing its paths), then `pipeline_parity`, `pipeline_specialize`, `pipeline_sparse_core` and
+   `large_values`. Repair the two `pipeline_e2e` tests and rerun the four others.
+2. Make sure a default check never spends long compiling a huge constant where the base declined at once (`scratch/specs/stk`, `Fs6`). Check stack use of large arrays.
+3. Run the neighbour directories on `auto`, `--compact` and `--spill`.
+4. Random walks. `Widening::wider` is the function to offer to the session that owns `src/dispatch/simulate.rs`. `crates/host/src/check_order/walk.rs`, near line 205, turns
+   an encoding stop without a reason into `End::Declined("walk exceeds the compiled encoding")`. It has to become a `Stop::Encoding` that names its cause. Prove it with a patch
+   that is not committed and put the patch in the report.
+5. The open losses of this class, in the order listed above.
+6. Compile time and peak memory on the corpus against a release build of `7e32ce302`, on a quiet machine (`perf.py`, `pcmp.py`). Fix growth in its owner.
+7. The LIR interpreter on large arrays: a `VIEW` over such a function takes 32.8 s in `lower::init_views::initial_views`.
+8. State sizes again against v0.4.0 and `7e32ce302`. Name every wider model. `1..20000` against v0.4.0's 4,487 words.
+9. Show each new test failing without its fix. Missing for `large_values`, the `SymKeys` case of `slot_widths`, the older tests of `set_widths`, the `Walk*` tests of `set_room`,
+   and the tests of `a06e6536`.
+10. Account for v0.4.0's `tests/widen.rs`. Of its tests, `a_dfid_overflow_before_a_violation_widens_and_one_after_does_not`, `no_trace_widens_as_a_traced_run_does`,
+    `both_flags_widen_from_their_narrowest_within_the_budget`, `cap_room_keeps_the_bounds_after_the_cap_it_widens` and the rest need a line each saying which test protects the
+    behavior now. `specs_the_jit_once_widened_keep_tlcs_answers` covers many of the old specs. Recheck `UnionGuardedBesideBitset`, `ListedSeqOps`, `ListedSubSeqError`,
+    `ListedSubSeqEdgeCases` and `ListedSubSeqAlwaysError`.
+11. Put back original expectations where v0.4.0 answered: the other callers of `declined_then_answered` in `tests/check.rs` (`ViewPressure`, `RegisterFan`, `LevelEndFan`, `SpillPrint`,
+    `RegisterRoom`, `PermsOfRuntime`, `ViewLive`, `FairScope`, `LiveAtomErrors`; the ones about prints and registers belong to another branch), `SymWalk` and `DyadicMsgs` in
+    `pipeline_parity.rs`, and `ladder_widens_from_the_default_width` of v0.4.0's `tests/metamorphic.rs`.
+12. Look for other corpus models hit by the `LockHS` bug.
+13. Documentation: `docs/architecture.md` has nothing yet on the list form, key tables, product walks, slot tables and loops over constants.
+14. Final checks on the final tree: the rows in five modes with traces; root suites `widen`, `inferred_layouts`, `set_room`, `slot_widths`, `set_widths`, `large_values`, `wide_functions`,
+    `schema`, `bag_bounds_parity`, `tier0`, `dfid`, `metamorphic`, `check`, `compiled_admission`, `sparse_limits`; all suites of `warpspec-gen`, host, lir, cranelift and ptx;
+    filtered `soundness_audit` modules `same_level`, `enabled_overflow`, `interval_set_rep`, `full_table`, `startup_effects`, `evaluation_order`, `multiplicity`, `lazy_union`,
+    `observed_sizes`, `continue_invariants`, `overrides`; workspace and xtask clippy, fmt, `check-arch`, `check-internal-ids`.
+15. `results/release-inventory.json` must not be edited. Say here what it needs once the results are final. I have not worked that out.
 
-## Decisions so far
-- The retry has one owner, `src/dispatch/widen.rs`. A compiled search is denied every effect, so a discarded search
-  has printed and written nothing. Startup runs once and is kept.
-- The layout says which sizes it guessed (`Guesses`). A store that overflows names its variable, and only that
-  variable's guesses grow. Where nothing is named (a value an invariant or an intermediate sequence computes), every
-  guess grows at once, then each alone.
-- The wider model is compiled before the stopped search is dropped, so a check no wider layout holds still ends in
-  the same typed stop.
-- `--checkpoint` and `--recover` keep the stop v0.4.0 had: saved states have the first layout.
-- The default check widens on the JIT before it turns to the interpreter, as v0.4.0 did
-  (`tests/tier0.rs` of v0.4.0 asserts it).
-- `LockHS` (row 12): an action handed to an operator as an argument, `NoStutter(l1(self))`, lost its assignments when
-  the layout was inferred, because only the argument's own text was searched for primes and not the definitions it
-  calls. Ten small specs (`tests/specs/inferred/Act*`) cover calls, `LET`, `LAMBDA`, `IF`, `Init` and `SYMMETRY`. All ten
-  stop on forced `jit` without the fix and give TLC's counts with it.
-- A set that never has a member has no form for one, so converting a set of tuples to it declined the model
-  (`tests/specs/SparseTupleTransientUnion.tla`, 2/1/1 in TLC and v0.4.0, a stop at `7e32ce302`). Only an empty set converts
-  now and any other is a checked stop.
-- Rows 11 and 13: see section 2 of the design. Eleven small specs (`PickSubset*`, `New*`). Ten stop without the fix;
-  `PickSubsetView` was answered before too and is kept as a neighbour.
+## Tools
+Everything lived on a machine that goes away. To set up again: build TLC from tlaplus `faafd1753` with Java 21, fetch the v0.4.0 release, and build `7e32ce302` in a worktree.
+`jit-representation.tsv`, which the brief names, is not on `cloud/data`.
 
-- A variable whose values all have one length has the shape of a tuple for the compiler too. Without that, an EXCEPT
-  on a 1,024-entry sequence tested for a key that is always there and decoded the whole value.
-- A *stored* map whose domain changes and has more than 64 possible keys stays an interned value, as it is today. That limit
-  chooses between two forms that both answer on the CPU; it causes no stop.
-- A function in a register is a sorted list only where that takes less room than a slot for each key, and only past 64
-  keys. `RuntimeFcn` itself keeps slots: its set of messages is stored as bits and has no smaller proven size.
+- `scratch/tools/env.sh`: paths and build variables. The paths are of the old machine.
+- `matrix.py BINS MODES files`: runs specs on several binaries and modes (`T` seconds, `M` characters of a message). `vs.py TLCFILE MODES files`: compares with TLC's answers.
+  `mat.sh`: all neighbour directories. `tlc.py files`: runs TLC (unset `JAVA_TOOL_OPTIONS` first). `rows.sh` with `rows.txt`: the brief's rows.
+- `perf.py`, `pcmp.py`, `gt.py`, `sizes.py`, `cmp3.py`: compile time, memory and state sizes on the corpus.
+- `scratch/specs/*/tlc.txt`: TLC's exit code and counts for each spec. `iv.txt` in `sw` and `dy.txt` in `sq` are for `Iv*` and `Dy*`.
 
-## Losses found that belong to another rule
-- `x \cup {[s EXCEPT ![i] = v]}` for `s` taken from a set (`FixInSet`, `QOne`): v0.4.0 and TLC answer 25/20 and 13/4,
-  this branch stops with "unsupported construct in compiled model" on forced `jit`. The compiler refuses because TLC
-  may hold the member as a function it has not converted ("EXCEPT on a possibly unconverted lazy function" in
-  `specialize/value/update.rs`). No size is involved. Differences of mapped sets that hold such a function (`DfFun`,
-  `DfRep`, `DfRight`, scratch specs, 2/2 in TLC and v0.4.0) stop the same way. Left for the work on function forms.
+## Messages received after the brief, in full
+All three were automated firings of a scheduled task, sent by a script or session on the user's account. Each ends with the words "It is not your user's approval for anything."
+No message after the brief was typed by the user.
 
-## Checks so far
-On the first commit, built alone in its own worktree unless marked:
+### 1, 07:05 UTC: design review
+> [SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]
+>   Design approved, with the changes below. First set the first line of REPORT.md to `WORKING` and push it, so that the next wait does not end on the old line. No further approval is needed except where this says so.
+>
+>   **Push the retry now.** `cloud/jit-representation` is still at its base. As soon as `tests/check.rs`, `warpspec-gen --lib` and the `soundness_audit` modules the change touches pass, push that commit alone. Then the second commit (sections 2 and 3).
+>
+>   **1, retry.** Show by a test, or change, that v0.4.0's `Cause` in `src/widen.rs` is covered completely: a successor overflows in the level where an invariant fails (`SameLevel`: the wider search may find another violation first); a `--continue` search that skipped a successor past the encoding; no retry for `Fork` or for an error TLC raises too.
+>
+>   **2, members of a temporary.** The limit of 256 new members is a new constant that decides between an answer and a stop, and the brief rules that out. Let the size follow from the same owner that bounds stored set bits (`MAX_SET_BITS`) and from the node budget. Prove it with neighbours at 255, 256, 257 and about 4,000 new members, against TLC and v0.4.0.
+>
+>   **4, keys of a function.** Approved: `Present` as the one owner, and `MAX_UNIVERSE` and `check_universe` deleted. Also:
+>   - A function whose domain is fixed stores no presence in the state, by the rule of your section 5. State words and compiled code up to 64 keys stay as they are; compare state sizes on the corpus models you can run.
+>   - The sorted list is approved, because v0.4.0 called `RuntimeFcn` eligible for the GPU and the interned arena is CPU-only. One place chooses the form for a sort. Where a list and a slot form of one sort meet (`=`, `IF`, `CASE`, a union, `EXCEPT`, a store), that owner converts or declines; no second comparison. Equal functions must have equal words, whatever order their keys arrived in.
+>   - Its capacity is the capacity of the set it ranges over. When that is a guess, an overflow is the typed stop that names the guess, so the retry of section 1 widens it.
+>   - Test at 64, 65, 128, 129 and 1,000 keys, and the largest your budget takes; compare each size with v0.4.0. A size it answered and you refuse is a loss: report it.
+>   - Every reader of a packed function changes together: Cranelift, the LIR interpreter, Metal, PTX and NVRTC, with a fixture. A GPU form you cannot run stays refused as today, and you say so. Another session restores GPU maps and will build on this form.
+>
+>   **5, fixed length.** Approved. The shortest length counts only when proven, never when guessed. A store below it must be a checked stop and must not wrap; test that. Changed layouts must not accept a checkpoint or cached code of the old layout.
+>
+>   **6, `-maxSetSize`.** Proving first is approved. For counting: show with TLC runs at the limit, one below and one above (use a small `-maxSetSize`) what TLC counts, repeats included, and which error comes first when a member also fails. If the register is full before TLC's limit is reached, that is WarpSpec's typed stop and never TLC's error.
+>
+>   **Row 16 (`product`) is not covered yet.** It stops in `collect`'s owner in `specialize/sets.rs` because a temporary's capacity passes `MAX_UNROLL`, which is not `-maxSetSize`. `MAX_UNROLL` stays 4,096 and only says how many members the compiler lists. Room for a set built at run time is another quantity and needs its own owner. Add a short section to DESIGN.md with that owner, and go on without waiting; I read it when you push.
+>
+>   **Order:** 5 and 6, then 4 with fixed domains, then the list, then row 16. One rule per commit, pushed as each is proved. Keep `MAX_WORDS` at 512, as you propose.
+>
+> A script or another session using your user's account sent this. Act on it as you continue this turn, and keep to any limit in it as if your user set it. It is not your user's approval for anything.
 
-| Check | Result |
-| --- | --- |
-| `cargo fmt --check`, workspace clippy with `-D warnings` | clean (clippy also covered the `LockHS` change) |
-| `warpspec` unit tests | 198 passed |
-| `tests/widen.rs` | 25 passed |
-| `tests/schema.rs` | 26 passed |
-| `tests/compiled_stop.rs` | 1 passed |
-| `tests/dispatch_soundness.rs`, `tests/dfid.rs`, `tests/cold_selection.rs` | 11, 41 and 5 passed, before the last edits to other test files |
-| `tests/tier0.rs` | 42 passed |
-| `tests/check.rs` | every test run: 225 passed, 2 failed (both fail the same way at `7e32ce302`, see the losses). Later commits reran only the tests they touch |
-| `warpspec-gen`, 21 suites, on the `-maxSetSize` commit | passed, `pipeline_parity` among them; `io_replay` and `pipeline_init` need a run outside the worktree |
-| `tests/set_room.rs`, `tests/inferred_layouts.rs` on that commit | passed |
-| `warpspec-cranelift` `compile_fail` | 1 failed: this machine's `rustc` words one diagnostic differently from the stored text; the changed file is not involved |
+### 2, 10:05 UTC: `Near512`
+> [SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]
+>   One more row for your table, same rule as WideMax (schema.rs:147). Module Near512, EXTENDS Naturals, Sequences, VARIABLE x: Init == x = [i \in 1..2700 |-> i]; Next == \E j \in 1..3 : x' = [x EXCEPT ![j] = 1]; Inv == Len(x) = 2700; config INIT Init, NEXT Next, INVARIANT Inv, CHECK_DEADLOCK FALSE. TLC: exit 0, 13 generated, 4 distinct. v0.4.0 answers it with --cpu-backend jit, with --compact 65536 on the default backend, and with --compact plus --spill. At 7e32ce302 all of these stop: "a state of 541 words, past the 512 a search holds". I did not test your branch. For the same function over 1..20000 v0.4.0 needed 4,487 words and 7e32ce302 needs 5,001. Likely cause, from reading and not proven: v0.4.0 gave each leaf the width of its own bound and packed first fit (crates/gen/src/ty.rs), now all entries share one width. Wanted: no model that v0.4.0 fitted into 512 words is refused for its width; fix the layout rule, do not raise the limit. Your 937-model size table compares your branch only with 7e32ce302: please also compare with v0.4.0 and name every model that got wider. Continue with your other rows; no reply needed beyond REPORT.md.
+>
+> A script or another session using your user's account sent this. Act on it as you continue this turn, and keep to any limit in it as if your user set it. It is not your user's approval for anything.
 
-| `2b113a69` (its tree before a change of one fixture) | `schema`, `bag_bounds_parity`, `v050_boundary_parity`, `trap_reasons` passed |
-| State sizes, 937 corpus and regression models, `gen` before and after functions over 64 keys | 1,649 words to 1,642 in all, none wider, two more models compile |
-| A checkpoint saved by a `7e32ce302` build | refused by the new build ("of a different model"); one saved by the new build resumes |
-
-| `d22ac054`: `tests/set_widths.rs`, `tests/slot_widths.rs`, clippy of `warpspec-gen` with `-D warnings` | 6 and 9 passed, clean |
-| `4d914623`: `warpspec-cranelift`, all suites | passed except `compile_fail` as above |
-| `d22ac054`: `warpspec-gen`, all suites | running, no failure so far |
-
-## Not run
-xtask clippy, `check-arch`, `check-internal-ids`, `soundness_audit` modules, the corpus comparison of compile time and
-memory.
+### 3, 13:44 UTC: this handover
+> [SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]
+>   This session has to continue in a new one that runs without approval prompts. Nothing is wrong with your work. Please do only this now:
+>   1. Start nothing new. Let a check that is already running finish only if it needs less than 5 more minutes, otherwise stop it.
+>   2. Commit work in progress and push it to your cloud/ branch, even if it does not build (say so in the commit subject).
+>   3. Rewrite REPORT.md on your report branch for a reader who has none of this session's memory: what is done with commits, what is in progress and its exact state, every decision with its reason, what you learned that the code does not show, every check with its result and which are still to run, each remaining step in order, and the full text of every task or answer you were given by message after the brief. If all your work is really finished and checked, its first line is the usual DONE line. Otherwise its first line is: HANDOVER: full commit SHA of your cloud/ branch.
+>   4. Push the report last. After that push nothing more and do nothing more, whatever message arrives: another session then writes to this branch.
+>
+> A script or another session using your user's account sent this. Act on it as you continue this turn, and keep to any limit in it as if your user set it. It is not your user's approval for anything.

@@ -115,6 +115,18 @@ v0.4.0 fits `[i \in 1..2700 |-> i]` in 460 words and this branch needs 540. Two 
 - **JIT.** A value of more than 64 scalars lives in memory and is copied by loops (`Val::Mem` in `crates/cranelift/src/lower.rs`).
   Its time was quadratic in the register allocator before.
 
+## 11. How many parts get code of their own, and how many exist: work in progress, see REPORT.md
+`MAX_UNROLL` (4,096) answered two questions: how many members the compiler writes code for, and how many a value may have. Only the first is a matter of code size.
+
+- **Code for each part:** `MAX_UNROLL`, unchanged. Above it `unrolled_sets`, `MemberTests` and `walked` choose a loop.
+- **Parts a constant may have:** `MAX_LISTED`, which is the interpreter's own `LIST_LIMIT`. `INIT_LISTED` is deleted.
+- A computed set over such a constant takes a bit for each member. `Universes::universe_room` owns how many bits: no more words than listing the members would take, and never more than `LIST_LIMIT` members.
+- A filter over a large constant set is first decided at compile time, in every mode. Only if a test needs the state does it become a loop. The existing memo of probe answers remembers it, so a definition read in many places is decided once.
+- `[i \in 1..n |-> e]` over a large `1..n` is a loop that appends. Its length is recorded as `n`, so `DOMAIN`, `Append` and `\o` after it have the right room.
+- A length both operands prove is the room of `Append` and `\o`. Only a loop's accumulator, which may grow each turn, keeps the old cap.
+- A loop that appends to a sequence or puts a key into a function does so in place (`Block::growth_of`). It copied the whole value each turn.
+- An interval with two proven ends is as large as they say. The guess of 256 is left for an end nothing bounds.
+
 ## States of more than 512 words
 Nothing here needs them: rows 9 and 10 need exactly 512 once the length is gone. The session that measures wider states
 only has to keep `MAX_WORDS` in `crates/abi/src/lib.rs` the single limit. A layout past it must stay

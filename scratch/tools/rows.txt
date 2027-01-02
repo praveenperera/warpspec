@@ -1,0 +1,16 @@
+specs/regress/RuntimeFcn.tla
+specs/regress/RuntimeFcn.tla|specs/regress/RuntimeFcnTrace.cfg
+tests/specs/WideTrace.tla|tests/specs/WideTraceOk.cfg|--int-bits 32
+tests/specs/WideTrace.tla||--int-bits 32
+tests/specs/WideFan.tla
+tests/specs/Width.tla
+tests/specs/SparseOverflow.tla
+tests/specs/tier0/Runaway.tla
+tests/specs/WideMax.tla|tests/specs/WideMaxOk.cfg|--int-bits 32
+tests/specs/WideMax.tla||--int-bits 32
+specs/regress/SparseBitsetUnion.tla
+corpus/examples/specifications/locks_auxiliary_vars/LockHS.tla
+specs/regress/ChooseOrderVar.tla
+corpus/examples/specifications/Paxos/MCPaxos.tla
+corpus/examples/specifications/chang_roberts/MCChangRoberts.tla
+corpus/examples/specifications/glowingRaccoon/product.tla
