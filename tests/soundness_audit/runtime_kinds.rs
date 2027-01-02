@@ -596,3 +596,66 @@ Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE {p + 1 : p \in g}"#,
         want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// A function may take a tuple apart in one bound and not in another, in any order
+    a_tuple_bound_beside_another, agrees;
+    pair_first_member => Case {
+        body: r#"VARIABLE d
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}}
+Next == UNCHANGED d
+Inv == /\ DOMAIN [z \in {0}, <<x, y>> \in d |-> x + y + z] = {<<0, e>> : e \in d}
+       /\ [z \in {0}, <<x, y>> \in d |-> x + y + z][<<0, <<1, 2>>>>] = 3"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 4, 1)),
+    },
+    stored => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    longer_tuple => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2, 3>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    two_tuples => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, <<p, q>> \in {<<8, 9>>}, z \in {5} |-> <<a, z, q>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    in_a_record => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [f |-> [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>]][IF x = 0 THEN "f" ELSE "f"][<<<<3, 4>>, 5>>]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"d":"{<<1, 2>>}","x":"0"}"#]),
+    },
+    empty => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {1} |-> a]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    updated => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [[<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>] EXCEPT ![<<<<3, 4>>, 6>>] = <<0, 0>>]"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    missing_key => Case {
+        body: r#"VARIABLES d, x
+Init == d \in {{<<1, 2>>}, {<<1, 2>>, <<3, 4>>}} /\ x = 0
+Next == UNCHANGED d /\ x' = [<<a, b>> \in d, z \in {5, 6} |-> <<a, z>>][<<<<3, 4>>, 6>>]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"d":"{<<1, 2>>}","x":"0"}"#]),
+    },
+}

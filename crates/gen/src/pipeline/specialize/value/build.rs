@@ -230,9 +230,6 @@ impl<'a> Spec<'a> {
         (e, demand): (&'a Expr, Demand),
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
-            return unsupported("a function constructor mixing a tuple bound with others");
-        }
         let constructor = self.construction(
             self.facts.recursion.recursive_function(e.id()),
             binds,
@@ -282,17 +279,9 @@ impl<'a> Spec<'a> {
         }
         let sets = self.constructor_sets(binds, env, st, demand == Demand::Listed, id)?;
         // The canonical empty graph is a sequence. A multi-argument lambda
-        // never is, even after conversion, and EXCEPT still checks its arity.
-        if binds.len() > 1
-            && !builds
-            && binds.iter().zip(&sets).any(|(b, set)| match set {
-                CoreVal::Static(s) => matches!(s.node(), Node::Set(xs) if xs.is_empty()),
-                CoreVal::Dynamic(..) => {
-                    self.form(st, &b.set, env) != SetClass::Lazy(LazyForm::Subset)
-                }
-            })
-        {
-            return unsupported("a possibly empty multi-bound lazy function loses its arity");
+        // never is, even after conversion, and EXCEPT still checks its arity
+        if binds.len() > 1 && !builds {
+            self.nonempty_bounds(binds, &sets, env, st, id)?;
         }
         let Some(statics) = all_static(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
@@ -301,6 +290,30 @@ impl<'a> Spec<'a> {
             return self.varying_cons(binds, domain.clone(), body, env, st, (width, e.id()));
         };
         self.function_entries(binds, body, env, st, &statics, (width, raising))
+    }
+
+    /// Stops where one of `sets`, the domains of `binds`, has no member
+    fn nonempty_bounds(
+        &mut self,
+        binds: &'a [Bind],
+        sets: &[CoreVal],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        const WHY: &str = "a possibly empty multi-bound lazy function loses its arity";
+        for (b, set) in binds.iter().zip(sets) {
+            if self.form(st, &b.set, env) == SetClass::Lazy(LazyForm::Subset) {
+                continue;
+            }
+            let empty = self.is_empty_set(set, id)?;
+            if static_bool(&empty) == Some(true) {
+                return unsupported(WHY);
+            }
+            let some = self.not(empty);
+            self.trap_unless(some, TrapReason::Unsupported, WHY, id)?;
+        }
+        Ok(())
     }
 
     pub(super) fn function_entries(
