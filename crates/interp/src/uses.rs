@@ -364,7 +364,7 @@ impl<T: Summary> Walk<'_, T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExecutionPlan {
     /// Initial predicates, which a diagnostic expansion of Next does not repeat
-    initial: Uses,
+    pub initial: Uses,
     /// Next, the constraints, fingerprints, invariants and action properties
     pub successors: Uses,
     /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness

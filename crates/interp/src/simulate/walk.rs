@@ -57,19 +57,23 @@ pub(super) fn walk<'a>(
     // Init must finish all writes at level zero before the first invariant
     let mut raw_init: BudgetedVec<Option<Vec<Value>>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
+    // the check that failed may depend on all Init did, and on the checks of the states before it
+    let in_order =
+        witness.is_some_and(|w| matches!(w.end, Claimed::Init(_))) && !exec.initial.is_pure();
+    let mut ordinal = 0;
     m.enter_stage(Stage::Init);
     let init_res = {
-        let mut ordinal = 0;
         let mut emit = |vars: &[Option<Value>], _: &Act| {
             let state = Succ::complete(vars);
             m.budget().tick()?;
             if let Some(w) = witness {
                 let t = state.ok_or_else(mismatch)?;
-                if ordinal != w.ordinal {
-                    ordinal += 1;
+                let at = ordinal;
+                ordinal += 1;
+                if at > w.ordinal || (at < w.ordinal && !in_order) {
                     return Ok(true);
                 }
-                if !replay_matches(m.budget(), t.iter(), &w.initial)? {
+                if at == w.ordinal && !replay_matches(m.budget(), t.iter(), &w.initial)? {
                     return Err(mismatch());
                 }
             }
@@ -78,13 +82,16 @@ pub(super) fn walk<'a>(
                 Some(&m.limits.memory),
                 || "simulation initial states".into(),
             )?;
-            Ok(witness.is_none())
+            Ok(witness.is_none() || in_order)
         };
         let mut sink = Sink::Batch(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
-    if witness.is_some() && init_res.is_ok() && raw_init.is_empty() {
+    if let Some(w) = witness
+        && init_res.is_ok()
+        && ordinal <= w.ordinal
+    {
         return Err(invalid());
     }
 
@@ -112,8 +119,13 @@ pub(super) fn walk<'a>(
     }
 
     let mut init_states: BudgetedVec<Vec<Value>> = BudgetedVec::new();
-    let mut states_generated: u64 = raw_init.len() as u64;
+    let mut unchecked = raw_init.len() as u64;
+    let mut states_generated = match witness {
+        Some(_) => 1,
+        None => unchecked,
+    };
     for state in raw_init.drain(..) {
+        unchecked -= 1;
         let Some(st_vals) = state else {
             return Ok(WalkResult {
                 verdict: Verdict::InitError {
@@ -133,7 +145,12 @@ pub(super) fn walk<'a>(
         let failed = match walk_init(mode, &mut checks) {
             Ok(fate) => Ok(fate),
             Err((_, SimFail::Fault(f))) => return Err(stop_without_verdict(f)),
-            Err((_, fail)) => Err(fail),
+            Err((_, fail)) => {
+                if witness.is_some() && unchecked > 0 {
+                    return Err(invalid());
+                }
+                Err(fail)
+            }
         };
         let kept = match failed {
             Ok(Fate::Kept) => true,
