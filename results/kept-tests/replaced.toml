@@ -1673,3 +1673,418 @@ test = "warpspec/check::a_pruned_successor_past_its_cap_passes_or_names_what_ove
 change = "deleted"
 protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes", "warpspec/trap_reasons::each_value_that_outgrows_its_room_is_named"]
 reason = "The same models in the same modes. The wide one now passes with TLC's totals where it stopped, as its bound is proven. A sequence past an open bound still stops and is named"
+
+[[replaced]]
+test = "warpspec-gen/perf_cdot_mccrdt::declines_effects_and_non_generating_contexts"
+change = "deleted"
+protected_by = ["warpspec/parallel_cdot_count_parity::effects_checks_and_predicates_around_a_composition"]
+reason = "The same six specs, which had to stop, must give TLC's exit, counts, trace and prints"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::startup_print_is_not_repeated_on_decline"
+change = "deleted"
+protected_by = ["warpspec/pipeline_cli::startup_print_is_made_once_beside_a_read_of_the_level"]
+reason = "The same model. The compiled engines stopped on it and must now give the interpreter's answer with the one print, and the GPU still stops with it"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::a_check_that_panics_again_puts_every_worker_s_mute_back"
+change = "deleted"
+protected_by = ["warpspec-host/lib::rt::tests::a_check_made_again_prints_nothing_and_its_halt_stays"]
+reason = "A check made again that panics leaves the search printing, and one that halts leaves it halted. No worker mutes another any more"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::pretty_print_only_formats_complete_sequences"
+change = "deleted"
+protected_by = ["warpspec-tlc-value/lib::formats::pretty::tests::pretty_print_only_formats_complete_sequences"]
+reason = "The same checks of the one printer, which compiled searches use too"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::rebuilds_leave_other_workers_and_the_shared_halt_alone"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::rt::tests::two_runs_share_no_register_or_line",
+    "warpspec-host/lib::rt::tests::rebuilds_read_only_saved_inputs_and_their_own_writes",
+    "warpspec-host/lib::rt::tests::no_runtime_operation_reaches_the_world_or_another_run",
+]
+reason = "Workers share no register, line or halt, which the third requires of the source. The first runs two at once, and the second rebuilds without touching the search"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::runner_pipe_frames_one_complete_print"
+change = "deleted"
+protected_by = ["warpspec/check::runtime_builtins::prints_and_counts_match_tlc"]
+reason = "Runners write no print to a pipe. A search returns its prints, and RuntimePrint's tuple over 30 lines must come back whole and in order on every engine"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::runtime_io_only_uses_the_permit_boundary"
+change = "deleted"
+protected_by = ["warpspec-host/lib::rt::tests::no_runtime_operation_reaches_the_world_or_another_run"]
+reason = "The same search of the source for direct input and output, and for shared state, with no exception for a pipe"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::start_prints_reads_init_prints_without_doing_them"
+change = "deleted"
+protected_by = ["warpspec-host/lib::rt::tests::a_rehearsal_leaves_the_search_as_it_was"]
+reason = "Running Init ahead of the search reports what it does and prints, sets and keeps nothing"
+
+[[replaced]]
+test = "warpspec-host/lib::rt::tests::worker_hooks_keep_expansions_and_prints_separate"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::rt::tests::two_runs_share_no_register_or_line",
+    "warpspec-host/lib::rt::tests::a_shared_effect_happens_once_per_expansion",
+]
+reason = "Two threads at different levels keep their own level, registers and lines, and a numbered effect happens once in an expansion"
+
+[[replaced]]
+test = "warpspec-lir/lib::meta::tests::older_metadata_leaves_liveness_to_the_cpu"
+change = "deleted"
+protected_by = ["warpspec-lir/lib::meta::tests::every_field_is_required"]
+reason = "Metadata without its liveness, and the older `live` field, are refused instead of read as a model the GPU cannot check"
+
+[[replaced]]
+test = "warpspec-lir/lib::wire::tests::missing_check_policy_is_not_a_verdict"
+change = "deleted"
+protected_by = ["warpspec-lir/lib::wire::tests::every_metadata_field_is_required"]
+reason = "Removes each field in turn, the coverage of the checks among them, and requires a refusal"
+
+[[replaced]]
+test = "warpspec/soundness_audit::effect_order::each_successor_prints_in_order_or_compilation_stops_before_init"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::effect_order::each_successor_prints_in_order"]
+reason = "The same model. Every engine, with a checkpoint too, must give TLC's answer and lines, where the compiled ones stopped"
+
+[[replaced]]
+test = "warpspec/soundness_audit::first_stop::a_stop_only_tlc_can_place_is_refused"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::first_stop::an_initial_failure_stops_where_tlc_does"]
+reason = "The same three models. Every engine must give TLC's stop and counts of `_POSSIBLE`, where the compiled ones stopped"
+
+[[replaced]]
+test = "warpspec/soundness_audit::print_order::a_pruned_initial_state_with_invariant_effects_is_refused"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::print_order::an_invariant_prints_on_a_pruned_initial_state_in_order"]
+reason = "The same three models, with and without `--continue`. Every engine must give TLC's answer and lines"
+
+[[replaced]]
+test = "warpspec/soundness_audit::print_order::explicit_compact_and_spill_refuse_a_printing_model_on_one_worker"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::print_order::compact_and_spill_check_a_printing_state_s_successors_one_at_a_time"]
+reason = "The same two models, exact, `--compact` and `--spill`. Every engine must give TLC's answer and lines"
+
+[[replaced]]
+test = "warpspec/soundness_audit::print_order::read_only_tlcget_level_requires_the_interpreter"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::print_order::a_model_that_only_reads_the_level_reads_each_state_s_depth"]
+reason = "The same two models, exact, `--compact` and `--spill`. Every engine must give TLC's answer"
+
+[[replaced]]
+test = "warpspec/soundness_audit::runtime_effects::prints_and_reads_answer_as_tlc_or_stop"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::runtime_effects::prints_and_reads_answer_as_tlc"]
+reason = "The same three models, which the compiled engines may no longer stop on"
+
+[[replaced]]
+test = "warpspec/soundness_audit::table_growth_order::printing_model_keeps_tlc_order_and_refuses_compact"
+change = "deleted"
+protected_by = ["warpspec/soundness_audit::table_growth_order::printing_model_keeps_tlc_order_in_every_storage"]
+reason = "The same model. Every engine must give TLC's lines, with `--continue` and `--compact` too"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::core_ir::verify::tests::a_factored_guard_needs_one_repeated_successor"
+change = { weakened = "4fdbcd9d54efc835329db10c77ae956b1b85de92ece7f1dace9067d9d568166d" }
+protected_by = ["warpspec-gen/lib::pipeline::core_ir::verify::tests::a_factored_guard_needs_one_repeated_successor"]
+reason = "The program it builds names a new field, Init run by the search, which this model has none of. Every check stays"
+
+[[replaced]]
+test = "warpspec-gen/lib::pipeline::core_ir::verify::tests::a_witness_cannot_consume_a_factored_guard"
+change = { weakened = "372d20062de378d0db998bcec4cd18614459dfaa3d0e1686927b5ab3ba1e8221" }
+protected_by = ["warpspec-gen/lib::pipeline::core_ir::verify::tests::a_witness_cannot_consume_a_factored_guard"]
+reason = "The program it builds names a new field, Init run by the search, which this model has none of. Every check stays"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_sparse_core::program"
+change = { weakened = "7b823dc47cb4a2effc20980f6838d096cdf47724c998c1e469e11628165582f5" }
+protected_by = [
+    "warpspec-gen/pipeline_sparse_core::listed_operands_keep_repetitions_until_the_set_is_built",
+    "warpspec-gen/pipeline_sparse_core::comprehension_binders_are_local_and_predicates_are_boolean",
+]
+reason = "The program it builds names a new field, Init run by the search, which these models have none of"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_specialize::core_that_breaks_an_invariant_of_its_form_fails_verification"
+change = { weakened = "309ac5d2b6d9b959f25ae31a9d1f447515dce2340f19372bd6ac33f2e5a74e5a" }
+protected_by = ["warpspec-gen/pipeline_specialize::core_that_breaks_an_invariant_of_its_form_fails_verification"]
+reason = "The program it builds names a new field, and an effect's place has one. Every broken form must still be refused"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_specialize::effects_the_runtime_cannot_do_as_tlc_decline"
+change = { weakened = "1f40e11c28b17f6f01662810c93e23f18d73fde159bc2de519c724f157c9eedb" }
+protected_by = [
+    "warpspec-gen/pipeline_specialize::prints_and_registers_in_init_and_next_do_as_tlc",
+    "warpspec-gen/pipeline_specialize::a_read_of_an_unset_register_stops_the_search",
+]
+reason = "The three cases that are gone compile: the first runs the loop and the read in Init, and the second the unset register, against the reference"
+
+[[replaced]]
+test = "warpspec/check::Decline::refusal"
+change = { weakened = "55b2c38fe60d95a4ab189f84512b09d2aa8844582100a95cb6026b6878ca594e" }
+protected_by = ["warpspec/check::runtime_builtins::registers_cross_init_and_its_checks_in_tlcs_order"]
+reason = "No model in the table stops on a TLCSet in an invariant any more. RuntimeInitKeptInvSet, which did, must give TLC's answer"
+
+[[replaced]]
+test = "warpspec/check::runtime_builtins::an_init_only_tlcset_still_marks_a_register_writer"
+change = { weakened = "f21d92c6acf8b0387c686dcdd69df34efd94edb4f7d656b9abe79f3be783906b" }
+protected_by = ["warpspec/check::runtime_builtins::an_init_only_tlcset_still_marks_a_register_writer"]
+reason = "`--dfid` still stops with the same message and `--recover` still stops. `--compact` must answer"
+
+[[replaced]]
+test = "warpspec/display_matrix::interval_and_enumeration_matrix"
+change = { weakened = "2a3a0348f0fcd5e8d4c30cb1d63d8acdbb13b57cb01bee0e38759ce156934963" }
+protected_by = ["warpspec/display_matrix::interval_and_enumeration_matrix"]
+reason = "The plain case with effects must be answered by the compiled engines. The other two stop as they did"
+
+[[replaced]]
+test = "warpspec/display_matrix::text_can_determine_the_verdict_and_endpoints"
+change = { weakened = "e1d1c2e97ac776a361b392f250a5a6be92aced613a412468dabeb34860302aba" }
+protected_by = ["warpspec/display_matrix::text_can_determine_the_verdict_and_endpoints"]
+reason = "`{1, 2}` must be answered by the compiled engines, which stopped on both. `1..2` still stops"
+
+[[replaced]]
+test = "warpspec/soundness_audit::after_run::a_possible_failure_on_an_initial_state_comes_first"
+change = { weakened = "53298954afec65bbf465662d095bb81623f7519b2d3b94b8d8baca25952ededb" }
+protected_by = ["warpspec/soundness_audit::after_run::a_possible_failure_on_an_initial_state_comes_first"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::after_run::a_random_fingerprint_is_refused"
+change = { weakened = "59588d990d5d2001e4d25d337897738462383b28fa95e9e86a177c92abf7789f" }
+protected_by = ["warpspec/soundness_audit::after_run::a_random_fingerprint_is_refused"]
+reason = "The refusal of the fingerprint is now the same on every engine"
+
+[[replaced]]
+test = "warpspec/soundness_audit::after_run::dfid_constraint_fault_exits_255_and_names_constraint"
+change = { weakened = "5ea6963cf045d4ce27259b8392380555d198192252edea8a98b4be05a6f33b50" }
+protected_by = ["warpspec/soundness_audit::after_run::dfid_constraint_fault_exits_255_and_names_constraint"]
+reason = "The compiled engines stopped on an incomplete action. They must now give TLC's exit 255, error and trace"
+
+[[replaced]]
+test = "warpspec/soundness_audit::after_run::every_search_reads_the_mode"
+change = { weakened = "de46911fde3e059d5ef4ff5ac24e33d08b1e4856c4d4bc27ab336017c013168e" }
+protected_by = ["warpspec/soundness_audit::after_run::every_search_reads_the_mode"]
+reason = 'The compiled engines stopped on `TLCGet("config")`. They must now read the mode as TLC does'
+
+[[replaced]]
+test = "warpspec/soundness_audit::assigned::a_composition_in_a_fairness_condition_takes_the_shortcut"
+change = { weakened = "9d40c5b624520926ae0b21d452e0937f3dc16e2b23b4c6fcaacc345877f252ed" }
+protected_by = ["warpspec/soundness_audit::assigned::a_composition_in_a_fairness_condition_takes_the_shortcut"]
+reason = "The compiled engines stopped on the composition. They must now give TLC's answer, `--compact` and `--spill` too"
+
+[[replaced]]
+test = "warpspec/soundness_audit::first_stop::same_action_fault_stops_before_printing_the_last_step"
+change = { weakened = "8eee03ba6599bab5a0310836883b1b422740a1b1063099a60305448a0d3155e0" }
+protected_by = ["warpspec/soundness_audit::first_stop::same_action_fault_stops_before_printing_the_last_step"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_check_order::an_initial_violation_stops_before_later_prints"
+change = { weakened = "58887cf5bc40d54eb356d4030dd3adefe038240bbbd926fdf6c6cd8c849f6fbc" }
+protected_by = ["warpspec/soundness_audit::init_check_order::an_initial_violation_stops_before_later_prints"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_effects::init_evaluation_error_repeats_only_the_printed_prefix"
+change = { weakened = "25e7280214ba2aea85e35c485bf0c3ed3aed28856491d9f12b2f3597368a80d5" }
+protected_by = ["warpspec/soundness_audit::init_effects::init_evaluation_error_repeats_only_the_printed_prefix"]
+reason = "The compiled engines stopped on every fault. They must now give TLC's error and lines on all but `A[1] = 1`, a model value, which they still refuse"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_order::fixed_table_in_plain_init_stops_before_later_prints_and_checks"
+change = { weakened = "ab119c2aeef88acd5190194be03744bb4cc8a2b4433341e2eff4e8d9c531ad09" }
+protected_by = ["warpspec/soundness_audit::init_order::fixed_table_in_plain_init_stops_before_later_prints_and_checks"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_order::simulation_runs_initial_invariant_effects"
+change = { weakened = "6aa94b4b56806582c856d78b47358a12615e881b89eb457c83547a78a0a26ffe" }
+protected_by = ["warpspec/soundness_audit::init_order::simulation_runs_initial_invariant_effects"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::interacting_failures::a_continued_search_stops_where_tlc_does"
+change = { weakened = "4bb86335cf9a67b13785e208791b371e35cf6ebefb2925adc1cff9539afceae7" }
+protected_by = ["warpspec/soundness_audit::interacting_failures::a_continued_search_stops_where_tlc_does"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::interacting_failures::a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition"
+change = { weakened = "f36df165c24240eab49925f9ba2aaf42c82d131061ecb28f68888f4493e96826" }
+protected_by = ["warpspec/soundness_audit::interacting_failures::a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition"]
+reason = "The compiled engines stopped on every case. They must now answer all but a VIEW under `--compact` and `--spill`, which they still refuse"
+
+[[replaced]]
+test = "warpspec/soundness_audit::interacting_failures::a_deadlock_replays_possible_witnesses_before_finalizers"
+change = { weakened = "c0ffd18c45ca512c943675976caaf52d6e10072427a4756a8193934a3b383a78" }
+protected_by = ["warpspec/soundness_audit::interacting_failures::a_deadlock_replays_possible_witnesses_before_finalizers"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::interacting_failures::a_full_table_keeps_the_startup_prints"
+change = { weakened = "c2d689bb1b39443b452e86bb6adfb54c67880a11908bb58145beee3a4db41aab" }
+protected_by = ["warpspec/soundness_audit::interacting_failures::a_full_table_keeps_the_startup_prints"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::interacting_failures::a_substituted_definition_writes_its_register_at_each_use"
+change = { weakened = "f3551dbc84f9b28c19b26bad9e441dbab0beb80f47cc3b177207e03eebf40111" }
+protected_by = ["warpspec/soundness_audit::interacting_failures::a_substituted_definition_writes_its_register_at_each_use"]
+reason = "The compiled engines stopped on both keys. They must now answer the integer one, and still refuse the named one"
+
+[[replaced]]
+test = "warpspec/soundness_audit::intern_order::a_replaced_definition_computes_its_replacement_at_each_use"
+change = { weakened = "9e310f353942bcb9c55ef36b1f710d5e263f3a98951e39688661ad4dbd124f69" }
+protected_by = ["warpspec/soundness_audit::intern_order::a_replaced_definition_computes_its_replacement_at_each_use"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::interval_set_rep::continued_effects_require_order_after_spill"
+change = { weakened = "652c923dc75fca16fcd7de2cc77342f856ffd0bb54f2b94d48324aede7b3f239" }
+protected_by = ["warpspec/soundness_audit::interval_set_rep::continued_effects_require_order_after_spill"]
+reason = 'The compiled engines answered one of the four cases and must now answer two. They still stop where a step reaches `TLCSet("exit", TRUE)`'
+
+[[replaced]]
+test = "warpspec/soundness_audit::interval_set_rep::continued_runtime_effects_cut_off_later_results"
+change = { weakened = "ddc93bb15514c64076e475e211df42debb37eaddd6045f41f1a3a5ab2090357f" }
+protected_by = ["warpspec/soundness_audit::interval_set_rep::continued_runtime_effects_cut_off_later_results"]
+reason = 'The compiled engines must now answer `NoQuit Late`. They still stop where a step reaches `TLCSet("exit", TRUE)`'
+
+[[replaced]]
+test = "warpspec/soundness_audit::jvm_properties::warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache"
+change = { weakened = "6509cc6af3c56fed306d3f8ae0cc9f5c898e3dc8424a4977d8fff500c8e06388" }
+protected_by = ["warpspec/soundness_audit::jvm_properties::warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::action_function_application_matches_tlc"
+change = { weakened = "fbddb81c8008de70086aaa205f11b06e11fa9603c2b5ed7f98b3e2f00fda6fb7" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::action_function_application_matches_tlc"]
+reason = "The compiled engines must now answer `InitArg`. They stop on the other cases as they did"
+
+[[replaced]]
+test = "warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"
+change = { weakened = "db2d273c01bed33cd1924150c6266ecb8acc30619e0845d1c96ed94bc90f484d" }
+protected_by = ["warpspec/soundness_audit::let_effects::tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression"]
+reason = "The compiled engines stopped on all but one of these models. They must now give TLC's answer on each, and a cold check must use them"
+
+[[replaced]]
+test = "warpspec/soundness_audit::liveness_atoms::java_callbacks_in_a_witness_read_unassigned_variables_as_undefined"
+change = { weakened = "32ffc9b492b809385cf98073296cf8717c2706500830f6a81d35f683d46a53e5" }
+protected_by = ["warpspec/soundness_audit::liveness_atoms::java_callbacks_in_a_witness_read_unassigned_variables_as_undefined"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::multiplicity::init_forks_copies_only_until_every_variable_is_assigned"
+change = { weakened = "3e1fd288b9400aa32b6421ead43803f8b38d0adc8e6799caa24afe85a18c7831" }
+protected_by = ["warpspec/soundness_audit::multiplicity::init_forks_copies_only_until_every_variable_is_assigned"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::multiplicity::init_generated_and_possible_agree_on_duplicate_initial_branches"
+change = { weakened = "848b5d0ce8d8976066bd2835875d92966827509aa86b3494c23e2f7f9d3ed990" }
+protected_by = ["warpspec/soundness_audit::multiplicity::init_generated_and_possible_agree_on_duplicate_initial_branches"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::print_order::a_violation_mid_growth_prints_nothing_after_it"
+change = { weakened = "c1c54143746e9dac204bc155920a14482b99387f9d85bef4a004d3a7e287a71d" }
+protected_by = ["warpspec/soundness_audit::print_order::a_violation_mid_growth_prints_nothing_after_it"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::print_order::prints_keep_tlc_order_while_the_table_grows"
+change = { weakened = "81d06e5b87a3d27adaebf48104a9032e8fe8f8204fa64c6155d62ec4367b9c7f" }
+protected_by = ["warpspec/soundness_audit::print_order::prints_keep_tlc_order_while_the_table_grows"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::a_constant_named_like_a_state_reading_operator_stays_constant"
+change = { weakened = "206591ff0ace2525910de7f4c417a121959089de1e9bf1fdcd1a86575c4f4811" }
+protected_by = ["warpspec/soundness_audit::startup::a_constant_named_like_a_state_reading_operator_stays_constant"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::check_init_modes"
+change = { weakened = "a3ed0d2352a2a6bc4aa46e1dca9aa67854d04f053a2d5572117f05057b91f7cc" }
+protected_by = ["warpspec/soundness_audit::startup::init_predicates_reuse_values_but_enabled_walks_the_body"]
+reason = "A case may now require the compiled engines' answer, and most do. A walk of them still stops"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::init_predicates_reuse_values_but_enabled_walks_the_body"
+change = { weakened = "352ddd84deaadc7be059ff43223185f4b1b376e99b1145139475146beb116047" }
+protected_by = ["warpspec/soundness_audit::startup::init_predicates_reuse_values_but_enabled_walks_the_body"]
+reason = "The compiled engines must now answer six of the eleven cases. They stop on the others, where 0.4.0 stopped or printed other lines than TLC"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::next_predicates_reuse_register_writes_and_level_reads"
+change = { weakened = "122d3db0e07fca0ff6d60cbaba5c47abb2677627e1f9f1514b299f99e31b10f6" }
+protected_by = ["warpspec/soundness_audit::startup::next_predicates_reuse_register_writes_and_level_reads"]
+reason = "The compiled engines must now answer both models in each search. A simulation of them still stops"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_checks::a_failing_constant_level_substitution_fails_only_where_it_is_used"
+change = { weakened = "2d8739fc0d81e726190a4e7e3d08fafb2e93ddccd94e20cb6ae79dd6f296976f" }
+protected_by = ["warpspec/soundness_audit::startup_checks::a_failing_constant_level_substitution_fails_only_where_it_is_used"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_checks::a_replaced_use_invokes_the_written_body_at_each_use"
+change = { weakened = "7bfe84f1baa4d41cb1a96b882dcae52ee644636993cbef0e7cac102ca7124c53" }
+protected_by = ["warpspec/soundness_audit::startup_checks::a_replaced_use_invokes_the_written_body_at_each_use"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_effects::nullable_retry_keeps_the_first_write"
+change = { weakened = "cbaed6ef2434e597f913d2e93626052913b01de72a9967e2ec064e8503784aa1" }
+protected_by = ["warpspec/soundness_audit::startup_effects::nullable_retry_keeps_the_first_write"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_scope::a_register_write_at_use_reaches_the_checker"
+change = { weakened = "08ea452cbbbf404c8a6a3217bea68cd0dc7a6d58a290456d1b40d2b46a6f3c4f" }
+protected_by = ["warpspec/soundness_audit::startup_scope::a_register_write_at_use_reaches_the_checker"]
+reason = "The compiled engines stopped on a write in an invariant. They must now give TLC's answer"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_scope::closed_node_memoization_preserves_assume_tlcset_and_print"
+change = { weakened = "188d4200d1f2a6a9393a4369f8d986117eafabda19d8bfc28b609a4b15057d61" }
+protected_by = ["warpspec/soundness_audit::startup_scope::closed_node_memoization_preserves_assume_tlcset_and_print"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup_scope::non_boolean_init_keeps_prints_in_check_reports"
+change = { weakened = "58973f00107751922ae98774c910783d07537a0075708666b32ba24316e0cd14" }
+protected_by = ["warpspec/soundness_audit::startup_scope::non_boolean_init_keeps_prints_in_check_reports"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::successor_order::an_interned_forall_with_effects_follows_tlcs_member_order"
+change = { weakened = "1821da8c9aab23a937a694f72f375c1ffaf7de54b9aa133d94abac36a387bc68" }
+protected_by = ["warpspec/soundness_audit::successor_order::an_interned_forall_with_effects_follows_tlcs_member_order"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::temporal_shape::safety_temporal_view_order_effects_and_label_edge_cases_match_tlc"
+change = { weakened = "4cce7a72f144a3e651b3e39e88dfb44668a1303151a3c6658bac2dac8e5afe9b" }
+protected_by = ["warpspec/soundness_audit::temporal_shape::safety_temporal_view_order_effects_and_label_edge_cases_match_tlc"]
+reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+
+[[replaced]]
+test = "warpspec/soundness_audit::tlcget_keys::an_invalid_key_raises_tlcs_error_at_every_site"
+change = { weakened = "0916e8e3966b98215eb77a5bcfb154de965b89e90e090f7fa194e20e4f75bbfd" }
+protected_by = ["warpspec/soundness_audit::tlcget_keys::an_invalid_key_raises_tlcs_error_at_every_site"]
+reason = "The compiled engines stopped on every key. They must now raise TLC's error at every site, in every storage and depth first, except for Init's read under `--dfid`"
+
+[[replaced]]
+test = "warpspec/soundness_audit::action_split::eager_argument_reads_state_before_selection"
+change = { weakened = "fb57081026b32f4183a2e84dc57d71d5cd2fb345202cf9cadfa020698a28b0fa" }
+protected_by = ["warpspec/soundness_audit::action_split::eager_argument_reads_state_before_selection"]
+reason = "The compiled engines stopped on a depth-first error. They must now give TLC's exit 255 and trace"

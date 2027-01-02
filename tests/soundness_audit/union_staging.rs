@@ -21,9 +21,6 @@ fn spec(next: &str, body: &str) -> String {
     )
 }
 
-/// Why the compiler declines a membership in a union with an operand TLC may hold lazily
-const LAZY_FORM: &str = "membership in a set whose lazy TLC form the syntax does not tell";
-
 const INV_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
 
 const NO_INV_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
