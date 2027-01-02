@@ -125,21 +125,7 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     assert_eq!(doc_out.status.code(), Some(0), "{doc_out:?}");
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
-<<<<<<< HEAD
     assert_eq!(doc["cpu"]["cranelift"]["ok"], true, "{doc}");
-    assert_eq!(doc["runtime"]["embedded"], true, "{doc}");
-    assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["available"], false, "{doc}");
-||||||| 3e86a7b80
-    assert_eq!(doc["jit"]["available"], true, "{doc}");
-    assert_eq!(doc["runtime"]["available"], true, "{doc}");
-    assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["available"], false, "{doc}");
-=======
-    assert_eq!(doc["jit"]["available"], true, "{doc}");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
     // 1. JIT basic safety violation + trace
     let basic = iso.write_spec(

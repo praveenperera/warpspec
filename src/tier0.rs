@@ -956,9 +956,10 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-        Stop::Unsupported(_) | Stop::Recovery { .. } | Stop::NoBehavior | Stop::UncountedPossible(_) => {
-            Tier0CompareOutcome::Unsupported
-        }
+        Stop::Unsupported(_)
+        | Stop::Recovery { .. }
+        | Stop::NoBehavior
+        | Stop::UncountedPossible(_) => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology

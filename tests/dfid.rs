@@ -814,15 +814,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
                 let storage = Storage {
                     table,
                     slots: matches!(table, Table::Compact(_)).then(|| width.try_into().unwrap()),
-<<<<<<< HEAD
-                    spill,
-||||||| 3e86a7b80
-                    frontier: Some(width.try_into().unwrap()),
-                    spill,
-=======
-                    frontier: Some(width.try_into().unwrap()),
                     memory,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                     ..Default::default()
                 };
                 let (claim, _, states) = run.search_with(&storage).unwrap().into_parts();

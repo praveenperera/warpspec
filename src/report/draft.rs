@@ -7,8 +7,8 @@ use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-    Answerer, EncodingCause, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay, answer::AnswerKind,
-    totals,
+    Answerer, EncodingCause, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay,
+    answer::AnswerKind, totals,
 };
 use crate::dispatch::{DeviceWork, Path};
 use serde_json::{Value, json};

@@ -110,9 +110,7 @@ impl Output {
                 DeviceWork::Built(what) => Some(what),
                 DeviceWork::Ran(_) => None,
             },
-            Path::Compiled | Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_) => {
-                None
-            }
+            Path::Compiled | Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_) => None,
         }
     }
 }

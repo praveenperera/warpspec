@@ -57,7 +57,6 @@ fn paused(p: &Paused) -> String {
 /// TLC's exit code for what it cannot read
 const UNREAD: u8 = 255;
 
-
 /// Each line the spec printed
 pub(super) fn lines<'a>(prints: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<String> {
     prints

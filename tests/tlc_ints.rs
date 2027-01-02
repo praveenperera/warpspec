@@ -394,7 +394,6 @@ fn warpspec_tlc_uses_tlcs_integers() {
     }
 }
 
-<<<<<<< HEAD
 /// `warpspec tlc` on `cfg` of Overflow, and what it prints
 fn tlc(cfg: &str, flags: &[&str]) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -474,27 +473,6 @@ fn tool_frames_the_overflow_as_tlc_does() {
     }
 }
 
-/// TLC's jar, when it is at hand
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
-||||||| 3e86a7b80
-/// TLC's jar, when it is at hand
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 #[test]
 fn the_errors_are_tlcs() {
     let Some(jar) = live_tlc::jar() else {

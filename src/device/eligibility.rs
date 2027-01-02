@@ -1,7 +1,7 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Fallback,
-    MayInterpret, Path, Plan, deadline_from_gpu, execute, interpret,
+    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Fallback, MayInterpret,
+    Path, Plan, deadline_from_gpu, execute, interpret,
     places::{Places, placed},
     tier0,
 };

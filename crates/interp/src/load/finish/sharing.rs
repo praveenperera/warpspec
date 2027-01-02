@@ -49,13 +49,13 @@ impl SharingPlan {
             |e| matches!(e.kind, ExprKind::Call(id, _) | ExprKind::OpRef(id) if kept[id.index()]),
         );
         let sharing = (built.iter().zip(read).zip(reads_kept))
-                .map(
-                    |((built, read), reads_kept)| match (built, read || reads_kept) {
-                        (true, true) => Sharing::SharedLazy,
-                        (true, false) | (false, _) => Sharing::Inline,
-                    },
-                )
-                .collect();
+            .map(
+                |((built, read), reads_kept)| match (built, read || reads_kept) {
+                    (true, true) => Sharing::SharedLazy,
+                    (true, false) | (false, _) => Sharing::Inline,
+                },
+            )
+            .collect();
         Self { sharing, uses }
     }
 

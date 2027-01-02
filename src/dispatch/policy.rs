@@ -342,9 +342,9 @@ pub(super) fn claim_decline(
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
         ClaimStop::Capacity { limit } => {
-            return Err(output.capacity_stop(*limit, storage, || {
-                Stop::TableFull(PrintLog::default())
-            }));
+            return Err(
+                output.capacity_stop(*limit, storage, || Stop::TableFull(PrintLog::default()))
+            );
         }
         ClaimStop::Refusal {
             reason,

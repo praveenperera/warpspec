@@ -251,14 +251,7 @@ fn run_inner<'a>(m: &Machine<'a>, prog: &'a Program, sim: &SimOptions) -> Result
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
         Begun::Searching(started) => {
             let mut files = Vec::new();
-            let found = search(
-                m,
-                *started,
-                sim,
-                WalkKind::Simulate,
-                &mut files,
-                None,
-            )?;
+            let found = search(m, *started, sim, WalkKind::Simulate, &mut files, None)?;
             for file in files {
                 m.authority
                     .output_file(&file.path)

@@ -173,18 +173,7 @@ fn assert_table_full(at: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
     assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
-<<<<<<< HEAD
-    // a compiled search and the interpreter word it apart
-    let message = v["error"]["message"].as_str().expect("a message");
-    assert!(
-        ["table full", "search capacity exhausted: table_full"].contains(&message),
-        "{at}: {v}"
-    );
-||||||| 3e86a7b80
-    assert_eq!(v["error"]["message"], message, "{at}: {v}");
-=======
     assert_eq!(v["error"]["message"], "table full", "{at}: {v}");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
         assert!(v[part].is_null(), "{at}: {part}: {v}");
     }
@@ -246,28 +235,11 @@ fn a_level_past_the_slots_ends_under_symmetry_view_and_runtime() {
     let (rt_spec, rt_conf) = write_spec(dir.path(), "RuntimeTblDl", RUNTIME_TBL_DL, DET_TBL_DL_CFG);
 
     for b in EVERY_BACKEND {
-<<<<<<< HEAD
         for (name, spec, conf, generated) in [
             ("SymTblDl", &sym_spec, &sym_conf, 85),
             ("ViewTblDl", &view_spec, &view_conf, 84),
-||||||| 3e86a7b80
-        // the interpreter refuses both, so the default backend goes on to the compiled search
-        let full = if b == "interp" {
-            INTERP_FULL
-        } else {
-            COMPILED_FULL
-        };
-        for (name, spec, conf) in [
-            ("SymTblDl", &sym_spec, &sym_conf),
-            ("ViewTblDl", &view_spec, &view_conf),
-=======
-        for (name, spec, conf) in [
-            ("SymTblDl", &sym_spec, &sym_conf),
-            ("ViewTblDl", &view_spec, &view_conf),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         ] {
             for threads in ["1", "4"] {
-<<<<<<< HEAD
                 for slots in [&["--slots", "64"][..], &[]] {
                     let (code, v) = check_threads(spec, conf, b, threads, slots);
                     let at = format!("{name} {b} t={threads} {slots:?}");
@@ -275,12 +247,6 @@ fn a_level_past_the_slots_ends_under_symmetry_view_and_runtime() {
                 }
                 // the second level passes two slots, and neither of its states fails
                 let (code, v) = check_threads(spec, conf, b, threads, &["--slots", "2"]);
-||||||| 3e86a7b80
-                let (code, v) = check_threads(spec, conf, b, threads, &["--slots", "64"]);
-                assert_table_full(&format!("{name} {b} t={threads}"), code, &v, full);
-=======
-                let (code, v) = check_threads(spec, conf, b, threads, &["--slots", "64"]);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 assert_table_full(&format!("{name} {b} t={threads}"), code, &v);
             }
             if name == "SymTblDl" && forced(b) {
@@ -294,23 +260,10 @@ fn a_level_past_the_slots_ends_under_symmetry_view_and_runtime() {
 
         let (code, v) = check_threads(&rt_spec, &rt_conf, b, "1", &["--slots", "64"]);
         let at = format!("RuntimeTblDl {b}");
-<<<<<<< HEAD
-        if forced(b) {
-            assert_declined(&at, code, &v, Decline::Effects);
-            continue;
-        }
         assert_inv_past_slots(&at, code, &v, 84);
         // once in the search and twice as TLC replays the failing step
         assert_eq!(v["prints"], json!(vec!["\"after-full\""; 3]), "{at}: {v}");
         let (code, v) = check_threads(&rt_spec, &rt_conf, b, "1", &["--slots", "2"]);
-||||||| 3e86a7b80
-        if forced(b) {
-            assert_declined(&at, code, &v, Decline::Effects);
-        } else {
-            assert_table_full(&at, code, &v, INTERP_FULL);
-        }
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert_table_full(&at, code, &v);
     }
 }
@@ -329,72 +282,8 @@ fn a_level_past_the_slots_keeps_every_state_and_tlc_totals() {
     for b in EVERY_BACKEND {
         for threads in ["1", "4"] {
             let (code, v) = check_threads(&inv_spec, &inv_conf, b, threads, &["--slots", "64"]);
-<<<<<<< HEAD
             assert_inv_past_slots(&format!("DetTblDl {b} t={threads}"), code, &v, 84);
-||||||| 3e86a7b80
-            if forced(b) {
-                assert_table_full(
-                    &format!("DetTblDl {b} t={threads}"),
-                    code,
-                    &v,
-                    COMPILED_FULL,
-                );
-                continue;
-            }
-            assert_eq!(code, Some(12), "DetTblDl {b} t={threads}: {v}");
-            assert_eq!(
-                v["violation"],
-                json!({"property": "Inv"}),
-                "DetTblDl {b} t={threads}: {v}"
-            );
-            assert_eq!(
-                xys(&v),
-                vec![(0, 0), (1, 0), (2, 0)],
-                "DetTblDl {b} t={threads}: {v}"
-            );
-            let t = stop_totals(&v);
-            assert_eq!(
-                (
-                    t["depth"].as_u64(),
-                    t["generated"].as_u64(),
-                    t["distinct"].as_u64(),
-                    t["queue"].as_u64()
-                ),
-                (Some(3), Some(84), Some(84), Some(81)),
-                "DetTblDl {b} t={threads}: {v}"
-            );
-        }
-=======
-            if forced(b) {
-                assert_table_full(&format!("DetTblDl {b} t={threads}"), code, &v);
-                continue;
-            }
-            assert_eq!(code, Some(12), "DetTblDl {b} t={threads}: {v}");
-            assert_eq!(
-                v["violation"],
-                json!({"property": "Inv"}),
-                "DetTblDl {b} t={threads}: {v}"
-            );
-            assert_eq!(
-                xys(&v),
-                vec![(0, 0), (1, 0), (2, 0)],
-                "DetTblDl {b} t={threads}: {v}"
-            );
-            let t = stop_totals(&v);
-            assert_eq!(
-                (
-                    t["depth"].as_u64(),
-                    t["generated"].as_u64(),
-                    t["distinct"].as_u64(),
-                    t["queue"].as_u64()
-                ),
-                (Some(3), Some(84), Some(84), Some(81)),
-                "DetTblDl {b} t={threads}: {v}"
-            );
-        }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
-<<<<<<< HEAD
             let (code, v) = check_threads(&dl_spec, &dl_conf, b, threads, &["--slots", "64"]);
             let at = format!("DetTblDeadlock {b} t={threads}");
             assert_eq!(code, Some(11), "{at}: {v}");
@@ -407,17 +296,6 @@ fn a_level_past_the_slots_keeps_every_state_and_tlc_totals() {
                 let (code, v) = check_threads(spec, conf, b, threads, &["--slots", "2"]);
                 assert_table_full(&format!("{b} t={threads} {spec:?}"), code, &v);
             }
-||||||| 3e86a7b80
-        let (code, v) = check_threads(&dl_spec, &dl_conf, b, "1", &["--slots", "64"]);
-        if forced(b) {
-            assert_table_full(&format!("DetTblDeadlock {b}"), code, &v, COMPILED_FULL);
-            continue;
-=======
-        let (code, v) = check_threads(&dl_spec, &dl_conf, b, "1", &["--slots", "64"]);
-        if forced(b) {
-            assert_table_full(&format!("DetTblDeadlock {b}"), code, &v);
-            continue;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
 }

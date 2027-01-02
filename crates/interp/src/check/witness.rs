@@ -13,8 +13,8 @@ use std::ops::Deref;
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::graph::GraphTotals;
 use warpspec_abi::wire::claim::{Admission, Unchecked};
+use warpspec_abi::wire::graph::GraphTotals;
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;

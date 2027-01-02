@@ -4295,16 +4295,8 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
 /// interpreter. Forced compilation must decline before reporting a walk
 fn assert_walk_declined(out: &Output, args: &[&str]) {
     let text = stdout(out);
-<<<<<<< HEAD
-    let reason =
-        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
-    let hint = format!("hint: {}", warpspec_abi::GENERATION_STOP_HINT);
-||||||| 3e86a7b80
-    let reason =
-        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
-=======
     let reason = "this walk requires the interpreter for random or host values";
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    let hint = format!("hint: {}", warpspec_abi::GENERATION_STOP_HINT);
     assert_eq!(out.status.code(), Some(1), "{text}");
     if args.contains(&"-tool") {
         let f = frames(&text);
@@ -8068,18 +8060,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StringProductBound",
             75,
-<<<<<<< HEAD
-            Some(format!(
-                "unsupported feature: the operator ToString\nhint: {}",
-                warpspec_abi::GENERATION_STOP_HINT
-            )),
-||||||| 3e86a7b80
-            Some("unsupported feature: the operator ToString"),
-=======
-            Some(
-                "unsupported feature: a print of a set so large that TLC may write it as an expression",
-            ),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            None,
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state
@@ -8303,13 +8284,7 @@ fn the_install_path_is_not_known() {
         let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-<<<<<<< HEAD
             text.contains("Error: TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know\n"),
-||||||| 3e86a7b80
-            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"),
-=======
-            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings warpspec does not report"),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             "{backend}: {text}"
         );
     }

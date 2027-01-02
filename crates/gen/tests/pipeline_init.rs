@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_abi::RunRegister;
+use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
 use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
 use warpspec_gen::pipeline::lower::init::{

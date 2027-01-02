@@ -13,16 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-<<<<<<< HEAD
     path::{Path, PathBuf},
     process::{Command, Stdio},
-||||||| 3e86a7b80
-    path::Path,
-    process::{Command, Stdio},
-=======
-    path::Path,
-    process::Command,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     time::{Duration, SystemTime},
 };
 use warpspec_cuda::compile::{CUBIN_CACHE_MAGIC, PTX_CACHE_HEADER};
@@ -554,19 +546,8 @@ fn the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image()
             .iter()
             .any(|e| e["area"] == "build" && e["bytes"] == bytes && e["old"] == false)
     );
-<<<<<<< HEAD
-    assert_eq!(
-        cache(&["prune", "--target", "--max-bytes", "0"])["freed_bytes"],
-        bytes
-    );
-||||||| 3e86a7b80
-    assert_eq!(
-        cache(&["prune", "--target", "--max-bytes", "0"])["removed_bytes"],
-        bytes
-    );
-=======
     let prune = ["prune", "--dry-run", "--target", "--max-bytes", "0"];
-    assert_eq!(cache(&prune)["removed_bytes"], bytes);
+    assert_eq!(cache(&prune)["freed_bytes"], bytes);
     for hit in [false, true] {
         let (exit, report) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
         assert_eq!(exit, Some(0), "{report}");
@@ -574,7 +555,6 @@ fn the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image()
         assert_eq!(report["stats"]["generated"], 49);
         assert_eq!(report["cache"]["hit"], hit);
     }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     assert!(!target.exists());
 }
 

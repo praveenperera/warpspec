@@ -74,8 +74,7 @@ fn the_default_limit_holds_for_what_a_check_leaves_and_spares_nvrtc() {
 }
 
 /// What no check of this release reads goes whatever the limit: what killed writers staged,
-/// what the last release kept in the layout, and another release's build directory, each as
-/// large as the whole default limit
+/// and what the last release kept in the layout
 #[test]
 fn what_no_check_reads_goes_at_any_limit() {
     let cache = Cache::new();
@@ -99,18 +98,18 @@ fn what_no_check_reads_goes_at_any_limit() {
         ),
         cache.listed(&format!("v1/runtime/{OTHER_BUILD}"), &["host/src/lib.rs"]),
         cache.listed(&format!("v1/bundled/{OTHER_BUILD}"), &["Naturals.tla"]),
-        cache.marked(&other_build),
         cache.at("v1/target"),
     ];
     let used = cache.fill_layout();
-    let kept: Vec<_> = used.into_iter().map(|(_, path)| path).collect();
+    let mut kept: Vec<_> = used.into_iter().map(|(_, path)| path).collect();
+    kept.push(cache.marked(&other_build));
     assert!(!check(
         &cache,
         &model(&cache, "Any", 4),
         4,
         &["--cache-max", "1G"]
     ));
-    assert_eq!(exist(&useless), [false; 12]);
+    assert_eq!(exist(&useless), [false; 11]);
     assert_eq!(exist(&kept), vec![true; kept.len()]);
 }
 
@@ -145,8 +144,7 @@ fn an_entry_over_the_limit_crowds_out_none_that_fit() {
     assert!(b.exists() && c.exists());
 }
 
-/// The build directory of this release is outside the default limit, and the largest entry of
-/// one the user sets
+/// A build directory over the default limit goes, and one over a limit the user sets
 #[test]
 fn a_build_directory_crowds_out_no_runner() {
     let cache = Cache::new();
@@ -159,7 +157,12 @@ fn a_build_directory_crowds_out_no_runner() {
     );
     let build = cache.marked(&build);
     let small = runner(&cache, "a", 300, 3 * HOUR);
-    check(&cache, &model(&cache, "Outside", 3), 3, &[]);
+    check(
+        &cache,
+        &model(&cache, "Outside", 3),
+        3,
+        &["--cache-max", "1G"],
+    );
     assert!(small.exists() && build.exists());
     check(
         &cache,
@@ -186,7 +189,7 @@ fn a_warm_check_and_one_without_a_cache_evict_nothing() {
     let spec = model(&cache, "Warm", 5);
     assert!(!check(&cache, &spec, 5, &[]));
     let huge = runner(&cache, "7", 200 << 20, 20 * DAY);
-    let other = cache.marked(&format!("v1/targets/{OTHER_BUILD}"));
+    let other = cache.listed(&format!("v1/runtime/{OTHER_BUILD}"), &["host/src/lib.rs"]);
     for args in [&[][..], &["--cache-max", "1"]] {
         assert!(check(&cache, &spec, 5, args), "{args:?}");
         assert!(huge.exists() && other.exists(), "{args:?}");

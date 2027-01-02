@@ -855,13 +855,8 @@ B == x # 3
     for b in EVERY_BACKEND {
         // TLC repeats Next through x = 2 to print the trace, then through
         // the pruned violation at x = 3 while collecting the call stack
-<<<<<<< HEAD
         for extra in [&[][..], &["--slots", "2"]] {
             let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, extra);
-            if forced(b) {
-                Decline::Effects.assert(b, code, &v);
-                continue;
-            }
             assert_eq!(code, Some(76), "{b} {extra:?}: {v}");
             assert_eq!(v["error"]["kind"], "evaluation", "{b} {extra:?}: {v}");
             assert_eq!(v["error"]["invariant"], "A", "{b} {extra:?}: {v}");
@@ -884,84 +879,6 @@ B == x # 3
             assert_eq!(totals["distinct"], 3, "{v}");
             assert_eq!(totals["queue"], 1, "{v}");
         }
-||||||| 3e86a7b80
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
-        assert_eq!(code, Some(76), "auto {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "auto {b}: {v}");
-        assert_eq!(v["error"]["invariant"], "A", "auto {b}: {v}");
-        assert_eq!(xs(&v), vec![0, 2], "auto {b}: {v}");
-        assert_eq!(
-            prints(&v),
-            [
-                "\"one\"",
-                "\"two\"",
-                "\"one\"",
-                "\"two\"",
-                "\"one\"",
-                "\"two\"",
-                "\"three\""
-            ],
-            "auto {b}: {v}"
-        );
-        let totals = crate::support::stop_totals(&v);
-        assert_eq!(totals["generated"], 3, "{v}");
-        assert_eq!(totals["distinct"], 3, "{v}");
-        assert_eq!(totals["queue"], 1, "{v}");
-
-        // fixed --slots 2 stops on capacity instead of printing "three" or reporting B (exit 12)
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
-        assert_eq!(code, Some(1), "fixed {b}: {v}");
-        assert_eq!(v["result"], "stopped", "fixed {b}: {v}");
-        assert_eq!(v["error"]["kind"], "capacity", "fixed {b}: {v}");
-        assert_eq!(v["error"]["message"], "table full", "fixed {b}: {v}");
-        assert_eq!(prints(&v), vec!["\"one\"", "\"two\""], "fixed {b}: {v}");
-=======
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &[]);
-        assert_eq!(code, Some(76), "auto {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "auto {b}: {v}");
-        assert_eq!(v["error"]["invariant"], "A", "auto {b}: {v}");
-        assert_eq!(xs(&v), vec![0, 2], "auto {b}: {v}");
-        assert_eq!(
-            prints(&v),
-            [
-                "\"one\"",
-                "\"two\"",
-                "\"one\"",
-                "\"two\"",
-                "\"one\"",
-                "\"two\"",
-                "\"three\""
-            ],
-            "auto {b}: {v}"
-        );
-        let totals = crate::support::stop_totals(&v);
-        assert_eq!(totals["generated"], 3, "{v}");
-        assert_eq!(totals["distinct"], 3, "{v}");
-        assert_eq!(totals["queue"], 1, "{v}");
-
-        // with --slots 2 a compiled search checks A on x = 2 before its table takes the state. The
-        // interpreter stops there, before it prints "three" or reports B (exit 12)
-        let (code, fixed) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
-        if b != "interp" {
-            assert_eq!(code, Some(76), "fixed {b}: {fixed}");
-            for part in ["error", "trace", "prints"] {
-                assert_eq!(fixed[part], v[part], "fixed {b}: {fixed}");
-            }
-            continue;
-        }
-        let v = fixed;
-        assert_eq!(code, Some(1), "fixed {b}: {v}");
-        assert_eq!(v["result"], "stopped", "fixed {b}: {v}");
-        assert_eq!(v["error"]["kind"], "capacity", "fixed {b}: {v}");
-        assert_eq!(v["error"]["message"], "table full", "fixed {b}: {v}");
-        assert_eq!(prints(&v), vec!["\"one\"", "\"two\""], "fixed {b}: {v}");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 }
 
@@ -1497,16 +1414,6 @@ Next == UNCHANGED x
     for b in EVERY_BACKEND {
         for extra in [&["--slots", "4"][..], &["--continue", "--slots", "4"][..]] {
             let (code, v) = check(dir.path(), "PlainInitFullInv", inv_tla, inv_cfg, b, extra);
-<<<<<<< HEAD
-            if forced(b) {
-                let why = if extra.contains(&"--continue") {
-                    CONTINUED_EFFECTS
-                } else {
-                    CompiledDecline::Effects
-                };
-                assert_declined(b, code, &v, why);
-                continue;
-            }
             if !extra.contains(&"--continue") {
                 assert_eq!(code, Some(12), "inv {b} {extra:?}: {v}");
                 assert_eq!(v["violation"]["property"], "I", "inv {b} {extra:?}: {v}");
@@ -1514,18 +1421,6 @@ Next == UNCHANGED x
                 assert_eq!(prints(&v), want[..=6], "inv {b} {extra:?}: {v}");
                 continue;
             }
-||||||| 3e86a7b80
-            if forced(b) {
-                let why = if extra.contains(&"--continue") {
-                    CONTINUED_EFFECTS
-                } else {
-                    CompiledDecline::Effects
-                };
-                assert_declined(b, code, &v, why);
-                continue;
-            }
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             assert_eq!(code, Some(1), "inv {b} {extra:?}: {v}");
             assert_eq!(v["error"]["kind"], "capacity", "inv {b} {extra:?}: {v}");
             assert_eq!(prints(&v), want, "inv {b} {extra:?}: {v}");

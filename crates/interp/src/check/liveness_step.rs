@@ -173,7 +173,11 @@ pub(super) fn unreduced_liveness<'p>(
     };
     regenerate(m, init, found.states.recovered(), None).map_err(stop)?;
     let properties = found.name(m, &g.plan).map_err(stop)?;
-    Ok(Some(Unreduced::Lasso(properties, found.lasso, found.states)))
+    Ok(Some(Unreduced::Lasso(
+        properties,
+        found.lasso,
+        found.states,
+    )))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

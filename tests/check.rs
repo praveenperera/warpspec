@@ -13253,7 +13253,6 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
             home.join("v1/spill")
         };
         std::fs::create_dir_all(&spill).expect("spill dir");
-<<<<<<< HEAD
         // another process's spill directory, a user's file in one, a user's directory and one
         // reached through a link are not this check's to remove
         let outside = fresh_dir(&format!("inproc-spill-sig{sig}-outside"));
@@ -13264,34 +13263,6 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
         }
         let notes = spill.join("warpspec-spill-1-18/notes.txt");
         std::fs::write(&notes, "keep").expect("a user's file");
-        let mut cmd = warpspec(&[
-            "check",
-            "tests/specs/Slow.tla",
-            "--cpu",
-            "--threads",
-            "2",
-            "--compact",
-            "1024",
-            "--spill",
-            spill.to_str().expect("utf-8"),
-            "--spill-ram",
-            "0",
-        ]);
-||||||| 3e86a7b80
-        let mut cmd = warpspec(&[
-            "check",
-            "tests/specs/Slow.tla",
-            "--cpu",
-            "--threads",
-            "2",
-            "--compact",
-            "1024",
-            "--spill",
-            spill.to_str().expect("utf-8"),
-            "--spill-ram",
-            "0",
-        ]);
-=======
         let home = home.to_str().expect("utf-8");
         let placed = if named {
             vec!["--compact", "1024", "--spill", home, "--spill-ram", "0"]
@@ -13300,7 +13271,6 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
         };
         let base = ["check", "tests/specs/Slow.tla", "--cpu", "--threads", "2"];
         let mut cmd = warpspec(&[&base[..], &placed].concat());
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
@@ -13349,34 +13319,24 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
         let mut left: Vec<_> = std::fs::read_dir(&spill)
             .expect("spill dir")
             .flatten()
-<<<<<<< HEAD
-            .map(|e| e.file_name().into_string().expect("utf-8"))
-||||||| 3e86a7b80
-            .map(|e| e.file_name())
-=======
             .map(|e| e.path())
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             .collect();
         left.sort();
-<<<<<<< HEAD
-        assert_eq!(
-            left,
-            ["keep", "link", "warpspec-spill-1-17", "warpspec-spill-1-18"],
-            "signal {sig}"
-        );
-        assert_eq!(std::fs::read_to_string(&notes).expect("the notes"), "keep");
-        assert!(outside.join("warpspec-spill-1-99").is_dir());
-||||||| 3e86a7b80
-        assert!(left.is_empty(), "signal {sig} left {left:?}");
-=======
-        kept.sort();
-        assert_eq!(left, kept, "signal {sig}");
+        let planted = ["keep", "link", "warpspec-spill-1-17", "warpspec-spill-1-18"];
+        let mut all: Vec<_> = kept
+            .iter()
+            .cloned()
+            .chain(planted.map(|d| spill.join(d)))
+            .collect();
+        all.sort();
+        assert_eq!(left, all, "signal {sig}");
         for dir in kept {
             let notes = std::fs::read_to_string(dir.join("notes.txt")).unwrap_or_default();
             assert_eq!(notes == "keep", dir != other, "{}", dir.display());
             std::fs::remove_dir_all(dir).expect("remove it");
         }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        assert_eq!(std::fs::read_to_string(&notes).expect("the notes"), "keep");
+        assert!(outside.join("warpspec-spill-1-99").is_dir());
     }
 }
 
@@ -15139,16 +15099,8 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
 }
 
 /// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, or
-<<<<<<< HEAD
 /// on the interpreter where the spec's prints follow each step in TLC's order, so no
-/// flag quietly builds the rustc runner with cargo
-||||||| 3e86a7b80
-/// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
-/// flag quietly builds the rustc runner with cargo
-=======
-/// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
 /// flag needs cargo
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 #[test]
 fn auto_runs_every_mode_without_cargo() {
     let dir = tempfile::tempdir_in(target()).expect("temp dir");
@@ -15796,11 +15748,7 @@ mod runtime_builtins {
     #[test]
     fn a_register_written_in_an_invariant_does_not_publish_a_partial_trace() {
         let spec = "tests/specs/RuntimeBoundInvariantSet.tla";
-<<<<<<< HEAD
-        assert_compiled_declines(&[spec], Decline::Effect, &[]);
-
-        let out = run(&["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"]);
-        let v = json(&out);
+        let (out, v) = agreed(&[spec]);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["violation"]["property"], "Safe", "{v}");
         let xs: Vec<&str> = v["trace"]
@@ -15810,52 +15758,6 @@ mod runtime_builtins {
             .map(|s| s["tla"]["x"].as_str().expect("x"))
             .collect();
         assert_eq!(xs, ["0", "1"], "{v}");
-||||||| 3e86a7b80
-        assert_compiled_declines(&[spec], Decline::Effect, &[]);
-
-        let out = run(&["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"]);
-        let v = json(&out);
-        match out.status.code() {
-            Some(12) => {
-                assert_eq!(v["violation"]["property"], "Safe", "{v}");
-                let xs: Vec<&str> = v["trace"]
-                    .as_array()
-                    .expect("a trace")
-                    .iter()
-                    .map(|s| s["tla"]["x"].as_str().expect("x"))
-                    .collect();
-                assert_eq!(xs, ["0", "1"], "{v}");
-            }
-            Some(1) => {
-                assert_eq!(v["result"], "stopped", "{v}");
-                for part in ["stats", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {v}");
-                }
-            }
-            code => panic!("exit {code:?}: {v}"),
-        }
-=======
-        let (out, v) = agreed(&[spec]);
-        match out.status.code() {
-            Some(12) => {
-                assert_eq!(v["violation"]["property"], "Safe", "{v}");
-                let xs: Vec<&str> = v["trace"]
-                    .as_array()
-                    .expect("a trace")
-                    .iter()
-                    .map(|s| s["tla"]["x"].as_str().expect("x"))
-                    .collect();
-                assert_eq!(xs, ["0", "1"], "{v}");
-            }
-            Some(1) => {
-                assert_eq!(v["result"], "stopped", "{v}");
-                for part in ["stats", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {v}");
-                }
-            }
-            code => panic!("exit {code:?}: {v}"),
-        }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 
     /// A model whose Next prints checks the invariants on a successor the CONSTRAINT prunes,

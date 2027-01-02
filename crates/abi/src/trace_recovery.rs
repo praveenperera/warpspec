@@ -1437,7 +1437,9 @@ impl DecidedRecovery {
     /// A failed printer does not prove that the worker also missed the successor
     pub fn with_worker(mut self, worker: PassEvidence) -> Option<Self> {
         use RecoveryFailureKind as K;
-        use StepEvidence::{Clean, FailsLikeTlc, NotGathered, NotReached, NotRequired, Undetermined};
+        use StepEvidence::{
+            Clean, FailsLikeTlc, NotGathered, NotReached, NotRequired, Undetermined,
+        };
         if !matches!(worker.prefix, Clean | NotRequired)
             || !matches!(worker.last_state, Clean | NotRequired)
         {
@@ -1469,7 +1471,10 @@ impl DecidedRecovery {
                 Clean | NotRequired | NotGathered | Undetermined(_),
             )
             | (TraceRecoveryOutcome::Succeeded, NotGathered | FailsLikeTlc(_) | Undetermined(_))
-            | (TraceRecoveryOutcome::Succeeded | TraceRecoveryOutcome::FailedLikeTlc(_), NotReached)
+            | (
+                TraceRecoveryOutcome::Succeeded | TraceRecoveryOutcome::FailedLikeTlc(_),
+                NotReached,
+            )
             | (TraceRecoveryOutcome::Unresolved(_), _) => return None,
         }
         Some(self)

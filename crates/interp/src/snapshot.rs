@@ -1105,7 +1105,11 @@ mod tests {
     /// Why no store can be made for the workers of the search
     fn worker_decline(name: &str, body: &str, cfg: &str) -> Option<CompileDecline> {
         let text = format!("---- MODULE M ----\n{body}\n====\n");
-        let prog = program(name, &[("M.tla", &text), ("M.cfg", cfg)], &Options::default());
+        let prog = program(
+            name,
+            &[("M.tla", &text), ("M.cfg", cfg)],
+            &Options::default(),
+        );
         let m = machine(&prog);
         run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
         FrozenSemanticStore::freeze(&m, Holding::Reached(&Reached::by_search(&m))).err()

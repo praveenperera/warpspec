@@ -3098,7 +3098,6 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
             "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
              whose source the interpreter does not track"
         ),
-<<<<<<< HEAD
         "{text}"
     );
     assert!(!text.contains("2102:1"), "{text}");
@@ -3107,68 +3106,13 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
     assert_eq!(report["result"], "stopped", "{report}");
     assert_eq!(report["error"]["reason"], "unsupported", "{report}");
     assert!(report["stats"].is_null(), "{report}");
-    if jar.is_file() {
-        let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
+    if let Some(jar) = jar {
+        let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &spec])
             .output()
             .unwrap();
         let expected = String::from_utf8(oracle.stdout).unwrap();
         assert_eq!(oracle.status.code(), Some(75), "{expected}");
         assert_totals(&expected, 1, 1, 1, 1);
-||||||| 3e86a7b80
-    ] {
-        let spec = fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
-        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains(
-                "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
-                 whose source the interpreter does not track"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("2102:1"), "{text}");
-        assert!(!text.contains("states generated"), "{text}");
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        assert!(report["stats"].is_null(), "{report}");
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
-                .output()
-                .unwrap();
-            let expected = String::from_utf8(oracle.stdout).unwrap();
-            assert_eq!(oracle.status.code(), Some(75), "{expected}");
-            assert_totals(&expected, generated, 1, 1, 1);
-        }
-=======
-    ] {
-        let spec = fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
-        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains(
-                "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
-                 whose source the interpreter does not track"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("2102:1"), "{text}");
-        assert!(!text.contains("states generated"), "{text}");
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        assert!(report["stats"].is_null(), "{report}");
-        if let Some(jar) = jar {
-            let oracle = oracle_command(jar, dir.path(), &["-tool", "-workers", "1", &spec])
-                .output()
-                .unwrap();
-            let expected = String::from_utf8(oracle.stdout).unwrap();
-            assert_eq!(oracle.status.code(), Some(75), "{expected}");
-            assert_totals(&expected, generated, 1, 1, 1);
-        }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
     // with no initial state after the failure, TLC's count is the same either way
     let spec = fixture(

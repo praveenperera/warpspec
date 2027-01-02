@@ -28,7 +28,8 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects, NodeLabels, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects, NodeLabels,
+    PackedModel, ReadyRun, Stop,
 };
 
 type Outcome = Result<report::Completion, Stop>;

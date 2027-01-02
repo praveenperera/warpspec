@@ -130,9 +130,7 @@ impl Entry {
 
     fn is_leased(&self) -> io::Result<bool> {
         match self.area {
-            Area::Models if self.path.is_dir() => {
-                is_leased(&CacheDir::root(&self.path))
-            }
+            Area::Models if self.path.is_dir() => is_leased(&CacheDir::root(&self.path)),
             Area::Models
             | Area::Code
             | Area::Build
@@ -288,8 +286,9 @@ fn scan_place(
     }
     for (name, path, kind) in items_in(dir)? {
         let owned = match holds {
-            Holds::Trees(tree) => (kind.is_dir() && tree.owns(&name, &path, layout))
-                .then(|| tree_entry(tree, layout)),
+            Holds::Trees(tree) => {
+                (kind.is_dir() && tree.owns(&name, &path, layout)).then(|| tree_entry(tree, layout))
+            }
             Holds::Files(file) if kind.is_file() => {
                 file_role(dir, file, &name).map(|role| (Area::Code, role))
             }
@@ -327,8 +326,7 @@ fn left_by_older(layout: Layout) -> Role {
 fn tree_entry(tree: EntryTree, layout: Layout) -> (Area, Role) {
     match tree {
         EntryTree::Runner => (Area::Models, Role::Whole),
-        // no check of this release builds runners
-        EntryTree::Target => (Area::Build, left_by_older(layout)),
+        EntryTree::Target => (Area::Build, Role::Whole),
         EntryTree::Nvrtc => (Area::Nvrtc, Role::Whole),
         EntryTree::Runtime | EntryTree::Bundled => (Area::Runtime, left_by_older(layout)),
     }

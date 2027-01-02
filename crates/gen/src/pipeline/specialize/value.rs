@@ -71,15 +71,11 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (
-                Self::Value | Self::Listed | Self::Truth(_),
-                Self::Value | Self::Listed,
-            ) => true,
+            (Self::Value | Self::Listed | Self::Truth(_), Self::Value | Self::Listed) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (
-                Self::Value | Self::Listed | Self::Truth(_),
-                Self::Truth(_),
-            ) => self == needed || sorts::of(val) == Sort::Bool,
+            (Self::Value | Self::Listed | Self::Truth(_), Self::Truth(_)) => {
+                self == needed || sorts::of(val) == Sort::Bool
+            }
         }
     }
 }

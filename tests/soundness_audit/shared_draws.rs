@@ -7,14 +7,8 @@
 //! draws from an interval without listing it, so one past -maxSetSize, which warpspec
 //! refused, is drawn from
 
-<<<<<<< HEAD
-use crate::gen_error_class::{Answer, forced};
-use crate::harness::AUTO_COLD;
-||||||| 3e86a7b80
-use crate::gen_error_class::{Answer, forced};
-=======
 use crate::gen_error_class::Answer;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use crate::harness::AUTO_COLD;
 use crate::support::{
     BACKENDS, Ends, Expect, Tlc, assert_every_redrawn_run, assert_every_run, assert_report, check,
     ends_as, write_spec,

@@ -669,12 +669,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             Some((registers, effects)) => self.decode_effects(registers, effects, false, value)?,
             None => SearchedEffects::default(),
         };
-        let evidence = crate::simulate::Evidence::decode(exit, done, (init.distinct, claim.seconds()), |words| {
-            let row = model
-                .decode(&input.input.startup.tree, words)
-                .map_err(|_| self.rejected())?;
-            value(&row)
-        })?;
+        let evidence = crate::simulate::Evidence::decode(
+            exit,
+            done,
+            (init.distinct, claim.seconds()),
+            |words| {
+                let row = model
+                    .decode(&input.input.startup.tree, words)
+                    .map_err(|_| self.rejected())?;
+                value(&row)
+            },
+        )?;
         self.finish_walk(Walks::Claimed(evidence), files)
     }
 
@@ -714,9 +719,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             m,
             &self.limits,
             match walks {
-                Walks::Claimed(evidence) => {
-                    evidence.verify(m, *self.phase.started, plan)
-                }
+                Walks::Claimed(evidence) => evidence.verify(m, *self.phase.started, plan),
                 Walks::Run(resume) => crate::simulate::search(
                     m,
                     *self.phase.started,

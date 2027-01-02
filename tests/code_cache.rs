@@ -172,40 +172,6 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
         assert_eq!(out.status.code(), Some(0), "{json}");
         json
     };
-<<<<<<< HEAD
-    let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
-    assert_eq!(bypass["cpu_backend"], "rustc");
-    assert_eq!(bypass["error"]["kind"], "build", "{bypass}");
-    assert!(!root.join("selected").exists());
-    let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
-    assert_eq!(failed["error"]["kind"], "build", "{failed}");
-    let status = run(&["cache", "status"]);
-    let entries = status["entry_list"].as_array().unwrap().iter();
-    let entries: Vec<_> = entries.filter(|entry| entry["area"] != "locks").collect();
-    assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(entries[0]["area"], "build", "{status}");
-    assert_eq!(entries[0]["old"], false, "{status}");
-    assert!(!root.join("selected/v1/models").exists());
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_count"], 0);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_count"], 1);
-    assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
-||||||| 3e86a7b80
-    let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
-    assert_eq!(bypass["cpu_backend"], "rustc");
-    assert_eq!(bypass["error"]["kind"], "build", "{bypass}");
-    assert!(!root.join("selected").exists());
-    let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
-    assert_eq!(failed["error"]["kind"], "build", "{failed}");
-    let status = run(&["cache", "status"]);
-    let entries = status["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(entries[0]["area"], "target", "{status}");
-    assert_eq!(entries[0]["old"], false, "{status}");
-    assert!(!root.join("selected/v1/models").exists());
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
-    assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
-=======
     let check = |spec: &str| run(&["check", spec, "--cpu", "--cpu-backend", "jit"]);
     let (runner, hash) = ("a".repeat(20), "b".repeat(16));
     let cache = root.join("selected");
@@ -223,15 +189,20 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
         (
             format!("v1/runtime/{hash}"),
             ".complete",
-            format!("warpspec-tree-v1\nruntime {hash}\n"),
+            // the SHA-256 of 1000 zero bytes
+            format!("warpspec-tree-v1\nruntime {hash}\n541b3e9daa09b20bf85fa273e5cbd3e80185aa4ec298e765db87742b70138a53 1000 lib.rs\n"),
         ),
     ];
     let leave = |target_bytes: u64| {
-        for ((entry, marker, text), bytes) in old.iter().zip([1000, target_bytes, 1000]) {
+        let held = ["runner", "target/release/deps/libserde-1a2b.rlib", "lib.rs"];
+        for (((entry, marker, text), bytes), held) in
+            old.iter().zip([1000, target_bytes, 1000]).zip(held)
+        {
             let entry = cache.join(entry);
-            fs::create_dir_all(&entry).unwrap();
+            let held = entry.join(held);
+            fs::create_dir_all(held.parent().unwrap()).unwrap();
             fs::write(entry.join(marker), text).unwrap();
-            fs::File::create(entry.join("held"))
+            fs::File::create(held)
                 .unwrap()
                 .set_len(bytes)
                 .unwrap();
@@ -240,10 +211,10 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
     let left = || old.each_ref().map(|(entry, ..)| cache.join(entry).exists());
     let areas = || {
         let status = run(&["cache", "status"]);
-        let entries = status["entries"].as_array().unwrap().clone();
+        let entries = status["entry_list"].as_array().unwrap().clone();
         let mut areas: Vec<_> = entries
             .iter()
-            .filter(|e| e["area"] != "code")
+            .filter(|e| e["area"] != "code" && e["area"] != "locks")
             .map(|e| e["area"].as_str().unwrap().to_owned())
             .collect();
         areas.sort();
@@ -251,14 +222,17 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
     };
 
     leave(1000);
-    assert_eq!(areas(), ["models", "target", "target"]);
-    // within the limit they stay until asked for
-    assert_eq!(check("M.tla")["cache"]["hit"], false);
-    assert_eq!(left(), [true; 3]);
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 1);
+    assert_eq!(areas(), ["build", "models", "runtime"]);
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_count"], 1);
     assert_eq!(left(), [false, true, true]);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 2);
+    assert_eq!(run(&["cache", "clean", "--target"])["removed_count"], 1);
+    assert_eq!(left(), [false, false, true]);
+    assert_eq!(run(&["cache", "clean"])["removed_count"], 1);
     assert_eq!(left(), [false; 3]);
+    // within the limit a runner and a build directory stay
+    leave(1000);
+    assert_eq!(check("M.tla")["cache"]["hit"], false);
+    assert_eq!(left(), [true, true, false]);
 
     // past it they go, and the older image stays
     leave(129 << 20);
@@ -266,7 +240,6 @@ fn what_removed_rustc_runners_left_is_counted_and_evicted() {
     assert!(!left()[1]);
     assert_eq!(check("M.tla")["cache"]["hit"], true);
     assert_eq!(check("N.tla")["cache"]["hit"], true);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 #[test]
@@ -1676,7 +1649,6 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
     );
 }
 
-<<<<<<< HEAD
 const DAY: Duration = Duration::from_secs(86_400);
 
 fn jit_check(tla: &Path, cache: &Path, code_limit: Option<&str>) -> Output {
@@ -1865,8 +1837,6 @@ fn symlinked_code_dir_never_reads_touches_writes_or_removes_external_files() {
     assert_eq!(images(&cache).len(), 1);
     assert_eq!(fs::read(&outside).unwrap(), fs::read(&image).unwrap());
     assert_eq!(modified(&outside), before);
-||||||| 3e86a7b80
-=======
 /// Drops what differs between two runs of one command: times, rates and the cache's own state
 fn untimed(v: &mut Value) {
     match v {
@@ -2059,5 +2029,4 @@ fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
         passed > 15 && other >= 2,
         "{passed} passed, {other} did not"
     );
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }

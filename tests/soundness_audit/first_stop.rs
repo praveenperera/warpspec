@@ -547,60 +547,9 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
             cfg,
             b,
         );
-<<<<<<< HEAD
-        if forces_compiled(b) {
-            assert_eq!(code, Some(1), "{b} WitnessInitBeforeRebuild: {v}");
-            assert_eq!(
-                v["error"]["reason"], "unsupported",
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-        } else {
-            assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
-            assert_eq!(
-                v["error"]["kind"], "possible_evaluation",
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-            assert_eq!(
-                stopped(&v),
-                json!([1, 0, 0, 1]),
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-            assert_eq!(
-                v["violation"],
-                Value::Null,
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-            assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
-        }
-||||||| 3e86a7b80
-        if forces_compiled(b) {
-            assert_eq!(code, Some(1), "{b} WitnessInitBeforeRebuild: {v}");
-            assert_eq!(
-                v["error"]["reason"], "unsupported",
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-        } else {
-            assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
-            assert_eq!(
-                v["error"]["kind"], "init_evaluation",
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-            assert_eq!(
-                stopped(&v),
-                json!([1, 0, 0, 1]),
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-            assert_eq!(
-                v["violation"],
-                Value::Null,
-                "{b} WitnessInitBeforeRebuild: {v}"
-            );
-            assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
-        }
-=======
         assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
         assert_eq!(
-            v["error"]["kind"], "init_evaluation",
+            v["error"]["kind"], "possible_evaluation",
             "{b} WitnessInitBeforeRebuild: {v}"
         );
         assert_eq!(
@@ -614,7 +563,6 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
             "{b} WitnessInitBeforeRebuild: {v}"
         );
         assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
         let (code, text) = tlc(d, b, &["WitnessInitBeforeRebuild"]);
         assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild tlc: {text}");

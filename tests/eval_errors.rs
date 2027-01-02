@@ -335,9 +335,9 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
     }
 }
 
-/// OpenIntLimit's `y` passes the 5 bits an open integer has under `--no-auto-widen` before
-/// TLC's violation in the 51st state. EncodingOverflow's `x` reaches 40, which its guard
-/// proves, so every engine holds it
+/// OpenIntLimit's `y` passes the 5 bits an open integer has, with and without
+/// `--no-auto-widen`, before TLC's violation in the 51st state. EncodingOverflow's `x` reaches
+/// 40, which its guard proves, so every engine holds it
 #[test]
 fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
     let check = |spec: &str, backend: &str, tier0: &str, flags: &[&str]| {
@@ -351,19 +351,7 @@ fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
         (out, v)
     };
     for flags in [&[][..], &["--no-auto-widen"]] {
-<<<<<<< HEAD
-        // without the flag a forced compiled check can search again with more room
-        let fixed: &[_] = if flags.is_empty() {
-            &[]
-        } else {
-            &["jit", "rustc"]
-        };
-        for backend in crate::harness::active_backends(fixed) {
-||||||| 3e86a7b80
-        for backend in ["jit", "rustc"] {
-=======
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             let (out, v) = check("OpenIntLimit", backend, "off", flags);
             assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
             assert_eq!(v["result"], "stopped", "{backend}: {v}");

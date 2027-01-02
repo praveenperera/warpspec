@@ -141,49 +141,10 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
     }
 }
 
-<<<<<<< HEAD
-/// Asserts both compiled backends decline the model with no answer and no print: they are
-/// granted no effects, and a table past its memory budget would check a chunk's successors
-/// only after expanding its states
-fn assert_compiled_declines(spec: &Path, conf: &Path, extra: &[&str]) {
-    let extra: Vec<String> = extra.iter().map(|flag| flag.to_string()).collect();
-    for b in crate::harness::active_backends(&["jit", "rustc"]) {
-        let (code, v) = crate::support::check(spec, conf, b, &extra);
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
-        assert!(
-            v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
-            "{b}: {v}"
-        );
-        assert!(prints(&v).is_empty(), "{b}: {v}");
-    }
-}
-
-||||||| 3e86a7b80
-/// Asserts both compiled backends decline the model with no answer and no print: they are
-/// granted no effects, and a table past its memory budget would check a chunk's successors
-/// only after expanding its states
-fn assert_compiled_declines(spec: &Path, conf: &Path) {
-    for b in crate::harness::active_backends(&["jit", "rustc"]) {
-        let (code, v) = crate::support::check(spec, conf, b, &[]);
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
-        assert!(
-            v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
-            "{b}: {v}"
-        );
-        assert!(prints(&v).is_empty(), "{b}: {v}");
-    }
-}
-
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 /// A run that must keep TLC's candidate order — a printing model, or one that writes TLC's
-/// registers with TLCSet — is never searched where a full table or a spill would check a
-/// chunk's successors after expanding its states, which could flip the first violation (`Late`
-/// at x = 600, y = 1 instead of TLC's `Inv` at x = 499, y = 3)
+/// registers with TLCSet — keeps it past a memory budget too, where checking a chunk's
+/// successors after expanding its states could flip the first violation (`Late` at x = 600,
+/// y = 1 instead of TLC's `Inv` at x = 499, y = 3)
 #[test]
 fn an_ordered_run_is_never_searched_out_of_order() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -191,14 +152,23 @@ fn an_ordered_run_is_never_searched_out_of_order() {
     // a budget the model passes, with a directory the search could move to
     let spill = dir.path().join("spill");
     std::fs::create_dir_all(&spill).expect("spill dir");
-    let assert_spills_nothing = |spec: &Path, conf: &Path, threads, bytes| {
-        for budget in [
-            &["--auto-ram", bytes, "--no-dense-bitmap"][..],
-            &["--spill", arg(&spill), "--spill-ram", bytes],
-        ] {
-            assert_compiled_declines(spec, conf, &[&["--threads", threads], budget].concat());
+    let within_budgets = |spec: &Path, conf: &Path, threads, bytes| {
+        let mut runs = Vec::new();
+        for b in crate::harness::active_backends(&["jit", "rustc"]) {
+            for budget in [
+                &["--auto-ram", bytes, "--no-dense-bitmap"][..],
+                &["--spill", arg(&spill), "--spill-ram", bytes],
+            ] {
+                let extra: Vec<String> = [&["--threads", threads], budget]
+                    .concat()
+                    .iter()
+                    .map(|flag| flag.to_string())
+                    .collect();
+                let (code, v) = crate::support::check(spec, conf, b, &extra);
+                runs.push((format!("{b} {extra:?}"), code, v));
+            }
         }
-        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
+        runs
     };
 
     // Late precedes Inv in cfg; TLC (-workers 1) hits Inv at x = 499, y = 3, while checking a
@@ -220,28 +190,6 @@ Inv == PrintT(<<\"inv\", x, y>>) /\\ (x # 499 \\/ y # 3)
 ",
         "INIT Init\nNEXT Next\nINVARIANTS TypeOK Late Inv\n",
     );
-<<<<<<< HEAD
-    assert_compiled_declines(&spec, &conf, &[]);
-    assert_spills_nothing(&spec, &conf, "1", "98304");
-    let (code, v) = crate::support::check(&spec, &conf, AUTO_COLD, &[]);
-    assert_eq!(code, Some(12), "{v}");
-    assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    assert_eq!(
-        v["trace"][1]["vars"],
-        serde_json::json!({"x": 499, "y": 3}),
-        "{v}"
-    );
-||||||| 3e86a7b80
-    assert_compiled_declines(&spec, &conf);
-    let (code, v) = crate::support::check(&spec, &conf, AUTO_COLD, &[]);
-    assert_eq!(code, Some(12), "{v}");
-    assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    assert_eq!(
-        v["trace"][1]["vars"],
-        serde_json::json!({"x": 499, "y": 3}),
-        "{v}"
-    );
-=======
     for b in EVERY_BACKEND {
         let (code, v) = crate::support::check(&spec, &conf, b, &[]);
         assert_eq!(code, Some(12), "{b}: {v}");
@@ -252,7 +200,16 @@ Inv == PrintT(<<\"inv\", x, y>>) /\\ (x # 499 \\/ y # 3)
             "{b}: {v}"
         );
     }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    for (b, code, v) in within_budgets(&spec, &conf, "1", "98304") {
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(counts(&v), (3995, 3995, 2), "{b}: {v}");
+        assert_eq!(
+            v["trace"][1]["vars"],
+            serde_json::json!({"x": 499, "y": 3}),
+            "{b}: {v}"
+        );
+    }
 
     // one state's 1,024 successors, each generated after a register write
     let (spec, conf) = write_spec(
@@ -270,12 +227,15 @@ Next == Fan \\/ Stay
 ",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
     );
-<<<<<<< HEAD
-    assert_compiled_declines(&spec, &conf, &[]);
-    assert_spills_nothing(&spec, &conf, "2", "2048");
-    let (code, v) = crate::support::check(&spec, &conf, AUTO_COLD, &[]);
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(counts(&v), (1025, 2049, 2), "{v}");
+    for b in EVERY_BACKEND {
+        let (code, v) = crate::support::check(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1025, 2049, 2), "{b}: {v}");
+    }
+    for (b, code, v) in within_budgets(&spec, &conf, "2", "2048") {
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1025, 2049, 2), "{b}: {v}");
+    }
 
     let (spec, conf) = write_spec(
         dir.path(),
@@ -283,19 +243,12 @@ Next == Fan \\/ Stay
         &self::spec("PrintLevelBudget", "", ""),
         CFG,
     );
-    assert_spills_nothing(&spec, &conf, "2", "98304");
-||||||| 3e86a7b80
-    assert_compiled_declines(&spec, &conf);
-    let (code, v) = crate::support::check(&spec, &conf, AUTO_COLD, &[]);
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(counts(&v), (1025, 2049, 2), "{v}");
-=======
-    for b in EVERY_BACKEND {
-        let (code, v) = crate::support::check(&spec, &conf, b, &[]);
+    let want = tlc_prints();
+    for (b, code, v) in within_budgets(&spec, &conf, "2", "98304") {
         assert_eq!(code, Some(0), "{b}: {v}");
-        assert_eq!(counts(&v), (1025, 2049, 2), "{b}: {v}");
+        assert_eq!(counts(&v), (10000, 18000, 2), "{b}: {v}");
+        assert!(prints(&v) == want, "{b}: prints differ from TLC's");
     }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 /// An invariant that prints or writes TLC's registers on an initial state the CONSTRAINT
@@ -617,21 +570,6 @@ Inv == {inv}
     }
 
     let (tla_file, conf) = write_spec(dir.path(), "DuplicatePrint", &printing, cfg);
-<<<<<<< HEAD
-    assert_compiled_declines(&tla_file, &conf, &[]);
-    let (code, v) = crate::support::check(&tla_file, &conf, AUTO_COLD, &[]);
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(counts(&v), (501, 1001, 2), "{v}");
-    let want: Vec<String> = (0..=500).map(|x| format!("<<\"inv\", {x}>>")).collect();
-    assert_eq!(prints(&v), want, "{v}");
-||||||| 3e86a7b80
-    assert_compiled_declines(&tla_file, &conf);
-    let (code, v) = crate::support::check(&tla_file, &conf, AUTO_COLD, &[]);
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(counts(&v), (501, 1001, 2), "{v}");
-    let want: Vec<String> = (0..=500).map(|x| format!("<<\"inv\", {x}>>")).collect();
-    assert_eq!(prints(&v), want, "{v}");
-=======
     for b in EVERY_BACKEND {
         let (code, v) = crate::support::check(&tla_file, &conf, b, &[]);
         assert_eq!(code, Some(0), "{b}: {v}");
@@ -639,7 +577,6 @@ Inv == {inv}
         let want: Vec<String> = (0..=500).map(|x| format!("<<\"inv\", {x}>>")).collect();
         assert_eq!(prints(&v), want, "{b}: {v}");
     }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 /// A model that only reads the level reads each state's own depth

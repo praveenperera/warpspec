@@ -15,16 +15,8 @@ use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
 use warpspec_gpu::dense::plain_key;
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
-<<<<<<< HEAD
 use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchEnd, SearchError, Totals};
-use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
-||||||| 3e86a7b80
-use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchError, Totals};
-use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
-=======
-use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchError, Totals};
 use warpspec_lir::meta::{CheckCoverage, ModelMeta, PrunedChecks, PrunedCodes, Stop};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_store::cset;
 use warpspec_store::dense::{AtomicBitmap, Insert};
 use warpspec_store::spill::{Config, Faults, Misses};

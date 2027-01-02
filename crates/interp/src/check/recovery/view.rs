@@ -223,7 +223,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// `want`, as TLC recovers it
     fn close_at(&self, from: &List<Value>, want: &Value, level: u64) -> R<()> {
         self.m
-            .with_levels(level, None, || self.first_of_view_in(from, want, level, WalkOf::Tlc))?
+            .with_levels(level, None, || {
+                self.first_of_view_in(from, want, level, WalkOf::Tlc)
+            })?
             .ok_or_else(|| recovery("a missing lasso closing action"))?;
         Ok(())
     }

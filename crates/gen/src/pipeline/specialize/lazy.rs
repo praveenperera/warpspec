@@ -131,10 +131,9 @@ impl<'a> Spec<'a> {
         }
         let asked = match d {
             Demand::Listed => Demand::Listed,
-            Demand::Value
-            | Demand::Assignment
-            | Demand::Truth(_)
-            | Demand::Injectivity(_) => Demand::Value,
+            Demand::Value | Demand::Assignment | Demand::Truth(_) | Demand::Injectivity(_) => {
+                Demand::Value
+            }
         };
         let (result, reads) =
             self.track_primed_reads(|s| s.as_evaluation(name, next, st, |s| evaluate(s, asked)));

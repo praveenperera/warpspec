@@ -167,7 +167,11 @@ impl<'a> Spec<'a> {
                 .collect(),
         };
         let judge = self.at_levels(Some(ActionLevels::NEXT), |s| {
-            s.judge(&constraints, &candidate, &crate::pipeline::core_ir::Judge::Keep)
+            s.judge(
+                &constraints,
+                &candidate,
+                &crate::pipeline::core_ir::Judge::Keep,
+            )
         });
         let reads = self.close();
         let judge = match judge {

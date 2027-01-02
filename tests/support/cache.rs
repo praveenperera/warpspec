@@ -240,9 +240,7 @@ pub fn cubin() -> Vec<u8> {
     [CUBIN_CACHE_MAGIC, b"\x7fELF"].concat()
 }
 
-/// The hash this build's shared cargo directory is named by
+/// The hash a shared cargo directory of an older release is named by
 pub fn build_hash() -> String {
-    let cache = Cache::new();
-    let (_, doctor) = report(&mut cache.command(&["doctor", "--json"]));
-    doctor["runtime"]["hash"].as_str().unwrap().to_owned()
+    "fedcba9876543210".to_owned()
 }

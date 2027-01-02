@@ -149,12 +149,16 @@ impl RunSettings {
     pub fn fields(&self) -> &'static [&'static str] {
         match self.mode {
             RunMode::Walk { .. } => &[
-                "mode", "depth", "traces", "deadlock", "worker", "seed", "sched", "aril",
+                "mode", "depth", "traces", "deadlock", "worker", "seed", "sched", "aril", "install",
+            ],
+            RunMode::Search { .. } => &[
+                "mode",
+                "deadlock",
+                "worker",
+                "seed",
+                "fingerprint",
                 "install",
             ],
-            RunMode::Search { .. } => {
-                &["mode", "deadlock", "worker", "seed", "fingerprint", "install"]
-            }
         }
     }
 

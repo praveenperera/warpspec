@@ -273,28 +273,6 @@ fn with_case(
         });
         let Some(claim) = claim else { return Ok(None) };
         let (generated, distinct) = package.lir().unwrap().meta.init_counts();
-<<<<<<< HEAD
-        let init = InitCount {
-            generated,
-            distinct,
-        };
-        Ok(Some(ready.accept_walk(&bound, &package, init, claim).map(
-            |done| {
-                let stats = done.simulation.expect("walks").stats;
-                (done.report.verdict, stats.states_generated)
-            },
-        )))
-||||||| 3e86a7b80
-        let init_generated = package.lir().unwrap().meta.init_generated;
-        Ok(Some(
-            ready
-                .accept_walk(&bound, &package, init_generated, claim)
-                .map(|done| {
-                    let stats = done.simulation.expect("walks").stats;
-                    (done.report.verdict, stats.states_generated)
-                }),
-        ))
-=======
         Ok(Some(
             ready
                 .accept_walk(
@@ -313,7 +291,6 @@ fn with_case(
                     (done.report.verdict, stats.states_generated)
                 }),
         ))
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     });
     result.expect("startup")
 }

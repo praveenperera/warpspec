@@ -263,10 +263,7 @@ impl<'a> Spec<'a> {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-            (
-                Demand::Value | Demand::Listed | Demand::Truth(_),
-                Some(frame),
-            ) => Some(frame),
+            (Demand::Value | Demand::Listed | Demand::Truth(_), Some(frame)) => Some(frame),
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)

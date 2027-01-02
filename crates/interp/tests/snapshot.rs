@@ -5,9 +5,8 @@ use std::path::PathBuf;
 
 use warpspec_interp::{
     CapturedInputs, CompileDecline, CompileRequest, CompileTarget, EffectGrant, FinalReport,
-    Limits, NoEffects, Options, Postconditions, PrintPhase, ProbePlatform, Recorded,
-    RunConfig, RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict,
-    startup,
+    Limits, NoEffects, Options, Postconditions, PrintPhase, ProbePlatform, Recorded, RunConfig,
+    RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----

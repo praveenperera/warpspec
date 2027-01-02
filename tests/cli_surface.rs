@@ -1006,13 +1006,7 @@ fn cpu_storage_and_depth_are_resolved_before_device_selection() {
         }
         assert!(refused["stats"].is_null());
         for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
-<<<<<<< HEAD
-            let r = run(off_gpu(flags).args(["--cpu-backend", cpu]), 0);
-||||||| 3e86a7b80
-            let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
-=======
-            let r = run(check(&dir).args(flags).cpu_backend_arg(cpu), 0);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            let r = run(off_gpu(flags).cpu_backend_arg(cpu), 0);
             assert_answered_by(&r, cpu);
             if cpu == "auto" {
                 assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback");

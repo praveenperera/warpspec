@@ -1906,20 +1906,6 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                 }
                 let claim = ExitClaim::new(request, SearchExit::Simulate(walk)).unwrap();
                 let (generated, distinct) = package.lir().unwrap().meta.init_counts();
-<<<<<<< HEAD
-                let init = warpspec_interp::InitCount {
-                    generated,
-                    distinct,
-                };
-                ready.accept_walk(&bound, &package, init, claim)
-||||||| 3e86a7b80
-                ready.accept_walk(
-                    &bound,
-                    &package,
-                    package.lir().unwrap().meta.init_generated,
-                    claim,
-                )
-=======
                 ready.accept_walk(
                     &bound,
                     &package,
@@ -1931,7 +1917,6 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                     None,
                     &[],
                 )
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             },
         );
         if matches!(change, Change::None) {

@@ -277,39 +277,11 @@ fn each_successor_prints_in_order() {
         .arg(&lir)
         .output()
         .expect("run the generator");
-<<<<<<< HEAD
-    let refusal = LowerError::Declined(DeclineReason::UnsupportedEffect {
-        op: None,
-        why: "the compilation is granted no effects".into(),
-    });
-    assert_eq!(generated.status.code(), Some(1), "{generated:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&generated.stderr).trim(),
-        format!("error: {refusal}")
-    );
-    assert!(generated.stdout.is_empty(), "{generated:?}");
-    for artifact in [model, lir, dir.path().join("model.json")] {
-        assert!(!artifact.try_exists().unwrap(), "{}", artifact.display());
-||||||| 3e86a7b80
-    let refusal = LowerError::Declined(DeclineReason::UnsupportedEffect {
-        op: None,
-        why: "the compilation is granted no effects".into(),
-    });
-    assert_eq!(generated.status.code(), Some(1), "{generated:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&generated.stderr).trim(),
-        format!("error: {refusal:?}")
-    );
-    assert!(generated.stdout.is_empty(), "{generated:?}");
-    for artifact in [model, lir, dir.path().join("model.json")] {
-        assert!(!artifact.try_exists().unwrap(), "{}", artifact.display());
-=======
     assert_eq!(generated.status.code(), Some(0), "{generated:?}");
     let source = std::fs::read_to_string(&model).expect("the generated model");
     assert!(source.contains("rt::pr_begin("), "{source}");
     for artifact in [lir, dir.path().join("model.manifest.json")] {
         assert!(artifact.try_exists().unwrap(), "{}", artifact.display());
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 }
 

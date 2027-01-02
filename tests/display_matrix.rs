@@ -4,13 +4,7 @@ mod harness;
 #[path = "support/live_tlc.rs"]
 mod live_tlc;
 
-<<<<<<< HEAD
-use harness::{AUTO_COLD, below_heading, repo, stdout, warpspec};
-||||||| 3e86a7b80
-use harness::{AUTO_COLD, repo, stdout, warpspec};
-=======
-use harness::{AUTO_COLD, stdout, warpspec};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use harness::{AUTO_COLD, below_heading, stdout, warpspec};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

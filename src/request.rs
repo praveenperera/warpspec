@@ -4,10 +4,19 @@ pub(crate) mod limits;
 pub(crate) mod settings;
 use crate::dispatch::{eligibility::Platform, tier0::RacePolicy};
 use crate::{engine, nvrtc, pcal, upgrade};
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, builder::{EnumValueParser, PossibleValue, TypedValueParser},};
+use clap::{
+    ArgGroup, Args, Parser, Subcommand, ValueEnum,
+    builder::{EnumValueParser, PossibleValue, TypedValueParser},
+};
 pub(crate) use limits::tlc_options;
 use settings::{LiveSpillRam, Note, Setting, Settings};
-use std::{env, ffi::{OsStr, OsString}, num::NonZeroU32, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    num::NonZeroU32,
+    path::PathBuf,
+    process::ExitCode,
+};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;

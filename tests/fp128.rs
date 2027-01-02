@@ -344,24 +344,8 @@ Inv == x < 3
             },
         ),
     ] {
-<<<<<<< HEAD
-        let storage = policy(
-            Storage {
-                table,
-                workers: std::num::NonZeroUsize::new(2),
-                ..Default::default()
-            },
-||||||| 3e86a7b80
-        let mut storage = policy(
-            Storage {
-                table,
-                workers: std::num::NonZeroUsize::new(2),
-                ..Default::default()
-            },
-=======
-        let mut storage = Storage {
+        let storage = Storage {
             table,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             memory,
             workers: std::num::NonZeroUsize::new(2),
             ..Default::default()

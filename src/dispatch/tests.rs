@@ -203,7 +203,12 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         reason: "no temporal support".to_owned().try_into().unwrap(),
     };
     assert!(matches!(
-        claim_decline(&unsupported, &Storage::default(), UNLISTED, &mut report::Output::default()),
+        claim_decline(
+            &unsupported,
+            &Storage::default(),
+            UNLISTED,
+            &mut report::Output::default()
+        ),
         Ok(Fallback {
             kind: FallbackKind::Unsupported,
             ..
@@ -235,9 +240,14 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         Ok(Fallback { why: ref message, kind: FallbackKind::Encoding(None), .. }) if message == &format!("a value left the {} runner's encoding", crate::engine::RUNNER)
     ));
     assert!(matches!(
-        claim_decline(&encoding, &Storage::default(), UNLISTED, &mut report::Output::default())
-            .unwrap()
-            .into_forced(),
+        claim_decline(
+            &encoding,
+            &Storage::default(),
+            UNLISTED,
+            &mut report::Output::default()
+        )
+        .unwrap()
+        .into_forced(),
         Ok(report::Completion::RunnerEncoding {
             cause: report::EncodingCause::Unnamed,
             ..
@@ -250,7 +260,12 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         reason: None,
     };
     assert!(matches!(
-        claim_decline(&unknown, &Storage::default(), UNLISTED, &mut report::Output::default()),
+        claim_decline(
+            &unknown,
+            &Storage::default(),
+            UNLISTED,
+            &mut report::Output::default()
+        ),
         Err(Stop::Fault(_))
     ));
     let typed_encoding = ClaimStop::Encoding {
@@ -264,9 +279,14 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             if message.contains(warpspec_abi::TrapReason::Capacity.description())
     ));
     assert!(matches!(
-        claim_decline(&typed_encoding, &Storage::default(), UNLISTED, &mut report::Output::default())
-            .unwrap()
-            .into_forced(),
+        claim_decline(
+            &typed_encoding,
+            &Storage::default(),
+            UNLISTED,
+            &mut report::Output::default()
+        )
+        .unwrap()
+        .into_forced(),
         Ok(report::Completion::RunnerEncoding {
             cause: report::EncodingCause::Trap(warpspec_abi::TrapReason::Capacity),
             ..
@@ -276,7 +296,12 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         limit: warpspec_abi::CapacityKind::TableFull,
     };
     assert!(matches!(
-        claim_decline(&capacity, &Storage::default(), UNLISTED, &mut report::Output::default()),
+        claim_decline(
+            &capacity,
+            &Storage::default(),
+            UNLISTED,
+            &mut report::Output::default()
+        ),
         Err(Stop::TableFull(_))
     ));
 }
@@ -874,8 +899,13 @@ fn every_trap_stage_survives_the_runner_wire() {
             let claim = ClaimStop::from_trap_at(site, Some(reason), stage);
             let encoded = serde_json::to_vec(&claim).unwrap();
             let decoded = serde_json::from_slice(&encoded).unwrap();
-            let fallback =
-                claim_decline(&decoded, &Storage::default(), UNLISTED, &mut report::Output::default()).unwrap();
+            let fallback = claim_decline(
+                &decoded,
+                &Storage::default(),
+                UNLISTED,
+                &mut report::Output::default(),
+            )
+            .unwrap();
             assert_eq!(fallback.kind, FallbackKind::Trapped(reason, stage));
             let forced = fallback.into_forced();
             match reason.class() {
@@ -930,7 +960,8 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
                         .unwrap();
                     let package = pipeline::compile(&input, Default::default()).unwrap();
                     output.generated(&package, std::time::Duration::ZERO);
-                    let fallback = claim_decline(&stop, &Storage::default(), UNLISTED, &mut output)?;
+                    let fallback =
+                        claim_decline(&stop, &Storage::default(), UNLISTED, &mut output)?;
                     policy.decline(ready, fallback, &mut race, &mut output)
                 },
             );

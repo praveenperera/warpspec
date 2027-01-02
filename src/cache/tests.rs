@@ -108,7 +108,12 @@ fn retired(root: &std::path::Path, bytes: u64) -> [std::path::PathBuf; 3] {
     use sha2::{Digest, Sha256};
     [
         (Runner, "a".repeat(20), "runner", 100),
-        (Target, "b".repeat(16), "target/release/deps/libserde-1a2b.rlib", bytes),
+        (
+            Target,
+            "b".repeat(16),
+            "target/release/deps/libserde-1a2b.rlib",
+            bytes,
+        ),
         (Runtime, "b".repeat(16), "lib.rs", 100),
     ]
     .map(|(tree, name, held, bytes)| {
@@ -153,8 +158,8 @@ fn the_default_limit_removes_what_old_releases_built_before_any_image() {
         assert!(image.exists());
         retired.map(|dir| dir.exists())
     };
-    // a runner goes by age, and what built runners goes at any limit
-    assert_eq!(trim(1 << 20), [true, false, false]);
+    // runners and build directories stay within the limit, runtime sources go at any
+    assert_eq!(trim(1 << 20), [true, true, false]);
     assert!(!trim(128 << 20)[1]);
 }
 
