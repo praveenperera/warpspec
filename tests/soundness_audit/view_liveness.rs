@@ -622,8 +622,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
-                let compiled = matches!(backend, "jit" | "rustc") || mode.contains(&"--spill");
-                if compiled {
+                if matches!(backend, "jit" | "rustc") {
                     // even with no pruned state a compiled loop must return to its
                     // concrete representative, not merely to a state with the same view
                     assert_eq!(code, Some(1), "{at}: {v}");
@@ -678,10 +677,7 @@ fn a_view_lasso_must_replay_every_selected_step_even_when_pruned() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
-                if spec == "ViewPrunedCycle"
-                    && !matches!(backend, "jit" | "rustc")
-                    && !mode.contains(&"--spill")
-                {
+                if spec == "ViewPrunedCycle" && !matches!(backend, "jit" | "rustc") {
                     assert_eq!(code, Some(13), "{at}: {v}");
                     assert_eq!(v["violation"]["property"], "Live", "{at}: {v}");
                     assert_eq!(counts(&v), (3, 6, 3), "{at}: {v}");

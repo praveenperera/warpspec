@@ -518,6 +518,22 @@ impl Output {
         }
     }
 
+    /// Tells the user `note` now, and in the report beside the settings
+    pub(crate) fn note(&mut self, note: Note) {
+        if self.notes_on_stderr() {
+            eprintln!("note: {note}");
+        }
+        self.settings.push(note);
+    }
+
+    /// Whether the spec has no variables, so the check searches nothing
+    fn searches_nothing(&self) -> bool {
+        matches!(
+            self.compile_stop,
+            Some(CompileStop::Cause(FallbackKind::Routed(Route::Stateless)))
+        )
+    }
+
     fn notes_on_stderr(&self) -> bool {
         // `warpspec tlc` keeps stdout for TLC's messages and is quiet about its own
         !self.json && (!self.quiet || self.tlc.is_some())
@@ -531,7 +547,7 @@ impl Output {
             Path::Interpreter | Path::Fallback(_) => true,
             Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_) => false,
         };
-        if !interpreted {
+        if !interpreted || self.searches_nothing() {
             return None;
         }
         let graph = || match self.graph_budget? {

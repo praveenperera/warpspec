@@ -5,7 +5,7 @@
 //! interpreter holds the decision made here rather than one of its own
 use super::room::{Room, StorageOption};
 use super::{Route, tier0::Alone};
-use crate::request::settings::{GraphBudget, LiveSpillRam};
+use crate::request::settings::{GraphBudget, LiveSpillRam, Note};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -60,7 +60,10 @@ impl MayInterpret {
 /// Why only a compiled search may answer, which bars the interpreter from the check
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NeedsCompiled {
+    /// A search that saves checkpoints
     Checkpoint,
+    /// A search that goes on from one
+    Recover,
     /// A compact table, a spill budget or a fixed frontier for the interpreter the command names
     Named,
     /// A compact table for a temporal check, whose graph needs the states it drops
@@ -70,7 +73,9 @@ pub(crate) enum NeedsCompiled {
 impl NeedsCompiled {
     pub(super) fn why(self) -> &'static str {
         match self {
-            Self::Checkpoint => "checkpoint recovery requires a compiled CPU search",
+            Self::Checkpoint | Self::Recover => {
+                "checkpoint recovery requires a compiled CPU search"
+            }
             Self::Named => {
                 "compact tables, spill budgets and fixed frontiers require a compiled CPU search"
             }
@@ -110,7 +115,9 @@ fn needs_compiled(asked: &Asked<'_>) -> Option<NeedsCompiled> {
         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu == Cpu::Interp,
         Backend::Gpu { .. } => false,
     };
-    if checkpoint.is_some() || recover.is_some() {
+    if recover.is_some() {
+        Some(NeedsCompiled::Recover)
+    } else if checkpoint.is_some() {
         Some(NeedsCompiled::Checkpoint)
     } else {
         (named && stores(asked).is_some()).then_some(NeedsCompiled::Named)
@@ -318,6 +325,10 @@ impl Plan {
         }
         let graph_budget = self.graph_budget(ready.has_liveness());
         let interpreter = match self.storage.table {
+            // without variables there is no search, so there is nothing to save
+            _ if ready.is_stateless() && self.barred == Some(NeedsCompiled::Checkpoint) => {
+                Ok(MayInterpret { room: self.room })
+            }
             Keys::Compact(_) if ready.has_liveness() => {
                 Err(self.barred.unwrap_or(NeedsCompiled::CompactLiveness))
             }
@@ -349,6 +360,12 @@ impl DispatchPlan<'_> {
             (Ok(_), Some(_)) => Err(Alone::GraphBudget),
             (Ok(may), None) => Ok(may),
         }
+    }
+
+    /// What the check tells its user about the options its `route` to the interpreter leaves idle
+    pub(super) fn idle(&self, route: Route) -> Option<Note> {
+        let saves = self.options.storage.checkpoint.checkpoint.is_some();
+        (route == Route::Stateless && saves).then_some(Note::NothingToSave)
     }
 
     /// Why the interpreter searches for the check with no compiled attempt, if it does. `streams`

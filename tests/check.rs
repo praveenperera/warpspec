@@ -2320,6 +2320,56 @@ mod StatelessSpec {
         v
     }
 
+    /// No option on how a search keeps its states takes the answer away from a check that
+    /// searches nothing, whichever engine is named
+    #[test]
+    fn storage_options_change_no_answer() {
+        let passed = (0, "ok", None, ZERO);
+        let evaluation = (75, "error", Some("init_evaluation"), ZERO);
+        for (module, cfg, expected) in [
+            ("StatelessSpec", "StatelessSpec", passed),
+            ("StatelessInit", "StatelessInit", passed),
+            ("StatelessSpecDiv", "StatelessSpecDiv", evaluation),
+            ("StatelessSpecError", "StatelessSpecError", evaluation),
+            ("StatelessSpecError", "StatelessSpecErrorProp", evaluation),
+        ] {
+            let spec = format!("specs/regress/{module}.tla");
+            let cfg = format!("specs/regress/{cfg}.cfg");
+            for backend in ["auto", AUTO_COLD, "jit"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (saves, files) = (dir.path().join("saves"), dir.path().join("files"));
+                let (saves, files) = (saves.to_str().unwrap(), files.to_str().unwrap());
+                for mode in [
+                    &["--compact", "1"][..],
+                    &["--compact", "1", "--slots", "1", "--spill", files],
+                    &["--spill", files, "--spill-ram", "0"],
+                    &["--auto-ram", "1"],
+                    &["--slots", "1"],
+                    &["--frontier", "1"],
+                    &["--checkpoint", saves],
+                ] {
+                    let v = check_mode(&spec, &cfg, backend, mode, expected);
+                    let at = format!("{cfg} {backend} {mode:?}: {v}");
+                    let saved = v["notes"].as_array().unwrap().iter().any(|note| {
+                        note.as_str()
+                            .unwrap()
+                            .starts_with("--checkpoint saved nothing")
+                    });
+                    assert_eq!(saved, mode[0] == "--checkpoint", "{at}");
+                    assert!(v["checkpoint"].is_null(), "{at}");
+                    if expected.0 == 0 && !saved {
+                        assert_eq!(v["storage"]["keeps"], "nothing", "{at}");
+                    }
+                }
+                assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+                // nothing was saved, so there is nothing to go on from
+                let args = ["check", &spec, &cfg, "--cpu-backend", backend, "--json"];
+                let out = run(&[&args[..], &["--recover", saves]].concat());
+                assert_eq!(out.status.code(), Some(1), "{cfg} {backend}");
+            }
+        }
+    }
+
     #[test]
     fn regression_fixtures() {
         let passed = (0, "ok", None, ZERO);

@@ -228,6 +228,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     r.race_policy.admits(tier0::Alone::Interpreter)?;
                     race.give_up();
                     output.record_fallback(FallbackKind::Routed(route));
+                    if let Some(note) = plan.idle(route) {
+                        output.note(note);
+                    }
                     return interpret_only(ready, plan.interpreter(), &mut output);
                 }
                 let engines = Engines {

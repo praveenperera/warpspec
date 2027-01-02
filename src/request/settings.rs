@@ -141,6 +141,8 @@ pub(crate) enum Note {
     /// The interpreter searched without the budget of [`Setting::LiveSpillRam`], as its state
     /// graph stays in memory
     GraphInMemory,
+    /// The spec has no variables, so no search saves a checkpoint
+    NothingToSave,
 }
 
 impl fmt::Display for Note {
@@ -159,6 +161,10 @@ impl fmt::Display for Note {
                 f,
                 "{} wrote no file: the interpreter searched, which keeps whole states in memory",
                 option.flag()
+            ),
+            Self::NothingToSave => write!(
+                f,
+                "--checkpoint saved nothing: the spec has no variables, so there is no search"
             ),
             Self::GraphInMemory => write!(
                 f,

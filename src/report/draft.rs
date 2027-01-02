@@ -249,6 +249,7 @@ fn storage(output: &Output, evidence: &SearchEvidence) -> Option<Value> {
     };
     let (keeps, bounds) = match &evidence.index {
         Some(index) => (json!(index)["kind"].take(), output.room.compiled()),
+        None if output.searches_nothing() => (json!("nothing"), output.room.interpreted()),
         None if interpreted => (json!("whole_states"), output.room.interpreted()),
         None => (json!("nothing"), output.room.interpreted()),
     };

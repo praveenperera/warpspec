@@ -1781,6 +1781,9 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
         assert!(v["trace"].is_null(), "dfid {b}: {v}");
 
         for extra in [&[][..], &["--slots", "16"], &["--compact", "64"]] {
+            if b == "interp" && extra == ["--compact", "64"] {
+                continue;
+            }
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
             let answer = Answer::new(75, (0, 1, 1));
             answer.assert(&format!("bfs {b} {extra:?}"), code, &v);

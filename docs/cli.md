@@ -167,6 +167,8 @@ A storage option says how a compiled search keeps its states. Where the compiler
 
 The bytes are resident memory added after the interpreter takes over, shared by every worker. Without an option that sets bytes the interpreter may use three quarters of the available memory, as in a plain check. A search that reaches the limit stops with exit 1 and no answer, and gives the limit and the option to raise. An answer's JSON report has the limits and the memory the search added in [`storage`](#json-storage), and a note says when a spill option wrote no file. The interpreter keeps more bytes per state than a compiled search, so it can stop under a budget that a compiled search would meet by writing files.
 
+A spec without variables has no search, so no storage option changes its answer. `--checkpoint` then saves nothing and a note says so.
+
 A temporal check with `--compact` needs a compiled search, because its graph needs the states that a compact table drops. `--compact` does not support `VIEW`. Checkpoints need a compiled search too.
 
 #### Spill files

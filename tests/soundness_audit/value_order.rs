@@ -1125,8 +1125,7 @@ Inv == ~({1, 2} \in s)
         }
     }
 
-    // default auto mode with a compiled-only storage flag (`--compact`) must keep the runner's
-    // `unsettled` reason instead of downgrading it to `unsupported` via the interpreter gate
+    // under `--compact` the default check hands the spec the runner declined to the interpreter
     let dir = tempfile::tempdir().expect("tempdir");
     let (tla_path, cfg_path) = crate::support::write_spec(dir.path(), "M", runtime_set_probe, cfg);
     let out = crate::harness::run(&[
@@ -1139,16 +1138,8 @@ Inv == ~({1, 2} \in s)
         "--json",
     ]);
     let report = crate::harness::json(&out);
-    assert_eq!(out.status.code(), Some(1), "auto --compact: {report}");
-    assert_eq!(report["result"], "stopped", "auto --compact: {report}");
-    assert_eq!(
-        report["error"]["reason"], "unsettled",
-        "auto --compact: {report}"
-    );
-    assert!(
-        report["stats"].is_null() && report["trace"].is_null() && report["violation"].is_null(),
-        "auto --compact: {report}"
-    );
+    let at = "auto --compact runtime set probe";
+    assert_report(at, out.status.code(), report, &Tlc::Passed((2, 2, 2)));
 
     // runtime arena true kind clash (`1 \in {"a"}`) still raises TLC's evaluation error on
     // every backend once `s` becomes nonempty

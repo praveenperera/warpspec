@@ -345,6 +345,11 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
                                 (Some(2), Some(2)),
                                 "{at}"
                             );
+                        } else if mode.iter().any(|flag| flag == "--spill-ram") {
+                            // the permutations take more than the 64 MiB `--spill-ram 0` allows
+                            assert_eq!(code, Some(1), "{at}");
+                            assert_eq!(v["error"]["kind"], "capacity", "{at}");
+                            assert!(v["trace"].is_null(), "{at}");
                         } else {
                             assert_eq!(code, Some(255), "{at}");
                             assert_eq!(v["violation"], Value::Null, "{at}");
