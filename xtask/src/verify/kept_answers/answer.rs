@@ -415,7 +415,7 @@ static STATE: LazyLock<Regex> =
 const STATE_PRINTED: &str = "2217";
 const STATE_WITHOUT_ACTION: &str = "2216";
 /// "The behavior up to this point is", which has an error's severity
-const BEHAVIOR: &str = "2121";
+pub(super) const BEHAVIOR: &str = "2121";
 const STUTTERING: &str = "2218";
 const BACK_TO_STATE: &str = "2122";
 const TOTALS: &str = "2199";

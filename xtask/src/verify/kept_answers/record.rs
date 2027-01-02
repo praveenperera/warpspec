@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
 use super::gpu::{FalseYes, GpuBackend, GpuGave, GpuRecord};
+use super::matrix::{self, matrix};
 use super::options::{self, List, Lists};
 use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 use crate::verify::release_record::Sha256Digest;
@@ -698,12 +699,15 @@ impl Panel {
         let path = root.join(DIR).join("panel.toml");
         let text =
             fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
-        let panel: Self =
+        let mut panel: Self =
             toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?;
         let mut ids = BTreeSet::new();
-        for case in &panel.cases {
+        for case in panel.cases.iter().chain(&matrix().cases) {
             ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
         }
+        let crossed = matrix::Rows::load(root)?;
+        let cases = (matrix().cases.iter()).filter(|case| !crossed.drops(&case.id));
+        panel.cases.extend(cases.cloned());
         Ok(panel)
     }
 
@@ -738,7 +742,9 @@ impl Record {
         let lists = option_lists(root)?;
         let gpu = GpuCases::load(root, &panel)?;
         gpu.ensure_every_example(root, &panel)?;
-        let record = Self {
+        let crossed = matrix::Rows::load(root)?;
+        crossed.check()?;
+        let mut record = Self {
             rows: read_rows(&root.join(DIR).join("cases"), |row: &Row| &row.case.id)?,
             options: read_rows(&root.join(DIR).join("options"), |row: &options::Row| {
                 &row.list.id
@@ -762,6 +768,8 @@ impl Record {
             panel,
             gpu: GpuRecord::load(root)?,
         };
+        record.rows.extend(crossed.cases);
+        record.options.extend(crossed.options);
         record.check(&lists)?;
         let cases = record.gpu_cases().map(|case| &case.id);
         record.gpu.check(&record.panel.baseline, cases)?;
@@ -784,7 +792,7 @@ impl Record {
         Ok(record)
     }
 
-    fn check(&self, lists: &[List]) -> Result<()> {
+    pub fn check(&self, lists: &[List]) -> Result<()> {
         for case in self.panel.cases() {
             let row = self
                 .rows
@@ -831,10 +839,20 @@ impl Record {
         Ok(())
     }
 
-    /// Every case that has an answer in `gpu.json`
+    /// What `scope` runs: the matrix is for the nightly run and a release
+    pub fn for_scope(self, scope: Scope) -> Self {
+        match scope {
+            Scope::Engines | Scope::Gpu => self.only(|id| !matrix().has(id)),
+            Scope::Full | Scope::Release => self,
+        }
+    }
+
+    /// Every case that has an answer in `gpu.json`, which the matrix has none in
     pub fn gpu_cases(&self) -> impl Iterator<Item = &Case> {
         let gpu_only = self.gpu_only.iter().map(|only| &only.case);
-        self.rows.values().map(|row| &row.case).chain(gpu_only)
+        let panel =
+            (self.rows.values().map(|row| &row.case)).filter(|case| !matrix().has(&case.id));
+        panel.chain(gpu_only)
     }
 
     /// Whether the baseline needs minutes to say what a GPU makes of the case
@@ -886,12 +904,15 @@ impl Record {
 pub(super) fn option_lists(root: &Path) -> Result<Vec<List>> {
     let path = root.join(DIR).join("options.toml");
     let text = fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
-    let lists: Lists =
+    let mut lists: Lists =
         toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?;
     let mut ids = BTreeSet::new();
-    for list in &lists.runs {
+    for list in lists.runs.iter().chain(&matrix().lists) {
         ensure!(ids.insert(&list.id), "{} is listed twice", list.id);
     }
+    let crossed = matrix::Rows::load(root)?;
+    let crossings = (matrix().lists.iter()).filter(|list| !crossed.drops(&list.id));
+    lists.runs.extend(crossings.cloned());
     Ok(lists.runs)
 }
 
@@ -932,6 +953,9 @@ pub(super) fn inputs(root: &Path, case: &Case) -> Result<Inputs> {
 
 /// The same, with the modules `words` mention and those of the model TLC answers
 pub(super) fn inputs_naming(root: &Path, case: &Case, words: &[String]) -> Result<Inputs> {
+    if let Some(files) = matrix().files(&case.id) {
+        return Ok(Inputs(files.clone()));
+    }
     let mut files = model_files(root, &case.id, (&case.spec, &case.cfg), words)?;
     if let Some(ForTlc { spec, cfg }) = &case.for_tlc {
         for (name, bytes) in model_files(root, &case.id, (spec, cfg), &[])? {

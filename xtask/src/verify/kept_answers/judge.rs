@@ -913,7 +913,7 @@ impl Shards {
         self.share(record.gpu_cases())
     }
 
-    fn share<T>(self, items: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
+    pub fn share<T>(self, items: impl Iterator<Item = T>) -> impl Iterator<Item = T> {
         items.skip(self.index - 1).step_by(self.total)
     }
 }

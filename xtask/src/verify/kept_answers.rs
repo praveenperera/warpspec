@@ -14,6 +14,7 @@ mod differences;
 mod gpu;
 mod history;
 mod judge;
+mod matrix;
 mod open_losses;
 mod options;
 mod record;
@@ -26,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
+use std::sync::Mutex;
 
 use clap::{Args, Subcommand};
 use color_eyre::eyre::{Report, Result, WrapErr, ensure};
@@ -36,6 +38,7 @@ use self::answer::Run;
 use self::differences::Differences;
 use self::gpu::{Column, GpuBackend, GpuRecord, GpuSaid, Said};
 use self::judge::{Evidence, Failure, Judgement, Loss, Runs, Shards};
+use self::matrix::{Crossed, matrix};
 use self::open_losses::{Cell, OpenLosses};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
@@ -173,6 +176,9 @@ pub struct CaptureArgs {
     case: Vec<String>,
     #[arg(long, default_value_t = 4)]
     jobs: usize,
+    /// Write only the Kth of N parts of the rows
+    #[arg(long, value_name = "K/N")]
+    shard: Option<Shards>,
 }
 
 #[derive(Debug, Args)]
@@ -214,7 +220,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
             Ok(true)
         }
         Command::Judge(args) => {
-            let shipped = shipped(root)?;
+            let shipped = shipped(root)?.for_scope(args.scope);
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
             let evidence = joined(&args.evidence, &shipped.record.digests()?)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
@@ -370,7 +376,7 @@ fn runs_in(
 }
 
 fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
-    let mut shipped = shipped(root)?;
+    let mut shipped = shipped(root)?.for_scope(args.run.scope);
     if !args.case.is_empty() {
         shipped.record = shipped.record.named(&args.case)?;
     }
@@ -444,6 +450,7 @@ fn closes(root: &Path, args: &ClosesArgs) -> Result<()> {
         record,
         differences,
         mut open,
+        ..
     } = shipped(root)?;
     let named: BTreeSet<_> = open.cells().map(|cell| cell.place().0.clone()).collect();
     let record = record.only(|id| named.contains(id));
@@ -491,9 +498,20 @@ fn closes(root: &Path, args: &ClosesArgs) -> Result<()> {
 
 /// Everything a build is judged against, as the checkout has it
 struct Shipped {
+    /// The models of the matrix that TLC ends in another way than they were written for
+    dropped: usize,
     record: Record,
     differences: Differences,
     open: OpenLosses,
+}
+
+impl Shipped {
+    fn for_scope(self, scope: Scope) -> Self {
+        Self {
+            record: self.record.for_scope(scope),
+            ..self
+        }
+    }
 }
 
 /// Reads `results/kept-answers`, and fails where its files do not agree
@@ -504,6 +522,7 @@ fn shipped(root: &Path) -> Result<Shipped> {
     let open = OpenLosses::load(root)?;
     open.check(&record)?;
     Ok(Shipped {
+        dropped: matrix::Rows::load(root)?.dropped(),
         record,
         differences,
         open,
@@ -512,6 +531,7 @@ fn shipped(root: &Path) -> Result<Shipped> {
 
 fn report(
     Shipped {
+        dropped,
         record,
         differences,
         open,
@@ -554,6 +574,11 @@ fn report(
         .map(|row| scope.modes().len() - row.modes(scope).count())
         .sum();
     println!("not run: {unknown} searches that TLC or the previous release did not finish");
+    if *dropped > 0 {
+        println!(
+            "not in the matrix: {dropped} models TLC ends in another way than they were written for"
+        );
+    }
     let left_out: Vec<_> = scope.leaves_out().map(|mode| mode.to_string()).collect();
     if !left_out.is_empty() {
         println!("not run: {}", left_out.join(", "));
@@ -584,7 +609,9 @@ fn report(
 /// Holds the record to what the release itself does, and the judge to accepting the release
 /// wherever it matched TLC
 fn baseline(root: &Path, args: &BaselineArgs) -> Result<bool> {
-    let record = Record::load(root)?;
+    let whole = Record::load(root)?;
+    let inputs = reuse::Inputs::of(root, &whole)?;
+    let record = whole.for_scope(args.run.scope);
     args.run.shard().ensure_cases(&record)?;
     let Some(path) = &args.passed else {
         return baseline_runs(root, &record, &args.run);
@@ -594,7 +621,7 @@ fn baseline(root: &Path, args: &BaselineArgs) -> Result<bool> {
         scope: args.run.scope,
         shard: args.run.shard(),
         at: Seconds::now()?,
-        inputs: reuse::Inputs::of(root, &record)?,
+        inputs,
     };
     let earlier = if args.always {
         Err(MustRun::Asked)
@@ -859,10 +886,26 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
     for dir in [&cases_dir, &options_dir] {
         fs::create_dir_all(dir)?;
     }
+    let known = matrix::Rows::load(root)?;
     let wanted = |dir: &Path, id: &CaseId| {
+        let has = || {
+            dir.join(id.file()).is_file()
+                || known.cases.contains_key(id)
+                || known.options.contains_key(id)
+        };
         let named = args.case.iter().any(|name| *name == id.to_string());
-        named || args.case.is_empty() && !dir.join(id.file()).is_file()
+        named || args.case.is_empty() && !has()
     };
+    let shard = args.shard.unwrap_or(Shards::ALL);
+    let missing_cases = panel
+        .cases()
+        .iter()
+        .filter(|one| wanted(&cases_dir, &one.id));
+    let missing_cases: Vec<_> = shard.share(missing_cases).collect();
+    let missing_lists = lists.iter().filter(|one| wanted(&options_dir, &one.id));
+    let missing_lists: Vec<_> = shard.share(missing_lists).collect();
+    let crossed = Mutex::new(matrix::Rows::load(root)?);
+    let cross = |row: Crossed| crossed.lock().expect("no writer panics").add(root, row);
     let work = tempfile::tempdir()?;
     let warpspec = Warpspec {
         bin: release(&panel.baseline, work.path())?,
@@ -870,6 +913,12 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
     let oracle = Oracle::in_tools(&tools_dir(root, None)?, TIMEOUT).map_err(Report::msg)?;
     let case = |case: &Case| -> Result<()> {
         let inputs = record::inputs(root, case)?;
+        if let Some(wanted) = matrix().outcome(&case.id) {
+            let ended = run::ended(&oracle, case, &inputs)?;
+            if ended != Some(wanted) {
+                return cross(Crossed::Dropped(case.id.clone(), ended));
+            }
+        }
         let tlc = run::tlc(&oracle, case, &inputs)?;
         let was = PerMode::try_from_fn(|mode| {
             let run = warpspec.run(case, &inputs, mode)?;
@@ -883,6 +932,9 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             baseline: panel.baseline.version.clone(),
             was,
         };
+        if matrix().has(&case.id) {
+            return cross(Crossed::Case(Box::new(row)));
+        }
         write_row(&cases_dir, &case.id, &row)
     };
     let list = |list: &List| -> Result<()> {
@@ -896,16 +948,21 @@ fn capture(root: &Path, args: &CaptureArgs) -> Result<()> {
             was: list.run(&warpspec.bin, &inputs)?,
         };
         row.check(list, &panel.tlc, &panel.baseline.version)?;
+        if matrix().has(&list.id) {
+            return cross(Crossed::Options(Box::new(row)));
+        }
         write_row(&options_dir, &list.id, &row)
     };
+    let drops = |list: &List| crossed.lock().expect("no writer panics").drops(&list.id);
     let failures: Vec<_> = pool(args.jobs)?.install(|| {
-        let cases = (panel.cases().par_iter())
-            .filter(|one| wanted(&cases_dir, &one.id))
-            .filter_map(|one| case(one).err().map(|e| format!("{}: {e:#}", one.id)));
-        let lists = (lists.par_iter())
-            .filter(|one| wanted(&options_dir, &one.id))
+        let cases: Vec<_> = (missing_cases.par_iter())
+            .filter_map(|one| case(one).err().map(|e| format!("{}: {e:#}", one.id)))
+            .collect();
+        // a model TLC ends in another way has no command lines either
+        let lists = (missing_lists.par_iter())
+            .filter(|one| !drops(one))
             .filter_map(|one| list(one).err().map(|e| format!("{}: {e:#}", one.id)));
-        lists.chain(cases).collect()
+        cases.into_par_iter().chain(lists).collect()
     });
     ensure!(failures.is_empty(), "no row for:\n{}", failures.join("\n"));
     Ok(())

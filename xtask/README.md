@@ -696,6 +696,14 @@ The owner is the branch whose build gives the answer back, or `nobody`. `closes`
 answers on that build, writes the owners and prints each wrong answer it met. The first branch that
 closes an entry keeps it while its build does.
 
+The matrix has every way a search can end beside each pair of features: 15 outcomes, such as a
+deadlock or an error in `VIEW`, against none, one and two of `SYMMETRY`, `VIEW`, `CONSTRAINT` and the
+others that `xtask/src/verify/kept_answers/matrix.rs` names. That file writes the small models, which
+fail at their third step. Command lines add what no mode has, such as `--coverage` or two options
+together. The rows are in `results/kept-answers/matrix/`, one file for each outcome. A new outcome,
+feature or setting in that file fails the record's test until `capture` has written its rows.
+`--scope engines` leaves the matrix out.
+
 #### Which cases a GPU takes
 
 `gpu.json` says of every case whether v0.4.0 would check it on a GPU, with CUDA and with Metal:

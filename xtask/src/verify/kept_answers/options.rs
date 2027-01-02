@@ -75,6 +75,27 @@ pub(super) struct Row {
 }
 
 impl List {
+    /// A command line of `warpspec check`, and the options that ask TLC the same
+    pub fn crossing(
+        id: CaseId,
+        spec: PathBuf,
+        cfg: String,
+        args: Vec<String>,
+        tlc: Vec<String>,
+    ) -> Self {
+        let ask = Ask::Check {
+            args,
+            tlc: Some(tlc),
+        };
+        Self {
+            id,
+            spec,
+            cfg,
+            ask,
+            env: BTreeMap::new(),
+        }
+    }
+
     fn case(&self) -> Case {
         Case {
             id: self.id.clone(),

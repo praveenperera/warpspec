@@ -5,6 +5,7 @@ use std::path::Path;
 
 use color_eyre::eyre::{Result, WrapErr, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::gpu::GpuRecord;
 use super::open_losses::{Cell, OpenLosses, Place};
@@ -93,15 +94,35 @@ pub(super) fn check(root: &Path, base: &str) -> Result<bool> {
 }
 
 fn rows(root: &Path, commit: &str) -> Result<Rows> {
-    let [cases, options] = ["cases", "options"].map(|part| format!("{DIR}/{part}/"));
-    git(root, &["ls-tree", "--name-only", commit, &cases, &options])?
-        .lines()
-        .map(|path| {
-            let text = git(root, &["show", &format!("{commit}:{path}")])?;
-            let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-            Ok((name, format!("{text}\n")))
-        })
-        .collect()
+    let [cases, options, matrix] =
+        ["cases", "options", "matrix"].map(|part| format!("{DIR}/{part}/"));
+    let files = |dirs: &[&str]| -> Result<Vec<(String, String)>> {
+        git(root, &[&["ls-tree", "--name-only", commit], dirs].concat())?
+            .lines()
+            .map(|path| {
+                Ok((
+                    path.to_owned(),
+                    git(root, &["show", &format!("{commit}:{path}")])?,
+                ))
+            })
+            .collect()
+    };
+    let mut rows = Rows::new();
+    for (path, text) in files(&[&cases, &options])? {
+        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        rows.insert(name, format!("{text}\n"));
+    }
+    for (path, text) in files(&[&matrix])? {
+        rows.extend(crossed(&text).wrap_err_with(|| format!("{path} at {commit}"))?);
+    }
+    Ok(rows)
+}
+
+/// The rows of one outcome's crossings, each as a file of its own would be
+pub(super) fn crossed(text: &str) -> Result<Rows> {
+    let parts: BTreeMap<String, BTreeMap<CaseId, Value>> = serde_json::from_str(text)?;
+    let rows = parts.into_values().flatten();
+    Ok(rows.map(|(id, row)| (id.file(), row.to_string())).collect())
 }
 
 /// The list at `commit`, or none before there was one

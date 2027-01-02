@@ -15,6 +15,7 @@ use super::history::{self, Change, GpuChange, OpenLoss, Rows};
 use super::judge::{
     Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, cover, judge,
 };
+use super::matrix::{self, Outcome, matrix};
 use super::open_losses::{self, Cell, Kept, OpenLosses, Place};
 use super::options::{self, Ran};
 use super::record::{
@@ -2251,6 +2252,134 @@ fn an_open_loss_is_added_only_with_an_entry() {
     );
     assert_eq!(history::added(&open, &open, &[]), Vec::<String>::new());
     assert_eq!(history::added(&open, &none, &[]), Vec::<String>::new());
+}
+
+#[test]
+fn every_outcome_is_beside_every_pair_of_features() {
+    let matrix = matrix();
+    assert_eq!((matrix.cases.len(), matrix.lists.len()), (830, 2542));
+    let mut models: Vec<_> = (matrix.cases.iter())
+        .map(|case| matrix.files(&case.id).unwrap())
+        .collect();
+    models.sort();
+    models.dedup();
+    assert_eq!(models.len(), 830, "two crossings are the same model");
+}
+
+/// As for a new outcome, feature or setting, whose crossings no row is for yet
+#[test]
+fn a_crossing_without_a_row_fails() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let record = || super::shipped(root).unwrap().record;
+    let lists = super::record::option_lists(root).unwrap();
+    let (mut no_case, mut no_list) = (record(), record());
+    assert!(no_case.rows.remove(&matrix().cases[9].id).is_some());
+    assert!(no_list.options.remove(&matrix().lists[9].id).is_some());
+    let fails = |record: Record| record.check(&lists).unwrap_err().to_string();
+    assert_eq!(
+        fails(no_case),
+        format!("case {} has no row", matrix().cases[9].id)
+    );
+    assert_eq!(
+        fails(no_list),
+        format!("option list {} has no row", matrix().lists[9].id)
+    );
+    let of_engines = record().for_scope(Scope::Engines);
+    assert!(!of_engines.rows.keys().any(|id| matrix().has(id)));
+    assert!(!of_engines.options.keys().any(|id| matrix().has(id)));
+    assert!(
+        record()
+            .for_scope(Scope::Full)
+            .rows
+            .contains_key(&matrix().cases[9].id)
+    );
+}
+
+#[test]
+fn history_reads_each_crossing_as_a_row_of_its_own() {
+    let rows = |deep: u32| {
+        let text = format!(
+            r#"{{"cases": {{"cross-a": {{"depth": {deep}}}}}, "options": {{"cross-b": {{}}}}}}"#
+        );
+        history::crossed(&text).unwrap()
+    };
+    let problems = |now| history::problems(&rows(1), &now, &[]);
+    assert_eq!(problems(rows(1)), Vec::<String>::new());
+    let changed = problems(rows(2));
+    assert_eq!(changed.len(), 1);
+    assert!(
+        changed[0].starts_with("CHANGED cross-a.json"),
+        "{changed:?}"
+    );
+    let mut gone = rows(1);
+    gone.remove("cross-b.json");
+    assert_eq!(problems(gone), ["REMOVED cross-b.json"]);
+}
+
+#[test]
+fn a_crossing_is_in_the_cell_tlcs_output_names() {
+    let ended = |exit, error: &str| {
+        Outcome::of_tlc(
+            exit,
+            &(started() + error + &message(2217, 4, "1: <Next>\nn = 0")),
+        )
+        .unwrap()
+    };
+    let indexed = |mark: u32| {
+        let text = format!(
+            "Attempted to access index 3 of tuple\n<<{mark}, {mark}>>\nwhich is out of bounds."
+        );
+        ended(75, &message(2280, 1, &text))
+    };
+    assert_eq!(indexed(40), Some(Outcome::InitError));
+    assert_eq!(indexed(50), Some(Outcome::NextError));
+    assert_eq!(indexed(90), Some(Outcome::ViewError));
+    assert_eq!(indexed(41), None, "no outcome has this tuple");
+    assert_eq!(
+        ended(11, &message(2114, 1, "Deadlock reached.")),
+        Some(Outcome::Deadlock)
+    );
+    let violated = |name: &str| {
+        ended(
+            12,
+            &message(2110, 1, &format!("Invariant {name} is violated.")),
+        )
+    };
+    assert_eq!(violated("NotThree"), Some(Outcome::FalseInvariant));
+    assert_eq!(violated("Low"), None);
+    let behavior = message(2121, 1, "The behavior up to this point is:");
+    assert_eq!(ended(255, &behavior), Some(Outcome::TemporalPropertyError));
+    assert_eq!(
+        ended(255, &(message(2103, 1, "Something else.") + &behavior)),
+        None
+    );
+}
+
+#[test]
+fn a_model_tlc_ends_otherwise_is_in_no_cell() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let rows = || matrix::Rows::load(root).unwrap();
+    rows().check().unwrap();
+    let of = |outcome| {
+        let mut cases = matrix().cases.iter().map(|case| &case.id);
+        cases
+            .find(|id| matrix().outcome(id) == Some(outcome))
+            .unwrap()
+            .clone()
+    };
+    let refused = |rows: matrix::Rows| rows.check().unwrap_err().to_string();
+    let mut relabelled = rows();
+    relabelled
+        .ended
+        .insert(of(Outcome::NextError), Outcome::InitError);
+    assert!(refused(relabelled).contains("cross-next-error: TLC ended it as Some(InitError)"));
+    let mut unsaid = rows();
+    unsaid.ended.remove(&of(Outcome::Deadlock));
+    assert!(refused(unsaid).contains("cross-deadlock: TLC ended it as None"));
+    let mut no_control = rows();
+    no_control.cases.remove(&of(Outcome::Pass));
+    no_control.ended.remove(&of(Outcome::Pass));
+    assert!(refused(no_control).ends_with("and cross-pass does not pass"));
 }
 
 fn refused(kind: &str) -> Said {

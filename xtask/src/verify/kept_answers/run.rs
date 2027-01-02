@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Result, bail};
 
 use super::answer::{self, Limit, Run};
 use super::gpu::{self, GpuBackend, Said};
+use super::matrix::{Outcome, matrix};
 use super::record::{Case, Engine, Flags, Inputs, Mode, PerSearch, Search, Tlc, Way};
 use crate::util::{self, Waited};
 use crate::verify::trace_validate::oracle::{Oracle, ToolRun};
@@ -41,6 +42,9 @@ const WALK_DEPTH: &str = "8";
 const SEEDS: [&str; 16] = [
     "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22",
 ];
+
+/// Every walk of a crossing meets its outcome, so few seeds show what depends on them
+const MATRIX_SEEDS: usize = 4;
 
 /// TLC's answers to the case, which `inputs` holds
 pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSearch> {
@@ -80,7 +84,12 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
     };
     let seeded = |search: Search, flags: &[&str]| -> Result<Tlc> {
         let mut answers = Vec::new();
-        for seed in SEEDS {
+        let seeds = if matrix().has(&case.id) {
+            &SEEDS[..MATRIX_SEEDS]
+        } else {
+            &SEEDS
+        };
+        for &seed in seeds {
             let answer = run(search, &[&["-seed", seed], flags].concat())?;
             // the search has no answer then, whatever the other seeds give
             if let Tlc::NotCaptured(_) = answer {
@@ -115,6 +124,20 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
     })
+}
+
+/// How TLC's output says the search of a crossing ended
+pub(super) fn ended(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<Option<Outcome>> {
+    let dir = tempfile::tempdir()?;
+    inputs.write(dir.path())?;
+    let spec = dir.path().join(format!("{}.tla", case.module()?));
+    let cfg = dir.path().join(format!("{}.cfg", case.cfg));
+    let flags = ["-tool", "-fp", "0", "-seed", "0"].map(str::to_owned);
+    let oracle = oracle.clone().without_library();
+    match oracle.tool_run(&spec, &cfg, &flags)? {
+        ToolRun::Exited { exit, stdout } => Outcome::of_tlc(exit, &stdout),
+        ToolRun::TimedOut | ToolRun::Killed => bail!("TLC did not finish"),
+    }
 }
 
 /// `output` with the files in `dir`, whose name is random, named from it
