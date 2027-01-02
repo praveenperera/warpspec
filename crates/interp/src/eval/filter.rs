@@ -437,7 +437,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Whether every UNION reached through binary unions is built for this walk
-    pub(super) fn fresh_unions(&self, expr: &Expr, depth: usize) -> bool {
+    pub(crate) fn fresh_unions(&self, expr: &Expr, depth: usize) -> bool {
         let Some(next) = depth.checked_sub(1) else {
             return false;
         };

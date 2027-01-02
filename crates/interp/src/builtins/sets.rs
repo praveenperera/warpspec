@@ -8,7 +8,7 @@ use warpspec_tlc_value::{contains_failed_filter, tlc_enumerable};
 use super::unlisted;
 use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R, WalkFault};
-use crate::eval::{Ctx, Elements, Env, Machine, Members};
+use crate::eval::{Ctx, Elements, Env, Machine, Members, Unions};
 use crate::value::{
     self, Budget, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
@@ -42,6 +42,13 @@ enum RightOperand {
     /// It is one model value or none, whose update of the left operand is the whole result
     Updated(Value),
     Evaluated(Value),
+}
+
+/// What is known of an evaluated operand of a set operation
+#[derive(Clone, Copy)]
+pub(crate) struct Built {
+    source: ValueSource,
+    unions: Unions,
 }
 
 /// The members a `\cap` or `\` keeps of the operand it walks
@@ -175,8 +182,8 @@ impl<'p> Machine<'p> {
         match self.right_operand(&a, ModelUpdate::Remove, args, env, cx)? {
             RightOperand::Updated(result) => Ok(result),
             RightOperand::Evaluated(b) => {
-                let source = self.receiver(&args[0], &a, env, cx);
-                self.builtin_set_minus_vals(a, b, source)
+                let built = self.operand(&args[0], &a, env, cx);
+                self.builtin_set_minus_vals(a, b, built)
             }
         }
     }
@@ -214,12 +221,20 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// What is known of `v`, an operand `e` of a set operation just evaluated to
+    pub(crate) fn operand(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> Built {
+        Built {
+            source: self.receiver(e, v, env, cx),
+            unions: Unions::built(self.fresh_unions(e, 32)),
+        }
+    }
+
     /// `S \cap T` on evaluated operands `a` and `b`, built at `sources`
     pub(crate) fn builtin_intersect_vals(
         &self,
         a: Value,
         b: Value,
-        sources: [ValueSource; 2],
+        sources: [Built; 2],
     ) -> R<Value> {
         let lazy = (!is_reducible(&a)
             && !is_reducible(&b)
@@ -228,7 +243,7 @@ impl<'p> Machine<'p> {
         self.listed_or_kept(self.list_intersect(a, b, sources), lazy)
     }
 
-    fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [ValueSource; 2]) -> R<Value> {
+    fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [Built; 2]) -> R<Value> {
         let reducible = is_reducible(&a) || is_reducible(&b);
         if !reducible
             && (listed_when_asked(&a)
@@ -251,23 +266,24 @@ impl<'p> Machine<'p> {
     }
 
     /// `S \ T` on evaluated operands `a`, built at `receiver`, and `b`
-    pub(crate) fn builtin_set_minus_vals(
-        &self,
-        a: Value,
-        b: Value,
-        receiver: ValueSource,
-    ) -> R<Value> {
+    pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value, receiver: Built) -> R<Value> {
         let lazy = (!is_reducible(&a) && (self.in_fold() || !contains_failed_filter(&a)))
             .then(|| Lazy::Diff(a.clone(), b.clone()));
         self.listed_or_kept(self.list_minus(a, b, receiver), lazy)
     }
 
-    fn list_minus(&self, a: Value, b: Value, receiver: ValueSource) -> R<Value> {
+    fn list_minus(&self, a: Value, b: Value, receiver: Built) -> R<Value> {
         let reducible = is_reducible(&a);
         if listed_when_asked(&a) || !reducible && self.holds_filter_effect(&b) {
             return unlisted(Lazy::Diff(a, b));
         }
-        let other = (&b, ValueSource::Unknown);
+        let other = (
+            &b,
+            Built {
+                source: ValueSource::Unknown,
+                unions: Unions::Kept,
+            },
+        );
         let narrowed = self.narrow((&a, receiver), other, Keeps::Outside, reducible)?;
         narrowed.finish((!reducible).then(|| Origin::Diff(a, b)), self.budget())
     }
@@ -276,8 +292,8 @@ impl<'p> Machine<'p> {
     /// other operand. `reducible` says TLC lists the result as it builds it
     fn narrow(
         &self,
-        (walked, receiver): (&Value, ValueSource),
-        (other, tested): (&Value, ValueSource),
+        (walked, receiver): (&Value, Built),
+        (other, tested): (&Value, Built),
         keeps: Keeps,
         reducible: bool,
     ) -> R<Narrowed> {
@@ -286,16 +302,19 @@ impl<'p> Machine<'p> {
         let unsorted = value::unsorted_enum(walked);
         let members = match unsorted {
             Some(xs) => Members::Walk(xs.clone()),
-            None => listing(Members::of(walked, budget), reducible, what)?,
+            None => {
+                let members = Members::walk_in(walked, budget, receiver.unions, None);
+                listing(members.map_err(WalkFault::into_fault), reducible, what)?
+            }
         };
         let mut kept = Vec::new();
         for i in 0..members.len() {
             budget.tick()?;
             let x = listing(members.get(i, budget), reducible, what)?;
             let inside = self
-                .member_in(&x, other, tested)
+                .member_in(&x, other, tested.source)
                 .map_err(budget.on_source(Fault::demote_module))
-                .inspect_err(|f| self.raised_on(receiver, &[], f));
+                .inspect_err(|f| self.raised_on(receiver.source, &[], f));
             if keeps.accepts(listing(inside, reducible, what)?) {
                 budget.push(&mut kept, x)?;
                 if reducible {
