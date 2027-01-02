@@ -228,12 +228,7 @@ impl Splitter {
     }
 
     fn in_command_position(&self) -> bool {
-        self.command.iter().all(|w| {
-            matches!(
-                w.as_str(),
-                "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
-            )
-        })
+        self.command.iter().all(|w| is_command_prefix(w))
     }
 
     fn end_word(&mut self) {
@@ -245,31 +240,7 @@ impl Splitter {
             return;
         }
         let cmd_pos = self.in_command_position();
-        match self.cases.last_mut() {
-            Some(s @ CaseState::Subject) => {
-                *s = CaseState::In;
-                return;
-            }
-            Some(s @ CaseState::In) => {
-                if !quoted && w == "in" {
-                    *s = CaseState::Pattern;
-                }
-                return;
-            }
-            Some(CaseState::Pattern) => {
-                if !quoted && w == "esac" {
-                    self.cases.pop();
-                }
-                return;
-            }
-            Some(CaseState::Body) if !quoted && w == "esac" && cmd_pos => {
-                self.cases.pop();
-                return;
-            }
-            _ => {}
-        }
-        if !quoted && w == "case" && cmd_pos {
-            self.cases.push(CaseState::Subject);
+        if CaseState::advance_word(&mut self.cases, &w, quoted, cmd_pos) {
             return;
         }
         self.command.push(w);
@@ -342,6 +313,25 @@ impl Splitter {
         i + len
     }
 
+    /// Handles `` `...` ``, `$(...)` or `${...}` starting at `i`, returning the next index
+    fn expansion(&mut self, chars: &[char], i: usize, in_double: bool) -> Option<usize> {
+        let next = chars.get(i + 1).copied();
+        match chars[i] {
+            '`' => {
+                let end = backtick_end(chars, i + 1);
+                self.substitution(&unescape_backticks(&chars[i + 1..end]));
+                Some(end + 1)
+            }
+            '$' if next == Some('(') => {
+                let end = paren_end(chars, i + 2);
+                self.substitution(&chars[i + 2..end]);
+                Some(end + 1)
+            }
+            '$' if next == Some('{') => Some(self.parameter_expansion(chars, i + 2, in_double)),
+            _ => None,
+        }
+    }
+
     /// Reads a parameter expansion whose text after `${` starts at `start`, keeping it in the
     /// current word and splitting out the command substitutions inside it; `in_double` is
     /// whether the expansion is inside double quotes, where single quotes are literal. Returns
@@ -351,6 +341,10 @@ impl Splitter {
         let mut quoted = false;
         let mut i = start;
         while i < chars.len() {
+            if let Some(next_i) = self.expansion(chars, i, in_double || quoted) {
+                i = next_i;
+                continue;
+            }
             let c = chars[i];
             let next = chars.get(i + 1).copied();
             match c {
@@ -367,22 +361,6 @@ impl Splitter {
                     let literal: String = chars[i..(end + 1).min(chars.len())].iter().collect();
                     self.push_str(&literal);
                     i = end + 1;
-                    continue;
-                }
-                '`' => {
-                    let end = backtick_end(chars, i + 1);
-                    self.substitution(&unescape_backticks(&chars[i + 1..end]));
-                    i = end + 1;
-                    continue;
-                }
-                '$' if next == Some('(') => {
-                    let end = paren_end(chars, i + 2);
-                    self.substitution(&chars[i + 2..end]);
-                    i = end + 1;
-                    continue;
-                }
-                '$' if next == Some('{') => {
-                    i = self.parameter_expansion(chars, i + 2, in_double || quoted);
                     continue;
                 }
                 '"' => quoted = !quoted,
@@ -439,20 +417,12 @@ impl Splitter {
     fn expand_heredoc(&mut self, body: &[char]) {
         let mut i = 0;
         while i < body.len() {
-            let next = body.get(i + 1).copied();
+            if let Some(next_i) = self.expansion(body, i, true) {
+                i = next_i;
+                continue;
+            }
             match body[i] {
                 '\\' => i += 2,
-                '`' => {
-                    let end = backtick_end(body, i + 1);
-                    self.substitution(&unescape_backticks(&body[i + 1..end]));
-                    i = end + 1;
-                }
-                '$' if next == Some('(') => {
-                    let end = paren_end(body, i + 2);
-                    self.substitution(&body[i + 2..end]);
-                    i = end + 1;
-                }
-                '$' if next == Some('{') => i = self.parameter_expansion(body, i + 2, true),
                 _ => i += 1,
             }
         }
@@ -463,6 +433,10 @@ impl Splitter {
     fn split(&mut self, chars: &[char]) {
         let mut i = 0;
         while i < chars.len() {
+            if let Some(next_i) = self.expansion(chars, i, false) {
+                i = next_i;
+                continue;
+            }
             let c = chars[i];
             let next = chars.get(i + 1).copied();
             match c {
@@ -489,23 +463,6 @@ impl Splitter {
                 }
                 '"' => {
                     i = self.double_quoted(chars, i + 1);
-                    continue;
-                }
-                '`' => {
-                    let end = backtick_end(chars, i + 1);
-                    self.substitution(&unescape_backticks(&chars[i + 1..end]));
-                    i = end + 1;
-                    continue;
-                }
-                '$' if next == Some('(') => {
-                    let end = paren_end(chars, i + 2);
-                    self.substitution(&chars[i + 2..end]);
-                    i = end + 1;
-                    continue;
-                }
-                '$' if next == Some('{') => {
-                    // a parameter expansion such as `${#ARR}` is part of the word
-                    i = self.parameter_expansion(chars, i + 2, false);
                     continue;
                 }
                 '#' if self.word.is_none() => {
@@ -535,20 +492,18 @@ impl Splitter {
                         *last = CaseState::Body;
                     }
                 }
-                ';' if matches!(next, Some(';' | '&'))
-                    && self.cases.last() == Some(&CaseState::Body) =>
-                {
+                ';' => {
+                    if let Some(len) = CaseState::terminator_len(&self.cases, chars, i) {
+                        self.end_command();
+                        if let Some(last) = self.cases.last_mut() {
+                            *last = CaseState::Pattern;
+                        }
+                        i += len;
+                        continue;
+                    }
                     self.end_command();
-                    if let Some(last) = self.cases.last_mut() {
-                        *last = CaseState::Pattern;
-                    }
-                    i += 2;
-                    if chars.get(i) == Some(&'&') {
-                        i += 1;
-                    }
-                    continue;
                 }
-                ';' | '&' | '|' | '(' | ')' => self.end_command(),
+                '&' | '|' | '(' | ')' => self.end_command(),
                 // braces group commands only as words of their own; `{a,b}` is a word
                 '{' if self.word.is_none() && next.is_none_or(char::is_whitespace) => {
                     self.end_command();
@@ -569,6 +524,10 @@ impl Splitter {
         self.word_quoted = true;
         let mut i = start;
         while i < chars.len() {
+            if let Some(next_i) = self.expansion(chars, i, true) {
+                i = next_i;
+                continue;
+            }
             let c = chars[i];
             let next = chars.get(i + 1).copied();
             match c {
@@ -584,22 +543,6 @@ impl Splitter {
                         None => self.push('\\'),
                     }
                     i += 2;
-                    continue;
-                }
-                '`' => {
-                    let end = backtick_end(chars, i + 1);
-                    self.substitution(&unescape_backticks(&chars[i + 1..end]));
-                    i = end + 1;
-                    continue;
-                }
-                '$' if next == Some('(') => {
-                    let end = paren_end(chars, i + 2);
-                    self.substitution(&chars[i + 2..end]);
-                    i = end + 1;
-                    continue;
-                }
-                '$' if next == Some('{') => {
-                    i = self.parameter_expansion(chars, i + 2, true);
                     continue;
                 }
                 c => self.push(c),
@@ -712,6 +655,14 @@ fn heredoc_word(chars: &[char], start: usize) -> (String, bool, usize) {
     (word, quoted, i.min(chars.len()))
 }
 
+/// Keywords that leave the following word in command position
+fn is_command_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
+    )
+}
+
 /// Where a `case` is, so its patterns are neither treated as commands nor allowed to close a
 /// command substitution early
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -724,6 +675,64 @@ enum CaseState {
     Pattern,
     /// Reading a pattern's commands, which `;;`, `;&` or `;;&` ends
     Body,
+}
+
+impl CaseState {
+    /// Advances `cases` on a completed word; returns true when the word is part of `case`
+    /// syntax rather than a command word
+    fn advance_word(cases: &mut Vec<Self>, word: &str, quoted: bool, command_pos: bool) -> bool {
+        match cases.last_mut() {
+            Some(s @ Self::Subject) => {
+                *s = Self::In;
+                return true;
+            }
+            Some(s @ Self::In) => {
+                if !quoted && word == "in" {
+                    *s = Self::Pattern;
+                }
+                return true;
+            }
+            Some(Self::Pattern) => {
+                if !quoted && word == "esac" {
+                    cases.pop();
+                }
+                return true;
+            }
+            Some(Self::Body) if !quoted && word == "esac" && command_pos => {
+                cases.pop();
+                return true;
+            }
+            _ => {}
+        }
+        if !quoted && word == "case" && command_pos {
+            cases.push(Self::Subject);
+            return true;
+        }
+        false
+    }
+
+    /// Length of a `;;`, `;&` or `;;&` branch terminator at `i` when inside a `case` body
+    fn terminator_len(cases: &[Self], chars: &[char], i: usize) -> Option<usize> {
+        if cases.last() == Some(&Self::Body)
+            && chars[i] == ';'
+            && matches!(chars.get(i + 1), Some(';' | '&'))
+        {
+            Some(if chars.get(i + 2) == Some(&'&') { 3 } else { 2 })
+        } else {
+            None
+        }
+    }
+}
+
+/// The index after `` `...` ``, `$(...)` or `${...}` starting at `i`, if one begins there
+fn expansion_end(chars: &[char], i: usize, in_double: bool) -> Option<usize> {
+    let next = chars.get(i + 1).copied();
+    match chars[i] {
+        '`' => Some(backtick_end(chars, i + 1) + 1),
+        '$' if next == Some('(') => Some(paren_end(chars, i + 2) + 1),
+        '$' if next == Some('{') => Some(parameter_expansion_end(chars, i + 2, in_double)),
+        _ => None,
+    }
 }
 
 /// The index of the `)` that closes a `$(` opened before `start`, or the end of the text.
@@ -744,42 +753,20 @@ fn paren_end(chars: &[char], start: usize) -> usize {
         let Some(w) = word.take() else {
             return;
         };
-        match cases.last_mut() {
-            Some(s @ CaseState::Subject) => {
-                *s = CaseState::In;
-                return;
-            }
-            Some(s @ CaseState::In) => {
-                if !quoted && w == "in" {
-                    *s = CaseState::Pattern;
-                }
-                return;
-            }
-            Some(CaseState::Pattern) => {
-                if !quoted && w == "esac" {
-                    cases.pop();
-                }
-                return;
-            }
-            Some(CaseState::Body) if !quoted && w == "esac" && *command_start => {
-                cases.pop();
-                return;
-            }
-            _ => {}
-        }
-        if !quoted && w == "case" && *command_start {
-            cases.push(CaseState::Subject);
+        if CaseState::advance_word(cases, &w, quoted, *command_start) {
             return;
         }
-        *command_start = !quoted
-            && matches!(
-                w.as_str(),
-                "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "time" | "{"
-            );
+        *command_start = !quoted && (is_command_prefix(&w) || w == "{");
     };
 
     let mut i = start;
     while i < chars.len() {
+        if let Some(next_i) = expansion_end(chars, i, false) {
+            word_quoted = true;
+            word.get_or_insert_with(String::new);
+            i = next_i;
+            continue;
+        }
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         match c {
@@ -801,24 +788,6 @@ fn paren_end(chars: &[char], start: usize) -> usize {
                 word_quoted = true;
                 word.get_or_insert_with(String::new);
                 i = double_quote_end(chars, i + 1);
-                continue;
-            }
-            '`' => {
-                word_quoted = true;
-                word.get_or_insert_with(String::new);
-                i = backtick_end(chars, i + 1) + 1;
-                continue;
-            }
-            '$' if next == Some('(') => {
-                word_quoted = true;
-                word.get_or_insert_with(String::new);
-                i = paren_end(chars, i + 2) + 1;
-                continue;
-            }
-            '$' if next == Some('{') => {
-                word_quoted = true;
-                word.get_or_insert_with(String::new);
-                i = parameter_expansion_end(chars, i + 2, false);
                 continue;
             }
             '#' if word.is_none() => {
@@ -847,14 +816,11 @@ fn paren_end(chars: &[char], start: usize) -> usize {
             }
             ';' => {
                 finish_word(&mut word, &mut word_quoted, &mut cases, &mut command_start);
-                if matches!(next, Some(';' | '&'))
-                    && let Some(last @ CaseState::Body) = cases.last_mut()
-                {
-                    *last = CaseState::Pattern;
-                    i += 2;
-                    if chars.get(i) == Some(&'&') {
-                        i += 1;
+                if let Some(len) = CaseState::terminator_len(&cases, chars, i) {
+                    if let Some(last) = cases.last_mut() {
+                        *last = CaseState::Pattern;
                     }
+                    i += len;
                     continue;
                 }
                 if cases.last() != Some(&CaseState::Pattern) {
@@ -885,7 +851,10 @@ fn parameter_expansion_end(chars: &[char], start: usize, in_double: bool) -> usi
     let mut quoted = false;
     let mut i = start;
     while i < chars.len() {
-        let next = chars.get(i + 1).copied();
+        if let Some(next_i) = expansion_end(chars, i, in_double || quoted) {
+            i = next_i;
+            continue;
+        }
         match chars[i] {
             '\\' => {
                 i += 2;
@@ -893,18 +862,6 @@ fn parameter_expansion_end(chars: &[char], start: usize, in_double: bool) -> usi
             }
             '\'' if !in_double && !quoted => {
                 i = find(chars, i + 1, '\'') + 1;
-                continue;
-            }
-            '`' => {
-                i = backtick_end(chars, i + 1) + 1;
-                continue;
-            }
-            '$' if next == Some('(') => {
-                i = paren_end(chars, i + 2) + 1;
-                continue;
-            }
-            '$' if next == Some('{') => {
-                i = parameter_expansion_end(chars, i + 2, in_double || quoted);
                 continue;
             }
             '"' => quoted = !quoted,
@@ -921,14 +878,13 @@ fn parameter_expansion_end(chars: &[char], start: usize, in_double: bool) -> usi
 fn double_quote_end(chars: &[char], start: usize) -> usize {
     let mut i = start;
     while i < chars.len() {
+        if let Some(next_i) = expansion_end(chars, i, true) {
+            i = next_i;
+            continue;
+        }
         match chars[i] {
             '"' => return i + 1,
             '\\' => i += 2,
-            '`' => i = backtick_end(chars, i + 1) + 1,
-            '$' if chars.get(i + 1) == Some(&'(') => i = paren_end(chars, i + 2) + 1,
-            '$' if chars.get(i + 1) == Some(&'{') => {
-                i = parameter_expansion_end(chars, i + 2, true);
-            }
             _ => i += 1,
         }
     }
