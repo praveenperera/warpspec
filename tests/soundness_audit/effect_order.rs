@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Value, json as value};
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
 use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, gen_cmd, json, run};
 use crate::support::{arg, write_spec};
@@ -176,10 +176,9 @@ fn the_first_failing_initial_state_in_inits_order_wins() {
     }
 }
 
-/// The interpreter prints in model order. A compiler without permission to print
-/// must stop before the first effect in Init
+/// Init prints before the steps do, once in every storage
 #[test]
-fn init_prints_once_and_a_refusal_prints_nothing() {
+fn init_prints_once_in_every_storage() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintInit", PRINT_INIT_TLA, PRINT_INIT_CFG);
     let (step_tla, step_cfg) = write_spec(dir.path(), "PrintStep", PRINT_STEP_TLA, PRINT_INIT_CFG);
@@ -231,7 +230,7 @@ fn init_prints_once_and_a_refusal_prints_nothing() {
 }
 
 #[test]
-fn each_successor_prints_in_order_or_compilation_stops_before_init() {
+fn each_successor_prints_in_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintRoom", PRINT_ROOM_TLA, PRINT_ROOM_CFG);
     let want = print_room_tlc();
@@ -304,8 +303,7 @@ const LATER_DISJUNCT: [(&str, &str, &str); 3] = [
 /// A search on several workers checks no fixed order of a level's states, but no worker runs
 /// a state's later actions after it fails, so the compact set, which checks a level's
 /// successors once its states are expanded, stops the model's prints at the failure as the
-/// exact search does. A forced compiled backend declines the printed tuple in either mode and
-/// prints nothing
+/// exact search does
 #[test]
 fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -352,8 +350,7 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
 }
 
 /// Checking a new successor's invariants as Next generates it and again in the compact set's
-/// filter must not repeat a print. A forced compiled backend declines both models before it
-/// prints, and the default check prints as TLC does. TLC 2026.11.28 on four workers prints
+/// filter must not repeat a print. TLC 2026.11.28 on four workers prints
 /// each of `LevelPrint`'s four states once (exit 0), and only `Stop`'s line at `x = 8`,
 /// `y = 20`, which fails `Inv` before `x = 8`'s later action prints (exit 12)
 #[test]
@@ -406,14 +403,13 @@ fn compact_prints_each_invariant_check_once() {
     }
 }
 
-/// The spill tier runs a span of states again when their successors overflow its level
-/// table, and tells a new successor from a visited one only once the level is expanded, so
-/// it cannot print each line once and stop the prints where TLC stops. A forced compiled
-/// backend declines a model that prints a tuple before Init runs, whether the model passes
-/// (`Rerun`, where TLC 2026.11.28 prints 421 lines once each), fails (`LaterInv`) or prints
-/// under a SYMMETRY (`SymPrint`), and the default check prints as TLC does
+/// The spill tier runs a span of states again when their successors overflow its level table,
+/// and tells a new successor from a visited one only once the level is expanded. It must still
+/// print each line once and stop where TLC stops, whether the model passes (`Rerun`, where TLC
+/// 2026.11.28 prints 421 lines once each), fails (`LaterInv`) or prints under a SYMMETRY
+/// (`SymPrint`)
 #[test]
-fn the_spill_tier_refuses_a_model_that_prints() {
+fn the_spill_tier_prints_each_line_once() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let rerun: Vec<String> = std::iter::once((0, 0))
@@ -486,9 +482,8 @@ fn sym_print_tlc() -> Answer<'static> {
 }
 
 /// `b` is a copy of the visited `a` under the SYMMETRY, so TLC 2026.11.28 never checks `Inv`
-/// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states). The
-/// default check must not stop the print at the copy, while a forced compiled backend
-/// declines the print under `--compact`
+/// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states). No
+/// search may stop the print at the copy
 #[test]
 fn a_symmetric_copy_stops_no_compact_print() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -514,9 +509,8 @@ fn a_symmetric_copy_stops_no_compact_print() {
 }
 
 /// `Budget`'s invariant prints each of up to 512 waiting successors and fails at `x = 130`,
-/// where TLC 2026.11.28 stops on four workers (exit 12) having printed `0` to `130`. The
-/// default check does the same, while a forced compiled backend under a memory budget too
-/// small for them declines before it prints
+/// where TLC 2026.11.28 stops on four workers (exit 12) having printed `0` to `130`. A compiled
+/// search does the same under a memory budget too small for them
 #[test]
 fn a_failing_waiting_state_stops_the_prints() {
     let dir = tempfile::tempdir().expect("temp dir");

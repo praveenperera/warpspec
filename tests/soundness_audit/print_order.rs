@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::{Value, json as value};
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, assert_answer};
 use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, counts, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -203,12 +203,11 @@ Next == Fan \\/ Stay
 }
 
 /// An invariant that prints or writes TLC's registers on an initial state the CONSTRAINT
-/// prunes (or on a kept initial state after a failing pruned one) cannot match both TLC's
-/// stopping run (which stops at First and prints only `<<"later", 0>>`) and `-continue`
-/// (which prints `0, 1, 2` in Init's order), so the generator refuses it instead of printing
-/// out of order. A cold check answers from the interpreter, which runs both as TLC does
+/// prunes, or on a kept initial state after a failing pruned one, does so in Init's order: TLC's
+/// stopping run stops at First having printed `<<"later", 0>>` alone, and `-continue` prints
+/// `0, 1, 2`
 #[test]
-fn a_pruned_initial_state_with_invariant_effects_is_refused() {
+fn an_invariant_prints_on_a_pruned_initial_state_in_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
         // PrunedPrint: x = 1 pruned, fails First, Later prints on pruned x = 1
@@ -539,10 +538,9 @@ Inv == {inv}
     }
 }
 
-/// The interpreter reads the level at each state's actual depth. Compiled searches
-/// decline the named register even when the model only reads it
+/// A model that only reads the level reads each state's own depth
 #[test]
-fn read_only_tlcget_level_requires_the_interpreter() {
+fn a_model_that_only_reads_the_level_reads_each_state_s_depth() {
     let dir = tempfile::tempdir().expect("temp dir");
     let ok_tla = "---- MODULE ReadOnlyLevel ----
 EXTENDS Integers, TLC
@@ -598,18 +596,6 @@ Inv == TLCGet(\"level\") <= 2
             if backend == "interp" && !extra.is_empty() {
                 continue;
             }
-            if forces_compiled(backend) || !extra.is_empty() {
-                for (name, tla) in [("ReadOnlyLevel", ok_tla), ("ReadOnlyLevelFail", fail_tla)] {
-                    let (code, v) = run_case(name, tla, extra);
-                    assert_declined(
-                        backend,
-                        code,
-                        &v,
-                        Decline::Generation(r#"the named TLC register "level""#),
-                    );
-                }
-                continue;
-            }
             let (code, v) = run_case("ReadOnlyLevel", ok_tla, extra);
             assert_eq!(code, Some(0), "ok {backend} {extra:?}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "ok {backend} {extra:?}: {v}");
@@ -633,10 +619,9 @@ Inv == TLCGet(\"level\") <= 2
     }
 }
 
-/// TLC prints 100, 101 and 102 once each on two workers. A compiled search
-/// must decline before printing anything
+/// TLC prints 100, 101 and 102 once each on two workers
 #[test]
-fn init_invariants_print_once_or_compilation_declines() {
+fn an_invariant_prints_once_for_each_state() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE InitPrintTwice ----
 EXTENDS TLC, Integers
