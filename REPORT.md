@@ -11,7 +11,9 @@ The branch started at `0fa0f783`, the last commit of `cloud/default-losses`, whi
 | `d228ac37` | item 1: a soundness bug in `-lncheck off`, and a lost answer next to it |
 | `86439471` | the exception to `-lncheck off` in `AGENTS.md` |
 | `b578d26c` | a print leaves the members of a set sorted, as in TLC |
-| `4884b20e`, and its doc line | `IOExec(..) = [..]` answers again |
+| `4884b20e`, `def40d09` | `IOExec(..) = [..]` answers again |
+| `2f6f1b4c`, `c9ea3c14` | two tests brought up to date |
+| `66e7e286` | `ffabdf15` no longer refuses a path that merges nothing |
 
 # Item 1: `-lncheck off` with `VIEW` and `SYMMETRY`
 
@@ -39,8 +41,10 @@ Each was run on TLC, v0.4.0, a build from just before the commit, and now.
 | Commit | What it does | Proof |
 | --- | --- | --- |
 | `0932bed0` | When the trace of a violation under a `VIEW` is recovered, states are compared by value. They were compared by form, and `{a} \cup {b}` held unlisted differed from the same set listed. | `HiddenCount` with model values: TLC and v0.4.0 12, 5/5, three states. Before: stop. Now: TLC's answer on `interp` and `jit`. With `{1, 2, 3}` and strings it always answered. |
-| `ffabdf15` | Under a `VIEW`, a path to a violated safety part must really violate the property, or the check stops. | `CrossedPath`: TLC exits 12 with a path that violates nothing. Without the `VIEW` TLC finds no such path (7/5). v0.4.0 stops. Before: TLC's wrong 12. Now: stop. The neighbor `RealPath` gives TLC's 12, 5/3 and trace. |
+| `ffabdf15` | Under a `VIEW`, a path to a violated safety part must really violate the property, or the check stops. | `CrossedPath`: TLC exits 12 with a path that violates nothing. Without the `VIEW` TLC finds no such path (7/5). v0.4.0 stops. Before: TLC's wrong 12. Now: stop. The neighbor `RealPath` gives TLC's 12, 5/3 and trace. **It stopped too much, and I narrowed it**, see below. |
 | `47cdbe7c` | One test only. A forced `jit` or `rustc` must stop on `OpenIntLimit` under `--no-auto-widen`, and no longer without the flag. | See open problems: without the flag v0.4.0's forced `jit` answers, and this branch still stops. |
+
+**The fault in `ffabdf15`.** It broke a test that the branch passed before, `identity_view_preserves_the_first_safety_trace_and_checks_representation`, and its author did not report that. With `VIEW` equal to the state, `x = {2}`, `x' = 2..2` and `[][](ToString(x) = "{2}")`, TLC exits 12 with 2/1 and one state. The branch gave that answer before `ffabdf15` and stopped after it (v0.4.0 refuses). The `VIEW` merges nothing there, only the written form of the value differs. `66e7e286` now keeps TLC's path if every state merged into it equals the one kept. `CrossedPath` still stops.
 
 # Item 2: `CountedLogs`
 
@@ -73,6 +77,7 @@ Your second example is in the group that stays a stop. About 110 forms over four
 # Decisions
 
 - **One expected stop became an answer** in the interpreter's `view_aliases_preserve_temporal_atoms_and_close_at_a_concrete_entry`: `ViewLive` with `n' = n + 1`. TLC and v0.4.0 answer 13, 3/2, and so do we since item 2. The test now asserts the cycle, and a new case where TLC's cycle is false (`<>(n >= 5)`) stays a stop.
+- **One expected stop became an answer** in `check::view_edges_witness_order_and_subscripts_match_tlc`: forced `jit` and `rustc` on `ViewLiveFail` stopped there, as their replay was one trip long. Item 3 makes them answer 13, 3/2 with the interpreter's cycle. The test now requires it of every engine.
 - **Two expected stops became answers** in `records_sharing_their_names_stop_only_where_tlc_sorts_them`: `r = r` and `PrintT({r})` for a single `IOExec` result. TLC answers both. Five cases with two results replace them as stops.
 - **`BB` and `NoB` with both `VIEW` and `SYMMETRY` stop.** TLC's answers are wrong, and v0.4.0 refused them.
 - **Claim version is now 11**, since a lasso carries the trip through the views.
