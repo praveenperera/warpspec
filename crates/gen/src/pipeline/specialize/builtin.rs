@@ -26,6 +26,7 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
+use super::json::Json;
 use super::value::{Demand, all_static, comparable};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
@@ -117,6 +118,12 @@ impl<'a> Spec<'a> {
         }
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
+        }
+        if let Some((form, operand)) = Json::of(b, args) {
+            return match self.json(form, operand, env, st)? {
+                Some(text) => self.made_string(&text).map(CoreVal::Static),
+                None => Err(unplanned(b, id)),
+            };
         }
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));

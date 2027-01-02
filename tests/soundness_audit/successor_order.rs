@@ -18,7 +18,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{counts, json, repo, run};
 use crate::support::{BACKENDS, arg};
 

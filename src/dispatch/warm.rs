@@ -25,7 +25,7 @@ use warpspec_abi::wire::claim::{
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
     CheckMessages, Draws, FinalReport, Finalized, InitCount, PackedModel, PendingWrites,
-    Postconditions, PrintLog, Report, SimStats, Simulation, Stats, Transcript, UnderSymmetry,
+    Postconditions, PrintLog, Report, SimStats, Simulation, Stats, Stop, Transcript, UnderSymmetry,
     Verdict, WalkKind, WitnessOutcome,
 };
 

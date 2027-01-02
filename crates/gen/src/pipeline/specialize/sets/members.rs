@@ -13,6 +13,7 @@ use super::super::{
     unsupported,
 };
 use super::SetVal;
+use super::arms::Tested;
 use super::filter::stmts_pure;
 use super::stream::{Members, Stream};
 use super::structure::RecordNames;
@@ -177,8 +178,13 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St<'a>,
     ) -> R<CoreVal> {
-        let xv = self.value(x, env, st)?;
-        self.value_member_of((x, xv), s, env, st)
+        let value = self.value(x, env, st)?;
+        let member = Tested {
+            expr: x,
+            env,
+            value,
+        };
+        self.member_by_arms(&member, s, env, st, true)
     }
 
     /// The condition and branches of an `IF` between sets TLC holds in forms that differ in how
@@ -199,31 +205,24 @@ impl<'a> Spec<'a> {
         (!settled).then_some([&**c, &**yes, &**no])
     }
 
-    /// [`Self::member_of`] for the value `xv` of `x`
-    fn value_member_of(
+    /// [`Self::member_of`] for a member already evaluated and a set no condition picks the form
+    /// of
+    pub(super) fn settled_member_of(
         &mut self,
-        (x, xv): (&'a Expr, CoreVal),
+        member: &Tested<'_, 'a>,
         s: &'a Expr,
         env: &Env<'a>,
         st: &St<'a>,
+        fresh: bool,
     ) -> R<CoreVal> {
-        if let Some([c, yes, no]) = self.unsettled_choice(s, env, st) {
-            let c = self.truth(c, env, st, "an IF condition")?;
-            return self.cond(
-                c,
-                |sp| sp.value_member_of((x, xv.clone()), yes, env, st),
-                |sp| sp.value_member_of((x, xv.clone()), no, env, st),
-            );
-        }
         let id = Some(s.id());
-        let form = self.inspected(s, env, st);
-        let x_kind = self.func_kind(st, x, env);
+        let form = self.inspected(s, env, st, fresh);
         // a fresh enumeration has not been normalized. TLC evaluates all
         // elements, then tests them left to right until the first hit
         if let ExprKind::SetEnum(items) = &s.kind
             && items.len() <= MAX_UNROLL
-            && !super::super::value::contains_model(&sorts::of(&xv))
-            && !self.may_be_unlisted(st, x, env, &xv)
+            && !super::super::value::contains_model(&sorts::of(&member.value))
+            && !self.may_be_unlisted(st, member.expr, member.env, &member.value)
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
@@ -231,15 +230,33 @@ impl<'a> Spec<'a> {
             }
             let mut found = self.bool(false);
             for item in values {
-                found = self.short(false, found, |s| s.compare_value(xv.clone(), item, id))?;
+                found = self.short(false, found, |s| {
+                    s.compare_value(member.value.clone(), item, id)
+                })?;
             }
             return Ok(found);
         }
-        let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
-        let sv = self.form_val(form, st)?;
-        let unlisted = self.may_be_unlisted(st, x, env, &xv);
+        let tests_subsets = form.tests_subsets();
+        let set = self.form_val(form, st)?;
+        self.tested_in(member, &set, tests_subsets, st, id)
+    }
+
+    /// Whether `member` is in `set`, which the walk of a powerset in it may test in an order
+    /// of its own
+    pub(super) fn tested_in(
+        &mut self,
+        member: &Tested<'_, 'a>,
+        set: &SetVal<'a>,
+        tests_subsets: bool,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Tested { expr, env, value } = member;
+        let kind = self.func_kind(st, expr, env);
+        let known = !tests_subsets || self.computed_val(st, expr, env, value);
+        let unlisted = self.may_be_unlisted(st, expr, env, value);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
-        let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
+        let r = self.order_free(known, id, |s| s.member(value.clone(), set, kind, st, id));
         self.unlisted = outer;
         r
     }

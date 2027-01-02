@@ -574,16 +574,17 @@ pub(crate) fn enumerates_distinct<'a, F: ShapeFrames<'a>>(
     Forms::new(input, vars, frozen, Asked::Computed).enumerates_distinct(e, effects, frames, DEPTH)
 }
 
-/// Structured set representation of `e` in `frames`, resolved by the single owner
+/// Structured set representation of `e` in `frames`, resolved by the single owner. TLC notes
+/// where a set it evaluates `fresh` was written, and wraps what a test of it raises
 pub(crate) fn inspect_set<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     vars: FormScope<'_>,
     effects: &EffectFacts,
     frozen: Option<&FrozenVars<'a>>,
-    e: &'a Expr,
-    frames: &F,
+    (e, frames): (&'a Expr, &F),
+    fresh: bool,
 ) -> SetForm<'a, F> {
-    Forms::new(input, vars, frozen, Asked::Computed).inspect(e, effects, frames, true, DEPTH)
+    Forms::new(input, vars, frozen, Asked::Computed).inspect(e, effects, frames, fresh, DEPTH)
 }
 
 struct Forms<'a, 'v> {

@@ -998,14 +998,22 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
     }
 
     for backend in ["jit", "rustc"] {
-        let refused = tlc_on(
+        let files = tempfile::tempdir().expect("a directory for the behaviors");
+        let to = format!("num=3,file={}", files.path().join("gen").display());
+        let written = tlc_on(
             backend,
             dir.path(),
-            &["-generate", "num=3,file=gen", "-depth", "4", "TwoVar"],
+            &["-workers", "1", "-generate", &to, "-depth", "4", "TwoVar"],
         );
-        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
-        assert!(stdout(&refused).contains("compiled walks do not emit behavior trace files"));
-        assert!(!dir.path().join("gen_0_0").exists());
+        assert_eq!(written.status.code(), Some(0), "{}", stdout(&written));
+        for id in 0..3 {
+            let body = std::fs::read_to_string(files.path().join(format!("gen_0_{id}")))
+                .expect("a file for each behavior");
+            let xs: Vec<&str> = (body.lines())
+                .filter_map(|l| l.trim().strip_prefix("/\\ x = "))
+                .collect();
+            assert_eq!(xs, ["0", "1", "2", "3", "0"], "{backend}: {body}");
+        }
 
         // --generate --seed + --aril + --replay reproducibility
         let run1 = check_on(
@@ -1491,7 +1499,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         let prefix = out_dir.path().join("pk");
         let opt = format!("num=1,file={}", prefix.display());
         let pk = tlc_on(
-            AUTO_COLD,
+            backend,
             dir.path(),
             &[
                 "-workers",

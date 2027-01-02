@@ -1,5 +1,5 @@
-//! How TLC writes names and strings: which record field names print bare, and string
-//! literals with TLC's escapes
+//! How TLC writes names and strings: which record field names print bare, string literals with
+//! TLC's escapes, and the strings of its Json module
 
 use std::fmt::{self, Write};
 
@@ -49,6 +49,28 @@ pub fn str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     write_str_lit(&mut out, s).expect("writing to a String never fails");
     out
+}
+
+/// Writes `s` as a JSON string, escaped as Gson escapes it
+pub fn write_json_str(out: &mut impl Write, s: &str) -> fmt::Result {
+    out.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            '\u{8}' => out.write_str("\\b")?,
+            '\u{c}' => out.write_str("\\f")?,
+            // Gson escapes the JavaScript line terminators too
+            c if (c as u32) < 0x20 || matches!(c, '\u{2028}' | '\u{2029}') => {
+                write!(out, "\\u{:04x}", c as u32)?;
+            }
+            c => out.write_char(c)?,
+        }
+    }
+    out.write_char('"')
 }
 
 #[cfg(test)]

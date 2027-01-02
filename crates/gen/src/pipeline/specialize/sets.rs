@@ -20,6 +20,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+mod arms;
 mod binds;
 mod filter;
 mod masks;
@@ -178,6 +179,7 @@ pub(super) fn member_frames<'a>(binds: &'a [Bind], env: &Env<'a>) -> Env<'a> {
 }
 
 /// A set as membership tests it, its parts evaluated
+#[derive(Clone)]
 pub(super) enum SetVal<'a> {
     Value(CoreVal),
     /// A set TLC may hold lazily without a syntactic structure this pass decomposes: testing
@@ -524,24 +526,25 @@ impl<'a> Spec<'a> {
 
     /// The set `e` denotes as membership tests it, decomposed by the single `SetForm` owner
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
-        let form = self.inspected(e, env, st);
+        let form = self.inspected(e, env, st, true);
         self.form_val(form, st)
     }
 
-    /// How TLC represents the set `e` denotes
+    /// How TLC represents the set `e` denotes, evaluated `fresh` or read from a value it kept
     pub(super) fn inspected(
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
         st: &St<'a>,
+        fresh: bool,
     ) -> SetForm<'a, Env<'a>> {
         let form = inspect_set(
             self.input,
             self.form_scope(st),
             &self.facts.effects,
             self.active_frozen(),
-            e,
-            env,
+            (e, env),
+            fresh,
         );
         form.for_each_frame(&mut |f| track_env(&mut self.frames, f));
         form

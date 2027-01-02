@@ -375,7 +375,12 @@ impl<'a> Spec<'a> {
 
     /// The literal `e` evaluates to a new value of, and its frames. A name's value is none, which
     /// an earlier use may have normalized
-    fn built(&mut self, e: &'a Expr, env: &Env<'a>, depth: u32) -> Option<(&'a Expr, Env<'a>)> {
+    pub(super) fn built(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        depth: u32,
+    ) -> Option<(&'a Expr, Env<'a>)> {
         let depth = depth.checked_sub(1)?;
         match &e.kind {
             ExprKind::Tuple(_) | ExprKind::Record(_) => Some((e, env.clone())),
@@ -413,7 +418,7 @@ impl<'a> Spec<'a> {
 
     /// Whether TLC holds the value of `e` normalized: a part of a state the search stores or of
     /// a value startup computed
-    fn normalized(&self, e: &Expr, st: &St<'a>) -> bool {
+    pub(super) fn normalized(&self, e: &Expr, st: &St<'a>) -> bool {
         match &e.kind {
             // the state a composition's first action leads to is never stored
             ExprKind::Var(_) if self.intermediate.is_some() => false,
@@ -460,7 +465,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether a value of sort `s` may hold a record built out of the order of its names
-    fn order_unknown(&self, s: &Sort) -> bool {
+    pub(super) fn order_unknown(&self, s: &Sort) -> bool {
         let record = |fs: &BTreeMap<String, Sort>| {
             self.built_out_of_order(fs) || fs.values().any(|x| self.order_unknown(x))
         };
@@ -481,7 +486,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether TLC writes each field of `fs` by its name, once
-    fn writes_names(&self, fs: &[(Name, Expr)]) -> bool {
+    pub(super) fn writes_names(&self, fs: &[(Name, Expr)]) -> bool {
         let text = |n: &Name| self.input.program.names.text(*n);
         let distinct: BTreeSet<&str> = fs.iter().map(|(n, _)| text(n)).collect();
         distinct.len() == fs.len() && distinct.iter().all(|n| is_name(n))

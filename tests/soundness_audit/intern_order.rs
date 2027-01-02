@@ -197,49 +197,38 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
 ",
     );
     check_every_mode(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
-        if forced_run(at) {
-            Decline::JavaMethod("Json!ToJson").assert(at, code, v);
-            return;
-        }
         Answer::initial(12, &["x = \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\""]).assert(at, code, v);
         assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
     });
     // each holds in TLC: 2 states generated, 1 distinct, depth 1
-    let json = Some(Decline::JavaMethod("Json!ToJson"));
-    for (name, why, init, expect) in [
+    for (name, init, expect) in [
         (
             "FreshJson",
-            json,
             "ToJson([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
         (
             "FreshString",
-            None,
             "ToString([alpha |-> 1, zeta |-> 2])",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshObject",
-            Some(Decline::JavaMethod("Json!ToJsonObject")),
             "ToJsonObject([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
         (
             "NormalizedJson",
-            json,
             "ToJson(R)",
             "\"{\\\"zeta\\\":2,\\\"alpha\\\":1}\"",
         ),
         (
             "FreshOperator",
-            None,
             "ToString(Mk(1))",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshNested",
-            json,
             "ToJson(<<[alpha |-> 1, zeta |-> 2], R, [n |-> [alpha |-> 1, zeta |-> 2]]>>)",
             "\"[{\\\"alpha\\\":1,\\\"zeta\\\":2},{\\\"zeta\\\":2,\\\"alpha\\\":1},{\\\"n\\\":{\\\"alpha\\\":1,\\\"zeta\\\":2}}]\"",
         ),
@@ -248,9 +237,8 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
             name,
             &format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {expect}\n"),
         );
-        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| match why {
-            Some(why) if forced_run(at) => why.assert(at, code, v),
-            _ => Answer::new(0, (1, 2, 1)).assert(at, code, v),
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            Answer::new(0, (1, 2, 1)).assert(at, code, v);
         });
     }
     // `PrintT` deep-normalizes a copy before it prints, as TLC prints

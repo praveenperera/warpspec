@@ -401,7 +401,7 @@ impl Repeats {
     }
 }
 
-fn empty_set(v: &CoreVal) -> bool {
+pub(super) fn empty_set(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
 }
 
@@ -901,6 +901,25 @@ impl<'a> Spec<'a> {
                 self.lists(bound, id)?;
             }
         }
+        self.combine_evaluated(op, [a, b], [ca, cb], known, id, |s| {
+            s.form_scope(st).empty_reduces(s.input, right, env)
+        })
+    }
+
+    /// The combination of two sets whose members TLC may compare, each held as its class in
+    /// `classes` says. `empty_reduces` tells whether the right one is computed at once where it
+    /// is empty
+    pub(super) fn combine_evaluated(
+        &mut self,
+        op: SetOp,
+        [a, b]: [Evaluated; 2],
+        [ca, cb]: [Option<bool>; 2],
+        known: bool,
+        id: Option<ExprId>,
+        empty_reduces: impl FnOnce(&Self) -> bool,
+    ) -> R<Evaluated> {
+        let reduces = [ca, cb].map(|c| c == Some(true));
+        let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
         let possible = ca != Some(false) && (op != SetOp::Union || cb != Some(false));
         if !possible || !matches!(sa, Sort::Set(_) | Sort::Dynamic) {
             return self
@@ -917,12 +936,7 @@ impl<'a> Spec<'a> {
         };
         let needs_count = most.is_none_or(|n| n > self.vector_limit());
         let eager = reduces == [true, true];
-        if !eager
-            && needs_count
-            && op == SetOp::Union
-            && reduces[0]
-            && self.form_scope(st).empty_reduces(self.input, right, env)
-        {
+        if !eager && needs_count && op == SetOp::Union && reduces[0] && empty_reduces(self) {
             let empty = self.is_empty_set(&b.value, id)?;
             self.trap_unless(
                 empty,

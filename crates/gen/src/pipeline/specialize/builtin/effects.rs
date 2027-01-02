@@ -38,12 +38,27 @@ impl RegisterOp {
         }
     }
 
-    /// What TLC raises for a register below 0
-    fn negative_key(self) -> FaultCause {
+    /// What TLC raises for a key that is no string or nonnegative integer
+    fn invalid_key(self) -> FaultCause {
         match self {
             Self::Get => FaultCause::EvalError,
             Self::Set => FaultCause::ModuleError,
         }
+    }
+}
+
+/// Whether a value of `sort` may be an integer or a string
+fn may_name_a_register(sort: &Sort) -> bool {
+    match sort {
+        Sort::Int | Sort::Str | Sort::Symbol | Sort::Dynamic | Sort::Bottom => true,
+        Sort::Bool
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. } => false,
     }
 }
 
@@ -226,13 +241,17 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<RunRegister> {
         let CoreVal::Static(k) = key else {
-            return unsupported("a register key known only at run time");
+            return if may_name_a_register(&sorts::of(key)) {
+                unsupported("a register key known only at run time")
+            } else {
+                self.invalid_key(operator, id)
+            };
         };
         match (static_int(key), static_str(k)) {
             (Some(i), _) => match u32::try_from(i) {
                 Ok(i) => Ok(RunRegister::Index(i)),
                 Err(_) => self.fail(
-                    operator.negative_key(),
+                    operator.invalid_key(),
                     format!("{} of the negative register {i}", operator.name()),
                     id,
                 ),
@@ -247,8 +266,14 @@ impl<'a> Spec<'a> {
                     why: format!("the named TLC register {name:?}"),
                 },
             ))),
-            (None, None) => unsupported("a register key that is neither an integer nor a string"),
+            (None, None) => self.invalid_key(operator, id),
         }
+    }
+
+    /// TLC's error for a key that is no integer or string, before it reads or writes a register
+    fn invalid_key(&mut self, operator: RegisterOp, id: Option<ExprId>) -> R<RunRegister> {
+        let why = format!("{} of a key that names no register", operator.name());
+        self.fail(operator.invalid_key(), why, id)
     }
 
     pub(super) fn tlc_get(&mut self, key: CoreVal, mode: Mode, id: Option<ExprId>) -> R<CoreVal> {

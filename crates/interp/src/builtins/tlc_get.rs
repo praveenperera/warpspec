@@ -71,13 +71,9 @@ impl<'p> Machine<'p> {
         };
         match key {
             // a partial witness cannot reconstruct counters or worker context
-            ref key
-                if self.effects() == Effects::Rehearsed
-                    && !matches!(Register::of(key), Some(Register::Index(_)))
-                    && !matches!(key, Value::Str(s) if s.as_str() == "level") =>
-            {
+            Value::Str(s) if self.effects() == Effects::Rehearsed && s.as_str() != "level" => {
                 Err(Fault::unsupported(
-                    "TLCGet of a non-numeric key in compiled witness verification",
+                    "TLCGet of a string in compiled witness verification",
                 ))
             }
             // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)

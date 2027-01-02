@@ -28,12 +28,7 @@ fn register_reads_and_asserts_exit_as_tlc_exits() {
         &[],
         &Expect::everywhere(Tlc::Successor(14, "assert", &first)),
     );
-    // the compiler declines these register keys before the check
-    let invalid_key = Expect {
-        tier0: Tlc::Successor(75, "next_evaluation", &first),
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-    };
+    let invalid_key = Expect::everywhere(Tlc::Successor(75, "next_evaluation", &first));
     for module in ["GetNegative", "GetBool", "GetSet"] {
         assert_every_run(module, &[], &invalid_key);
     }

@@ -39,6 +39,7 @@ mod env;
 mod expansion;
 mod folds;
 mod guard;
+mod json;
 mod kinds;
 mod lazy;
 mod lexical;

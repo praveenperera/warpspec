@@ -308,7 +308,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St<'a>,
     ) -> Option<[(&'a Expr, Env<'a>); 2]> {
-        let [a, b] = sides.map(|e| self.inspected(e, env, st).power_base());
+        let [a, b] = sides.map(|e| self.inspected(e, env, st, true).power_base());
         Some([a?, b?])
     }
 
