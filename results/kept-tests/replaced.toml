@@ -10,8 +10,6 @@
 #
 # A deleted test may have `code_gone = ["name"]` in place of `protected_by`: code it named, which
 # the check requires to be gone as well. Or `words_gone = ["verify old-suite"]`: two words or a path
-# its strings name a command or file by, which no source may have now
-# the check requires to be gone as well. Or `words_gone = ["verify old-suite"]`: two words or a path
 # its strings name a command or file by, which no tracked source, workflow
 # or document may have now
 
@@ -1066,12 +1064,6 @@ test = "warpspec/backend_contract::check_spec"
 change = { weakened = "9840079a059411c12a2331a45d08b01c745c890ae07d762acaca636dffd7615d" }
 protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
 reason = "It still validates every report. The schema moved out of it, so that the test named here can use it too"
-
-[[replaced]]
-test = "warpspec/check::gpu_orbit_checks"
-change = { weakened = "7c703d07ed4efe9f2f4c3119ede83765975f5ed90cc0ca3d4e8f41376d1a3778" }
-protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
-reason = "It makes the same checks through a helper that the test named here calls as well"
 
 [[replaced]]
 test = "warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_with_rustc"
@@ -3900,6 +3892,43 @@ protected_by = [
     "warpspec-host/lib::liveness::tests::stuttering_cycle_uses_the_first_completed_component",
 ]
 reason = "The same model gets TLC's own lasso, with two states before the cycle, where version 0.4.0 gave a shorter one"
+
+[[replaced]]
+test = "warpspec-lir/lower::constants_and_casts_keep_rust_semantics"
+change = "deleted"
+words_gone = ["returns a reference"]
+reason = "It read a model from Rust source text, which nothing does any more: each model is built directly in the lower form"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::core_mock_gpu_device_alloc_upload_download_copy_and_oom"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::bfs::unordered::device_memory_bounds_the_first_buffers_and_each_growth",
+]
+reason = "The old test checked only a stand-in for a GPU; this one runs a whole search on today's stand-in with too little memory, with enough, and with room for half a growth"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_speculative_lookup_refreshes_nothing_until_it_is_adopted"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::only_a_check_that_uses_a_compiled_model_refreshes_and_trims_the_cache",
+]
+reason = "No processor build runs beside a GPU check any more; a check another engine answers still leaves the times of the cached model alone, and one that uses the model refreshes them"
+
+[[replaced]]
+test = "warpspec/cache_eviction::speculative_generation_does_not_evict_while_gpu_probe_is_pending"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::only_a_check_that_uses_a_compiled_model_refreshes_and_trims_the_cache",
+    "warpspec/cache_eviction::no_cache_never_evicts_what_earlier_checks_cached",
+]
+reason = "No processor build runs beside a GPU check any more; a check that stores no compiled model still evicts nothing, and one that stores it evicts the oldest"
+
+[[replaced]]
+test = "warpspec/upgrade::legacy_cleanup_removes_unused_companion_when_builtin"
+change = "deleted"
+protected_by = ["warpspec/upgrade::an_upgrade_leaves_an_old_generator_program_alone"]
+reason = "The option that removed the separate generator of an old release is gone, as the changelog says; the test checks that asking for it stops and that the file stays"
 
 [[replaced]]
 test = "warpspec-gen/pipeline_init::pruned_initial_states_keep_their_places_between_kept_ones"
