@@ -47,7 +47,7 @@ use crate::pipeline::analysis::{
     unwrap_set,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -289,8 +289,14 @@ impl<'a> Spec<'a> {
                 self.set_members(c, id)?;
                 Ok(v)
             }
+            CoreVal::Dynamic(_, Sort::Set(elem)) if comparable(elem, elem, self.types) => Ok(v),
+            // TLC sorts the set to list it, which raises its error where two members do not
+            // compare
+            CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) if self.has_arena() => {
+                self.on_arena(ArenaOp::SetSize, [v.clone()], id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
             }

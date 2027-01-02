@@ -5,9 +5,7 @@ use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
 
 use super::super::value::{comparable, mixed};
-use super::super::{
-    Halt, MAX_UNROLL, R, Spec, St, model_member, sorts, static_int, too_large, unsupported,
-};
+use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int, too_large, unsupported};
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{ArenaOp, CoreVal, Sort};
@@ -303,10 +301,7 @@ impl<'a> Spec<'a> {
             | Sort::Variants(_)
             | Sort::Record(_)
             | Sort::Function { .. } => Ok(true),
-            Sort::Model => match model_member(x, self.types.typed()) {
-                Some(false) => Ok(false),
-                Some(true) | None => self.model_fault(x, id),
-            },
+            Sort::Model => self.no_member(x, id).map(|_| false),
             Sort::Symbol | Sort::Dynamic => {
                 unsupported("a set-of-functions membership of a value of varying shape")
             }

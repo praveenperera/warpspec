@@ -357,7 +357,7 @@ pub(crate) struct Spec<'a> {
     depth: u32,
     types: ModelTypes,
     /// Every model value a run may name, none where some constant has no canonical form
-    models: Option<CanonValue>,
+    models: Option<Rc<[CanonValue]>>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
     /// Which classes TLC may hold the functions of the values compared now in
@@ -438,7 +438,10 @@ impl<'a> Spec<'a> {
             depth: 0,
             unlisted: false,
             functions: Held::ANY,
-            types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
+            types: ModelTypes::of(
+                models.as_deref(),
+                input.names.iter().chain(input.made_models),
+            ),
             models,
             regs: None,
             int_registers: BTreeSet::new(),

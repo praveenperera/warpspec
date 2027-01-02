@@ -420,10 +420,7 @@ impl<'a> Spec<'a> {
             }),
             SetVal::Strings => match sorts::of(&x) {
                 Sort::Str => Ok(self.bool(true)),
-                Sort::Model => match model_member(&x, self.types.typed()) {
-                    Some(false) => Ok(self.bool(false)),
-                    Some(true) | None => self.model_fault(&x, id),
-                },
+                Sort::Model => self.no_member(&x, id),
                 Sort::Symbol | Sort::Dynamic => {
                     unsupported("a STRING membership of a value of varying shape")
                 }
@@ -521,10 +518,7 @@ impl<'a> Spec<'a> {
                 }
                 let sort = sorts::of(&x);
                 if sort == Sort::Model {
-                    return match model_member(&x, self.types.typed()) {
-                        Some(false) => Ok(self.bool(false)),
-                        Some(true) | None => self.model_fault(&x, id),
-                    };
+                    return self.no_member(&x, id);
                 }
                 if matches!(sort, Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_)) {
                     return self.fail(
@@ -736,10 +730,7 @@ impl<'a> Spec<'a> {
             }
             SetVal::Product(factors) => match (&x, sorts::of(&x)) {
                 (CoreVal::Static(c), _) => match c.node() {
-                    Node::Model(_) => match model_member(&x, self.types.typed()) {
-                        Some(false) => Ok(self.bool(false)),
-                        Some(true) | None => self.model_fault(&x, id),
-                    },
+                    Node::Model(_) => self.no_member(&x, id),
                     Node::Bool(_)
                     | Node::Int(_)
                     | Node::Str(_)
@@ -810,10 +801,7 @@ impl<'a> Spec<'a> {
                 (CoreVal::Dynamic(..), Sort::Symbol) => {
                     unsupported("a product membership of a value of varying shape")
                 }
-                (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.types.typed()) {
-                    Some(false) => Ok(self.bool(false)),
-                    Some(true) | None => self.model_fault(&x, id),
-                },
+                (CoreVal::Dynamic(..), Sort::Model) => self.no_member(&x, id),
                 (CoreVal::Dynamic(..), Sort::Dynamic) if self.has_arena() => {
                     // Len accepts strings. The product test rejects them and
                     // distinguishes non-tuple functions from model values
@@ -927,10 +915,7 @@ impl<'a> Spec<'a> {
     ) -> R<Option<CoreVal>> {
         match sorts::of(x) {
             Sort::Int => Ok(Some(x.clone())),
-            Sort::Model => match model_member(x, self.types.typed()) {
-                Some(false) => Ok(None),
-                Some(true) | None => self.model_fault(x, id),
-            },
+            Sort::Model => self.no_member(x, id).map(|_| None),
             Sort::Symbol | Sort::Dynamic => {
                 unsupported("an integer membership of a value of varying shape")
             }
@@ -953,20 +938,29 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// TLC's error comparing a typed model value with a value of another kind, or a decline
-    /// where whether it is typed is known only at run time
-    pub(super) fn model_fault<T>(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<T> {
-        match x {
-            CoreVal::Static(c) => self.fail(
-                FaultCause::EvalError,
-                format!(
-                    "Attempted to compare the typed model value {c} with a value of another kind"
-                ),
-                id,
-            ),
-            CoreVal::Dynamic(..) => {
-                unsupported("a model value that may be typed, compared with another kind")
-            }
+    /// FALSE, as TLC answers whether the model value `x` is in a set of values of another kind,
+    /// or the error it raises where `x` is typed
+    pub(super) fn no_member(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let none = self.bool(false);
+        if model_member(x, self.types.typed()) == Some(false) {
+            return Ok(none);
         }
+        let label = "Attempted to compare a typed model value with a value of another kind";
+        if let CoreVal::Static(_) = x {
+            return self.fail(FaultCause::EvalError, label.into(), id);
+        }
+        let Some(untyped) = self.models.as_ref().map(|models| {
+            let untyped = |m: &&CanonValue| match m.node() {
+                Node::Model(m) => m.model_type().is_none(),
+                _ => false,
+            };
+            models.iter().filter(untyped).cloned().collect()
+        }) else {
+            return unsupported("a model value where some constant has no canonical form");
+        };
+        let untyped = self.op(self.tree.set(untyped), id)?;
+        let compares = self.contains(x.clone(), CoreVal::Static(untyped), id)?;
+        self.check(compares, FaultCause::EvalError, label.into(), id)?;
+        Ok(none)
     }
 }

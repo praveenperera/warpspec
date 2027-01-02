@@ -404,17 +404,7 @@ impl<'a> Spec<'a> {
 
     /// The strings and model values lowering can meet, or more
     fn atoms(&self) -> AtomCounts {
-        let models = self.models.as_ref().and_then(|models| match models.node() {
-            Node::Set(xs) => Some(xs.len()),
-            Node::Bool(_)
-            | Node::Int(_)
-            | Node::Str(_)
-            | Node::Model(_)
-            | Node::Unsorted(_)
-            | Node::Seq(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => None,
-        });
+        let models = self.models.as_ref().map(|models| models.len());
         AtomCounts {
             strs: self.input.names.len(),
             models: models.unwrap_or(usize::MAX),

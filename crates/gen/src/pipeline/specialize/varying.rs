@@ -6,6 +6,7 @@
 //! only by a conversion, which a run stops at where the sort asked for has no such value
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
@@ -30,15 +31,16 @@ pub(super) fn varies(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Dynamic(_, sort) if sorts::has_dynamic(sort))
 }
 
-/// The set of every model value a run of `cfg` may name, none where startup kept one of its
+/// Every model value a run of `cfg` may name, none where startup kept one of its
 /// constants in no canonical form
 pub(super) fn model_values<'t>(
     tree: &Tree,
     cfg: impl Iterator<Item = Option<&'t CanonValue>>,
     made: &[String],
-) -> Option<CanonValue> {
+) -> Option<Rc<[CanonValue]>> {
     fn models(v: &CanonValue, out: &mut Vec<CanonValue>) {
         match v.node() {
+            Node::Model(_) if out.contains(v) => {}
             Node::Model(_) => out.push(v.clone()),
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => {}
             Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
@@ -56,9 +58,9 @@ pub(super) fn model_values<'t>(
         models(v?, &mut out);
     }
     for name in made {
-        out.push(tree.model(tree.names().get(name)?).ok()?);
+        models(&tree.model(tree.names().get(name)?).ok()?, &mut out);
     }
-    tree.set(out).ok()
+    Some(out.into())
 }
 
 /// The types of the model values a run may name, which TLC reads from their names. It stops
@@ -74,10 +76,10 @@ pub(crate) enum ModelTypes {
 impl ModelTypes {
     /// The types of `models` where they are known, or else of every name the spec states
     pub(super) fn of<'n>(
-        models: Option<&CanonValue>,
+        models: Option<&[CanonValue]>,
         names: impl Iterator<Item = &'n String>,
     ) -> Self {
-        let types: BTreeSet<char> = match models.and_then(super::members) {
+        let types: BTreeSet<char> = match models {
             Some(models) => (models.iter())
                 .filter_map(|m| match m.node() {
                     Node::Model(m) => m.model_type(),
@@ -266,9 +268,10 @@ impl Spec<'_> {
                 "a value of varying shape where some constant has no canonical form",
             );
         };
-        if super::members(&models).is_some_and(|xs| xs.is_empty()) {
+        if models.is_empty() {
             return Ok(self.bool(false));
         }
+        let models = self.op(self.tree.set(models.to_vec()), id)?;
         self.on_arena(ArenaOp::In, [x.clone(), CoreVal::Static(models)], id)
     }
 
