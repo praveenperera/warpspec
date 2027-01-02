@@ -209,12 +209,15 @@ P == <>[](x = 2)
 #[test]
 fn merged_view_predicates_cannot_prove_or_disprove_a_property() {
     for name in ["ViewAtomsBranch", "ViewPass"] {
-        for backend in [
-            &[][..],
-            &["--cpu-backend", "interp"],
-            &["--cpu-backend", "jit"],
-            &["--cpu-backend", "rustc"],
-        ] {
+        for backend in crate::harness::active_rows(
+            [
+                &[][..],
+                &["--cpu-backend", "interp"],
+                &["--cpu-backend", "jit"],
+                &["--cpu-backend", "rustc"],
+            ],
+            |flags| crate::harness::selected(flags),
+        ) {
             for mode in [&[][..], &["--no-trace"]] {
                 let cache = tempfile::tempdir().unwrap();
                 let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))

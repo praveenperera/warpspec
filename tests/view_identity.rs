@@ -461,7 +461,14 @@ I == x # 9"#;
 macro_rules! backend_tests {
     ($module:ident, $backend:expr, $($case:ident),+) => {
         mod $module {
-            $(#[test] fn $case() { super::$case($backend); })+
+            $(
+                #[test]
+                fn $case() {
+                    for backend in crate::harness::active_backends(&[$backend]) {
+                        super::$case(backend);
+                    }
+                }
+            )+
         }
     };
 }
@@ -505,7 +512,7 @@ backend_tests!(
     depth_first_merges
 );
 backend_tests!(
-    rustc,
+    cases_on_rustc,
     "rustc",
     representatives,
     compound,

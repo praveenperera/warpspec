@@ -129,13 +129,39 @@ pub fn test_rustc_enabled() -> bool {
     std::env::var(TEST_RUSTC).is_ok_and(|v| v == "1")
 }
 
+/// The rows that run, those of the `rustc` backend only where `rustc` is set
+pub fn rows_to_run<R>(
+    rows: impl IntoIterator<Item = R>,
+    backend: impl for<'r> Fn(&'r R) -> &'r str,
+    rustc: bool,
+) -> Vec<R> {
+    rows.into_iter()
+        .filter(|row| rustc || backend(row) != "rustc")
+        .collect()
+}
+
 /// Filters `"rustc"` out of a slice of CPU backend names unless [`TEST_RUSTC`] is `"1"`
 pub fn active_backends<'a>(backends: &[&'a str]) -> Vec<&'a str> {
-    backends
-        .iter()
-        .copied()
-        .filter(|b| *b != "rustc" || test_rustc_enabled())
-        .collect()
+    active_rows(backends.iter().copied(), |backend| backend)
+}
+
+/// The rows of a test's table whose backend, which `backend` names, [`active_backends`] keeps
+pub fn active_rows<R>(
+    rows: impl IntoIterator<Item = R>,
+    backend: impl for<'r> Fn(&'r R) -> &'r str,
+) -> Vec<R> {
+    rows_to_run(rows, backend, test_rustc_enabled())
+}
+
+/// The backend a row of command line flags selects last, or none
+pub fn selected<'a>(flags: &[&'a str]) -> &'a str {
+    flags.last().copied().unwrap_or_default()
+}
+
+/// The rustc runner, or the JIT where [`TEST_RUSTC`] leaves the runner out: for a check that
+/// needs one more compiled engine to hand its work to
+pub fn rustc_or_jit() -> &'static str {
+    if test_rustc_enabled() { "rustc" } else { "jit" }
 }
 
 /// Static CPU backend pair whose active slice omits `"rustc"` unless [`TEST_RUSTC`] is `"1"`

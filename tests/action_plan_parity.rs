@@ -1,6 +1,9 @@
 //! Cross-backend TLC parity for action plans: promoted `[]P` with LET captures,
 //! LET-captured actions, and multi-slot actions with duplicate labels.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::fs;
 use std::process::Command;
 
@@ -97,7 +100,10 @@ fn check(case: &Case<'_>, backend: &str, expected_backend: &str) -> Vec<Value> {
 
 fn check_all_backends(case: &Case<'_>) {
     let want_actions = check(case, "interp", "interp");
-    for (req, actual) in [("jit", "jit"), ("rustc", "rustc"), ("auto", "jit")] {
+    for (req, actual) in harness::active_rows(
+        [("jit", "jit"), ("rustc", "rustc"), ("auto", "jit")],
+        |row| row.0,
+    ) {
         let got_actions = check(case, req, actual);
         assert_eq!(
             got_actions, want_actions,
