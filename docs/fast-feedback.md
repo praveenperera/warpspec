@@ -22,8 +22,10 @@ just fast-check --force
 The default selection combines the three-dot diff against `origin/master` with
 staged, unstaged and untracked files. `--paths` replaces the selection for a
 focused run. Preflight checks workflow dependencies, timings and test exclusions.
-Architecture and internal-ID checks always apply. Changes under `scripts/` run
-the Python suite. Changed workflows run actionlint. Rust changes select Clippy
+Architecture and internal-ID checks always apply. A changed Rust file, manifest or
+table of recorded answers runs `cargo xtask verify kept-tests`, which compares the last
+commit with `--base` and fails on a deleted, disabled or weakened test. Changes under
+`scripts/` run the Python suite. Changed workflows run actionlint. Rust changes select Clippy
 and tests for the owning Cargo target. Generator and interpreter edits select
 pipeline or evaluation regressions. Edits to an audit module select that module,
 including nested files. GPU suites get compile checks locally.

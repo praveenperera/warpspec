@@ -57,7 +57,11 @@ class FastLocal(unittest.TestCase):
             "crates/gen/src/pipeline/specialize.rs",
         }, base="origin/master", quick=True))
         self.assertNotIn("clippy", [c.name for c in quick])
-        self.assertIn("check-test-ratchet", [c.name for c in quick])
+        self.assertIn(("verify", "kept-tests", "check", "--base", "origin/master"),
+                      [c.command[-5:] for c in quick])
+        for path in ("src/main.rs", "crates/gen/Cargo.toml", "results/tlc-suite/baseline.tsv"):
+            self.assertIn("kept-tests", [c.name for c in ci.impact({path}, base="origin/master")])
+        self.assertNotIn("kept-tests", [c.name for c in ci.impact({"docs/cli.md"}, base="origin/master")])
         model_abi_cmds = [c.command for c in quick if c.name == "test" and "model_abi" in c.owner]
         self.assertEqual(len(model_abi_cmds), 1)
         self.assertIn("dynamic,lean", model_abi_cmds[0])
@@ -430,7 +434,7 @@ class Preflight(unittest.TestCase):
         self.assertFalse(docs["run_windows"])
         self.assertFalse(docs["run_action"])
 
-        xtask_only = ci.pr_plan({"xtask/src/ratchet.rs"})
+        xtask_only = ci.pr_plan({"xtask/src/verify/kept_tests.rs"})
         self.assertEqual([j["part"] for j in xtask_only["matrix"]["include"]], ["xtask"])
         self.assertFalse(xtask_only["run_host"])
         self.assertFalse(xtask_only["run_macos"])

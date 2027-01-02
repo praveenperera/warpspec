@@ -194,7 +194,7 @@ jobs:
       - name: Check the architecture rules
         run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-arch
 
-      - name: Check PR commits, title, and test ratchet
+      - name: Check PR commits, title, and kept tests
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -211,8 +211,8 @@ jobs:
           cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-internal-ids \
             --commit-range "${BASE_SHA}..${HEAD_REF}" \
             --check-env "PR title" PR_TITLE
-          cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-test-ratchet \
-            --base "$BASE_SHA" --head "$HEAD_REF"
+          cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify kept-tests check \
+            --base "$BASE_SHA" --commit "$HEAD_REF"
 
       - name: Unit tests of every changed crate and sub-second contract ratchets
         env:

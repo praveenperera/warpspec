@@ -125,6 +125,9 @@ PREBUILT_CONSUMER_PARTS = frozenset({"check", "tlc", "soundness_audit", "cross_p
 # fuzz_diff.rs)
 XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 
+# what `xtask verify kept-tests` reads besides the tests and their manifests
+KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "specs/regress/manifest.json")
+
 # libtest options a shard may pass on, none of which changes which tests run; a filter,
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
 SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time", "--shuffle"}
@@ -1421,9 +1424,8 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
     yield Check("check-arch", "xtask/", (*xtask_cmd, "check-arch"))
     yield Check("check-internal-ids", "xtask/", (*xtask_cmd, "check-internal-ids",
                                                  "--include-untracked"))
-    if base and any(p.startswith(("tests/", "crates/", "xtask/tests/")) and p.endswith(".rs") for p in paths):
-        yield Check("check-test-ratchet", "xtask/", (*xtask_cmd, "check-test-ratchet",
-                                                     "--base", base, "--head", "HEAD"))
+    if base and any(p.endswith((".rs", "Cargo.toml")) or p.startswith(KEPT_TESTS_DATA) for p in paths):
+        yield Check("kept-tests", "xtask/", (*xtask_cmd, "verify", "kept-tests", "check", "--base", base))
     targets: dict[CargoTarget, list[Path]] = {}
     for name in sorted(paths):
         path = Path(name)
