@@ -604,17 +604,15 @@ impl<'p> Machine<'p> {
 
     fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        let entry = match pending.view()? {
-            FunctionView::Graph(graph) => {
-                return match access {
-                    LazyAccess::Select => Ok(self
-                        .select_for_except(graph, k)?
-                        .map_or(Selected::Outside(0), Selected::Value)),
-                    LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Selected::Value),
-                };
-            }
-            FunctionView::Lambda(entry) => entry,
-        };
+        if let Some(graph) = pending.graph() {
+            return match access {
+                LazyAccess::Select => Ok(self
+                    .select_for_except(graph, k)?
+                    .map_or(Selected::Outside(0), Selected::Value)),
+                LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Selected::Value),
+            };
+        }
+        let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
