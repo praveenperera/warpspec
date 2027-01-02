@@ -609,14 +609,20 @@ fn judge_answers(
 pub(super) enum Kinds {
     /// Every scope asks about both GPUs, and `gpu` asks nothing else
     Gpus,
+    /// The evidence of a build that cannot name a GPU, without what it said of one
+    Answers,
     AnswersAndGpus,
 }
 
 impl Kinds {
     pub fn judge(self, cell: &Cell) -> bool {
         match (self, cell) {
-            (Self::AnswersAndGpus, _) | (Self::Gpus, Cell::Gpu(..)) => true,
-            (Self::Gpus, Cell::Case(..) | Cell::Options(_)) => false,
+            (Self::AnswersAndGpus, _)
+            | (Self::Gpus, Cell::Gpu(..))
+            | (Self::Answers, Cell::Case(..) | Cell::Options(_)) => true,
+            (Self::Gpus, Cell::Case(..) | Cell::Options(_)) | (Self::Answers, Cell::Gpu(..)) => {
+                false
+            }
         }
     }
 }
@@ -634,16 +640,17 @@ pub(super) fn cover(
     build: &Evidence,
     differences: &Differences,
 ) -> Result<Covered> {
-    let kinds = if build.runs.is_empty() && build.options.is_empty() {
-        Kinds::Gpus
-    } else {
-        Kinds::AnswersAndGpus
+    let has_answers = !build.runs.is_empty() || !build.options.is_empty();
+    let kinds = match (has_answers, build.gpu.is_empty()) {
+        (false, _) => Kinds::Gpus,
+        (true, true) => Kinds::Answers,
+        (true, false) => Kinds::AnswersAndGpus,
     };
     let scope = match kinds {
         Kinds::Gpus => Scope::Gpu,
-        Kinds::AnswersAndGpus => Scope::Full,
+        Kinds::Answers | Kinds::AnswersAndGpus => Scope::Full,
     };
-    let Judgement { failures, .. } = judge(
+    let Judgement { mut failures, .. } = judge(
         record,
         &record.digests()?,
         (scope, Shards::ALL),
@@ -655,6 +662,9 @@ pub(super) fn cover(
             open: &OpenLosses::default(),
         },
     );
+    if kinds == Kinds::Answers {
+        failures.retain(|failure| !matches!(failure, Failure::NotAsked { .. }));
+    }
     let incomplete = failures.iter().find(|failure| failure.is_of_evidence());
     ensure!(
         incomplete.is_none(),

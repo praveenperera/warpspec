@@ -13,7 +13,7 @@ use super::gpu::{
 };
 use super::history::{self, Change, GpuChange, OpenLoss, Rows};
 use super::judge::{
-    Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, cover, judge,
+    Evidence, Excuse, Excused, Failure, Judgement, Kinds, Loss, Reviewed, Shards, cover, judge,
 };
 use super::matrix::{self, Outcome, matrix};
 use super::open_losses::{self, Cell, Kept, OpenLosses, Place};
@@ -3669,4 +3669,21 @@ fn the_list_is_written_anew_only_for_what_the_evidence_covers() {
         ..kept(&record)
     };
     assert!(refused(&searches).contains("MISSING Case: no run"));
+
+    let answers = Evidence {
+        gpu: [].into(),
+        ..kept(&record)
+    };
+    let covered = cover(&record, &answers, &none).unwrap();
+    assert_eq!(covered.kinds, Kinds::Answers);
+    let judged = |cell: &Cell| covered.kinds.judge(cell);
+    let (open, _) = OpenLosses::of(covered.failures, &record, &before, judged).unwrap();
+    let left: Vec<_> = open.cells().cloned().collect();
+    assert_eq!(
+        left,
+        [
+            Cell::Gpu(id("Case"), GpuBackend::GpuCuda),
+            Cell::Gpu(id("Other"), GpuBackend::GpuMetal),
+        ]
+    );
 }

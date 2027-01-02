@@ -786,7 +786,8 @@ Metal, so the case is `not_asked` there until `add-gpu` runs on a Mac, or on Lin
 in a pull request and at night, and `--scope release` refuses them.
 
 `open-losses` replaces only what its evidence covers in full. With the evidence of `--scope gpu` it
-leaves the lost answers as they are.
+leaves the lost answers as they are, and without the part `gpu` of the evidence, as of a build that
+has no `--gpu-report=cuda`, the cases a GPU lost.
 
 #### Add a model
 
