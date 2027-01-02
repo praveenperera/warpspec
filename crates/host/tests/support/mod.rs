@@ -131,6 +131,7 @@ impl Job {
 
     /// Runs the search as [`Self::run`] does, and gives the most memory it held, in bytes
     #[cfg(target_os = "linux")]
+    #[expect(clippy::zombie_processes, reason = "wait4 reaps the child and gives its memory")]
     pub fn run_and_measure(&self) -> (Ran, u64) {
         let mut child = self.command().spawn().expect("run warpspec-host");
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());

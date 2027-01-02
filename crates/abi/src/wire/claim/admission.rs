@@ -914,16 +914,7 @@ impl<'a> AdmissionContext<'a> {
                         self.state(&initial.state)?;
                         let admission = match f {
                             InitialCheck::Constraint { .. } => Admission::BeforeInsertion,
-                            InitialCheck::Invariant {
-                                fate: Fate::Kept, ..
-                            } => Admission::New,
-                            InitialCheck::Invariant {
-                                fate: Fate::Pruned, ..
-                            } => Admission::Pruned,
-                            // a walk checks each state of the vector, repeated or not
-                            InitialCheck::Invariant {
-                                fate: Fate::Seen, ..
-                            } => return Err(ClaimError::Evidence),
+                            InitialCheck::Invariant { .. } => Admission::New,
                             InitialCheck::View { .. }
                             | InitialCheck::Atom { .. }
                             | InitialCheck::Property { .. } => {

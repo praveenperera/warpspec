@@ -96,7 +96,9 @@ enum Lits {
 impl Lits {
     fn new(lits: impl Iterator<Item = Literal>, bytes: usize) -> Self {
         let lits: Vec<Literal> = lits.collect();
-        if bytes > 8 {
+        // no one value of an atom meets literals that contradict each other
+        let contradict = |l: &Literal| lits.iter().any(|o| o.atom() == l.atom() && o.positive() != l.positive());
+        if bytes > 8 || lits.iter().any(contradict) {
             return Lits::Wide(lits);
         }
         let (mut mask, mut want) = (0u64, 0u64);

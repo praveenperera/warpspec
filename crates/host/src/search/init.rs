@@ -133,7 +133,9 @@ pub(super) fn admit<P: Spec>(
                 let mut padded = vec![0; P::W];
                 padded[..P::words()].copy_from_slice(&state);
                 roots.push_unkeyed(state, Admission::Pruned);
-                (P::load(&padded), None, Fate::Pruned)
+                // a walk checks its invariants before the CONSTRAINT prunes the state
+                let fate = if mode.constraint_before_invariants() { Fate::Pruned } else { Fate::Kept };
+                (P::load(&padded), None, fate)
             }
             ClaimRoot::Unkeyed(UnkeyedInit::Constraint { state, which, fault, .. }) => {
                 if !matches!(meta.init_error, Some(InitStop::Constraint(_)))
