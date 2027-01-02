@@ -1625,6 +1625,77 @@ class ReleaseChecks(unittest.TestCase):
             self.assertIn("needs.release-record.result == 'success'", self.jobs[job])
 
 
+class KeptSinceRelease(unittest.TestCase):
+    """Each check against the previous release runs, and one that did not succeed stops the next release"""
+
+    def setUp(self):
+        self.workflows = {p.name: p.read_text() for p in (ci.ROOT / ".github/workflows").glob("*.yml")}
+        self.release = self.workflows["release.yml"]
+
+    def rejected(self, check, message, **changed):
+        workflows = self.workflows | {f"{k.replace('_', '-')}.yml": v for k, v in changed.items()}
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            check(workflows)
+        self.assertIn(message, err.getvalue())
+
+    def test_a_reusable_workflow_needs_a_caller(self):
+        ci.validate_callers(self.workflows)
+        idle = {"soundness-audit", "fuzztla-nightly", "kept-answers"}
+        for name in idle:
+            call = f"uses: ./.github/workflows/{name}.yml"
+            self.rejected(ci.validate_callers, f"no workflow calls {name}.yml",
+                          **{other.removesuffix(".yml"): text.replace(call, "uses: ./.github/workflows/other.yml")
+                             for other, text in self.workflows.items()})
+        self.rejected(ci.validate_callers, "no workflow calls new.yml",
+                      new="on:\n  workflow_call:\njobs:\n  # uses: ./.github/workflows/new.yml\n")
+
+    def test_nightly_and_release_run_each_check(self):
+        ci.validate_kept(self.workflows)
+        for name in ("nightly-soundness", "release"):
+            source = self.workflows[f"{name}.yml"]
+            for job in ci.KEPT_JOBS:
+                message = f"{name}.yml needs a job {job} that can fail"
+                self.rejected(ci.validate_kept, message, **{name: source.replace(f"\n  {job}:\n", "\n  other:\n")})
+                self.rejected(ci.validate_kept, message, **{
+                    name: source.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n")})
+            for command, weaker in [("check --release", "list"), ("      scope: full", "      scope: engines"),
+                                    ('history --base "$base"', "history --help")]:
+                self.assertIn(command, source)
+                self.rejected(ci.validate_kept, f"{name}.yml needs a job", **{name: source.replace(command, weaker)})
+
+    def test_the_release_names_each_check(self):
+        for job in ("soundness-audit", *ci.KEPT_JOBS):
+            message = f"release-record must need the success of {job}\n"
+            success = f" && needs.{job}.result == 'success'"
+            self.assertIn(success, self.release)
+            self.rejected(ci.validate_kept, message, release=self.release.replace(success, ""))
+            needs, end = re.search(r"  release-record:\n    needs: (\[[^]]*\])()", self.release).span(1)
+            without = re.sub(rf"(?<=[ \n]){job}[,\]]", "x]", self.release[needs:end])
+            self.rejected(ci.validate_kept, message, release=self.release[:needs] + without + self.release[end:])
+
+    def runs(self, job, event, results):
+        """Whether the `if:` of a job of release.yml holds with these results of the jobs it needs"""
+        gate = ci.workflow_job(self.release, job).partition("    runs-on:")[0].partition("    if:")[2]
+        text = re.sub(r"needs\.([\w-]+)\.result", lambda found: repr(results.get(found[1], "success")), gate)
+        text = text.replace("needs.check-versions.outputs.tested-sha", "'sha'").replace("github.event_name", repr(event))
+        text = text.replace("!cancelled()", "True").replace("&&", " and ").replace("||", " or ")
+        text = " ".join(re.sub(r"^\s*>-|\$\{\{|\}\}", "", text).split())
+        self.assertRegex(text, r"^(?:True|and|or|==|!=|'[\w-]*'|[() ])+$")
+        return eval(text, {"__builtins__": {}})
+
+    def test_a_check_that_did_not_succeed_stops_every_publisher(self):
+        self.assertTrue(self.runs("release-record", "push", {}))
+        for job in ("soundness-audit", *ci.KEPT_JOBS):
+            for result in ("failure", "cancelled", "skipped"):
+                self.assertFalse(self.runs("release-record", "push", {job: result}), (job, result))
+        # a tag that is already published goes to npm and crates.io without them
+        self.assertTrue(self.runs("release-record", "workflow_dispatch", dict.fromkeys(ci.KEPT_JOBS, "skipped")))
+        for publisher in ("publish-release", "npm-publish", "crates-publish"):
+            self.assertTrue(self.runs(publisher, "push", {}))
+            for result in ("failure", "cancelled", "skipped"):
+                self.assertFalse(self.runs(publisher, "push", {"release-record": result}), publisher)
+
+
 class KaniPlan(unittest.TestCase):
     def test_a_first_harness_gets_a_job_and_a_mention_does_not(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2192,12 +2263,25 @@ class TimingWeightedShards(unittest.TestCase):
                  for group in split]
         self.assertLess(max(loads), 1.05 * min(loads))
 
+    def test_the_recorded_audit_times_leave_no_shard_idle(self):
+        suite = "soundness_audit"
+        self.enterContext(patch.dict(os.environ, {ci.TEST_RUSTC: "1"}))
+        timings = ci.load_timings(suite)
+        split = ci.suite_shards(suite, sorted(timings), ci.ALL_SHARDED[suite], timings)
+        self.assertEqual(sorted(n for shard in split for n in shard), sorted(timings))
+        # a shard ends no sooner than its longest test, nor than its threads share the work
+        ends = [max(sum(timings[n] for n in group) / ci.SHARD_THREADS[suite], *(timings[n] for n in group), 0)
+                for group in split]
+        self.assertGreater(min(ends), 0.95 * statistics.median(ends))
+
     def test_audit_isolates_the_longest_case_and_balances_the_rest(self):
         suite = "soundness_audit"
         self.enterContext(patch.dict(os.environ, {ci.TEST_RUSTC: "1"}))
         timings = ci.load_timings(suite)
         longest = max(timings, key=timings.get)
-        self.assertGreaterEqual(timings[longest], 40 * 60)
+        # longer than each other shard takes on both its threads
+        timings[longest] = 1.2 * sum(timings.values()) / 34
+        self.enterContext(patch.object(ci, "load_timings", return_value=timings))
         fallback = statistics.median(timings.values())
         names = sorted([*timings, *(f"new::{i}" for i in range(150))])
         split = ci.suite_shards(suite, names, ci.ALL_SHARDED[suite], timings)

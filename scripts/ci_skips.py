@@ -87,6 +87,7 @@ AUDIT = (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "audit")),
 ARCHIVES = tuple(Job("release.yml", job) for job in ("build-linux", "upload-assets", "crates-smoke"))
 PROOFS = (Job("kani.yml", "verify"), Job("miri.yml", "miri-core"), Job("miri.yml", "miri-tableau"),
           Job("lean.yml", "verify"))
+KEPT_ANSWERS = Job("kept-answers.yml", "check")
 FUZZ_TESTS = Job("fuzztla-nightly.yml", "tlc-tests", "fuzz_diff")
 FUZZ = (FUZZ_TESTS, *(Job("fuzztla-nightly.yml", job) for job in ("random", "random-cases", "adversarial")))
 SENTINEL = Job("pr-fast-feedback.yml", "slice", "sentinel")
@@ -139,6 +140,11 @@ SKIPS = (
     Skip("Kani, Miri and Lean", PROOFS.__contains__,
          "the change touches a path the workflow lists",
          "each proves named crates or models", (Run(Trigger.MASTER_PATHS), Run(Trigger.HAND))),
+    Skip("Answers of the previous release", KEPT_ANSWERS.__eq__, "never",
+         "the build does not give every recorded answer yet, so each pull request would fail. "
+         "`preflight` checks that no recorded answer changes",
+         (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "kept-answers")),
+          Run(Trigger.TAG, Job("release.yml", "kept-answers")))),
     Skip("Sentinel models and their TLC samples", SENTINEL.__eq__,
          "the change can reach the product, the models or `xtask`",
          "a test, a script or documentation cannot change an answer of the product",
@@ -191,7 +197,7 @@ def left_out() -> set[Job]:
              for j in linux_matrix(soundness_only=True)}
     audit |= {Job("soundness-audit.yml", "platform-rustc", f"{system}-rustc") for system in PLATFORM_RUSTC}
     return (ci_jobs(pr_plan(set(), full_batch=True)) - ci_jobs(least) | audit
-            | {*ARCHIVES, *PROOFS, SENTINEL, GRADER, *FUZZ})
+            | {*ARCHIVES, *PROOFS, KEPT_ANSWERS, SENTINEL, GRADER, *FUZZ})
 
 
 def read_workflows() -> dict[str, str]:

@@ -227,6 +227,14 @@ jobs:
           retention-days: 1
           compression-level: 1
 
+      - name: Check that no recorded answer changed without an entry
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml --
+          verify kept-answers history --base "$BASE_SHA"
+
       - name: Check PR commits, title, and kept tests
         if: github.event_name == 'pull_request'
         env:
