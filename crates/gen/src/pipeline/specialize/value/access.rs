@@ -75,32 +75,30 @@ impl<'a> Spec<'a> {
             Ok(s.chooses_unbuilt(f, at, &mut { CHOICES }))
         })? {
             let key = (args, env);
-            match &f.kind {
-                ExprKind::Label(x) => return self.function_entry((x, at), key, st, d, id),
-                ExprKind::Let(g, body) => {
-                    let inner = self.let_env(g, at);
-                    return self.function_entry((body, &inner), key, st, d, id);
-                }
-                ExprKind::If(test, yes, no) => {
-                    let test = self.truth(test, at, st, "an IF condition")?;
-                    return self.conditional_value(
-                        test,
-                        |s| s.function_entry((yes, at), key, st, d, id),
-                        |s| s.function_entry((no, at), key, st, d, id),
-                    );
-                }
-                ExprKind::Case(arms, other) => {
-                    return self.case(arms, other.as_deref(), at, st, f, &|s, arm| {
-                        s.function_entry((arm, at), key, st, d, id)
-                    });
-                }
-                _ => {
-                    if let Some((c, inner)) = self.plain_call(f, at) {
-                        return self.called(&c, inner, at, st, |s, body, at| {
-                            s.function_entry((body, at), key, st, d, id)
-                        });
-                    }
-                }
+            if let ExprKind::Label(x) = &f.kind {
+                return self.function_entry((x, at), key, st, d, id);
+            }
+            if let ExprKind::Let(g, body) = &f.kind {
+                let inner = self.let_env(g, at);
+                return self.function_entry((body, &inner), key, st, d, id);
+            }
+            if let ExprKind::If(test, yes, no) = &f.kind {
+                let test = self.truth(test, at, st, "an IF condition")?;
+                return self.conditional_value(
+                    test,
+                    |s| s.function_entry((yes, at), key, st, d, id),
+                    |s| s.function_entry((no, at), key, st, d, id),
+                );
+            }
+            if let ExprKind::Case(arms, other) = &f.kind {
+                return self.case(arms, other.as_deref(), at, st, f, &|s, arm| {
+                    s.function_entry((arm, at), key, st, d, id)
+                });
+            }
+            if let Some((c, inner)) = self.plain_call(f, at) {
+                return self.called(&c, inner, at, st, |s, body, at| {
+                    s.function_entry((body, at), key, st, d, id)
+                });
             }
         }
         let target = Entry::Value.function_target();
@@ -133,50 +131,50 @@ impl<'a> Spec<'a> {
             return false;
         };
         *steps = left;
+        if let ExprKind::Label(x) = &f.kind {
+            return self.chooses_unbuilt(x, at, steps);
+        }
+        if let ExprKind::Let(g, body) = &f.kind {
+            let inner = self.let_env(g, at);
+            return self.chooses_unbuilt(body, &inner, steps);
+        }
         let mut arm =
             |s: &mut Self, x| s.constructor(x, at).is_some() || s.chooses_unbuilt(x, at, steps);
-        match &f.kind {
-            ExprKind::Label(x) => self.chooses_unbuilt(x, at, steps),
-            ExprKind::Let(g, body) => {
-                let inner = self.let_env(g, at);
-                self.chooses_unbuilt(body, &inner, steps)
-            }
-            ExprKind::If(_, yes, no) => arm(self, yes) || arm(self, no),
-            ExprKind::Case(arms, other) => {
-                arms.iter().any(|(_, x)| arm(self, x))
-                    || other.as_deref().is_some_and(|x| arm(self, x))
-            }
-            _ => {
-                let Some((c, args)) = self.plain_call(f, at) else {
-                    return false;
-                };
-                let Ok((body, inner)) = self.call_frame(&c, args, at) else {
-                    return false;
-                };
-                self.chooses_unbuilt(body, &inner, steps)
-            }
+        if let ExprKind::If(_, yes, no) = &f.kind {
+            return arm(self, yes) || arm(self, no);
         }
+        if let ExprKind::Case(arms, other) = &f.kind {
+            return arms.iter().any(|(_, x)| arm(self, x))
+                || other.as_deref().is_some_and(|x| arm(self, x));
+        }
+        let Some((c, args)) = self.plain_call(f, at) else {
+            return false;
+        };
+        let Ok((body, inner)) = self.call_frame(&c, args, at) else {
+            return false;
+        };
+        self.chooses_unbuilt(body, &inner, steps)
     }
 
     /// The operator `f` calls afresh, where it neither recurses nor has an effect. TLC evaluates
     /// a name without parameters once where startup or a LET keeps it
     fn plain_call(&self, f: &'a Expr, at: &Env<'a>) -> Option<(Callable<'a>, &'a [Expr])> {
-        match &f.kind {
-            ExprKind::Call(op, args) => {
-                let def = &self.input.program.ops[*op];
-                let kept = args.is_empty()
-                    && matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
-                (!kept && !def.recursive && !def.rec_fn && !self.facts.effects.op(*op).any())
-                    .then(|| (Callable::Global(*op), args.as_slice()))
-            }
-            ExprKind::CallLocal(slot, args) if !args.is_empty() => match lookup(at, *slot)? {
-                (Bound::Let(def), outer) => (!def.recursive
-                    && !self.facts.effects.at(def.body.id()).any())
-                .then(|| (Callable::Let(def, outer), args.as_slice())),
-                (Bound::Op(_) | Bound::Lazy(..) | Bound::Val(_), _) => None,
-            },
-            _ => None,
+        if let ExprKind::Call(op, args) = &f.kind {
+            let def = &self.input.program.ops[*op];
+            let kept = args.is_empty()
+                && matches!(self.input.startup.memos.get(op.index()), Some(Some(_)));
+            return (!kept && !def.recursive && !def.rec_fn && !self.facts.effects.op(*op).any())
+                .then(|| (Callable::Global(*op), args.as_slice()));
         }
+        if let ExprKind::CallLocal(slot, args) = &f.kind
+            && !args.is_empty()
+            && let (Bound::Let(def), outer) = lookup(at, *slot)?
+            && !def.recursive
+            && !self.facts.effects.at(def.body.id()).any()
+        {
+            return Some((Callable::Let(def, outer), args.as_slice()));
+        }
+        None
     }
 
     pub(super) fn field(
