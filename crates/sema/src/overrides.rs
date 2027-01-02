@@ -663,11 +663,10 @@ impl JavaOverride {
         }
     }
 
-    /// Whether some module's catalog entry has this name, for a definition whose uses would be
-    /// read by spelling alone
+    /// Whether some module's catalog entry has this identifier as its name, for a definition
+    /// whose uses would be read by spelling alone
     pub fn is_catalog_name(name: &str) -> bool {
-        let name = canonical_name(name).unwrap_or(name);
-        Self::ALL.iter().any(|id| id.operator().name == name)
+        canonical_name(name).is_none() && Self::ALL.iter().any(|id| id.operator().name == name)
     }
 
     /// Whether this declaration belongs to a standard module with a Java class

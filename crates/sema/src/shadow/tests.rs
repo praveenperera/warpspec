@@ -54,6 +54,19 @@ fn modified_proof_module_with_assume_or_shadow_is_refused() {
 }
 
 #[test]
+fn proof_module_symbols_and_identifiers_are_refused_apart() {
+    let why = |def: &str| {
+        let file = checked_file("TLAPS", &format!("---- MODULE TLAPS ----\n{def}\n====\n"));
+        match Loaded::of(&file, crate::overrides::JavaOverride::is_catalog_name) {
+            Loaded::Ignored(ignored) => ignored.why,
+            _ => panic!("{def} is refused"),
+        }
+    };
+    assert!(matches!(why("a + b == 0"), Why::Symbol(_)));
+    assert!(matches!(why("Range(s) == s"), Why::Shadows(_)));
+}
+
+#[test]
 fn modified_java_bundled_in_allows_pure_tla_and_refuses_java_or_dependency() {
     let dir = std::env::temp_dir().join(format!(
         "warpspec-sema-shadow-bundled-{}-{}",
