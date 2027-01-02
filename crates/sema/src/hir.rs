@@ -352,7 +352,51 @@ pub enum ExprKind {
     /// `A \cdot B`
     Compose(Box<Expr>, Box<Expr>),
     Enabled(Box<Expr>),
+    /// A WF or SF is read through [`Expr::fair`], which tells what its operands are
     Temporal(Temporal, Vec<Expr>),
+}
+
+/// The `v` and `A` of `WF_v(A)` or `SF_v(A)`, as one of its two parts reads them
+#[derive(Clone, Copy, Debug)]
+pub struct FairOperands<'e> {
+    pub sub: &'e Expr,
+    pub act: &'e Expr,
+}
+
+/// `WF_v(A)` or `SF_v(A)`
+#[derive(Clone, Copy, Debug)]
+pub struct Fair<'e> {
+    pub strong: bool,
+    /// As its `ENABLED <<A>>_v` reads them
+    pub enabled: FairOperands<'e>,
+    /// As a step `<<A>>_v` of the behavior does, outside that ENABLED
+    pub step: FairOperands<'e>,
+}
+
+impl Expr {
+    /// The WF or SF this is. Its operands are written once where both parts read them alike,
+    /// and again for the step where an ENABLED primes an instance's variables apart
+    pub fn fair(&self) -> Option<Fair<'_>> {
+        let ExprKind::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) = &self.kind else {
+            return None;
+        };
+        let (enabled, step) = match xs.as_slice() {
+            [sub, act] => (FairOperands { sub, act }, FairOperands { sub, act }),
+            [sub, act, step_sub, step_act] => (
+                FairOperands { sub, act },
+                FairOperands {
+                    sub: step_sub,
+                    act: step_act,
+                },
+            ),
+            _ => return None,
+        };
+        Some(Fair {
+            strong: *kind == Temporal::Sf,
+            enabled,
+            step,
+        })
+    }
 }
 
 #[cfg(test)]

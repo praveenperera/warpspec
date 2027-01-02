@@ -626,9 +626,9 @@ impl<'a> Resolver<'a> {
     }
 
     /// An ENABLED, or a WF or SF, whose ENABLED primes apart the variables of the instances
-    /// enclosing the definition that states it, as TLC does; the arguments of a WF or SF are
-    /// read as the ENABLED reads them, where a step of the behavior, whose states are no
-    /// witness, reads each variable as its substitution
+    /// enclosing the definition that states it, as TLC does. A WF or SF also holds its operands
+    /// as a step of the behavior reads them, outside that ENABLED: a value argument of an
+    /// ENABLED nested in the action keeps that context ([`Expr::fair`])
     fn primes_apart(&mut self, a: &Ast) -> Expr {
         let scope = match self.g.fresh.scope_at(a) {
             None | Some(DefScope::Outside) => None,
@@ -642,9 +642,15 @@ impl<'a> Resolver<'a> {
         };
         let (fresh, branch) = (std::mem::replace(&mut self.fresh, scope), self.branch);
         self.enter_branch();
-        let e = self.plain(a);
+        let mut e = self.plain(a);
         self.fresh = fresh;
         self.branch = branch;
+        if let (ExprKind::Temporal(_, operands), Ast::Temporal(_, written, _)) = (&mut e.kind, a)
+            && !self.g.fresh.slots.is_empty()
+        {
+            // the step's, past the ENABLED's ([`Expr::fair`])
+            operands.extend(self.all(written));
+        }
         e
     }
 
