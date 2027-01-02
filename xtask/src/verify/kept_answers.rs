@@ -236,6 +236,12 @@ fn evidence(
         options,
         gpu: (asked.iter())
             .map(|&asked| {
+                let cases: Vec<_> = (cases.iter().copied())
+                    .filter(|case| match asked {
+                        AskGpu::Named(_) => true,
+                        AskGpu::Hosts => !record.is_slow(&case.id),
+                    })
+                    .collect();
                 let said = gpu_said(root, &cases, args.jobs, bin.to_owned(), asked)?;
                 Ok((asked.backend(), said))
             })
@@ -574,8 +580,11 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
                 let row = &record.options[list];
                 row.loss(&row.was, &none).is_some()
             }
-            // the release cannot be asked about the other system's GPU
-            Failure::NotAsked { backend, .. } => *backend != GpuBackend::HOST,
+            // the release cannot be asked about the other system's GPU, and about a slow case only
+            // when its answers are captured
+            Failure::NotAsked { case, backend } => {
+                *backend != GpuBackend::HOST || record.is_slow(case)
+            }
             // it is the check of a release build that refuses it
             Failure::MetalUnknown(_) => true,
             Failure::StaleCommit { .. }
@@ -668,8 +677,8 @@ fn read_column(path: &Path) -> Result<Column> {
 /// A case of CUDA alone is recorded as not asked on Metal, until a Mac's answer is added
 fn add_gpu(root: &Path, args: &AddGpuArgs) -> Result<()> {
     let panel = Panel::load(root)?;
-    let gpu_only = GpuCases::load(root, &panel)?.cases;
-    let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
+    let gpu_only = GpuCases::load(root, &panel)?;
+    let cases: Vec<_> = panel.cases().iter().chain(gpu_only.cases()).collect();
     let mut record = GpuRecord::load(root)?;
     let columns = (args.with.iter())
         .map(|path| read_column(path))
@@ -715,8 +724,8 @@ fn add_hosts(
 
 fn capture_gpu(root: &Path, args: &CaptureGpuArgs) -> Result<()> {
     let panel = Panel::load(root)?;
-    let gpu_only = GpuCases::load(root, &panel)?.cases;
-    let cases: Vec<_> = panel.cases().iter().chain(&gpu_only).collect();
+    let gpu_only = GpuCases::load(root, &panel)?;
+    let cases: Vec<_> = panel.cases().iter().chain(gpu_only.cases()).collect();
     let column = host_column(root, &panel.baseline, &cases)?;
     if let Some(path) = &args.save {
         fs::write(path, serde_json::to_vec_pretty(&column)?)?;

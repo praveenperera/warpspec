@@ -16,8 +16,8 @@ use super::judge::{
 use super::open_losses::{self, OpenLosses, Place};
 use super::options::{self, Ran};
 use super::record::{
-    Baseline, Case, CaseId, Engine, GpuOnly, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc,
-    Was, Way, classify, sha256,
+    AskBaseline, Baseline, Case, CaseId, Engine, GpuOnly, Mode, Panel, PerMode, Record, Row, Scope,
+    Search, Tlc, Was, Way, classify, sha256,
 };
 use super::reuse::{self, MustRun, Passed, Seconds};
 use super::run::without_dir;
@@ -1710,11 +1710,37 @@ fn a_model_no_gpu_is_asked_about_has_a_reason_and_is_listed_once() {
 }
 
 #[test]
+fn a_slow_case_is_a_case_like_any_other_with_a_reason() {
+    let panel = record().panel;
+    let parse = |id: &str, reason: &str| {
+        let slow = format!(
+            "[[slow]]\nreason = {reason:?}\ncase = {{ id = {id:?}, spec = \"specs/Slow.tla\", cfg = \"Slow\" }}\n"
+        );
+        let case = "[[case]]\nid = \"Gpu\"\nspec = \"specs/Gpu.tla\"\ncfg = \"Gpu\"\n";
+        super::record::GpuCases::parse(&format!("{case}{slow}"), &panel)
+            .map(|listed| listed.cases().map(|case| case.id.to_string()).collect())
+            .map_err(|e| e.to_string())
+    };
+    let both: Result<Vec<_>, _> = Ok(["Gpu", "Slow"].map(str::to_owned).to_vec());
+    assert_eq!(parse("Slow", "minutes of generation"), both);
+    assert_eq!(parse("Slow", ""), Err("Slow: no reason".to_owned()));
+    assert_eq!(
+        parse("Gpu", "minutes"),
+        Err("case Gpu is listed twice".to_owned())
+    );
+
+    let mut record = gpu_cases();
+    record.gpu_only[0].baseline = AskBaseline::Once;
+    let slow = |case| record.is_slow(&id(case));
+    assert_eq!(["Case", "Other", "Refused"].map(slow), [false, true, false]);
+}
+
+#[test]
 fn every_model_of_specs_is_asked_of_the_gpu() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let panel = Panel::load(root).unwrap();
-    let gpu_only = super::record::GpuCases::load(root, &panel).unwrap().cases;
-    let cases: BTreeSet<_> = (panel.cases().iter().chain(&gpu_only))
+    let gpu_only = super::record::GpuCases::load(root, &panel).unwrap();
+    let cases: BTreeSet<_> = (panel.cases().iter().chain(gpu_only.cases()))
         .map(Case::cfg_path)
         .collect();
     // one is for a module of the corpus, and several modules share each of the others
@@ -2059,6 +2085,7 @@ fn gpu_cases() -> Record {
                 id: id(name),
                 ..case.clone()
             },
+            baseline: AskBaseline::EachTime,
             inputs: [].into(),
         })
         .into();

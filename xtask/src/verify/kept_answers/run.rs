@@ -21,6 +21,9 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 /// models for more than a minute on a fast machine before it can say
 const GPU_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The slowest case v0.4.0 has an answer for takes it 7 minutes
+const BASELINE_GPU_TIMEOUT: Duration = Duration::from_secs(1200);
+
 /// WarpSpec's integers have 64 bits by default, so TLC does not decide what such a model gives
 const TLC_INT_OVERFLOW: &str = "Overflow when computing";
 
@@ -148,6 +151,13 @@ impl AskGpu {
         }
     }
 
+    fn limit(self) -> Duration {
+        match self {
+            Self::Named(_) => GPU_TIMEOUT,
+            Self::Hosts => BASELINE_GPU_TIMEOUT,
+        }
+    }
+
     fn flag(self) -> String {
         match self {
             Self::Named(backend) => format!("--gpu-report={}", backend.name()),
@@ -183,7 +193,7 @@ impl Warpspec {
         let mut cmd = self.check(case, dir)?;
         cmd.args([&asked.flag(), "--json"]);
         let no_report = |detail| Said::NoReport { detail };
-        let out = match util::capture(&mut cmd, Some(GPU_TIMEOUT))? {
+        let out = match util::capture(&mut cmd, Some(asked.limit()))? {
             Waited::TimedOut => return Ok(no_report("ran out of time".to_owned())),
             Waited::Done(out) => out,
         };

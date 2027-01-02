@@ -2,8 +2,15 @@
 # because a search of them takes too long, and the question needs no search. Every cfg of
 # corpus/examples and specs that has its module beside it and no case in panel.toml is here.
 #
+# A `slow` entry is a case the previous release needs minutes for, and a build does not. Builds are
+# asked about it like any other, and the release only when its answers are captured.
+#
 # A `not_asked` entry is a model whose answer takes minutes. `baseline` is what the previous
 # release said when it was asked once, with 15 minutes to answer.
+
+[[slow]]
+reason = "The previous release generates code for 7 minutes before it says anything."
+case = { id = "MC_HDiskSynod", spec = "corpus/examples/specifications/diskpaxos/MC_HDiskSynod.tla", cfg = "MC_HDiskSynod" }
 
 [[not_asked]]
 cfg = "corpus/examples/specifications/CCF/tla/consistency/Consistency.cfg"
@@ -54,11 +61,6 @@ reason = "The previous release did not finish generating code in 15 minutes."
 cfg = "corpus/examples/specifications/dag-consensus/TLCSailfish2.cfg"
 baseline = "no_answer"
 reason = "The previous release did not finish generating code in 15 minutes."
-
-[[not_asked]]
-cfg = "corpus/examples/specifications/diskpaxos/MC_HDiskSynod.cfg"
-baseline = "eligible"
-reason = "The previous release took it after 7 minutes, and was asked only about CUDA."
 
 [[case]]
 id = "MCBakery"

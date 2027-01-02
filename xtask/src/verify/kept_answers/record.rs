@@ -540,7 +540,17 @@ pub(super) struct Record {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct GpuOnly {
     pub case: Case,
+    pub baseline: AskBaseline,
     pub inputs: BTreeMap<String, Sha256Digest>,
+}
+
+/// When the baseline is asked about a case
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AskBaseline {
+    EachTime,
+    /// It needs minutes, so only when its answers are captured
+    Once,
 }
 
 /// `gpu-cases.toml`
@@ -549,8 +559,19 @@ pub(super) struct GpuOnly {
 pub(super) struct GpuCases {
     /// The cases with no search to judge
     #[serde(rename = "case")]
-    pub cases: Vec<Case>,
+    cases: Vec<Case>,
+    #[serde(default)]
+    slow: Vec<Slow>,
+    #[serde(default)]
     pub not_asked: Vec<NotAsked>,
+}
+
+/// A case the baseline needs minutes to answer, and a build does not
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slow {
+    case: Case,
+    reason: String,
 }
 
 /// A model that takes too long to ask about in every check
@@ -574,6 +595,12 @@ pub(super) enum Once {
 }
 
 impl GpuCases {
+    pub fn cases(&self) -> impl Iterator<Item = &Case> {
+        self.cases
+            .iter()
+            .chain(self.slow.iter().map(|slow| &slow.case))
+    }
+
     pub fn load(root: &Path, panel: &Panel) -> Result<Self> {
         let path = root.join(DIR).join("gpu-cases.toml");
         let text =
@@ -585,9 +612,12 @@ impl GpuCases {
         let listed: Self = toml::from_str(text)?;
         let mut ids = BTreeSet::new();
         let mut cfgs = BTreeSet::new();
-        for case in panel.cases().iter().chain(&listed.cases) {
+        for case in panel.cases().iter().chain(listed.cases()) {
             ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
             cfgs.insert(case.cfg_path());
+        }
+        for Slow { case, reason } in &listed.slow {
+            ensure!(!reason.trim().is_empty(), "{}: no reason", case.id);
         }
         for NotAsked { cfg, reason, .. } in &listed.not_asked {
             let cfg = cfg.clone();
@@ -601,7 +631,7 @@ impl GpuCases {
     /// Fails on a cfg of `corpus/examples` that is listed nowhere, or listed and gone
     fn ensure_every_example(&self, root: &Path, panel: &Panel) -> Result<()> {
         let examples = Path::new("corpus/examples/specifications");
-        let listed: BTreeSet<_> = (panel.cases().iter().chain(&self.cases))
+        let listed: BTreeSet<_> = (panel.cases().iter().chain(self.cases()))
             .map(Case::cfg_path)
             .chain(self.not_asked.iter().map(|model| model.cfg.clone()))
             .filter(|cfg| cfg.starts_with(examples))
@@ -662,12 +692,20 @@ impl Record {
             options: read_rows(&root.join(DIR).join("options"), |row: &options::Row| {
                 &row.list.id
             })?,
-            gpu_only: (gpu.cases.into_iter())
-                .map(|case| {
-                    let inputs = inputs(root, &case)?.digests();
-                    Ok(GpuOnly { case, inputs })
+            gpu_only: (gpu
+                .cases
+                .into_iter()
+                .map(|case| (case, AskBaseline::EachTime)))
+            .chain((gpu.slow.into_iter()).map(|slow| (slow.case, AskBaseline::Once)))
+            .map(|(case, baseline)| {
+                let inputs = inputs(root, &case)?.digests();
+                Ok(GpuOnly {
+                    case,
+                    baseline,
+                    inputs,
                 })
-                .collect::<Result<_>>()?,
+            })
+            .collect::<Result<_>>()?,
             not_asked: gpu.not_asked,
             panel,
             gpu: GpuRecord::load(root)?,
@@ -744,6 +782,12 @@ impl Record {
     pub fn gpu_cases(&self) -> impl Iterator<Item = &Case> {
         let gpu_only = self.gpu_only.iter().map(|only| &only.case);
         self.rows.values().map(|row| &row.case).chain(gpu_only)
+    }
+
+    /// Whether the baseline needs minutes to say what a GPU makes of the case
+    pub fn is_slow(&self, case: &CaseId) -> bool {
+        (self.gpu_only.iter())
+            .any(|only| only.case.id == *case && only.baseline == AskBaseline::Once)
     }
 
     /// The digest that ties evidence to this record

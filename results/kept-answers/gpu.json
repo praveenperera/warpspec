@@ -947,6 +947,7 @@
 {"case":"MC_EWD998_big_N2","gpu_cuda":"eligible","gpu_metal":"eligible"},
 {"case":"MC_EWD998_big_N4","gpu_cuda":"eligible","gpu_metal":"eligible"},
 {"case":"MC_EWD998_p5_N4","gpu_cuda":"eligible","gpu_metal":"eligible"},
+{"case":"MC_HDiskSynod","gpu_cuda":"eligible","gpu_metal":"eligible"},
 {"case":"MC_c10","gpu_cuda":"eligible","gpu_metal":"eligible"},
 {"case":"MC_c7","gpu_cuda":"eligible","gpu_metal":"eligible"},
 {"case":"MC_c8","gpu_cuda":"eligible","gpu_metal":"eligible"},
