@@ -33,7 +33,7 @@
       }
     },
     "continue": {
-      "not_captured": "memory"
+      "not_captured": "time"
     },
     "deepening": {
       "answered": {
@@ -269,7 +269,8 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -293,7 +294,8 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

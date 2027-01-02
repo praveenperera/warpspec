@@ -51,32 +51,65 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "0"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                }
+              ],
+              "back_to": null
+            }
+          },
+          "states": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": "replayed",
+          "states": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "simulate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Deadlock reached."
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "generate": {
-      "no_answer": {
-        "exit": 255,
-        "message": "Deadlock reached."
-      }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

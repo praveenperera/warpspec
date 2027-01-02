@@ -51,66 +51,60 @@
       }
     },
     "deepening": {
-      "answered": {
+      "no_answer": {
         "exit": 75,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
-        "trace": [
-          {
-            "x": "0"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
+        "message": "Attempted to apply the operator overridden by the Java method"
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "0"
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
           },
-          {
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [
-          "[AtOne |-> 30, AtTwo |-> 0]"
-        ],
-        "registers": []
-      }
+          "states": null,
+          "prints": [],
+          "trace_prints": null,
+          "registers": []
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "0"
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock",
+          "trace": {
+            "only": {
+              "states": [
+                {
+                  "x": "0"
+                },
+                {
+                  "x": "1"
+                }
+              ],
+              "back_to": null
+            }
           },
-          {
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [
-          "[AtOne |-> 30, AtTwo |-> 0]"
-        ],
-        "registers": []
-      }
+          "states": null,
+          "prints": [],
+          "trace_prints": null,
+          "registers": []
+        }
+      ]
     }
   },
   "baseline": "0.4.0",
