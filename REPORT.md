@@ -1,6 +1,6 @@
-WORKING
+DONE: b3df69800fcec18f507e3c14236348ccd62595d4
 
-Branch `cloud/symmetry-factors`. The three models give TLC's answer on `auto`, `jit` and `interp`, and in exact, `--compact` and `--spill` storage. What is left is the last checks marked "running" below.
+Branch `cloud/symmetry-factors`. The three models give TLC's answer on `auto`, `jit` and `interp`, and in exact, `--compact` and `--spill` storage.
 
 ## Comparison with TLC and v0.4.0
 
@@ -66,7 +66,7 @@ An independent read of the whole diff found no wrong verdict, count or trace. It
 | 8,8,8 | `jit` 1.4 s, 133 MB (v0.4.0: 32 s, 2080 MB) |
 | 6 sets of 8 | `jit` 3.2 s, 240 MB |
 | 12 sets of 8 | `jit` 8.8 s, 450 MB |
-| 24 sets of 8, the largest accepted | `jit` 31 s, 879 MB, for 25 states. `interp` 30 s, 888 MB |
+| 24 sets of 8, the most at the default `--max-set-size` | `jit` 31 s, 879 MB, for 25 states. `interp` 30 s, 888 MB |
 | One set of 9 | stops in 0.01 s and names 362880 |
 | 120 model values, two generators | stops in 7 s and 25 MB and names 120! |
 
@@ -84,7 +84,7 @@ All on the final commit, or on an earlier one with no later change to what the c
 | `cargo xtask check-arch`, `cargo xtask check-internal-ids` | no violations |
 | `warpspec-abi`, `-sema`, `-tlc-value`, all targets | 528 passed |
 | `warpspec-interp`, all targets | 633 passed, 8 failed: each reads a file of `corpus/`, which this clone does not have |
-| `warpspec-gen`, all targets | GENRESULT |
+| `warpspec-gen`, all targets | 551 passed |
 | `warpspec-lir`, `-cranelift` unit tests | 53 passed |
 | `warpspec-gpu`, `-ptx`, `-metal`, `-cuda` unit tests | 183 passed |
 | `warpspec-host` unit tests | 247 passed |
@@ -112,5 +112,5 @@ Each model of `symmetry_factors` that answers stops on the commit before the dra
 - **`results/release-inventory.json`** needs its audit lists refreshed on each platform: 17 tests are new, all in `soundness_audit::symmetry_factors`, so the counts and hashes of the shards change. No test was renamed or removed there. The cross-product list is unchanged.
 - **A state that relates two factors of a group above 40,320** stops on every engine, as in v0.4.0. TLC answers, by walking the whole group.
 - **Forced `jit` or `rustc` with `--simulate`** stops on such a state too, though a simulation needs no key. `auto` and `interp` answer. The compiled code is the one a search uses. v0.4.0 also stopped.
-- **26 or more sets of 8** stop after about 20 s at the limit of 1,000,000 members of a set, without the group's order. TLC has the same limit, which `-maxSetSize` raises.
+- **25 or more sets of 8** list more than 1,000,000 permutations, so the check stops at the size limit of a set, without the group's order (26 sets took 22 s). TLC has the same limit. `--max-set-size` raises it.
 - **The fuzz tool** downloaded the CommunityModules jar from its public release page when it started. Nothing of this project was sent.
