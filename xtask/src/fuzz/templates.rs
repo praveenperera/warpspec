@@ -50,7 +50,8 @@
 //!   with a remaining action or liveness obligation, a property that folds to FALSE beside a
 //!   misplaced action, the prints of the liveness step after a
 //!   stop beside a printing ALIAS and POSTCONDITION and the replay of `Next`, a particle short
-//!   circuit on states a step reaches under a VIEW, and a safety hit before another solution
+//!   circuit on states a step reaches under a VIEW, a safety hit before another solution, and
+//!   several `[]<>` parts TLC joins into one disjunction that it reads in order
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on, plus a POSTCONDITION
@@ -5848,6 +5849,75 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
     }
 }
 
+/// Several PROPERTIES whose negations are `[]<>` parts, which TLC joins into one `[]<>` of
+/// their disjunction after the other solutions. An operand that raises is read only where
+/// the operands before it are false, and naming the violated PROPERTIES may raise
+fn joined_eventualities(rng: &mut Rng) -> TextSpec {
+    let modulus = rng.range(3, 5);
+    let at = rng.range(0, modulus - 1);
+    let raised = format!(r"(1 \div (x - {at}) = 1)");
+    let stepped = format!(r"(1 \div (x' - {at}) = 1)");
+    let fair = *rng.pick(&["", r" /\ WF_x(Next)", r" /\ SF_x(Next)"]);
+    let (first, second, props, class) = match rng.below(7) {
+        0 => (
+            format!("<>[](x # {at})"),
+            format!("<>[]~{raised}"),
+            "First Second",
+            "joined_guard_first",
+        ),
+        1 => (
+            format!("<>[](x # {at})"),
+            format!("<>[]~{raised}"),
+            "Second First",
+            "joined_fault_first",
+        ),
+        2 => (
+            format!(r"~([]<>(x = {at}) \/ []<>{raised})"),
+            "[]<>(x >= 0)".into(),
+            "First",
+            "joined_in_one_property",
+        ),
+        3 => (
+            format!("<>[](x # {at})"),
+            format!("<>[][~{stepped}]_x"),
+            "First Second",
+            "joined_state_and_action",
+        ),
+        4 => (
+            format!("<>[][x' # {at}]_x"),
+            format!("<>[]~{raised}"),
+            "First Second",
+            "joined_action_and_state",
+        ),
+        5 => (
+            format!("<>[](x # {at})"),
+            format!("<>(x = {modulus})"),
+            "First Second",
+            "joined_after_other_solution",
+        ),
+        _ => (
+            format!("<>[](x # {at})"),
+            format!("[]<><<x' = {modulus}>>_x"),
+            "First Second",
+            "joined_beside_action",
+        ),
+    };
+    let body = format!(
+        r"VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % {modulus}
+Spec == Init /\ [][Next]_x{fair}
+First == {first}
+Second == {second}
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: format!("SPECIFICATION Spec\nPROPERTIES {props}\n"),
+        features: BTreeSet::from(["temporal", "joined_eventualities", class]),
+    }
+}
+
 // full liveness graphs need serial expansion. These state and action properties
 // instead complete several wide levels before a possible failure on the last one
 fn wide_temporal(rng: &mut Rng) -> TextSpec {
@@ -5916,6 +5986,10 @@ Live == <>(x = 2)
     if rng.clone().below(24) == 5 {
         rng.next_u64();
         return folded_beside_action(rng);
+    }
+    if rng.clone().below(24) == 17 {
+        rng.next_u64();
+        return joined_eventualities(rng);
     }
     if rng.clone().below(24) == 11 {
         rng.next_u64();
@@ -7393,6 +7467,14 @@ mod tests {
                     "wf_raising_enabled",
                     "sf_raising_enabled",
                     "folded_beside_action",
+                    "joined_eventualities",
+                    "joined_guard_first",
+                    "joined_fault_first",
+                    "joined_in_one_property",
+                    "joined_state_and_action",
+                    "joined_action_and_state",
+                    "joined_after_other_solution",
+                    "joined_beside_action",
                     "higher_order_let",
                     "action_before_folded",
                     "folded_before_action",
