@@ -950,7 +950,7 @@ shared memory and no barrier, only shuffles over the full warp, so `memcheck` is
 says anything about them. No tool sees a race on global memory, where the search keeps its tables,
 queues and counters, and the record lists that under `not_covered`.
 
-It starts only in a job of the homebased GPU queue, which sets `HOMEBASED_JOB_ID` and
+It starts only in a job of the GPU job queue, which sets `HOMEBASED_JOB_ID` and
 `CUDA_VISIBLE_DEVICES`. An empty `CUDA_VISIBLE_DEVICES` is no protection: compute-sanitizer starts
 its target without it. Every finished run is kept under `DIR/runs`, so a job that had to yield
 (exit 75) goes on from there, and `DIR/gpu.json` has all results with the binary's SHA-256, the
