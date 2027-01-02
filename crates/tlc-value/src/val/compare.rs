@@ -56,8 +56,8 @@ fn clash(op: &str, a: &Value, b: &Value) -> Fault {
 fn non_overridden(a: &Value, b: &Value, budget: Budget<'_>) -> R<Fault> {
     Ok(Fault::eval(format!(
         "Attempted to compare overridden value {} with non-overridden value:\n{}",
-        crate::formats::ppr(&a.to_tla_string(budget)?),
-        crate::formats::ppr(&b.to_tla_string(budget)?)
+        crate::formats::ppr(&a.argument_text(budget)?),
+        crate::formats::ppr(&b.argument_text(budget)?)
     )))
 }
 
@@ -210,7 +210,7 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
                 (Lazy::Seq(s), Lazy::Seq(t)) => Ok(cmp(s, t, budget)?),
                 _ => raise(Fault::module(format!(
                     "Attempted to compare {a} with the value\n{}",
-                    crate::formats::ppr(&b.to_tla_string(budget)?)
+                    crate::formats::ppr(&b.argument_text(budget)?)
                 ))),
             }
         }
@@ -270,7 +270,7 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
             let kind = a.describe();
             raise(Fault::eval(format!(
                 "Attempted to compare {kind} {a} with non-{kind}:\n{}",
-                crate::formats::ppr(&b.to_tla_string(budget)?)
+                crate::formats::ppr(&b.argument_text(budget)?)
             )))
         }
         _ => raise(clash("compare", a, b)),
@@ -509,7 +509,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
                 // each module's `compareTo` refuses a set of another module, and `ANY` one of its own
                 _ => raise(Fault::module(format!(
                     "Attempted to compare {a} with the value\n{}",
-                    crate::formats::ppr(&b.to_tla_string(budget)?)
+                    crate::formats::ppr(&b.argument_text(budget)?)
                 ))),
             }
         }
@@ -526,8 +526,8 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
             };
             raise(Fault::eval(format!(
                 "Attempted to check equality of the set {} with the value:\n{}",
-                crate::formats::ppr(&a.to_tla_string(budget)?),
-                crate::formats::ppr(&b.to_tla_string(budget)?)
+                crate::formats::ppr(&a.argument_text(budget)?),
+                crate::formats::ppr(&b.argument_text(budget)?)
             )))
         }
         _ => {

@@ -76,8 +76,8 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> Raised<boo
         if untyped_model(x) {
             Ok(false)
         } else {
-            let value = crate::formats::ppr(&x.to_tla_string(budget)?);
-            let set = s.to_tla_string(budget)?;
+            let value = crate::formats::ppr(&x.argument_text(budget)?);
+            let set = s.argument_text(budget)?;
             raise(Fault::module(format!(
                 "Attempted to check if the value:\n{value}\nis an element of {set}."
             )))

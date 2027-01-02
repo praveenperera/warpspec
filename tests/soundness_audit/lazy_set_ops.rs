@@ -1221,6 +1221,20 @@ fn a_function_over_no_set_fails_where_tlc_converts_it() {
     );
 }
 
+/// The message of a comparison with a function TLC cannot list shows the function as it was
+/// written. It is no reason to stop
+#[test]
+fn a_module_set_compared_with_a_function_over_no_set_is_tlcs_error() {
+    check_formulas(
+        &[],
+        &[
+            ("NumbersLeft", r"Nat = [k \in V |-> 0]"),
+            ("StringsLeft", r"STRING # [k \in V |-> 0]"),
+            ("NumbersRight", r"[k \in V |-> 0] = Nat"),
+        ],
+    );
+}
+
 /// A set a state variable, one of its parts or a bound name holds is a set TLC has listed, so a
 /// function over it is built as one over a literal is
 #[test]
