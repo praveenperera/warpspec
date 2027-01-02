@@ -125,21 +125,11 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
     }
 
-    fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
-        if let Some((Bound::Val(v), _)) = lookup(self, slot)
-            && functionless(&sorts::of(&v.value))
-        {
-            return Origin::Functionless;
-        }
-        self.origin(slot)
+    fn functionless(&self, slot: LocalSlot) -> bool {
+        matches!(lookup(self, slot), Some((Bound::Val(v), _)) if functionless(&sorts::of(&v.value)))
     }
 
     fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
-        if let Some((Bound::Val(v), _)) = lookup(self, slot)
-            && functionless(&sorts::of(&v.value))
-        {
-            return Origin::Functionless;
-        }
         let mut at = self;
         for _ in 0..slot.depth {
             let Some(f) = at else { return Origin::Unknown };
@@ -305,6 +295,16 @@ impl<'a> Spec<'a> {
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
                 | Sort::Variants(_)
+                | Sort::Record(_)
+                | Sort::Function { .. },
+            ) => self.fail(
+                FaultCause::EvalError,
+                "TLC encountered a non-enumerable quantifier bound".into(),
+                id,
+            ),
+        }
+    }
+
     /// Whether one of `sets` has no member, asked left to right as TLC's `isEmpty` is: it fails
     /// on a value that is no set, and sorts none of them
     pub(super) fn any_empty(&mut self, sets: &[CoreVal], id: Option<ExprId>) -> R<CoreVal> {
@@ -363,16 +363,6 @@ impl<'a> Spec<'a> {
                 build(s, sets)
             },
         )
-    }
-
-                | Sort::Record(_)
-                | Sort::Function { .. },
-            ) => self.fail(
-                FaultCause::EvalError,
-                "TLC encountered a non-enumerable quantifier bound".into(),
-                id,
-            ),
-        }
     }
 
     pub(super) fn set_members<'v>(
@@ -641,7 +631,9 @@ impl<'a> Spec<'a> {
             Collect::Map => match &body.end {
                 End::Yield(v) if varies(v) => Sort::Dynamic,
                 End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
-                End::If { .. } | End::Raise(_) => {
+                // no member, or an error in the first
+                End::Raise(_) => Sort::Bottom,
+                End::If { .. } => {
                     return unsupported("a set map without a returning body");
                 }
             },

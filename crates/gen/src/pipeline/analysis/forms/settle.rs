@@ -85,6 +85,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             Asked::Without(class) => Some(class),
             _ => None,
         };
+        // what TLC computed or listed, which a value that holds no set settles, and so does
+        // startup for one it normalized
+        let of_sets = !(built || tuples || listed || enum_sets || non_interval || class.is_some());
         let no_record = class == Some(HeldClass::Record);
         let no_tuple = class == Some(HeldClass::Tuple);
         match &e.kind {
@@ -117,19 +120,18 @@ impl<'a, 'v> Forms<'a, 'v> {
                     matches!(self.asked, Asked::Computed | Asked::Keyed | Asked::Tuples)
                 }
             },
-            ExprKind::Local(slot) => match if built {
-                frames.graph_origin(*slot)
-            } else if class.is_some() || non_interval {
-                frames.source(*slot)
-            } else {
-                frames.origin(*slot)
+            ExprKind::Local(slot)
+                if (built || non_interval || class.is_some()) && frames.functionless(*slot) =>
+            {
+                true
+            }
+            ExprKind::Local(slot) => match match of_sets {
+                true => frames.origin(*slot),
+                false => frames.source(*slot),
             } {
                 Origin::Unknown => false,
                 // startup keeps the value alone, not how TLC holds a sequence or interval in it
-                Origin::Functionless => true,
-                Origin::Settled => {
-                    !(built || tuples || listed || enum_sets || non_interval || class.is_some())
-                }
+                Origin::Settled => of_sets,
                 Origin::Constant(props) => match self.asked {
                     Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
                     Asked::Computed | Asked::Keyed => true,

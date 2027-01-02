@@ -297,12 +297,14 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     fn local(&self, slot: LocalSlot) -> Local<'a, Self>;
     /// What is known of the evaluated value `slot` names
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self>;
-    fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
-        self.origin(slot)
-    }
-    /// [`ShapeFrames::origin`], for a question only a value without functions settles
+    /// [`ShapeFrames::origin`] even where the value holds no set, which settles no question
+    /// about the functions in it
     fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
         self.origin(slot)
+    }
+    /// Whether the evaluated value's sort admits no function anywhere
+    fn functionless(&self, _slot: LocalSlot) -> bool {
+        false
     }
     /// How TLC represents the function `slot` was given, where evaluating it proved that
     fn func_kind(&self, _slot: LocalSlot) -> Option<FuncKind> {
@@ -318,8 +320,6 @@ pub(crate) enum Origin<'a, F> {
     Unknown,
     /// It holds no set, or startup normalized every set in it
     Settled,
-    /// Its evaluated sort admits no function anywhere
-    Functionless,
     /// Captured action-split constant values whose shape properties were inspected directly
     Constant(ConstProps),
     /// It is a member of a set, or a part of one

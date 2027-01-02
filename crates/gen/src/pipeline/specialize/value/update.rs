@@ -9,7 +9,7 @@ use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
 use super::build::ranked;
-use super::compare::{COMPARED_KEYS, comparable, mixed};
+use super::compare::{COMPARED_KEYS, comparable, disjoint_value_class, mixed};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
 
@@ -271,6 +271,28 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
+        if never_a_key(&sorts::of(k), &sorts::of(&f)) {
+            let dom = self.domain(f.clone(), id)?;
+            let empty = self.is_empty_set(&dom, id)?;
+            let refused = |s: &mut Self| {
+                let label = "Attempted to update a function at a key of another kind";
+                s.fail(FaultCause::EvalError, label.into(), id)
+            };
+            return self.cond(
+                empty,
+                |s| match f_kind {
+                    // no form of an empty function fails on an integer
+                    _ if sorts::of(k) == Sort::Int => Ok(f.clone()),
+                    GraphKeys::Listed => Ok(f.clone()),
+                    GraphKeys::Tuple | GraphKeys::Interval => refused(s),
+                    GraphKeys::Mixed | GraphKeys::Record => mixed(
+                        id,
+                        "an EXCEPT whose key's kind depends on the empty function's form".into(),
+                    ),
+                },
+                refused,
+            );
+        }
         // no form of an empty function has an integer key, and none fails on one: a record has
         // at least one field
         if f_kind == GraphKeys::Mixed
@@ -489,4 +511,24 @@ pub(super) fn replaced(old: &Sort, new: &Sort) -> Sort {
         joined if sorts::has_dynamic(&joined) => new.clone(),
         joined => joined,
     }
+}
+
+/// Whether TLC fails on `key` in every form it may hold a function of sort `f` with a key in: a
+/// tuple, a record and a function on an interval each refuse a key of another kind, and a listed
+/// function fails to compare it with the first key
+fn never_a_key(key: &Sort, f: &Sort) -> bool {
+    let keys = match f {
+        Sort::Seq(_) | Sort::Tuple(_) => &Sort::Int,
+        Sort::Record(_) | Sort::Variants(_) => &Sort::Str,
+        Sort::Function { dom, .. } => dom,
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Dynamic => return false,
+    };
+    matches!((disjoint_value_class(key), disjoint_value_class(keys)), (Some(a), Some(b)) if a != b)
 }

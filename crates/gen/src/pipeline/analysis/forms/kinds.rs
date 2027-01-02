@@ -282,7 +282,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 _,
             ) => FuncKind::NotFunction,
             ExprKind::Local(slot) if let Some(kind) = frames.func_kind(*slot) => kind,
-            ExprKind::Local(slot) => match frames.origin(*slot) {
+            ExprKind::Local(slot) => match frames.source(*slot) {
                 Origin::MemberOf(set, at) => self.member_func_kind(set, &at, next),
                 Origin::PartOf(u, at) => {
                     let inside = Inside {
@@ -291,11 +291,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     };
                     self.kind_after(u.base, u.earlier, &at, inside, next)
                 }
-                Origin::Settled
-                | Origin::Functionless
-                | Origin::Constant(_)
-                | Origin::Unknown
-                | Origin::Parameter(..) => self.fallback_func_kind(e, frames, next),
+                Origin::Settled | Origin::Constant(_) | Origin::Unknown | Origin::Parameter(..) => {
+                    self.fallback_func_kind(e, frames, next)
+                }
             },
             _ => self.fallback_func_kind(e, frames, next),
         }
@@ -535,8 +533,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .holds(VarId::from_index(f.slot as usize), true, self.asked)
             }
             ExprKind::Prime(x) if matches!(self.vars.slots, Slots::Stored) => of(x),
-            ExprKind::Local(slot) => match frames.graph_origin(*slot) {
-                Origin::Functionless => true,
+            ExprKind::Local(slot) if frames.functionless(*slot) => true,
+            ExprKind::Local(slot) => match frames.source(*slot) {
                 Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
                 _ => self.settled_as(Asked::Built, e, frames, next),

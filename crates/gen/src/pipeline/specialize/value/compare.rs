@@ -732,7 +732,7 @@ pub(in crate::pipeline::specialize) fn mixed<T>(expr: Option<ExprId>, why: Strin
 
 /// Disjoint TLC value classes whose equality always raises `EvalError` regardless of receiver
 /// order (excluding `Model`, `Dynamic`, and `Bottom`)
-fn disjoint_value_class(s: &Sort) -> Option<u8> {
+pub(super) fn disjoint_value_class(s: &Sort) -> Option<u8> {
     match s {
         Sort::Bool => Some(0),
         Sort::Int => Some(1),
