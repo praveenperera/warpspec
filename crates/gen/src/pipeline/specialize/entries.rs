@@ -10,7 +10,7 @@ use super::env::{Callable, Env};
 use super::sets::{Arm, Choice, SetVal};
 use super::value::{Demand, all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
-use crate::pipeline::analysis::{Basis, FuncKind, MAX_REPEATS, kept};
+use crate::pipeline::analysis::{Basis, FuncKind, MAX_REPEATS, ValueClass, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
@@ -870,22 +870,237 @@ impl<'a> Spec<'a> {
             BuiltinId::SetMinus => SetOp::Difference,
             _ => unreachable!("not a set combination"),
         };
-        let forms = [left, right].map(|x| self.value_class(st, x, env));
+        self.combine_sets_in(op, (left, env), (right, env), st, d, id)
+    }
+
+    fn combine_left_choice(
+        &mut self,
+        op: SetOp,
+        choice: &Choice<'a>,
+        right: (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.conditional_value(
+                    test,
+                    |s| s.combine_sets_in(op, (set, &choice.env), right, st, d, id),
+                    |s| s.combine_left_choice(op, &rest, right, st, d, id),
+                )
+            }
+            Arm::Other(set) => self.combine_sets_in(op, (set, &choice.env), right, st, d, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    /// `left \cap right` where `left` is known not to be `Reducible` at run time. TLC's
+    /// `SetCapValue` runs `right.cap(left)` if `right` is `Reducible`; otherwise it stays lazy,
+    /// and when listed `SetCapValue$Enumerator` opens `left` if it implements `Enumerable`, else
+    /// `right`, else fails
+    fn intersect_lazy_left(
+        &mut self,
+        (left, left_env): (&'a Expr, &Env<'a>),
+        target_left: SetVal<'a>,
+        (right, right_env, right_form): (&'a Expr, &Env<'a>, ValueClass),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let enumerate_lazy = |s: &mut Self, target_right: SetVal<'a>| -> R<Evaluated> {
+            if !d.lists() {
+                return s.not_at_once(d, id);
+            }
+            let left_enum = s.is_enumerable(&target_left, id)?;
+            s.conditional_value(
+                left_enum,
+                |s| {
+                    let a = s.operand_by(left, left_env, st, Demand::Listed)?;
+                    s.narrow_receiver(
+                        a,
+                        target_right.clone(),
+                        (left, left_env, st),
+                        SetOp::Intersect,
+                        id,
+                    )
+                },
+                |s| {
+                    let b = s.operand_by(right, right_env, st, Demand::Listed)?;
+                    s.narrow_receiver(
+                        b,
+                        target_left.clone(),
+                        (right, right_env, st),
+                        SetOp::Intersect,
+                        id,
+                    )
+                },
+            )
+        };
+        if self.may_stay_lazy(right, right_env, st)? {
+            let target_right = self.set_val(right, right_env, st)?;
+            let second = self.reducible(&target_right, id)?;
+            return self.conditional_value(
+                second,
+                |s| {
+                    let b = s.operand(right, right_env, st)?;
+                    s.narrow_receiver(
+                        b,
+                        target_left.clone(),
+                        (right, right_env, st),
+                        SetOp::Intersect,
+                        id,
+                    )
+                },
+                |s| enumerate_lazy(s, target_right),
+            );
+        }
+        if right_form.class.reduces() == Some(true) {
+            let b = self.operand(right, right_env, st)?;
+            let second = self.reduces(&b.value, right_form.basis, id)?;
+            return self.conditional_value(
+                second,
+                |s| {
+                    s.narrow_receiver(
+                        b.clone(),
+                        target_left.clone(),
+                        (right, right_env, st),
+                        SetOp::Intersect,
+                        id,
+                    )
+                },
+                |s| {
+                    if !d.lists() {
+                        return s.not_at_once(d, id);
+                    }
+                    let left_enum = s.is_enumerable(&target_left, id)?;
+                    s.conditional_value(
+                        left_enum,
+                        |s| {
+                            let a = s.operand_by(left, left_env, st, Demand::Listed)?;
+                            s.narrow_receiver(
+                                a,
+                                SetVal::Value(b.value.clone()),
+                                (left, left_env, st),
+                                SetOp::Intersect,
+                                id,
+                            )
+                        },
+                        |s| s.not_at_once(d, id),
+                    )
+                },
+            );
+        }
+        if !d.lists() {
+            return self.not_at_once(d, id);
+        }
+        let left_enum = self.is_enumerable(&target_left, id)?;
+        self.conditional_value(
+            left_enum,
+            |s| {
+                let a = s.operand_by(left, left_env, st, Demand::Listed)?;
+                s.narrow_by_set(
+                    a,
+                    (right, right_env),
+                    (left, left_env, st),
+                    SetOp::Intersect,
+                    id,
+                )
+            },
+            |s| {
+                let b = s.operand_by(right, right_env, st, Demand::Listed)?;
+                s.narrow_receiver(
+                    b,
+                    target_left.clone(),
+                    (right, right_env, st),
+                    SetOp::Intersect,
+                    id,
+                )
+            },
+        )
+    }
+
+    fn combine_sets_in(
+        &mut self,
+        op: SetOp,
+        (left, left_env): (&'a Expr, &Env<'a>),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        if op == SetOp::Intersect
+            && !self.facts.effects.at(left.id()).any()
+            && let Some(choice) = self.unsettled_choice(left, left_env, st)?
+        {
+            return self.combine_left_choice(op, &choice, (right, right_env), st, d, id);
+        }
+        let forms = [
+            self.value_class(st, left, left_env),
+            self.value_class(st, right, right_env),
+        ];
         let [ca, cb] = forms.map(|f| f.class.reduces());
         let reduces = [ca, cb].map(|c| c == Some(true));
-        if op == SetOp::Intersect && reduces[1] && self.may_stay_lazy(left, env, st)? {
-            let target = self.set_val(left, env, st)?;
+        if op == SetOp::Intersect
+            && (reduces[1] || d.lists())
+            && self.may_stay_lazy(left, left_env, st)?
+        {
+            let target = self.set_val(left, left_env, st)?;
             let first = self.reducible(&target, id)?;
             return self.conditional_value(
                 first,
                 |s| {
-                    let a = s.operand(left, env, st)?;
-                    s.narrow_by(a, right, (left, env, st), op, id)
+                    let a = s.operand(left, left_env, st)?;
+                    s.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id)
                 },
                 |s| {
-                    let b = s.operand(right, env, st)?;
-                    s.computed_at_once(op, [None, Some((&b.value, forms[1].basis))], d, id)?;
-                    s.narrow_receiver(b, target, (right, env, st), op, id)
+                    s.intersect_lazy_left(
+                        (left, left_env),
+                        target,
+                        (right, right_env, forms[1]),
+                        st,
+                        d,
+                        id,
+                    )
+                },
+            );
+        }
+        if op == SetOp::Intersect && reduces[0] && self.may_stay_lazy(right, right_env, st)? {
+            let a = self.operand(left, left_env, st)?;
+            let first = self.reduces(&a.value, forms[0].basis, id)?;
+            return self.conditional_value(
+                first,
+                |s| s.narrow_by_set(a.clone(), (right, right_env), (left, left_env, st), op, id),
+                |s| {
+                    let target_right = s.set_val(right, right_env, st)?;
+                    let second = s.reducible(&target_right, id)?;
+                    s.conditional_value(
+                        second,
+                        |s| {
+                            let b = s.operand(right, right_env, st)?;
+                            s.narrow_receiver(
+                                b,
+                                SetVal::Value(a.value.clone()),
+                                (right, right_env, st),
+                                op,
+                                id,
+                            )
+                        },
+                        |s| {
+                            if !d.lists() {
+                                return s.not_at_once(d, id);
+                            }
+                            let b = s.operand_by(right, right_env, st, Demand::Listed)?;
+                            s.narrow_receiver(
+                                b,
+                                SetVal::Value(a.value.clone()),
+                                (right, right_env, st),
+                                op,
+                                id,
+                            )
+                        },
+                    )
                 },
             );
         }
@@ -897,33 +1112,33 @@ impl<'a> Spec<'a> {
         };
         if op != SetOp::Union
             && reduces[0]
-            && (!reduces[1] || self.may_stay_lazy(right, env, st)?)
+            && (!reduces[1] || self.may_stay_lazy(right, right_env, st)?)
         {
-            let a = self.operand_by(left, env, st, inner)?;
+            let a = self.operand_by(left, left_env, st, inner)?;
             self.computed_at_once(op, [Some((&a.value, forms[0].basis)), None], d, id)?;
-            return self.narrow_by(a, right, (left, env, st), op, id);
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), op, id);
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
-            let target = self.set_val(left, env, st)?;
-            let b = self.operand(right, env, st)?;
+            let target = self.set_val(left, left_env, st)?;
+            let b = self.operand(right, right_env, st)?;
             if ca.is_none() {
                 // Either operand may supply the surviving copies.
-                self.require_distinct(left, env, st, id)?;
-                self.require_distinct(right, env, st, id)?;
+                self.require_distinct(left, left_env, st, id)?;
+                self.require_distinct(right, right_env, st, id)?;
             }
             self.computed_at_once(op, [None, Some((&b.value, forms[1].basis))], d, id)?;
-            return self.narrow_receiver(b, target, (right, env, st), op, id);
+            return self.narrow_receiver(b, target, (right, right_env, st), op, id);
         }
-        let a = self.operand_by(left, env, st, inner)?;
+        let a = self.operand_by(left, left_env, st, inner)?;
         let b = match op {
-            SetOp::Union => self.operand_by(right, env, st, inner)?,
-            SetOp::Intersect | SetOp::Difference => self.operand(right, env, st)?,
+            SetOp::Union => self.operand_by(right, right_env, st, inner)?,
+            SetOp::Intersect | SetOp::Difference => self.operand(right, right_env, st)?,
         };
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
         let reduces = [ca, cb].map(|c| c == Some(true));
-        let known = self.computed_val(st, left, env, &a.value)
-            && self.computed_val(st, right, env, &b.value);
+        let known = self.computed_val(st, left, left_env, &a.value)
+            && self.computed_val(st, right, right_env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
         let claimed = match op {
             SetOp::Union => reduces == [true, true],
@@ -943,7 +1158,7 @@ impl<'a> Spec<'a> {
             return Ok(b);
         }
         if op == SetOp::Intersect && ca != Some(true) && cb.is_none() {
-            self.require_distinct(right, env, st, id)?;
+            self.require_distinct(right, right_env, st, id)?;
             let bound = self.most(&b.value).map(u64::from);
             if bound.is_none_or(|n| n > self.vector_limit()) {
                 self.lists(bound, id)?;
@@ -969,7 +1184,9 @@ impl<'a> Spec<'a> {
             && needs_count
             && op == SetOp::Union
             && reduces[0]
-            && self.form_scope(st).empty_reduces(self.input, right, env)
+            && self
+                .form_scope(st)
+                .empty_reduces(self.input, right, right_env)
         {
             let empty = self.is_empty_set(&b.value, id)?;
             self.trap_unless(
@@ -1143,6 +1360,13 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Terminates a branch where TLC kept a set lazily because an operand is no set: faults
+    /// where `d` says TLC lists the set, and traps otherwise
+    pub(super) fn not_at_once<T>(&mut self, d: Demand, id: Option<ExprId>) -> R<T> {
+        self.kept_at_once(self.bool(false), d, id)?;
+        unreachable!("kept_at_once(false) always halts")
+    }
+
     /// Stops the run where listing `receiver` and the operand added to it might pass
     /// `-maxSetSize`, or declines where nothing bounds their entries. TLC walks an `added`
     /// operand that implements Reducible in normalized order, without its repeats
@@ -1218,21 +1442,8 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The members of `base` that `op` keeps against the set `other` denotes. Each branch of an
-    /// `IF` between sets TLC holds in different forms is tested in its own
-    fn narrow_by(
-        &mut self,
-        base: Evaluated,
-        other: &'a Expr,
-        at: (&'a Expr, &Env<'a>, &St),
-        op: SetOp,
-        id: Option<ExprId>,
-    ) -> R<Evaluated> {
-        let (_, env, _) = at;
-        self.narrow_by_set(base, (other, env), at, op, id)
-    }
-
-    /// [`Self::narrow_by`] for the operand `other` in its own frames
+    /// The members of `base` that `op` keeps against the set `other` denotes, in `other`'s own
+    /// frames. Each branch of an `IF` between sets TLC holds in different forms is tested in its own
     fn narrow_by_set(
         &mut self,
         base: Evaluated,

@@ -745,6 +745,34 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Whether `s` implements TLC's `Enumerable`, which decides which operand
+    /// `SetCapValue$Enumerator` opens first
+    pub(super) fn is_enumerable(&mut self, s: &SetVal<'a>, id: Option<ExprId>) -> R<CoreVal> {
+        match s {
+            SetVal::Value(v) => self.is_set(v, id),
+            SetVal::Doubtful(inner) | SetVal::Sourced(inner) => self.is_enumerable(inner, id),
+            SetVal::Either { test, yes, no } => self.cond(
+                test.clone(),
+                |s| s.is_enumerable(yes, id),
+                |s| s.is_enumerable(no, id),
+            ),
+            SetVal::Listed(_)
+            | SetVal::Interval(..)
+            | SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Product(_)
+            | SetVal::Filter { .. } => Ok(self.bool(true)),
+            SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Sequences(_) => {
+                Ok(self.bool(false))
+            }
+            SetVal::Opaque => unsupported("enumerating a set whose TLC form is unknown"),
+        }
+    }
+
     /// Whether `e` is a set TLC may keep lazily because an operand may be no set. The operands
     /// are specialized to find out, and what that emits is dropped
     pub(super) fn may_stay_lazy(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {

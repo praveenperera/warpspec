@@ -141,7 +141,7 @@ impl<'a> Spec<'a> {
             recursive,
             binds
                 .iter()
-                .map(|b| self.form(st, &b.set, env).reduces() == Some(true)),
+                .map(|b| self.value_class(st, &b.set, env).always_reduces()),
         )
     }
 
@@ -155,11 +155,14 @@ impl<'a> Spec<'a> {
         if c.recursive || target == FunctionTarget::KeepLazy {
             return Ok(false);
         }
-        let reduces = |b: &Bind| self.form(st, &b.set, &c.env).reduces();
-        if c.binds.iter().any(|b| reduces(b) == Some(false)) {
+        let class = |b: &Bind| self.value_class(st, &b.set, &c.env);
+        if c.binds
+            .iter()
+            .any(|b| class(b).class.reduces() == Some(false))
+        {
             return Ok(false);
         }
-        if c.binds.iter().any(|b| reduces(b).is_none()) {
+        if c.binds.iter().any(|b| !class(b).always_reduces()) {
             return unsupported(
                 "an initial predicate applying a function over a set TLC may not list",
             );

@@ -320,7 +320,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Domain if self.asked == Asked::EmptyReduced => false,
                 B::Domain => {
                     if enum_sets {
-                        self.domain_class(&args[0], frames, next) == SetClass::Enumerated
+                        self.domain_class(&args[0], frames, next).class == SetClass::Enumerated
                             && of(&args[0])
                     } else if built || listed || non_interval {
                         of(&args[0])

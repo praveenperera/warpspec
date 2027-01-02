@@ -905,10 +905,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 value(e, frames.clone())
             }
-            ExprKind::Builtin(B::Domain, args) if args.len() == 1 => self
-                .domain_source(&args[0], effects, frames, next)
-                .map(sourced)
-                .unwrap_or_else(|| value(e, frames.clone())),
+            ExprKind::Builtin(B::Domain, args) if args.len() == 1 => {
+                match self.domain_source(&args[0], effects, frames, next) {
+                    Some(SetForm::IfSets(form)) => {
+                        named(SetForm::IfSets(Box::new(IfSets { fresh, ..*form })))
+                    }
+                    Some(form) => sourced(form),
+                    None => value(e, frames.clone()),
+                }
+            }
             ExprKind::SetFilter(b, p)
                 if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>
             {

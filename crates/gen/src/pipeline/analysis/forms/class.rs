@@ -53,7 +53,7 @@ impl From<SetClass> for ValueClass {
 
 impl ValueClass {
     /// Whether every value of the expression is a set TLC computes at once
-    pub(super) fn always_reduces(self) -> bool {
+    pub(crate) fn always_reduces(self) -> bool {
         self.class.reduces() == Some(true) && self.basis == Basis::Set
     }
 
@@ -310,7 +310,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 _ => held(),
             },
             B::Domain => match args {
-                [f] => self.domain_class(f, frames, next).into(),
+                [f] => self.domain_class(f, frames, next),
                 _ => held(),
             },
             // `toSetEnum` converts every set but one with no enumeration
@@ -499,31 +499,54 @@ impl<'a, 'v> Forms<'a, 'v> {
         f: &'a Expr,
         frames: &F,
         depth: u32,
-    ) -> SetClass {
+    ) -> ValueClass {
         let Some(next) = self.next(depth) else {
-            return SetClass::Unknown;
+            return SetClass::Unknown.into();
         };
         if let Some((body, inner)) = self.follow(f, frames) {
             return self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
         }
         if let ExprKind::FuncCons(binds, _) = &f.kind {
+            let stays_lazy = self.vars.target
+                == warpspec_sema::evaluation::FunctionTarget::KeepLazy
+                || self.vars.recursion.recursive_function(f.id());
             return match binds.as_slice() {
-                [b] => self.class(&b.set, frames, next),
-                _ if self.func_cons_builds(f, binds, frames, next) => SetClass::Enumerated,
-                _ => SetClass::Lazy(LazyForm::Product),
+                [b] => self.value_class(&b.set, frames, next),
+                _ if self.func_cons_builds(f, binds, frames, next) => SetClass::Enumerated.into(),
+                _ if stays_lazy
+                    || binds
+                        .iter()
+                        .any(|b| self.class(&b.set, frames, next).reduces() == Some(false)) =>
+                {
+                    SetClass::Lazy(LazyForm::Product).into()
+                }
+                _ if binds
+                    .iter()
+                    .all(|b| self.class(&b.set, frames, next).reduces() == Some(true)) =>
+                {
+                    ValueClass {
+                        class: SetClass::Enumerated,
+                        basis: Basis::IfSet,
+                    }
+                }
+                _ => SetClass::Unknown.into(),
             };
         }
         match self.func_kind(f, frames, next) {
-            FuncKind::Tuple | FuncKind::Interval | FuncKind::LazyInterval => SetClass::Interval,
-            FuncKind::Built | FuncKind::BuiltNonInterval => SetClass::Reduced,
-            FuncKind::Record | FuncKind::Listed | FuncKind::LazyListed => SetClass::Enumerated,
+            FuncKind::Tuple | FuncKind::Interval | FuncKind::LazyInterval => {
+                SetClass::Interval.into()
+            }
+            FuncKind::Built | FuncKind::BuiltNonInterval => SetClass::Reduced.into(),
+            FuncKind::Record | FuncKind::Listed | FuncKind::LazyListed => {
+                SetClass::Enumerated.into()
+            }
             FuncKind::Lazy | FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {
                 if self.settled_as(Asked::Listed, f, frames, next) {
-                    SetClass::Enumerated
+                    SetClass::Enumerated.into()
                 } else if self.settled_as(Asked::Keyed, f, frames, next) {
-                    SetClass::Reduced
+                    SetClass::Reduced.into()
                 } else {
-                    SetClass::Unknown
+                    SetClass::Unknown.into()
                 }
             }
         }
@@ -601,13 +624,26 @@ impl<'a, 'v> Forms<'a, 'v> {
             {
                 return Some(SetForm::SharedDomain);
             }
+            let stays_lazy = self.vars.target
+                == warpspec_sema::evaluation::FunctionTarget::KeepLazy
+                || self.vars.recursion.recursive_function(e.id());
             let inspect = |b: &'a Bind| self.inspect(&b.set, effects, frames, false, next);
             return match binds.as_slice() {
                 [b] => match (self.class(&b.set, frames, next).reduces(), inspect(b)) {
-                    (Some(true), form) if !matches!(form, SetForm::IfSets(_)) => None,
+                    (Some(true), SetForm::IfSets(form)) if !effects.at(e.id()).any() => {
+                        Some(SetForm::IfSets(form))
+                    }
+                    (Some(true), _) if !stays_lazy => None,
                     (_, form) => Some(form),
                 },
-                _ => Some(SetForm::Product(binds.iter().map(inspect).collect())),
+                _ if stays_lazy
+                    || binds
+                        .iter()
+                        .any(|b| self.class(&b.set, frames, next).reduces() == Some(false)) =>
+                {
+                    Some(SetForm::Product(binds.iter().map(inspect).collect()))
+                }
+                _ => None,
             };
         }
         let (body, inner) = self.follow(e, frames)?;
