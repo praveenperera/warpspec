@@ -25,7 +25,7 @@ Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a
 
 - TLC binds witness variables by name and follows a substitution out of `ENABLED (A \cdot B)`. Both give wrong answers. They are recorded as TLC soundness bugs in `docs/tlc-compatibility.md`; WarpSpec keeps the sound answer, as v0.4.0 did, and a test rejects TLC's.
 - An `ENABLED` read in a state where an instance variable is already assigned (between composed actions, or under a prime) is refused with a typed reason, as in v0.4.0. It has a test, supported neighbors and documentation.
-- **Expected stops that became answers.** Forced `jit` and `rustc` now read captured arguments and operators, so these tests that expected a refusal now require TLC's answer. I compared each with TLC. None lost an assertion, and the parent had lost these answers against v0.4.0's JIT:
+- **Expected stops that became answers.** Forced `jit` and `rustc` now read captured arguments and operators, so these tests that expected a refusal now require TLC's answer. I compared each with TLC. None lost an assertion. v0.4.0's JIT answered each of them except the `property_instances` model, and the parent's refused all:
   - `crates/gen/tests/pipeline_actions.rs` (`Use(Inc)`)
   - `property_instances::a_parameterized_call_under_substitution_stays_temporal`
   - `level_bounds::higher_order_let_properties_preserve_the_operators_level` (`Prop3`)
