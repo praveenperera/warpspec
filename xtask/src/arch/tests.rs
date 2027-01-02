@@ -1958,7 +1958,10 @@ fn each_single_owner_pattern_fails_outside_its_owners_only() {
         let expected = only(RuleKind::SingleOwner { job: rule.job });
         for &pattern in rule.patterns {
             let mut pattern_expected = expected.clone();
-            if matches!(pattern, Pattern::Path("env", "var" | "var_os")) {
+            if matches!(
+                pattern,
+                Pattern::Path("env", "var" | "var_os" | "vars" | "vars_os")
+            ) {
                 pattern_expected.insert(RuleKind::UnownedEnvRead);
             }
             let code = doing(pattern);
@@ -2366,6 +2369,11 @@ fn each_line_keeps_its_own_reason() {
 
 #[test]
 fn unowned_env_reads_are_caught_outside_owner_modules() {
+    const PIPELINE: &str = "
+        pub struct Slot { pub label: String, pub body: crate::builder::Core }
+        pub struct Model { pub slots: Vec<Slot> }
+        pub struct VerifiedModel<P> { pub model: Model, pub purpose: P }
+        ";
     let f = Fixture::clean();
     f.write(
         "crates/gen/src/pipeline.rs",
@@ -2381,6 +2389,41 @@ fn unowned_env_reads_are_caught_outside_owner_modules() {
     assert_eq!(report.kinds(), only(RuleKind::UnownedEnvRead), "{report}");
     assert_eq!(report.violations().len(), 1);
     assert_eq!(report.violations()[0].lines, vec![5, 6]);
+
+    // each other spelling that reaches the same four functions
+    for body in [
+        "use std::env::var; pub fn bad() { let _ = var(\"X\"); }",
+        "use std::env::{self, var_os as get}; pub fn bad() { let _ = get(\"X\"); }",
+        "use std::{env::{vars}, fmt}; pub fn bad() { let _ = vars(); }",
+        "pub fn bad() -> usize { std::env::vars().count() }",
+        "pub fn bad() -> usize { std::env::vars_os().count() }",
+        "use std::env::*; pub fn bad() { let _ = var(\"X\"); }",
+        "use std::env as e; pub fn bad() { let _ = e::var(\"X\"); }",
+        "use std::env::{self as e}; pub fn bad() { let _ = e::var(\"X\"); }",
+        "use std::{env as e, fmt}; pub fn bad() { let _ = e::var(\"X\"); }",
+        "use ::std as s; pub fn bad() { let _ = s::process::id(); }",
+        "pub fn bad() { use std::env as e; let _ = e::var(\"X\"); }",
+    ] {
+        let f = Fixture::clean();
+        f.write("crates/gen/src/pipeline.rs", &format!("{PIPELINE}{body}"));
+        let report = f.check(&clean_deps());
+        assert_eq!(
+            report.kinds(),
+            only(RuleKind::UnownedEnvRead),
+            "{body}: {report}"
+        );
+    }
+    // another module named `env`, and what `std::env` has beside variables
+    for body in [
+        "use crate::env as scope; use crate::env::*;",
+        "use std::{env, fmt as f}; pub fn ok() { let _ = env::current_dir(); }",
+        "use std::env::{self, consts}; pub fn ok() -> usize { env::args().count() }",
+    ] {
+        let f = Fixture::clean();
+        f.write("crates/gen/src/pipeline.rs", &format!("{PIPELINE}{body}"));
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{body}: {report}");
+    }
 
     // allowlisted single-owner env modules, comments, strings, and #[cfg(test)] stay clean
     let f = Fixture::clean();

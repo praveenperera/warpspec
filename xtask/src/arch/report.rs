@@ -84,7 +84,7 @@ pub enum RuleKind {
         /// The capability or suite name
         name: &'static str,
     },
-    /// Production code reads `std::env::var` or `std::env::var_os` outside [`ENV_VAR_OWNERS`]
+    /// Production code reads environment variables through `std::env` outside [`ENV_VAR_OWNERS`]
     UnownedEnvRead,
     /// A soundness, dispatch, or admission policy type derives `Default` silently
     ForbiddenDefaultDerive {
