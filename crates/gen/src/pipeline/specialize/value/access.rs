@@ -21,8 +21,8 @@ use crate::pipeline::core_ir::{
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
-/// Longest sequence a constructor known only at run time is unrolled to; a longer one stops
-/// the run
+/// Most positions of a sequence whose length only the run knows that get code of their own. A loop
+/// goes over more
 pub(in crate::pipeline::specialize) const SEQ_ROOM: u32 = 64;
 
 impl<'a> Spec<'a> {
@@ -506,8 +506,8 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Runs `step` at each position up to `len` in order, unrolled and stopping the run where
-    /// more than `cap` are live, or as a loop where no stored form gives a `cap`
+    /// Runs `step`, which appends one element to the sequence, at each position up to `len` in
+    /// order: unrolled where at most `cap` positions, and few, are live, or else as a loop
     pub(in crate::pipeline::specialize) fn sequence_walk(
         &mut self,
         len: CoreVal,
@@ -515,21 +515,21 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         step: impl Fn(&mut Self, CoreVal, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let Some(cap) = cap else {
+        let Some(cap) = cap.filter(|cap| *cap <= SEQ_ROOM) else {
             let seed = self.make_seq(vec![], id)?;
             let lo = self.int(1)?;
             let (bound, i) = self.bound(Domain::Interval { lo, hi: len });
             let bounds = vec![bound];
-            return self.fold_loop(
-                seed,
-                FoldSource::Members(IterPlan { bounds }),
-                id,
-                |s, acc| step(s, i.clone(), acc),
-            );
+            let source = FoldSource::Members(IterPlan { bounds });
+            let whole = self.fold_loop(seed, source, id, |s, acc| step(s, i.clone(), acc))?;
+            if let (CoreVal::Dynamic(t, _), Some(cap)) = (&whole, cap) {
+                let shape = self.shape(&whole);
+                let (elem, _) = self.shapes.run(shape);
+                let bounded = self.shapes.sequence(elem, Some(cap));
+                self.holds(*t, bounded);
+            }
+            return Ok(whole);
         };
-        if cap as usize > super::super::MAX_UNROLL {
-            return unsupported("a sequence walk too large to unroll");
-        }
         self.charge(cap as usize)?;
         if (self.range_of(&len).hi).is_none_or(|hi| hi > i64::from(cap)) {
             let max = CoreVal::Static(self.tree.int(cap as i32));

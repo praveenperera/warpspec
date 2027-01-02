@@ -960,7 +960,19 @@ impl<'a> Spec<'a> {
                     return Ok(each);
                 }
                 if ms.len() > MAX_UNROLL {
-                    return too_large("an assignment's members", Some(ms.len()), None);
+                    // the loop visits the set in its own order, which has to be the stream's
+                    return match self.tree.set(ms.clone()) {
+                        Ok(set)
+                            if st.mode != Mode::Init
+                                && super::members(&set).is_some_and(|xs| xs == ms) =>
+                        {
+                            let set = Stream::Dynamic(CoreVal::Static(set));
+                            self.assign_in(v, set, binding, k, st)
+                        }
+                        Ok(_) | Err(_) => {
+                            too_large("an assignment's members", Some(ms.len()), None)
+                        }
+                    };
                 }
                 let mut alts = Vec::with_capacity(ms.len());
                 let can_loop = st.mode == Mode::Init && (2..=LOOPED).contains(&ms.len());

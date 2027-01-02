@@ -5,18 +5,37 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
-use super::super::sets::{BoundWalk, TupleWidth};
-use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::super::sets::{BoundMember, BoundWalk, TupleWidth};
+use super::super::{MAX_UNROLL, R, Spec, St, members, sorts, static_bool, unsupported};
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
-    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldSource, IterPlan, Sort,
+    Stmt,
 };
-
-/// Most members a set of functions, records or tuples may list in Init, whose walk runs once
-pub(in crate::pipeline::specialize) const INIT_LISTED: usize = 1 << 20;
 
 pub(super) const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
                            but no element of S satisfied P";
+
+/// How many contexts bounds over the static `sets` have
+fn context_count(sets: &[CanonValue]) -> usize {
+    let len = |s: &CanonValue| match s.node() {
+        Node::Set(xs) => xs.len(),
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => 0,
+    };
+    sets.iter().map(len).fold(1, usize::saturating_mul)
+}
+
+/// The sets `vs` where each is known at compile time and they have few enough contexts to write
+/// code for each. A loop walks any other
+pub(in crate::pipeline::specialize) fn unrolled_sets(vs: &[CoreVal]) -> Option<Vec<CanonValue>> {
+    all_static(vs).filter(|sets| context_count(sets) <= MAX_UNROLL)
+}
 
 impl<'a> Spec<'a> {
     // binders
@@ -71,15 +90,7 @@ impl<'a> Spec<'a> {
         domains: &[BoundWalk],
     ) -> Option<Vec<CanonValue>> {
         let sets = static_domains(domains)?;
-        let contexts = (sets.iter())
-            .map(|s| {
-                if let Node::Set(xs) = s.node() {
-                    xs.len()
-                } else {
-                    0
-                }
-            })
-            .fold(1, usize::saturating_mul);
+        let contexts = context_count(&sets);
         // a loop holds each member in one form
         let varied = |s: &CanonValue| {
             matches!(
@@ -146,8 +157,11 @@ impl<'a> Spec<'a> {
             self.value(&b.set, env, st)?
         };
         let sets = [self.enumerable(domain, id)?];
-        let Some(statics) = all_static(&sets) else {
+        let Some(statics) = unrolled_sets(&sets) else {
             let [domain] = sets;
+            if let CoreVal::Static(listed) = &domain {
+                return self.choose_walk(b, body, listed, env, st, e);
+            }
             let chosen = if crate::pipeline::analysis::first_member(b, body) {
                 domain
             } else {
@@ -203,6 +217,46 @@ impl<'a> Spec<'a> {
             Some(r) => Ok(r),
             None => unsupported("a CHOOSE over no member that a check did not stop"),
         }
+    }
+
+    /// [`Self::choose`] over the static set `domain`, of more members than code is written for:
+    /// one loop, which holds the first member whose predicate held and tests none after it
+    fn choose_walk(
+        &mut self,
+        b: &'a Bind,
+        body: &'a Expr,
+        domain: &CanonValue,
+        env: &Env<'a>,
+        st: &St,
+        e: &'a Expr,
+    ) -> R<CoreVal> {
+        let id = Some(e.id());
+        let binds = std::slice::from_ref(b);
+        let Some(first) = self.set_members(domain, id)?.first().cloned() else {
+            return self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id);
+        };
+        let (bound, x) = self.bound(Domain::Set(CoreVal::Static(domain.clone())));
+        let plan = IterPlan {
+            bounds: vec![bound],
+        };
+        // whether a member was found and that member, any member until then
+        let seed = vec![self.bool(false), CoreVal::Static(first)];
+        let seed = self.make_seq(seed, id)?;
+        let (one, two) = (self.int(1)?, self.int(2)?);
+        let held = self.fold_loop(seed, FoldSource::Members(plan), id, |s, held| {
+            let before = s.apply(held.clone(), one.clone(), id)?;
+            let member = s.apply(held, two.clone(), id)?;
+            let found = s.short(false, before.clone(), |s| {
+                let member = vec![BoundMember::Whole(x.clone())];
+                let benv = s.bind_members(binds, member, env, id)?;
+                s.truth(body, &benv, st, "a CHOOSE predicate")
+            })?;
+            let member = s.select(before, member, x.clone())?;
+            s.make_seq(vec![found, member], id)
+        })?;
+        let found = self.apply(held.clone(), one, id)?;
+        self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
+        self.apply(held, two, id)
     }
 
     /// `{x \in S : P}` as a value: computed whole over a set TLC reduces; over another set

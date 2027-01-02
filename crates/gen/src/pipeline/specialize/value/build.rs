@@ -15,19 +15,18 @@ use super::super::sets::{BoundWalk, Join, TupleWidth, member_frames, ranked_fiel
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
-use super::access::SEQ_ROOM;
 use super::compare::{comparable, mixed};
-use super::quantify::{CHOOSE_NONE, INIT_LISTED};
-use crate::pipeline::analysis::{LazyForm, SetClass};
+use super::quantify::{CHOOSE_NONE, unrolled_sets};
+use crate::pipeline::analysis::{LazyForm, ProvenShapes, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, PutKeys, SLOTS, SetSource,
-    Sort,
+    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, PutKeys, SLOTS, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
 /// What the parts of a product or a record set come to
 pub(in crate::pipeline::specialize) enum Factored {
-    /// The whole set, where its parts are known at compile time or one never has a member
+    /// The whole set, where its parts are known at compile time and it has few enough members to
+    /// write code for each, or one part never has a member
     Listed(CoreVal),
     Parts(Vec<Factor<CoreVal>>, Join),
 }
@@ -106,7 +105,14 @@ impl<'a> Spec<'a> {
             return self.op(self.tree.seq(cs), id).map(CoreVal::Static);
         }
         let ss: Vec<Sort> = vs.iter().map(sorts::of).collect();
-        Ok(self.bind(CoreExpr::MakeSeq(vs), Sort::Tuple(ss)))
+        // many parts of one sort are an array, not as many parts with a type each
+        let sort = match ss.first() {
+            Some(one) if ss.len() > SLOTS && ss.iter().all(|s| s == one) => {
+                Sort::Seq(Box::new(one.clone()))
+            }
+            _ => Sort::Tuple(ss),
+        };
+        Ok(self.bind(CoreExpr::MakeSeq(vs), sort))
     }
 
     pub(in crate::pipeline::specialize) fn make_record(
@@ -189,7 +195,7 @@ impl<'a> Spec<'a> {
         let exact = binds
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
-        let Some(statics) = all_static(&sets) else {
+        let Some(statics) = unrolled_sets(&sets) else {
             let counted = exact && sets.len() == 1 && !self.facts.effects.at(body.id()).any();
             let plan = self.materialization(charge, counted, id)?;
             let first = self.b.sites().len();
@@ -268,7 +274,7 @@ impl<'a> Spec<'a> {
                     return unsupported("a non-integer sequence length");
                 };
                 if n.max(0) as usize > super::super::MAX_UNROLL {
-                    return unsupported("a sequence constructor too large to unroll");
+                    return self.sequence_loop(upper, (binds, body), env, st, (width, raising));
                 }
                 let mut xs = Vec::new();
                 for j in 1..=n {
@@ -278,10 +284,8 @@ impl<'a> Spec<'a> {
                 }
                 return self.make_seq(xs, id);
             } else {
-                let most = self.range_of(&upper).hi.map_or(SEQ_ROOM, |hi| {
-                    u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
-                });
-                return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
+                let most = (self.range_of(&upper).hi).and_then(|hi| u32::try_from(hi.max(0)).ok());
+                return self.sequence_walk(upper, most, id, |s, i, acc| {
                     let inner = s.push_env(env, vec![Bound::value(i)]);
                     let x = s.raising(raising, |s| s.value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
@@ -302,13 +306,54 @@ impl<'a> Spec<'a> {
         {
             return unsupported("a possibly empty multi-bound lazy function loses its arity");
         }
-        let Some(statics) = all_static(&sets) else {
+        let Some(statics) = unrolled_sets(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
                 return self.merged_cons(binds, sets, body, env, st, (width, e.id()));
             };
+            // a function on 1..n is a sequence
+            if let CoreVal::Static(keys) = domain
+                && let Some(n) = self.positions(keys, id)?
+            {
+                return self.sequence_loop(n, (binds, body), env, st, (width, raising));
+            }
             return self.varying_cons(binds, domain.clone(), body, env, st, (width, e.id()));
         };
         self.function_entries(binds, body, env, st, &statics, (width, raising))
+    }
+
+    /// The `n` for which `keys` are `1..n`, the positions of a sequence
+    fn positions(&mut self, keys: &CanonValue, id: Option<ExprId>) -> R<Option<CoreVal>> {
+        let keys = self.set_members(keys, id)?;
+        let dense = (keys.iter().zip(1i64..)).all(|(k, i)| match k.node() {
+            Node::Int(k) => i64::from(k) == i,
+            Node::Bool(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => false,
+        });
+        Ok(keys.last().filter(|_| dense).cloned().map(CoreVal::Static))
+    }
+
+    /// The function with the one-name bound `binds` over `1..n`, built by a loop that appends the
+    /// value of `body` at each position
+    fn sequence_loop(
+        &mut self,
+        n: CoreVal,
+        (binds, body): (&'a [Bind], &'a Expr),
+        env: &Env<'a>,
+        st: &St,
+        (width, raising): (TupleWidth, super::super::Raising),
+    ) -> R<CoreVal> {
+        let id = Some(body.id());
+        let most = static_int(&n).and_then(|n| u32::try_from(n.max(0)).ok());
+        self.sequence_walk(n, most, id, |s, i, acc| {
+            let inner = s.raising(raising, |s| s.bind_loop(binds, vec![i], width, env, id))?;
+            let x = s.raising(raising, |s| s.value(body, &inner, st))?;
+            s.extend(true, acc, x, id)
+        })
     }
 
     pub(super) fn function_entries(
@@ -367,10 +412,12 @@ impl<'a> Spec<'a> {
         let shape = self.shape(&domain);
         let elem = self.shapes.elem(shape);
         let member = sorts::elem(&sorts::of(&domain));
-        let keys = self
-            .shapes
-            .list(elem, super::super::MAX_UNROLL)
-            .unwrap_or_default();
+        let keys = match &domain {
+            CoreVal::Static(listed) => self.set_members(listed, id)?.to_vec(),
+            CoreVal::Dynamic(..) => (self.shapes)
+                .list(elem, super::super::MAX_UNROLL)
+                .unwrap_or_default(),
+        };
         let sort = (keys.iter().map(sorts::of_value)).fold(member, |s, k| sorts::join(&s, &k));
         if keys.is_empty() || !comparable(&sort, &sort, self.types) {
             return self.merged_cons(binds, vec![domain], body, env, st, (width, at));
@@ -380,15 +427,20 @@ impl<'a> Spec<'a> {
             let listed: Rc<[CanonValue]> = self.set_members(&keys, id)?.into();
             let all = u32::try_from(listed.len()).unwrap_or(u32::MAX);
             let most = self.most(&domain).unwrap_or(all).min(all);
+            let whole = matches!(domain, CoreVal::Static(_));
             let keys = PutKeys { listed, most };
-            return self.looped_cons(
+            let built = self.looped_cons(
                 (binds, body),
                 vec![domain],
                 env,
                 st,
                 (width, at),
                 |s, f, k, v| s.put(f, k, v, (&sort, &keys)),
-            );
+            )?;
+            if whole {
+                self.holds_all_keys(&built, &keys.listed);
+            }
+            return Ok(built);
         }
         let keys = self.set_members(&keys, id)?.to_vec();
         self.charge(keys.len())?;
@@ -412,6 +464,22 @@ impl<'a> Spec<'a> {
             )?;
         }
         Ok(acc)
+    }
+
+    /// Records that the function `f`, built a key at a time, has every one of `keys`
+    fn holds_all_keys(&mut self, f: &CoreVal, keys: &[CanonValue]) {
+        let CoreVal::Dynamic(t, Sort::Function { range, .. }) = f else {
+            return;
+        };
+        let range = match self.shape(f) {
+            ProvenShapes::DYNAMIC => self.sorted(range),
+            shape => match self.shapes.graph(shape) {
+                Some(graph) => graph.range,
+                None => return,
+            },
+        };
+        let all = (self.shapes).function(keys.to_vec(), vec![range; keys.len()]);
+        self.holds(*t, all);
     }
 
     /// `[x \in S, ... |-> e]` over sets no stored form lists, built whole by one entry for
@@ -723,11 +791,9 @@ impl<'a> Spec<'a> {
         // TLC evaluates the expressions as written, then checks the product in name order
         let fields = ranked_fields(raw)?;
         let mut names = Vec::with_capacity(fields.len());
-        let mut keys = Vec::with_capacity(fields.len());
         let mut vals = Vec::with_capacity(fields.len());
         for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
-            keys.push(self.string(*n)?);
             let v = self.enumerable(value.clone(), id)?;
             // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
             if let CoreVal::Static(c) = &v
@@ -738,19 +804,34 @@ impl<'a> Spec<'a> {
             }
             vals.push(self.factor(v, x, env, st));
         }
-        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
-            return self
-                .build_static_product(keys, choices, "a set of records", id)
-                .map(|set| Factored::Listed(CoreVal::Static(set)));
+        self.factored(vals, Join::Record(names.into()), id)
+    }
+
+    /// The product or record set of `vals`, listed where it is small and known at compile time
+    fn factored(
+        &mut self,
+        vals: Vec<Factor<CoreVal>>,
+        join: Join,
+        id: Option<ExprId>,
+    ) -> R<Factored> {
+        let sets: Vec<CoreVal> = vals.iter().map(|v| v.set().clone()).collect();
+        if unrolled_sets(&sets).is_none() {
+            return Ok(Factored::Parts(vals, join));
         }
-        Ok(Factored::Parts(vals, Join::Record(names.into())))
+        let set = self.built_product(Factored::Parts(vals, join), id)?;
+        Ok(Factored::Listed(set))
     }
 
     /// The set a product or a record set is, for a use that needs more than a walk of it
     fn built_product(&mut self, factors: Factored, id: Option<ExprId>) -> R<CoreVal> {
         match factors {
             Factored::Listed(set) => Ok(set),
-            Factored::Parts(parts, join) => self.dynamic_product(parts, &join, id),
+            Factored::Parts(parts, join) => {
+                let Some(choices) = parts.iter().map(Factor::constant).collect() else {
+                    return self.dynamic_product(parts, &join, id);
+                };
+                self.static_product(choices, &join, id).map(CoreVal::Static)
+            }
         }
     }
 
@@ -774,13 +855,8 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<Factored> {
-        let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());
-        for (i, x) in xs.iter().enumerate() {
-            let Ok(i) = i32::try_from(i + 1) else {
-                return unsupported("a product of more sets than 32-bit indices");
-            };
-            keys.push(self.tree.int(i));
+        for x in xs {
             raw.push(self.value(x, env, st)?);
         }
         let mut vals = Vec::with_capacity(raw.len());
@@ -795,12 +871,29 @@ impl<'a> Spec<'a> {
             }
             vals.push(self.factor(v, x, env, st));
         }
-        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
-            return self
-                .build_static_product(keys, choices, "a product of sets", id)
-                .map(|set| Factored::Listed(CoreVal::Static(set)));
+        self.factored(vals, Join::Tuple, id)
+    }
+
+    /// The listing of a product or a record set whose parts are known at compile time
+    fn static_product(
+        &mut self,
+        choices: Vec<Factor<CanonValue>>,
+        join: &Join,
+        id: Option<ExprId>,
+    ) -> R<CanonValue> {
+        match join {
+            Join::Tuple => {
+                let Ok(n) = i32::try_from(choices.len()) else {
+                    return unsupported("a product of more sets than 32-bit indices");
+                };
+                let keys = (1..=n).map(|i| self.tree.int(i)).collect();
+                self.build_static_product(keys, choices, "a product of sets", id)
+            }
+            Join::Record(names) => {
+                let keys = names.iter().map(|n| self.string(*n)).collect::<R<_>>()?;
+                self.build_static_product(keys, choices, "a set of records", id)
+            }
         }
-        Ok(Factored::Parts(vals, Join::Tuple))
     }
 
     /// Lists a static function, record or Cartesian product set over `keys` and `choices`
@@ -817,11 +910,7 @@ impl<'a> Spec<'a> {
             .collect::<R<Vec<_>>>()?;
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
-        let most = match self.phase {
-            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
-            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
-        };
-        let rows = ops::product_rows(factors, most, what);
+        let rows = ops::product_rows(factors, super::super::MAX_LISTED, what);
         let rows = self.op(rows, id)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {

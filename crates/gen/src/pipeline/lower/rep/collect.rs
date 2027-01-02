@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use warpspec_value::LIST_LIMIT;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::super::compare::Compared;
@@ -18,7 +19,7 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::schema::{SetForm, Stored, StoredForm, StoredLayout};
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{DeclineReason, LayoutPlan, LowerError};
+use crate::pipeline::types::{DeclineReason, INT_SET, LayoutPlan, LowerError};
 
 impl Universes {
     /// The scalars a represented set or function can hold: every string, model value and
@@ -467,6 +468,17 @@ impl Universes {
         Ok(u)
     }
 
+    /// The most members the sets of `elem` computed on the way may be drawn from for bits to hold
+    /// them. A set of more members than a list holds has bits instead, where those take no more
+    /// room than the list would
+    fn universe_room(&self, elem: &Sort) -> usize {
+        let listed = self.rooms.set_cap(&Sort::Set(Box::new(elem.clone()))) as usize;
+        if listed <= MAX_SET_BITS {
+            return INT_SET;
+        }
+        (listed.saturating_mul(super::super::mask::WORD)).min(LIST_LIMIT as usize)
+    }
+
     /// Build one ordered universe per member sort, including compatible constants and every
     /// member, in `held`, of a set inside a value the layout lists
     fn list_sets(
@@ -505,23 +517,43 @@ impl Universes {
         if let Some(ints) = &registers.set_integers {
             match layout.set_form(&Sort::Int, atoms) {
                 SetForm::Integers | SetForm::Unstored => {
-                    let ints = ints.iter().map(|i| tree.int(*i));
-                    domains.push((Sort::Int, ints.collect(), Domain::Known));
+                    let run = usize::try_from(i64::from(ints.most) - i64::from(ints.least));
+                    if let Some(listed) = &ints.listed {
+                        let listed = listed.iter().map(|i| tree.int(*i));
+                        domains.push((Sort::Int, listed.collect(), Domain::Known));
+                    } else if run.is_ok_and(|run| run < self.universe_room(&Sort::Int)) {
+                        let run = (ints.least..=ints.most).map(|i| tree.int(i));
+                        domains.push((Sort::Int, run.collect(), Domain::Known));
+                    }
                 }
                 SetForm::Word | SetForm::Bits(_) | SetForm::Members => {}
             }
         }
-        for (elem, info) in bounds {
-            if domains.iter().any(|(s, ..)| s == &elem) {
+        for (elem, info) in &bounds {
+            if domains.iter().any(|(s, ..)| s == elem) {
                 continue;
             }
-            match layout.set_form(&elem, atoms) {
+            match layout.set_form(elem, atoms) {
                 SetForm::Unstored => {
-                    if let Some(values) = info.finite(&elem, self, tree) {
-                        domains.push((elem, values, Domain::Inferred));
+                    if let Some(values) = info.finite(elem, self, tree, self.universe_room(elem)) {
+                        domains.push((elem.clone(), values, Domain::Inferred));
                     }
                 }
                 SetForm::Word | SetForm::Bits(_) | SetForm::Integers | SetForm::Members => {}
+            }
+        }
+        // a constant of more members than a list holds is a universe of its own, where no set of its
+        // sort is computed, which could hold another value
+        for set in &constants {
+            let (Sort::Set(elem), Node::Set(xs)) = (sorts::of_value(set), set.node()) else {
+                continue;
+            };
+            if xs.len() > MAX_SET_BITS
+                && !domains.iter().any(|(s, ..)| *s == *elem)
+                && !bounds.iter().any(|(s, _)| *s == *elem)
+                && matches!(layout.set_form(&elem, atoms), SetForm::Unstored)
+            {
+                domains.push((*elem, xs.to_vec(), Domain::Inferred));
             }
         }
         if domains.is_empty() {
@@ -560,7 +592,7 @@ impl Universes {
                 (Domain::Inferred, Err(DeclineReason::IdentitySensitive { .. })) => continue,
                 (_, result) => result?,
             };
-            if values.is_empty() || values.len() > MAX_SET_BITS {
+            if values.is_empty() || values.len() > self.universe_room(&sort).max(MAX_SET_BITS) {
                 continue;
             }
             let rep = Rep::of(&sort, self)?;

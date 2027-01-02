@@ -250,6 +250,11 @@ impl<'t, C: Claim> Shapes<'t, C> {
         self.add(Shape::Set { elem, card })
     }
 
+    /// The sequences of at most `len` elements of shape `elem`
+    pub fn sequence(&mut self, elem: ShapeId<C>, len: Option<u32>) -> ShapeId<C> {
+        self.add(Shape::Seq { elem, len })
+    }
+
     pub fn known(&self, id: ShapeId<C>) -> Option<&CanonValue> {
         match self.get(id) {
             Shape::Value(v) => Some(v),

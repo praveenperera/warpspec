@@ -39,7 +39,7 @@ use super::env::{
     push_untracked, push_untracked_from, track_env,
 };
 use super::varying::varies;
-use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
+use super::{Halt, MAX_LISTED, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
     ExceptUpdate, FuncKind, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, computed,
     enumerates_distinct, func_kind, func_kind_at, inspect_set, member_func_kind, set_form,
@@ -402,7 +402,7 @@ impl<'a> Spec<'a> {
             None if self.has_arena() => UNSIZED_ROOM,
             None => return too_large("a set no stored form bounds", None, id),
         };
-        if capacity as usize > MAX_UNROLL {
+        if capacity as usize > MAX_LISTED {
             return too_large("a set temporary", Some(capacity as usize), id);
         }
         Ok(self.bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))

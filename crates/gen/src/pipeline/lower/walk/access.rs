@@ -3,7 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
-use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
+use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -734,14 +734,28 @@ impl Ctx<'_> {
                 .append(b, &sv, &yv, &|b, ok| self.guard_fail(b, ok, None));
         }
         let s = b.let_val("app", sv)?;
+        self.push(b, &s, y, rep)?;
+        Ok(s.get())
+    }
+
+    /// Lengthens the sequence `s` of form `rep`, which holds one value an entry, by `y`
+    pub(super) fn push(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedLocal,
+        y: &CoreVal,
+        rep: &Rep,
+    ) -> LR<()> {
+        let Rep::Seq(e, spec) = rep else {
+            return self.l.no("Append in another form");
+        };
         let n = b.share("len", s.get().field(0)?)?;
         self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, None)?;
         if spec.cap > 0 {
             let yv = self.operand_in(b, y, e)?;
             b.assign(s.place().field(1)?.index(n.clone())?, yv)?;
         }
-        b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?;
-        Ok(s.get())
+        Ok(b.assign(s.place().field(0)?, n.wrapping_add(u64v(1))?)?)
     }
 
     /// `x \o y`: both sequences' elements, which stop with an encoding error past the longest

@@ -224,6 +224,53 @@ pub struct Block {
     pub end: End,
 }
 
+impl Block {
+    /// The last statement where it computes, from what the accumulator `acc` holds, the value the
+    /// block yields: its temporary with its sort and what it adds
+    pub fn growth_of(&self, acc: TempId) -> Option<(TempId, &Sort, Growth<'_>)> {
+        let (End::Yield(CoreVal::Dynamic(last, _)), Some(Stmt::Let { dst, sort, def })) =
+            (&self.end, self.stmts.last())
+        else {
+            return None;
+        };
+        let Def::Expr(def) = def else {
+            return None;
+        };
+        let (from, step) = match def {
+            CoreExpr::Binary(CoreBinOp::Append, from, x) => (from, Growth::Append(x)),
+            CoreExpr::Put {
+                base, key, value, ..
+            } => (base, Growth::Put { key, value }),
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::Set(_)
+            | CoreExpr::First(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::Insert { .. }
+            | CoreExpr::Convert { .. }
+            | CoreExpr::Arena { .. } => return None,
+        };
+        let grows = dst == last && matches!(from, CoreVal::Dynamic(from, _) if *from == acc);
+        grows.then_some((*dst, sort, step))
+    }
+}
+
+/// What one turn of a loop adds to a sequence or a function it builds
+#[derive(Clone, Copy, Debug)]
+pub enum Growth<'a> {
+    Append(&'a CoreVal),
+    Put {
+        key: &'a CoreVal,
+        value: &'a CoreVal,
+    },
+}
+
 /// How a block ends: a normal edge with its value, a fault, which has no value, or a
 /// conditional whose arms end as the block would
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -238,16 +238,28 @@ impl Ctx<'_> {
             Some(SetRep::Mask(id)) => mask::words(u.universe(id).len()),
             Some(SetRep::Bits(_) | SetRep::Members(_)) | None => 1,
         };
+        let at = |j: u64| {
+            let (word, bit) = place(self.l.tree.int(i32::try_from(j).ok()?))?;
+            Some(word as u64 * 64 + bit as u64)
+        };
+        let places: Option<Vec<u64>> = (1..=u64::from(cap)).map(at).collect();
+        let Some(places) = places else {
+            return self.l.no("DOMAIN of a sequence past the integers held");
+        };
         let mut words = vec![u64v(0); count];
-        for j in 1..=u64::from(cap) {
-            let Some((word, bit)) = i32::try_from(j)
-                .ok()
-                .and_then(|j| place(self.l.tree.int(j)))
-            else {
-                return self.l.no("DOMAIN of a sequence past the integers held");
-            };
-            let held = StagedVal::select(u64v(j).le(n.clone())?, u64v(1 << bit), u64v(0))?;
+        // the indices of a run of places come one after another, as do their bits in one word
+        let mut before = 0;
+        for run in places.chunk_by(|a, b| a + 1 == *b && a / 64 == b / 64) {
+            let (first, len) = (run[0], run.len() as u64);
+            let all = u64v(u64::MAX >> (64 - len));
+            let short = (n.clone().wrapping_sub(u64v(before))?).bit_and(u64v(63))?;
+            let some = u64v(1).shift_left(short)?.wrapping_sub(u64v(1))?;
+            let some = StagedVal::select(n.clone().gt(u64v(before))?, some, u64v(0))?;
+            let held = StagedVal::select(n.clone().ge(u64v(before + len))?, all, some)?;
+            let held = held.shift_left(u64v(first % 64))?;
+            let word = (first / 64) as usize;
             words[word] = words[word].clone().bit_or(held)?;
+            before += len;
         }
         match (rep, words.pop()) {
             (Rep::Set(_), Some(word)) => Ok(word),

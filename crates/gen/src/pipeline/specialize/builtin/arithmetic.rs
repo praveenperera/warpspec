@@ -6,15 +6,18 @@ use warpspec_value::canon::{CanonValue, OpError, ops};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::super::{Halt, R, Spec, static_int, unsupported};
+use super::super::{Halt, MAX_LISTED, R, Spec, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
-/// Most integers an interval whose bounds are known only at run time is listed over
+/// How far past its known end an interval may reach where no stored form bounds the other one
 const INTERVAL_ROOM: i64 = 256;
+
+/// Most integers an interval whose ends are known only at run time is listed over
+const TESTED_RUN: i64 = 256;
 
 impl<'a> Spec<'a> {
     pub(in crate::pipeline::specialize) fn static_power(
@@ -48,7 +51,7 @@ impl<'a> Spec<'a> {
             (Some(l), Some(h)) if h < l => {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
-            (Some(l), Some(h)) => (l, h.min(l.saturating_add(INTERVAL_ROOM - 1))),
+            (Some(l), Some(h)) => (l, h),
             (Some(l), None) => (l, l.saturating_add(INTERVAL_ROOM - 1)),
             (None, Some(h)) => (h.saturating_sub(INTERVAL_ROOM - 1), h),
             (None, None) => (0, INTERVAL_ROOM - 1),
@@ -77,23 +80,38 @@ impl<'a> Spec<'a> {
                 id,
             )?;
         }
-        let domain = CoreVal::Static(self.span(least, most, id)?);
-        let (bound, x) = self.bound(Domain::Set(domain));
+        if !usize::try_from(most - least).is_ok_and(|n| n < MAX_LISTED) {
+            return super::super::too_large("an interval", None, id);
+        }
+        // a few integers are tested against the bounds, and a loop goes over the others
+        let listed = most - least < TESTED_RUN;
+        let domain = match listed {
+            true => Domain::Set(CoreVal::Static(self.span(least, most, id)?)),
+            false => Domain::Interval {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            },
+        };
+        let (bound, x) = self.bound(domain);
         let plan = IterPlan {
             bounds: vec![bound],
         };
+        let kind = if listed {
+            Collect::Filter
+        } else {
+            Collect::Map
+        };
         let body = self.looped(|s| {
+            if !listed {
+                return s.block(|_| Ok(x));
+            }
             s.block(|s| {
                 let from = s.compare(CoreBinOp::Ge, x.clone(), lo, id)?;
                 s.short(true, from, |s| s.compare(CoreBinOp::Le, x, hi, id))
             })
         })?;
         self.produce(
-            SetSource::Comprehension {
-                kind: Collect::Filter,
-                plan,
-                body,
-            },
+            SetSource::Comprehension { kind, plan, body },
             Sort::Set(Box::new(Sort::Int)),
             id,
         )
@@ -108,7 +126,7 @@ impl<'a> Spec<'a> {
     ) -> R<CanonValue> {
         // an empty interval has no members; a length past usize is past the cap too
         match usize::try_from((hi - lo + 1).max(0)) {
-            Ok(n) if n <= super::super::MAX_UNROLL => {}
+            Ok(n) if n <= MAX_LISTED => {}
             Ok(n) => return super::super::too_large("an interval", Some(n), id),
             Err(_) => return super::super::too_large("an interval", None, id),
         }

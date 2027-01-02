@@ -11,7 +11,7 @@ use super::sequence::collection_sorts;
 use crate::pipeline::core_ir::visit::{Seen, Use, Visit};
 use crate::pipeline::core_ir::{
     Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
-    FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
+    FoldPlan, FoldSource, Growth, IterPlan, SetSource, Sort, Stmt, TempId,
 };
 use crate::pipeline::schema::{Stored, StoredLayout};
 use crate::pipeline::specialize::sorts;
@@ -116,9 +116,13 @@ impl Visit<'_> for Bounds<'_> {
                         if let FoldSource::Members(plan) = source {
                             self.plan(plan);
                         }
-                        let info = self.fold(*acc, sort, seed, body);
+                        let mut info = self.fold(*acc, sort, seed, body);
                         if matches!(sort, Sort::Seq(_)) {
-                            self.rooms.reserve_seq(sort, self.joined);
+                            let most = self.appended(*acc, seed, source, body);
+                            self.rooms.reserve_seq(sort, most.unwrap_or(self.joined));
+                            if let (ValInfo::Seq { max_len, .. }, Some(_)) = (&mut info, most) {
+                                *max_len = most;
+                            }
                         }
                         (*acc, sort, info)
                     }
@@ -204,6 +208,34 @@ impl Bounds<'_> {
         unknown
     }
 
+    /// The length of the sequence `acc` after a loop each turn of which appends one element to it
+    fn appended(
+        &self,
+        acc: TempId,
+        seed: &CoreVal,
+        source: &FoldSource,
+        body: &Block,
+    ) -> Option<u32> {
+        let FoldSource::Members(plan) = source else {
+            return None;
+        };
+        let [bound] = plan.bounds.as_slice() else {
+            return None;
+        };
+        let Domain::Interval { lo, hi } = &bound.domain else {
+            return None;
+        };
+        let (.., Growth::Append(_)) = body.growth_of(acc)? else {
+            return None;
+        };
+        let (ValInfo::Int { min, .. }, ValInfo::Int { max, .. }) = (self.info(lo), self.info(hi))
+        else {
+            return None;
+        };
+        let turns = u32::try_from(max.checked_sub(min)?.checked_add(1)?.max(0)).ok()?;
+        Some(self.info(seed).seq_len()?.saturating_add(turns))
+    }
+
     pub(in crate::pipeline::lower) fn interval(&self, lo: &CoreVal, hi: &CoreVal) -> ValInfo {
         match (self.info(lo), self.info(hi)) {
             (ValInfo::Int { min, .. }, ValInfo::Int { max, .. }) => {
@@ -239,12 +271,11 @@ impl Bounds<'_> {
         len: Option<u32>,
         elem: ValInfo,
     ) -> ValInfo {
-        let limit = self.joined.max(self.rooms.seq_cap(sort));
-        let max_len = left
-            .seq_len()
-            .zip(len)
-            .map(|(a, b)| a.saturating_add(b).min(limit));
-        self.rooms.reserve_seq(sort, max_len.unwrap_or(limit));
+        // two known lengths give the length. An accumulator's is never known, since a loop may
+        // lengthen it each time, so it has the room the stored forms tell
+        let max_len = (left.seq_len().zip(len)).map(|(a, b)| a.saturating_add(b));
+        let room = max_len.unwrap_or(self.joined.max(self.rooms.seq_cap(sort)));
+        self.rooms.reserve_seq(sort, room);
         ValInfo::Seq {
             max_len,
             elem: Box::new(left.seq_elem().join(&elem)),

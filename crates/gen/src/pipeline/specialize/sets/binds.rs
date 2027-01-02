@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Name};
-use warpspec_value::canon::{CanonValue, ops};
+use warpspec_value::canon::{CanonValue, Node, ops};
 
 use super::super::env::{Env, Scoped, Source};
 use super::super::value::Factored;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
+use super::super::{Halt, MAX_LISTED, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -198,7 +198,7 @@ impl<'a> Spec<'a> {
             .iter()
             .map(|s| self.set_members(s, None))
             .collect::<R<_>>()?;
-        let rows = ops::product_rows(dims, MAX_UNROLL, "the contexts of a bound");
+        let rows = ops::product_rows(dims, MAX_LISTED, "the contexts of a bound");
         Ok(self.op(rows, None)?.collect())
     }
 
@@ -238,11 +238,37 @@ impl<'a> Spec<'a> {
         Ok(inner)
     }
 
+    /// What a loop over `domain` walks. A run of integers known at compile time needs no listing:
+    /// its first and last member say it all, in the same order
+    fn walked(&self, domain: Domain) -> Domain {
+        let Domain::Set(CoreVal::Static(set)) = &domain else {
+            return domain;
+        };
+        let (Some(first), Some(last)) = (super::super::members(set))
+            .filter(|xs| xs.len() > MAX_UNROLL)
+            .and_then(|xs| {
+                let run = (xs.windows(2)).all(|w| match (w[0].node(), w[1].node()) {
+                    (Node::Int(a), Node::Int(b)) => a.checked_add(1) == Some(b),
+                    _ => false,
+                });
+                run.then(|| (xs.first().cloned(), xs.last().cloned()))
+            })
+            .unwrap_or_default()
+        else {
+            return domain;
+        };
+        Domain::Interval {
+            lo: CoreVal::Static(first),
+            hi: CoreVal::Static(last),
+        }
+    }
+
     /// One bound of a loop over `domain` and the member its body reads
     pub(in crate::pipeline::specialize) fn bound(
         &mut self,
         domain: Domain,
     ) -> (PlanBound, CoreVal) {
+        let domain = self.walked(domain);
         let sort = match &domain {
             Domain::Set(set) => sorts::elem(&sorts::of(set)),
             Domain::Interval { .. } => Sort::Int,

@@ -45,14 +45,43 @@ pub(crate) struct Stored<'a> {
 
 /// What the registers of a program hold, as far as the stored forms tell
 pub(crate) struct Registers {
-    /// Every integer some set may hold, where the stored forms list them
-    pub set_integers: Option<BTreeSet<i32>>,
+    /// The integers some set may hold, where the stored forms bound them all
+    pub set_integers: Option<SetIntegers>,
     /// For each compound sort some set has members of, the members the stored forms list. A
     /// set computed on the way may hold one no state variable does
     pub set_members: Vec<(Sort, Vec<CanonValue>)>,
     /// The most elements a `\o` of the program gives, among those the stored forms bound by no
     /// more than the sequences built at run time have room for
     pub joined: u32,
+}
+
+/// The integers the sets of a program may hold, at least one
+pub(crate) struct SetIntegers {
+    pub least: i32,
+    pub most: i32,
+    /// Each of them, where they are few
+    pub listed: Option<BTreeSet<i32>>,
+}
+
+impl SetIntegers {
+    /// These with every integer from `least` to `most`
+    fn with(known: Option<Self>, least: i32, most: i32) -> Self {
+        let known = known.unwrap_or_else(|| Self {
+            least,
+            most,
+            listed: Some(BTreeSet::new()),
+        });
+        let few = most.checked_sub(least).is_some_and(|n| n < INT_SET as i32);
+        let listed = known.listed.filter(|_| few).map(|mut listed| {
+            listed.extend(least..=most);
+            listed
+        });
+        Self {
+            least: known.least.min(least),
+            most: known.most.max(most),
+            listed: listed.filter(|listed| listed.len() <= INT_SET),
+        }
+    }
 }
 
 impl Stored<'_> {
@@ -78,22 +107,22 @@ impl Stored<'_> {
         }
     }
 
-    /// Every integer a set in a temporary of `temps` may hold, none where the stored forms
-    /// leave one open or allow more than a few words of bits hold
-    fn set_integers(&mut self, temps: &[Sort]) -> Option<BTreeSet<i32>> {
-        let mut out = BTreeSet::new();
+    /// The integers a set in a temporary of `temps` may hold, none where the stored forms leave
+    /// one open or there are none
+    fn set_integers(&mut self, temps: &[Sort]) -> Option<SetIntegers> {
+        let mut out = None;
         let mut seen = HashSet::new();
         for (t, _) in (0..).zip(temps).filter(|(_, s)| holds_integers(s)) {
             let shape = *self.held.get(&TempId(t))?;
             self.integers(shape, &mut out, &mut seen)?;
         }
-        (!out.is_empty()).then_some(out)
+        out
     }
 
     fn integers(
         &self,
         shape: ProvenShape,
-        out: &mut BTreeSet<i32>,
+        out: &mut Option<SetIntegers>,
         seen: &mut HashSet<ProvenShape>,
     ) -> Option<()> {
         if !seen.insert(shape) {
@@ -103,14 +132,15 @@ impl Stored<'_> {
             Shape::Bottom | Shape::Atoms(_) | Shape::Int(_) => Some(()),
             Shape::Value(v) => {
                 set_members_of(v, out);
-                (out.len() <= INT_SET).then_some(())
+                Some(())
             }
             Shape::Set { elem, .. } => match self.shapes.span(*elem) {
                 Some(span) => {
                     let (lo, hi) = (i32::try_from(span.lo?).ok()?, i32::try_from(span.hi?).ok()?);
-                    (hi.checked_sub(lo)? < INT_SET as i32).then_some(())?;
-                    out.extend(lo..=hi);
-                    (out.len() <= INT_SET).then_some(())
+                    if lo <= hi {
+                        *out = Some(SetIntegers::with(out.take(), lo, hi));
+                    }
+                    Some(())
                 }
                 None => self.integers(*elem, out, seen),
             },
@@ -262,12 +292,10 @@ fn holds_integers(sort: &Sort) -> bool {
 }
 
 /// Adds the integers in every set inside `v`
-fn set_members_of(v: &CanonValue, out: &mut BTreeSet<i32>) {
+fn set_members_of(v: &CanonValue, out: &mut Option<SetIntegers>) {
     match v.node() {
         Node::Set(xs) => xs.iter().for_each(|x| match x.node() {
-            Node::Int(i) => {
-                out.insert(i);
-            }
+            Node::Int(i) => *out = Some(SetIntegers::with(out.take(), i, i)),
             _ => set_members_of(x, out),
         }),
         Node::Seq(xs) => xs.iter().for_each(|x| set_members_of(x, out)),
@@ -433,7 +461,7 @@ impl Spec<'_> {
     }
 
     /// The shape of every value of `sort`
-    fn sorted(&mut self, sort: &Sort) -> ProvenShape {
+    pub(super) fn sorted(&mut self, sort: &Sort) -> ProvenShape {
         let shape = match sort {
             Sort::Bool => return self.shapes.booleans(),
             Sort::Int => Shape::Int(Span::OPEN),
@@ -662,6 +690,11 @@ impl Spec<'_> {
 
     /// The most members the set `v` has
     pub(super) fn most(&mut self, v: &CoreVal) -> Option<u32> {
+        if let CoreVal::Static(set) = v
+            && let Node::Set(xs) = set.node()
+        {
+            return u32::try_from(xs.len()).ok();
+        }
         let shape = self.shape(v);
         self.capacity(shape)
     }

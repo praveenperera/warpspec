@@ -1,6 +1,6 @@
 //! Building a sequence, a record or one more entry of a function, and the first member of a set
 
-use warpspec_lir::build::{BlockBuilder, StagedVal};
+use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
 
 use super::super::mask::Bits;
 
@@ -134,14 +134,26 @@ impl Ctx<'_> {
         value: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
+        let base = self.operand_in(b, base, rep)?;
+        let f = b.let_val("put", base)?;
+        self.put_into(b, &f, key, value, rep)?;
+        Ok(f.get())
+    }
+
+    /// Gives the function `f` of form `rep` the `value` at `key`, whether or not it has the key
+    pub(super) fn put_into(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        f: &StagedLocal,
+        key: &CoreVal,
+        value: &CoreVal,
+        rep: &Rep,
+    ) -> LR<()> {
         let u = self.u();
         if let Some(graph) = Graph::of(rep) {
-            let base = self.operand_in(b, base, rep)?;
-            let f = b.let_val("put", base)?;
             let key = self.operand_in(b, key, graph.key)?;
             let value = self.operand_in(b, value, graph.range)?;
-            self.enter(b, graph, &f, key, value)?;
-            return Ok(f.get());
+            return self.enter(b, graph, f, key, value);
         }
         let Rep::Fun(k, r) = rep else {
             return bug("a key put into a value that is no represented function");
@@ -159,12 +171,10 @@ impl Ctx<'_> {
                 b.share("at", at)?
             }
         };
-        let base_val = self.operand_in(b, base, rep)?;
-        let f = b.let_val("put", base_val)?;
         let val = self.operand_in(b, value, r)?;
         b.assign(f.place().field(1)?.index(at.clone())?, val)?;
         u.present(*k)
             .add(b, f.place().field(0)?, f.get().field(0)?, &at)?;
-        Ok(f.get())
+        Ok(())
     }
 }

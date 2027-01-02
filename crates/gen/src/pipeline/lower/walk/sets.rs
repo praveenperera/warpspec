@@ -261,7 +261,7 @@ impl<'m> Ctx<'m> {
             return bug("a mask without words");
         };
         let mut pairs = Vec::with_capacity(source.len().min(target.len()));
-        super::super::rep::join::ranks(source, target.values(), |i, j| pairs.push((i, j)));
+        super::super::rep::join::ranks(source, |x| target.position(x), |i, j| pairs.push((i, j)));
         let inside = if pairs.len() == source.len() {
             None
         } else {

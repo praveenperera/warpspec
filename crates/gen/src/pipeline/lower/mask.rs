@@ -23,7 +23,7 @@ use super::walk::u64v;
 use crate::pipeline::core_ir::Sort;
 
 /// The members one word holds
-const WORD: usize = 64;
+pub(super) const WORD: usize = 64;
 /// The most scalar parts a member may have for its universe to keep a column of each
 const MAX_LEAVES: usize = 512;
 /// The most codes a table indexed by a scalar's value lists
@@ -467,6 +467,7 @@ pub struct Universe {
     sort: Sort,
     rep: Rep,
     values: Rc<[CanonValue]>,
+    places: HashMap<CanonValue, usize>,
     columns: Vec<(Leaf, Column)>,
     fields: BTreeMap<String, Shared>,
     rows: Vec<RowPlan>,
@@ -509,7 +510,7 @@ impl Tables {
             let (span, Ok(low)) = (hi - lo + 1, i64::try_from(lo)) else {
                 return RowPlan::Scan;
             };
-            if span > MAX_CODES {
+            if span > MAX_CODES.max(rows.len() as i128) {
                 return RowPlan::Scan;
             }
             let table = (held.len() as i128 != span).then(|| {
@@ -526,7 +527,7 @@ impl Tables {
                 stride,
             });
             stride = stride.saturating_mul(held.len() as u64);
-            if stride > MAX_RANKS {
+            if stride > MAX_RANKS.max(rows.len() as u64) {
                 return RowPlan::Scan;
             }
         }
@@ -612,6 +613,7 @@ impl Universe {
             id,
             sort,
             rep,
+            places: values.iter().cloned().zip(0..).collect(),
             values: values.into(),
             columns,
             fields,
@@ -642,7 +644,7 @@ impl Universe {
 
     /// The position of `v`, none for no member
     pub fn position(&self, v: &CanonValue) -> Option<usize> {
-        super::rep::join::rank(&self.values, v)
+        self.places.get(v).copied()
     }
 
     fn table(&self, i: usize) -> String {
