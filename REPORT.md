@@ -1,4 +1,4 @@
-READY: 2277aac4db3744efae3bd24614462007515e8610
+READY: fb63a9683ba72e8f19e647c9574731ae93e60d12
 Mode: 1 "permissionMode":"auto"
 
 # This session (the third part of this work)
@@ -6,6 +6,16 @@ Mode: 1 "permissionMode":"auto"
 Started 15:35 UTC from `2277aac4d`. Works here: the clone, the push, rustc 1.100.1, TLC built from `faafd1753` with Ant 1.10.15 and Java 21, CommunityModules 202612012002, the v0.4.0 binary, the examples at `286420be1`, the MongoDB specification repository. Free disk: 59 GB. `cargo check --locked -p warpspec --tests` took 50 s on a cold target directory.
 
 Next: the checks the earlier session did not finish, then the losses still open (DeepRecursion, MCBinarySearch), then MCOrderedTicketSemaphore (a task received on resuming, text below). None of the losses is accepted.
+
+## READY 2: `fb63a9683`
+
+Two commits on top of READY 1: `faf5f4c7` Widen the arguments of calls nested deep, `fb63a9683` Evaluate deep recursion in stages.
+
+- Closes on forced JIT: DeepRecursion (TLC and here 2 / 1, exit 0). Also recursions of the same class that v0.4.0 answered: a deep call on known arguments in an action or an invariant, an error raised far down (exit 255, 4 / 4), a call that starts at one of a few integers the state decides, a chain no value bounds that ends within 256 calls (also a Euclid's algorithm on state values, which v0.4.0 stopped on).
+- MCOrderedTicketSemaphore (the added task) answers: exit 0, 894,938 generated, 139,427 distinct on forced JIT, 8.1 s and 231 MB on a quiet machine. READY 1 already answered it. No expression in it expands past the budget any more.
+- Checks that ran on this code: `recursion_ends` (15 passed), the `--lib` tests of `warpspec-gen` (85 passed), SDP_Attack_Spec, SDP_Attack_New_Solution_Spec, BufferedRandomAccessFile, RecDataWalk, RecTreeSplit, RecFaultOrder: same answers as before. At `2277aac4d`, rerun to the end: `generate_mode` (28 passed, both tests in doubt among them), `pruned_init`, `pruned_sim_and_rep_join`, `rereadable_inputs`, `runner_wire`, `rustc_package`, `sany`, `schema`, `seq_errors`, `gpu_report`, `handles`: all passed.
+- Running now: all integration tests of `warpspec-gen` on this commit, the other root suites.
+- Still missing: a tail call over run-time values deeper than 256 calls (v0.4.0 ran it as a loop; being written now), MCBinarySearch, `specs/regress/RecAccumLoop` (v0.4.0 answers, the JIT here stops at a membership test), a small test shaped as MCOrderedTicketSemaphore, the filtered `soundness_audit` modules, the changed-crate suites other than `gen`. None of these is accepted as a loss.
 
 ## READY 1: `2277aac4d`
 
