@@ -19,13 +19,19 @@ use super::entries::{Evaluated, HeldAs};
 use super::env::{Bound, Env, Frame, lookup};
 use super::sorts;
 use super::value::Demand;
-use super::{Fails, Halt, Mode, R, Spec, St, unsupported};
+use super::{Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, growth, unsupported};
 use crate::pipeline::analysis::TailCalls;
 use crate::pipeline::core_ir::{CoreExpr, CoreVal, FoldSource, Sort};
-use crate::pipeline::types::TrapReason;
+use crate::pipeline::types::{SiteCause, TrapReason};
 
 /// How many calls a loop runs. TLC's own stack ends a recursion long before
 const MAX_CALLS: u32 = 1 << 20;
+
+/// The nested calls from which a loop is tried for a body that calls itself once on a path, and
+/// for one that does so twice, whose calls double at each level. The code of the unfolded calls
+/// grows with the square of them, and may turn out too large when it is too late for a loop
+const LOOP_RATHER: u32 = 32;
+const LOOP_RATHER_TWICE: u32 = 7;
 
 /// How many calls are unfolded before a loop runs the rest. Each that reads an argument writes
 /// again what all calls around it gave to it, so the code grows with the square of them
@@ -46,8 +52,21 @@ pub(super) struct Unfolded {
     pub calls: u32,
     /// The work done before the first of them
     pub from: NodeBudget,
+    /// The nested calls a loop is tried before, where that many may be needed
+    pub most: u32,
     /// Whether nothing known ends its calls
     pub open: bool,
+}
+
+/// The arguments a loop may carry, besides those that hold of any call
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carries {
+    /// None that may stop the run where the unfolded calls would not, as they still may be
+    All,
+    /// A sequence of no known length too, which has room for some elements only
+    Sure,
+    /// One that may fail as well, which stops the run
+    Failing,
 }
 
 /// A recursion run as a loop
@@ -56,8 +75,7 @@ struct Loop<'c, 'a> {
     frame: &'c Frame<'a>,
     /// The places of the arguments its calls change
     carried: Vec<usize>,
-    /// Whether an argument that may fail is carried
-    fallible: bool,
+    carries: Carries,
     /// Whether an argument cannot be carried
     unfit: Cell<bool>,
     /// How TLC keeps each of them, as the calls read them
@@ -92,24 +110,38 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<Option<Evaluated>> {
-        // one that ends by what is known is unfolded, and its value keeps what is known
-        let tried = Unfolded {
-            body: call.body.id(),
-            once: tail.once,
-            calls: 0,
-            from: self.budget,
-            open: false,
+        let limits: &[u32] = match tail.once {
+            true => &[LOOP_RATHER, MAX_UNFOLD],
+            false => &[LOOP_RATHER_TWICE],
         };
-        let outer = self.unfolded.replace(tried);
-        let value = self.undoable(
-            |s| s.outermost(call, st, d),
-            |s, _| s.unfolded.as_ref().is_some_and(|u| u.open),
-        );
-        self.unfolded = outer;
-        match value {
-            Some(value) => value.map(Some),
-            None => self.in_a_loop(call, tail, false, st, d),
+        for &most in limits {
+            // one that ends by what is known is unfolded, and its value keeps what is known
+            let tried = Unfolded {
+                body: call.body.id(),
+                once: tail.once,
+                calls: 0,
+                from: self.budget,
+                most,
+                open: false,
+            };
+            let outer = self.unfolded.replace(tried);
+            let value = self.undoable(
+                |s| s.outermost(call, st, d),
+                |s, _| s.unfolded.as_ref().is_some_and(|u| u.open),
+            );
+            self.unfolded = outer;
+            if let Some(value) = value {
+                return value.map(Some);
+            }
+            let kind = match most < MAX_UNFOLD && tail.once {
+                true => Carries::All,
+                false => Carries::Sure,
+            };
+            if let Some(value) = self.in_a_loop(call, tail, kind, st, d)? {
+                return Ok(Some(value));
+            }
         }
+        Ok(None)
     }
 
     /// The value of `call`, which calls of the same body are around, where a loop runs it and
@@ -130,16 +162,16 @@ impl<'a> Spec<'a> {
         if self.nested(id) != unfolded_first(tail) || self.loops(call, st, d)?.is_none() {
             return Ok(None);
         }
-        self.in_a_loop(call, tail, true, st, d)
+        self.in_a_loop(call, tail, Carries::Failing, st, d)
     }
 
-    /// The value of `call` from a loop, and from one whose arguments may fail where `fallible`
-    /// says so. None where a loop cannot run it
+    /// The value of `call` from a loop that `carries` its arguments. None where a loop cannot
+    /// run it
     fn in_a_loop(
         &mut self,
         call: &Call<'a>,
         tail: TailCalls,
-        fallible: bool,
+        carries: Carries,
         st: &St,
         d: Demand,
     ) -> R<Option<Evaluated>> {
@@ -151,7 +183,7 @@ impl<'a> Spec<'a> {
             body: call.body,
             frame,
             carried: (0..frame.slots.len()).filter(|&i| !passed_on(i)).collect(),
-            fallible,
+            carries,
             unfit: Cell::new(false),
             kept: RefCell::default(),
             given: RefCell::default(),
@@ -176,6 +208,7 @@ impl<'a> Spec<'a> {
 
     /// The value the calls of `run` end with
     fn run_calls(&mut self, run: &Loop<'_, 'a>, st: &St, d: Demand) -> R<Evaluated> {
+        let site = self.b.sites().len();
         let mut first = Vec::with_capacity(run.carried.len());
         for &i in &run.carried {
             first.push(self.carried_slot(run, &run.frame.slots[i], st)?);
@@ -190,8 +223,31 @@ impl<'a> Spec<'a> {
             let (env, args) = s.arguments(run, &at.value)?;
             s.unfold(|s| s.walk(run, run.body, &env, st, Walk::Step, &args))
         })?;
+        let shape = self.shape(&last.value);
+        let holds = !self.shapes.holds_open_run(shape)
+            && self
+                .b
+                .top_stmts()
+                .last()
+                .is_some_and(growth::stays_in_range);
         let (env, args) = self.arguments(run, &last.value)?;
-        self.unfold(|s| s.walk(run, run.body, &env, st, Walk::Value(d), &args))
+        let value = self.unfold(|s| s.walk(run, run.body, &env, st, Walk::Value(d), &args))?;
+        if run.carries == Carries::All && !(holds && self.stops_as_calls_do(site)) {
+            return unfit(run);
+        }
+        Ok(value)
+    }
+
+    /// Whether the loop written since the site `first` stops the run only after too many calls or
+    /// at an integer out of range. The values of all its calls may take more forms together than
+    /// those of each, which an operation on them may have no answer for
+    fn stops_as_calls_do(&self, first: usize) -> bool {
+        (self.b.sites()[first..].iter()).all(|site| match site.cause {
+            SiteCause::Trap { reason, .. } => {
+                reason == TrapReason::RecursionDepth || self.overflows.contains(&site.id)
+            }
+            _ => true,
+        })
     }
 
     /// What the loop holds: whether the body is entered again, and the arguments it carries
@@ -297,7 +353,12 @@ impl<'a> Spec<'a> {
         let first = self.b.sites().len();
         let v = self.raising(self.raising.entry(), |s| s.operand(e, env, st));
         match v {
-            Ok(v) if run.fallible && self.only_stops(first) || self.only_overflows(first) => Ok(v),
+            Ok(v)
+                if run.carries == Carries::Failing && self.only_stops(first)
+                    || self.only_overflows(first) =>
+            {
+                Ok(v)
+            }
             Err(halt @ Halt::Halted(_)) => Err(halt),
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => unfit(run),
         }

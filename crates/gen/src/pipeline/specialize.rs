@@ -39,6 +39,7 @@ mod entries;
 mod env;
 mod expansion;
 mod folds;
+mod growth;
 mod guard;
 mod join;
 mod kinds;

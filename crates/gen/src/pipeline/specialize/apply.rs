@@ -568,11 +568,10 @@ impl<'a> Spec<'a> {
         Ok(Level::entered(id, left))
     }
 
-    /// Whether a loop is tried for the calls of `id` before they are unfolded `levels` deep.
-    /// Unfolded, each raises its own errors, so only a body that doubles at each level is not
+    /// Whether a loop is tried for the calls of `id` before they are unfolded `levels` deep
     fn rather_loops(&self, id: ExprId, levels: u32) -> bool {
         let tried = self.unfolded.as_ref().filter(|u| u.body == id);
-        tried.is_some_and(|u| levels >= if u.once { MAX_UNFOLD } else { 7 })
+        tried.is_some_and(|u| levels >= u.most)
     }
 
     /// Counts a call of the body `id`, and says whether so many were unfolded, or so much was

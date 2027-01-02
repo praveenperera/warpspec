@@ -496,6 +496,46 @@ R(n, a, r) == IF n <= 0 THEN r ELSE R(n - (1 + (a % 2)), a % 3, [p |-> r.q, q |-
     });
 }
 
+/// The code of unfolded calls grows with the square of them, so a loop runs them from a depth
+/// whose code still fits. It is not used where it may stop and they would not: a number that
+/// outgrows the range in an argument no call reads, or the forms of all calls' values together
+#[test]
+fn a_loop_runs_calls_whose_code_would_not_fit() {
+    on_checker_stack(|| {
+        for (name, body, start) in [
+            (
+                "Wraps",
+                "IF n <= 0 THEN a ELSE K(n - 1, IF a > 20 THEN a - 21 ELSE a + 1)",
+                "40 * x + 3, x + 1",
+            ),
+            (
+                "Divides",
+                r"IF n <= 0 THEN 10 \div (a + 1) ELSE K(n - 1, IF n > 3 THEN (a + 1) % 9 ELSE 0)",
+                "40 * x + 3, x",
+            ),
+            (
+                "Doubles",
+                "IF n <= 0 THEN 7 ELSE K(n - 1, a + a)",
+                "8 * x + 3, 1",
+            ),
+            (
+                "Together",
+                r"IF n <= 0 THEN (IF n > n THEN [v \in 1..2 |-> v % 5] ELSE <<n, 1, 2>>)[2]
+           ELSE LET v == [[<<n % 7, n % 5>> EXCEPT ![1] = n % 7] EXCEPT ![3] = (@ + 3) % 5]
+                IN IF a \subseteq a THEN v[2] ELSE K(n \div 2, a \cup a)",
+                "x, 2..(x % 5)",
+            ),
+        ] {
+            stepped(
+                name,
+                &format!("RECURSIVE K(_, _)\nK(n, a) == {body}"),
+                &format!("K({start})"),
+            )
+            .compiles(End::Pass, (7, 7, 7));
+        }
+    });
+}
+
 /// An array a recursion updates is the function it starts with, which TLC has built or not, and
 /// then the one an EXCEPT gave. Each call finds an integer key in it alike, however many names
 /// are between it and the first
@@ -515,6 +555,38 @@ A(n, f) == IF n <= 0 THEN f ELSE A(n - 1, [f EXCEPT ![1 + (n % 4)] = (@ + n) % 9
         array("5 * x + 3", "<<x, x, x>>");
         array("5 * x + 3", "[i \\in {1, 2, 3} |-> x]");
         array("150 * x + 3", "[i \\in 1..3 |-> x]");
+        array("40 * x + 3", "<<x, x, x>>");
+        // `@` is read only where the update has found its key
+        for (start, at, key) in [
+            ("[i \\in 0..2 |-> x]", "1", "n % 5"),
+            (
+                "[s \\in {\"a\", \"b\"} |-> x]",
+                "\"a\"",
+                "IF n % 3 = 0 THEN \"a\" ELSE \"c\"",
+            ),
+        ] {
+            stepped(
+                "Keyed",
+                &format!(
+                    r"RECURSIVE A(_, _)
+A(n, f) == IF n <= 0 THEN f ELSE A(n - 1, [f EXCEPT ![{key}] = (@ + n) % 9])"
+                ),
+                &format!("A(40 * x + 3, {start})[{at}]"),
+            )
+            .compiles(End::Pass, (7, 7, 7));
+        }
+        for (start, test) in [("<<x>>", "n > 5"), ("<<x, 1>>", "n > x")] {
+            stepped(
+                "Shrinks",
+                &format!(
+                    r"RECURSIVE A(_, _)
+A(n, f) == IF n <= 0 THEN f
+           ELSE A(n - 1, IF {test} THEN [f EXCEPT ![n % 3] = (@ + 1) % 4] ELSE <<1, 2>>)"
+                ),
+                &format!("A(40 * x + 3, {start})[1]"),
+            )
+            .compiles(End::Pass, (7, 7, 7));
+        }
     });
 }
 
