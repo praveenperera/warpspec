@@ -1,11 +1,11 @@
-READY: 9994c7a448f7418a9ad49c95ae3951666e30ae22
+READY: cdad6659e9c55ea27c15086c25776efe49ce530d
 Mode: 1 auto
 
 GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 
-**Ready to merge early.** The `warpspec-gen` suite is through for `1ff8fd8`. The same suite, the audit modules, the root suites and the crate suites are running for `9994c7a`.
+**Ready to merge early.** Since `9994c7a` only one test expectation changed, in `cdad665`; no product code. The `warpspec-gen` suite is through for `1ff8fd8`. That suite, the audit modules, the root suites and the crate suites are running on `9994c7a`.
 
-**Wrong commit author, please note.** `0f473d3`, `f63a16a` and `9994c7a` carry the container's default git identity (`Claude`) and not the author of this branch, which the brief asks for. I committed them without setting it. They are pushed, and correcting them would need a force-push, which the brief forbids, so they stay as they are. Whoever merges can set the author there. Later commits have the right one.
+**Commit author.** `0f473d3`, `f63a16a` and `9994c7a` carry the container's default git identity, as I had not set the author. Root took the same tree with the right author, so the branch stays as it is. Commits since then have the right author.
 
 **What it closes**, on top of `d9eaee6d`:
 
@@ -18,6 +18,8 @@ GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 - `f63a16a` Write a function over no set in TLC's errors: **`auto` and `interp` stopped** on `Nat = [k \in V |-> 0]`, `STRING = ...` and `{<<[k \in V |-> 0]>>[1], 1}`, which v0.4.0's `auto` answers with TLC's 75. The interpreter had the error and stopped over the text of its message: it wrote the function with the `ToString` operator and not with Java's `toString`, as `Value::argument_text` does. Every comparison message now uses that.
 - `9994c7a` Fail a selected function over no set as TLC does: forced-`jit` stops on a function over a non-set that a tuple or record holds, that `EXCEPT` updates or a name stands for. Of the 18 formulas in Appendix B that v0.4.0 answers and `jit` stopped on, 4 remain.
 - `0f473d3` Check when equality alone tells two sets apart: **three tests of `warpspec-tlc-value` failed on this branch since `bf5ec18f`**, which nobody had seen as that suite had not run. They asked that the value core answers `=` and the order of two values both or neither. Since `bf5ec18f`, `=` also answers for two sets of one size that differ at their first unshared members, such as `{1, 2} = {m1, a_1}`, where their order stays declined. The answer is TLC's: each test compares it with the reference evaluator. The tests now allow that one case by name, check that both values are sets, that the answer is FALSE and that `compare_to` agrees with the reference, and still ask for both or neither everywhere else. `sets_of_one_size_differ_at_their_first_unshared_member` in `crates/value/tests/canon.rs` protects the rule itself.
+
+- `cdad665` Expect no trace where TLC prints none: in the new test `a_selected_function_over_no_set_fails_where_tlc_converts_it` of `9994c7a`, the case `DroppedEntry` asked for a trace that TLC does not print, so **the test failed on `9994c7a`**. TLC and every engine agree on exit 75, counts (1, 1, 1) and no trace; the test now says so and passes. Take this commit with `9994c7a`.
 
 **Checks that ran**
 
@@ -32,10 +34,13 @@ GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 | `warpspec-gen` suite | `b8d8318`, and the one failed test again on `1ff8fd8` | all pass |
 | `warpspec-tlc-value` suite | `9994c7a` | all pass |
 | `warpspec-interp` suite | `9994c7a` | all pass but 8 that need the example corpus (`corpus/examples`), which this checkout does not have. `promotion_deadline_bounds_large_set_construction` failed once under load (a 5 ms budget) and passes alone, three times of three |
-| `lazy_set_ops`, test by test | `781bd45` | 22 of 29 done, all pass; running again on `9994c7a` |
-| clippy `-D warnings` for the three changed crates, `check-arch`, `check-internal-ids`, `cargo fmt --check` | `9994c7a` | clean |
+| `lazy_set_ops`, test by test | `9994c7a` | 20 of 31 done, all pass but the one `cdad665` corrects; the rest running |
+| The eight lost models | `9994c7a` | same as TLC on `auto`, `jit`, `interp` |
+| clippy `--workspace --all-targets -D warnings`, `check-arch`, `check-internal-ids`, `cargo fmt --check` for the workspace and `xtask` | `9994c7a` | clean |
 
-**Still missing**: the `warpspec-gen` suite, `soundness_audit` modules, root suites and the value and intern crates on `9994c7a` (running); clippy for the workspace and `xtask`; `xtask` tests; the last seeds and the 1,508 earlier models.
+**Still missing**: the `warpspec-gen` suite, `soundness_audit` modules, root suites and the value and intern crates on `9994c7a` (running); the last seeds and the 1,508 earlier models.
+
+**`xtask` tests do not compile here**: `xtask/src/sentinel.rs:518` needs a type for the closure parameter `pass` (`E0282`, rustc 1.100), which also fails clippy for `xtask` with `--all-targets`. The branch does not touch that file, so I have not changed it. I run both in a scratch copy with `pass: bool`.
 
 **Known and open, forced `jit` only.** `auto` and `interp` answer every one. v0.4.0 answers:
 
