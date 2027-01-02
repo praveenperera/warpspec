@@ -30,7 +30,9 @@ use super::value::{Demand, all_static, comparable};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
 use crate::pipeline::admission::Decline;
-use crate::pipeline::analysis::{BagCall, BitCall, FoldMethod, SetClass, unplanned_builtin};
+use crate::pipeline::analysis::{
+    BagCall, BitCall, FoldMethod, SetClass, SetForm, unplanned_builtin,
+};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Effect, FoldSource, IterPlan,
     SetSource, Sort, Stmt,
@@ -99,6 +101,14 @@ impl<'a> Spec<'a> {
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
         }
+        if let (B::IsFiniteSet, [set]) = (b, args)
+            && matches!(
+                self.inspected(set, env, st),
+                SetForm::Nat | SetForm::Int | SetForm::Strings
+            )
+        {
+            return Ok(self.bool(false));
+        }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
         // order of its own, walks the left set's members one at a time in TLC's order through
         // the single SetForm owner
@@ -122,6 +132,31 @@ impl<'a> Spec<'a> {
             });
         }
         self.builtin_of(b, args, vals, env, st, id)
+    }
+
+    /// `IsFiniteSet(v)` of a value that is not one of TLC's infinite sets. TLC takes a tuple, a
+    /// record and a function it listed for finite, and fails on a function it keeps lazily
+    fn is_finite(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match sorts::of(v) {
+            Sort::Set(_) => Ok(self.bool(true)),
+            Sort::Dynamic if self.has_arena() => {
+                self.on_arena_or_trap(ArenaOp::SetSize, [v.clone()], id)?;
+                Ok(self.bool(true))
+            }
+            Sort::Int | Sort::Bool | Sort::Str | Sort::Model | Sort::Symbol => {
+                let label = "Attempted to check if a value that is no set is a finite set";
+                self.fail(FaultCause::EvalError, label.into(), id)
+            }
+            Sort::Bottom => self.no_value("IsFiniteSet", id),
+            Sort::Dynamic
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. } => {
+                unsupported("IsFiniteSet of a function, which TLC tells by the form it holds")
+            }
+        }
     }
 
     /// `Permutations(set)`, which has a plan only for the empty set
@@ -249,13 +284,7 @@ impl<'a> Spec<'a> {
                 v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
                 CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
             },
-            B::IsFiniteSet => match arg(0) {
-                CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
-                CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
-                CoreVal::Static(_) | CoreVal::Dynamic(..) => {
-                    unsupported("IsFiniteSet of a value that is no listed set")
-                }
-            },
+            B::IsFiniteSet => self.is_finite(&arg(0), id),
             B::Len => match arg(0) {
                 v @ CoreVal::Static(_) => self.length(&v, id),
                 v @ CoreVal::Dynamic(..) => self.sequence_len(&v, Reads::TupleOrString, "Len", id),

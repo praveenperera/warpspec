@@ -963,3 +963,47 @@ Next == Wrap(Put(2, {last'}))"#,
         want: Want::Passes((2, 2, 2)),
     },
 }
+
+crate::support::case_tests! {
+    /// IsFiniteSet of TLC's infinite sets, of a set held whole and of a value that is no set
+    is_finite_set_of_any_kind, agrees;
+    of_nat => Case {
+        body: "VARIABLE x
+Init == x = 0
+Next == x' = IF IsFiniteSet(Nat) THEN 1 ELSE 2",
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    of_named_infinite_sets => Case {
+        body: r#"VARIABLE x
+S == Int
+Init == x = 0
+Next == x' = IF IsFiniteSet(S) \/ IsFiniteSet(STRING) THEN 1 ELSE 2"#,
+        cfg: "",
+        want: Want::Passes((2, 3, 2)),
+    },
+    of_an_integer => Case {
+        body: r#"VARIABLES x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == x = 0 \/ IsFiniteSet(x)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    of_sets_of_two_kinds => Case {
+        body: r#"VARIABLES v, x
+Init == v = <<{1}>> /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ (v' = <<{1}>> \/ v' = <<{"a"}>>)
+Inv == \A i \in DOMAIN v : IsFiniteSet(v[i]) /\ IsFiniteSet(SUBSET v[i])"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    of_a_boolean => Case {
+        body: r#"VARIABLES x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == x = 0 \/ IsFiniteSet(x = 1)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}
