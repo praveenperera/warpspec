@@ -11,6 +11,7 @@ WORKING
 - Free disk: 59G
 
 ## State
-- Merge base with `7e32ce302`: `d11f895806c2086cd8a2c177ff0c2b7ebe3bcc01`; `7e32ce302` merged into the branch
-- `cloud/data` has no `union-lazy-operands.tsv`, so no v0.4.0 tests are listed for this branch
-- The unfinished checkpoint is being reviewed and compared with TLC
+- All eight lost models answer as TLC does on `auto`, `jit` and `interp`, and are in `tests/soundness_audit/lazy_set_ops.rs`
+- 4,200 fresh `gen.py` models (seeds 31 to 44): `auto` and `interp` match TLC on all, `jit` stops on 3 that v0.4.0 and the base stop on too, none wrong (an earlier commit, to be run again on the final one)
+- A second generator with tuples, products and records found wrong answers the first one never could; those found so far are fixed
+- Final comparison and checks are still to run
