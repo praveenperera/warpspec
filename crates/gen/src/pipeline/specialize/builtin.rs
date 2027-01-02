@@ -115,6 +115,8 @@ impl<'a> Spec<'a> {
         for a in args {
             vals.push(if b == B::BigUnion {
                 self.union_operand(a, env, st)?
+            } else if b == B::Cardinality {
+                self.value_by(a, env, st, Demand::Listed)?
             } else {
                 self.value(a, env, st)?
             });

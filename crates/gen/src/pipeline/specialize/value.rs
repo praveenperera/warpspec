@@ -53,6 +53,9 @@ pub(super) enum Demand {
     Value,
     /// A set whose canonical members must preserve the assignment stream
     Assignment,
+    /// The value as it is, where TLC lists or compares it next: an operand of a lazy set that
+    /// is no set fails here, and not when TLC first asks for its members
+    Listed,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
     /// IsInjective distinguishes a record set from its enumerated value.
@@ -68,9 +71,9 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Truth(_), Self::Value) => true,
+            (Self::Value | Self::Listed | Self::Truth(_), Self::Value | Self::Listed) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Truth(_), Self::Truth(_)) => {
+            (Self::Value | Self::Listed | Self::Truth(_), Self::Truth(_)) => {
                 self == needed || sorts::of(val) == Sort::Bool
             }
         }
@@ -197,16 +200,16 @@ impl<'a> Spec<'a> {
             ExprKind::NotIn(x, s) => self.member_of(x, s, env, st).map(|v| self.not(v)),
             ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, env, st, e),
             ExprKind::Choose(b, body) => self.choose(b, body, env, st, e),
-            ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e),
+            ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, (e, d)),
             ExprKind::Tuple(xs) => self
                 .each_value(xs, env, st)
                 .and_then(|vs| self.make_seq(vs, id)),
             ExprKind::Record(fs) => self.record(fs, env, st, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
             ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
-            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
-            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
-            ExprKind::Product(xs) => self.product_set(xs, id, env, st),
+            ExprKind::FuncSet(s, t) => self.func_set([s, t], id, env, st, (d, false)),
+            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st, d),
+            ExprKind::Product(xs) => self.product_set(xs, id, env, st, d),
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st),
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st),
             ExprKind::AngleAct(a, v) => self.angle(a, v, env, st),
@@ -316,7 +319,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Assignment => Ok(v),
+            Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }

@@ -11,6 +11,7 @@ use super::super::sets::TupleWidth;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
+use super::Demand;
 use super::build::{all_static, module_set};
 use crate::pipeline::analysis::{FuncKind, GraphKeys};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
@@ -201,7 +202,12 @@ impl<'a> Spec<'a> {
         let (x, y) = if let Some(c) = self.unbuilt(a, env, st) {
             self.forced_operands(&c, b, env, st, id)?
         } else {
-            let x = self.value(a, env, st)?;
+            // the right side is evaluated before the left is listed
+            let first = match written_out(b) {
+                true => Demand::Listed,
+                false => Demand::Value,
+            };
+            let x = self.value_by(a, env, st, first)?;
             if sorts::of(&x) == Sort::Model
                 && model_member(&x, self.types.typed()) == Some(false)
                 && let Some(c) = self.unbuilt(b, env, st)
@@ -209,7 +215,7 @@ impl<'a> Spec<'a> {
                 self.bind_sets(c.binds, &c.env, st, id)?;
                 return Ok(self.bool(false));
             }
-            (x, self.value(b, env, st)?)
+            (x, self.value_by(b, env, st, Demand::Listed)?)
         };
         self.equal_values([a, b], [x, y], env, st, id)
     }
@@ -634,6 +640,15 @@ impl<'a> Spec<'a> {
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone
     pub(super) fn keyed_alike(&self, k: &CoreVal, dom: &Sort) -> bool {
         comparable(&sorts::of(k), dom, self.types)
+    }
+}
+
+/// Whether `e` is a literal to its last part, whose evaluation raises nothing
+fn written_out(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Lit(_) => true,
+        ExprKind::SetEnum(xs) | ExprKind::Tuple(xs) => xs.iter().all(written_out),
+        _ => false,
     }
 }
 

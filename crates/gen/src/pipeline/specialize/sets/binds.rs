@@ -5,7 +5,8 @@ use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
+use super::super::value::Demand;
+use super::super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -52,6 +53,35 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
+        self.sets_of(binds, env, st, self.raising, id)
+    }
+
+    /// [`Self::bind_sets`] of a function constructor. TLC keeps a function over what is no set
+    /// unbuilt, and asks for the members only once something reads it. Where `listed` does not
+    /// say that is next, such a domain stops the run instead
+    pub(in crate::pipeline::specialize) fn constructor_sets(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        listed: bool,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        let raising = match listed {
+            true => self.raising,
+            false => self.raising.entry(),
+        };
+        self.sets_of(binds, env, st, raising, id)
+    }
+
+    fn sets_of(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        raising: Raising,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
         for b in binds {
@@ -60,9 +90,9 @@ impl<'a> Spec<'a> {
                 Some(_) | None => {
                     let v = match self.kept_domains.get(&b.set.id()) {
                         Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
+                        None => self.value_by(&b.set, env, st, Demand::Listed)?,
                     };
-                    self.enumerable(v, id)?
+                    self.raising(raising, |s| s.enumerable(v, id))?
                 }
             };
             sets.push(s);
@@ -108,7 +138,7 @@ impl<'a> Spec<'a> {
                     self.walked_interval(lo, hi, at)?
                 }
                 _ => {
-                    let v = self.value(&b.set, env, st)?;
+                    let v = self.value_by(&b.set, env, st, Demand::Listed)?;
                     Domain::Set(self.enumerable(v, id)?)
                 }
             };

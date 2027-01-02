@@ -227,7 +227,7 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (e, demand): (&'a Expr, Demand),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
@@ -280,7 +280,7 @@ impl<'a> Spec<'a> {
                 });
             }
         }
-        let sets = self.bind_sets(binds, env, st, id)?;
+        let sets = self.constructor_sets(binds, env, st, demand == Demand::Listed, id)?;
         // The canonical empty graph is a sequence. A multi-argument lambda
         // never is, even after conversion, and EXCEPT still checks its arity.
         if binds.len() > 1
@@ -547,19 +547,28 @@ impl<'a> Spec<'a> {
         self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id)
     }
 
+    /// An operand `v` of a set TLC keeps lazily, which is asked for members only once the set
+    /// is. Where nothing says that is next, a value that is no set stops the run instead
+    fn operand_set(&mut self, v: CoreVal, demand: Demand, id: Option<ExprId>) -> R<CoreVal> {
+        let raising = match demand {
+            Demand::Listed | Demand::Assignment => self.raising,
+            Demand::Value | Demand::Truth(_) | Demand::Injectivity(_) => self.raising.entry(),
+        };
+        self.raising(raising, |s| s.enumerable(v, id))
+    }
+
     /// A set of functions `[d -> r]`, evaluating domain and range once in order
     pub(super) fn func_set(
         &mut self,
-        d: &'a Expr,
-        r: &'a Expr,
+        [d, r]: [&'a Expr; 2],
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
-        normalize: bool,
+        (demand, normalize): (Demand, bool),
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
         let rng = self.value(r, env, st)?;
-        let dom = self.enumerable(dom, id)?;
+        let dom = self.operand_set(dom, demand, id)?;
         // TLC's `SetOfFcnsValue` yields `{<<>>}` for an empty domain without enumerating `rng`
         if let CoreVal::Static(dc) = &dom
             && matches!(dc.node(), Node::Set(xs) if xs.is_empty())
@@ -569,7 +578,7 @@ impl<'a> Spec<'a> {
                 .op(self.tree.set(vec![empty_fn]), id)
                 .map(CoreVal::Static);
         }
-        let rng = self.enumerable(rng, id)?;
+        let rng = self.operand_set(rng, demand, id)?;
         if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
             let keys = self.set_members(dc, id)?.to_vec();
             if normalize
@@ -636,6 +645,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
+        demand: Demand,
     ) -> R<CoreVal> {
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
@@ -651,7 +661,7 @@ impl<'a> Spec<'a> {
         for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
             keys.push(self.string(*n)?);
-            let v = self.enumerable(value.clone(), id)?;
+            let v = self.operand_set(value.clone(), demand, id)?;
             // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
@@ -678,6 +688,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
+        demand: Demand,
     ) -> R<CoreVal> {
         let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());
@@ -690,7 +701,7 @@ impl<'a> Spec<'a> {
         }
         let mut vals = Vec::with_capacity(raw.len());
         for (v, x) in raw.into_iter().zip(xs) {
-            let v = self.enumerable(v, id)?;
+            let v = self.operand_set(v, demand, id)?;
             // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())

@@ -41,7 +41,21 @@ fn agrees(case: Case) {
             assert_case(backend, code, &v);
         }
         for (at, (code, v)) in check_modes(tla, cfg, &[], "jit") {
-            assert_case(&format!("jit {at}"), code, &v);
+            // a table of fingerprints alone refuses a VIEW
+            if at.ends_with("exact") || !cfg.contains("VIEW") {
+                assert_case(&format!("jit {at}"), code, &v);
+            }
+        }
+    });
+}
+
+/// Requires it of the interpreter and the default backend
+fn agrees_by_default(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        for backend in ["interp", AUTO_COLD] {
+            let (spec, conf) = write_spec(dir, "M", tla, cfg);
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_case(backend, code, &v);
         }
     });
 }
@@ -80,10 +94,11 @@ fn agrees_on(case: Case, run: impl FnOnce(&Path, &str, &str, Assert<'_>)) {
             want
         }
     };
-    let tla = format!(
-        "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\n{}\n====\n",
-        case.body
-    );
+    let extends = match case.body.starts_with("EXTENDS") {
+        true => "",
+        false => "EXTENDS Integers, Sequences, FiniteSets, TLC\n",
+    };
+    let tla = format!("---- MODULE M ----\n{extends}{}\n====\n", case.body);
     let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{}\n", case.cfg);
     let dir = tempfile::tempdir().expect("temp dir");
     run(dir.path(), &tla, &cfg, &mut |at, code, v| {
@@ -255,5 +270,75 @@ Init == x = 0
 Next == \E i \in (IF x = 1 THEN x ELSE {1}), j \in (IF x = 1 THEN <<1>>[2] ELSE {1}) : x' = i"#,
         cfg: "",
         want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC keeps a function, record set, function set or product over a non-set unbuilt, and fails only
+    /// where something lists it, after it counted the successor. `DOMAIN` of such a function lists nothing.
+    /// Where TLC then ends with a `RuntimeException` (exit 1), the answer is the evaluation error it holds
+    a_value_tlc_leaves_lazy, agrees_by_default;
+    function => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [p \in g |-> 1]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    in_a_tuple => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE <<[p \in g |-> 1]>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    domain => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE DOMAIN [p \in g |-> 1]"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    two_bounds => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [p \in g, q \in {1} |-> 1]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    product => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE g \X g"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    records => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [a : g]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    functions => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [g -> g]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 3, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    applied => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE [p \in g |-> 1][1]"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
+    },
+    mapped => Case {
+        body: r#"VARIABLES g, x
+Init == g = {1} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = IF x = 0 THEN 5 ELSE {p + 1 : p \in g}"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{1}","x":"0"}"#, r#"{"g":"5","x":"1"}"#]),
     },
 }

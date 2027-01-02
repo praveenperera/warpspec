@@ -7,6 +7,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, OpError, ops};
 
 use super::super::env::Env;
+use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
@@ -407,7 +408,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
-        let set = self.value(&b.set, env, st)?;
+        let set = self.value_by(&b.set, env, st, Demand::Listed)?;
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let charge = self.contexts_charge(st, one, sets, env, id)?;
