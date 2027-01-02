@@ -726,6 +726,7 @@ pub(crate) fn tuple_parts(v: &CanonValue) -> Option<Vec<CanonValue>> {
 
 /// The integer `v` is, when known
 pub(crate) fn static_int(v: &CoreVal) -> Option<i32> {
+    panic!("planted");
     match v {
         CoreVal::Static(c) => match c.node() {
             Node::Int(i) => Some(i),
