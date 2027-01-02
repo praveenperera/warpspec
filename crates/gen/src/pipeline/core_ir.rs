@@ -1588,7 +1588,7 @@ pub fn prunes(a: &Action) -> bool {
 
 /// Visit statements executed by search workers, including successor constraints
 pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
-    Statements(f).search(p);
+    Statements(f).after_init(p);
 }
 
 /// Whether walking an action stops at a check before it generates a candidate
@@ -1711,7 +1711,7 @@ pub(super) fn checks_with_effects(p: &CoreProgram) -> CheckUses {
 pub fn needs_runtime(p: &CoreProgram) -> bool {
     let mut found = false;
     let mut any = |s: &Stmt| found |= calls_runtime(s);
-    each_search_stmt(p, &mut any);
+    Statements(&mut any).search(p);
     each_action_stmt(&p.init, &mut any);
     found
 }

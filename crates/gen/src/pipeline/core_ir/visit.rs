@@ -274,6 +274,12 @@ pub(crate) trait Visit<'a> {
             self.action(&initial.walk);
             self.judge(&initial.judge);
         }
+        self.after_init(p);
+    }
+
+    /// What a run evaluates once it has the initial states: Next, the checks, the VIEW and
+    /// the temporal atoms
+    fn after_init(&mut self, p: &'a CoreProgram) {
         for slot in &p.next {
             self.action(&slot.body);
         }
