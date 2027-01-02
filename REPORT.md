@@ -2,35 +2,27 @@ WORKING
 
 # ENABLED inside a parameterized instance
 
-Head so far: `e23ed17f` on `cloud/enabled-in-instances`, on top of the draft `627d7a0d`. The final test runs are in progress; the full comparison follows.
+Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a0d`, parent `7e32ce3`). The full test run on that commit is in progress; results are added at the end.
 
 ## What changed
 
-- `P(k) == INSTANCE D WITH c <- k, d <- k`: an `ENABLED`, `WF` or `SF` stated in `D` now primes `D`'s own variables through the same owner as a plain instance (`crates/sema/src/resolve/fresh.rs`, `crates/interp/src/load/apart.rs`).
-- Operator parameters and `LET` operators with parameters used under an instance's `ENABLED` are read where they are used, as TLC reads them. The draft refused both; v0.4.0 and TLC answer the plain forms, so neither refusal is left.
-- An `ENABLED` inside another one that primes apart is answered (the parent refused it).
-- A `CONSTRAINT` whose `ENABLED` hides a `LET` action is answered. The parent refused it, v0.4.0 and TLC answer it.
-- An `ENABLED` between two actions composed under another `ENABLED` is answered. The parent stopped with "ENABLED outside a state" where v0.4.0 and TLC answer.
-- The JIT binds an operator argument passed through `UNCHANGED`.
-- The draft's captured lazy arguments are bounded (64 per scope). Without the bound, a recursion over two lazy arguments made forced `jit` compile for more than 60 s where the parent declined at once.
-- Found by the random models: a `LET` definition without parameters read inside an instance's `ENABLED` is primed apart where TLC enumerates the `LET` (a guard of `Next`), and not where it evaluates it (an invariant). v0.4.0 and the parent gave silent wrong counts there. Fixed in both engines; 922 directed models match TLC on `auto` and `interp`.
-- Two parent regressions fixed: a `SPECIFICATION` split through nested instances (exit 151 or a false pass), and fairness with an operator argument taken from an implicit instance (exit 255).
-- A third: a violated `Prop == I!T` was reported as `T`; TLC and v0.4.0 say `I!T`.
+- **The task.** `P(k) == INSTANCE D WITH c <- k, d <- k`: an `ENABLED`, `WF` or `SF` stated in `D` primes `D`'s own variables, through the same owner as a plain instance (`crates/sema/src/resolve/fresh.rs`, `crates/interp/src/load/apart.rs`).
+- **The draft's two refusals are gone.** Operator parameters, and `LET` operators with parameters, used under an instance's `ENABLED` are read where they are used, as TLC reads them.
+- **`LET` definitions without parameters.** TLC enumerates a `LET` of `Next` without binding its definitions, so `LET S == c' = 1 /\ d' = 2 IN ENABLED S` is read apart there, and not where the `LET` is evaluated (an invariant). v0.4.0 and the parent silently gave wrong counts. Found by the random models. Fixed in both engines (`LetGroup::bound`).
+- **Regressions of the parent that v0.4.0 did not have, fixed on the way:**
+  - a `CONSTRAINT` whose `ENABLED` hides a `LET` action was refused;
+  - an `ENABLED` between two composed actions under another `ENABLED` stopped;
+  - a `SPECIFICATION` split through nested instances gave exit 151, or passed a trivially false specification;
+  - a violated `Prop == I!T` was reported as `T`, not `I!T`;
+  - forced `jit` stopped on every split action, property or fairness that captures an operator argument, with or without an instance.
+- **Wrong in v0.4.0 too, fixed:** fairness with an operator argument taken from an implicit instance (exit 255), and a violated `Always(P)` with `Always(F(_)) == [](F(x))`, reported as `F`, not `Always`.
+- An `ENABLED` inside another one that primes apart is answered.
+- The draft's captured lazy arguments are bounded (64 per scope). Without the bound, a recursion over two lazy arguments compiled for more than 60 s under forced `jit`.
 
-## Results so far
+## Decisions
 
-- Six cases: TLC's answer on `auto`, `interp` and `jit`. v0.4.0 stops on all six.
-- Random models, seed 3: 260 generated, 235 accepted by SANY. `auto` and `interp`: 0 wrong, 4 stops, all from the constraint check fixed since. `jit`: 0 wrong, 53 stops.
-- The 22 models of the lost v0.4.0 test match TLC on `auto`, `interp` and `jit`.
-- Two TLC soundness bugs found and recorded in `docs/tlc-compatibility.md`.
-
-## Setup
-
-- Stable Rust 1.100.1, Java 21, TLC built from tlaplus `faafd1753`, CommunityModules and v0.4.0 checksums match.
-- `cargo check --locked -p warpspec --tests` on the parent: 35.6 s.
-- `origin/cloud/data` has no `enabled-in-instances.tsv`, so there are no extra listed tests.
-- Free disk at the start: 60 GB.
-
-## Still to do
-
-Lost v0.4.0 test restored in the tree, a final random campaign on the final binary, the full check list, review of the whole diff.
+- TLC binds witness variables by name and follows a substitution out of `ENABLED (A \cdot B)`. Both give wrong answers. They are recorded as TLC soundness bugs in `docs/tlc-compatibility.md`; WarpSpec keeps the sound answer, as v0.4.0 did, and a test rejects TLC's.
+- An `ENABLED` read in a state where an instance variable is already assigned (between composed actions, or under a prime) is refused with a typed reason, as in v0.4.0. It has a test, supported neighbors and documentation.
+- `crates/gen/tests/pipeline_actions.rs` asserted that a captured operator is declined. It now asserts that it compiles, and the decline is asserted for a scope past the capture limit.
+- `xtask/src/sentinel.rs` needed a closure type to compile its tests on this toolchain.
+- `corpus/examples` was fetched at the commit the brief names, into the ignored folder.
