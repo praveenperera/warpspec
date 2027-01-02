@@ -63,6 +63,43 @@ Check that `checkout.commit_sha` matches the candidate, `checkout.dirty` and `pr
 
 The verifier checks each shard against the platform’s list in `results/release-inventory.json`. After adding, renaming or removing a test, [refresh the list](../xtask/README.md#release-records) before collecting results.
 
+### Run the Metal tests on a Mac
+
+No workflow runs a Metal test. The GPU of a hosted Mac is not one the Metal backend accepts, so `macos (metal-build)` in CI only builds the tests. Run them on a Mac with Apple silicon and macOS 15 or later, from a clean checkout of the candidate. Send them through the GPU queue where the Mac has one. Nothing else should use the GPU.
+
+```bash
+set -eo pipefail
+unset WARPSPEC_NO_GPU WARPSPEC_ARCH WARPSPEC_CACHE_MAX
+mkdir -p "$inputs"
+{
+  git rev-parse HEAD
+  git status --porcelain
+  sw_vers
+  system_profiler SPDisplaysDataType
+  cargo test --locked --no-fail-fast -p warpspec-metal --tests -- --include-ignored --test-threads=1
+  cargo test --locked --no-fail-fast -p warpspec --test metal_matrix --test metal_package --test backend_contract -- --include-ignored --test-threads=1
+  cargo test --locked --no-fail-fast -p warpspec --test check -- --test-threads=2 metal view_shared_by_a_violating_state frontier_states_with_a_shared_view one_worker_under_a_view_checks view_specs_match_tlc a_model_past_64_words gpu_refuses_by_name
+  cargo test --locked --no-fail-fast -p warpspec --test alias -- metal
+  cargo test --locked --no-fail-fast -p warpspec --test device_walks -- --include-ignored --test-threads=1
+  cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- c2c_gpu
+} 2>&1 | tee "$inputs/metal.log"
+```
+
+The run counts as evidence only if all of these are true:
+
+- The first line of the log is the candidate commit, and `git status` printed nothing after it.
+- The log names an Apple GPU as the chipset model.
+- The block ended with exit code 0.
+- 17 test binaries passed, and none of them ignored a test or ran none:
+
+```bash
+test "$(head -n 1 "$inputs/metal.log")" = "$(git rev-parse HEAD)"
+test "$(grep -c '^test result: ok' "$inputs/metal.log")" -eq 17
+test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$inputs/metal.log")" -eq 0
+```
+
+Tests that a filter leaves out show as `filtered out`. Those need no GPU, and CI runs them on Linux. A missing or refused GPU fails a test rather than skipping it.
+
 ### Compare with earlier releases
 
 Capture the corpus comparison on the clean release commit before tagging. The collector writes `corpus.json` only if every run passes.

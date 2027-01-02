@@ -105,7 +105,7 @@ does not exist.
 | --- | --- | --- | --- | --- |
 | Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `tlc` 1 of 1, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
 | The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
-| macOS suites | `cli` 1–2 of 2, `generator`, `metal` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal` for the Metal crate | Linux runs the same tests, except for Metal | `ci.yml` `macos`: `full-ci` label or push to `master` |
+| macOS suites | `cli` 1–2 of 2, `generator`, `metal-build` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal-build` for the Metal crate | Linux runs the same tests, and no job runs the Metal ones (see the holes below) | `ci.yml` `macos`: `full-ci` label or push to `master` |
 | Windows suites | `cli` 1–2 of 2, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
 | Standalone host and installed action | `action`, `host` | The change reaches the host crate, or what the action installs and checks | The change cannot fail them | `ci.yml` `action`, `ci.yml` `host`: `full-ci` label or push to `master` |
 | `rustc` comparison | `macos-rustc`, `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1, `windows-rustc` | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `platform-rustc`, `soundness-audit.yml` `shards`: by hand |
@@ -122,7 +122,7 @@ These checks run in no workflow. They are known holes, not intentional skips:
 | --- | --- | --- |
 | CUDA suite | No free runner has an NVIDIA GPU | `cargo test --locked --test cuda_matrix -- --ignored --test-threads=1` |
 | Metal suite | It needs a GPU the Metal backend accepts | `cargo test --locked --test metal_matrix -- --ignored --test-threads=1` |
-| Tests in `macos (metal)` | The free runner's GPU is not accepted, so the job passes without running them | `cargo test --locked -p warpspec-metal` |
+| Metal tests of the other suites | The free runner's GPU is not accepted, so `macos (metal-build)` only builds them. [Releasing](releasing.md#run-the-metal-tests-on-a-mac) has all the commands | `cargo test --locked -p warpspec-metal` |
 | Trace validation against TLC | It needs Java and `tla2tools.jar`, and no workflow with both runs it | `cargo test --locked --manifest-path xtask/Cargo.toml --test trace_validate` |
 | TLC receipts of the models in `formal/` | No workflow runs the script | `formal/check-models.sh` |
 
