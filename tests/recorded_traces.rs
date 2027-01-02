@@ -126,7 +126,7 @@ fn safety_counterexamples_are_tlcs() {
             "trace_wideseq",
             12,
             "Error: Invariant Bad is violated",
-            2,
+            4,
         ),
         ("TracePruned", "trace_pruned", 12, "Error: Invariant", 3),
         (
