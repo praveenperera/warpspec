@@ -173,10 +173,16 @@ impl<K: FpKey> FpTable<K> {
         }
     }
 
+    /// The slot a probe for `fp` starts at
+    #[inline(always)]
+    pub(crate) fn first_slot(&self, fp: K) -> usize {
+        self.slot_of(fp.lo(), self.cap()) as usize
+    }
+
     /// The word a probe for `fp` starts at
     #[inline(always)]
     pub(crate) fn first_word(&self, fp: K) -> Option<&AtomicU64> {
-        self.words.get(self.slot_of(fp.lo(), self.cap()) as usize * K::WORDS)
+        self.words.get(self.first_slot(fp) * K::WORDS)
     }
 
     /// The slot that holds `fp`; no insert may run concurrently

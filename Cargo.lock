@@ -1606,6 +1606,7 @@ name = "warpspec-interp"
 version = "0.5.0"
 dependencies = [
  "hashbrown 0.16.1",
+ "itoa",
  "serde_json",
  "tempfile",
  "warpspec-abi",

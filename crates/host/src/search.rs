@@ -28,7 +28,7 @@ use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
-use warpspec_abi::wire::graph::GraphWriter;
+use warpspec_abi::wire::graph::{GraphDetail, GraphWriter};
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
@@ -136,7 +136,7 @@ impl<P: Spec> Discoveries<P> {
             encoding: None,
             dispatch: None,
             tally: Tally::default(),
-            graph: storage.graph.then(|| GraphWriter::new(P::words())),
+            graph: storage.graph.map(|detail| GraphWriter::new(detail, P::words())),
         })
     }
 
@@ -187,7 +187,7 @@ pub(crate) fn run_sized<P: Spec>(
     let route = Route::of::<P>(request, storage);
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
-        if direct_liveness || storage.graph || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if direct_liveness || storage.graph == Some(GraphDetail::Edges) || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),

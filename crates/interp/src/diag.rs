@@ -3,15 +3,17 @@
 //! and collecting all failure kinds (`--continue`).
 //!
 //! One [`Graph`] writes both for every engine: the interpreter's search feeds it each step as
-//! it meets it, and a compiled search's log of its steps is read into it once the search ends, so the labels, the order and the counts come from the same place
+//! it meets it, and a compiled search's log of its steps is read into it once the search ends,
+//! so the labels, the order and the counts come from the same place
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use warpspec_abi::wire::graph::{Entry, GraphLog, GraphTotals, InvalidGraph, RowEnd, Unread};
+use warpspec_abi::wire::graph::{
+    Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, RowEnd, Unread,
+};
 
 use crate::action::Act;
 use crate::action::split::Planned;
@@ -23,7 +25,7 @@ use crate::eval::Machine;
 use crate::finalize::Transcript;
 use crate::host::OutputPermit;
 use crate::load::Program;
-use crate::render::{show_state, state_text};
+use crate::render::{push_state, show_state};
 use crate::value::{Budget, Value};
 use warpspec_tlc_value::tlc_ext::ValueFp64;
 
@@ -34,6 +36,16 @@ pub enum DumpFormat {
     Dot { labels: bool, colorize: bool },
     /// TLC's plain list of states (`State n:\n...`).
     States,
+}
+
+impl DumpFormat {
+    /// What the dump needs to know of a compiled search
+    pub fn detail(self) -> GraphDetail {
+        match self {
+            Self::States => GraphDetail::States,
+            Self::Dot { .. } => GraphDetail::Edges,
+        }
+    }
 }
 
 impl DumpFormat {
@@ -462,6 +474,11 @@ impl Graph {
     }
 }
 
+/// What a dump needs of a log, which a search that knows of the dump has recorded
+fn logged<T>(part: Option<T>) -> R<T> {
+    part.ok_or_else(|| Fault::Internal("the log of a state graph lacks what its dump shows".into()))
+}
+
 /// The dump of a compiled search's log
 struct LoggedSteps<'a, 'p> {
     w: &'a mut DumpWriter,
@@ -501,7 +518,7 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
         let (prog, budget) = (m.prog, m.budget());
         let graph = w.format != DumpFormat::States;
         if let Entry::Root(words) = entry {
-            let node = w.init(prog, budget, &decode(words)?)?;
+            let node = w.init(prog, budget, &decode(logged(words)?)?)?;
             self.nodes.extend(node);
             self.found += 1;
             self.level_end = self.found;
@@ -514,7 +531,7 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
         match entry {
             Entry::Root(_) => {}
             Entry::New { action, state } => {
-                let state = decode(state)?;
+                let state = decode(logged(state)?)?;
                 self.found += 1;
                 if graph {
                     let to = w.id(prog, &state, budget)?;
@@ -526,7 +543,7 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
                 }
             }
             Entry::Seen { action, discovery } if graph => {
-                self.edge(action, self.nodes[discovery])?
+                self.edge(action, self.nodes[logged(discovery)?])?
             }
             Entry::Seen { .. } => {}
             Entry::Pruned { .. } => self.pruned = true,
@@ -562,14 +579,24 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Escapes `text` for a Graphviz DOT string, matching TLC's escaping.
 fn escape_dot(text: &str, out: &mut String) {
-    for c in text.trim().chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
+    let text = text.trim();
+    let mut plain = 0;
+    for (i, c) in text.bytes().enumerate() {
+        let escaped = match c {
+            b'\\' => "\\\\",
+            b'"' => "\\\"",
+            b'\n' => "\\n",
+            _ => continue,
+        };
+        out.push_str(&text[plain..i]);
+        out.push_str(escaped);
+        plain = i + 1;
     }
+    out.push_str(&text[plain..]);
+}
+
+fn push_int(out: &mut String, n: impl itoa::Integer) {
+    out.push_str(itoa::Buffer::new().format(n));
 }
 
 /// Java `HashMap` bucket index matching TLC's `DotStateWriter` color assignment.
@@ -600,6 +627,10 @@ struct DumpWriter {
     rank: Vec<Node>,
     /// The open group is Init's, which holds every initial state already
     init_level: bool,
+    /// The text of the state written last, and what the file says of it or of an edge, whose
+    /// memory the next one takes
+    shown: String,
+    line: String,
 }
 
 impl DumpWriter {
@@ -619,6 +650,8 @@ impl DumpWriter {
             nodes: 0,
             edges: 0,
             colors: HashMap::new(),
+            shown: String::new(),
+            line: String::new(),
             rank: Vec::new(),
             init_level: false,
         };
@@ -630,6 +663,16 @@ impl DumpWriter {
         self.out
             .write_all(text.as_bytes())
             .map_err(|e| self.failed(e))
+    }
+
+    /// Writes what `fill` puts on an empty line
+    fn lined(&mut self, fill: impl FnOnce(&mut String)) -> R<()> {
+        let mut line = std::mem::take(&mut self.line);
+        line.clear();
+        fill(&mut line);
+        let written = self.text(&line);
+        self.line = line;
+        written
     }
 
     fn failed(&self, e: std::io::Error) -> Fault {
@@ -662,17 +705,46 @@ impl DumpWriter {
     /// The next state of a plain dump
     fn state(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<()> {
         self.nodes += 1;
-        write!(self.out, "State {}:\n", self.nodes).map_err(|e| self.failed(e))?;
-        let shown = state_text(prog, budget, state)?;
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.clear();
+        shown.push_str("State ");
+        push_int(&mut shown, self.nodes);
+        shown.push_str(":\n");
+        push_state(&mut shown, prog, budget, state)?;
+        shown.push_str("\n\n");
         self.text(&shown)?;
-        self.text("\n\n")
+        self.shown = shown;
+        Ok(())
     }
 
-    fn label(prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<String> {
-        let shown = state_text(prog, budget, state)?;
-        let mut label = String::new();
-        escape_dot(&shown, &mut label);
-        Ok(label)
+    /// Writes the node `id` of `state`, whose label goes before each of `after`
+    fn labelled<const N: usize>(
+        &mut self,
+        prog: &Program,
+        budget: Budget<'_>,
+        id: Node,
+        state: &[Value],
+        after: [&str; N],
+    ) -> R<()> {
+        self.nodes += 1;
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.clear();
+        push_state(&mut shown, prog, budget, state)?;
+        self.lined(|line| {
+            push_int(line, id);
+            line.push_str(" [label=\"");
+            let start = line.len();
+            escape_dot(&shown, line);
+            let label = start..line.len();
+            for (i, after) in after.into_iter().enumerate() {
+                if i > 0 {
+                    line.extend_from_within(label.clone());
+                }
+                line.push_str(after);
+            }
+        })?;
+        self.shown = shown;
+        Ok(())
     }
 
     /// Writes an initial state, whose node it gives in a graph
@@ -680,21 +752,15 @@ impl DumpWriter {
         if self.format == DumpFormat::States {
             return self.state(prog, budget, state).map(|()| None);
         }
-        let (id, label) = (
-            self.id(prog, state, budget)?,
-            Self::label(prog, budget, state)?,
-        );
-        self.nodes += 1;
+        let id = self.id(prog, state, budget)?;
         self.rank.push(id);
         self.init_level = true;
-        self.text(&format!("{id} [label=\"{label}\",style = filled]\n"))?;
+        self.labelled(prog, budget, id, state, ["\",style = filled]\n"])?;
         Ok(Some(id))
     }
 
     fn node(&mut self, prog: &Program, budget: Budget<'_>, id: Node, state: &[Value]) -> R<()> {
-        self.nodes += 1;
-        let label = Self::label(prog, budget, state)?;
-        self.text(&format!("{id} [label=\"{label}\",tooltip=\"{label}\"];\n"))
+        self.labelled(prog, budget, id, state, ["\",tooltip=\"", "\"];\n"])
     }
 
     /// Puts `from` in its level's group, once: a state's successors are written together
@@ -730,7 +796,12 @@ impl DumpWriter {
     fn edge(&mut self, from: Node, to: Node, drawn: &str) -> R<()> {
         self.rank(from);
         self.edges += 1;
-        write!(self.out, "{from} -> {to}{drawn}").map_err(|e| self.failed(e))
+        self.lined(|line| {
+            push_int(line, from);
+            line.push_str(" -> ");
+            push_int(line, to);
+            line.push_str(drawn);
+        })
     }
 
     /// Closes the group of the level just expanded
@@ -741,7 +812,8 @@ impl DumpWriter {
         }
         let mut group = String::from("{rank = same; ");
         for id in self.rank.drain(..) {
-            let _ = write!(group, "{id};");
+            push_int(&mut group, id);
+            group.push(';');
         }
         group.push_str("}\n");
         self.text(&group)

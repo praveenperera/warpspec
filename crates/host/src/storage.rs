@@ -1,6 +1,7 @@
 //! How much a search may keep, and where: its key representation, capacities, workers and
 //! spill files
 
+use warpspec_abi::wire::graph::GraphDetail;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::path::PathBuf;
@@ -72,8 +73,8 @@ pub struct Storage {
     pub workers: Option<std::num::NonZeroUsize>,
     /// Spill directory and resident index budget in bytes
     pub spill: Option<(PathBuf, u64)>,
-    /// Return the whole state graph with a finished search, for a state dump or action coverage
-    pub graph: bool,
+    /// Log the steps of the search, for a state dump or action coverage
+    pub graph: Option<GraphDetail>,
     /// Where the liveness pass spills when no spill directory is set, the default cache's
     /// spill directory when None
     pub live_dir: Option<PathBuf>,
@@ -193,7 +194,7 @@ impl Storage {
         if let Some((dir, ram)) = &self.spill {
             cmd.arg("--spill").arg(dir).arg("--spill-ram").arg(ram.to_string());
         }
-        if self.graph { cmd.arg("--graph"); }
+        if let Some(detail) = self.graph { cmd.arg("--graph").arg(detail.name()); }
         if let Some(d) = &self.live_dir { cmd.arg("--live-spill-dir").arg(d); }
     }
 
@@ -253,7 +254,7 @@ impl Storage {
             #[arg(long, requires = "spill")]
             spill_ram: Option<u64>,
             #[arg(long)]
-            graph: bool,
+            graph: Option<GraphDetail>,
             #[arg(long)]
             live_spill_dir: Option<PathBuf>,
         }
@@ -331,7 +332,7 @@ mod tests {
             for spill in [None, Some((PathBuf::from("spill files"), 0))] {
                 let storage = Storage {
                     checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true, live_dir: Some("live files".into()),
+                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: Some(GraphDetail::States), live_dir: Some("live files".into()),
                 };
                 let mut cmd = Command::new("runner");
                 storage.configure(&mut cmd);

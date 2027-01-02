@@ -1,5 +1,7 @@
 //! A trace row keeps TLC's text and the corresponding JSON from the same concrete values
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value as Json, json};
 use warpspec_tlc_value::formats::java_format;
 use warpspec_value::kind::value_vec_limit;
@@ -69,14 +71,20 @@ pub(crate) fn unlisted(prog: &Program, l: &Lazy) -> bool {
 
 /// `v` as TLC prints a state's value, where a set it fails to list is the expression it is
 fn shown_value(prog: &Program, v: &Value) -> String {
+    let mut out = String::new();
+    push_value(&mut out, prog, v);
+    out
+}
+
+fn push_value(out: &mut String, prog: &Program, v: &Value) {
     let part = |v: &Value| shown_value(prog, v);
     let Value::Lazy(l) = v else {
-        return v.to_string();
+        return v.write_tla(out);
     };
     if !unlisted(prog, l) {
-        return v.to_string();
+        return v.write_tla(out);
     }
-    match &**l {
+    let shown = match &**l {
         Lazy::Product(sets) => {
             let sets: Vec<_> = sets.iter().map(part).collect();
             format!("({})", sets.join(r" \X "))
@@ -89,8 +97,9 @@ fn shown_value(prog: &Program, v: &Value) -> String {
                 .collect();
             format!("[{}]", fields.join(", "))
         }
-        _ => v.to_string(),
-    }
+        _ => return v.write_tla(out),
+    };
+    out.push_str(&shown);
 }
 
 /// State variables in declaration order, including any unassigned variables
@@ -186,13 +195,18 @@ pub(crate) fn show_record(
 }
 
 /// The value TLC prints for `v`, where its text is known
-fn printable(prog: &Program, b: Budget<'_>, v: &Value) -> R<Value> {
-    let v = v.graph_copy(b).map_err(|f| {
-        Fault::unsupported(format!(
-            "printing a stored function whose conversion fails: {f}"
-        ))
-    })?;
-    if v.has_opaque_lazy() {
+#[inline]
+fn printable<'v>(prog: &Program, b: Budget<'_>, v: &'v Value) -> R<Cow<'v, Value>> {
+    let v = if v.has_opaque_lazy() {
+        Cow::Owned(v.graph_copy(b).map_err(|f| {
+            Fault::unsupported(format!(
+                "printing a stored function whose conversion fails: {f}"
+            ))
+        })?)
+    } else {
+        Cow::Borrowed(v)
+    };
+    if matches!(v, Cow::Owned(_)) && v.has_opaque_lazy() {
         return Err(Fault::unsupported(
             "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
         ));
@@ -215,15 +229,19 @@ fn push_line(text: &mut String, first: bool, last: bool, name: &str) {
     text.push_str(" = ");
 }
 
-/// The text [`show_state`] gives a complete state, for a dump, which needs no JSON of it
-pub(crate) fn state_text(prog: &Program, b: Budget<'_>, state: &[Value]) -> R<String> {
+/// Writes the text [`show_state`] gives a complete state, for a dump, which needs no JSON of it
+pub(crate) fn push_state(
+    text: &mut String,
+    prog: &Program,
+    b: Budget<'_>,
+    state: &[Value],
+) -> R<()> {
     check_width(prog, state.len())?;
-    let mut text = String::new();
     for (i, (name, v)) in prog.hir.vars.iter().zip(state).enumerate() {
-        push_line(&mut text, i == 0, i + 1 == state.len(), name);
-        text.push_str(&shown_value(prog, &printable(prog, b, v)?));
+        push_line(text, i == 0, i + 1 == state.len(), name);
+        push_value(text, prog, &*printable(prog, b, v)?);
     }
-    Ok(text)
+    Ok(())
 }
 
 fn render<'a, 'v>(

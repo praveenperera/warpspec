@@ -7,6 +7,7 @@ use super::Route;
 use crate::request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::types::GenerationLimit;
 use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
 
@@ -330,7 +331,10 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,
-            graph: graph.is_some(),
+            graph: graph.map(|_| {
+                let dump = r.dumps.state.as_ref();
+                dump.map_or(GraphDetail::Counts, |d| d.format.detail())
+            }),
             live_dir: None,
         },
         memory,

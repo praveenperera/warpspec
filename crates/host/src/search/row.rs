@@ -99,8 +99,8 @@ impl RowLog {
     ) {
         self.emitted += 1;
         self.kept += u64::from(kept);
-        self.words.extend_from_slice(build.cursor);
-        self.words.extend_from_slice(state);
+        // most are of a word or two, which a loop copies faster than a call
+        self.words.extend(build.cursor.iter().chain(state).copied());
         let (cursor, state) = (build.cursor.len(), state.len());
         self.noted.push(Noted { action, emission, slot: build.slot, copy, cursor, state, admission });
     }
@@ -661,7 +661,6 @@ impl<P: Spec> Expansion<'_, P> {
             match admitted {
                 Admitted::New => graph.new_state(action, words),
                 Admitted::Repeat(discovery) => {
-                    let discovery = numbered(discovery).map_err(|e| RowStop::Storage(e.into()))?;
                     if !graph.seen(action, discovery) {
                         return Err(RowStop::Damaged("a repeated state the search never found"));
                     }

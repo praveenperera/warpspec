@@ -31,7 +31,7 @@ use super::{Discoveries, Tally};
 use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
 use crate::generated::{
-    BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
+    BuildOutcome, Fp128, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
 use crate::{Storage, Totals};
@@ -120,59 +120,134 @@ impl Cursor {
 /// Rows built before the ordered walk reaches them. Admission and checks still take their
 /// builds in TLC's order
 struct Ahead<St> {
-    ready: VecDeque<Built<St>>,
+    chunks: VecDeque<Chunk<St>>,
+}
+
+/// Consecutive rows one worker built, their builds side by side
+struct Chunk<St> {
+    builds: Vec<Built<St>>,
+    /// The cursor of each of `builds`
+    cursors: Vec<u64>,
+    /// Where the builds of each row end, and how its walk did
+    rows: Vec<(usize, OrderedWalk)>,
+    /// Rows, builds and cursor words taken
+    taken: (usize, usize, usize),
+    /// Builds whose place in the visited table is on its way to the cache
+    expected: usize,
 }
 
 struct Built<St> {
-    builds: Vec<(u32, u32, BuildOutcome, St, Vec<u64>)>,
-    end: OrderedWalk,
+    slot: u32,
+    copies: u32,
+    outcome: BuildOutcome,
+    cursor: usize,
+    state: St,
+    /// The key of a state the constraints kept
+    key: Option<Fp128>,
 }
 
-impl<St: Copy + Send + Sync> Ahead<St> {
-    /// Only a `Quiet` model's rows may be built before they are reached
-    fn new(_: Quiet) -> Self {
-        Self { ready: VecDeque::new() }
-    }
-
-    /// Builds the next of `remaining`, states of the level being expanded, unless built ones
-    /// are left
-    fn prepare<P: Spec<St = St>>(&mut self, pool: &mut Pool<'_, '_>, seen: &Discoveries<P>, remaining: Range<usize>) -> Result<()> {
-        const EACH: usize = 32;
-        let workers = pool.workers().get();
-        if workers == 1 || remaining.len() < 2 || !self.ready.is_empty() {
-            return Ok(());
-        }
-        let end = remaining.end.min(remaining.start.saturating_add(workers * EACH));
-        let states = seen.states.range(remaining.start..end).collect::<Result<Vec<_>>>()?;
-        self.ready = pool
-            .map(workers, states.len(), &|_, i| {
-                let mut builds = Vec::new();
-                let end = P::ordered_builds(&states[i], &mut |b| {
-                    builds.push((b.slot, b.copies, b.outcome, *b.state, b.cursor.to_vec()));
-                    false
+impl<St: Copy + Send + Sync> Chunk<St> {
+    fn build<P: Spec<St = St>>(states: &[St], table: &Visited) -> Self {
+        let mut chunk = Self { builds: Vec::new(), cursors: Vec::new(), rows: Vec::with_capacity(states.len()), taken: (0, 0, 0), expected: 0 };
+        for state in states {
+            let end = P::ordered_builds(state, &mut |b| {
+                chunk.cursors.extend_from_slice(b.cursor);
+                chunk.builds.push(Built {
+                    slot: b.slot,
+                    copies: b.copies,
+                    outcome: b.outcome,
+                    cursor: b.cursor.len(),
+                    state: *b.state,
+                    key: (b.outcome == BuildOutcome::Kept).then(|| table.key::<P>(b.state)),
                 });
-                Built { builds, end }
-            })
-            .into();
-        Ok(())
+                false
+            });
+            chunk.rows.push((chunk.builds.len(), end));
+        }
+        chunk
     }
 
-    fn walk<P: Spec<St = St>>(&mut self, state: &St, visit: Visitor<'_, St>) -> OrderedWalk {
-        let Some(row) = self.ready.pop_front() else {
-            return P::ordered_builds(state, visit);
-        };
+    /// Fetches the places in `table` of the builds taken next
+    fn expect(&mut self, table: &Visited) {
+        const AHEAD: usize = 32;
+        let to = self.builds.len().min(self.taken.1 + AHEAD);
+        let from = self.expected.max(self.taken.1);
+        if from + AHEAD / 2 <= to || to == self.builds.len() {
+            self.builds.get(from..to).into_iter().flatten().filter_map(|b| b.key).for_each(|key| table.expect(key));
+            self.expected = to;
+        }
+    }
+
+    fn walk(&mut self, visit: Visitor<'_, St>) -> OrderedWalk {
+        let (row, mut build, mut cursor) = self.taken;
+        let Some(&(end, walked)) = self.rows.get(row) else { return OrderedWalk::Missing };
         let mut visited = 0u32;
-        for (slot, copies, outcome, state, cursor) in row.builds {
-            visited = visited.saturating_add(copies);
-            if visit(OrderedBuild { slot, copies, outcome, state: &state, cursor: &cursor }) {
+        while build < end {
+            let b = &self.builds[build];
+            let words = &self.cursors[cursor..cursor + b.cursor];
+            visited = visited.saturating_add(b.copies);
+            if visit(OrderedBuild { slot: b.slot, copies: b.copies, outcome: b.outcome, state: &b.state, cursor: words }) {
                 // a walk that builds as it goes stops here, before any later malformed build
                 return OrderedWalk::Walked(visited);
             }
+            (build, cursor) = (build + 1, cursor + b.cursor);
         }
-        match row.end {
+        self.taken = (row + 1, build, cursor);
+        match walked {
             OrderedWalk::Walked(n) if n != visited || n == u32::MAX => OrderedWalk::Malformed,
             end @ (OrderedWalk::Missing | OrderedWalk::Malformed | OrderedWalk::Walked(_)) => end,
         }
+    }
+}
+
+impl<St: Copy + Send + Sync> Ahead<St> {
+    /// Rows one worker builds at a time, and how many such chunks each worker gets, where the
+    /// builds stay within `CHUNK_BYTES`
+    const ROWS: usize = 32;
+    const CHUNKS: usize = 32;
+    const CHUNK_BYTES: usize = 1 << 17;
+
+    /// Only a `Quiet` model's rows may be built before they are reached
+    fn new(_: Quiet) -> Self {
+        Self { chunks: VecDeque::new() }
+    }
+
+    /// Builds the next of `remaining`, states of the level being expanded, unless built ones
+    /// are left. A state has about `fanout` builds
+    fn prepare<P: Spec<St = St>>(
+        &mut self,
+        pool: &mut Pool<'_, '_>,
+        seen: &Discoveries<P>,
+        table: &Visited,
+        remaining: Range<usize>,
+        fanout: usize,
+    ) -> Result<()> {
+        self.chunks.pop_front_if(|chunk| chunk.taken.0 == chunk.rows.len());
+        if let Some(chunk) = self.chunks.front_mut() {
+            chunk.expect(table);
+            return Ok(());
+        }
+        let workers = pool.workers().get();
+        let row_bytes = fanout.max(1).saturating_mul(std::mem::size_of::<Built<St>>());
+        let each = (Self::CHUNK_BYTES / row_bytes).clamp(1, Self::ROWS);
+        let wanted = workers * (Self::CHUNKS * Self::CHUNK_BYTES / row_bytes.saturating_mul(each)).clamp(1, Self::CHUNKS);
+        let end = remaining.end.min(remaining.start.saturating_add(wanted.saturating_mul(each)));
+        let states = seen.states.range(remaining.start..end).collect::<Result<Vec<_>>>()?;
+        self.chunks = if states.len() <= each {
+            VecDeque::from([Chunk::build::<P>(&states, table)])
+        } else {
+            let parts: Vec<_> = states.chunks(each).collect();
+            pool.map(workers, parts.len(), &|_, i| Chunk::build::<P>(parts[i], table)).into()
+        };
+        if let Some(chunk) = self.chunks.front_mut() {
+            chunk.expect(table);
+        }
+        Ok(())
+    }
+
+    /// Hands on the builds of the next row, which [`Self::prepare`] built
+    fn walk(&mut self, visit: Visitor<'_, St>) -> OrderedWalk {
+        self.chunks.front_mut().map_or(OrderedWalk::Missing, |chunk| chunk.walk(visit))
     }
 }
 
@@ -211,7 +286,8 @@ impl<P: Spec> Search<'_, P> {
         let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry };
         let (mut spans, mut ahead) = match route {
             Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
-            Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
+            // one worker builds each row as it reaches it
+            Route::Ordered { ahead, .. } => (None, ahead.filter(|_| pool.workers().get() > 1).map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states;
         // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
@@ -380,7 +456,8 @@ impl<P: Spec> Search<'_, P> {
             last_before = Some(row_before);
             last_row = index as u64;
             if let Some(ahead) = &mut ahead {
-                ahead.prepare(pool, self.seen, index..cursor.end())?;
+                let fanout = estimated_fanout(row_before.generated, prefix.emitted, expanded);
+                ahead.prepare(pool, self.seen, self.table, index..cursor.end(), fanout)?;
             }
             let row = ordered_row(
                 &mut self.rows,
@@ -391,7 +468,7 @@ impl<P: Spec> Search<'_, P> {
                 &state,
                 visit,
                 |visitor| match &mut ahead {
-                    Some(ahead) => ahead.walk::<P>(&state, visitor),
+                    Some(ahead) => ahead.walk(visitor),
                     None => P::ordered_builds(&state, visitor),
                 },
             );
@@ -718,7 +795,7 @@ impl<P: Spec> Search<'_, P> {
     fn save(&mut self, cursor: &Cursor, index: usize) -> Result<Option<SearchExit>> {
         let Discoveries { checkpoint: Some(ck), states, tally, .. } = &mut *self.seen else { return Ok(None) };
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
-        ensure!(!self.storage.graph, "checkpoints require a safety search without full graph capture");
+        ensure!(self.storage.graph.is_none(), "checkpoints require a safety search without full graph capture");
         let current = index..cursor.end();
         let counts = Totals {
             init: self.prefix.inserted,
@@ -752,7 +829,7 @@ impl<P: Spec> Search<'_, P> {
     fn recover(&mut self, saved: &Loaded, cursor: &mut Cursor) -> Result<Option<SearchExit>> {
         let meta = P::meta();
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
-        ensure!(!self.storage.graph, "checkpoint recovery requires a safety search without full graph capture");
+        ensure!(self.storage.graph.is_none(), "checkpoint recovery requires a safety search without full graph capture");
         ensure!(saved.tot.init == self.prefix.inserted, "checkpoint Init differs");
         ensure!(
             saved.tot.depth >= 1
@@ -853,22 +930,27 @@ mod tests {
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             let mut ahead = Ahead::new(quiet);
-            ahead.prepare::<Params>(&mut pool, &seen, 0..2).unwrap();
-            assert_eq!(ahead.ready.len(), 2);
-            for _ in 0..2 {
+            let table = Visited::new::<Params>(&storage, Numbering::Numbered).unwrap();
+            // one row a chunk, as where the builds of a row fill it
+            ahead.prepare::<Params>(&mut pool, &seen, &table, 0..2, usize::MAX).unwrap();
+            assert_eq!(ahead.chunks.len(), 2);
+            for row in 0..2 {
+                ahead.prepare::<Params>(&mut pool, &seen, &table, row..2, usize::MAX).unwrap();
                 let mut actual = Vec::new();
-                let walked = ahead.walk::<Params>(&state, &mut |b| {
+                let walked = ahead.walk(&mut |b| {
                     actual.push((b.slot, b.cursor.to_vec(), b.copies));
                     false
                 });
                 assert_eq!((walked, &actual), (end, &expected));
             }
-            ahead.prepare::<Params>(&mut pool, &seen, 0..2).unwrap();
-            for row in &mut ahead.ready {
-                row.end = OrderedWalk::Malformed;
+            assert_eq!(ahead.walk(&mut |_| false), OrderedWalk::Missing);
+            ahead.prepare::<Params>(&mut pool, &seen, &table, 0..2, 1).unwrap();
+            assert_eq!(ahead.chunks.len(), 1);
+            for (_, walked) in &mut ahead.chunks[0].rows {
+                *walked = OrderedWalk::Malformed;
             }
-            assert_eq!(ahead.walk::<Params>(&state, &mut |_| true), OrderedWalk::Walked(1));
-            assert_eq!(ahead.walk::<Params>(&state, &mut |_| false), OrderedWalk::Malformed);
+            assert_eq!(ahead.walk(&mut |_| true), OrderedWalk::Walked(1));
+            assert_eq!(ahead.walk(&mut |_| false), OrderedWalk::Malformed);
         });
     }
 

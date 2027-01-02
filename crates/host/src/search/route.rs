@@ -80,14 +80,17 @@ impl Route {
             }
             Search::Continue => OrderedBecause::Continue,
             Search::Bfs => match (quiet, runtime) {
-                (Some(_), _) if storage.graph => OrderedBecause::Graph,
+                (Some(_), _) if storage.graph.is_some() => OrderedBecause::Graph,
                 (Some(quiet), _) => return Some(Self::Parallel(quiet)),
                 (None, Some(rt)) if rt.one_worker => OrderedBecause::RegisterWrites,
                 (None, Some(rt)) if rt.prints => OrderedBecause::Prints,
                 (None, _) => OrderedBecause::RuntimeReads,
             },
         };
-        Some(Self::Ordered { because, ahead: quiet })
+        // an operation an arena declines leaves the whole run without an answer, so a row past
+        // the one the search ends at must not be built
+        let ahead = quiet.filter(|_| P::meta().intern.is_none());
+        Some(Self::Ordered { because, ahead })
     }
 
     /// Whether the claim lists every row the search expands. Another search makes the rows its

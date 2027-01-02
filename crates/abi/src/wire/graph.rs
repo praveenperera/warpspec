@@ -11,6 +11,41 @@ use std::vec::Vec;
 
 use crate::search_counts::ClosingTotals;
 
+/// How much of the steps a log holds. Each kind of reader pays for no more than it uses
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphDetail {
+    /// The action of each step and whether it found a state, for coverage
+    Counts,
+    /// The states found as well, for a list of them
+    States,
+    /// The state each step reached as well, for the edges of a graph
+    Edges,
+}
+
+impl GraphDetail {
+    const ALL: [Self; 3] = [Self::Counts, Self::States, Self::Edges];
+
+    /// Its name on a runner's command line
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Counts => "counts",
+            Self::States => "states",
+            Self::Edges => "edges",
+        }
+    }
+}
+
+impl std::str::FromStr for GraphDetail {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|detail| detail.name() == name)
+            .ok_or("expected counts, states or edges")
+    }
+}
+
 /// How a row of the log ends
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowEnd {
@@ -23,15 +58,22 @@ pub enum RowEnd {
     Raised,
 }
 
-/// What a log says next
+/// What a log says next. A state is None below [`GraphDetail::States`], and a discovery below
+/// [`GraphDetail::Edges`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry<'a> {
     /// A distinct initial state
-    Root(&'a [u64]),
+    Root(Option<&'a [u64]>),
     /// `action` found a state
-    New { action: usize, state: &'a [u64] },
+    New {
+        action: usize,
+        state: Option<&'a [u64]>,
+    },
     /// `action` reached the state found as number `discovery`, the initial states counted first
-    Seen { action: usize, discovery: usize },
+    Seen {
+        action: usize,
+        discovery: Option<usize>,
+    },
     /// A constraint pruned the successor `action` made
     Pruned { action: usize },
     /// The state being expanded has no more successors. The states are expanded in the order
@@ -96,6 +138,7 @@ pub struct GraphLog(Vec<u8>);
 /// Records a search as it goes
 #[derive(Debug)]
 pub struct GraphWriter {
+    detail: GraphDetail,
     log: Vec<u8>,
     /// The state found last
     last: Vec<u64>,
@@ -103,10 +146,11 @@ pub struct GraphWriter {
 }
 
 impl GraphWriter {
-    /// An empty log of states of `words` words
-    pub fn new(words: usize) -> Self {
+    /// An empty log of `detail`, of states of `words` words
+    pub fn new(detail: GraphDetail, words: usize) -> Self {
         Self {
-            log: Vec::new(),
+            detail,
+            log: std::vec![detail as u8],
             last: std::vec![0; words],
             known: 0,
         }
@@ -124,14 +168,19 @@ impl GraphWriter {
         self.state(state);
     }
 
-    /// `action` reached state number `discovery` again. False where no such state is known
+    /// `action` reached state number `discovery` again. False where the log names such states
+    /// and this is none
     #[must_use]
-    pub fn seen(&mut self, action: u32, discovery: u64) -> bool {
-        let Some(back) = self.known.checked_sub(discovery).filter(|n| *n > 0) else {
-            return false;
-        };
+    pub fn seen(&mut self, action: u32, discovery: Option<u64>) -> bool {
         self.step(action, 1);
-        self.number(back);
+        if self.detail != GraphDetail::Edges {
+            return true;
+        }
+        let back = discovery.and_then(|id| self.known.checked_sub(id));
+        match back.filter(|back| *back > 0) {
+            Some(back) => self.number(back),
+            None => return false,
+        }
         true
     }
 
@@ -167,6 +216,10 @@ impl GraphWriter {
     /// the words skipped before it and the bits that differ
     fn state(&mut self, state: &[u64]) {
         debug_assert_eq!(state.len(), self.last.len());
+        self.known += 1;
+        if self.detail == GraphDetail::Counts {
+            return;
+        }
         let changed = state.iter().zip(&self.last).filter(|(a, b)| a != b).count();
         self.number(changed as u64);
         let mut skipped = 0;
@@ -181,7 +234,6 @@ impl GraphWriter {
             self.last[i] = word;
             skipped = 0;
         }
-        self.known += 1;
     }
 
     /// Seven bits a byte, the lowest first
@@ -253,6 +305,11 @@ impl GraphLog {
     ) -> Result<GraphTotals, Unread<E>> {
         let mut each = |entry: Entry<'_>| each(entry).map_err(Unread::Reader);
         let mut bytes = Bytes(self.0.iter());
+        let detail = *usize::try_from(bytes.number()?)
+            .ok()
+            .and_then(|detail| GraphDetail::ALL.get(detail))
+            .ok_or(InvalidGraph("an unknown detail"))?;
+        let holds_states = detail != GraphDetail::Counts;
         let mut state = std::vec![0u64; words];
         let mut totals = GraphTotals {
             roots: 0,
@@ -268,10 +325,12 @@ impl GraphLog {
                 if in_row || totals.expanded > 0 {
                     return Err(InvalidGraph("an initial state after a step").into());
                 }
-                bytes.state(&mut state)?;
+                if holds_states {
+                    bytes.state(&mut state)?;
+                }
                 totals.roots += 1;
                 totals.distinct += 1;
-                each(Entry::Root(&state))?;
+                each(Entry::Root(holds_states.then_some(&state)))?;
                 continue;
             }
             if !in_row {
@@ -297,13 +356,19 @@ impl GraphLog {
                         .ok_or(InvalidGraph("an unknown action"))?;
                     each(match (tag - STEP) % 3 {
                         0 => {
-                            bytes.state(&mut state)?;
+                            if holds_states {
+                                bytes.state(&mut state)?;
+                            }
                             totals.distinct += 1;
                             Entry::New {
                                 action,
-                                state: &state,
+                                state: holds_states.then_some(&state),
                             }
                         }
+                        1 if detail != GraphDetail::Edges => Entry::Seen {
+                            action,
+                            discovery: None,
+                        },
                         1 => {
                             let discovery = totals
                                 .distinct
@@ -311,7 +376,10 @@ impl GraphLog {
                                 .filter(|id| *id < totals.distinct)
                                 .and_then(|id| usize::try_from(id).ok())
                                 .ok_or(InvalidGraph("an unknown state"))?;
-                            Entry::Seen { action, discovery }
+                            Entry::Seen {
+                                action,
+                                discovery: Some(discovery),
+                            }
                         }
                         _ => Entry::Pruned { action },
                     })?;
@@ -335,15 +403,17 @@ mod tests {
     use super::*;
     use std::string::{String, ToString};
 
-    fn sample() -> GraphLog {
-        let mut w = GraphWriter::new(3);
+    const EDGES: u8 = GraphDetail::Edges as u8;
+
+    fn sample(detail: GraphDetail) -> GraphLog {
+        let mut w = GraphWriter::new(detail, 3);
         w.root(&[1, 0, u64::MAX]);
         w.root(&[1, 7, u64::MAX]);
         w.new_state(0, &[0, 7, 300]);
-        assert!(w.seen(200, 0));
+        assert!(w.seen(200, Some(0)));
         w.pruned(1);
         w.end(5, RowEnd::Settled);
-        assert!(w.seen(1, 2));
+        assert!(w.seen(1, Some(2)));
         w.end(0, RowEnd::Raised);
         w.finish()
     }
@@ -367,52 +437,64 @@ mod tests {
 
     #[test]
     fn a_log_reads_back_as_it_was_written() {
-        let (entries, totals) = read(&sample(), 3, 201).unwrap();
-        let m = u64::MAX;
-        assert_eq!(
-            entries,
-            [
-                Entry::Root(&[1, 0, m]),
-                Entry::Root(&[1, 7, m]),
-                Entry::New {
-                    action: 0,
-                    state: &[0, 7, 300]
-                },
-                Entry::Seen {
-                    action: 200,
-                    discovery: 0
-                },
-                Entry::Pruned { action: 1 },
-                Entry::End(RowEnd::Settled),
-                Entry::Seen {
-                    action: 1,
-                    discovery: 2
-                },
-                Entry::End(RowEnd::Raised),
-            ]
-            .map(|e| std::format!("{e:?}"))
-        );
-        let want = GraphTotals {
-            roots: 2,
-            distinct: 3,
-            successors: 10,
-            expanded: 2,
-            end: RowEnd::Raised,
-        };
-        assert_eq!(totals, want);
+        for detail in GraphDetail::ALL {
+            let (entries, totals) = read(&sample(detail), 3, 201).unwrap();
+            let states = detail != GraphDetail::Counts;
+            let edges = detail == GraphDetail::Edges;
+            let m = u64::MAX;
+            assert_eq!(
+                entries,
+                [
+                    Entry::Root(states.then_some(&[1, 0, m])),
+                    Entry::Root(states.then_some(&[1, 7, m])),
+                    Entry::New {
+                        action: 0,
+                        state: states.then_some(&[0, 7, 300])
+                    },
+                    Entry::Seen {
+                        action: 200,
+                        discovery: edges.then_some(0)
+                    },
+                    Entry::Pruned { action: 1 },
+                    Entry::End(RowEnd::Settled),
+                    Entry::Seen {
+                        action: 1,
+                        discovery: edges.then_some(2)
+                    },
+                    Entry::End(RowEnd::Raised),
+                ]
+                .map(|e| std::format!("{e:?}"))
+            );
+            let want = GraphTotals {
+                roots: 2,
+                distinct: 3,
+                successors: 10,
+                expanded: 2,
+                end: RowEnd::Raised,
+            };
+            assert_eq!(totals, want);
+        }
+    }
+
+    #[test]
+    fn a_detail_reads_back_from_its_name() {
+        for detail in GraphDetail::ALL {
+            assert_eq!(detail.name().parse(), Ok(detail));
+        }
+        assert!("all".parse::<GraphDetail>().is_err());
     }
 
     #[test]
     fn a_writer_refuses_a_state_it_never_found() {
-        let mut w = GraphWriter::new(1);
-        assert!(!w.seen(0, 0));
+        let mut w = GraphWriter::new(GraphDetail::Edges, 1);
+        assert!(!w.seen(0, Some(0)));
         w.root(&[0]);
-        assert!(w.seen(0, 0) && !w.seen(0, 1));
+        assert!(w.seen(0, Some(0)) && !w.seen(0, Some(1)) && !w.seen(0, None));
     }
 
     #[test]
     fn a_log_cut_or_damaged_is_refused() {
-        let log = sample();
+        let log = sample(GraphDetail::Edges);
         let fails = |bytes: &[u8]| read(&GraphLog::received(bytes.to_vec()), 3, 201).err();
         // a cut at the end of a row, or between the roots, leaves a shorter log, which the
         // totals tell from the whole one
@@ -432,25 +514,26 @@ mod tests {
             Some(InvalidGraph("a word outside the state"))
         );
         assert_eq!(
-            fails(&[STEP as u8]),
+            fails(&[EDGES, STEP as u8]),
             Some(InvalidGraph("a step from no state"))
         );
         assert_eq!(
-            fails(&[ROOT as u8, 0, STEP as u8 + 1, 2, 0]),
+            fails(&[EDGES, ROOT as u8, 0, STEP as u8 + 1, 2, 0]),
             Some(InvalidGraph("an unknown state"))
         );
         assert_eq!(
-            fails(&[ROOT as u8, 0, STEP as u8 + 1, 0, 0]),
+            fails(&[EDGES, ROOT as u8, 0, STEP as u8 + 1, 0, 0]),
             Some(InvalidGraph("an unknown state"))
         );
         assert_eq!(
-            fails(&[ROOT as u8, 0, 1, 0]),
+            fails(&[EDGES, ROOT as u8, 0, 1, 0]),
             Some(InvalidGraph("a step from no state"))
         );
         assert_eq!(
-            fails(&[ROOT as u8, 0, 0, ROOT as u8, 0]),
+            fails(&[EDGES, ROOT as u8, 0, 0, ROOT as u8, 0]),
             Some(InvalidGraph("an initial state after a step"))
         );
+        assert_eq!(fails(&[3]), Some(InvalidGraph("an unknown detail")));
         assert_eq!(
             fails(&[0xff; 10]),
             Some(InvalidGraph("a number over 64 bits"))
