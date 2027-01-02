@@ -8,15 +8,21 @@
 use std::cmp::Ordering;
 
 use warpspec_lir::budget::NODE_LIMIT;
-use warpspec_sema::hir::ExprId;
+use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
-use super::super::action::choose;
+use super::super::action::{choose, raises};
 use super::super::entries::SetMaterializationPlan;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, Trial, sorts, too_large, unsupported};
+use super::super::env::Env;
+use super::super::{
+    Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, members, sorts, static_bool, static_int, too_large,
+    unsupported,
+};
+use super::SetVal;
+use super::stream::{Stream, Tests};
 use crate::pipeline::core_ir::eval::{Evaluator, Stop};
 use crate::pipeline::core_ir::{
-    Action, Collect, CoreVal, Domain, IterPlan, LoopPlan, Sort, TempId,
+    Action, Collect, CoreBinOp, CoreVal, Domain, FoldSource, IterPlan, LoopPlan, Sort, TempId,
 };
 
 /// The most members a known set may have for the compiler to list it
@@ -227,13 +233,347 @@ impl<'a> Spec<'a> {
 /// What a walk does with a member
 type Visit<'v, 'a> = &'v dyn Fn(&mut Spec<'a>, CoreVal) -> R<Action>;
 
+/// A product, record set or function set as its factors, in the order TLC ranks their keys
+pub(in crate::pipeline::specialize) struct Product {
+    /// The key each factor gives the value of, none for a tuple
+    keys: Option<Vec<CanonValue>>,
+    factors: Vec<Domain>,
+}
+
 impl<'a> Spec<'a> {
-    /// Whether the walk from `st` visits `listed` in loops rather than writing code for each
-    pub(in crate::pipeline::specialize) fn loops_over(
+    /// Visits the members `stream` enumerates, in TLC's order: an alternative for each of a few
+    /// known ones, or loops
+    pub(in crate::pipeline::specialize) fn each(
         &mut self,
-        listed: &[CanonValue],
+        stream: Stream<'a>,
+        st: &St<'a>,
+        visit: Visit<'_, 'a>,
+    ) -> R<Action> {
+        match stream {
+            Stream::Concat(parts) => {
+                let [first, second] = *parts;
+                let a = self.region(|s| s.each(first, st, visit))?;
+                let b = self.region(|s| s.each(second, st, visit))?;
+                Ok(choose(vec![a, b]))
+            }
+            Stream::Static(ms) => {
+                if self.loops_over(&ms, st) {
+                    return self.each_listed(ms, st, visit);
+                }
+                let alts = (ms.into_iter())
+                    .map(|m| self.region(|s| visit(s, CoreVal::Static(m))))
+                    .collect::<R<_>>()?;
+                Ok(choose(alts))
+            }
+            Stream::Walked(domain) => self.each_in(domain, visit),
+            Stream::Product(product) => self.each_row(product, visit),
+            Stream::Tested(base, test) => {
+                let tests = Tests {
+                    test: &test,
+                    then: None,
+                };
+                self.each_kept(*base, &tests, st, visit)
+            }
+        }
+    }
+
+    /// Visits the members of `stream` that pass `tests`. Each member's path runs them in turn,
+    /// so the paths before it have run by then, and none follows one that fails
+    fn each_kept(
+        &mut self,
+        stream: Stream<'a>,
+        tests: &Tests<'_, 'a>,
+        st: &St<'a>,
+        visit: Visit<'_, 'a>,
+    ) -> R<Action> {
+        let passing = |s: &mut Self, x| s.each_passing(x, Some(tests), st, visit);
+        let alternatives: Vec<Stream<'a>> = match stream {
+            Stream::Tested(base, test) => {
+                let tests = Tests {
+                    test: &test,
+                    then: Some(tests),
+                };
+                return self.each_kept(*base, &tests, st, visit);
+            }
+            Stream::Static(ms) if self.loops_over(&ms, st) => {
+                return self.each_listed(ms, st, &passing);
+            }
+            Stream::Walked(_) | Stream::Product(_) => return self.each(stream, st, &passing),
+            Stream::Concat(parts) => (*parts).into(),
+            Stream::Static(ms) => (ms.into_iter()).map(|m| Stream::Static(vec![m])).collect(),
+        };
+        let mut alts = Vec::new();
+        for part in alternatives {
+            let a = self.region(|s| match part {
+                Stream::Static(one) if one.len() == 1 => {
+                    let one = one.into_iter().map(CoreVal::Static);
+                    let alts = one.map(|x| passing(s, x)).collect::<R<_>>()?;
+                    Ok(choose(alts))
+                }
+                part => s.each_kept(part, tests, st, visit),
+            })?;
+            if matches!(a, Action::Disabled) {
+                continue;
+            }
+            let last = raises(&a);
+            alts.push(a);
+            if last {
+                break;
+            }
+        }
+        Ok(choose(alts))
+    }
+
+    /// Visits `x` where it passes `tests`
+    fn each_passing(
+        &mut self,
+        x: CoreVal,
+        tests: Option<&Tests<'_, 'a>>,
+        st: &St<'a>,
+        visit: Visit<'_, 'a>,
+    ) -> R<Action> {
+        let Some(Tests { test, then }) = tests else {
+            return visit(self, x);
+        };
+        let kept = self.keeps(x.clone(), test, st)?;
+        match static_bool(&kept) {
+            Some(true) => self.each_passing(x, *then, st, visit),
+            Some(false) => Ok(Action::Disabled),
+            None => {
+                let passes = self.branch(|s| s.each_passing(x, *then, st, visit))?;
+                Ok(Action::If {
+                    cond: kept,
+                    then: Box::new(passes),
+                    els: Box::new(Action::Disabled),
+                })
+            }
+        }
+    }
+
+    /// Visits the members of `domain` by one loop
+    fn each_in(&mut self, domain: Domain, visit: Visit<'_, 'a>) -> R<Action> {
+        let (bound, x) = self.bound(domain);
+        let body = self.looped(|s| s.region(|s| visit(s, x)))?;
+        Ok(Action::ForEach {
+            plan: LoopPlan::Enumerate(IterPlan {
+                bounds: vec![bound],
+            }),
+            body: Box::new(body),
+        })
+    }
+
+    /// Visits the members of `product`, each built from its parts as it is reached
+    fn each_row(&mut self, product: Product, visit: Visit<'_, 'a>) -> R<Action> {
+        let Product { keys, factors } = product;
+        let (plan, parts) = self.rows_plan(factors);
+        let body = self.looped(|s| {
+            s.region(|s| {
+                let x = s.row(keys, parts)?;
+                visit(s, x)
+            })
+        })?;
+        Ok(Action::ForEach {
+            plan: LoopPlan::Enumerate(plan),
+            body: Box::new(body),
+        })
+    }
+
+    /// The loop over the rows of `factors`, the last varying fastest as TLC enumerates them,
+    /// and the part each gives a row
+    fn rows_plan(&mut self, factors: Vec<Domain>) -> (IterPlan, Vec<CoreVal>) {
+        // a plan's first bound varies fastest
+        let (plan, mut parts) = self.plan(factors.into_iter().rev().collect());
+        parts.reverse();
+        (plan, parts)
+    }
+
+    /// The member of a product whose factors give it `parts`
+    fn row(&mut self, keys: Option<Vec<CanonValue>>, parts: Vec<CoreVal>) -> R<CoreVal> {
+        match keys {
+            None => self.make_seq(parts, None),
+            Some(keys) => self.make_function(keys.into_iter().zip(parts).collect(), None),
+        }
+    }
+
+    /// The set `e` as the product of its known factors, where it has more members than code is
+    /// written for
+    pub(super) fn known_product(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
         st: &St,
-    ) -> bool {
+    ) -> R<Option<Product>> {
+        if !matches!(
+            e.kind,
+            ExprKind::Product(_) | ExprKind::RecordSet(_) | ExprKind::FuncSet(..)
+        ) || self.facts.effects.at(e.id()).any()
+        {
+            return Ok(None);
+        }
+        let id = Some(e.id());
+        let made = self.try_fold(|s| {
+            let set = s.set_val(e, env, st)?;
+            if !s.b.top_stmts().is_empty() {
+                return Ok(None);
+            }
+            s.factored(set, id)
+        });
+        match made {
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            made => made,
+        }
+    }
+
+    fn factored(&mut self, set: SetVal<'a>, id: Option<ExprId>) -> R<Option<Product>> {
+        let (keys, sets): (_, Vec<SetVal<'a>>) = match set {
+            SetVal::Sourced(set) => return self.factored(*set, id),
+            SetVal::Product(sets) => (None, sets),
+            SetVal::RecordSet(fields) => {
+                let mut keys = Vec::with_capacity(fields.len());
+                for (name, _) in fields.iter() {
+                    keys.push(self.op(self.tree.str(name.clone()), id)?);
+                }
+                let Some(factors) = (fields.iter())
+                    .map(|(_, set)| self.known_factor(set))
+                    .collect::<R<Option<Vec<_>>>>()?
+                else {
+                    return Ok(None);
+                };
+                return Ok(large(Some(keys), factors));
+            }
+            SetVal::FuncSet(keys, range) => {
+                let (Some((_, keys)), Some(range)) =
+                    (self.known_factor(&keys)?, self.known_factor(&range)?)
+                else {
+                    return Ok(None);
+                };
+                let Domain::Set(CoreVal::Static(keys)) = keys else {
+                    return Ok(None);
+                };
+                let keys = self.set_members(&keys, id)?.to_vec();
+                let factors = vec![range; keys.len()];
+                return Ok(large(Some(keys), factors));
+            }
+            SetVal::Value(_)
+            | SetVal::Opaque
+            | SetVal::Doubtful(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Interval(..)
+            | SetVal::Sequences(_)
+            | SetVal::Subset(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Filter { .. } => return Ok(None),
+        };
+        let factors = (sets.iter())
+            .map(|set| self.known_factor(set))
+            .collect::<R<Option<Vec<_>>>>()?;
+        Ok(factors.and_then(|factors| large(keys, factors)))
+    }
+
+    /// How many members the factor `set` has, and a loop's domain over them, where both are
+    /// known
+    fn known_factor(&mut self, set: &SetVal<'a>) -> R<Option<(usize, Domain)>> {
+        let domain = match set {
+            SetVal::Sourced(set) => return self.known_factor(set),
+            SetVal::Value(set) => Domain::Set(set.clone()),
+            SetVal::Interval(lo, hi) => self.walked_interval(lo.clone(), hi.clone(), None)?,
+            SetVal::Opaque
+            | SetVal::Doubtful(_)
+            | SetVal::Listed(_)
+            | SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Sequences(_)
+            | SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Product(_)
+            | SetVal::Filter { .. } => return Ok(None),
+        };
+        Ok(size(&domain).map(|n| (n, domain)))
+    }
+
+    /// `e` as a set TLC lists before it uses a member, where only a run knows what its tests
+    /// give: the stream of its members, whose tests have all run by then, and how many it has
+    pub(in crate::pipeline::specialize) fn listed_stream(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<Option<(Stream<'a>, CoreVal)>> {
+        let stream = self.stream(e, env, st)?;
+        let Stream::Tested(..) = &stream else {
+            return Ok(None);
+        };
+        Ok((self.count_kept(&stream, st, Some(e.id()))?).map(|count| (stream, count)))
+    }
+
+    /// Runs the tests of every member of `stream` in TLC's order, up to the first that fails,
+    /// and counts the members they keep, which may be no more than `-maxSetSize`. None where
+    /// TLC would list the members in another order
+    pub(super) fn count_kept(
+        &mut self,
+        stream: &Stream<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let mut tests = Vec::new();
+        let mut base = stream;
+        while let Stream::Tested(inner, test) = base {
+            tests.push(test);
+            base = inner;
+        }
+        tests.reverse();
+        let (keys, factors) = match base {
+            Stream::Static(ms) => {
+                let set = self.op(self.tree.set(ms.clone()), id)?;
+                // a stream that repeats members, or keeps another order, is no listing
+                if self.set_members(&set, id)? != ms.as_slice() {
+                    return Ok(None);
+                }
+                (None, vec![Domain::Set(CoreVal::Static(set))])
+            }
+            Stream::Walked(domain) => (None, vec![domain.clone()]),
+            Stream::Product(Product { keys, factors }) => (Some(keys.clone()), factors.clone()),
+            Stream::Concat(_) | Stream::Tested(..) => return Ok(None),
+        };
+        let most = (factors.iter().map(size)).try_fold(1usize, |n, size| n.checked_mul(size?));
+        let fits = most.is_some_and(|n| n as u64 <= self.vector_limit());
+        let (plan, parts) = self.rows_plan(factors);
+        let zero = self.int(0)?;
+        let count = self.fold_loop(zero, FoldSource::Members(plan), id, |s, n| {
+            let x = match &keys {
+                Some(keys) => s.row(keys.clone(), parts.clone())?,
+                None => match parts.as_slice() {
+                    [x] => x.clone(),
+                    _ => return unsupported("a member of several parts"),
+                },
+            };
+            let mut passes = s.bool(true);
+            for test in &tests {
+                passes = s.short(true, passes, |s| s.keeps(x.clone(), test, st))?;
+            }
+            let (one, none) = (s.int(1)?, s.int(0)?);
+            let added = s.select(passes, one, none)?;
+            let n = s.arith(CoreBinOp::Add, n, added, id)?;
+            if !fits {
+                s.check_count(n.clone(), id)?;
+            }
+            Ok(n)
+        })?;
+        Ok(Some(count))
+    }
+
+    /// Whether the walk from `st` visits `listed` in loops rather than writing code for each
+    fn loops_over(&mut self, listed: &[CanonValue], st: &St) -> bool {
         if listed.len() > MAX_UNROLL {
             return true;
         }
@@ -253,9 +593,10 @@ impl<'a> Spec<'a> {
 
     /// Visits `listed` in the order given, repeats included: one loop for each stretch a set
     /// holds in the same order
-    pub(in crate::pipeline::specialize) fn each_listed(
+    fn each_listed(
         &mut self,
         listed: Vec<CanonValue>,
+        st: &St<'a>,
         visit: Visit<'_, 'a>,
     ) -> R<Action> {
         let ascends = |a: &CanonValue, b: &CanonValue| self.tree.cmp(a, b) == Ok(Ordering::Less);
@@ -263,20 +604,46 @@ impl<'a> Spec<'a> {
         if runs.len() > MAX_UNROLL {
             return too_large("an assignment's members", Some(listed.len()), None);
         }
-        let mut alts = Vec::with_capacity(runs.len());
-        for run in runs {
-            let set = self.op(self.tree.set(run), None)?;
-            let (bound, x) = self.bound(Domain::Set(CoreVal::Static(set)));
-            let body = self.looped(|s| s.region(|s| visit(s, x)))?;
-            alts.push(Action::ForEach {
-                plan: LoopPlan::Enumerate(IterPlan {
-                    bounds: vec![bound],
-                }),
-                body: Box::new(body),
-            });
+        let looped = self.attempt(|s| {
+            let mut alts = Vec::with_capacity(runs.len());
+            for run in runs {
+                let set = s.op(s.tree.set(run), None)?;
+                alts.push(s.each_in(Domain::Set(CoreVal::Static(set)), visit)?);
+            }
+            Ok(choose(alts))
+        });
+        match looped {
+            // only each member's own value may tell what the rest of Init does with it
+            Err(Halt::Decline(d)) if st.mode == Mode::Init && !d.ran_out() => {
+                let alts = (listed.into_iter())
+                    .map(|x| self.region(|s| visit(s, CoreVal::Static(x))))
+                    .collect::<R<_>>()?;
+                Ok(choose(alts))
+            }
+            looped => looped,
         }
-        Ok(choose(alts))
     }
+}
+
+/// How many members `domain` has, where that is known
+fn size(domain: &Domain) -> Option<usize> {
+    match domain {
+        Domain::Set(CoreVal::Static(set)) => members(set).map(|xs| xs.len()),
+        Domain::Set(CoreVal::Dynamic(..)) => None,
+        Domain::Interval { lo, hi } => {
+            let (lo, hi) = (i64::from(static_int(lo)?), i64::from(static_int(hi)?));
+            usize::try_from((hi - lo + 1).max(0)).ok()
+        }
+    }
+}
+
+/// The product of `factors` where it has more members than code is written for
+fn large(keys: Option<Vec<CanonValue>>, factors: Vec<(usize, Domain)>) -> Option<Product> {
+    let rows = (factors.iter()).fold(1, |n: usize, (size, _)| n.saturating_mul(*size));
+    (rows > MAX_UNROLL).then(|| Product {
+        keys,
+        factors: factors.into_iter().map(|(_, factor)| factor).collect(),
+    })
 }
 
 /// A run of integers too long to list, walked from its first to its last

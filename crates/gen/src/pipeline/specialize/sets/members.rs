@@ -158,9 +158,11 @@ impl<'a> Spec<'a> {
             v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                 let sort = Sort::Set(Box::new(sorts::of(&v)));
                 self.produce(SetSource::Power(v), sort, id)
-                    .map(Stream::Dynamic)
+                    .map(|set| Stream::Walked(Domain::Set(set)))
             }
-            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id).map(Stream::Dynamic),
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => {
+                (self.whole_power(v, id)).map(|set| Stream::Walked(Domain::Set(set)))
+            }
             CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
         }
     }

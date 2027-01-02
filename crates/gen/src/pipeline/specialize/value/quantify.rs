@@ -5,11 +5,11 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
-use super::super::sets::TupleWidth;
-use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::super::sets::{RowBody, Rows, TupleWidth};
+use super::super::{MAX_UNROLL, R, Spec, St, members, sorts, static_bool, unsupported};
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
-    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldSource, Sort, Stmt,
 };
 
 /// Most members a set of functions, records or tuples may list
@@ -180,6 +180,11 @@ impl<'a> Spec<'a> {
             self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
             return Ok(self.bind(CoreExpr::First(chosen), elem));
         };
+        if let [set] = statics.as_slice()
+            && self.set_members(set, id)?.len() > MAX_UNROLL
+        {
+            return self.choose_row(binds, body, set, env, st, id);
+        }
         let mut found = self.bool(false);
         let mut res: Option<CoreVal> = None;
         for ctx in self.contexts(&statics)? {
@@ -203,6 +208,57 @@ impl<'a> Spec<'a> {
             Some(r) => Ok(r),
             None => unsupported("a CHOOSE over no member that a check did not stop"),
         }
+    }
+
+    /// The member `CHOOSE` takes of the known `set`, more than code is written for
+    fn choose_row(
+        &mut self,
+        binds: &'a [Bind],
+        body: &'a Expr,
+        set: &CanonValue,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let holds = |s: &mut Self, row| {
+            let inner = s.bind_loop(binds, row, TupleWidth::Exact, env, id)?;
+            s.truth(body, &inner, st, "a CHOOSE predicate")
+        };
+        let of = RowBody {
+            kind: Collect::Filter,
+            value: &holds,
+        };
+        if let Rows::Known { kept, failing } =
+            self.known_rows(&of, std::slice::from_ref(set), 1, id)?
+        {
+            return match (kept.into_iter().next(), failing) {
+                (Some(x), _) => Ok(CoreVal::Static(x)),
+                (None, Some(row)) => self.raise_row(&of, row),
+                (None, None) => self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id),
+            };
+        }
+        // the run tests the members up to the first that holds, and keeps it
+        let first = self.set_members(set, id)?.first().cloned();
+        let Some(first) = first else {
+            return self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id);
+        };
+        let (plan, members) = self.plan(vec![Domain::Set(CoreVal::Static(set.clone()))]);
+        let none = self.bool(false);
+        let seed = self.make_seq(vec![none, CoreVal::Static(first)], id)?;
+        let (at_found, at_value) = (self.int(1)?, self.int(2)?);
+        let chosen = self.fold_loop(seed, FoldSource::Members(plan), id, |s, acc| {
+            let found = s.apply(acc.clone(), at_found.clone(), id)?;
+            let before = s.apply(acc, at_value.clone(), id)?;
+            let holds = s.short(false, found.clone(), |s| holds(s, members.clone()))?;
+            let [x] = members.as_slice() else {
+                return unsupported("a CHOOSE of several parts");
+            };
+            let value = s.select(found, before, x.clone())?;
+            s.make_seq(vec![holds, value], id)
+        })?;
+        let found = self.apply(chosen.clone(), at_found, id)?;
+        self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
+        self.apply(chosen, at_value, id)
     }
 
     /// `{x \in S : P}` as a value: computed whole over a set TLC reduces; over another set

@@ -252,6 +252,9 @@ impl<'t, C: Claim> Shapes<'t, C> {
 
     /// The most members a set of shape `id` has, where its shape bounds them
     pub fn most(&mut self, id: ShapeId<C>) -> Option<u32> {
+        if let Some(Node::Set(xs)) = self.known(id).map(CanonValue::node) {
+            return u32::try_from(xs.len()).ok();
+        }
         let id = self.open(id);
         match *self.get(id) {
             Shape::Set { elem, card } => {

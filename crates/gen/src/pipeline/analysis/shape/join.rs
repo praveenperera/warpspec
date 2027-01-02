@@ -25,6 +25,25 @@ pub(crate) fn joined(mut keys: Vec<CanonValue>, more: &[CanonValue]) -> Vec<Cano
     keys
 }
 
+/// The span of `xs` where every one is an integer and there is one
+fn integers(xs: &[CanonValue]) -> Option<Span> {
+    let mut ints = xs.iter().map(|x| match x.node() {
+        Node::Int(i) => Some(i64::from(i)),
+        Node::Bool(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => None,
+    });
+    let first = ints.next()??;
+    let (lo, hi) = ints.try_fold((first, first), |(lo, hi), i| {
+        i.map(|i| (lo.min(i), hi.max(i)))
+    })?;
+    Some(Span::new(lo, hi))
+}
+
 impl<'t, C: Claim> Shapes<'t, C> {
     /// `id` as a structure, a known value no longer one
     pub fn open(&mut self, id: ShapeId<C>) -> ShapeId<C> {
@@ -72,6 +91,9 @@ impl<'t, C: Claim> Shapes<'t, C> {
     }
 
     pub(super) fn join_values(&mut self, xs: &[CanonValue]) -> ShapeId<C> {
+        if let Some(span) = integers(xs) {
+            return self.int(span);
+        }
         let ids: Vec<ShapeId<C>> = xs.iter().map(|x| self.value(x.clone())).collect();
         self.join_all(ids)
     }

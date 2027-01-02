@@ -9,14 +9,14 @@ use warpspec_value::canon::CanonValue;
 use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
-use super::each::{RowBody, Rows};
+use super::each::{Product, RowBody, Rows};
 use super::{SetVal, member_frames};
 use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{
     Application, FuncKind, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
     private_union,
 };
-use crate::pipeline::core_ir::{Collect, CoreVal};
+use crate::pipeline::core_ir::{Collect, CoreVal, Domain};
 use crate::pipeline::types::DeclineReason;
 
 /// Most members a register has room for of a set no stored form bounds
@@ -26,8 +26,10 @@ pub(super) const UNSIZED_ROOM: u32 = 64;
 pub(in crate::pipeline::specialize) enum Stream<'a> {
     /// Known at compile time, repeats included
     Static(Vec<CanonValue>),
-    /// A set known only at run time, whose members a loop visits in TLC's order
-    Dynamic(CoreVal),
+    /// A set or range known only at run time, whose members a loop visits in TLC's order
+    Walked(Domain),
+    /// A product too large to list, each member built as it is reached
+    Product(Product),
     /// A lazy union enumerates its two streams without deduplicating their overlap
     Concat(Box<[Stream<'a>; 2]>),
     /// The members of a lazy set that pass its test. TLC tests each member as it reaches it,
@@ -252,7 +254,20 @@ impl<'a> Spec<'a> {
             return self.kept_stream(base, test, st);
         }
         if class.reduces() != Some(false) {
-            return self.whole_stream(e, env, st);
+            let whole = self.attempt(|s| s.whole_stream(e, env, st));
+            let (Err(Halt::Decline(whole)), Some(true)) = (&whole, class.reduces()) else {
+                return whole;
+            };
+            // TLC tests every member before it uses one
+            return match self.attempt(|s| {
+                let stream = tested(parts(s)?);
+                let listed = s.count_kept(&stream, st, Some(e.id()))?;
+                Ok(listed.map(|_| stream))
+            }) {
+                Ok(Some(stream)) => Ok(stream),
+                Ok(None) | Err(Halt::Decline(_)) => Err(Halt::Decline(whole.clone())),
+                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
+            };
         }
         match self.attempt(|s| s.whole_stream(e, env, st)) {
             // Init knows what each test gives, so only one that fails leaves its members unlisted
@@ -280,7 +295,10 @@ impl<'a> Spec<'a> {
     }
 
     /// Runs `f` and keeps nothing of it where it declines, so another way can be tried
-    pub(super) fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    pub(in crate::pipeline::specialize) fn attempt<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> R<T> {
         let mark = self.mark();
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         let work = (self.budget, self.unrolled);
@@ -582,7 +600,7 @@ impl<'a> Spec<'a> {
                 }
                 Ok(())
             }
-            Stream::Dynamic(_) => Err(LazyDecline::RuntimeTest.at(at)),
+            Stream::Walked(_) | Stream::Product(_) => Err(LazyDecline::RuntimeTest.at(at)),
         }
     }
 
@@ -596,13 +614,29 @@ impl<'a> Spec<'a> {
         {
             return Err(LazyDecline::MayRepeat.at(e.id()));
         }
+        if let Some(product) = self.known_product(e, env, st)? {
+            return Ok(Stream::Product(product));
+        }
+        if let ExprKind::Builtin(BuiltinId::Range, args) = &e.kind
+            && let [lo, hi] = args.as_slice()
+            && !matches!((&lo.kind, &hi.kind), (ExprKind::Lit(_), ExprKind::Lit(_)))
+        {
+            let (lo, hi) = (self.value(lo, env, st)?, self.value(hi, env, st)?);
+            let domain = self.walked_interval(lo, hi, id)?;
+            return match domain {
+                Domain::Set(CoreVal::Static(c)) => {
+                    Ok(Stream::Static(self.set_members(&c, id)?.to_vec()))
+                }
+                domain => Ok(Stream::Walked(domain)),
+            };
+        }
         let v = self.value_by(e, env, st, Demand::Assignment)?;
         match self.enumerable(v, id)? {
             CoreVal::Static(c) => {
                 let ms = self.set_members(&c, id)?;
                 Ok(Stream::Static(ms.to_vec()))
             }
-            v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
+            v @ CoreVal::Dynamic(..) => Ok(Stream::Walked(Domain::Set(v))),
         }
     }
 

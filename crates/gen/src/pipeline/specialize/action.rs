@@ -36,7 +36,7 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
-use super::sets::{Stream, Tests};
+use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
@@ -64,7 +64,7 @@ pub(super) fn choose(mut alts: Vec<Action>) -> Action {
 }
 
 /// Whether every run of `a` ends in an error, so nothing after it runs
-fn raises(a: &Action) -> bool {
+pub(super) fn raises(a: &Action) -> bool {
     match a {
         Action::Raise(_) => true,
         Action::Do(_, next) => raises(next),
@@ -325,7 +325,7 @@ impl<'a> Spec<'a> {
     }
 
     /// [`Self::region`] for a path a run takes only where a condition known at run time holds
-    fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+    pub(super) fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         self.conditional(|s| s.region(f))
     }
 
@@ -941,8 +941,7 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
-    /// `x' \in S` for an unassigned `x'`: one alternative per member of S's stream, or a loop
-    /// over a set known only at run time
+    /// `x' \in S` for an unassigned `x'`: each member of S's stream in turn
     fn assign_in(
         &mut self,
         v: VarId,
@@ -951,162 +950,34 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        match s {
-            Stream::Concat(parts) => {
-                let [first, second] = *parts;
-                let a = self.region(|sp| sp.assign_in(v, first, binding, k.clone(), st.clone()))?;
-                let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
-                Ok(choose(vec![a, b]))
-            }
-            Stream::Static(ms) => {
-                if st.mode == Mode::Init
-                    && matches!(binding, Binding::Stored)
-                    && match self.init_expansion {
-                        InitExpansion::UnrollOnly => false,
-                        InitExpansion::ShareStored => ms.len() > 1 && !k.mentions(self, v)?,
-                        InitExpansion::Standard | InitExpansion::CanShare => ms.len() > LOOPED,
-                    }
-                    && let Some(each) = self.init_trial(|s| s.assign_each(v, &ms, &k, &st))?
-                {
-                    return Ok(each);
-                }
-                if self.loops_over(&ms, &st) {
-                    return self
-                        .each_listed(ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()));
-                }
-                let mut alts = Vec::with_capacity(ms.len());
-                let can_loop = st.mode == Mode::Init && (2..=LOOPED).contains(&ms.len());
-                for m in ms {
-                    let branch = self.region(|sp| {
-                        sp.assign(v, CoreVal::Static(m), binding, k.clone(), st.clone())
-                    });
-                    if can_loop
-                        && self.init_expansion == InitExpansion::Standard
-                        && let Err(Halt::Decline(d)) = &branch
-                        && d.ran_out()
-                        && !k.mentions(self, v)?
-                    {
-                        self.init_expansion = InitExpansion::CanShare;
-                    }
-                    alts.push(branch?);
-                }
-                Ok(choose(alts))
-            }
-            Stream::Dynamic(set) => {
-                let (bound, x) = self.bound(Domain::Set(set));
-                let body = self.looped(|s| s.region(|s| s.assign(v, x, binding, k, st)))?;
-                Ok(Action::ForEach {
-                    plan: LoopPlan::Enumerate(IterPlan {
-                        bounds: vec![bound],
-                    }),
-                    body: Box::new(body),
-                })
-            }
-            Stream::Tested(base, test) => {
-                let tests = Tests {
-                    test: &test,
-                    then: None,
-                };
-                self.assign_kept(v, *base, &tests, binding, k, st)
-            }
-        }
-    }
-
-    /// `x' \in S` for the members of a lazy S that pass `tests`. Each member's path runs them
-    /// in turn, so the paths before it have run by then, and none follows one that fails
-    fn assign_kept(
-        &mut self,
-        v: VarId,
-        s: Stream<'a>,
-        tests: &Tests<'_, 'a>,
-        binding: &Binding<'a>,
-        k: Rc<Cont<'a>>,
-        st: St<'a>,
-    ) -> A {
-        match s {
-            Stream::Tested(base, test) => {
-                let tests = Tests {
-                    test: &test,
-                    then: Some(tests),
-                };
-                self.assign_kept(v, *base, &tests, binding, k, st)
-            }
-            Stream::Concat(parts) => {
-                let mut alts = Vec::new();
-                for part in *parts {
-                    let a = self.region(|s| {
-                        s.assign_kept(v, part, tests, binding, k.clone(), st.clone())
-                    })?;
-                    let last = raises(&a);
-                    alts.push(a);
-                    if last {
-                        break;
-                    }
-                }
-                Ok(choose(alts))
-            }
-            Stream::Static(ms) if self.loops_over(&ms, &st) => self.each_listed(ms, &|s, x| {
-                s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
-            }),
-            Stream::Static(ms) => {
-                let mut alts = Vec::new();
-                for m in ms {
-                    let a = self.region(|s| {
-                        let x = CoreVal::Static(m);
-                        s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
-                    })?;
-                    if matches!(a, Action::Disabled) {
-                        continue;
-                    }
-                    let last = raises(&a);
-                    alts.push(a);
-                    if last {
-                        break;
-                    }
-                }
-                Ok(choose(alts))
-            }
-            Stream::Dynamic(set) => {
-                let (bound, x) = self.bound(Domain::Set(set));
-                let body = self.looped(|s| {
-                    s.region(|s| s.assign_passing(v, x, Some(tests), binding, k, st))
-                })?;
-                Ok(Action::ForEach {
-                    plan: LoopPlan::Enumerate(IterPlan {
-                        bounds: vec![bound],
-                    }),
-                    body: Box::new(body),
-                })
-            }
-        }
-    }
-
-    /// Gives `v` the value `x` where `x` passes `tests`
-    fn assign_passing(
-        &mut self,
-        v: VarId,
-        x: CoreVal,
-        tests: Option<&Tests<'_, 'a>>,
-        binding: &Binding<'a>,
-        k: Rc<Cont<'a>>,
-        st: St<'a>,
-    ) -> A {
-        let Some(Tests { test, then }) = tests else {
-            return self.assign(v, x, binding, k, st);
+        let assign = |s: &mut Self, x| s.assign(v, x, binding, k.clone(), st.clone());
+        let Stream::Static(ms) = &s else {
+            return self.each(s, &st, &assign);
         };
-        let kept = self.keeps(x.clone(), test, &st)?;
-        match static_bool(&kept) {
-            Some(true) => self.assign_passing(v, x, *then, binding, k, st),
-            Some(false) => Ok(Action::Disabled),
-            None => {
-                let passes = self.branch(|s| s.assign_passing(v, x, *then, binding, k, st))?;
-                Ok(Action::If {
-                    cond: kept,
-                    then: Box::new(passes),
-                    els: Box::new(Action::Disabled),
-                })
-            }
+        if st.mode != Mode::Init {
+            return self.each(s, &st, &assign);
         }
+        if matches!(binding, Binding::Stored)
+            && match self.init_expansion {
+                InitExpansion::UnrollOnly => false,
+                InitExpansion::ShareStored => ms.len() > 1 && !k.mentions(self, v)?,
+                InitExpansion::Standard | InitExpansion::CanShare => ms.len() > LOOPED,
+            }
+            && let Some(each) = self.init_trial(|s| s.assign_each(v, ms, &k, &st))?
+        {
+            return Ok(each);
+        }
+        let can_loop = (2..=LOOPED).contains(&ms.len());
+        let each = self.each(s, &st, &assign);
+        if can_loop
+            && self.init_expansion == InitExpansion::Standard
+            && let Err(Halt::Decline(d)) = &each
+            && d.ran_out()
+            && !k.mentions(self, v)?
+        {
+            self.init_expansion = InitExpansion::CanShare;
+        }
+        each
     }
 
     /// The initial states that give `v` each of `ms`, as one region the walk of Init runs per
@@ -1161,7 +1032,21 @@ impl<'a> Spec<'a> {
     ) -> A {
         let id = Some(e.id());
         let domains = if st.mode.action() {
-            self.bind_domains(binds, env, &st, id)?
+            match self.attempt(|s| s.bind_domains(binds, env, &st, id)) {
+                // TLC lists the set before it binds a member
+                Err(Halt::Decline(whole)) if let [bind] = binds => {
+                    let listed = self.attempt(|s| s.listed_stream(&bind.set, env, &st));
+                    return match listed {
+                        Ok(Some((stream, _))) => self.each(stream, &st, &|s, x| {
+                            let benv = s.bind_members(binds, vec![x], env, id)?;
+                            s.act(body, &benv, k.clone(), st.clone())
+                        }),
+                        Ok(None) | Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                        Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
+                    };
+                }
+                domains => domains?,
+            }
         } else {
             // Init runs over listed members alone
             let sets = self.listed_sets(binds, env, &st, id)?;

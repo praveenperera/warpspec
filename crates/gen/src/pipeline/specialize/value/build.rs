@@ -288,7 +288,12 @@ impl<'a> Spec<'a> {
                     return unsupported("a non-integer sequence length");
                 };
                 if n.max(0) as usize > super::super::MAX_UNROLL {
-                    return unsupported("a sequence constructor too large to unroll");
+                    let one = CoreVal::Static(self.tree.int(1));
+                    let CoreVal::Static(keys) = self.interval(&one, &upper, id)? else {
+                        return unsupported("a sequence constructor too large to unroll");
+                    };
+                    let sets = [keys];
+                    return self.known_function(binds, body, env, st, &sets, (width, raising));
                 }
                 let mut xs = Vec::new();
                 for j in 1..=n {
@@ -341,6 +346,12 @@ impl<'a> Spec<'a> {
         (width, raising): (TupleWidth, super::super::Raising),
     ) -> R<CoreVal> {
         let id = Some(body.id());
+        let contexts = (statics.iter())
+            .map(|s| super::super::members(s).map_or(0, |xs| xs.len()))
+            .fold(1, usize::saturating_mul);
+        if contexts > super::super::MAX_UNROLL {
+            return self.known_function(binds, body, env, st, statics, (width, raising));
+        }
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
         let base = self.entries;
         let mut largest = base;
@@ -359,6 +370,48 @@ impl<'a> Spec<'a> {
         }
         self.entries = largest;
         self.make_function(keyed, id)
+    }
+
+    /// [`Self::function_entries`] over more keys than code is written for, each of whose values
+    /// is known
+    fn known_function(
+        &mut self,
+        binds: &'a [Bind],
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        statics: &[CanonValue],
+        (width, raising): (TupleWidth, super::super::Raising),
+    ) -> R<CoreVal> {
+        let id = Some(body.id());
+        let of = RowBody {
+            kind: Collect::Map,
+            value: &|s, row| {
+                s.raising(raising, |s| {
+                    let inner = s.bind_loop(binds, row, width, env, id)?;
+                    s.value(body, &inner, st)
+                })
+            },
+        };
+        let Rows::Known { kept, failing } = self.known_rows(&of, statics, usize::MAX, id)? else {
+            return too_large("a function's entries", None, id);
+        };
+        if let Some(row) = failing {
+            return self.raise_row(&of, row);
+        }
+        let keys = (statics.iter())
+            .map(|s| self.set_members(s, id))
+            .collect::<R<Vec<_>>>()?;
+        let rows = self.op(ops::product_rows(keys, kept.len(), "a function's keys"), id)?;
+        let mut graph = Vec::with_capacity(kept.len());
+        for (row, v) in rows.zip(kept) {
+            let key = match <[CanonValue; 1]>::try_from(row) {
+                Ok([key]) => key,
+                Err(row) => self.op(self.tree.seq(row), id)?,
+            };
+            graph.push((key, v));
+        }
+        self.op(self.tree.function(graph), id).map(CoreVal::Static)
     }
 
     /// The entry `body` of a function whole. TLC may leave the function unbuilt, or build it

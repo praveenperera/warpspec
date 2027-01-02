@@ -13,9 +13,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{
-    Answer, Decline, assert_answer, assert_verdict_declined, forces_compiled,
-};
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_verdict_declined};
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, check_modes, write_spec};
 
@@ -108,19 +106,17 @@ fn trace_cans(v: &Value) -> Vec<Value> {
 fn a_filtered_record_set_init_counts_what_tlc_counts() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let spill = dir.path().join("spill");
-    for (cfg, want, bounded) in [
+    for (cfg, want) in [
         // TLC: 45,450 distinct of 135,451 generated, depth 1
         (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n",
             (45_450, 135_451, 1),
-            false,
         ),
         // TLC: 45,150 distinct of 134,853 generated, depth 1, the CONSTRAINT pruning the
         // successors with one black bean
         (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT Keep\n",
             (45_150, 134_853, 1),
-            true,
         ),
     ] {
         for backend in BACKENDS {
@@ -133,23 +129,11 @@ fn a_filtered_record_set_init_counts_what_tlc_counts() {
                     backend,
                     &mode,
                 );
-                if bounded && (forces_compiled(backend) || !mode.is_empty()) {
-                    assert_eq!(v["result"], "stopped", "{at}: {v}");
-                    assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
-                    assert_eq!(
-                        v["error"]["message"], "an assignment's members of 45450 is too large",
-                        "{at}: {v}"
-                    );
-                    for part in ["stats", "compiled_bfs", "stopped_bfs", "violation", "trace"] {
-                        assert!(v[part].is_null(), "{at}: {part}: {v}");
-                    }
-                } else {
-                    assert_eq!(code, Some(0), "{at}: {v}");
-                    assert_eq!(v["result"], "ok", "{at}: {v}");
-                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-                    assert_eq!(counts(&v), want, "{at}: {v}");
-                    assert!(v["trace"].is_null(), "{at}: {v}");
-                }
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                assert_eq!(counts(&v), want, "{at}: {v}");
+                assert!(v["trace"].is_null(), "{at}: {v}");
             }
         }
     }
