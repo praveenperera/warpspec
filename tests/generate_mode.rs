@@ -422,71 +422,47 @@ fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors(
         );
 
         // Action property [][x' = 0]_x: some seeds pick A (exit 0), some pick B (exit 13)
-        if matches!(backend, "jit" | "rustc") {
+        let (mut act_pass, mut act_fail) = (false, false);
+        for seed in 1..=20 {
+            let s = seed.to_string();
             let out = check_on(
                 backend,
                 dir.path(),
                 &[
                     "PickAct.tla",
+                    "PickAct.cfg",
                     "--generate",
                     "--num-traces",
                     "1",
                     "--depth",
                     "1",
                     "--seed",
-                    "1",
+                    &s,
                     "--json",
                 ],
             );
-            let report = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{backend}: {report}");
-            assert_eq!(report["error"]["reason"], "unsupported");
-            for key in ["simulation", "trace", "violation", "stats"] {
-                assert_eq!(report.get(key), Some(&serde_json::Value::Null), "{report}");
-            }
-        } else {
-            let (mut act_pass, mut act_fail) = (false, false);
-            for seed in 1..=20 {
-                let s = seed.to_string();
-                let out = check_on(
-                    backend,
-                    dir.path(),
-                    &[
-                        "PickAct.tla",
-                        "PickAct.cfg",
-                        "--generate",
-                        "--num-traces",
-                        "1",
-                        "--depth",
-                        "1",
-                        "--seed",
-                        &s,
-                        "--json",
-                    ],
-                );
-                let v = json(&out);
-                match out.status.code() {
-                    Some(0) => {
-                        assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
-                        act_pass = true;
-                    }
-                    Some(13) => {
-                        assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
-                        act_fail = true;
-                    }
-                    other => {
-                        panic!("{backend} PickAct seed={seed}: unexpected exit {other:?}: {v}")
-                    }
+            let v = json(&out);
+            match out.status.code() {
+                Some(0) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    act_pass = true;
                 }
-                if act_pass && act_fail {
-                    break;
+                Some(13) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    act_fail = true;
+                }
+                other => {
+                    panic!("{backend} PickAct seed={seed}: unexpected exit {other:?}: {v}")
                 }
             }
-            assert!(
-                act_pass && act_fail,
-                "{backend}: act_pass={act_pass}, act_fail={act_fail}"
-            );
+            if act_pass && act_fail {
+                break;
+            }
         }
+        assert!(
+            act_pass && act_fail,
+            "{backend}: act_pass={act_pass}, act_fail={act_fail}"
+        );
 
         // Error branch 1 \div 0: some seeds pick A (exit 0, 2 states), some pick B (exit 255, 1 state)
         let (mut err_pass, mut err_fail) = (false, false);
@@ -532,60 +508,53 @@ fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors(
     }
 }
 
-/// A successor whose check raises still leaves TLC a draw over all the others. A compiled walk
-/// that cannot list them all must give no answer, and one that can must draw as the
-/// interpreter does
+/// A successor whose check raises still leaves TLC a draw over all the others, and every backend
+/// draws alike
 #[test]
-fn generate_draws_past_a_raising_successor_or_refuses() {
+fn generate_draws_past_a_raising_successor() {
     let dir = tempfile::tempdir().expect("tempdir");
     let from_state = "x' \\in s /\\ UNCHANGED s";
     let literal = "x' \\in {1, 2, 3} /\\ UNCHANGED s";
     let raises = |x: u32| format!("IF x = {x} THEN 1 \\div 0 = 1 ELSE TRUE");
     let raises_next = |x: u32| format!("IF x' = {x} THEN 1 \\div 0 = 1 ELSE TRUE");
     // TLC draws x = 1, x = 3 and the raising successor of each. An error Next raises ends the
-    // interpreter's draw of its action, so only one with no successor after it draws alike
-    for (name, next, constraint, exits, compiled) in [
+    // draw of its action, so x = 3 after it is never drawn
+    for (name, next, constraint, exits) in [
         (
             "SetSecondRaises",
             from_state,
             format!("CONSTRAINT C\n|{}", raises(2)),
             &[0, 12, 255][..],
-            false,
         ),
         (
             "SetFirstRaises",
             from_state,
             format!("CONSTRAINT C\n|{}", raises(1)),
             &[0, 12, 255],
-            false,
         ),
         (
             "SetActionRaises",
             from_state,
             format!("ACTION_CONSTRAINT C\n|{}", raises_next(1)),
             &[0, 12, 255],
-            false,
         ),
         (
             "NextRaises",
             "UNCHANGED s /\\ (x' = 1 \\/ x' = 1 \\div x \\/ x' = 3)",
             "|TRUE".into(),
             &[0, 255],
-            false,
         ),
         (
             "LiteralRaises",
             literal,
             format!("CONSTRAINT C\n|{}", raises(2)),
             &[0, 12, 255],
-            false,
         ),
         (
             "NextRaisesLast",
             "UNCHANGED s /\\ (x' = 1 \\/ x' = 3 \\/ x' = 1 \\div x)",
             "|TRUE".into(),
             &[0, 12, 255],
-            true,
         ),
     ] {
         let (cfg, c) = constraint.split_once('|').unwrap();
@@ -627,21 +596,12 @@ fn generate_draws_past_a_raising_successor_or_refuses() {
             for backend in [AUTO_COLD, "jit", "rustc"] {
                 let (got, v) = walk(backend, seed);
                 let at = format!("{name} seed {seed} {backend}: {v}");
-                if compiled || backend == AUTO_COLD {
-                    assert_eq!(got, code, "{at}");
-                    assert_eq!(
-                        v["simulation"]["states_generated"], want["simulation"]["states_generated"],
-                        "{at}"
-                    );
-                    assert_eq!(v["trace"], want["trace"], "{at}");
-                    continue;
-                }
-                assert_eq!(got, 1, "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                for part in ["stats", "simulation", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {at}");
-                }
+                assert_eq!(got, code, "{at}");
+                assert_eq!(
+                    v["simulation"]["states_generated"], want["simulation"]["states_generated"],
+                    "{at}"
+                );
+                assert_eq!(v["trace"], want["trace"], "{at}");
             }
         }
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), exits, "{name}");
@@ -990,7 +950,8 @@ fn a_seeded_walk_answers_where_tlcs_draws_cannot_matter() {
                 let at = format!("{name} {mode} {backend}: {text}");
                 assert_eq!(out.status.code(), Some(code), "{at}");
                 let counted = text.contains("The number of states generated:");
-                assert_eq!(counted, code != 1, "{at}");
+                // TLC counts nothing when an initial state fails
+                assert_eq!(counted, code != 1 && name != "InitFails", "{at}");
                 let why = "does not reproduce the draws of TLC's simulator for -seed";
                 assert_eq!(text.contains(why), code == 1, "{at}");
             }
@@ -1448,13 +1409,12 @@ fn generate_postcondition_liveness_and_soundness_guards() {
             args.extend([cfg, "DiningPhilosophers.tla"]);
             tlc_on(AUTO_COLD, &dp_dir, &args)
         };
-        // warpspec cannot report NoLivelock and NoStarvation jointly. TLC checks both
-        // on generated behaviors even with exhaustive cycle checking disabled
-        let refused = run("DiningPhilosophers.cfg", &["-tool"]);
-        let text = stdout(&refused);
-        assert_eq!(refused.status.code(), Some(1), "{text}");
+        // TLC checks NoLivelock and NoStarvation together on each generated behavior
+        let both = run("DiningPhilosophers.cfg", &["-tool"]);
+        let text = stdout(&both);
+        assert_eq!(both.status.code(), Some(0), "{text}");
         assert!(
-            text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
+            text.contains("The number of states generated: 201\n"),
             "{text}"
         );
         let off = run("DiningPhilosophers.cfg", &["-tool", "-lncheck", "off"]);
