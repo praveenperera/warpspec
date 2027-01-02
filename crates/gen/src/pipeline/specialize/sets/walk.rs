@@ -202,12 +202,16 @@ impl<'a> Spec<'a> {
         let ExprKind::Builtin(op @ (BuiltinId::Union | BuiltinId::BigUnion), args) = &e.kind else {
             return Ok(None);
         };
-        let parts = match (op, args.as_slice()) {
-            (BuiltinId::BigUnion, [sets]) => match &sets.kind {
-                ExprKind::SetEnum(xs) => xs,
-                _ => return Ok(None),
-            },
-            _ => args,
+        let parts = if *op == BuiltinId::BigUnion {
+            let [sets] = args.as_slice() else {
+                return Ok(None);
+            };
+            let ExprKind::SetEnum(xs) = &sets.kind else {
+                return Ok(None);
+            };
+            xs
+        } else {
+            args
         };
         let read = |s: &mut Self| -> R<Option<Vec<CanonValue>>> {
             let mut all: Vec<CanonValue> = Vec::new();

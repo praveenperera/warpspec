@@ -54,6 +54,15 @@ fn unplanned(b: BuiltinId, id: Option<ExprId>) -> Halt {
     ))
 }
 
+/// `e` under its label, where it has one
+fn unlabeled(e: &Expr) -> &Expr {
+    if let ExprKind::Label(x) = &e.kind {
+        x
+    } else {
+        e
+    }
+}
+
 impl<'a> Spec<'a> {
     pub(super) fn builtin(
         &mut self,
@@ -100,6 +109,11 @@ impl<'a> Spec<'a> {
             && let Some(finite) = self.finite_lazy(set, env, st, id)?
         {
             return Ok(finite);
+        }
+        if let (B::Cardinality, [set]) = (b, args)
+            && let Some(one) = self.one_function(set, env, st)?
+        {
+            return Ok(one);
         }
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
@@ -185,10 +199,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let inner = match &operand.kind {
-            ExprKind::Label(x) => x,
-            _ => operand,
-        };
+        let inner = unlabeled(operand);
         if let ExprKind::Tuple(xs) = &inner.kind {
             for x in xs {
                 self.value_by(x, env, st, Demand::Evaluated)?;

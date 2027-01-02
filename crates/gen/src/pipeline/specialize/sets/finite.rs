@@ -61,9 +61,10 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         let form = self.inspected(set, env, st);
-        let form = match form {
-            SetForm::Sourced(inner) => *inner,
-            form => form,
+        let form = if let SetForm::Sourced(inner) = form {
+            *inner
+        } else {
+            form
         };
         if !matches!(
             form,
@@ -143,10 +144,9 @@ impl<'a> Spec<'a> {
                 frames,
             } => {
                 let first = self.b.sites().len();
-                match self.union_parts(sets, parts, &frames, st)? {
-                    SetVal::Union(_) if self.b.sites().len() == first => Finite::Yes,
-                    _ => Finite::Unknown,
-                }
+                let union = self.union_parts(sets, parts, &frames, st)?;
+                let told = matches!(union, SetVal::Union(_)) && self.b.sites().len() == first;
+                if told { Finite::Yes } else { Finite::Unknown }
             }
             SetForm::Value {
                 expr,

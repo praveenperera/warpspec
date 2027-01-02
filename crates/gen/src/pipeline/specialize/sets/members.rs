@@ -169,7 +169,7 @@ impl<'a> Spec<'a> {
         let (Some(kind), Some(xs)) = (sorts::kind_of(x), members(set)) else {
             return false;
         };
-        let mut kinds = xs.iter().filter_map(|m| sorts::kind_of_value(m)).peekable();
+        let mut kinds = xs.iter().filter_map(sorts::kind_of_value).peekable();
         kinds.peek().is_some() && kinds.all(|k| k != kind)
     }
 
@@ -524,17 +524,16 @@ impl<'a> Spec<'a> {
             SetVal::Doubtful(set) => {
                 let unlisted = std::mem::replace(&mut self.unlisted, true);
                 let doubted = std::mem::replace(&mut self.doubted, true);
-                let r = match &**set {
+                let r = if let SetVal::Union(parts) = &**set {
                     // UnionValue.member tests the sets in the order TLC lists them
-                    SetVal::Union(parts) => self.scanned(parts.len(), true, id, |s, i| {
+                    self.scanned(parts.len(), true, id, |s, i| {
                         s.member(x.clone(), &parts[i], x_kind, st, id)
-                    }),
-                    set => {
-                        let fails = matches!(set, SetVal::Value(v) if self.of_another_kind(&x, v));
-                        self.walked(false, fails, id, |s| {
-                            s.member(x.clone(), set, x_kind, st, id)
-                        })
-                    }
+                    })
+                } else {
+                    let fails = matches!(&**set, SetVal::Value(v) if self.of_another_kind(&x, v));
+                    self.walked(false, fails, id, |s| {
+                        s.member(x.clone(), set, x_kind, st, id)
+                    })
                 };
                 (self.unlisted, self.doubted) = (unlisted, doubted);
                 r

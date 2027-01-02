@@ -777,17 +777,33 @@ impl<'a> Spec<'a> {
         };
         let mut tested = Vec::with_capacity(parts.len());
         for (form, value) in parts.into_iter().zip(&values) {
-            tested.push(match form {
-                // comparing the sets lists and normalizes each, and a listed filter tests the
-                // members it kept
-                SetForm::Filter { .. } if empty_set(value) => SetVal::Listed(Vec::new()),
-                SetForm::Value { class, .. }
-                    if class.reduces() == Some(true) && empty_set(value) =>
-                {
-                    SetVal::Listed(Vec::new())
-                }
-                SetForm::Filter { .. } | SetForm::Value { .. } => SetVal::Value(value.clone()),
-                form => self.form_val(form, st)?,
+            // comparing the sets lists and normalizes each, and a listed filter tests the
+            // members it kept
+            let listed = match &form {
+                SetForm::Filter { .. } => Some(true),
+                SetForm::Value { class, .. } => Some(class.reduces() == Some(true)),
+                SetForm::SharedDomain
+                | SetForm::Nat
+                | SetForm::Int
+                | SetForm::Strings
+                | SetForm::Interval(..)
+                | SetForm::Sequences(_)
+                | SetForm::Subset(_)
+                | SetForm::FuncSet(..)
+                | SetForm::RecordSet(_)
+                | SetForm::Product(_)
+                | SetForm::Union { .. }
+                | SetForm::BigUnion { .. }
+                | SetForm::BigUnionProduct { .. }
+                | SetForm::Intersect(..)
+                | SetForm::Difference(..)
+                | SetForm::IfSets(_)
+                | SetForm::Sourced(_) => None,
+            };
+            tested.push(match listed {
+                Some(true) if empty_set(value) => SetVal::Listed(Vec::new()),
+                Some(_) => SetVal::Value(value.clone()),
+                None => self.form_val(form, st)?,
             });
         }
         let Some(order) = order else {

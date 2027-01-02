@@ -401,8 +401,8 @@ impl<'a> Spec<'a> {
             ExprKind::SetMap(body, binds)
             | ExprKind::Quant(_, binds, body)
             | ExprKind::FuncCons(binds, body) => binds.iter().any(|b| rec(&b.set)) || rec(body),
-            ExprKind::Builtin(b, args)
-                if matches!(
+            ExprKind::Builtin(b, args) => {
+                let listed = matches!(
                     b,
                     BuiltinId::Boolean
                         | BuiltinId::Union
@@ -418,19 +418,31 @@ impl<'a> Spec<'a> {
                         | BuiltinId::TlcEval
                         | BuiltinId::ColonGt
                         | BuiltinId::AtAt
-                ) =>
-            {
-                args.iter().any(rec)
+                );
+                !listed || args.iter().any(rec)
             }
-            ExprKind::Call(id, args) if args.is_empty() && depth > 0 => {
+            ExprKind::Call(id, args) => {
                 let op = &self.input.program.ops[*id];
-                if op.params.is_empty() && !op.rec_fn {
-                    self.may_raise_non_eval(&op.body, st, depth - 1)
-                } else {
-                    true
-                }
+                let constant = args.is_empty() && depth > 0 && op.params.is_empty() && !op.rec_fn;
+                !constant || self.may_raise_non_eval(&op.body, st, depth - 1)
             }
-            _ => true,
+            ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::Primed(_)
+            | ExprKind::Prime(_)
+            | ExprKind::Fresh(_)
+            | ExprKind::CallLocal(..)
+            | ExprKind::Lambda(_)
+            | ExprKind::OpRef(_)
+            | ExprKind::Let(..)
+            | ExprKind::Except(..)
+            | ExprKind::App(..)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Temporal(..) => true,
         }
     }
 

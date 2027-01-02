@@ -72,15 +72,13 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let inner = match &sets.kind {
-            ExprKind::Label(x) => x,
-            _ => sets,
-        };
+        let inner = super::unlabeled(sets);
         if d.is_evaluated() {
             // TLC puts the sets of a literal together as they are, sorting them only later
-            let evaluated = match &inner.kind {
-                ExprKind::SetEnum(xs) => xs.as_slice(),
-                _ => std::slice::from_ref(sets),
+            let evaluated = if let ExprKind::SetEnum(xs) = &inner.kind {
+                xs.as_slice()
+            } else {
+                std::slice::from_ref(sets)
             };
             for x in evaluated {
                 self.value_by(x, env, st, Demand::Evaluated)?;
@@ -128,7 +126,7 @@ impl<'a> Spec<'a> {
         let listed = self.charge_union(walk, charge, id)?;
         let mut all = Vec::new();
         for part in &parts {
-            all.extend_from_slice(&self.set_members(part, id)?);
+            all.extend_from_slice(self.set_members(part, id)?);
         }
         if d.lists_whole() {
             self.sorted_together(&all, id)?;

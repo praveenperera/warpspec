@@ -853,3 +853,48 @@ fn the_domain_over_a_union_with_no_set_fails_once_asked() {
         ],
     );
 }
+
+/// TLC sorts the domain of a set of functions to list it. It asks whether the domain and the
+/// range are empty first, and `Cardinality` lists neither where the range has one member
+#[test]
+fn a_function_set_over_two_kinds_fails_only_where_tlc_lists_it() {
+    check_formulas(
+        &[
+            (
+                "OneFunction",
+                r"Cardinality([((1..2) \cup SUBSET {a}) -> {1}]) = 1",
+            ),
+            ("OneOverLiteral", r"Cardinality([{1, {}} -> {1}]) = 1"),
+            (
+                "NoFunction",
+                r"Cardinality([((1..2) \cup SUBSET {a}) -> {}]) = 0",
+            ),
+            (
+                "NoFunctionBound",
+                r"\A e \in [((1..2) \cup SUBSET {a}) -> {}] : FALSE",
+            ),
+        ],
+        &[
+            (
+                "Counted",
+                r"Cardinality([((1..2) \cup SUBSET {a}) -> {1,2}]) > 0",
+            ),
+            (
+                "SortedUnion",
+                r"Cardinality([({1,2} \cup {{}}) -> {1}]) = 1",
+            ),
+            (
+                "Compared",
+                r"{<<1,2,3,4>>} # [((1..2) \cup SUBSET {a}) -> {1}]",
+            ),
+            (
+                "Bound",
+                r"\A e \in [((1..2) \cup SUBSET {a}) -> {1}] : TRUE",
+            ),
+            (
+                "RangeNoSet",
+                r"Cardinality([((1..2) \cup SUBSET {a}) -> V]) > 0",
+            ),
+        ],
+    );
+}

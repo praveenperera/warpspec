@@ -10,8 +10,11 @@ use super::super::entries::{
 };
 use super::super::env::{Bound, Env};
 use super::super::sets::{Arm, Choice, TupleWidth, member_frames, ranked_fields};
+use super::super::undo::Trial;
 use super::super::varying::varies;
-use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
+use super::super::{
+    Fails, Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported,
+};
 use super::Demand;
 use super::access::SEQ_ROOM;
 use super::compare::{comparable, mixed};
@@ -21,6 +24,9 @@ use crate::pipeline::core_ir::{
     Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
+
+/// What is made of the set a [`Choice`] picks, in the frames it is evaluated in
+type OfChosen<'s, 'a> = dyn Fn(&mut Spec<'a>, (&'a Expr, &Env<'a>)) -> R<CoreVal> + 's;
 
 impl<'a> Spec<'a> {
     pub(super) fn set_literal(
@@ -595,12 +601,7 @@ impl<'a> Spec<'a> {
     }
 
     /// What `each` makes of the set `choice` picks
-    fn chosen(
-        &mut self,
-        choice: &Choice<'a>,
-        st: &St,
-        each: &dyn Fn(&mut Self, (&'a Expr, &Env<'a>)) -> R<CoreVal>,
-    ) -> R<CoreVal> {
+    fn chosen(&mut self, choice: &Choice<'a>, st: &St, each: &OfChosen<'_, 'a>) -> R<CoreVal> {
         match choice.first() {
             Arm::Tested { test, set, rest } => {
                 let test = self.truth(test, &choice.env, st, choice.what())?;
@@ -612,6 +613,82 @@ impl<'a> Spec<'a> {
             }
             Arm::Other(set) => each(self, (set, &choice.env)),
             Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    /// `[d -> r]` where no one value holds the members of `d`, which TLC sorts to list the set.
+    /// It asks both whether they are empty first
+    fn loose_func_set(
+        &mut self,
+        [(d, d_env), (r, r_env)]: [(&'a Expr, &Env<'a>); 2],
+        id: Option<ExprId>,
+        st: &St,
+        demand: Demand,
+    ) -> R<Option<CoreVal>> {
+        if !demand.lists() {
+            return Ok(None);
+        }
+        let Some(dom) = self
+            .loose_members(d, d_env, st)?
+            .filter(|xs| !xs.is_empty())
+        else {
+            return Ok(None);
+        };
+        let rng = self.value_by(r, r_env, st, demand.of_operand())?;
+        let CoreVal::Static(rng) = &rng else {
+            return Ok(None);
+        };
+        match members(rng).as_deref() {
+            Some([]) => self
+                .op(self.tree.set(Vec::new()), id)
+                .map(|set| Some(CoreVal::Static(set))),
+            Some(_) => self.sorted_together(&dom, id).map(|()| None),
+            None => self
+                .enumerable(CoreVal::Static(rng.clone()), id)
+                .map(|_| None),
+        }
+    }
+
+    /// `Cardinality([d -> {v}])` where no one value holds the members of `d`: TLC asks whether
+    /// `d` is empty and counts a range of one member, listing no function
+    pub(in crate::pipeline::specialize) fn one_function(
+        &mut self,
+        set: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<CoreVal>> {
+        let ExprKind::FuncSet(d, r) = &set.kind else {
+            return Ok(None);
+        };
+        if self.facts.effects.at(set.id()).any() {
+            return Ok(None);
+        }
+        let one = self.probe(|s| {
+            // a domain with a value of its own has no need of this, and one TLC fails to make
+            // fails first
+            match s.value(d, env, st) {
+                Err(Halt::Decline(_)) => {}
+                Ok(_) | Err(Halt::Fails(_)) => return Ok(Trial::Proof(false)),
+                Err(h @ Halt::Halted(_)) => return Err(h),
+            }
+            let listed = s.loose_members(d, env, st)?;
+            if listed.is_none_or(|xs| xs.is_empty()) {
+                return Ok(Trial::Proof(false));
+            }
+            match s.value_by(r, env, st, Demand::Normalized) {
+                Ok(CoreVal::Static(rng)) => {
+                    let lone = members(&rng).is_some_and(|xs| xs.len() == 1);
+                    Ok(Trial::Proof(lone))
+                }
+                Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
+                    Ok(Trial::Proof(false))
+                }
+                Err(h @ Halt::Halted(_)) => Err(h),
+            }
+        })?;
+        match one {
+            true => self.int(1).map(Some),
+            false => Ok(None),
         }
     }
 
@@ -627,7 +704,15 @@ impl<'a> Spec<'a> {
             self.value_by(r, r_env, st, Demand::Evaluated)?;
             return self.discarded_set(id);
         }
-        let dom = self.value_by(d, d_env, st, demand.of_walked())?;
+        let dom = match self.or_declined(|s| s.value_by(d, d_env, st, demand.of_walked()))? {
+            Some(dom) => dom,
+            None => {
+                if let Some(none) = self.loose_func_set([(d, d_env), (r, r_env)], id, st, demand)? {
+                    return Ok(none);
+                }
+                self.value_by(d, d_env, st, demand.of_walked())?
+            }
+        };
         let dom_static_empty = matches!(
             &dom,
             CoreVal::Static(dc) if matches!(dc.node(), Node::Set(xs) if xs.is_empty())
