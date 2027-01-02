@@ -1,0 +1,54 @@
+# The previous release and this build on every model of results/kept-answers, against TLC's
+# recorded answers, for pull requests (ci.yml) and releases (release.yml)
+
+name: Kept answers
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: '["ubuntu-24.04"]'
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: part ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 90
+    env:
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target/release-evidence
+            xtask -> target
+          shared-key: kept-answers
+          save-if: ${{ startsWith(matrix.part, '1/') && github.ref == 'refs/heads/master' }}
+      - name: Fetch the corpus
+        run: cargo fetch-corpus
+      - name: Build xtask
+        run: cargo build --locked --manifest-path xtask/Cargo.toml
+      - name: The previous release does what the record says
+        run: xtask/target/debug/xtask verify kept-answers baseline --shard "$PART"
+      - name: This build gives every answer the previous release gave
+        if: success() || failure()
+        run: xtask/target/debug/xtask verify kept-answers check --shard "$PART"
