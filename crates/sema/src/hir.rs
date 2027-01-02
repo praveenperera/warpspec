@@ -149,8 +149,9 @@ pub enum Entry {
 pub struct Reference {
     /// Whether this reference crosses a `SubstInNode` boundary
     pub entry: Entry,
-    /// Leading arguments added by lowering (such as `$use` or instance parameters) that were not
-    /// written at the call site
+    /// Arguments that were not written at the call site: the leading ones added by lowering (such
+    /// as `$use` or instance parameters), and the trailing ones that repeat an operator argument
+    /// as an ENABLED reads it
     pub synthetic_args: u32,
 }
 

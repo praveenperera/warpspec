@@ -10,6 +10,12 @@ use crate::overrides::StartupLiteral;
 use std::sync::Arc;
 use warpspec_syntax::lower::{Ast, Name};
 
+/// How many of the operands of a call the source did not write: those that lowering put before
+/// `args`, and those an ENABLED reads again past them
+fn unwritten_args(name: &Name, args: &[Ast], operands: &[Expr]) -> u32 {
+    name.synthetic_args() + (operands.len() - args.len()) as u32
+}
+
 impl<'a> Resolver<'a> {
     /// An argument for a parameter of arity `arity`: an operator when it is positive
     pub(super) fn arg(&mut self, a: &Ast, arity: u32) -> Expr {
@@ -265,16 +271,16 @@ impl<'a> Resolver<'a> {
                         Ok(slot) => slot,
                         Err(refused) => return refused,
                     };
-                    let args = match self.operands(name, args, &arities, &branched) {
-                        Ok(args) => args,
+                    let operands = match self.operands(name, args, &arities, &branched) {
+                        Ok(operands) => operands,
                         Err(refused) => return refused,
                     };
                     let reference = Reference {
                         entry: entry_for(wrapped, false, name.origin()),
-                        synthetic_args: name.synthetic_args(),
+                        synthetic_args: unwritten_args(name, args, &operands),
                     };
                     return mark_var(Expr::with_reference(
-                        ExprKind::CallLocal(slot, args),
+                        ExprKind::CallLocal(slot, operands),
                         reference,
                     ));
                 }
@@ -394,16 +400,19 @@ impl<'a> Resolver<'a> {
                     args.len()
                 )));
             }
-            let args = match self.operands(name, args, arities, &self.branched.of_op(id)) {
-                Ok(args) => args,
+            let operands = match self.operands(name, args, arities, &self.branched.of_op(id)) {
+                Ok(operands) => operands,
                 Err(refused) => return refused,
             };
             let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
             let reference = Reference {
                 entry: entry_for(self.op_wrapped(id), rebound, name.origin()),
-                synthetic_args: name.synthetic_args(),
+                synthetic_args: unwritten_args(name, args, &operands),
             };
-            return mark_var(Expr::with_reference(ExprKind::Call(here, args), reference));
+            return mark_var(Expr::with_reference(
+                ExprKind::Call(here, operands),
+                reference,
+            ));
         }
         if name == warpspec_syntax::lower::DECIMAL {
             return unsupported("a decimal number");

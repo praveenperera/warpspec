@@ -1220,7 +1220,8 @@ Inv == P(x)!Pair"
 /// TLC names a box of a PROPERTY by the operator it unfolded to reach it: the instance's own
 /// name for the operator the property uses (`I!T`), and the name as written inside the instance for
 /// one reached from there (`Q`). WarpSpec cut the first to `T`, and did not unfold the
-/// second through an instance with parameters. Each fails in the initial state (exit 12)
+/// second through an instance with parameters, nor name it where the instance takes an operator
+/// that the second reads in an ENABLED. Each fails in the initial state (exit 12)
 #[test]
 fn a_property_an_instance_states_is_named_as_tlc_names_it() {
     let d = r"VARIABLES c, d
@@ -1232,10 +1233,18 @@ Passes == Box
 Takes(a) == [](c = a)
 Literal == []FALSE
 Seven(v) == v = 7
-Given == [](Seven(c))";
+Given == [](Seven(c))
+Can == ENABLED (c' = 7 /\ c = 7)
+Goes == []Can
+Local == LET S == ENABLED (c' = 7 /\ c = 7) IN []S";
     for (instance, name, outer) in [
         ("I == INSTANCE D WITH c <- x, d <- x", "I", "I"),
         (PARAM.trim_end(), "P(x)", "P"),
+        (
+            "P(F(_)) == INSTANCE D WITH c <- F(x), d <- x",
+            "P(LAMBDA v : v)",
+            "P",
+        ),
     ] {
         for (used, reported) in [
             ("Box", format!("{outer}!Box")),
@@ -1245,6 +1254,8 @@ Given == [](Seven(c))";
             ("Passes", "Box".to_owned()),
             ("Literal", "FALSE".to_owned()),
             ("Given", format!("{outer}!Given")),
+            ("Goes", "Can".to_owned()),
+            ("Local", "S".to_owned()),
         ] {
             let main = format!("{COUNT}{instance}\nProp == {name}!{used}");
             let dir = tempfile::tempdir().expect("temp dir");
