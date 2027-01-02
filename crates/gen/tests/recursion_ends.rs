@@ -618,6 +618,25 @@ K(n, a) == IF n <= 0 THEN 5 ELSE K(n - 1, 12 \div (n - 120))",
     });
 }
 
+/// The calls of two paths may answer where a loop over all of them compares the forms of their
+/// values together
+#[test]
+fn calls_on_two_paths_keep_their_forms() {
+    on_checker_stack(|| {
+        stepped(
+            "Apart",
+            r"RECURSIVE K(_, _, _, _)
+K(n, p, q, s) ==
+  IF n <= 0 THEN n % 2
+  ELSE IF n \in s THEN K(n - 2, [v \in 1..2 |-> n % 2], q, s)
+  ELSE IF n \in s THEN K(n - 2, p, \A v \in s : q, 0..(n % 7))
+  ELSE K(n - 2, p, n <= n, s)",
+            r"K(2 * x, [<<x % 5>> EXCEPT ![x % 4] = 3 % 3, ![x % 2] = (x + x) % 2], x < x, {x % 7})",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
 /// A body that calls itself on two paths doubles when it is unfolded, and an argument known at
 /// compile time that ends none of its calls, or only the last of many, does not change that
 #[test]

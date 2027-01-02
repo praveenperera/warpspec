@@ -110,11 +110,11 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<Option<Evaluated>> {
-        let limits: &[u32] = match tail.once {
-            true => &[LOOP_RATHER, MAX_UNFOLD],
-            false => &[LOOP_RATHER_TWICE],
+        let rather = match tail.once {
+            true => LOOP_RATHER,
+            false => LOOP_RATHER_TWICE,
         };
-        for &most in limits {
+        for (most, carries) in [(rather, Carries::All), (MAX_UNFOLD, Carries::Sure)] {
             // one that ends by what is known is unfolded, and its value keeps what is known
             let tried = Unfolded {
                 body: call.body.id(),
@@ -133,11 +133,7 @@ impl<'a> Spec<'a> {
             if let Some(value) = value {
                 return value.map(Some);
             }
-            let kind = match most < MAX_UNFOLD && tail.once {
-                true => Carries::All,
-                false => Carries::Sure,
-            };
-            if let Some(value) = self.in_a_loop(call, tail, kind, st, d)? {
+            if let Some(value) = self.in_a_loop(call, tail, carries, st, d)? {
                 return Ok(Some(value));
             }
         }
