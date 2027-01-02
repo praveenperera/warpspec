@@ -495,7 +495,7 @@ Inv == {inv}
     // on the hashed table, as a one-word model's dense bitmap would fit this budget beside
     // the packed frontier
     let (tla_file, conf) = write_spec(dir.path(), "MidSpill", &quiet, cfg);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = crate::harness::warpspec(&[
             "check",
             arg(&tla_file),

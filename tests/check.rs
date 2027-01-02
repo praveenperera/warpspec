@@ -464,7 +464,7 @@ fn a_small_memory_budget_keeps_tlcs_counts() {
         ("tests/specs/DenseSpill.tla", "16K", (8_192, 262_145, 4)),
         ("tests/specs/LevelEndSpill.tla", "6K", (4_097, 8_177, 3)),
     ] {
-        for backend in COMPILED {
+        for backend in crate::harness::active_backends(&COMPILED) {
             for threads in ["1", "4"] {
                 for dense in [true, false] {
                     let dir = spill_dir("budget-spill");
@@ -492,7 +492,7 @@ fn a_small_memory_budget_keeps_tlcs_counts() {
 #[test]
 fn a_view_run_spills_with_tlcs_counts() {
     let dir = spill_dir("view-spill");
-    for backend in COMPILED {
+    for backend in crate::harness::active_backends(&COMPILED) {
         for (budget, kind) in [(&["--auto-ram", "128"][..], "spill"), (&[][..], "narrow")] {
             let args = [&["--threads", "4"][..], budget].concat();
             let v = check_spilling_to(&dir, backend, "specs/regress/ViewHistory.tla", &args);

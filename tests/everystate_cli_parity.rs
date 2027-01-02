@@ -343,7 +343,7 @@ fn a_late_failure_keeps_the_trace_files_before_it() {
         "LateStep.cfg",
         "INIT Init\nNEXT Next\nPROPERTY P\n",
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         // the first behavior fails in one run of 16
         let wrote = (0..8).any(|_| {
             let out_dir = tempfile::tempdir().expect("out_dir");

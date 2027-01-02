@@ -374,11 +374,6 @@ pub const RUSTC_TESTS: &[RustcTest] = &[
     },
     RustcTest {
         path: "tests/check.rs",
-        test: "built_runner",
-        reason: "builds the runner whose own command line its callers test",
-    },
-    RustcTest {
-        path: "tests/check.rs",
         test: "a_build_with_the_cache_off_never_claims_a_rustc_runner",
         reason: "tests what a rustc build reports with the cache off",
     },
@@ -441,11 +436,6 @@ pub const RUSTC_TESTS: &[RustcTest] = &[
         path: "tests/rustc_package.rs",
         test: "ring_runner",
         reason: "builds the runner whose process its tests stop, limit and resume",
-    },
-    RustcTest {
-        path: "tests/soundness_audit/support.rs",
-        test: "run_bfs_files",
-        reason: "runs the runner alone, whose summary gives a stop a check's report drops",
     },
 ];
 

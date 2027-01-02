@@ -1044,7 +1044,7 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
     );
 
     let mut interpreted = Vec::new();
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         // -generate num=3,file=PREFIX,stats=off writes 3 valid TLA+ modules
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("gen");
