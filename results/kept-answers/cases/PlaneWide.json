@@ -118,7 +118,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "interp",
@@ -163,7 +166,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -202,7 +208,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -241,7 +250,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -280,7 +292,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -325,7 +340,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -364,7 +382,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -403,7 +424,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -442,7 +466,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -481,7 +508,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -544,7 +574,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -583,7 +616,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -618,7 +654,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -653,7 +692,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 3 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -708,7 +750,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 8 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -763,7 +808,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 8 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -818,7 +866,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 8 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",
@@ -873,7 +924,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "illegal": "TLC evaluates state 8 and its successors without error (NoFailure)"
+          }
         },
         "by": {
           "engine": "jit",

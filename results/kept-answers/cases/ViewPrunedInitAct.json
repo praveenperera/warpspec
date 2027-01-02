@@ -75,54 +75,38 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Live"
-          ]
-        },
-        "trace": [
-          {
-            "x": "0",
-            "y": "3"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
           },
-          {
-            "x": "1",
-            "y": "4"
-          }
-        ],
-        "back_to": 1,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Live"
-          ]
-        },
-        "trace": [
-          {
-            "x": "0",
-            "y": "3"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
           },
-          {
-            "x": "1",
-            "y": "4"
-          }
-        ],
-        "back_to": 1,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+          "trace": "replayed",
+          "states": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

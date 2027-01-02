@@ -180,7 +180,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -235,7 +236,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -290,7 +292,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -345,7 +348,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -400,7 +404,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -455,7 +460,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -510,7 +516,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -565,7 +572,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -688,7 +696,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -739,7 +748,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -790,7 +800,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -841,7 +852,8 @@
           "back_to": 6,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

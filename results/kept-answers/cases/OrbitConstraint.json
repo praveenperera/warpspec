@@ -96,12 +96,12 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: state 2 is not a deadlock (NotDeadlocked)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 13,
@@ -110,13 +110,11 @@
               "Prop"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -126,12 +124,12 @@
           "exit": 11,
           "failure": "deadlock",
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: state 2 is not a deadlock (NotDeadlocked)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         },
         {
           "exit": 13,
@@ -140,13 +138,11 @@
               "Prop"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -188,7 +184,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -231,7 +228,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -274,7 +272,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -317,7 +316,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -360,7 +360,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -403,7 +404,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -446,7 +448,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -489,7 +492,8 @@
           "back_to": 2,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -570,27 +574,139 @@
       }
     },
     "auto_simulate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 11,
+          "counts": null,
+          "failure": "deadlock",
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "a"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 3 is not a deadlock (NotDeadlocked)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_simulate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 11,
+          "counts": null,
+          "failure": "deadlock",
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "a"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 3 is not a deadlock (NotDeadlocked)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "auto_generate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 11,
+          "counts": null,
+          "failure": "deadlock",
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "a"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 3 is not a deadlock (NotDeadlocked)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     },
     "jit_generate": {
-      "matched_tlc": {
-        "engine": "jit",
-        "fallback": null
+      "answered": {
+        "answer": {
+          "exit": 11,
+          "counts": null,
+          "failure": "deadlock",
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "a"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": [],
+          "replay": {
+            "illegal": "state 3 is not a deadlock (NotDeadlocked)"
+          }
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
       }
     }
   }

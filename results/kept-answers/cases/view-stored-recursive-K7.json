@@ -116,12 +116,12 @@
             }
           },
           "trace": {
-            "unjudged": "captured before TLC replayed traces"
+            "unjudged": "TLC refuses its own trace: TLC evaluates state 2 and its successors without error (NoFailure)"
           },
           "states": null,
-          "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }

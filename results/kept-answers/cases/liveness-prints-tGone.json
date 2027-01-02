@@ -115,13 +115,11 @@
               "Gone"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         }
       ]
     },
@@ -134,13 +132,11 @@
               "Gone"
             ]
           },
-          "trace": {
-            "unjudged": "captured before TLC replayed traces"
-          },
+          "trace": "replayed",
           "states": null,
           "prints": null,
-          "trace_prints": null,
-          "registers": null
+          "trace_prints": [],
+          "registers": []
         }
       ]
     }
@@ -182,7 +178,8 @@
             "<<\"Inv\", 6>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -225,7 +222,8 @@
             "<<\"Inv\", 6>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -270,7 +268,8 @@
             "<<\"B\", 0>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -315,7 +314,8 @@
             "<<\"B\", 0>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -360,7 +360,8 @@
             "<<\"B\", 0>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -405,7 +406,8 @@
             "<<\"B\", 0>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",
@@ -448,7 +450,8 @@
             "<<\"Inv\", 6>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "interp",
@@ -493,7 +496,8 @@
             "<<\"B\", 0>>"
           ],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": "legal"
         },
         "by": {
           "engine": "jit",

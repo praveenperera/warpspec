@@ -112,7 +112,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "interp",
@@ -151,7 +154,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -184,7 +190,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -217,7 +226,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -250,7 +262,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
@@ -289,7 +304,10 @@
           "back_to": null,
           "prints": [],
           "trace_prints": [],
-          "registers": []
+          "registers": [],
+          "replay": {
+            "unknown": "the model reads random or external values"
+          }
         },
         "by": {
           "engine": "jit",
