@@ -64,6 +64,7 @@ impl<'a> Infer<'a, '_> {
             now: none,
             next: none,
             init: true,
+            fingerprinted: false,
         };
         let first = self.act(search.init, start).unwrap_or(none);
         let first_kept = self.kept(first, none);
@@ -123,6 +124,7 @@ impl<'a> Infer<'a, '_> {
                 now,
                 next: none,
                 init: false,
+                fingerprinted: false,
             };
             if let Some(next) = self.act(action.expr, cx) {
                 made = self.join_states(made, next);
@@ -139,6 +141,7 @@ impl<'a> Infer<'a, '_> {
             now: made,
             next: made,
             init: true,
+            fingerprinted: false,
         };
         let kept = checks.constraints.iter().map(|c| c.expr);
         let stopping = match (self.input.config.expansion, self.input.request.purpose()) {
@@ -158,6 +161,7 @@ impl<'a> Infer<'a, '_> {
             now: from,
             next: cx.next,
             init: false,
+            fingerprinted: false,
         };
         for c in &checks.action_constraints {
             match self.assume(c.expr, true, step, 0) {

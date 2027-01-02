@@ -60,6 +60,18 @@ struct Cx {
     now: ShapeId,
     next: ShapeId,
     init: bool,
+    /// Whether TLC fingerprints the value, so one holding a set it cannot sort is never whole
+    fingerprinted: bool,
+}
+
+impl Cx {
+    /// This place, for a value wanted as the one read in `whole` is
+    fn fingerprinting(self, whole: Cx) -> Cx {
+        Cx {
+            fingerprinted: whole.fingerprinted,
+            ..self
+        }
+    }
 }
 
 pub(super) struct Infer<'a, 'c> {
@@ -134,6 +146,7 @@ pub(super) fn infer<'a>(
                 now: states,
                 next: states,
                 init: false,
+                fingerprinted: true,
             };
             run.eval(view, read)
         })

@@ -73,16 +73,7 @@ impl<'a> Spec<'a> {
         else {
             return all_static(vs).is_some_and(|vs| self.tree.never_sorts(&vs));
         };
-        // a member of a third kind never lies between two whose kinds never compare, but an
-        // untyped model value may lie between a typed one and another value
-        let untyped = kinds.contains(&Kind::UntypedModel);
-        let apart = |a: Kind, b: Kind| {
-            let typed = matches!(a, Kind::TypedModel(_)) || matches!(b, Kind::TypedModel(_));
-            a.never_ordered(b) && !(untyped && typed)
-        };
-        let clash =
-            (kinds.iter().enumerate()).any(|(i, &a)| kinds[..i].iter().any(|&b| apart(a, b)));
-        clash || all_static(vs).is_some_and(|vs| self.tree.never_sorts(&vs))
+        Kind::never_sort(&kinds) || all_static(vs).is_some_and(|vs| self.tree.never_sorts(&vs))
     }
 
     // construction

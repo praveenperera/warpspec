@@ -31,7 +31,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops as canon};
+use warpspec_value::canon::{CanonValue, Kind, Node, OpError, Tree, ops as canon};
 
 pub(crate) use join::joined;
 pub(crate) use project::text;
@@ -248,6 +248,37 @@ impl<'t, C: Claim> Shapes<'t, C> {
             Shape::Value(v) => Some(v),
             _ => None,
         }
+    }
+
+    /// The TLC kind every value of shape `id` has, none where they may have more than one
+    fn kind(&self, id: ShapeId<C>) -> Option<Kind> {
+        match self.get(id) {
+            Shape::Value(v) => self.tree.kind(v),
+            Shape::Atoms(vs) => {
+                let (first, rest) = vs.split_first()?;
+                let kind = self.tree.kind(first)?;
+                let alike = rest.iter().all(|v| self.tree.kind(v) == Some(kind));
+                alike.then_some(kind)
+            }
+            Shape::Int(_) => Some(Kind::Int),
+            Shape::Set { .. } => Some(Kind::Set),
+            Shape::Seq { .. }
+            | Shape::Tuple(_)
+            | Shape::Records(_)
+            | Shape::Fun { .. }
+            | Shape::Map { .. } => Some(Kind::Function),
+            Shape::Bottom | Shape::Dynamic => None,
+        }
+    }
+
+    /// Whether TLC fails to sort a set of values of shapes `ids` in every order it may list them
+    pub fn never_sorts(&self, ids: &[ShapeId<C>]) -> bool {
+        let kinds: Option<Vec<_>> = ids.iter().map(|&id| self.kind(id)).collect();
+        if kinds.is_some_and(|kinds| Kind::never_sort(&kinds)) {
+            return true;
+        }
+        let known: Option<Vec<_>> = ids.iter().map(|&id| self.known(id).cloned()).collect();
+        known.is_some_and(|values| self.tree.never_sorts(&values))
     }
 
     /// The most members a set of shape `id` has, where its shape bounds them

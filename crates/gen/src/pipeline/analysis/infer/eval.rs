@@ -38,7 +38,12 @@ impl<'a> Infer<'a, '_> {
         out
     }
 
-    fn eval_kind(&mut self, e: &'a Expr, cx: Cx) -> ShapeId {
+    fn eval_kind(&mut self, e: &'a Expr, whole: Cx) -> ShapeId {
+        // only the value itself and its parts are fingerprinted, not what computes them
+        let cx = Cx {
+            fingerprinted: false,
+            ..whole
+        };
         match &e.kind {
             ExprKind::Lit(Literal::Bool(b)) => self.s.bool(*b),
             ExprKind::Lit(Literal::Int(i)) => self.s.int(Span::new(*i, *i)),
@@ -49,8 +54,8 @@ impl<'a> Infer<'a, '_> {
             },
             ExprKind::EvalError(_) => Shapes::BOTTOM,
             ExprKind::Unsupported(_) | ExprKind::Lambda(_) | ExprKind::OpRef(_) => Shapes::DYNAMIC,
-            ExprKind::Fresh(f) => self.eval(&f.sub, cx),
-            ExprKind::Label(x) => self.eval(x, cx),
+            ExprKind::Fresh(f) => self.eval(&f.sub, whole),
+            ExprKind::Label(x) => self.eval(x, whole),
             ExprKind::Local(slot) | ExprKind::CallLocal(slot, _) => {
                 let args: &'a [Expr] = match &e.kind {
                     ExprKind::CallLocal(_, args) => args,
@@ -62,24 +67,41 @@ impl<'a> Infer<'a, '_> {
                         scoped.expr,
                         Cx {
                             env: scoped.env,
-                            ..cx
+                            ..whole
                         },
                     ),
-                    Some((Slot::Let(d), at)) => self.call(Callee::Let(d, at), args, cx),
-                    Some((Slot::Op(c), _)) => self.call(c, args, cx),
+                    Some((Slot::Let(d), at)) => self.call(Callee::Let(d, at), args, whole),
+                    Some((Slot::Op(c), _)) => self.call(c, args, whole),
                     None => Shapes::DYNAMIC,
                 }
             }
             ExprKind::Var(v) => self.read(*v, cx),
             ExprKind::Primed(v) => self.var(cx.next, *v),
-            ExprKind::Prime(x) => self.eval(x, Cx { now: cx.next, ..cx }),
+            ExprKind::Prime(x) => self.eval(
+                x,
+                Cx {
+                    now: cx.next,
+                    ..whole
+                },
+            ),
             ExprKind::Call(op, args) => {
                 if kept(self.input, *op)
                     && let Some(Some(Ok(v))) = self.input.startup.memos.get(op.index())
                 {
                     return self.s.value(v.clone());
                 }
-                self.call(Callee::Global(*op), args, cx)
+                self.call(Callee::Global(*op), args, whole)
+            }
+            ExprKind::Builtin(
+                BuiltinId::Nat
+                | BuiltinId::IntSet
+                | BuiltinId::Real
+                | BuiltinId::Strings
+                | BuiltinId::Seq,
+                _,
+            ) if whole.fingerprinted => Shapes::BOTTOM,
+            ExprKind::Builtin(BuiltinId::TlcEval, args) if let [x] = args.as_slice() => {
+                self.eval(x, whole)
             }
             ExprKind::Builtin(b, args) => self.builtin(*b, args, cx),
             ExprKind::And(xs) => self.junction(true, xs, cx),
@@ -125,7 +147,7 @@ impl<'a> Infer<'a, '_> {
                     if taken != Some(!holds)
                         && let Some(cx) = self.assume(c, holds, cx, 0)
                     {
-                        let v = self.eval(arm, cx);
+                        let v = self.eval(arm, cx.fingerprinting(whole));
                         out = self.s.join(out, v);
                     }
                 }
@@ -139,7 +161,7 @@ impl<'a> Infer<'a, '_> {
                     if taken != Some(false)
                         && let Some(cx) = self.assume(p, true, cx, 0)
                     {
-                        let v = self.eval(x, cx);
+                        let v = self.eval(x, cx.fingerprinting(whole));
                         out = self.s.join(out, v);
                     }
                     if taken == Some(true) {
@@ -148,7 +170,7 @@ impl<'a> Infer<'a, '_> {
                 }
                 match other {
                     Some(o) => {
-                        let v = self.eval(o, cx);
+                        let v = self.eval(o, whole);
                         self.s.join(out, v)
                     }
                     None => out,
@@ -156,12 +178,16 @@ impl<'a> Infer<'a, '_> {
             }
             ExprKind::Let(g, body) => {
                 let env = self.let_frame(g, cx.env, BinderSite::Let(e.id()));
-                self.eval(body, Cx { env, ..cx })
+                self.eval(body, Cx { env, ..whole })
             }
             ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, cx, e.id()),
             ExprKind::Choose(b, body) => self.choose(b, body, cx, e.id()),
             ExprKind::SetEnum(xs) => {
-                let xs: Vec<ShapeId> = xs.iter().map(|x| self.eval(x, cx)).collect();
+                let xs: Vec<ShapeId> = xs.iter().map(|x| self.eval(x, whole)).collect();
+                if whole.fingerprinted && (xs.contains(&Shapes::BOTTOM) || self.s.never_sorts(&xs))
+                {
+                    return Shapes::BOTTOM;
+                }
                 self.enumeration(xs)
             }
             ExprKind::SetFilter(b, p) => self.filter(b, p, cx, e.id()),
@@ -196,7 +222,7 @@ impl<'a> Infer<'a, '_> {
                 self.s.set(f, None)
             }
             ExprKind::Record(fs) => {
-                let fields: Vec<_> = fs.iter().map(|(n, x)| (*n, self.eval(x, cx))).collect();
+                let fields: Vec<_> = fs.iter().map(|(n, x)| (*n, self.eval(x, whole))).collect();
                 self.record(fields)
             }
             ExprKind::RecordSet(fs) => {
@@ -223,7 +249,7 @@ impl<'a> Infer<'a, '_> {
                 self.s.apply(r, key)
             }
             ExprKind::Tuple(xs) => {
-                let xs = xs.iter().map(|x| self.eval(x, cx)).collect();
+                let xs = xs.iter().map(|x| self.eval(x, whole)).collect();
                 self.tuple(xs)
             }
             ExprKind::Product(xs) => {
@@ -328,8 +354,12 @@ impl<'a> Infer<'a, '_> {
     }
 
     pub(super) fn call(&mut self, c: Callee<'a>, args: &'a [Expr], cx: Cx) -> ShapeId {
-        match self.enter(c, args, cx) {
-            Some((body, cx)) => self.body(body, cx),
+        let unlisted = Cx {
+            fingerprinted: false,
+            ..cx
+        };
+        match self.enter(c, args, unlisted) {
+            Some((body, entered)) => self.body(body, entered.fingerprinting(cx)),
             None => Shapes::DYNAMIC,
         }
     }

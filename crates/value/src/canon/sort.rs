@@ -116,6 +116,18 @@ impl Kind {
                     | (Self::Function, Self::Set)
             )
     }
+
+    /// Whether TLC fails to sort values of `kinds` in every order it may list them. One of a
+    /// third kind never lies between two whose kinds never compare, but an untyped model value
+    /// may lie between a typed one and another value
+    pub fn never_sort(kinds: &[Self]) -> bool {
+        let untyped = kinds.contains(&Self::UntypedModel);
+        let apart = |a: Self, b: Self| {
+            let typed = matches!(a, Self::TypedModel(_)) || matches!(b, Self::TypedModel(_));
+            a.never_ordered(b) && !(untyped && typed)
+        };
+        (kinds.iter().enumerate()).any(|(i, &a)| kinds[..i].iter().any(|&b| apart(a, b)))
+    }
 }
 
 /// The sort of a collection of functions
