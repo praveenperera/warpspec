@@ -1109,9 +1109,9 @@ reason = "It makes each check it made of the rustc runner of the JIT as well. Th
 
 [[replaced]]
 test = "warpspec/check::view_collapses_states_with_one_view"
-change = { weakened = "a0586293f741bbab6f200f9ed95ca6a74739c3a9871d4ca95ea51d4f23341311" }
+change = { weakened = "d0b847e74654643c5c44c2c7575d96e4a7815eaa7efbab2da976b0f0f83e79c9" }
 protected_by = ["warpspec/check::view_collapses_states_with_one_view"]
-reason = "The JIT's run moved into the loop over both compiled backends, which makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+reason = "The JIT still gives (2, 3, 2) under the VIEW. The refusals of depth-first search and random walks, checked on rustc before, are checked on the JIT too"
 
 [[replaced]]
 test = "warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"
@@ -1845,9 +1845,9 @@ reason = "The plain case with effects must be answered by the compiled engines. 
 
 [[replaced]]
 test = "warpspec/display_matrix::text_can_determine_the_verdict_and_endpoints"
-change = { weakened = "e1d1c2e97ac776a361b392f250a5a6be92aced613a412468dabeb34860302aba" }
+change = { weakened = "5037f57f78ef14a87a3d5dba8d6c015f42c748f044ab1446f4ae5449fccc926a" }
 protected_by = ["warpspec/display_matrix::text_can_determine_the_verdict_and_endpoints"]
-reason = "`{1, 2}` must be answered by the compiled engines, which stopped on both. `1..2` still stops"
+reason = "The JIT refused both forms of `ToString`. It now answers `{1, 2}` and refuses only the interval"
 
 [[replaced]]
 test = "warpspec/soundness_audit::after_run::a_possible_failure_on_an_initial_state_comes_first"
@@ -1929,9 +1929,9 @@ reason = "The compiled engines stopped on this. They must now give TLC's answer,
 
 [[replaced]]
 test = "warpspec/soundness_audit::interacting_failures::a_full_table_keeps_the_startup_prints"
-change = { weakened = "c2d689bb1b39443b452e86bb6adfb54c67880a11908bb58145beee3a4db41aab" }
+change = { weakened = "b46bded15b64da4527ee3df985920358921c980a36bc629d9d66d52ea603a05c" }
 protected_by = ["warpspec/soundness_audit::interacting_failures::a_full_table_keeps_the_startup_prints"]
-reason = "The compiled engines stopped on this. They must now give TLC's answer, as the interpreter does"
+reason = "The compiled engines refused the model. They must now stop on the full table with TLC's prints up to it, and `--compact` and `--spill` finish with all six lines"
 
 [[replaced]]
 test = "warpspec/soundness_audit::interacting_failures::a_substituted_definition_writes_its_register_at_each_use"
@@ -2013,9 +2013,9 @@ reason = "The compiled engines stopped on this. They must now give TLC's answer,
 
 [[replaced]]
 test = "warpspec/soundness_audit::startup::check_init_modes"
-change = { weakened = "a3ed0d2352a2a6bc4aa46e1dca9aa67854d04f053a2d5572117f05057b91f7cc" }
-protected_by = ["warpspec/soundness_audit::startup::init_predicates_reuse_values_but_enabled_walks_the_body"]
-reason = "A case may now require the compiled engines' answer, and most do. A walk of them still stops"
+change = { weakened = "ae9046c3343d29a0f68ddebbbc7164c678263756c166917137155513039461a9" }
+protected_by = ["warpspec/soundness_audit::startup::init_control_distinguishes_level_zero_from_the_initial_state"]
+reason = "The caller names the reason the JIT refuses a case for, or none where it must give TLC's answer"
 
 [[replaced]]
 test = "warpspec/soundness_audit::startup::init_predicates_reuse_values_but_enabled_walks_the_body"
@@ -2025,9 +2025,9 @@ reason = "The compiled engines must now answer six of the eleven cases. They sto
 
 [[replaced]]
 test = "warpspec/soundness_audit::startup::next_predicates_reuse_register_writes_and_level_reads"
-change = { weakened = "122d3db0e07fca0ff6d60cbaba5c47abb2677627e1f9f1514b299f99e31b10f6" }
+change = { weakened = "cbd4aba69dc2951f14a9e5ea81e181f0a6c954559659c96c7d02de2a05ebf33f" }
 protected_by = ["warpspec/soundness_audit::startup::next_predicates_reuse_register_writes_and_level_reads"]
-reason = "The compiled engines must now answer both models in each search. A simulation of them still stops"
+reason = "The JIT refused both cases. It must now answer the first and its random walks, and refuses only the composed one"
 
 [[replaced]]
 test = "warpspec/soundness_audit::startup_checks::a_failing_constant_level_substitution_fails_only_where_it_is_used"
@@ -2088,3 +2088,75 @@ test = "warpspec/soundness_audit::action_split::eager_argument_reads_state_befor
 change = { weakened = "fb57081026b32f4183a2e84dc57d71d5cd2fb345202cf9cadfa020698a28b0fa" }
 protected_by = ["warpspec/soundness_audit::action_split::eager_argument_reads_state_before_selection"]
 reason = "The compiled engines stopped on a depth-first error. They must now give TLC's exit 255 and trace"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::an_action_comparison_cannot_hide_a_successor"
+change = { weakened = "fd6221d754e9d0aebefbdf5af0bad7090d7aeaa07fe05ddbb9bfb5b364bd804c" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::an_action_comparison_cannot_hide_a_successor"]
+reason = "`LetHidden` was refused for a builtin the JIT lacked. It is now refused for the order of its set, and the interpreter's answer is checked as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_union::a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats"
+change = { weakened = "27a977ce9caa40dc9717068ec07b5f7a5ee59f20cb10a347c9e7f6f687b97dbc" }
+protected_by = ["warpspec/soundness_audit::lazy_union::a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats"]
+reason = "Every engine refused `SharedWalked`. All but the interpreter must now give TLC's 33 generated and 4 distinct states"
+
+[[replaced]]
+test = "warpspec/soundness_audit::liveness_atoms::a_square_action_evaluates_its_action_before_its_subscript"
+change = { weakened = "148834e188efe465c4b8b975180ee2107a7ed8c72ff7b43b4f5fb1c460e17ad6" }
+protected_by = ["warpspec/soundness_audit::liveness_atoms::a_square_action_evaluates_its_action_before_its_subscript"]
+reason = "The compiled engines could leave the composed case to the interpreter. They must now give TLC's error"
+
+[[replaced]]
+test = "warpspec/soundness_audit::liveness_atoms::an_error_in_a_fairness_subscript_stops_the_run"
+change = { weakened = "e5f0a8168467250727ef2cb903abfe4927ddda039d95ac85f722fb055a060a9f" }
+protected_by = ["warpspec/soundness_audit::liveness_atoms::an_error_in_a_fairness_subscript_stops_the_run"]
+reason = "The compiled engines could leave the run to the interpreter. They must now give TLC's error"
+
+[[replaced]]
+test = "warpspec/soundness_audit::pruned_encoding::an_error_checked_on_its_own_reads_no_value_past_its_encoding"
+change = { weakened = "e3834ef30412686c4008a6e8440a5baf699f295fe4f68b19162e8321a01f4971" }
+protected_by = ["warpspec/soundness_audit::pruned_encoding::an_error_checked_on_its_own_reads_no_value_past_its_encoding"]
+reason = "The JIT stopped for want of evidence on the unassigned successor. It must now give TLC's exit 75 and trace in every mode"
+
+[[replaced]]
+test = "warpspec/soundness_audit::sim_effects::a_failed_check_stops_the_expansion_s_effects"
+change = { weakened = "5bb2fcf2fbaaa132313bd0b39a938e602538ae370a9644a0938f46a25e15e945" }
+protected_by = ["warpspec/soundness_audit::sim_effects::a_failed_check_stops_the_expansion_s_effects"]
+reason = "The JIT asked for the interpreter. It must now give TLC's exit 12 and prints"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::enabled_distinguishes_an_unchanged_guard_from_a_witness_step"
+change = { weakened = "0cfb54984a4eeedf5804564a5e95cf8db1eb7e2eb42d82d2656abb60e4a92e7c" }
+protected_by = ["warpspec/soundness_audit::startup::enabled_distinguishes_an_unchanged_guard_from_a_witness_step"]
+reason = "The JIT refuses both forms as before, each with its own reason, and the other engines must give TLC's error"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::init_control_distinguishes_level_zero_from_the_initial_state"
+change = { weakened = "b31eda520201f60c8d291723bbd98078e355dc92a6e22203226287bd72593469" }
+protected_by = ["warpspec/soundness_audit::startup::init_control_distinguishes_level_zero_from_the_initial_state"]
+reason = "The JIT refuses the same forms as before with a reason of their own, and the other engines must give TLC's answer"
+
+[[replaced]]
+test = "warpspec/soundness_audit::temporal_shape::nonstandard_specification_shapes_and_tlcget_distinct_match_tlc"
+change = { weakened = "57064f4ecfa8768416d0c36144e6db799bdc36a7136c742c2af57e5c0ae9156d" }
+protected_by = ["warpspec/soundness_audit::temporal_shape::nonstandard_specification_shapes_and_tlcget_distinct_match_tlc"]
+reason = "The JIT refused `SpecEnabled`. It must now report TLC's deadlock with exit 11"
+
+[[replaced]]
+test = "warpspec/tlc::possible_reports_an_empty_count_after_an_assume_sets_a_record"
+change = { weakened = "7c1d865e1b37826da53e26ef0e7c7c698178dee27ade5d53ee7a3e6c2d6ff8d3" }
+protected_by = ["warpspec/tlc::possible_reports_an_empty_count_after_an_assume_sets_a_record"]
+reason = "The JIT refuses a model whose startup sets this register, as the last release did. The interpreter and the default check must still give TLC's count"
+
+[[replaced]]
+test = "xtask/fuzz::both_adapters_classify_real_backend_and_finalizer_refusals"
+change = { weakened = "9f082c280133e584afbaf8fd95400c504077b5e65e2f3540c7d0cfafda5ecfff" }
+protected_by = ["xtask/fuzz::both_adapters_classify_real_backend_and_finalizer_refusals"]
+reason = "The JIT counts a `_POSSIBLE` predicate in a table of fixed size, so that run is no refusal. The other refusals are checked as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::evaluation_order::assert_declined_after"
+change = { weakened = "339ef0505a5076aaf3855861c0493b7edb172bcb31d9370002eaa668126bd10b" }
+protected_by = ["warpspec/soundness_audit::evaluation_order::membership_normalizes_only_the_nested_sets_it_compares"]
+reason = "The helper tells more reasons for a refusal apart, each with its kind, and still requires the same report"
