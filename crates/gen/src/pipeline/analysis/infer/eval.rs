@@ -738,7 +738,7 @@ impl<'a> Infer<'a, '_> {
         if let Some(method) = FoldMethod::of(b) {
             return self.fold(method, args, cx);
         }
-        if let (B::SelectSeq, [s, _]) = (b, args) {
+        if let (B::SelectSeq | B::SortSeq, [s, _]) = (b, args) {
             let s = self.eval(s, cx);
             let (elem, len) = self.s.run(s);
             return self.s.add(Shape::Seq { elem, len });

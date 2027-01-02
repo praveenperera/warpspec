@@ -296,7 +296,7 @@ Next == x' = [i \in {Print(10,1),2} |-> Print(30,0)][Print(20,1)]",
         .collect();
     assert_eq!(
         labels,
-        [10, 20, 30].map(|n| CoreVal::Static(input.startup.tree.int(n)))
+        [10, 20, 30].map(|n| CoreVal::Static(input.startup.tree.int(n)).into())
     );
     generates(&input, end, 0);
 }

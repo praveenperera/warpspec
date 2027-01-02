@@ -3055,7 +3055,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         loops: Loops::default(),
     };
     let print = |site| Stmt::Effect {
-        effect: Effect::PrintT { value: one.clone() },
+        effect: Effect::PrintT {
+            value: one.clone().into(),
+        },
         site,
     };
     // the first effect again, inside one loop
@@ -3226,7 +3228,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             "missing_effect_phase",
             program(
                 vec![Stmt::Effect {
-                    effect: Effect::PrintT { value: x.clone() },
+                    effect: Effect::PrintT {
+                        value: x.clone().into(),
+                    },
                     site: EffectSite {
                         phase: EffectPhase::Init,
                         number: None,
@@ -3247,7 +3251,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             "unnumbered_effect",
             program(
                 vec![Stmt::Effect {
-                    effect: Effect::PrintT { value: x.clone() },
+                    effect: Effect::PrintT {
+                        value: x.clone().into(),
+                    },
                     site: successor(None),
                 }],
                 vec![Sort::Int],
@@ -3271,7 +3277,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                         site: successor(Some(1)),
                     },
                     Stmt::Effect {
-                        effect: Effect::PrintT { value: x.clone() },
+                        effect: Effect::PrintT {
+                            value: x.clone().into(),
+                        },
                         site: EffectSite {
                             again: true,
                             ..successor(Some(1))
@@ -3372,7 +3380,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     };
     assert_eq!((state_atom(vec![]), step_atom(vec![])), (None, None));
     for effect in [
-        Effect::PrintT { value: one.clone() },
+        Effect::PrintT {
+            value: one.clone().into(),
+        },
         Effect::WriteRegister {
             key: register(),
             value: one.clone(),
@@ -3416,7 +3426,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             },
             div(TempId(2)),
             Stmt::Effect {
-                effect: Effect::PrintT { value: x.clone() },
+                effect: Effect::PrintT {
+                    value: x.clone().into(),
+                },
                 site: successor(Some(1)),
             },
         ],

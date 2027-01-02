@@ -22,7 +22,9 @@ use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Delivery, Lowering, Role, u64v};
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops};
+use crate::pipeline::core_ir::{
+    CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Shown, ShownPart,
+};
 use crate::pipeline::lower::mask::{self, Bits};
 use crate::pipeline::lower::rep::Rep;
 use crate::pipeline::lower::stop::{LR, bug, carry};
@@ -268,7 +270,7 @@ impl Ctx<'_> {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         [fx, at]: [StagedVal; 2],
-        vals: &[&CoreVal],
+        vals: &[&Shown],
     ) -> LR<()> {
         let tok = b.let_val(
             "tok",
@@ -286,13 +288,18 @@ impl Ctx<'_> {
                     StagedVal::host(HostFn::PrNext, vec![out.tok.get(), StagedVal::bool(true)])?,
                 )?;
             }
-            match v {
-                CoreVal::Static(c) => out.text.push_str(&to_tlc_string(&Reader, c)),
-                CoreVal::Dynamic(..) => {
-                    let rep = self.rep_of(v)?;
-                    let x = self.operand(v, &rep)?;
-                    let x = b.let_val("shown", x)?;
-                    self.print_rep(b, &mut out, x.get(), &rep)?;
+            for part in v.parts() {
+                match part {
+                    ShownPart::Text(text) => out.text.push_str(text),
+                    ShownPart::Value(CoreVal::Static(c)) => {
+                        out.text.push_str(&to_tlc_string(&Reader, c));
+                    }
+                    ShownPart::Value(v @ CoreVal::Dynamic(..)) => {
+                        let rep = self.rep_of(v)?;
+                        let x = self.operand(v, &rep)?;
+                        let x = b.let_val("shown", x)?;
+                        self.print_rep(b, &mut out, x.get(), &rep)?;
+                    }
                 }
             }
         }

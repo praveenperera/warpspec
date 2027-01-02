@@ -349,6 +349,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::ToString => true,
                 B::Nat | B::IntSet | B::Strings | B::Real | B::JavaTime if built => true,
                 B::Permutations | B::TlcEval if built => all(args),
+                // it lists any set TLC can enumerate, an interval too
+                B::TlcEval if enum_sets || non_interval => args.iter().all(|x| {
+                    of(x)
+                        || self.class(e, frames, next) == SetClass::Enumerated
+                            && self.settled_parts(x, frames, next)
+                }),
                 B::Print if built => args.last().is_some_and(of),
                 B::RandomElement if built => self.settled_parts(&args[0], frames, next),
                 // UNION keeps the repeats of every set it lists, not of one

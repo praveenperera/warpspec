@@ -147,10 +147,11 @@ pub(crate) trait Visit<'a> {
             }
             Stmt::Effect { effect, .. } => match effect {
                 Effect::Print { value, label } => {
-                    self.read(value);
-                    self.read(label);
+                    value.values().for_each(|v| self.read(v));
+                    label.values().for_each(|v| self.read(v));
                 }
-                Effect::PrintT { value } | Effect::WriteRegister { value, .. } => self.read(value),
+                Effect::PrintT { value } => value.values().for_each(|v| self.read(v)),
+                Effect::WriteRegister { value, .. } => self.read(value),
             },
             Stmt::If {
                 cond,

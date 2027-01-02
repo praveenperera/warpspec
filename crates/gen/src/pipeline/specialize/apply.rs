@@ -133,9 +133,7 @@ impl<'a> Spec<'a> {
             return self.constructor_at(body, &inner, plan, next);
         }
         if let ExprKind::Local(slot) = &f.kind {
-            if self.effects_of(f, env).any() {
-                return None;
-            }
+            let effects = self.effects_of(f, env).any();
             let shared = match lookup(env, *slot)? {
                 (Bound::Lazy(scoped), _) => {
                     self.constructor_at(scoped.expr, &scoped.env, None, next)
@@ -146,6 +144,12 @@ impl<'a> Spec<'a> {
                 }
                 (Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
             }?;
+            // evaluating the constructor evaluates its domains alone, once for the name, and each
+            // application evaluates the body
+            if effects && (shared.binds.iter()).any(|b| self.effects_of(&b.set, &shared.env).any())
+            {
+                return None;
+            }
             // TLC keeps what a name's first use evaluated
             return Some(Constructor {
                 anew: false,

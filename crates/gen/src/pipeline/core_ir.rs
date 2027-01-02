@@ -121,13 +121,84 @@ impl Loops {
     }
 }
 
+/// What TLC writes an operand of a print as: the text of its values, and around them the text of
+/// what TLC prints by its description, as `Nat`
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Shown<V = CoreVal>(Vec<ShownPart<V>>);
+
+/// A part of a printed operand
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShownPart<V = CoreVal> {
+    Text(String),
+    /// A value, written as TLC writes it on one line
+    Value(V),
+}
+
+impl<V> From<V> for Shown<V> {
+    fn from(v: V) -> Self {
+        Self(vec![ShownPart::Value(v)])
+    }
+}
+
+impl<V> Shown<V> {
+    /// `text` alone
+    pub fn text(text: &str) -> Self {
+        Self(vec![ShownPart::Text(text.into())])
+    }
+
+    /// `parts` between `open` and `close`, with a comma between each two
+    pub fn list(open: &str, parts: Vec<Self>, close: &str) -> Self {
+        let mut out = vec![ShownPart::Text(open.into())];
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                out.push(ShownPart::Text(", ".into()));
+            }
+            out.extend(part.0);
+        }
+        out.push(ShownPart::Text(close.into()));
+        Self(out)
+    }
+
+    pub fn parts(&self) -> &[ShownPart<V>] {
+        &self.0
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().filter_map(|part| match part {
+            ShownPart::Text(_) => None,
+            ShownPart::Value(v) => Some(v),
+        })
+    }
+
+    /// The operand with `f` of each value
+    pub fn try_map<W, E>(&self, mut f: impl FnMut(&V) -> Result<W, E>) -> Result<Shown<W>, E> {
+        let parts = self.0.iter().map(|part| {
+            Ok(match part {
+                ShownPart::Text(text) => ShownPart::Text(text.clone()),
+                ShownPart::Value(v) => ShownPart::Value(f(v)?),
+            })
+        });
+        parts.collect::<Result<_, E>>().map(Shown)
+    }
+
+    /// The whole text, where `shown` gives the text of every value
+    pub fn written(&self, mut shown: impl FnMut(&V) -> Option<String>) -> Option<String> {
+        (self.0.iter())
+            .map(|part| match part {
+                ShownPart::Text(text) => Some(text.clone()),
+                ShownPart::Value(v) => shown(v),
+            })
+            .collect()
+    }
+}
+
 /// An ordered effect with no result, over Core operands or their frozen values
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Effect<V = CoreVal> {
     /// `Print(value, label)`: the label's text, then the value's
-    Print { label: V, value: V },
+    Print { label: Shown<V>, value: Shown<V> },
     /// `PrintT(value)`
-    PrintT { value: V },
+    PrintT { value: Shown<V> },
     /// `TLCSet(key, value)`
     WriteRegister { key: StartupRegister, value: V },
 }
@@ -502,11 +573,11 @@ fn init_stmts(
                     value: value(p, v)?,
                 },
                 Effect::Print { label, value: v } => InitAction::Print {
-                    label: value(p, label)?,
-                    value: value(p, v)?,
+                    label: label.try_map(|v| value(p, v))?,
+                    value: v.try_map(|v| value(p, v))?,
                 },
                 Effect::PrintT { value: v } => InitAction::PrintT {
-                    value: value(p, v)?,
+                    value: v.try_map(|v| value(p, v))?,
                 },
             })?,
         }

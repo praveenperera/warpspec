@@ -4,11 +4,11 @@ use warpspec_abi::InitEffect;
 use warpspec_lir::build::{BuildResult, ModuleBuilder, StagedVal};
 use warpspec_lir::ir::{HostFn, Int, Particle, RecoveryEffects, Revisits, Tableau, Ty};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
+use warpspec_value::canon::{CanonValue, Node, Reader, write_tlc};
 
 use super::super::core_ir::{
-    CoreProgram, Effect, InitAction, Stmt, action_needs_runtime, checks_with_effects,
-    each_search_stmt, needs_runtime,
+    CoreProgram, Effect, InitAction, Shown, ShownPart, Stmt, action_needs_runtime,
+    checks_with_effects, each_search_stmt, needs_runtime,
 };
 use super::super::types::DeclineReason;
 use super::walk::write_text;
@@ -27,6 +27,20 @@ pub(in crate::pipeline) struct RuntimePlan {
 enum StartEffect {
     Set(i64, i64),
     Print(Vec<String>),
+}
+
+/// What TLC writes an operand of a print of Init as
+fn printed(shown: &Shown<CanonValue>) -> String {
+    let mut out = String::new();
+    for part in shown.parts() {
+        match part {
+            ShownPart::Text(text) => out.push_str(text),
+            ShownPart::Value(v) => {
+                write_tlc(&Reader, v, &mut out).expect("writing to a String never fails");
+            }
+        }
+    }
+    out
 }
 
 /// The runtime the program calls, or none when it calls none. `through` holds the last
@@ -81,13 +95,10 @@ pub(in crate::pipeline) fn runtime_plan(
                         });
                     }
                 },
-                InitAction::Print { label, value } => StartEffect::Print(vec![
-                    to_tlc_string(&Reader, label),
-                    to_tlc_string(&Reader, value),
-                ]),
-                InitAction::PrintT { value } => {
-                    StartEffect::Print(vec![to_tlc_string(&Reader, value)])
+                InitAction::Print { label, value } => {
+                    StartEffect::Print(vec![printed(label), printed(value)])
                 }
+                InitAction::PrintT { value } => StartEffect::Print(vec![printed(value)]),
             },
         ));
     }
