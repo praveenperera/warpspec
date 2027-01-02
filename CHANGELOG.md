@@ -90,6 +90,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A lookup of a longer key in a function of several arguments follows TLC when it reports an error on an initial state. `LET F == [i \in SUBSET {1}, j \in {1} |-> 0] IN F = F /\ F[<<{}, 1, 2>>] = 0` in an invariant exits 255 with TLC's counts. 0.4.0 exited 75.
 - A lookup of a longer key in a function that a `LET` names compiles again, so `--cpu-backend jit` and `--compact` answer `LET F == [i \in {1}, j \in {1} |-> 0] IN F = F /\ F[<<1, 1, 2>>] = 0` with exit 75 as TLC does. They stop with exit 1 where the order of evaluation does not tell whether TLC has built the function.
 - A recursive constant function that an expression only holds in a tuple, as `Len(<<F>>) = 1` does, still takes the first parts of a longer key.
+- A function that a `LET` directly under a temporal operator names is made again at each use, as in TLC. `<>[](LET F == [i \in {1}, j \in {1} |-> x - x] IN F = F /\ F[<<1, 1, 2>>] = 0)` holds. 0.4.0 exited 255.
 - A `PROPERTY` that folds to `FALSE`, such as `IF FALSE THEN <>FALSE ELSE FALSE`, is violated on the first state with exit 12. One that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct.
 - `--cpu-backend interp` answers an invariant that is no Boolean on a successor the `CONSTRAINT` leaves out with TLC's error and exit 75. It stopped with exit 1 before.
 - Temporal properties with deeply nested `~>` and `[]<>` start without a long expansion before `Init`.

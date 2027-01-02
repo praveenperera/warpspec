@@ -114,6 +114,56 @@ fn a_long_key_finds_what_a_constraint_property_or_view_built() {
     }
 }
 
+/// TLC drops a LET or a label that leads a part of a temporal formula, so each use in the part
+/// evaluates the definition again. One inside a state predicate keeps its value. TLC 2026.11.28
+/// gives each answer
+#[test]
+fn a_let_that_leads_a_temporal_part_keeps_no_function() {
+    const READS: &str = r"LET F == [i \in {1}, j \in {1} |-> x - x] IN";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = format!(r"F = F /\ {LONG}");
+    let trace = [json!({"x":"0"})];
+    let pass = Answer::passed((3, 3, 3));
+    let error = Answer::error(255, "liveness_evaluation", (2, 2, 2), &trace);
+    for (name, test, want) in [
+        ("TemporalLet", format!("<>[]({READS} {built})"), pass),
+        ("TemporalRepeated", format!("[]<>({READS} {built})"), pass),
+        (
+            "TemporalLabel",
+            format!("<>[](lab :: ({READS} {built}))"),
+            pass,
+        ),
+        (
+            "TemporalEqual",
+            format!("<>[]({READS} ({built}) = TRUE)"),
+            pass,
+        ),
+        (
+            "TemporalNested",
+            format!("<>[]({READS} LET G == F IN G = G /\\ G[<<1, 1, 2>>] = 0)"),
+            pass,
+        ),
+        (
+            "TemporalInAnd",
+            format!(r"<>[](x \in Nat /\ ({READS} {built}))"),
+            error,
+        ),
+        (
+            "TemporalInEqual",
+            format!("<>[](({READS} {built}) = TRUE)"),
+            error,
+        ),
+    ] {
+        let tla = model(name, STEP, &test).replace(
+            "Inv ==",
+            "Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nInv ==",
+        );
+        let cfg =
+            SHARED_CFG.replace("INIT Init\nNEXT Next", "SPECIFICATION Spec") + "PROPERTY Test\n";
+        check_long_key_under(dir.path(), name, &tla, &cfg, Ok(want));
+    }
+}
+
 /// TLC takes a step that failed again with a tool that copies each unbuilt function, so the error
 /// does not come back and TLC exits 255 with the states the second pass goes on to. The compiled
 /// search records none past the error and stops. TLC 2026.11.28 gives each answer

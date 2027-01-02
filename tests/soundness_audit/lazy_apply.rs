@@ -2643,6 +2643,11 @@ const STOPS: &[&str] = &[
     "StepConstraint",
     "StepEnabled",
     "StepGuard",
+    "TemporalEqual",
+    "TemporalLabel",
+    "TemporalLet",
+    "TemporalNested",
+    "TemporalRepeated",
     "UnderPrime",
     "UnderView",
 ];
