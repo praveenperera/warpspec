@@ -1061,7 +1061,7 @@ mod tests {
     fn runtime_metadata_declares_each_call_it_schedules_by() {
         // `successors` makes the module a model whose runtime calls the host schedules
         let module = |at: &str, f: HostFn, args: Vec<V>, one_worker: bool, prints: bool| {
-            let mut b = ModuleBuilder::new();
+            let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
             for name in ["successors", "rt_start"] {
                 b.func(name, Ty::Int(Int::U32), false, |func| {
                     let mut body = func.body();
@@ -1120,7 +1120,7 @@ mod tests {
         // `rt_start` writes and prints without `one_worker` or `prints`, so a call from the
         // search or a helper it runs would hide those effects from the host's schedule
         let module = |caller: &str, callee: &str| {
-            let mut b = ModuleBuilder::new();
+            let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
             for name in ["rt_start", "replay", "helper", "successors"] {
                 b.func(name, Ty::Int(Int::U32), false, |func| {
                     let mut body = func.body();
@@ -1149,7 +1149,7 @@ mod tests {
 
     #[test]
     fn executable_slots_require_an_ordered_action_map() {
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
         builder.add_u64_const("SLOTS", 2).unwrap();
         builder
             .func("instruction", Ty::Unit, false, |f| f.body().ret_unit())

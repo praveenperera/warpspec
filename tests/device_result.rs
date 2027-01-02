@@ -22,8 +22,8 @@ use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, BfsExit, Candidate as Checked, Check, ClaimError, Edge, Emission,
     EngineStop, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault,
-    InitTail, InitialCheck, Lasso, Node, Occurrence, Predicate, Progress, Request, Search,
-    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
+    InitTail, InitialCheck, Lasso, LassoStates, Node, Occurrence, Predicate, Progress, Request,
+    Search, SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{CapacityKind, RaisedKind};
 use warpspec_gpu::abi::{
@@ -35,8 +35,8 @@ use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
 use warpspec_gpu::{SearchError, Totals, init_pruned_stop, resolve_init_stop};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{
-    self as lir_meta, ChecksRefusal, InitCutoff, InitError, LiveMeta, Liveness, ModelMeta, Pruned,
-    PrunedCodes, Stop, first_failure,
+    self as lir_meta, CheckCoverage, ChecksRefusal, InitCutoff, InitError, LiveMeta, Liveness,
+    MissingChecks, ModelMeta, PrunedChecks, PrunedCodes, Stop, first_failure,
 };
 use warpspec_trace::twopass::{Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
 use warpspec_trace::{
@@ -231,7 +231,7 @@ impl Expand for DisplayOnly {
 
 fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
     ModelMeta {
-        dropped_checks: false,
+        checks: CheckCoverage::UNPRUNED,
         name: "mock".into(),
         words: 1,
         init_generated: init.len() as u64,
@@ -244,7 +244,6 @@ fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
         runtime: None,
         uses_intern: false,
         invariant_failed: false,
-        pruned: Pruned::None,
         init_at: Vec::new(),
         tlc_action_ids: vec![0, 1, 2],
         cursor_words: 1,
@@ -289,11 +288,7 @@ fn with_pruned_init(
     init_at: Vec<u32>,
     generated: u64,
 ) -> ModelMeta {
-    m.pruned = Pruned::Checked(PrunedCodes {
-        init: codes,
-        property: warpspec_abi::PRUNED_PROPERTY,
-        truncated: warpspec_abi::PRUNED_TRUNCATED,
-    });
+    m.checks = CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(codes)));
     m.init_at = init_at;
     m.init_generated = generated;
     m
@@ -499,7 +494,7 @@ fn no_inv(_: u64) -> u32 {
 fn a_drained_search_claims_its_closing_totals_and_distinct_roots() {
     // Init generates 0, 0 again, a state the CONSTRAINT prunes that passes, then 1
     let mut m = with_pruned_init(meta(vec![0, 0, 1], true), Vec::new(), vec![0, 1, 3], 4);
-    m.pruned = Pruned::None;
+    m.checks = CheckCoverage::UNPRUNED;
     let stream = vec![
         Candidate::Kept {
             state: vec![0],
@@ -1172,7 +1167,7 @@ fn incomplete_or_corrupted_metadata_is_refused() {
         )))
     ));
     let mut m = meta(vec![0], true);
-    m.dropped_checks = true;
+    m.checks = CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
     assert!(matches!(
         admit(&m),
         Err(DeviceStop::Metadata(Metadata::Checks(
@@ -1180,7 +1175,7 @@ fn incomplete_or_corrupted_metadata_is_refused() {
         )))
     ));
     let mut m = meta(vec![0], true);
-    m.pruned = Pruned::Skipped;
+    m.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
     assert!(matches!(
         admit(&m),
         Err(DeviceStop::Metadata(Metadata::Checks(
@@ -2260,6 +2255,7 @@ fn a_liveness_pass_settles_as_the_search_or_as_its_lasso() {
                 name: "Live".to_owned().try_into().unwrap(),
             },
             initial: 0,
+            states: LassoStates::Found,
             nodes: vec![
                 node(0, real(at(0, 0, 1, Admission::New))),
                 node(1, real(at(1, 0, 2, Admission::New))),

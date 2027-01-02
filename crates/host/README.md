@@ -14,7 +14,8 @@ workspace, so run Cargo with `--manifest-path crates/host/Cargo.toml`.
 | Simulation | `crates/host/src/simulate.rs`, with claims in `crates/host/src/check_order/walk.rs` |
 | Depth-first search | `crates/host/src/dfid.rs` |
 | Liveness | `crates/host/src/liveness.rs` |
-| A model loaded from a library | `crates/host/src/model_abi.rs` |
+| A model compiled in this process | `crates/host/src/compiled.rs` |
+| A model loaded from a library (`--lib`), of any version released | `crates/host/src/model_abi/decode.rs` |
 
 ## Generated models
 

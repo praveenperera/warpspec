@@ -226,7 +226,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
     match cycle {
         None => Ok(Outcome::Passed { stats }),
         Some(cycle) => {
-            let lasso = lasso_from_lineage::<P>(&lineage, &table, meta.live.checks[cycle.check].0, &cycle)?;
+            let lasso = lasso_from_lineage::<P>(&lineage, &table, meta.live.checks[cycle.check].0, cycle)?;
             Ok(Outcome::Lasso { lasso, stats })
         }
     }

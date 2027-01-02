@@ -46,6 +46,12 @@ pub(crate) fn claim_internal(
     })
 }
 
+/// Admits how the search of `P` ended, whose builds have no action where the model names none
+pub(crate) fn admit<P: Spec>(request: warpspec_abi::wire::claim::Request, exit: warpspec_abi::wire::claim::SearchExit) -> Result<warpspec_abi::wire::claim::ExitClaim> {
+    use warpspec_abi::wire::claim::ExitClaim;
+    Ok(if P::meta().names_builds() { ExitClaim::new(request, exit)? } else { ExitClaim::unnamed(request, exit)? })
+}
+
 /// Original generated search, without the standalone driver's diagnostic passes
 pub struct ClaimSearch<'a> {
     /// The installed model the search runs, by name: the request's own model for a runner
@@ -63,7 +69,7 @@ impl WithModel for ClaimSearch<'_> {
     fn run<P: Spec>(self) -> Self::Out {
         use crate::search::{Discoveries, RouteRefusal};
         use crate::{HostExit, Registers, SeenStates};
-        use warpspec_abi::wire::claim::{BfsExit, ExitClaim, Progress, SearchExit, Stop};
+        use warpspec_abi::wire::claim::{BfsExit, Progress, SearchExit, Stop};
         let request = self.request;
         let meta = P::meta();
         if request.words.get() != P::words() as u64 || self.model != meta.name {
@@ -104,7 +110,7 @@ impl WithModel for ClaimSearch<'_> {
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
-        let mut claim = ExitClaim::new(request.clone(), outcome)?;
+        let mut claim = admit::<P>(request.clone(), outcome)?;
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }

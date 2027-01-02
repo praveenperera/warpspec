@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use warpspec_cranelift::bfs::Model;
 use warpspec_cranelift::{CompiledModel, LiveModel, StateBuf};
 use warpspec_lir::VerifiedModule;
-use warpspec_lir::ir::{Liveness, Table};
+use warpspec_lir::ir::Liveness;
 
 #[rustfmt::skip]
 #[path = "../../../model/gen/live_anglestutter.rs"]
@@ -108,25 +108,20 @@ impl Numbering {
         let Liveness::Lowered(live) = &module.live else {
             panic!("{name}: a model with liveness")
         };
-        let Some(Table::List(names)) = live.tables.get("atom_names") else {
-            panic!("{name}: no atom names")
-        };
+        let names = &live.tables.atom_names;
         assert_eq!(names.len(), rustc.names.len(), "{name}: atoms");
         let to: Vec<usize> = rustc
             .names
             .iter()
             .map(|want| {
-                let mut found = names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| matches!(n, Table::Str(n) if n == want));
+                let mut found = names.iter().enumerate().filter(|(_, n)| *n == want);
                 let (Some((at, _)), None) = (found.next(), found.next()) else {
                     panic!("{name}: {want:?} is not one of {names:?}")
                 };
                 at
             })
             .collect();
-        let states = usize::try_from(live.state_atoms).expect("a count");
+        let states = usize::try_from(live.tables.state_atoms).expect("a count");
         for (from, &at) in to.iter().enumerate() {
             assert_eq!(from < states, at < states, "{name}: atom {from}'s kind");
         }

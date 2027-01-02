@@ -305,7 +305,7 @@ impl Fixture {
         );
         f.write(
             "src/runner/native.rs",
-            "pub fn search(r: &R) -> E { model_abi::claim_alone(r) }\n",
+            "pub fn search(r: &R) -> E { compiled::claim_alone(r) }\n",
         );
         f.write(
             "src/runner/jit.rs",
@@ -2522,7 +2522,7 @@ fn single_owner_cases_the_assessment_names_fail() {
         (
             "cpu-claim-search",
             "src/dispatch.rs",
-            "pub fn s(r: &R) -> E { warpspec_host::model_abi::claim_alone(r) }",
+            "pub fn s(r: &R) -> E { warpspec_host::compiled::claim_alone(r) }",
         ),
         (
             "cpu-successors",

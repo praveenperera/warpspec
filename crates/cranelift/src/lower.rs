@@ -310,11 +310,11 @@ struct Tr<'a, 'b> {
     i128_sig: Option<ir::SigRef>,
 }
 
-/// The host passes a context for model entries. Private calls pass the import table
-/// instead, then arguments, the optional sink, and storage for an aggregate result
+/// An exported function takes its own parameters. Private calls pass the import table
+/// first, then arguments, the optional sink, and storage for an aggregate result
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entry {
-    Export { ctx: bool },
+    Export,
     Internal,
 }
 
@@ -383,7 +383,7 @@ impl<'a> Tr<'a, '_> {
         self.b.seal_block(entry);
         let params = self.b.block_params(entry);
         let params = match abi {
-            Entry::Export { ctx } => &params[usize::from(ctx)..],
+            Entry::Export => params,
             Entry::Internal => {
                 self.imports = Some(params[0]);
                 &params[1..]
@@ -397,11 +397,11 @@ impl<'a> Tr<'a, '_> {
             let ty = self.local_ty(p.local)?;
             let by_pointer = match abi {
                 Entry::Internal => register_type(ty).is_none(),
-                Entry::Export { .. } => p.pass != Pass::Value,
+                Entry::Export => p.pass != Pass::Value,
             };
             let loc = if by_pointer {
                 let mut mem = Mem::pointer(v);
-                if matches!(abi, Entry::Export { .. }) && p.pass == Pass::Ref {
+                if matches!(abi, Entry::Export) && p.pass == Pass::Ref {
                     mem.flags = mem.flags.with_readonly(true).with_can_move(true);
                 }
                 Loc::Mem(mem)

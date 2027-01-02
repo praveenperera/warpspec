@@ -35,7 +35,8 @@ fails the job, and refuses libtest arguments that could change which tests run (
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
-  ci_tests.py validate                      checks CI wiring, timings and audit skip policy
+  ci_tests.py validate                      checks CI wiring, timings, audit skip policy
+                                            and the tests workflows name
   ci_tests.py fast-local [--base REF] [--paths PATH ...] [--dry-run] [--force]
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -92,6 +93,8 @@ from typing import NoReturn
 
 from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Unclaimed, Untested, Workspace
 from ci_slice import Slice, Suite, Tests, join, read_edit, slice_of
+
+import workflow_tests
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -429,6 +432,12 @@ class Proof:
         return any(owner.name in self.packages for path in changed if (owner := workspace.owner(path)))
 
 
+def validate_test_names(root: Path, workflows: dict[str, str]) -> None:
+    """A workflow may name only tests that exist, as a filter that matches nothing passes"""
+    if wrong := workflow_tests.check(root, workflows):
+        fail("\n".join(wrong))
+
+
 def kani_crates(root: Path) -> list[str]:
     """The directories under crates/ with a Kani harness, each of which kani.yml must cover"""
     harness = re.compile(r"^\s*#\[kani::proof", re.M)
@@ -576,6 +585,7 @@ def validate():
     validate_metal(ci_workflow, releasing, metal_sources())
     validate_cuda(releasing, cuda_sources())
     validate_proofs(workspace_at(ROOT), workflows)
+    validate_test_names(ROOT, workflows)
 
 
 def cli_suites():

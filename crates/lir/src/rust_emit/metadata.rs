@@ -170,7 +170,7 @@ pub(super) fn emit_meta_consts(
         "HAS_PRUNED_CHECKS",
         "Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks",
         "bool",
-        meta.pruned_checks.to_string(),
+        meta.checks.needs_pruned_checks().to_string(),
     );
     if meta.dense_key_bits != 0 {
         put(
@@ -228,11 +228,12 @@ pub(super) fn emit_meta_consts(
             nums(&meta.tlc_action_ids),
         );
     }
+    let codes = meta.checks.pruned_codes();
     put(
         "INIT_PRUNED",
         "Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code each",
         "&[u32]",
-        nums(&meta.init_pruned),
+        nums(codes.map_or(&[], |codes| &codes.init)),
     );
     put(
         "INIT_AT",
@@ -240,21 +241,23 @@ pub(super) fn emit_meta_consts(
         "&[u32]",
         nums(&meta.init_at),
     );
-    if runner.is_none() {
-        if meta.pruned_property != 0 {
+    if runner.is_none()
+        && let Some(codes) = codes
+    {
+        if codes.property != 0 {
             put(
                 "PRUNED_PROPERTY",
                 "Pruned-state code flag for a temporal property check",
                 "u32",
-                meta.pruned_property.to_string(),
+                codes.property.to_string(),
             );
         }
-        if meta.pruned_truncated != 0 {
+        if codes.truncated != 0 {
             put(
                 "PRUNED_TRUNCATED",
                 "Pruned-state code sentinel when too many pruned failures occurred",
                 "u32",
-                meta.pruned_truncated.to_string(),
+                codes.truncated.to_string(),
             );
         }
     }

@@ -423,9 +423,6 @@ mod tests {
             schema: schema(vars),
             view: view.map(|v| schema(vec![v])),
             has_symmetry: false,
-            has_constraints: false,
-            has_action_constraints: false,
-            has_pruned_checks: false,
             has_liveness: false,
         }
     }

@@ -470,9 +470,7 @@ impl<P: Spec> Expansion<'_, P> {
         if self.built >= u64::from(u32::MAX) {
             return Err(RowStop::Damaged("missing original build evidence"));
         }
-        let action = P::meta().tlc_action_ids.get(b.slot as usize).copied()
-            .filter(|a| *a != warpspec_abi::NO_SLOT)
-            .ok_or(RowStop::Damaged("missing TLC action evidence"))?;
+        let action = P::meta().build_action(b.slot).ok_or(RowStop::Damaged("missing TLC action evidence"))?;
         if let Some(limit) = self.rows.max_set_size
             && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
         {

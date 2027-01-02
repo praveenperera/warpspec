@@ -21,7 +21,7 @@ use crate::stop::{
     TemporalFailureKind,
 };
 use crate::trace_recovery::TracedBuild;
-use crate::{ABI_VERSION, ENTRY_SYMBOL, MAX_WORDS, MIN_ABI_VERSION, WIDTHS};
+use crate::{ABI_VERSION, ENTRY_SYMBOL, MAX_WORDS, WIDTHS};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -141,7 +141,6 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
         .write_bytes(b"warpspec-abi")
         .write_bytes(b"runner-wire-2")
         .write_u32(ABI_VERSION)
-        .write_u32(MIN_ABI_VERSION)
         .write_bytes(ENTRY_SYMBOL.as_bytes())
         .write_u64(MAX_WORDS as u64),
     WIDTHS,

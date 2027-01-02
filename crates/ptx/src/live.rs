@@ -264,7 +264,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
     whole.funcs.extend(l.funcs.iter().cloned());
     whole.live = ir::Liveness::Off;
     crate::kernels::entry_points(&whole)?;
-    live_entry_points(&whole, &live)?;
+    live_entry_points(&whole, live)?;
     for (c, chk) in live.checks.iter().enumerate() {
         let edges: usize = chk.nodes.iter().map(|n| n.succ.len()).sum();
         if edges > MAX_TABLEAU_EDGES {
@@ -287,7 +287,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
             w,
             pruned: PrunedCodes::of(&whole.meta),
         },
-        live: &live,
+        live,
         sw: live.state_words() as u64,
         ew: live.step_words() as u64,
     };
@@ -305,7 +305,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
         resolve(),
     ];
     for (c, chk) in live.checks.iter().enumerate() {
-        let p = Prod::new(c, chk, &live);
+        let p = Prod::new(c, chk, live);
         funcs.extend(Sweep::ALL.iter().map(|&s| p.sweep(s)));
     }
     let mut all = data.functions(&cx)?;

@@ -9,6 +9,7 @@ pub mod analysis;
 pub mod budget;
 pub mod build;
 pub mod c;
+pub mod coverage;
 pub mod cpu;
 pub mod gpu;
 pub mod interp;
@@ -24,6 +25,7 @@ pub mod wire;
 
 pub use analysis::Division;
 pub use c::{Dialect, emit};
+pub use coverage::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;

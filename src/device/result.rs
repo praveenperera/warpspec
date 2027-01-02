@@ -20,8 +20,8 @@ use warpspec_abi::wire::claim::{
     Acceptance, Admission as ClaimAdmission, BfsExit, Candidate as ClaimCandidate, Check,
     ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
     ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
-    Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop, SuccessorCheck,
-    TemporalStatus, TrapStage, Visit,
+    LassoStates, Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop,
+    SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{
     DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, TrapReason,
@@ -990,6 +990,7 @@ fn product_lasso(
     Ok(Lasso {
         property,
         initial,
+        states: LassoStates::Found,
         nodes,
         close_to: walk.close as u64,
         acceptance: if witnesses.is_empty() {

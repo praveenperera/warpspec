@@ -183,7 +183,7 @@ impl Model {
             })
             .collect();
         let meta = ModelMeta {
-            dropped_checks: false,
+            checks: warpspec_lir::CheckCoverage::UNPRUNED,
             name: format!("golden_ewd998_n{n}"),
             words: 1,
             init_generated: init.len() as u64,
@@ -196,7 +196,6 @@ impl Model {
             runtime: None,
             uses_intern: false,
             invariant_failed: false,
-            pruned: Default::default(),
             init_at: Vec::new(),
             tlc_action_ids: Vec::new(),
             cursor_words: 1,
