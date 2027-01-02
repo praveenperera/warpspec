@@ -306,7 +306,7 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                     check(&dir).args(["--cpu-backend", cpu, "--coverage", flag, "out"]),
                     code,
                 );
-                let expected = if cpu == "auto" { "interp" } else { cpu };
+                let expected = if cpu == "auto" { "jit" } else { cpu };
                 assert_eq!(r["cpu_backend"], expected, "{r}");
                 let row = |a: &Value| json!([a["action"], a["distinct"], a["generated"]]);
                 let got: Vec<_> = r["coverage"].as_array().unwrap().iter().map(row).collect();
@@ -345,6 +345,80 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
         assert!(states.starts_with("State 1:\n/\\ x = 0\n/\\ y = 0\n\nState 2:\n"));
         assert!(states.contains(&format!("\nState {}:\n", graph.0)));
         assert!(!states.contains(&format!("\nState {}:\n", graph.0 + 1)));
+    }
+}
+
+/// A dump shows a set TLC prints by its definition so wherever the interpreter may run. A set
+/// that is none of those leaves the check on the JIT
+#[test]
+fn a_dump_keeps_the_notation_of_a_described_set() {
+    for (set, backend, shown, listed) in [
+        ("0..x", "interp", "s = 0..1", "s = {0, 1}"),
+        ("SUBSET {x}", "interp", "s = SUBSET {1}", "s = {{}, {1}}"),
+        ("{x, x + 2}", "jit", "s = {1, 3}", "s = {1, 3}"),
+    ] {
+        let dir = model();
+        let module = format!(
+            "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = {{}}\n\
+             Next == x < 3 /\\ x' = x + 1 /\\ s' = {set}\n====\n"
+        );
+        fs::write(dir.path().join("Ring.tla"), module).unwrap();
+        for flag in ["--dump-states", "--dump-dot"] {
+            let written = |cpu: &str, ran: &str| {
+                let args = ["--no-deadlock", "--cpu-backend", cpu, flag, "out"];
+                let r = run(check(&dir).args(args), 0);
+                assert_eq!(r["cpu_backend"], ran, "{set} {cpu}: {r}");
+                assert_eq!(r["stats"]["distinct"], 4, "{set} {cpu}: {r}");
+                fs::read_to_string(dir.path().join("out")).unwrap()
+            };
+            let interp = written("interp", "interp");
+            assert!(interp.contains(shown), "{set}: {interp}");
+            assert_eq!(written("auto", backend), interp, "{set}");
+            let jit = written("jit", "jit");
+            assert!(jit.contains(listed), "{set}: {jit}");
+        }
+        // coverage writes no state, so no notation is lost
+        let r = run(
+            check(&dir).args(["--no-deadlock", "--cpu", "--coverage"]),
+            0,
+        );
+        assert_eq!(r["cpu_backend"], "jit", "{set}: {r}");
+    }
+}
+
+/// A row past the one a check ends at is never built where the model keeps an arena: the
+/// successors of `{0, 1, 2}` here include one the JIT declines, and TLC stops before them
+#[test]
+fn a_row_past_the_violation_costs_an_arena_model_no_answer() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        "---- MODULE Ring ----
+EXTENDS Integers, FiniteSets
+VARIABLE f
+Init == f \\in {[i \\in 0..n |-> 0] : n \\in 0..3}
+Same == f' = [k \\in DOMAIN f \\cup {4} |-> 0]
+Mixed == Cardinality(DOMAIN f) >= 3 /\\ f' = [k \\in DOMAIN f \\cup {\"a\"} |-> 0]
+Next == Same \\/ Mixed
+Inv == DOMAIN f # {0, 1, 4}
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        for graph in [&["--coverage"][..], &["--dump-dot", "out"]] {
+            let args = ["--cpu-backend", "jit", "--threads", threads];
+            let r = run(check(&dir).args(args).args(graph), 12);
+            assert_eq!(r["violation"]["property"], "Inv", "{threads}: {r}");
+            let totals = harness::closing(&r);
+            assert_eq!(totals["generated"], 6, "{threads}: {r}");
+            assert_eq!(totals["distinct"], 6, "{threads}: {r}");
+        }
     }
 }
 

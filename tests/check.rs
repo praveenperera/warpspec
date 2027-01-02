@@ -14252,7 +14252,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
 }
 
 /// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, or
-/// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
+/// on the interpreter where the spec's prints follow each step in TLC's order, so no
 /// flag quietly builds the rustc runner with cargo
 #[test]
 fn auto_runs_every_mode_without_cargo() {
@@ -14270,8 +14270,8 @@ fn auto_runs_every_mode_without_cargo() {
             "jit",
         ),
         ("simulate", vec![sym, "--simulate", "--depth", "20"], "jit"),
-        ("coverage", vec![sym, "--coverage"], "interp"),
-        ("dump-dot", vec![sym, "--dump-dot", &dot], "interp"),
+        ("coverage", vec![sym, "--coverage"], "jit"),
+        ("dump-dot", vec![sym, "--dump-dot", &dot], "jit"),
         ("int-bits", vec![sym, "--int-bits", "32"], "jit"),
         ("dfid", vec![sym, "--dfid", "5"], "jit"),
         ("checkpoint", vec![sym, "--checkpoint", &ck], "jit"),

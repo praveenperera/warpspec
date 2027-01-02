@@ -1039,9 +1039,10 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
          Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} \
          /\\ (x < 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1)",
     );
-    let simple = model(
-        "Simple",
-        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1",
+    let interval = model(
+        "Interval",
+        "EXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = 0..0\n\
+         Next == x < 3 /\\ x' = x + 1 /\\ s' = 0..x'",
     );
     let dot = dir.path().join("graph.dot");
     let graph = ["--dump-dot", dot.to_str().unwrap()];
@@ -1060,7 +1061,7 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         (&encoding, &[][..], 2, "encoding", Some("capacity")),
         (&unsupported, &[], 7, "unsupported", Some("unsupported")),
         (&unsettled, set_size, 7, "unsettled", Some("set_charge")),
-        (&simple, &graph, 4, "declined", None),
+        (&interval, &graph, 4, "declined", None),
     ] {
         let report = check(model, "auto", extra, off, 0, "ok");
         assert_eq!(report["cpu_backend"], "interp", "{report:#}");

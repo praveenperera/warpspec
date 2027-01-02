@@ -134,7 +134,7 @@ When the interpreter answers in place of the compiled pipeline, `--json` sets `t
 
 | `fallback_kind` | Why the interpreter took over |
 | --- | --- |
-| `declined` | The compiled pipeline refused the check before any of the model's code ran: a construct it does not compile, a set or value it cannot bound at compile time, or an option only the interpreter follows, such as `--dump-dot` |
+| `declined` | The compiled pipeline refused the check before any of the model's code ran: a construct it does not compile, a set or value it cannot bound at compile time, or a result only the interpreter shows as TLC does, such as an interval in a state dump |
 | `unsupported` | The compiled search refused an operation once its code ran |
 | `unsettled` | The compiled search could not prove TLC's verdict |
 | `encoding` | A value left the compiled encoding during the search. `tier0.fallback_trap` gives the trap when the search recorded one, with the codes of `error.cause.at` |
@@ -245,7 +245,7 @@ If a user log or a pending file write fails, the check restores the previous sta
 
 If a specification calls `JsonSerialize` in a postcondition, denied access fails that postcondition. Earlier writes still take effect when the check returns a verdict.
 
-`--dump-dot`, `--dump-states` and `--coverage` run on the CPU and follow the search order of one TLC worker. Automatic selection normally uses the interpreter, which writes the dump as it searches. With a spill budget or a fixed frontier it uses the JIT. The JIT and rustc runner retain the graph in memory and write it after the search. A compiled dump can show an interval such as `1..3` as the equal set `{1, 2, 3}`. Use `--cpu-backend interp` to preserve interval notation.
+`--dump-dot`, `--dump-states` and `--coverage` run on the CPU and follow the search order of one TLC worker. Automatic selection uses the JIT as for a plain check. The JIT and the rustc runner log the steps of the search in memory and write the files after it. The interpreter writes a dump as it searches. TLC writes some sets by their definition, such as `1..3`, and a compiled search keeps only their members. Where a dumped state has a set that TLC may write so, automatic selection runs the check on the interpreter, which keeps the notation. A forced `jit` or `rustc` lists the members (`{1, 2, 3}`).
 
 None of the three takes `--compact`, `--slots`, `--continue`, `--dfid`, `--simulate`, `--generate`, `--checkpoint` or `--recover`. A check writes one of the two dumps, and `--coverage` runs beside either.
 

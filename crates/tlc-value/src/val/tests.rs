@@ -8,7 +8,7 @@ use super::items::Items;
 use super::iterate::walk;
 use super::lazy::{Lazy, LazySet, Listed, Origin};
 use super::member::{member, subseteq};
-use super::report::{check_diagnostic, tlc_prints};
+use super::report::{check_diagnostic, may_print_described, tlc_prints};
 use super::size::{lazy_len, tlc_is_empty, tlc_size};
 use super::{Dom, Value};
 use crate::list::List;
@@ -1202,4 +1202,39 @@ fn sets_of_functions_of_different_sizes_are_ordered_without_listing_either() {
         Value::enumeration(vec![Value::TRUE, Value::Int(1)], B).unwrap(),
     )));
     assert!(cmp(&mixed, &functions(1, 2), B).is_err());
+}
+
+/// Every listing of an interval, a power set or a set of permutations counts, wherever it is,
+/// and a set of the same kind of members that none of them has does not
+#[test]
+fn a_listing_of_a_described_set_is_told_from_another() {
+    let ints =
+        |xs: &[i64]| Value::set(xs.iter().map(|&i| Value::Int(i)).collect(), B, true).unwrap();
+    let sets = |xs: &[&[i64]]| Value::set(xs.iter().map(|x| ints(x)).collect(), B, true).unwrap();
+    let tuple =
+        |xs: &[i64]| Value::tuple(Items::small(xs.iter().map(|&i| Value::Int(i)).collect()));
+    let tuples =
+        |xs: &[&[i64]]| Value::set(xs.iter().map(|x| tuple(x)).collect(), B, true).unwrap();
+    for described in [
+        ints(&[5]),
+        ints(&[-1, 0, 1]),
+        sets(&[&[]]),
+        sets(&[&[], &[1], &[9], &[1, 9]]),
+        tuples(&[&[1, 2], &[2, 1]]),
+        Value::tuple(Items::small(vec![Value::Int(0), ints(&[1, 2])])),
+        Value::fun(vec![(ints(&[3, 4]), Value::Int(0))], Dom::Listed, B).unwrap(),
+    ] {
+        assert!(may_print_described(&described), "{described}");
+    }
+    for listed in [
+        Value::Int(1),
+        ints(&[]),
+        ints(&[1, 3]),
+        sets(&[&[], &[1, 9]]),
+        tuples(&[&[1, 2]]),
+        tuples(&[&[1, 3], &[3, 1]]),
+        tuple(&[1, 2, 3]),
+    ] {
+        assert!(!may_print_described(&listed), "{listed}");
+    }
 }
