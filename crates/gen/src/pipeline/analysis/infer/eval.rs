@@ -446,7 +446,7 @@ impl<'a> Infer<'a, '_> {
         self.bind_counted(binds, cx, site).0
     }
 
-    /// [`Self::bind`] and the most contexts the bounds have, where the sets' shapes bound them
+    /// [`Self::bind`] and the most contexts the bounds have, where the sizes of the sets are known
     fn bind_counted(
         &mut self,
         binds: &'a [Bind],
@@ -465,7 +465,7 @@ impl<'a> Infer<'a, '_> {
             let x = self.s.elem(set);
             let bind_site = site(u32::try_from(idx).unwrap_or(u32::MAX));
             env = self.bind_one(b, x, env, bind_site);
-            contexts = contexts.and_then(|n| n.checked_mul(self.s.most(set)?));
+            contexts = contexts.and_then(|n| n.checked_mul(self.s.told(set)?));
         }
         (env, contexts)
     }

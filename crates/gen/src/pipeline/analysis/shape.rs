@@ -265,13 +265,26 @@ impl<'t, C: Claim> Shapes<'t, C> {
     /// The most members a set of shape `id` has, where its shape bounds them. Where a value of
     /// it may be no set the bound is never zero, which would call that value an empty set
     pub fn most(&mut self, id: ShapeId<C>) -> Option<u32> {
+        self.most_of(id, true)
+    }
+
+    /// [`Self::most`] where the size of the set itself is known. How many members a set could be
+    /// drawn from does not tell how many it holds, so a guessed size does not take that
+    pub fn told(&mut self, id: ShapeId<C>) -> Option<u32> {
+        self.most_of(id, false)
+    }
+
+    fn most_of(&mut self, id: ShapeId<C>, drawn: bool) -> Option<u32> {
         if let Some(Node::Set(xs)) = self.known(id).map(CanonValue::node) {
             return u32::try_from(xs.len()).ok();
         }
         let id = self.open(id);
         match *self.get(id) {
             Shape::Set { elem, card } => {
-                let listed = self.count(elem).and_then(|n| u32::try_from(n).ok());
+                let listed = match drawn {
+                    true => self.count(elem).and_then(|n| u32::try_from(n).ok()),
+                    false => None,
+                };
                 match (card, listed) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -748,6 +761,10 @@ mod tests {
         let one = s.set(one, Some(1));
         let many = s.set(one, None);
         assert_eq!(s.most(many), None);
+        let ints = s.int(Span::new(0, 999));
+        let (some, held) = (s.set(ints, None), s.set(ints, Some(40)));
+        assert_eq!((s.most(some), s.told(some)), (Some(1000), None));
+        assert_eq!(s.told(held), Some(40));
     }
 
     #[test]
