@@ -587,11 +587,11 @@ Next == x < 2 /\\ x' = x + 1 /\\ UNCHANGED {name}\nInv == {p}!Of({name})"
 }
 
 /// TLC: a fairness D states through an operator it is passed, conjoined into the SPECIFICATION of
-/// the module that instantiates D, primes D's `c` and `d` apart as it does in a PROPERTY: `A(1) /\
-/// d' = 2` is enabled and never taken, so no behavior is fair and the property holds only where
-/// the fairness is the property. `c` and `d` substituted implicitly share their names with the
-/// module around them, where WarpSpec read the operator's `c'` as `x'` and stopped with TLC's 255
-/// for a subscript the action leaves unprimed
+/// the module that instantiates D, primes D's `c` and `d` apart as it does in a PROPERTY (exit 13
+/// for both). `A(1) /\ d' = 2` changes `c` and so is enabled except where `c` is 1, and no step of
+/// Next takes it: a fair behavior stops at 1. `c` and `d` substituted implicitly share their names
+/// with the module around them, where WarpSpec read the operator's `c'` as `x'` and stopped with
+/// TLC's error for a subscript the action leaves unprimed (exit 255)
 #[test]
 fn a_specification_reads_the_operators_an_instance_passes_to_its_fairness() {
     let d = r"VARIABLES c, d
