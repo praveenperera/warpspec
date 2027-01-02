@@ -125,23 +125,6 @@ impl<'a> Spec<'a> {
         Ok(converted)
     }
 
-    /// Declines printing a set of integers TLC may hold as an interval, which it prints as
-    /// `1..2`. It prints any other set as its members in order, as a canonical value does
-    pub(super) fn printable(
-        &self,
-        v: &CoreVal,
-        (e, env, st): (&'a Expr, &Env<'a>, &St<'a>),
-    ) -> R<()> {
-        if !may_hold_interval(&sorts::of(v)) || self.form_scope(st).enumerated(self.input, e, env) {
-            return Ok(());
-        }
-        Err(Halt::from(DeclineReason::IdentitySensitive {
-            op: None,
-            expr: None,
-            why: "a print of a set that TLC may hold, and print, as an interval".into(),
-        }))
-    }
-
     pub(in crate::pipeline::specialize) fn require_effects(&self) -> R<()> {
         if self.effects == EffectGrant::Denied {
             let why = match self.input.request.target().is_gpu() {
@@ -506,21 +489,5 @@ impl<'a> Spec<'a> {
             (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, mode)?,
         }
         Ok(())
-    }
-}
-
-/// Whether a value of sort `s` may hold a set of integers
-fn may_hold_interval(s: &Sort) -> bool {
-    match s {
-        Sort::Dynamic => true,
-        Sort::Set(e) => matches!(**e, Sort::Int) || may_hold_interval(e),
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => false,
-        Sort::Seq(e) => may_hold_interval(e),
-        Sort::Tuple(xs) => xs.iter().any(may_hold_interval),
-        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(may_hold_interval)),
-        Sort::Record(fs) => fs.values().any(may_hold_interval),
-        Sort::Function { dom, range } => {
-            matches!(**dom, Sort::Set(_)) && may_hold_interval(dom) || may_hold_interval(range)
-        }
     }
 }

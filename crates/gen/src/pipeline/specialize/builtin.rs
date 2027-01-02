@@ -127,8 +127,7 @@ impl<'a> Spec<'a> {
                 // TLC prints both arguments and returns the second
                 let label = self.shown(label, env, st)?;
                 let v = self.value(value, env, st)?;
-                self.printable(&v, (value, env, st))?;
-                let value = v.clone().into();
+                let value = self.shown_value(v.clone(), (value, env, st))?;
                 self.effect(Effect::Print { label, value }, st.mode)?;
                 return Ok(v);
             }
