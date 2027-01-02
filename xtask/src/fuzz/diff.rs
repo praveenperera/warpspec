@@ -51,8 +51,8 @@ use serde_json::json;
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
 use super::oracle::{
-    CpuBackend, CreatedModels, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered,
-    Walk, Warpspec, WsMode,
+    CpuBackend, CreatedModels, Engine, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck,
+    Unanswered, Walk, Warpspec, WsMode,
 };
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
@@ -92,6 +92,11 @@ pub enum Check {
     ContinueTlc,
     Simulate,
     Generate,
+    ExactInterp,
+    ExactAuto,
+    ExactPromoted,
+    ExactJit,
+    ExactJitCompact,
 }
 
 impl std::fmt::Display for Check {
@@ -101,6 +106,30 @@ impl std::fmt::Display for Check {
 }
 
 impl Check {
+    /// The check of `fuzz promoted` that runs `engine`. These checks stay out of
+    /// [`Check::all`], so no template selects them by default
+    pub fn exact(engine: Engine) -> Check {
+        match engine {
+            Engine::Interp => Check::ExactInterp,
+            Engine::Auto => Check::ExactAuto,
+            Engine::Promoted => Check::ExactPromoted,
+            Engine::Jit => Check::ExactJit,
+            Engine::JitCompact => Check::ExactJitCompact,
+        }
+    }
+
+    /// The engine of an exact check
+    pub fn engine(self) -> Option<Engine> {
+        match self {
+            Check::ExactInterp => Some(Engine::Interp),
+            Check::ExactAuto => Some(Engine::Auto),
+            Check::ExactPromoted => Some(Engine::Promoted),
+            Check::ExactJit => Some(Engine::Jit),
+            Check::ExactJitCompact => Some(Engine::JitCompact),
+            _ => None,
+        }
+    }
+
     pub fn all() -> Vec<Check> {
         vec![
             Check::Bfs,
@@ -140,6 +169,11 @@ impl Check {
             Check::ContinueTlc => "continue-tlc",
             Check::Simulate => "simulate",
             Check::Generate => "generate",
+            Check::ExactInterp => Engine::Interp.label(),
+            Check::ExactAuto => Engine::Auto.label(),
+            Check::ExactPromoted => Engine::Promoted.label(),
+            Check::ExactJit => Engine::Jit.label(),
+            Check::ExactJitCompact => Engine::JitCompact.label(),
         }
     }
 
@@ -154,6 +188,10 @@ impl Check {
     pub fn mode(self) -> ModeSpec {
         let (reference, search, storage) = match self {
             Check::Bfs
+            | Check::ExactInterp
+            | Check::ExactAuto
+            | Check::ExactPromoted
+            | Check::ExactJit
             | Check::Interp
             | Check::DefaultInts
             | Check::ColdAuto
@@ -161,7 +199,9 @@ impl Check {
             | Check::Threads
             | Check::ThreadsJit
             | Check::ThreadsInterp => (Reference::TlcBfs, Search::Bfs, Storage::Exact),
-            Check::Compact => (Reference::TlcBfs, Search::Bfs, Storage::Compact),
+            Check::Compact | Check::ExactJitCompact => {
+                (Reference::TlcBfs, Search::Bfs, Storage::Compact)
+            }
             Check::Spill => (Reference::TlcBfs, Search::Bfs, Storage::Spill),
             Check::Continue => (Reference::TlcContinue, Search::Continue, Storage::Exact),
             Check::ContinueTlc | Check::ContinueDeadlock => (
@@ -557,6 +597,9 @@ impl Drop for Session<'_> {
 struct Rules {
     pass_depth: bool,
     violations: bool,
+    /// Compare exit status, counts and trace on every outcome, and take every stop as no
+    /// answer
+    exact: bool,
 }
 
 impl Rules {
@@ -569,6 +612,7 @@ impl Rules {
             // TLC omits the depth of a completed DFID run
             pass_depth: check != Check::Dfid,
             violations: continued,
+            exact: check.engine().is_some(),
         }
     }
 }
@@ -780,7 +824,10 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             )],
         };
     }
-    if ws.outcome == Outcome::Unanswered(Unanswered::InitEncoding) && reference.outcome.answered() {
+    if !rules.exact
+        && ws.outcome == Outcome::Unanswered(Unanswered::InitEncoding)
+        && reference.outcome.answered()
+    {
         return CheckResult::Mismatch {
             mismatches: vec![mismatch(
                 Field::InitEncoding,
@@ -876,6 +923,34 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             && a != b
         {
             out.push(mismatch(Field::ExitCode, a.to_string(), b.to_string()));
+        } else if rules.exact && reference.exit != ws.exit {
+            out.push(mismatch(
+                Field::ExitCode,
+                format!("{:?}", reference.exit),
+                format!("{:?}", ws.exit),
+            ));
+        }
+        if rules.exact {
+            if !full_search && let Some(r) = reference.stats {
+                let w = ws.stats;
+                for (name, a, b) in [
+                    (Field::Distinct, r.distinct, w.map(|s| s.distinct)),
+                    (Field::Generated, r.generated, w.map(|s| s.generated)),
+                ] {
+                    if Some(a) != b {
+                        out.push(mismatch(name, a.to_string(), opt(b)));
+                    }
+                }
+            }
+            if !reference.finite_trace && !ws.finite_trace {
+                let (a, b) = (reference.evidence.trace_len(), ws.evidence.trace_len());
+                if a != b {
+                    out.push(mismatch(Field::Trace, a.to_string(), b.to_string()));
+                } else if reference.evidence.last_state() != ws.evidence.last_state() {
+                    let last = |r: &Run| r.evidence.last_state().unwrap_or_default();
+                    out.push(mismatch(Field::Trace, last(reference), last(ws)));
+                }
+            }
         }
         if !rules.violations {
             match (&reference.outcome, &ws.outcome) {
@@ -1573,7 +1648,7 @@ impl Shrink for Case {
     }
 }
 
-fn write_case(dir: &Path, module: &str, tla: &str, cfg: &str) -> Result<()> {
+pub(super) fn write_case(dir: &Path, module: &str, tla: &str, cfg: &str) -> Result<()> {
     fs::create_dir_all(dir).wrap_err_with(|| format!("create {}", dir.display()))?;
     fs::write(dir.join(format!("{module}.tla")), tla)?;
     fs::write(dir.join(format!("{module}.cfg")), cfg)?;
@@ -1809,6 +1884,11 @@ fn ws_mode(check: Check, dfid: u32) -> WsMode {
         Check::ContinueTlc => WsMode::ContinueTlc,
         Check::Simulate => WsMode::Walk(Walk::Simulate),
         Check::Generate => WsMode::Walk(Walk::Generate),
+        Check::ExactInterp => WsMode::Exact(Engine::Interp),
+        Check::ExactAuto => WsMode::Exact(Engine::Auto),
+        Check::ExactPromoted => WsMode::Exact(Engine::Promoted),
+        Check::ExactJit => WsMode::Exact(Engine::Jit),
+        Check::ExactJitCompact => WsMode::Exact(Engine::JitCompact),
     }
 }
 

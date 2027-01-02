@@ -212,6 +212,13 @@ impl Evidence {
         self.states.len()
     }
 
+    /// The last state's assignments on one line
+    pub(crate) fn last_state(&self) -> Option<String> {
+        let state = self.states.last()?;
+        let vars: Vec<String> = state.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        Some(vars.join(", "))
+    }
+
     pub(crate) fn unwitnessed(&self) -> Option<&str> {
         let (name, outcome) = self.postcondition_failure.as_ref()?;
         (*outcome == PostFailure::Unwitnessed).then_some(name)

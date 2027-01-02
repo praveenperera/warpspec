@@ -162,6 +162,9 @@ pub struct Run {
     pub(super) continued_traces: BTreeMap<String, Evidence>,
     /// The counts, meaningful for a search that went to its end
     pub stats: Option<Stats>,
+    /// The process's exit status, absent when no process exited
+    #[serde(skip)]
+    pub exit: Option<i32>,
     /// The counterexample's length in states
     pub trace: Option<u64>,
     /// Whether `trace` represents a finite prefix violation (invariant, deadlock, initial-state
@@ -210,6 +213,7 @@ impl Run {
             replay_failure: None,
             continued_traces: BTreeMap::new(),
             stats: None,
+            exit: None,
             trace: None,
             finite_trace: false,
             violations: None,
@@ -310,6 +314,49 @@ pub enum WsMode {
     Dfid(u32),
     /// The breadth-first search on one thread under a zero-rustc backend
     Backend(CpuBackend),
+    /// One engine of `fuzz promoted`, with `--no-cache --threads 1`
+    Exact(Engine),
+}
+
+/// The engines `fuzz promoted` compares with TLC on every model
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum Engine {
+    Interp,
+    /// The default selection
+    Auto,
+    /// The default selection whose interpreter probe gives up after one state
+    Promoted,
+    Jit,
+    /// `--cpu-backend jit --compact 1024`
+    JitCompact,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 5] = [
+        Engine::Interp,
+        Engine::Auto,
+        Engine::Promoted,
+        Engine::Jit,
+        Engine::JitCompact,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Interp => "exact-interp",
+            Engine::Auto => "exact-auto",
+            Engine::Promoted => "exact-promoted",
+            Engine::Jit => "exact-jit",
+            Engine::JitCompact => "exact-jit-compact",
+        }
+    }
+
+    fn backend(self) -> CpuBackend {
+        match self {
+            Engine::Interp => CpuBackend::Interp,
+            Engine::Auto | Engine::Promoted => CpuBackend::Auto,
+            Engine::Jit | Engine::JitCompact => CpuBackend::Jit,
+        }
+    }
 }
 
 impl TlcMode {
@@ -366,6 +413,7 @@ impl WsMode {
             Self::Compact => "compact".into(),
             Self::Spill => "spill".into(),
             Self::Backend(b) => format!("backend-{}", b.name()),
+            Self::Exact(e) => e.label().into(),
         }
     }
 
@@ -378,7 +426,8 @@ impl WsMode {
     }
 
     pub(super) fn missing_execution(self, run: &Run) -> Option<(Unanswered, String)> {
-        if self.compatibility().is_some() {
+        // an exact check counts every answer that agrees, whichever engine gave it
+        if self.compatibility().is_some() || matches!(self, Self::Exact(_)) {
             return None;
         }
         if self == Self::Threads(CpuBackend::Interp) && !run.fallback {
@@ -426,6 +475,7 @@ impl WsMode {
         match self {
             WsMode::Backend(b) | WsMode::Threads(b) => b,
             WsMode::DefaultInts => CpuBackend::Interp,
+            WsMode::Exact(e) => e.backend(),
             WsMode::Walk(_) | WsMode::ContinueTlc => CpuBackend::Auto,
             _ => CpuBackend::Rustc,
         }
@@ -785,6 +835,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         _ => Outcome::Unanswered(Unanswered::Tlc),
     };
     let mut run = Run::new(outcome, first_error);
+    run.exit = code;
     // an invariant evaluation error can put its arithmetic cause on the next line
     if matches!(run.outcome, Outcome::EvalError(_) | Outcome::Rejected(_)) {
         run.integer_limit = out
@@ -1001,6 +1052,23 @@ impl Warpspec {
         if mode.integer_policy() == IntegerPolicy::Tlc {
             cmd.arg("--tlc-ints");
         }
+        if let WsMode::Exact(engine) = mode {
+            cmd.env("CUDA_VISIBLE_DEVICES", "")
+                .args(["--no-cache", "--threads", "1"]);
+            if engine.backend() != CpuBackend::Auto {
+                cmd.args(["--cpu-backend", engine.backend().name()]);
+            }
+            match engine {
+                Engine::Promoted => {
+                    cmd.env("WARPSPEC_TIER0_MAX_STATES", "1");
+                }
+                Engine::JitCompact => {
+                    cmd.args(["--compact", "1024"]);
+                }
+                Engine::Interp | Engine::Auto | Engine::Jit => {}
+            }
+            return cmd;
+        }
         if mode == WsMode::Backend(CpuBackend::Auto) {
             cmd.args(["--threads", "1"]);
             cmd.env("WARPSPEC_CACHE_DIR", dir.join("cold-cache"));
@@ -1013,7 +1081,11 @@ impl Warpspec {
             .arg("--cache-dir")
             .arg(&self.cache_dir);
         match mode {
-            WsMode::Bfs | WsMode::DefaultInts | WsMode::Threads(_) | WsMode::Backend(_) => {}
+            WsMode::Bfs
+            | WsMode::DefaultInts
+            | WsMode::Threads(_)
+            | WsMode::Backend(_)
+            | WsMode::Exact(_) => {}
             WsMode::Compact => {
                 cmd.args(["--compact", "2^14"]);
             }
@@ -1065,7 +1137,12 @@ impl Warpspec {
                     Err(e) => return Ok(Run::new(Outcome::Fault, format!("no JSON report: {e}"))),
                 };
                 let parsed = parse_native_mode(&raw, c.status.code(), mode);
-                let mut run = tlc.check_report(dir, module, &raw, parsed);
+                // exact checks compare the trace itself with TLC's
+                let mut run = if matches!(mode, WsMode::Exact(_)) {
+                    parsed
+                } else {
+                    tlc.check_report(dir, module, &raw, parsed)
+                };
                 if run.outcome == Outcome::Fault && run.detail.is_empty() {
                     run.detail = one_line(&util::tail_lines(&c.stderr, 5));
                 }
@@ -1274,6 +1351,7 @@ fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Ru
     };
     let cache = report.cache.take();
     let mut run = native_result(raw, report, code, backend);
+    run.exit = code;
     if let Some(cache) = cache {
         use super::diff::CacheState;
         run.cache = match cache.hit {
