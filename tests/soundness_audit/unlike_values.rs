@@ -132,3 +132,44 @@ crate::support::case_tests! {
     string_key_of_a_sequence => Case { init: r"x = {[i \in 1..2 |-> i]} /\ y = 0", next: r#"x' = {[z EXCEPT !["a"] = 9] : z \in x} /\ y' = y"#, inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = {<<1, 2>>}, y = 0"] },
     set_key_of_a_sequence => Case { init: r"x = {[i \in 1..2 |-> i]} /\ y = 0", next: r"x' = {[z EXCEPT ![{}] = 9] : z \in x} /\ y' = y", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = {<<1, 2>>}, y = 0"] },
 }
+
+crate::support::case_tests! {
+    /// An error that prints a set sorts the set first, so where the set has no order TLC reports
+    /// the sort, whose exit is not that of the module's own error
+    an_error_that_prints_a_set_sorts_it_first, answers;
+    length => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Len({x, TRUE})", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    length_of_a_set_with_an_order => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Len({0, 5})", inv: "TRUE", view: "", exit: 255, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    length_of_a_function => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Len(0 :> x)", inv: "TRUE", view: "", exit: 255, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    length_of_nested => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Len({{x}, {TRUE}})", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    length_of_functions => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Len([{x, TRUE} -> {1}])", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    head => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Head({x, TRUE})", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    tail => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Tail({x, TRUE})", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    append => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Append({x, TRUE}, 1)", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    merge => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = ((1 :> 1) @@ {x, TRUE})", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    slice_past_the_end => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = SubSeq(<<{x, TRUE}>>, 2, 3)", inv: "TRUE", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    appended_member => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = Len(Append(<<>>, {x, TRUE}))", inv: "TRUE", view: "", exit: 0, counts: (5, 6, 5), trace: &[] },
+}
+
+crate::support::case_tests! {
+    /// TLC keeps a domain, a set of functions and a function's keys as written until it lists
+    /// them, and only then is a set such as `{0, "a"}` an error
+    a_set_tlc_never_lists_needs_no_order, answers;
+    domain_beside_what_is_read => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"<<DOMAIN [z \in {x, "a"} |-> 1], 2>>[2] = 2"#, view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    domain_in_an_unread_field => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"[a |-> DOMAIN [z \in {x, "a"} |-> 1], b |-> x].b = x"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    domain_that_is_read => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"<<DOMAIN [z \in {x, "a"} |-> 1], 2>>[1] = {x, "a"}"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    functions_to_one_value => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "Cardinality([{x, TRUE} -> {1}]) = 1", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    functions_to_two_values => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "Cardinality([{x, TRUE} -> {1, 2}]) = 4", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    filtered_sets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"{s \in {{x, 1}, {"a"}} : "a" \in s} = {{"a"}}"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    filtered_empty_sets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"{s \in {{}, {{}}} \cup {{x}} : s # {x}} = {{}, {{}}}", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+}
+
+crate::support::case_tests! {
+    /// `f @@ g` asks each key of `g` whether it equals one of `f`, and lists neither domain
+    merged_keys_compare_as_any_two_values, answers;
+    unlike_keys => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"((x :> 1) @@ ("a" :> 2)) # <<>>"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    unlike_keys_reversed => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"(("a" :> 2) @@ (x :> 1)) # <<>>"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    tuple_and_record => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "((<<x>> :> 5) @@ ([a |-> x, b |-> 0] :> 5)) # <<>>", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    model_value => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "((m :> 1) @@ (x :> 2))[x] = 2", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    injective => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"x < 2 \/ Cardinality(DOMAIN ((20 :> x) @@ (10 :> TRUE))) = 2", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    tuples_of_two_lengths => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "((<<x>> :> 1) @@ (<<x, TRUE>> :> 2))[<<x>>] = 1", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+}
