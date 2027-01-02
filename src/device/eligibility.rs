@@ -39,11 +39,11 @@ use warpspec_lir::{
     meta::ViewMode,
 };
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Platform {
-    Metal,
     Cuda,
+    Metal,
 }
 
 impl From<Backend> for Platform {
@@ -341,7 +341,12 @@ pub(super) fn cpu_alone(selection: Selection) -> Option<Cpu> {
 
 /// The compiler and device a GPU run uses
 pub(super) fn target(cuda: Cuda) -> Backend {
-    match (platform(cuda), cuda.compiler) {
+    target_on(platform(cuda), cuda)
+}
+
+/// The compiler a run on `platform` uses, whether or not this system has that GPU
+pub(super) fn target_on(platform: Platform, cuda: Cuda) -> Backend {
+    match (platform, cuda.compiler) {
         (Platform::Metal, _) => Backend::Metal,
         (Platform::Cuda, Some(CudaBackend::Nvrtc)) => Backend::Cuda(CudaCompiler::Nvrtc),
         (Platform::Cuda, Some(CudaBackend::Ptx) | None) => Backend::Cuda(CudaCompiler::DirectPtx),
@@ -577,7 +582,7 @@ fn on_device(
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Refusal> {
-    probe_device(cuda).map_err(Refusal::Declined)?;
+    probe_device(platform(cuda), cuda.device).map_err(Refusal::Declined)?;
     starts(output);
     let started = Instant::now();
     let live = request.liveness;
@@ -1058,13 +1063,14 @@ pub(super) fn no_gpu_env() -> Option<Blocker> {
         })
 }
 
-/// The name of the device a check would run on, or why this machine has none
-pub(super) fn probe_device(cuda: Cuda) -> Result<String, Blocker> {
+/// The name of the GPU of `platform` numbered `device` that a check would run on, or why this
+/// machine has none
+pub(super) fn probe_device(platform: Platform, device: Option<u16>) -> Result<String, Blocker> {
     if let Some(b) = no_gpu_env() {
         return Err(b);
     }
-    let device = cuda.device.unwrap_or(0);
-    match platform(cuda) {
+    let device = device.unwrap_or(0);
+    match platform {
         Platform::Metal if device != 0 => Err(Blocker::new(
             Kind::Device,
             format!("--gpu-device {device}: Metal checks on the system's GPU, device 0"),
@@ -1188,7 +1194,7 @@ fn claim<'a>(
             if let Some(settled) = engines.tier0.look(output) {
                 return Err(Unclaimed::Settled(Box::new(settled)));
             }
-            probe_device(cuda).map_err(Refusal::Declined)?;
+            probe_device(platform(cuda), cuda.device).map_err(Refusal::Declined)?;
         }
     }
     let snapshot = snapshot(ready)?;
@@ -1431,7 +1437,7 @@ fn build_place(cuda: Cuda) -> Result<(BuildFor, String), Blocker> {
         Platform::Cuda => arch_env(),
     };
     let Some(arch) = arch else {
-        let name = probe_device(cuda)?;
+        let name = probe_device(platform(cuda), cuda.device)?;
         return Ok((BuildFor::Device(cuda.device.unwrap_or(0).into()), name));
     };
     match Arch::parse(&arch) {
