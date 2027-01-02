@@ -119,7 +119,7 @@ impl Newest {
     }
 
     /// The states kept so far from the parent of `node`
-    fn from_parent(&self, node: &Node) -> u64 {
+    fn of_parent(&self, node: &Node) -> u64 {
         match node.level == self.level && node.parent == self.parent {
             true => self.from_parent,
             false => 0,
@@ -131,7 +131,7 @@ impl Newest {
             level: node.level,
             parent: node.parent,
             on_level: self.on_level(node) + 1,
-            from_parent: self.from_parent(node) + 1,
+            from_parent: self.of_parent(node) + 1,
         };
     }
 }
@@ -348,7 +348,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Some(Slots::Level(n)) => full(Some(n), on_level),
             // Init has no parent: its states reach the spilled table in parts
             Some(Slots::Expansion(n)) => {
-                node.parent.is_some() && full(Some(n), self.newest.from_parent(node))
+                node.parent.is_some() && full(Some(n), self.newest.of_parent(node))
             }
         };
         if slots {
