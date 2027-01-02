@@ -46,6 +46,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
 - `SYMMETRY` with a `VIEW` that leaves out a stored function is refused where the answer depends on the order TLC compares variables in.
+- Each bound of a quantifier, a set map or an action is listed before the next one is evaluated, so `\A i \in 5, j \in H : P` fails on `5` and not on an error in `H`.
 
 ### Checks and TLC parity
 
