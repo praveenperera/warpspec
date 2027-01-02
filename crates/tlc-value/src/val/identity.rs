@@ -252,6 +252,11 @@ pub(crate) fn interval_len(a: i64, b: i64) -> u64 {
     }
 }
 
+/// Whether `a..b` has more members than TLC's `IntervalValue.size()` can give
+pub(crate) fn oversized_interval(a: i64, b: i64) -> bool {
+    interval_len(a, b) > i32::MAX as u64
+}
+
 /// Whether `v` is the listed set of the members of `a..b`
 fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
     match v.listed() {

@@ -1008,15 +1008,10 @@ impl<'p> Machine<'p> {
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
             for set in &entry.sets {
-                let sz = value::tlc_size(set, budget)
+                let sz = value::listing_size(set, budget)
                     .inspect_err(|f| self.raised_on(self.source_of(set), &[], f))?;
                 total = total.saturating_mul(sz);
-                if total > *self.prog.integers.range().end() as u64 {
-                    if self.prog.integers == crate::IntegerPolicy::Math {
-                        return Err(Fault::unsupported(
-                            "function domain size exceeds the signed 64-bit range",
-                        ));
-                    }
+                if total > i32::MAX as u64 {
                     return Err(Fault::eval(
                         "Overflow when computing the number of elements in a function's domain",
                     ));

@@ -10,7 +10,7 @@ use super::classify::{
     definitely_non_enumerable, finite_val, is_empty, is_unlisted, nonempty, unlisted_error,
 };
 use super::convert::{materialize, materialize_inner};
-use super::identity::interval_len;
+use super::identity::{interval_len, oversized_interval};
 use super::iterate::{has_element_after_init, walks_sorted};
 use super::lazy::{Lazy, Origin, Walk};
 use super::member::member;
@@ -111,14 +111,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> Raised<u64> {
             Ok(n)
         }
         Lazy::Interval(a, b) => {
+            check_interval_size(*a, *b, budget)?;
             let n = interval_len(*a, *b);
             if n > max {
-                if budget.integers == warpspec_sema::IntegerPolicy::Math {
-                    return raise(over());
-                }
-                return raise(Fault::eval(format!(
-                    "Size of interval value exceeds the maximum representable size (32bits): {a}..{b}."
-                )));
+                return raise(over());
             }
             Ok(n)
         }
@@ -240,6 +236,27 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> Raised<u64> {
             )?)
         }
         Lazy::Product(ss) => Ok(tlc_product_size(ss.iter(), &over, budget)?),
+    }
+}
+
+/// The `size()` TLC asks of a set it is about to hold in full: `toSetEnum` and `fingerPrint` of
+/// an interval or a `SUBSET`, and the domain of a function it builds. A count past TLC's 32-bit
+/// integers is its error under either integer policy, as it bounds what a check can hold and
+/// not an integer the model computes, which [`tlc_size`] counts
+pub fn listing_size(v: &Value, budget: Budget<'_>) -> R<u64> {
+    tlc_size(v, budget.tlc_sizes())
+}
+
+/// The size TLC's `IntervalValue.toSetEnum()` asks before it lists `a..b`, which fails past
+/// 2^31 - 1 members under TLC's integers. Signed 64-bit checks have no such limit
+pub fn check_interval_size(a: i64, b: i64, budget: Budget<'_>) -> R<()> {
+    match budget.integers {
+        warpspec_sema::IntegerPolicy::Tlc32 if oversized_interval(a, b) => {
+            Err(Fault::eval(format!(
+                "Size of interval value exceeds the maximum representable size (32bits): {a}..{b}."
+            )))
+        }
+        warpspec_sema::IntegerPolicy::Tlc32 | warpspec_sema::IntegerPolicy::Math => Ok(()),
     }
 }
 

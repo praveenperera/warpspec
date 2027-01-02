@@ -50,7 +50,6 @@ mod write;
 use warpspec_sema::Atom;
 use warpspec_value::error::Fault;
 use warpspec_value::error::R;
-use warpspec_value::kind::LIST_LIMIT;
 
 use convert::normalize_in_place;
 use items::no_values;
@@ -67,7 +66,7 @@ pub use compare::{cmp, eq, model_type, same};
 pub(crate) use convert::{Listing, fun_in_order};
 pub use convert::{fun_sorted, materialize, subset_at, to_set_enum};
 pub(crate) use graph::IntervalCheck;
-pub(crate) use identity::interval_len;
+pub(crate) use identity::{interval_len, oversized_interval};
 pub use items::Items;
 pub(crate) use lazy::mark_converted;
 pub use lazy::{Lazy, LazySet, Listed, Origin, SetOrder, Walk};
@@ -76,7 +75,10 @@ pub use report::{
     check_diagnostic, contains_failed_filter, failed_filter_error, filter_failure,
     holds_unlisted_union, holds_unsorted, tlc_prints, unprintable_initial, unsorted_error,
 };
-pub use size::{SetCount, lazy_count, lazy_len, set_count, set_len, tlc_is_empty, tlc_size};
+pub use size::{
+    SetCount, check_interval_size, lazy_count, lazy_len, listing_size, set_count, set_len,
+    tlc_is_empty, tlc_size,
+};
 pub use sort::{ModelUpdate, sort_dedup_with, strictly_sorted, try_sort_by};
 pub(crate) use sort::{concrete, unsorted, untyped_model};
 pub use write::TLC_LISTED_SUBSET_BASE;
@@ -441,7 +443,7 @@ impl Value {
             Value::Fun(kv, _) => kv.needs_fingerprint_norm(),
             Value::LazyFun(_) => true,
             Value::Lazy(l) => match &**l {
-                Lazy::Interval(a, b) => interval_len(*a, *b) > LIST_LIMIT,
+                Lazy::Interval(a, b) => oversized_interval(*a, *b),
                 Lazy::Held(xs, _) => xs.needs_fingerprint_norm(),
                 Lazy::Unreduced(_, _, Origin::Enum) => true,
                 _ => true,

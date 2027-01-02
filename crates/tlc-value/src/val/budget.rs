@@ -496,6 +496,14 @@ impl<'a> Budget<'a> {
         self
     }
 
+    /// This budget counting sizes as TLC's 32-bit integers do
+    pub(super) fn tlc_sizes(self) -> Self {
+        Budget {
+            integers: warpspec_sema::IntegerPolicy::Tlc32,
+            ..self
+        }
+    }
+
     #[inline]
     pub fn check_set_size(&self, n: u64) -> R<()> {
         // a growing ValueVec holds max(10, max_set_size) before failing with (>max_set_size)

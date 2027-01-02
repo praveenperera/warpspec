@@ -1310,7 +1310,9 @@ fn listing_sets_larger_than_u64_raises_max_set_size_when_tlc_grows_a_vector() {
     let math = Budget::outside_eval(warpspec_sema::IntegerPolicy::Math);
     let err_math = materialize(&huge_dom, math).unwrap_err();
     assert!(
-        err_math.to_string().contains("too many elements (>1000000)"),
+        err_math
+            .to_string()
+            .contains("too many elements (>1000000)"),
         "expected maxSetSize under Math, got {err_math:?}"
     );
 }

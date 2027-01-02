@@ -366,9 +366,7 @@ impl Members {
             }
             sets.push(m);
         }
-        let len = sets
-            .iter()
-            .fold(1u128, |n, m| n.saturating_mul(m.len()));
+        let len = sets.iter().fold(1u128, |n, m| n.saturating_mul(m.len()));
         Ok(Self::Product { sets, len })
     }
 
@@ -443,10 +441,8 @@ impl Members {
     pub(crate) fn normalized(set: &Value, budget: value::Budget<'_>) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
-                Lazy::Interval(..) => {
-                    if budget.integers == warpspec_sema::IntegerPolicy::Tlc32 {
-                        value::tlc_size(set, budget)?;
-                    }
+                Lazy::Interval(a, b) => {
+                    value::check_interval_size(*a, *b, budget)?;
                     return Self::of(set, budget);
                 }
                 Lazy::Subset(_) => return Self::of(set, budget),
