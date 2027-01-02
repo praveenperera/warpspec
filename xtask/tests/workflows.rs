@@ -82,12 +82,18 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     assert!(output.status.success(), "{output:?}");
     let matrix = String::from_utf8(output.stdout).unwrap();
     let plan: Value = serde_json::from_str(matrix.trim().strip_prefix("matrix=").unwrap()).unwrap();
-    let jobs = plan["include"].as_array().unwrap();
-    assert_eq!(jobs.len(), 18);
+    let (audit, rustc): (Vec<_>, Vec<_>) = plan["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .partition(|job| job["part"] == "soundness_audit");
+    assert_eq!(audit.len(), 18);
+    for part in ["rustc-check", "rustc-cli", "rustc-tlc"] {
+        assert!(rustc.iter().any(|job| job["part"] == part), "{part}");
+    }
     let sha = "a".repeat(40);
     let shards = release::shards(&sha);
-    for (index, job) in (1..=18).zip(jobs) {
-        assert_eq!(job["part"], "soundness_audit");
+    for (index, job) in (1..=18).zip(audit) {
         assert_eq!(job["shard"], format!("{index}/18"));
         assert_eq!(shards[index - 1]["index"], index);
     }
