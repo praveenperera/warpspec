@@ -15,6 +15,7 @@ Written for a session that has the brief and none of my memory. The product work
 | `widen` | c3d611e | 8 passed, 0 failed, 0 ignored | 324s |
 | `generate_mode` | c3d611e | 29 passed, 0 failed, 0 ignored | 659s |
 | `soundness_audit.after_run` | c3d611e | 18 passed, 0 failed, 0 ignored | 520s |
+| `soundness_audit.check_order` | 3257b10 | 20 passed, 0 failed, 0 ignored | 379s |
 <!--/run-->
 
 ## State in short
