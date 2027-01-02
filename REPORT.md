@@ -1,6 +1,21 @@
-HANDOVER: 9b8426f2ce5d99d087e468a9c1b1ca14167bee9b
+WORKING
+Mode: 1 "permissionMode":"auto"
 
-# CLI losses: handover
+## State of the second session
+
+A new session continues from the handover below, which it has read. Everything it needs works here:
+
+| Item | Result |
+| --- | --- |
+| Clone, fetch and push | work |
+| Rust | 1.100.1 stable; `cargo check --locked -p warpspec --tests` took 42 s |
+| TLC | built from tlaplus `faafd1753` with Java 21, with CommunityModules 202612012002 (checksum matches) |
+| 0.4.0 | release binary, checksum matches |
+| Free disk | 60 GB |
+
+Message 6 of the owner has arrived (its text is at the end of "Messages received after the brief"). Order of work: the invariant that is no Boolean, then the four IOUtils record cases of message 6.
+
+# CLI losses
 
 ## Where things stand
 
@@ -270,6 +285,20 @@ In order and in full. I was also told once that the worker process had restarted
 > 2. Commit work in progress and push it to your cloud/ branch, even if it does not build (say so in the commit subject).
 > 3. Rewrite REPORT.md on your report branch for a reader who has none of this session's memory: what is done with commits, what is in progress and its exact state, every decision with its reason, what you learned that the code does not show, every check with its result and which are still to run, each remaining step in order, and the full text of every task or answer you were given by message after the brief. If all your work is really finished and checked, its first line is the usual DONE line. Otherwise its first line is: HANDOVER: full commit SHA of your cloud/ branch.
 > 4. Push the report last. After that push nothing more and do nothing more, whatever message arrives: another session then writes to this branch.
+
+### 7. Message 6 of the owner: part 2 of message 5
+
+> From the owner: part 2 of message 5 has arrived. These are IOUtils record specs that 0.4.0 answered as TLC does and `5e7762be` stops on.
+>
+> Over 400 random specs your branch gave no wrong answer, and it is right on 91 (default) and 90 (`jit`) that 0.4.0 got wrong. Four cases are lost:
+>
+> 1. Default engine and `--cpu-backend jit`, seed 140: "normalizing one of several records whose field names TLC's Java holds in one array, which sorts the names of t...". 2. `--cpu-backend jit`, two specs: "a register holds a result record of IOUtils, which shares its field names with the others in one machine".
+>
+> The check is `iorecords.sh` on branch `cloud/data` (COUNT=400 FROM=0 gives these numbers).
+>
+> Please restore all four with TLC's own rule for the shared names array: which operations sort it, when, and which records see it. Do not special-case these specs. If TLC's answer cannot be known for one of them, prove that from the Java code, and keep the stop. Afterwards run the check from FROM=0 and FROM=400, with no WRONG and nothing lost, and put the table in the report.
+>
+> Order: finish the invariant that is no Boolean first, then this. The base `origin/simplify/local-reasoning` has moved and conflicts with this branch in 8 files: do NOT merge it yet.
 
 ## Appendix: the probes
 
