@@ -1,4 +1,4 @@
-READY: a5e86a3a26b5b6b8122695a88dd829d6b4fb5370
+READY: e2e8918b837c9cd89e22eb33af7b542bea9adc1f
 Mode: 1 auto
 
 # When it matters whether TLC has built a value yet
@@ -87,18 +87,36 @@ None of these is a case for an accepted stop.
 
 ## Checks
 
+Only tests, the changelog and the architecture page changed after `969453b2e`, the last commit that changes the program.
+
 | Check | Commit | Result |
 | --- | --- | --- |
 | The 33 rows on five modes against TLC | `a5e86a3a2` | 23 same, 1 another valid trace, 9 stop |
-| clippy `-D warnings` for the workspace, all targets; `cargo fmt --check`; `check-arch`; `check-internal-ids` | `a5e86a3a2` | pass |
+| All 2,168 configurations of the checkout on forced `jit`, base against tip | `a5e86a3a2` | **0 lost**, 29 answered that stopped. One more looked different: ViewSnapshot reads a file that its first run writes, and both give TLC's answer |
+| The same 2,168 against v0.4.0's forced `jit` | `a5e86a3a2` | 62 answers differ from v0.4.0. Each compared with TLC: no wrong answer. What v0.4.0 answered and the tip stops on is other briefs' work (prints and registers, mixed kinds, intervals and functions too large, Java methods) apart from the rows above and `PermsOfRuntime` below |
+| Compile time and peak memory, same sweep, models both answer | `a5e86a3a2` | CPU time 273.1 s against 274.7 s. Largest growth of one model 0.3 s (GameOfLife, 2.6 to 2.9 s in a debug build). Peak heap of five models equal within 1 MB. Plain RSS showed a flat +6 MB, which a fresh copy of the base binary shows as well |
+| clippy `-D warnings` for the workspace, all targets | `a5e86a3a2` | pass |
+| `cargo fmt --check`, `check-arch`, `check-internal-ids`, `ci_tests.py validate` | tip | pass |
 | clippy for `xtask` | `79dd684b9` | fails at `xtask/src/sentinel.rs:518` (E0282). This branch changes nothing in `xtask` |
 | `--lib` of gen, sema, value, tlc-value | `969453b2e` | pass (85, 77, 33, 82) |
-| `tests/widen.rs`, `tests/gpu_report.rs`, gen `gpu_forms` | `a5e86a3a2` | pass |
-| Seven audit tests with `rustc` whose expectation changed | `a5a8073d5` and before | pass |
-| Audit modules with `jit` in place of `rustc`, a screen and not the real suite | `9ccf309ad` (32 modules), `79dd684b9` | no wrong answer |
-| Other root suites and gen integration tests | | running, see the next version |
+| gen integration suites: gpu_forms, finite_domains, pipeline_parity, pipeline_maps, set_builtins, stack_budget, corpus_coverage, analysis_models, context_matrix, pipeline_values, pipeline_sparse_core, pipeline_specialize, pipeline_analysis | `a5e86a3a2` | pass |
+| The other gen integration suites but `perf_builtins` | `5adb382cd` | pass |
+| Root suites value_forms, tlc, widen, gpu_report | `a5e86a3a2` | pass |
+| Root suites forced_backends, compiled_admission, cold_selection, applied_actions, applied_values, eval_errors, seq_errors | `e2e8918b8` | pass |
+| `soundness_audit` with `rustc`, by name: the tests whose expectation changed, all of `empty_forms` | `a5e86a3a2` for lazy_apply and empty_forms, `a5a8073d5` and before for the rest | pass |
+| Audit modules with `jit` in place of `rustc`, a screen and not the real suite | `9ccf309ad` (32 modules), `79dd684b9` (12) | no wrong answer |
+
+**Running now:** the rest of the root suites that reach the change, `check` and `cross_product` among them, and gen `perf_builtins`.
+
+`tests/tier0.rs` and `tests/codegen_budget.rs` expected the compiler to refuse StandardReplace, InternSym and SnapshotFold. They now expect the compiled answer, with the same counts.
+
+**Fails, and at the base too:** `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, a print on forced `jit` ("the compilation is granted no effects"): compiled prints, another brief.
+
+`results/release-inventory.json` needs nothing: it lists `cross_product` tests and audit shards, and this branch adds neither.
 
 ## Found beside the task
 
 - `Via(s', 1..n)`, where `Via(v, w) == Set(v, w)` and `Set(v, w) == v = w`, stops on forced `jit` with "a value left the JIT runner's encoding". The base stops too and v0.4.0 answers. `cloud/jit-runtime-kinds` says that `664bc0304` fixes an assignment passed on by name; I have not tried this model there.
 - In `empty_forms::except_selects_from_the_result_of_earlier_updates`, v0.4.0's forced `jit` answered 8 of 12 models and this branch 3. The rest stop on the kind of the key of an empty function, or on an interval domain against a set of records. That test already expected the stops at the base.
+- `PermsOfRuntime`: an assignment from a filter of `[S -> S]` over a run-time `S`, mapped to a set with repeats, stops as at the base and v0.4.0 answered. Not one of the 33 rows. `cloud/corpus-budget` answers its `Init`; the repeats in `Next` are left.
+- On a GPU, a set that holds a function over `{n}` against a set of sequences or records compiles and then traps (`Trap(Unsupported)`), so `--gpu-report` says yes and a run stops. The base does the same. No wrong answer.
