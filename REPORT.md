@@ -1,4 +1,4 @@
-READY: 08abe0b636d0b27e5a06b930dfa8e54c2eaa9fa9
+READY: 044fc2ed5f5f28bc8f1610084cc6c1a4b4772619
 Mode: 1 auto
 
 # Operators on values whose kind is known only while the check runs
@@ -9,7 +9,21 @@ Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. 
 **What it closes.** 16 of the 18 measured lines of the brief's table give TLC's exit, counts, depth and trace on forced `jit`, `interp`, the default,
 `--compact` and `--spill`. None of these specs prints. So do 51 of the 55 cases of the two `tsv` tests on `jit` and `rustc`, and 46 specs that the
 fixtures allowed to stop. **It also repairs a wrong answer that the base gives,
-on the default check too**: see `08abe0b63`. No wrong answer is known on this branch.
+on the default check too**: see `08abe0b63`. 
+
+**Take this commit, not `08abe0b63`.** An independent review of `08abe0b63` (about 430 small specs) found that my commit `c411ef5d7` claimed errors TLC does not
+raise. Forced `jit` then stopped, and the default check could stop too, by a race. Five forms were affected, and all now give TLC's answer on the default:
+- an empty first factor: `{} \X 5`, `[{} -> 5]`, `[a : {}, b : 5]`
+- two sets of functions compared with each other
+- a model value on the left of `=`
+- `S \cap y` with `S` kept lazily and `y` no set
+- `SUBSET 5`, `UNION 5` and unions of such sets that nothing lists
+
+**One wrong answer remains, and the base and v0.4.0 give it too.** `{a \in 5 : P}` where nothing asks for its members, as in `Len(<<{a \in 5 : P}>>) = 1`: TLC
+keeps it and exits 0. The interpreter exits 75, and so does everything else. `cloud/union-lazy-operands` has the repair in `crates/interp/src/eval/filter.rs`.
+After that merge the compiled claim is the only one left, so such a spec stops on the default instead of answering, until the claim goes too. I keep the claim because forced
+`jit` in v0.4.0 answered the far more common case, where something does ask. Where I can tell that TLC keeps the filter (an assigned value, an operand of a union,
+a model value's other side), nothing is claimed.
 
 **Which checks ran.** See "Checks". Clippy, formatting, `check-arch` and `check-internal-ids` are clean. The new audit module and every finished
 suite pass, after the fixes named there.
@@ -18,12 +32,16 @@ suite pass, after the fixes named there.
 - `InternNewNames` and `InternSkippedNames` stop on `jit`. v0.4.0 answered them. The owner has to decide, see "Possible expected stops".
 - The real `MCNano` has not been run. This session may not read the Examples repository.
 - Four `tsv` cases still stop on `jit`, three of them because they print.
-- The full `warpspec-gen` suites and a new sweep over every spec are running on the tip. On the commits before it they pass, see "Checks".
+- The `warpspec-gen` suites and the sweep over every spec are running on the tip. On the commits before it they pass, see "Checks".
+- Comparisons of `SUBSET 5` or `UNION 5` with another set (`SUBSET 5 = {1}`): TLC 75, v0.4.0 75 on `jit` and on the default, a stop on the base and here. The interpreter refuses them in `unlisted_eq` of `crates/tlc-value/src/val/compare.rs`, which `cloud/union-lazy-operands` changes.
+- Two forms that v0.4.0's `jit` answered and now stop there, default right: `y \subseteq ({a \in 5 : P} \ {1})` and `3 \in ({1} \cup {a \in 5 : P})`.
 - Forced `jit` still stops on some specs outside the brief's table that v0.4.0 answered, see "Every spec of the checkout".
 
 ## What changed on `cloud/jit-runtime-kinds`
 | Commit | Rule |
 | --- | --- |
+| `c9fba55fa` Claim a lazy set's error only where TLC lists it | The repair described above. `Demand` now also says `Tested` (TLC tests a member next) and `Kept` (TLC may never ask). Operators that list or test their operand say so, which gives back v0.4.0's answers on `SUBSET 5` and `UNION 5` under quantifiers, `Cardinality`, `IsFiniteSet`, `\in`, `\subseteq` and `CHOOSE`: the base stopped. A value that is no function fails before the key applied to it is evaluated |
+| `c24fb7cd4` Open each bound before evaluating the next | **A wrong answer on the base and in v0.4.0**, in the interpreter: `\A i \in z, j \in H : P` with `z = 5` and an error in `H` gave 255, TLC 75 |
 | `08abe0b63` Walk a universal action's contexts in TLC's order | **A wrong answer on the base, on `jit` and on the default.** `\A a \in (y \cup {2}) : IF a = 2 /\ x = 1 THEN FALSE ELSE <<1, 2>>[a] # 7 /\ x' < 9` in `Next`: TLC exits 75 with 2/2, the base and `4cd729ee0` exit 0. TLC walks the first context, then the last to the second. Compiled code went up and stopped at the first false. A new fold source, `FoldSource::Backward`, walks any set or interval from its last member, and replaces the arithmetic that turned static intervals around. The body may also assign now: the first context is an action and the others test it. This brings back what v0.4.0 answered for `\A i \in S : x' = ..` where `S` is a variable, an `IF`, a `CASE` or a `LET`, and `SearchOrder` with it |
 | `71e4343ee` Give the `EXCEPT` of a model key its true layout | A test only. `ExModel` in `pipeline_specialize.rs` told the compiler that its function was an integer. `4cd729ee0` now reads that as TLC's error for a value that is no function. With the true layout the stop the test expects is there |
 | `74ff98581` Test no field of a record with more or fewer | A record held whole is in no record set with another number of names, and TLC tests no field of it. Gives `UnionGuardedBesideBitset` back: 0 65/28 |
@@ -145,6 +163,9 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 | `cargo clippy --workspace --all-targets -- -D warnings`, at `0b20f67bf` | clean |
 | clippy for `xtask` | its binaries are clean. `--all-targets` does not compile: `src/sentinel.rs:518`, "type annotations needed", a file this branch does not touch |
 | `cargo xtask check-arch`, `check-internal-ids` | no violations |
+| `soundness_audit runtime_kinds` at the tip | all 286 pass. Of the 43 new ones, 36 fail at `08abe0b63` on forced `jit`. The other 7, on filters over a non-set, hold what that commit already answered |
+| The brief's 18 lines at the tip, five engines | 16 equal TLC everywhere, the two `Intern*Names` as before |
+| `warpspec-interp` at the tip | pass, but `community::trace_n_and_vector_clocks_use_the_log_read_at_startup`, which needs `corpus/` |
 | `soundness_audit runtime_kinds`: 172 cases at `4cd729ee0`, the 9 and 62 added since at `74ff98581` and `08abe0b63` | all pass |
 | The first 106 of them on the base binary | forced `jit` fails 86. The other 20 are neighbours the base answered. The default check agrees with TLC on all |
 | `interval_set_rep::mixed_boolean*` | the tests themselves: not run to the end. Their 51 specs by hand: `jit` = TLC, `rustc` = `jit` |
@@ -164,7 +185,7 @@ gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has 
 | Other `soundness_audit` modules, `xtask` tests | **not run** |
 | Compile time and peak memory, 145 specs of the checkout, debug builds, base against now | CPU 50.1 s against 53.2 s on a busy machine. Repeats of the three worst have equal or lower minimums, so I take it for noise. To be repeated on a quiet machine. Peak memory 143 MB for both |
 
-`results/release-inventory.json` was not touched. **What it needs:** this branch adds 243 tests to `soundness_audit`, all in the new module `runtime_kinds`, and removes none.
+`results/release-inventory.json` was not touched. **What it needs:** this branch adds 286 tests to `soundness_audit`, all in the new module `runtime_kinds`, and removes none.
 Run `cargo xtask release-evidence . --inventory` on each platform after the merge. `scripts/ci_tests.py validate` passes, and the timings file needs no entry.
 
 ## Messages after the brief
