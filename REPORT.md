@@ -1,4 +1,4 @@
-READY: 0d85df022fd008bdf8bee8321744968f897016f0
+READY: f1600293b5e3ced0324d710c674132f11a7b9945
 Mode:       1 "permissionMode":"auto"
 
 # Graph options (`--coverage`, `--dump-states`, `--dump-dot`), third session
@@ -8,11 +8,17 @@ Mode:       1 "permissionMode":"auto"
 `cloud/graph-recording-c` at the commit above. It starts at `a9efd688a`, the tip of
 `cloud/graph-recording-b`, which has nothing newer.
 
-**Known defects at this commit, found by review, being fixed now** (all only with `--coverage`):
+An independent review found three defects in the commit published here before (`0d85df0`), all with
+`--coverage`, and this one fixes them. **Do not merge an earlier commit.**
 
-- A failing check whose Init, Next or VIEW reads a register (`TLCGet(1)`) stops instead of reporting.
-- A failing check whose successor has no fingerprint (`x' = {1, "a"}`) stops instead of exiting 75.
-- Quadratic counting in the interpreter under SYMMETRY with a liveness property.
+- A failing check whose Init, Next or VIEW reads a register (`TLCGet(1)`), or whose Next prints while the
+  VIEW raises, stopped without an answer.
+- A failing check whose successor has no fingerprint (`x' = {1, "a"}`) stopped without an answer instead of exiting 75.
+- Counting was quadratic in the interpreter under SYMMETRY with a liveness property: 40,000 states took 43 s,
+  now 5.9 s, against 5.7 s without `--coverage`.
+
+Fixing them closed one more difference, also without `--coverage`: where a VIEW raises on a successor, TLC builds
+that successor once more, so its action's `PrintT` prints again. WarpSpec now prints it too.
 
 **What it closes**
 
@@ -40,24 +46,35 @@ Mode:       1 "permissionMode":"auto"
 | `cargo clippy --workspace --all-targets -- -D warnings`, and for `xtask` | pass |
 | `cargo xtask check-arch`, `check-internal-ids` | pass |
 | `warpspec-interp --lib` | 147 passed |
-| `tests/coverage.rs` (new) | 5 passed: 93 TLC answers on three engine choices |
+| `tests/coverage.rs` (new) | 7 pass: 100 TLC answers on three engine choices, and the repeated print |
 | `dot_alias` 5, `finalize_fixtures` 8, `gpu_report` 14, `parity_modes_and_determinism` 8, `everystate_cli_parity` 9, `schema` 26 | pass (run one commit before the last interpreter change) |
 | `cli_surface` | 43 passed; 3 failed on old expectations, corrected and passing alone |
 | `claim_decode_and_view_replay` | 16 passed; 1 failed, showed a real gap, fixed and passing alone |
 | `tier0` | 40 passed; 1 depends on the size of an unoptimized binary, failed on my optimized build and passes on the normal one |
 | `check`, the graph and coverage tests | 9 pass, the rustc runner included |
 | `tool_frames` | 71 passed; 1 failed because the check it expected to be refused is now answered; it now uses one that is still refused, and passes alone |
-| `tlc`, 64 of 126 so far | 1 failed on the old count of a parameterized action; corrected to TLC's `5:16`, now compared in full with TLC, and passes alone |
+| `tlc` | 125 passed; 1 failed on the old count of a parameterized action; corrected to TLC's `5:16`, now compared in full with TLC, and passes alone |
 
 **Still missing**
 
-- The rest of `tests/tlc.rs` is running; the rest of `tests/check.rs` is queued.
-- An independent review of the whole diff is running.
+- These suites ran before the fixes above, except `coverage.rs`. They, clippy and `check-arch` run again next.
+- The rest of `tests/check.rs`.
 - The integration tests of `abi`, `host`, `interp`, `tlc-value`, `trace`, `value` and `gen`, and the
   filtered `soundness_audit` modules.
-- The sweep of the regression configurations against `7e32ce302`.
+- TLC's answer for the 405 configurations whose coverage or list changed in the sweep.
 - Speed and memory of the final code. Not measured: what the extra walk of a filtered Init
   and the fuller log cost under `--coverage`.
+
+**Sweep against `7e32ce302`**: all 909 regression configurations, plain, with `--coverage --dump-states` and
+with `--dump-dot`, on `auto` and forced `jit` (before the fixes above).
+
+- No answer became a stop. Without graph options nothing differs but one message, which now has TLC's
+  wording. (`tier0`'s outcome also varies between two runs of one binary, as it races with the compiler.)
+- 36 runs with graph options that the base stopped are now answered, 16 of them with `--coverage`: `SYMMETRY`
+  with liveness on forced `jit`, and `--dump-dot` under an ALIAS.
+- The DOT files of `LcpSeq`, `SelArm`, `InternLiveConstraint`, `LevelLive`, `SparseConstraint`, `StageMemo`,
+  `RuntimeLevel` and `RuntimeLevelBoundCon` lose one `rank` line. They now have as many as TLC's; the base
+  and v0.4.0 had one too many.
 
 **`results/release-inventory.json`** needs its `audits` refreshed on macOS and Linux
 (`cargo xtask release-evidence . --inventory`): an earlier commit of this work renamed the audit test
