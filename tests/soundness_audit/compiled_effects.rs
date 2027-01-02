@@ -346,6 +346,7 @@ fn a_depth_first_search_prints_one_action_at_a_time() {
         let files = files("PrintAroundViolation");
         let (code, v) = report(&mut tier0(&arguments(&files, &args)));
         Answer::new(12, (3, 3, 2))
+            .depth_first()
             .trace(&["x = 0", "x = 2"])
             .prints(&[
                 "<<\"inv\", 0>>",
@@ -355,5 +356,104 @@ fn a_depth_first_search_prints_one_action_at_a_time() {
                 "<<\"inv\", 2>>",
             ])
             .assert(backend, code, &v);
+    }
+}
+
+/// Under -dfid TLC judges an action's successors once it has built them all: both of Put's lines
+/// come before the first of its CONSTRAINT's, while the one successor of One is judged at once.
+/// TLC 2026.12.27 -dfid 4 exits 0 with 8 generated and 4 distinct
+#[test]
+fn a_depth_first_constraint_prints_after_its_whole_action() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "ChecksAfterAction",
+        r#"---- MODULE ChecksAfterAction ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+One == x = 0 /\ PrintT(<<"one", x>>) /\ x' = 1 /\ PrintT(<<"built", x>>)
+Put == x = 1 /\ \E v \in {2, 3} : PrintT(<<"put", v>>) /\ x' = v
+Next == One \/ Put
+Con == PrintT(<<"con", x>>)
+====
+"#,
+        "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
+    );
+    let one = ["<<\"one\", 0>>", "<<\"built\", 0>>", "<<\"con\", 1>>"];
+    let put = [
+        "<<\"put\", 2>>",
+        "<<\"put\", 3>>",
+        "<<\"con\", 2>>",
+        "<<\"con\", 3>>",
+    ];
+    let prints = [&["<<\"con\", 0>>"][..], &one, &one, &put, &one, &put].concat();
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let args = ["--dfid", "4"].map(String::from);
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
+        Answer::new(0, (4, 8, 3))
+            .depth_first()
+            .prints(&prints)
+            .assert(backend, code, &v);
+    }
+}
+
+/// A random walk counts its steps in a register that its second behavior goes on with, and prints
+/// between each step and its checks. TLC 2026.12.27 -simulate generates 7 states in two behaviors
+/// of the model that passes and stops the other at x = 3, whatever the seed
+#[test]
+fn a_random_walk_prints_as_tlc_does() {
+    let walk = |from: u64| {
+        let step = move |x: u64| {
+            let (n, next) = (from + x + 1, x + 1);
+            [
+                format!("<<\"step\", {x}, {n}>>"),
+                format!("<<\"inv\", {next}, {n}>>"),
+                format!("<<\"con\", {next}>>"),
+            ]
+        };
+        (0..3).flat_map(step)
+    };
+    let start = ["\"init\"", "<<\"inv\", 0, 0>>", "<<\"con\", 0>>"].map(String::from);
+    let whole: Vec<String> = start.into_iter().chain(walk(0)).chain(walk(3)).collect();
+    // the failing state's CONSTRAINT is never reached
+    let cut = &whole[..11];
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (holds, traces, exit, generated, prints) in
+        [("TRUE", "2", 0, 7, &whole[..]), ("x < 3", "1", 12, 4, cut)]
+    {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "Walk",
+            &format!(
+                r#"---- MODULE Walk ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 0) /\ PrintT("init")
+Next == x < 3 /\ TLCSet(1, TLCGet(1) + 1) /\ PrintT(<<"step", x, TLCGet(1)>>) /\ x' = x + 1
+Con == PrintT(<<"con", x>>)
+Inv == PrintT(<<"inv", x, TLCGet(1)>>) /\ {holds}
+====
+"#
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            for threads in ["1", "8"] {
+                let args =
+                    ["--simulate", "--num-traces", traces, "--threads", threads].map(String::from);
+                let (code, v) = crate::support::check(&spec, &cfg, backend, &args);
+                let at = format!("{holds} {backend} {args:?}: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                assert_eq!(v["prints"], value!(prints), "{at}");
+                let walked = v["simulation"]["states_generated"].as_u64();
+                assert_eq!(walked, Some(generated), "{at}");
+                let shown: Vec<u64> = (v["trace"].as_array().into_iter().flatten())
+                    .filter_map(|state| state["vars"]["x"].as_u64())
+                    .collect();
+                let trace: &[u64] = if exit == 0 { &[] } else { &[0, 1, 2, 3] };
+                assert_eq!(shown, trace, "{at}");
+            }
+        }
     }
 }

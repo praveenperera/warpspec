@@ -2982,8 +2982,9 @@ Next == UNCHANGED <<r, y>>
 #[test]
 fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     use warpspec_gen::pipeline::core_ir::{
-        Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect, EffectPhase, EffectSite,
-        End, FaultSite, FaultSiteId, Generated, Judge, SiteCause, Slot, Stmt, TempId,
+        AtomEval, AtomSource, Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect,
+        EffectPhase, EffectSite, End, FaultSite, FaultSiteId, Generated, Judge, LiveProgram,
+        SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt, TempId,
     };
     let tree = Tree::new(warpspec_value::canon::NameTable::new(std::iter::empty()));
     let one = CoreVal::Static(tree.int(1));
@@ -3218,7 +3219,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
     // an invariant prints, writes and reads afresh each time the search checks it, which the VIEW
-    // cannot, as the search evaluates it as often as it likes
+    // and a temporal check cannot, as the search evaluates those as often as it likes
     let state = EffectSite {
         phase: EffectPhase::State,
         number: None,
@@ -3248,6 +3249,34 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         });
         verify_program(p).err()
     };
+    let atom = |stmts: Vec<Stmt>| AtomEval {
+        source: AtomSource::Property(warpspec_sema::hir::Expr::bool(true).id()),
+        body: Block {
+            stmts,
+            end: End::Yield(yes.clone()),
+        },
+    };
+    let live = |state: Vec<StateAtom>, step: Vec<StepAtom>| {
+        let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
+        p.live = Some(LiveProgram {
+            first_init: state.len(),
+            first_action: step.len(),
+            state,
+            step,
+        });
+        verify_program(p).err()
+    };
+    let state_atom = |stmts: Vec<Stmt>| {
+        let name = "P".into();
+        let value = StateValue::Eval(atom(stmts));
+        live(vec![StateAtom { name, value }], vec![])
+    };
+    let step_atom = |stmts: Vec<Stmt>| {
+        let (name, eval) = ("P".into(), atom(stmts));
+        let guard = None;
+        live(vec![], vec![StepAtom { name, eval, guard }])
+    };
+    assert_eq!((state_atom(vec![]), step_atom(vec![])), (None, None));
     for effect in [
         Effect::PrintT { value: one.clone() },
         Effect::WriteRegister {
@@ -3260,11 +3289,17 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             site: state,
         }];
         assert_eq!(invariant(stmts.clone()), None, "{effect:?}");
-        assert_eq!(
-            view(stmts),
-            Some(CoreVerifyError::StateEffect),
-            "{effect:?}"
-        );
+        for (place, err) in [
+            ("VIEW", view(stmts.clone())),
+            ("state atom", state_atom(stmts.clone())),
+            ("step atom", step_atom(stmts)),
+        ] {
+            assert_eq!(
+                err,
+                Some(CoreVerifyError::StateEffect),
+                "{place} {effect:?}"
+            );
+        }
     }
     assert_eq!(
         invariant(vec![Stmt::Let {
