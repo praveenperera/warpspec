@@ -156,13 +156,28 @@ fn admitted_values_order_as_the_object_model_does_for_both_receivers() {
     let t = tree();
     let vs = admissible(&i);
     let cs: Vec<CanonValue> = vs.iter().map(|v| v.to_canon(&i, &t, B).unwrap()).collect();
-    let (mut answered, mut raised, mut declined) = (0, 0, 0);
+    let (mut answered, mut raised, mut declined, mut apart) = (0, 0, 0, 0);
     for (x, cx) in vs.iter().zip(&cs) {
         for (y, cy) in vs.iter().zip(&cs) {
             let c = agree(&format!("{x} vs {y}"), cmp(x, y, B), t.cmp(cx, cy));
             let e = agree(&format!("{x} = {y}"), eq(x, y, B), t.eq(cx, cy));
-            // one proof decides both
-            assert_eq!(c, e, "{x} vs {y}");
+            let alone = agree(
+                &format!("{x} against {y}"),
+                cmp(x, y, B),
+                canon::compare_to(&t, cx, cy),
+            );
+            if c == Met::Declined && e == Met::Answered {
+                // two sets differ where TLC's comparison ends, at the first members they do not
+                // share. Their order among other sets stays open for the members after those
+                let sets = |v: &CanonValue| matches!(v.node(), canon::Node::Set(_));
+                assert!(sets(cx) && sets(cy), "{x} vs {y}");
+                assert_eq!(t.eq(cx, cy), Ok(false), "{x} vs {y}");
+                assert_eq!(alone, Met::Answered, "{x} vs {y}");
+                apart += 1;
+            } else {
+                // one proof decides both
+                assert_eq!(c, e, "{x} vs {y}");
+            }
             match c {
                 Met::Answered => answered += 1,
                 Met::Raised => raised += 1,
@@ -173,6 +188,10 @@ fn admitted_values_order_as_the_object_model_does_for_both_receivers() {
     assert!(answered > vs.len() * 4, "only {answered} pairs answered");
     assert!(raised > vs.len(), "only {raised} pairs raised TLC's error");
     assert!(declined > 0, "no pair declined");
+    assert!(
+        apart > 0,
+        "no two sets told apart at their first unshared members"
+    );
     // a string and an integer are TLC's error whichever is the receiver
     let one = Value::Int(1).to_canon(&i, &t, B).unwrap();
     let a = Value::Str(i.atom("a")).to_canon(&i, &t, B).unwrap();

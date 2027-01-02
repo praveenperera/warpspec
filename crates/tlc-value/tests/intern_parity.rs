@@ -112,7 +112,7 @@ fn every_ordered_pair_agrees_with_the_reference_or_is_declined() {
         .iter()
         .map(|(_, d)| arena.intern(d).unwrap())
         .collect();
-    let (mut answered, mut declined) = (0, 0);
+    let (mut answered, mut declined, mut apart) = (0, 0, 0);
     for (x, &hx) in pairs.iter().map(|(v, _)| v).zip(&handles) {
         for (y, &hy) in pairs.iter().map(|(v, _)| v).zip(&handles) {
             let c = agree(
@@ -121,8 +121,17 @@ fn every_ordered_pair_agrees_with_the_reference_or_is_declined() {
                 arena.rt_cmp(hx, hy),
             );
             let e = agree(&format!("{x} = {y}"), eq(x, y, B), arena.rt_eq(hx, hy));
-            // one proof decides both, so the core answers both or neither
-            assert_eq!(c, e, "{x} vs {y}");
+            if !c && e {
+                // two sets differ where TLC's comparison ends, at the first members they do not
+                // share. Their order among other sets stays open for the members after those
+                let sets = matches!((x, y), (Value::Set(_), Value::Set(_)));
+                assert!(sets, "{x} vs {y}");
+                assert_eq!(arena.rt_eq(hx, hy), Ok(false), "{x} vs {y}");
+                apart += 1;
+            } else {
+                // one proof decides both, so the core answers both or neither
+                assert_eq!(c, e, "{x} vs {y}");
+            }
             match c {
                 true => answered += 1,
                 false => declined += 1,
@@ -131,6 +140,10 @@ fn every_ordered_pair_agrees_with_the_reference_or_is_declined() {
     }
     assert!(answered > pairs.len() * 5, "only {answered} pairs answered");
     assert!(declined > pairs.len(), "only {declined} pairs declined");
+    assert!(
+        apart > 0,
+        "no two sets told apart at their first unshared members"
+    );
 }
 
 #[test]
@@ -275,8 +288,7 @@ fn canonical_values_print_and_compare_as_the_arena_does() {
     for ((c, _), &h) in vals.iter().zip(&hs) {
         assert_eq!(c.to_string(), arena.rt_fmt_tlc(h));
     }
-    let mut compared = 0;
-    let mut declined = 0;
+    let (mut compared, mut declined, mut apart) = (0, 0, 0);
     for ((x, _), &hx) in vals.iter().zip(&hs) {
         for ((y, _), &hy) in vals.iter().zip(&hs) {
             match (tree.cmp(x, y), arena.rt_cmp(hx, hy)) {
@@ -286,8 +298,12 @@ fn canonical_values_print_and_compare_as_the_arena_does() {
                     compared += 1;
                 }
                 (Err(CheckError::Decline(_)), Err(RtError::Decline(_))) => {
-                    assert!(tree.eq(x, y).is_err(), "{x} = {y}");
-                    declined += 1;
+                    // both stores tell the same sets apart at their first unshared members
+                    match (tree.eq(x, y), arena.rt_eq(hx, hy)) {
+                        (Ok(false), Ok(false)) => apart += 1,
+                        (Err(CheckError::Decline(_)), Err(RtError::Decline(_))) => declined += 1,
+                        (a, b) => panic!("{x} = {y}: canonical {a:?}, arena {b:?}"),
+                    }
                 }
                 (Err(CheckError::Tlc(a)), Err(RtError::Tlc(b))) => assert_eq!(a, b, "{x} vs {y}"),
                 (a, b) => panic!("{x} vs {y}: canonical {a:?}, arena {b:?}"),
@@ -312,6 +328,10 @@ fn canonical_values_print_and_compare_as_the_arena_does() {
     }
     assert!(compared >= vals.len() * 4, "only {compared} pairs compared");
     assert!(declined >= 4, "only {declined} pairs declined");
+    assert!(
+        apart > 0,
+        "no two sets told apart at their first unshared members"
+    );
 }
 
 #[test]
