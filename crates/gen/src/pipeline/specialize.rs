@@ -37,7 +37,7 @@ mod builtin;
 mod entries;
 mod env;
 mod expansion;
-mod folds;
+pub(crate) mod folds;
 mod guard;
 mod kinds;
 mod lexical;

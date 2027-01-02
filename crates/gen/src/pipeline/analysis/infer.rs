@@ -12,7 +12,7 @@ mod hold;
 mod rounds;
 mod step;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use frames::{BinderSite, Frame, SlotKey};
@@ -79,6 +79,8 @@ pub(super) struct Infer<'a, 'c> {
     /// Universally quantified bindings in scope during `assume`, each recording whether its
     /// domain may be empty
     univ: Vec<UnivBind<'a>>,
+    /// The bodies, in Init or not, that neither read nor assign a next state by any name
+    steady: HashSet<(ExprId, EnvId, bool)>,
     depth: u32,
     steps: Vec<i64>,
 }
@@ -108,6 +110,7 @@ pub(super) fn infer<'a>(
         log: Vec::new(),
         active: HashMap::new(),
         univ: Vec::new(),
+        steady: HashSet::new(),
         depth: 0,
         steps: steps(input),
     };
@@ -183,23 +186,6 @@ impl<'a> Infer<'a, '_> {
     /// The state an assignment writes
     fn read(&self, v: VarId, cx: Cx) -> ShapeId {
         self.var(if cx.init { cx.next } else { cx.now }, v)
-    }
-}
-
-/// Whether an argument must be read where it is used: it may read or assign a next state
-fn reads_next(e: &Expr, init: bool) -> bool {
-    match &e.kind {
-        ExprKind::Primed(_)
-        | ExprKind::Prime(_)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..) => true,
-        ExprKind::Var(_) => init,
-        _ => {
-            let mut found = false;
-            e.each_child(&mut |c| found = found || reads_next(c, init));
-            found
-        }
     }
 }
 

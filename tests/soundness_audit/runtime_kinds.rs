@@ -878,3 +878,88 @@ Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : IF b > 0 THEN a - b ELSE b -
         want: Want::Passes((4, 6, 2)),
     },
 }
+
+crate::support::case_tests! {
+    /// An argument that reads or assigns a next state by a name: a parameter, a definition, a local one
+    /// or the operator an instance was given. The layout has to see what it assigns
+    an_argument_that_names_a_next_state, agrees;
+    through_an_instance => Case {
+        body: r#"CONSTANTS H, NB, NH, Calc(_,_)
+VARIABLES hf, last
+---- MODULE Inner ----
+CONSTANT Calc(_,_)
+VARIABLE last
+Go == last = 0 /\ Calc([t |-> "g"], last')I == INSTANCE Inner
+CalcI(b, n) == LET h == CHOOSE h \in H : hf[h] = NB IN n = h /\ hf' = [hf EXCEPT ![h] = b]
+Init == hf = [h \in H |-> NB] /\ last = 0
+Next == I!Go"#,
+        cfg: "CONSTANTS H = {1, 2}\nCalc <- CalcI\nNB = NB\nNH = NH",
+        want: Want::Passes((2, 2, 2)),
+    },
+    an_action_by_its_name => Case {
+        body: r#"VARIABLES hf, last
+Go == hf' = [hf EXCEPT ![1] = [t |-> "g"]]
+Wrap(A) == last = 0 /\ last' = 1 /\ A
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(Go)"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    an_operator_and_a_primed_name => Case {
+        body: r#"VARIABLES hf, last
+Go(n) == hf' = [hf EXCEPT ![1] = [t |-> "g", s |-> n]]
+Wrap(A(_), n) == n = 7 /\ last = 0 /\ A(n)
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(Go, last')"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_condition_on_a_passed_name => Case {
+        body: r#"VARIABLES hf, last
+Go(n, c) == n = 1 /\ c /\ hf' = [hf EXCEPT ![n] = [t |-> "g", s |-> n]]
+Wrap(n) == last = 0 /\ Go(n, n + 1 > 1)
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(last')"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_set_over_a_passed_name => Case {
+        body: r#"VARIABLES hf, last
+Go(n, c) == n = 1 /\ c = {1} /\ hf' = [hf EXCEPT ![n] = [t |-> "g", s |-> c]]
+Wrap(n) == last = 0 /\ Go(n, {m \in 1..3 : m = n})
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(last')"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_passed_variable => Case {
+        body: r#"VARIABLES hf, last
+Put(h, v) == h' = v
+Wrap(h, v) == Put(h, v)
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == last = 0 /\ Wrap(last, 1) /\ Wrap(hf, [h \in {1, 2} |-> [s |-> h]])"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_local_action => Case {
+        body: r#"VARIABLES hf, last
+Wrap(A) == last = 0 /\ last' = 1 /\ A
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == LET Go(n) == hf' = [hf EXCEPT ![1] = [t |-> n]]
+            G == Go("g")
+            H(n) == G
+        IN Wrap(H(1))"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+    a_recursive_action => Case {
+        body: r#"VARIABLES hf, last
+RECURSIVE Put(_, _)
+Put(n, c) == IF n = 0 THEN hf' = [hf EXCEPT ![1] = [t |-> c]] ELSE Put(n - 1, c)
+Wrap(A) == last = 0 /\ last' = 1 /\ A
+Init == hf = [h \in {1, 2} |-> 0] /\ last = 0
+Next == Wrap(Put(2, {last'}))"#,
+        cfg: "",
+        want: Want::Passes((2, 2, 2)),
+    },
+}

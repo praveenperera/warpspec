@@ -1,5 +1,6 @@
 //! The frames a walk evaluates in, shared by the walks that meet the same operator with the same shapes
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use warpspec_sema::alias::{Host as AliasHost, Local};
@@ -10,7 +11,8 @@ use warpspec_sema::hir::{
 use super::super::callgraph::kept;
 use super::super::search::Capture;
 use super::super::shape::{ShapeId, Shapes};
-use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
+use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT};
+use crate::pipeline::specialize::folds::free_slots;
 
 /// The lexical site that opened a frame of local names, so distinct binders can never alias
 /// in [`Infer::env_ids`] even when their parent environment and slot keys match
@@ -82,6 +84,24 @@ pub(in crate::pipeline::analysis) struct Frame<'a> {
     pub(super) site: BinderSite,
     pub(super) slots: Rc<[Slot<'a>]>,
     pub(super) next: EnvId,
+}
+
+/// Whether `e` itself reads or assigns a next state. The definitions it names go in `called`
+fn writes_next(e: &Expr, init: bool, called: &mut Vec<OpId>) -> bool {
+    match &e.kind {
+        ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..) => return true,
+        ExprKind::Var(_) => return init,
+        ExprKind::Call(op, _) | ExprKind::OpRef(op) => called.push(*op),
+        _ => {}
+    }
+    let mut found = false;
+    e.each_child(&mut |c| found = found || writes_next(c, init, called));
+    found
 }
 
 impl<'a> Infer<'a, '_> {
@@ -211,7 +231,7 @@ impl<'a> Infer<'a, '_> {
         for (arity, a) in arities.into_iter().zip(args) {
             slots.push(if arity > 0 {
                 Slot::Op(self.callee(a, cx.env)?)
-            } else if named(self, a) || reads_next(a, cx.init) {
+            } else if named(self, a) || self.reads_next(a, cx) {
                 Slot::Lazy(Scoped {
                     expr: a,
                     env: cx.env,
@@ -229,6 +249,44 @@ impl<'a> Infer<'a, '_> {
             false => self.push(outer, site, slots),
         };
         Some((body, Cx { env, ..cx }))
+    }
+
+    /// Whether an argument must be read where it is used: it, or a definition it names, may read
+    /// or assign a next state
+    fn reads_next(&mut self, e: &'a Expr, cx: Cx) -> bool {
+        let ops = &self.input.program.ops;
+        // each with the frames it reads names in, and whether its own parameters come before them
+        let mut open = vec![(e, cx.env, false)];
+        let mut seen = HashSet::new();
+        while let Some((e, env, params)) = open.pop() {
+            let key = (e.id(), env, cx.init);
+            if self.steady.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            let mut called = Vec::new();
+            if writes_next(e, cx.init, &mut called) {
+                return true;
+            }
+            let called = called.into_iter().map(|op| (&ops[op].body, ROOT, true));
+            open.extend(called);
+            let mut slots = Vec::new();
+            free_slots(e, u32::from(params), &mut slots);
+            for slot in slots {
+                let callee = match self.lookup(env, slot) {
+                    Some((Slot::Lazy(_), _)) => return true,
+                    Some((Slot::Let(d), at)) => Callee::Let(d, at),
+                    Some((Slot::Op(callee), _)) => callee,
+                    Some((Slot::Shape(_), _)) | None => continue,
+                };
+                open.push(match callee {
+                    Callee::Global(op) => (&ops[op].body, ROOT, true),
+                    Callee::Lambda(l, env) => (&l.body, env, true),
+                    Callee::Let(d, env) => (&d.body, env, !d.params.is_empty()),
+                });
+            }
+        }
+        self.steady.extend(seen);
+        false
     }
 
     pub(super) fn enter_shapes(&mut self, c: Callee<'a>, args: Vec<ShapeId>) -> Scoped<'a> {
