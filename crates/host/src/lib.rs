@@ -9,7 +9,7 @@
 //! compiled once here. Without the `sweep` feature the library lists the repository's
 //! models (model/gen) itself, as [`generated::Models`], when it is built in a checkout
 
-pub use checkpoint::CheckpointArgs;
+pub use checkpoint::{CheckpointArgs, SavedBy, SearchBoundary, SearchCheckpoints, SearchTotals};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;

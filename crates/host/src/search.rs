@@ -336,7 +336,7 @@ fn unchecked_properties(request: &Request, storage: &ResolvedStorage) -> Option<
         Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
         // a recovered search would hold no graph of the levels before it
         Search::Bfs if request.liveness && storage.checkpoint.active() => {
-            Some("temporal PROPERTIES of a checkpointed search")
+            Some("temporal PROPERTIES of a checkpointed search, which needs --skip-liveness")
         }
         Search::Bfs | Search::Dfid { .. } => None,
     }

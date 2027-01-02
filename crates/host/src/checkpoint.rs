@@ -15,11 +15,15 @@
 //! `DIR/lock`. The manifest carries its own checksum and the model's identity (a hash of its
 //! generated code, which covers the spec, the cfg and every generator flag, and its layout),
 //! and `--recover` refuses a checkpoint of another model or an older format version
+//!
+//! The interpreter's search saves through [`SearchCheckpoints`] into the same directory, under the
+//! same lock, interval, signals and commits, as one file of its own form. The manifest's identity
+//! names the engine, as neither goes on from what the other saved
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, bail, eyre};
@@ -154,6 +158,33 @@ fn identity(meta: &'static SpecMeta, words: usize, deadlock: bool, bits: u64) ->
         id[FINGERPRINT_BITS] = json!(bits);
     }
     id
+}
+
+/// The identity's engine, absent for a compiled search
+const ENGINE: &str = "engine";
+
+/// The engine that saved a checkpoint, which alone can go on from it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedBy {
+    Compiled,
+    Interpreter,
+}
+
+impl SavedBy {
+    fn of(id: &Value) -> Option<Self> {
+        match id.get(ENGINE).map(Value::as_str) {
+            None => Some(Self::Compiled),
+            Some(Some("interpreter")) => Some(Self::Interpreter),
+            Some(_) => None,
+        }
+    }
+
+    /// The engine the manifest in `dir` names, where there is one to read. The run that goes on
+    /// from the checkpoint says what is wrong with any other
+    pub fn read(dir: &Path) -> Option<Self> {
+        let m: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()?;
+        Self::of(m.get("identity")?)
+    }
 }
 
 /// The identity's width of the keys the visited set holds, absent for 64
@@ -302,6 +333,13 @@ impl Stage {
     }
 }
 
+/// What the manifest says of the data files about to be committed
+struct Segments {
+    visited: Vec<Value>,
+    frontier: Value,
+    arena: Option<Arena>,
+}
+
 /// The data files of a checkpoint about to be committed
 struct Staged {
     visited: Entry,
@@ -315,7 +353,8 @@ struct Staged {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Committed {
     seq: u64,
-    depth: u64,
+    /// None where a search that starts again replaces it
+    depth: Option<u64>,
 }
 
 /// The name of the data directory of save `seq`
@@ -323,7 +362,23 @@ fn data_name(seq: u64) -> String {
     format!("ckpt-{seq}")
 }
 
-/// A committed checkpoint, read back for `--recover`
+/// A committed checkpoint of either engine, read back for `--recover`
+enum Resume {
+    Compiled(Loaded),
+    Search(LoadedSearch),
+}
+
+/// A committed checkpoint of the interpreter's search
+struct LoadedSearch {
+    from: PathBuf,
+    data: PathBuf,
+    seq: u64,
+    depth: u64,
+    seconds: f64,
+    saved: Entry,
+}
+
+/// A committed checkpoint of a compiled search, read back for `--recover`
 pub(crate) struct Loaded {
     /// The directory `--recover` named
     from: PathBuf,
@@ -407,11 +462,19 @@ impl Loaded {
         })
     }
 
-    fn read_entry_in(&self, e: &Entry, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        let path = self.data.join(&e.name);
+    fn read_entry_in(&self, e: &Entry, block: usize, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+        e.read_in(&self.from, &self.data, block, f)
+    }
+}
+
+impl Entry {
+    /// Gives `f` the file in `data` a block at a time, and fails where it differs from what the
+    /// checkpoint in `from` saved
+    fn read_in(&self, from: &Path, data: &Path, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+        let path = data.join(&self.name);
         let mut r = BufReader::with_capacity(1 << 20, File::open(&path).map_err(|err| eyre!("--recover {}: {err}", path.display()))?);
         let mut sum = Sum::new();
-        let mut left = e.words;
+        let mut left = self.words;
         let mut buf = vec![0u64; block.max(1)];
         while left > 0 {
             let n = left.min(buf.len() as u64) as usize;
@@ -421,10 +484,22 @@ impl Loaded {
             left -= n as u64;
         }
 
-        if sum.0 != e.sum || r.read(&mut [0u8])? != 0 {
-            bail!("--recover {}: {} is corrupt: its contents differ from what the checkpoint saved", self.from.display(), path.display());
+        if sum.0 != self.sum || r.read(&mut [0u8])? != 0 {
+            bail!("--recover {}: {} is corrupt: its contents differ from what the checkpoint saved", from.display(), path.display());
         }
 
+        Ok(())
+    }
+
+    /// Fails where the file in `data` is missing or truncated, before the run starts; its
+    /// contents are checked as they are read
+    fn check_length(&self, from: &Path, data: &Path) -> Result<()> {
+        let bad = |why: String| eyre!("--recover {}: {why}", from.display());
+        let path = data.join(&self.name);
+        let len = fs::metadata(&path).map_err(|err| bad(format!("{}: {err}", path.display())))?.len();
+        if Some(len) != self.words.checked_mul(8) {
+            return Err(bad(format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {}", path.display(), self.words.saturating_mul(8))));
+        }
         Ok(())
     }
 }
@@ -454,18 +529,19 @@ pub(crate) struct Session {
     saves: u64,
     save_s: f64,
     identity: Value,
-    /// The model's own words per state
+    /// The model's own words per state, none for the interpreter's search
     words: usize,
     /// The model's arena, saved with each checkpoint, when its states hold interned handles
     intern: Option<InternHooks>,
-    resume: Option<Loaded>,
+    resume: Option<Resume>,
     /// `--recover`'s directory and depth, for the report
     resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
     /// `dir/lock`, and `--recover`'s when it is another directory, held for the whole run
     _locks: Vec<File>,
-    /// Restores the caller's SIGINT and SIGTERM handlers when the session ends
-    _signals: SignalHandlers,
+    /// Restores the caller's SIGINT and SIGTERM handlers when the session ends, or once its search
+    /// turns out to be one it cannot save
+    signals: Option<SignalHandlers>,
 }
 
 /// Previous SIGINT and SIGTERM dispositions saved while a checkpointing session runs,
@@ -497,8 +573,28 @@ impl Drop for SignalHandlers {
     }
 }
 
+impl SignalHandlers {
+    /// Gives the signals back to the caller's handlers, along with one that asked for a pause no
+    /// checkpoint can serve
+    fn hand_back(self) {
+        drop(self);
+        match ASKED.swap(0, Ordering::SeqCst) {
+            0 => {}
+            #[cfg(unix)]
+            // SAFETY: `sig` is a signal `on_signal` handled, whose handler is the caller's again
+            sig => unsafe {
+                libc::raise(sig);
+            },
+            #[cfg(not(unix))]
+            _ => std::process::exit(130),
+        }
+    }
+}
+
 /// Set by SIGINT or SIGTERM: pause at the next level boundary
 static PAUSE: AtomicBool = AtomicBool::new(false);
+/// The signal that set [`PAUSE`], 0 before any. Windows has the one value 1
+static ASKED: AtomicI32 = AtomicI32::new(0);
 /// What a second Ctrl-C prints as it stops the run
 #[cfg(any(unix, windows))]
 const STOPPED: &str = "\nstopped by a second Ctrl-C before the next checkpoint; the last one is kept\n";
@@ -507,6 +603,7 @@ const STOPPED: &str = "\nstopped by a second Ctrl-C before the next checkpoint; 
 extern "C" fn on_signal(sig: libc::c_int) {
     // a second Ctrl-C stops the run at once; SIGTERM may arrive twice from a supervisor
     // signalling the whole process group, so it only ever pauses
+    ASKED.store(sig, Ordering::SeqCst);
     if PAUSE.swap(true, Ordering::SeqCst) && sig == libc::SIGINT {
         let msg = STOPPED.as_bytes();
         // SAFETY: write and _exit are async-signal-safe, and msg outlives the call
@@ -519,6 +616,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 #[cfg(unix)]
 fn install_handlers() -> SignalHandlers {
+    ASKED.store(0, Ordering::SeqCst);
     PAUSE.store(false, Ordering::SeqCst);
     let saved = [libc::SIGINT, libc::SIGTERM].map(|sig| {
         // SAFETY: the handler only touches an atomic and calls write/_exit, all async-signal-safe
@@ -551,6 +649,7 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
         return 0;
     }
 
+    ASKED.store(1, Ordering::SeqCst);
     if PAUSE.swap(true, Ordering::SeqCst) && kind == CTRL_C_EVENT {
         eprint!("{STOPPED}");
         std::process::exit(130);
@@ -561,6 +660,7 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
 
 #[cfg(windows)]
 fn install_handlers() -> SignalHandlers {
+    ASKED.store(0, Ordering::SeqCst);
     PAUSE.store(false, Ordering::SeqCst);
     // SAFETY: the handler only touches an atomic or exits the process
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) };
@@ -569,6 +669,7 @@ fn install_handlers() -> SignalHandlers {
 
 #[cfg(not(any(unix, windows)))]
 fn install_handlers() -> SignalHandlers {
+    ASKED.store(0, Ordering::SeqCst);
     PAUSE.store(false, Ordering::SeqCst);
     SignalHandlers {}
 }
@@ -686,7 +787,36 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
 use warpspec_abi::wire::{Arena, CheckpointManifest, CheckpointTotals, NonEmpty};
 
 /// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files
-fn load(dir: &Path, id: &Value) -> Result<Loaded> {
+fn load(dir: &Path, id: &Value) -> Result<Resume> {
+    let body = manifest(dir, id)?;
+    match SavedBy::of(id) {
+        Some(SavedBy::Interpreter) => load_search(dir, body).map(Resume::Search),
+        Some(SavedBy::Compiled) | None => load_compiled(dir, id, body).map(Resume::Compiled),
+    }
+}
+
+/// The interpreter's checkpoint the checked manifest `body` in `dir` describes
+fn load_search(dir: &Path, body: Value) -> Result<LoadedSearch> {
+    let parse = || -> Option<LoadedSearch> {
+        let body: CheckpointManifest = serde_json::from_value(body).ok()?;
+        let data = body.data.as_str();
+        (data == data_name(body.seq)).then_some(())?;
+        Some(LoadedSearch {
+            from: dir.to_path_buf(),
+            data: dir.join(data),
+            seq: body.seq,
+            depth: body.totals.depth,
+            seconds: body.milliseconds as f64 / 1000.0,
+            saved: Entry::parse(&body.frontier)?,
+        })
+    };
+    let l = parse().ok_or_else(|| eyre!("--recover {}: {MANIFEST} is corrupt: a field is missing or malformed", dir.display()))?;
+    l.saved.check_length(dir, &l.data)?;
+    Ok(l)
+}
+
+/// What `dir/manifest.json` says besides its checksum, checked against the search `id`
+fn manifest(dir: &Path, id: &Value) -> Result<Value> {
     let bad = |why: &str| eyre!("--recover {}: {why}", dir.display());
     let text = match fs::read(dir.join(MANIFEST)) {
         Ok(t) => t,
@@ -713,6 +843,16 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
     }
 
     let saved = m.get("identity").ok_or_else(|| bad(&format!("{MANIFEST} has no model identity")))?;
+    match (SavedBy::of(saved), SavedBy::of(id)) {
+        (Some(was), Some(is)) if was == is => {}
+        (Some(SavedBy::Interpreter), _) => {
+            return Err(bad("the interpreter's search saved this checkpoint, and no compiled search goes on from it; resume without --cpu-backend"));
+        }
+        (Some(SavedBy::Compiled), _) => {
+            return Err(bad("a compiled search saved this checkpoint, and the interpreter does not go on from it; resume without --cpu-backend"));
+        }
+        (None, _) => return Err(bad(&format!("{MANIFEST} names an engine this build does not have"))),
+    }
     // the width before the model, so a run at the other width is told how to resume rather
     // than that it checks another model
     match (fingerprint_bits(saved), fingerprint_bits(id)) {
@@ -739,13 +879,20 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
                     "source_hash" => "the checkpoint is of a different model: the spec, its cfg, a generator flag such as --int-bits or the --lib library differs from the run that saved it".to_string(),
                     "check_deadlock" => format!("the run that saved the checkpoint had deadlock checking {got}, and this one has it {want}; resume with --no-deadlock exactly when the saving run had it"),
                     "symmetry_frontier_order" => "the checkpoint was saved without deterministic SYMMETRY frontier ordering and cannot be resumed safely; start a fresh check".to_string(),
+                    "search" => "the checkpoint is of a different check: the spec, a module it loads, its cfg, an option of the check or the warpspec build differs from the run that saved it".to_string(),
                     _ => format!("the checkpoint is of a different model: its {k} is {got}, this model's is {want}"),
                 };
                 return Err(bad(&why));
             }
         }
     }
+    Ok(body)
+}
 
+/// The compiled search's checkpoint the checked manifest `body` in `dir` describes, for the
+/// model `id`
+fn load_compiled(dir: &Path, id: &Value, body: Value) -> Result<Loaded> {
+    let bad = |why: &str| eyre!("--recover {}: {why}", dir.display());
     let parse = || -> Option<Loaded> {
         let body: CheckpointManifest = serde_json::from_value(body).ok()?;
         let t = body.totals;
@@ -808,14 +955,8 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         }
     }
 
-    // a truncated or missing file fails here, before the run starts; contents are checked as
-    // they are read
     for e in [&l.visited, &l.lineage, &l.frontier] {
-        let path = l.data.join(&e.name);
-        let len = fs::metadata(&path).map_err(|err| bad(&format!("{}: {err}", path.display())))?.len();
-        if Some(len) != e.words.checked_mul(8) {
-            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {}", path.display(), e.words.saturating_mul(8))));
-        }
+        e.check_length(dir, &l.data)?;
     }
 
     Ok(l)
@@ -831,7 +972,7 @@ impl Session {
     }
 
     fn open_meta(meta: &'static SpecMeta, words: usize, args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
-        Self::identified(words, meta.intern, args, identity(meta, words, deadlock, if wide { 128 } else { 64 }))
+        Self::identified(words, meta.intern, args, identity(meta, words, deadlock, if wide { 128 } else { 64 }), Begins::Asked)
     }
 
     /// The packed artifact identifies both the code and its seed across CPU engines
@@ -868,10 +1009,10 @@ impl Session {
         if wide {
             id[FINGERPRINT_BITS] = json!(128);
         }
-        Self::identified(words, meta.intern, args, id)
+        Self::identified(words, meta.intern, args, id, Begins::Asked)
     }
 
-    fn identified(words: usize, intern: Option<InternHooks>, args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
+    fn identified(words: usize, intern: Option<InternHooks>, args: &CheckpointArgs, id: Value, begins: Begins) -> Result<Option<Self>> {
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
@@ -892,11 +1033,12 @@ impl Session {
             locks.push(lock(r, "--recover")?);
         }
 
+        let again = begins == Begins::Again;
         let resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
-        if let Some(l) = &resume {
+        if let Some(Resume::Compiled(l)) = &resume {
             restore_arena(l, intern)?;
         }
-        if !same {
+        if !same && !again {
             if dir.join(MANIFEST).exists() {
                 bail!("--checkpoint {}: the directory holds a checkpoint already; resume it with --recover {}, or remove it", dir.display(), dir.display());
             }
@@ -916,7 +1058,16 @@ impl Session {
             Err(_) => None,
         };
         let now = Instant::now();
-        let committed = resume.as_ref().filter(|_| same).map(|l| Committed { seq: l.seq, depth: l.tot.depth });
+        // the sequence, depth and time of the search this one goes on from
+        let prior = resume.as_ref().map(|l| match l {
+            Resume::Compiled(l) => (l.seq, l.tot.depth, l.seconds),
+            Resume::Search(l) => (l.seq, l.depth, l.seconds),
+        });
+        let committed = match prior {
+            Some((seq, depth, _)) => same.then_some(Committed { seq, depth: Some(depth) }),
+            None if again => replaced(&dir),
+            None => None,
+        };
         Ok(Some(Self {
             dir,
             report_dir,
@@ -930,17 +1081,20 @@ impl Session {
             identity: id,
             words,
             intern,
-            resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
-            prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
+            resumed: recovered_from.zip(prior.map(|(_, depth, _)| depth)),
+            prior_s: prior.map_or(0.0, |(_, _, seconds)| seconds),
             resume,
             _locks: locks,
-            _signals: signals,
+            signals: Some(signals),
         }))
     }
 
     /// The checkpoint to resume from, once
     pub(crate) fn take_resume(&mut self) -> Option<Loaded> {
-        self.resume.take()
+        match self.resume.take()? {
+            Resume::Compiled(l) => Some(l),
+            Resume::Search(_) => unreachable!("the identity told the engines apart"),
+        }
     }
 
     /// Whether a signal or the testing hook asks the run to pause at `depth`
@@ -957,22 +1111,61 @@ impl Session {
     }
 
     fn boundary_dyn(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Boundary> {
-        if self.committed.is_none_or(|c| c.depth != tot.depth) {
-            if !self.is_asked_to_pause(tot.depth) && self.last.elapsed() < self.interval {
-                return Ok(Boundary::Continue);
+        let (words, intern) = (self.words, self.intern);
+        self.boundary_with(tot, &mut |tmp| {
+            if let Some(why) = intern.and_then(|h| (h.unanswered)()) {
+                return Ok(Err(why));
             }
-            if let Some(why) = self.save(tot, write)? {
-                return Ok(Boundary::Unanswered(why));
+            let mut st = Stage { dir: tmp.to_path_buf(), visited: None, lineage: None, frontier: None, words };
+            write(&mut st)?;
+            let Staged { visited, visited_buckets, lineage, frontier, states } = st.finish()?;
+            // the saved states name values by handle, so the arena goes with them; at a level
+            // boundary no thread interns
+            let arena = match intern {
+                Some(h) => {
+                    let bytes = match h.checkpoint() {
+                        Ok(bytes) => bytes,
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()?;
+                    Some(Arena { name: ARENA.to_string().try_into().expect("arena file"), bytes: bytes.len() as u64, fnv: format!("{:016x}", fnv(&bytes)).try_into().expect("hex checksum") })
+                }
+                None => None,
+            };
+            let mut fr = frontier.to_json();
+            fr["states"] = json!(states);
+            fr["lineage"] = lineage.to_json();
+            let mut vis = visited.to_json();
+            if let Some(nb) = visited_buckets {
+                vis["buckets"] = json!(nb);
+            }
+            Ok(Ok(Segments { visited: vec![vis], frontier: fr, arena }))
+        })
+        .map(|at| match at {
+            At::Continue => Boundary::Continue,
+            At::Pause => Boundary::Pause,
+            At::Unsaved(why) => Boundary::Unanswered(why),
+        })
+    }
+
+    /// [`Self::boundary`] with the data files `fill` writes into the staging directory, or why it
+    /// cannot
+    fn boundary_with<U>(&mut self, tot: &Totals, fill: &mut dyn FnMut(&Path) -> Result<Result<Segments, U>>) -> Result<At<U>> {
+        if self.committed.is_none_or(|c| c.depth != Some(tot.depth)) {
+            if !self.is_asked_to_pause(tot.depth) && self.last.elapsed() < self.interval {
+                return Ok(At::Continue);
+            }
+            if let Some(why) = self.save(tot, fill)? {
+                return Ok(At::Unsaved(why));
             }
         }
         // a signal that came during the save pauses here too, on the checkpoint just written
-        Ok(if self.is_asked_to_pause(tot.depth) { Boundary::Pause } else { Boundary::Continue })
+        Ok(if self.is_asked_to_pause(tot.depth) { At::Pause } else { At::Continue })
     }
 
-    fn save(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
-        if let Some(why) = self.intern.and_then(|h| (h.unanswered)()) {
-            return Ok(Some(why));
-        }
+    fn save<U>(&mut self, tot: &Totals, fill: &mut dyn FnMut(&Path) -> Result<Result<Segments, U>>) -> Result<Option<U>> {
         let t = Instant::now();
         let seq = match self.committed {
             Some(last) => last.seq.checked_add(1).ok_or_else(|| eyre!("checkpoint sequence overflow"))?,
@@ -989,43 +1182,22 @@ impl Session {
         }
 
         fs::create_dir(&tmp).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
-        let mut st = Stage { dir: tmp.clone(), visited: None, lineage: None, frontier: None, words: self.words };
-        write(&mut st)?;
-        let Staged { visited, visited_buckets, lineage, frontier, states } = st.finish()?;
-        // the saved states name values by handle, so the arena goes with them; at a level
-        // boundary no thread interns
-        let arena = match self.intern {
-            Some(h) => {
-                let bytes = match h.checkpoint() {
-                    Ok(bytes) => bytes,
-                    Err(why) => {
-                        let _ = fs::remove_dir_all(&tmp);
-                        return Ok(Some(why));
-                    }
-                };
-                let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
-                f.write_all(&bytes)?;
-                f.sync_all()?;
-                Some(Arena { name: ARENA.to_string().try_into().expect("arena file"), bytes: bytes.len() as u64, fnv: format!("{:016x}", fnv(&bytes)).try_into().expect("hex checksum") })
+        let Segments { visited, frontier, arena } = match fill(&tmp) {
+            Ok(Ok(segments)) => segments,
+            Ok(Err(why)) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Ok(Some(why));
             }
-            None => None,
+            Err(e) => return Err(e),
         };
         sync_dir(&tmp)?;
         rename(&tmp, &data, &self.dir)?;
-        let mut fr = frontier.to_json();
-        fr["states"] = json!(states);
-        fr["lineage"] = lineage.to_json();
-        let mut vis = visited.to_json();
-        if let Some(nb) = visited_buckets {
-            vis["buckets"] = json!(nb);
-        }
         let mut manifest = serde_json::to_value(CheckpointManifest {
             format: FORMAT.into(), version: VERSION, seq,
             data: name.try_into().expect("checkpoint directory"), mode: None,
             identity: self.identity.clone(),
             totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
-            visited: vec![vis],
-            frontier: fr, intern: arena,
+            visited, frontier, intern: arena,
             milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
         })?;
         manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
@@ -1039,7 +1211,7 @@ impl Session {
         rename(&next, &self.dir.join(MANIFEST), &self.dir)?;
         // the new manifest is on disk, so the data the last one named is stale; nothing else
         // here is removed, as a save knows only the names it wrote
-        if let Some(old) = self.committed.replace(Committed { seq, depth: tot.depth }) {
+        if let Some(old) = self.committed.replace(Committed { seq, depth: Some(tot.depth) }) {
             let _ = fs::remove_dir_all(self.dir.join(data_name(old.seq)));
         }
 
@@ -1056,13 +1228,162 @@ impl Session {
 
     /// The checkpointing report of a search that ended with its visited set in `index`
     pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
+        self.report(mode(index))
+    }
+
+    fn report(&self, mode: &str) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
-            depth: self.committed.map(|c| c.depth), mode: Some(mode(index).into()),
+            depth: self.committed.and_then(|c| c.depth), mode: Some(mode.into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
         }
+    }
+}
+
+/// How a search begins under `--recover`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begins {
+    /// Where the options say
+    Asked,
+    /// At Init, in place of a search of the same check that could not go on, whose checkpoint the
+    /// first save replaces
+    Again,
+}
+
+/// What [`Session::boundary_with`] did, `U` why it could not save
+enum At<U> {
+    Continue,
+    Pause,
+    Unsaved(U),
+}
+
+/// The checkpoint in `dir` that the next save there replaces
+fn replaced(dir: &Path) -> Option<Committed> {
+    let m: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()?;
+    Some(Committed { seq: m.get("seq")?.as_u64()?, depth: None })
+}
+
+/// What [`SearchCheckpoints::boundary`] did, `U` why the search could not be saved, which goes on
+pub enum SearchBoundary<U> {
+    Continue,
+    Pause,
+    Unsaved(U),
+}
+
+/// What the interpreter's search counted at a level boundary
+#[derive(Clone, Copy, Debug)]
+pub struct SearchTotals {
+    pub init: u64,
+    pub generated: u64,
+    pub distinct: u64,
+    /// The level about to expand
+    pub depth: u64,
+    pub widest: u64,
+}
+
+/// Checkpoints of the interpreter's search, in the directory, at the times and with the signals
+/// of a compiled search's
+pub struct SearchCheckpoints(Session);
+
+/// The one data file of an interpreter's checkpoint
+const SEARCH: &str = "search.bin";
+
+impl SearchCheckpoints {
+    /// The checkpoints `args` asks for of the search `identity` names, which goes on from the one
+    /// `--recover` names
+    pub fn open(args: &CheckpointArgs, identity: &str) -> Result<Option<Self>> {
+        Self::begin(args, identity, Begins::Asked)
+    }
+
+    /// [`Self::open`] for a search that starts at Init in place of a compiled search of the same
+    /// check, whose checkpoint the first save replaces
+    pub fn open_again(args: &CheckpointArgs, identity: &str) -> Result<Option<Self>> {
+        Self::begin(args, identity, Begins::Again)
+    }
+
+    fn begin(args: &CheckpointArgs, identity: &str, begins: Begins) -> Result<Option<Self>> {
+        let id = json!({ENGINE: "interpreter", "search": identity});
+        Session::identified(0, None, args, id, begins).map(|s| s.map(Self))
+    }
+
+    /// The bytes of the search to go on from, once, checked against what was saved
+    pub fn resume(&mut self) -> Result<Option<impl Read + use<>>> {
+        let l = match self.0.resume.take() {
+            None => return Ok(None),
+            Some(Resume::Compiled(_)) => unreachable!("the identity told the engines apart"),
+            Some(Resume::Search(l)) => l,
+        };
+        l.saved.read_in(&l.from, &l.data, BLOCK, |_| Ok(()))?;
+        let path = l.data.join(&l.saved.name);
+        let file = File::open(&path).map_err(|e| eyre!("--recover {}: {e}", path.display()))?;
+        Ok(Some(BufReader::with_capacity(1 << 20, file)))
+    }
+
+    /// At the boundary before the level at `tot.depth` expands: saves the bytes `write` gives when
+    /// the run is asked to pause or a save is due. Where `write` cannot, a signal ends the process
+    /// as it would without checkpoints
+    pub fn boundary<U>(&mut self, tot: SearchTotals, write: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<Result<(), U>>) -> Result<SearchBoundary<U>> {
+        let tot = Totals { init: tot.init, gen_all: tot.generated, gen_in: tot.generated, distinct: tot.distinct, depth: tot.depth, widest: tot.widest };
+        let at = self.0.boundary_with(&tot, &mut |tmp| {
+            let mut out = Bytes { out: Out::create(tmp, SEARCH.to_string())?, rest: Vec::new() };
+            if let Err(why) = write(&mut out).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))? {
+                return Ok(Err(why));
+            }
+            Ok(Ok(Segments { visited: Vec::new(), frontier: out.finish()?.to_json(), arena: None }))
+        })?;
+        Ok(match at {
+            At::Continue => SearchBoundary::Continue,
+            At::Pause => SearchBoundary::Pause,
+            At::Unsaved(why) => {
+                // the search goes on with no checkpoint to pause on
+                if let Some(signals) = self.0.signals.take() {
+                    signals.hand_back();
+                }
+                SearchBoundary::Unsaved(why)
+            }
+        })
+    }
+
+    /// The checkpointing report of the search
+    pub fn summary(&self) -> warpspec_abi::wire::CheckpointReport {
+        self.0.report("interpreter")
+    }
+}
+
+/// Puts bytes into a file of words, the last one filled with zeros
+struct Bytes {
+    out: Out,
+    rest: Vec<u8>,
+}
+
+impl Bytes {
+    fn put(&mut self, whole: usize) -> std::io::Result<()> {
+        let words: Vec<u64> = self.rest[..whole].chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().expect("eight bytes"))).collect();
+        self.out.put_words(&words).map_err(std::io::Error::other)?;
+        self.rest.drain(..whole);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Entry> {
+        self.rest.resize(self.rest.len().next_multiple_of(8), 0);
+        self.put(self.rest.len())?;
+        self.out.finish()
+    }
+}
+
+impl Write for Bytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.rest.extend_from_slice(bytes);
+        if self.rest.len() >= 1 << 16 {
+            self.put(self.rest.len() / 8 * 8)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1410,51 +1731,95 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// SIGINT and SIGTERM handled by a caller that counts them, until this is dropped
+    #[cfg(unix)]
+    struct Caller([(libc::c_int, libc::sigaction); 2]);
+
+    #[cfg(unix)]
+    static HEARD: AtomicI32 = AtomicI32::new(0);
+
+    #[cfg(unix)]
+    extern "C" fn sentinel(_: libc::c_int) {
+        HEARD.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    impl Caller {
+        fn listen() -> Self {
+            HEARD.store(0, Ordering::SeqCst);
+            Self([libc::SIGINT, libc::SIGTERM].map(|sig| {
+                // SAFETY: installs an async-signal-safe sentinel handler and saves the old one
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    let mut act: libc::sigaction = std::mem::zeroed();
+                    act.sa_sigaction = sentinel as *const () as libc::sighandler_t;
+                    act.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut act.sa_mask);
+                    assert_eq!(libc::sigaction(sig, &act, &mut old), 0);
+                    (sig, old)
+                }
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Caller {
+        fn drop(&mut self) {
+            for (sig, old) in &self.0 {
+                // SAFETY: `old` is a disposition returned by `sigaction`
+                unsafe {
+                    libc::sigaction(*sig, old, std::ptr::null_mut());
+                }
+            }
+            PAUSE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    fn current_handler(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: querying sigaction with a null new action reads the current disposition
+        unsafe {
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
+            cur.sa_sigaction
+        }
+    }
+
+    /// A search that cannot be saved has nothing to pause on, so a signal that came before it
+    /// found out reaches the caller's handler, as every later one does
+    #[cfg(unix)]
+    #[test]
+    fn a_search_that_cannot_be_saved_gives_its_signals_back() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let _caller = Caller::listen();
+        let sentinel_addr = sentinel as *const () as libc::sighandler_t;
+        let dir = std::env::temp_dir().join(format!("warpspec-ck-hand-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let args = CheckpointArgs { checkpoint: Some(dir.clone()), ..Default::default() };
+        let mut saves = SearchCheckpoints::open(&args, "search").unwrap().unwrap();
+        // SAFETY: SIGTERM is handled by `on_signal`, then by `sentinel`
+        unsafe { assert_eq!(libc::raise(libc::SIGTERM), 0) };
+        assert_eq!(HEARD.load(Ordering::SeqCst), 0);
+        let at = SearchTotals { init: 1, generated: 1, distinct: 1, depth: 1, widest: 1 };
+        let unsaved = saves.boundary(at, &mut |_| Ok(Err("a draw")));
+        assert!(matches!(unsaved, Ok(SearchBoundary::Unsaved("a draw"))));
+        assert_eq!(HEARD.load(Ordering::SeqCst), 1);
+        assert_eq!(current_handler(libc::SIGINT), sentinel_addr);
+        assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
+        assert!(!dir.join(MANIFEST).exists());
+        drop(saves);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Dropping the checkpoint signal guard restores the prior SIGINT and SIGTERM handlers and
     /// clears `PAUSE`, including when `Session::open` fails before returning a session
     #[cfg(unix)]
     #[test]
     fn dropping_signal_handlers_restores_prior_dispositions_and_clears_pause() {
-        extern "C" fn sentinel(_: libc::c_int) {}
-
-        struct Restore([(libc::c_int, libc::sigaction); 2]);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (sig, old) in &self.0 {
-                    // SAFETY: `old` is a disposition returned by `sigaction`
-                    unsafe {
-                        libc::sigaction(*sig, old, std::ptr::null_mut());
-                    }
-                }
-                PAUSE.store(false, Ordering::SeqCst);
-            }
-        }
-
-        let current_handler = |sig: libc::c_int| -> libc::sighandler_t {
-            // SAFETY: querying sigaction with a null new action reads the current disposition
-            unsafe {
-                let mut cur: libc::sigaction = std::mem::zeroed();
-                assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
-                cur.sa_sigaction
-            }
-        };
-
         let _runtime = crate::rt::test_support::runtime_alone();
+        let _caller = Caller::listen();
         let sentinel_addr = sentinel as *const () as libc::sighandler_t;
         let on_signal_addr = on_signal as *const () as libc::sighandler_t;
-        let saved = [libc::SIGINT, libc::SIGTERM].map(|sig| {
-            // SAFETY: installs an empty async-signal-safe sentinel handler and saves the old one
-            unsafe {
-                let mut old: libc::sigaction = std::mem::zeroed();
-                let mut act: libc::sigaction = std::mem::zeroed();
-                act.sa_sigaction = sentinel_addr;
-                act.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut act.sa_mask);
-                assert_eq!(libc::sigaction(sig, &act, &mut old), 0);
-                (sig, old)
-            }
-        });
-        let _restore = Restore(saved);
 
         let guard = install_handlers();
         assert_eq!(current_handler(libc::SIGINT), on_signal_addr);
@@ -1468,6 +1833,7 @@ mod tests {
 
         drop(guard);
         assert!(!PAUSE.load(Ordering::SeqCst));
+        assert_eq!(ASKED.load(Ordering::SeqCst), libc::SIGTERM);
         assert_eq!(current_handler(libc::SIGINT), sentinel_addr);
         assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
 
