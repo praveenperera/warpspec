@@ -401,6 +401,48 @@ impl Repeats {
     }
 }
 
+/// What holds of how TLC keeps a value, whichever step of a loop gave it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldAs {
+    repeats: Repeats,
+    reduces: bool,
+    func: FuncKind,
+}
+
+impl HeldAs {
+    /// A step that always fails gives no value
+    pub(super) const FAILS: Self = Self {
+        repeats: Repeats::None,
+        reduces: true,
+        func: FuncKind::NotFunction,
+    };
+
+    pub(super) fn of(v: &Evaluated) -> Self {
+        Self {
+            repeats: v.repeats(),
+            reduces: v.reduces,
+            func: v.func,
+        }
+    }
+
+    /// What holds of a value that either step may have given
+    pub(super) fn join(self, other: Self) -> Self {
+        Self {
+            repeats: self.repeats.max(other.repeats),
+            reduces: self.reduces && other.reduces,
+            func: self.func.join(other.func),
+        }
+    }
+
+    /// `value` as a step reads it
+    pub(super) fn entries(self, value: CoreVal) -> Evaluated {
+        self.repeats
+            .of(value)
+            .reducible(self.reduces)
+            .held_as(self.func)
+    }
+}
+
 fn empty_set(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
 }

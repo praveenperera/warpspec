@@ -109,7 +109,7 @@ fn stepped(name: &str, defs: &str, value: &str) -> Case {
     Case::new(
         name,
         &format!(
-            r"EXTENDS Integers, Sequences, TLC
+            r"EXTENDS Integers, Sequences, FiniteSets, TLC
 VARIABLES x, y
 {defs}
 Init == x = 0 /\ y = 0
@@ -429,6 +429,64 @@ Walk(n, odd, name) ==
             r#"Walk(300 + 7 * x, x % 2 = 0, "a")"#,
         )
         .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// A loop carries values with parts, and what TLC makes of them: whether a set lists a member
+/// twice, and whether a function is a tuple, one on an interval or a record
+#[test]
+fn a_loop_carries_sets_and_functions() {
+    on_checker_stack(|| {
+        stepped(
+            "Collects",
+            r"RECURSIVE U(_, _)
+U(n, s) == IF n <= 0 THEN s ELSE U(n - 1, {v \in s : v < 3 \/ (v + n) % 50 # 0} \cup {n % 5})",
+            r"Cardinality(U(300 + x, {7})) % 7",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        stepped(
+            "Forms",
+            r"RECURSIVE Alt(_, _)
+Alt(n, f) == IF n <= 0 THEN f = <<1, 2>>
+             ELSE Alt(n - 1, IF n % 2 = 0 THEN <<f[1], f[2]>> ELSE [i \in 1..2 |-> f[i]])",
+            "IF Alt(300 + x, <<1, 2>>) THEN 1 ELSE 0",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        stepped(
+            "Fields",
+            r"RECURSIVE K(_, _)
+K(n, r) == IF n <= 0 THEN r ELSE K(n - 1, [r EXCEPT !.a = (@ + r.b) % 9, !.b = (@ + 1) % 5])",
+            "K(300 + x, [a |-> 0, b |-> x]).a",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// Where an argument may fail, the first calls raise their errors as TLC does, and a loop runs
+/// the rest. One that fails in the loop may be one that no call reads, so the run stops
+#[test]
+fn a_loop_after_the_first_calls_carries_what_may_fail() {
+    on_checker_stack(|| {
+        let late = |test: &str, step: &str| {
+            stepped(
+                "Late",
+                &format!(
+                    r"RECURSIVE K(_, _)
+K(n, a) == IF {test} THEN 1 ELSE IF n <= 0 THEN a ELSE K(n - 1, (a + {step}) % 7)"
+                ),
+                // too many starts to compile each by itself
+                "K(100 * x, 0)",
+            )
+        };
+        late("FALSE", r"12 \div (n - 1000)").compiles(End::Pass, (7, 7, 7));
+        late(r"10 \div (n - 250) = 77", r"12 \div (n - 1000)").compiles(End::NextError, (4, 4, 4));
+        stepped(
+            "Unread",
+            r"RECURSIVE K(_, _)
+K(n, a) == IF n <= 0 THEN 5 ELSE K(n - 1, 12 \div (n - 120))",
+            "K(100 * x, 0)",
+        )
+        .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::Unsupported));
     });
 }
 

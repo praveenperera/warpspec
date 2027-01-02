@@ -167,12 +167,16 @@ impl<'a> Spec<'a> {
         self.admitted(admission)
     }
 
-    /// Whether the code written since the site `first` can only stop, and that only at an
-    /// integer past its range
+    /// Whether the code written since the site `first` raises no error, and stops at most
+    pub(super) fn only_stops(&self, first: usize) -> bool {
+        let mut sites = self.b.sites()[first..].iter();
+        sites.all(|site| matches!(site.cause, SiteCause::Trap { .. }))
+    }
+
+    /// Whether it stops at most at an integer past its range
     pub(super) fn only_overflows(&self, first: usize) -> bool {
-        self.b.sites()[first..].iter().all(|site| {
-            matches!(site.cause, SiteCause::Trap { .. }) && self.overflows.contains(&site.id)
-        })
+        let mut sites = self.b.sites()[first..].iter();
+        self.only_stops(first) && sites.all(|site| self.overflows.contains(&site.id))
     }
 
     /// Runs `f` with its errors reported as `raising` says

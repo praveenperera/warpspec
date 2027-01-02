@@ -507,7 +507,12 @@ impl<'a> Spec<'a> {
 
     /// Whether the definition with the body `id` is being unfolded
     pub(super) fn unfolding(&self, id: ExprId) -> bool {
-        self.levels.iter().any(|l| l.body == id)
+        self.nested(id) > 0
+    }
+
+    /// How many calls of the definition with the body `id` are around this point
+    pub(super) fn nested(&self, id: ExprId) -> usize {
+        self.levels.iter().filter(|l| l.body == id).count()
     }
 
     /// How many more calls the body `id` may make, entered now with the arguments in `env`

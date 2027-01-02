@@ -143,7 +143,10 @@ impl<'a> Spec<'a> {
             return self.staged(known, st);
         }
         if self.unfolding(call.body.id()) {
-            return self.call_body(call, st, d);
+            return match self.rest_in_a_loop(call, st, d)? {
+                Some(value) => Ok(value),
+                None => self.call_body(call, st, d),
+            };
         }
         if let Some(tail) = self.loops(call, st, d)?
             && let Some(value) = self.tail_call(call, tail, st, d)?
@@ -160,7 +163,7 @@ impl<'a> Spec<'a> {
 
     /// The calls of `call` a loop may run. What known arguments alone decide is found when the
     /// model is compiled, and so is that it has no end
-    fn loops(&mut self, call: &Call<'a>, st: &St, d: Demand) -> R<Option<TailCalls>> {
+    pub(super) fn loops(&mut self, call: &Call<'a>, st: &St, d: Demand) -> R<Option<TailCalls>> {
         let effects = self.facts.effects.at(call.body.id()).any();
         let Some(tail) = call.plan.loops().filter(|_| call.operator && !effects) else {
             return Ok(None);

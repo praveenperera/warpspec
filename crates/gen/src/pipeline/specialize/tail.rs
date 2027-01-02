@@ -5,16 +5,17 @@
 //! arguments of the next, so a loop over the arguments runs the calls one after another. The
 //! loop ends at the arguments the body calls itself no more for, and the body is evaluated for
 //! them after it. TLC evaluates an argument where the body reads it, and the loop where the
-//! call is, so only arguments that cannot fail, each a value without parts, are carried.
+//! call is, so an argument that fails in the loop stops the run without an answer. Where one
+//! may fail, the first calls are unfolded, which raises their errors as TLC does, and a loop
+//! runs the rest.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 
 use super::deep::Call;
-use super::entries::Evaluated;
+use super::entries::{Evaluated, HeldAs};
 use super::env::{Bound, Env, Frame, lookup};
-use super::folds::is_scalar;
 use super::sorts;
 use super::value::Demand;
 use super::{Fails, Halt, Mode, R, Spec, St, unsupported};
@@ -24,6 +25,16 @@ use crate::pipeline::types::TrapReason;
 
 /// How many calls a loop runs. TLC's own stack ends a recursion long before
 const MAX_CALLS: u32 = 1 << 20;
+
+/// How many calls are unfolded before a loop runs the rest. Each that reads an argument writes
+/// again what all calls around it gave to it, so the code grows with the square of them
+fn unfolded_first(tail: TailCalls) -> usize {
+    match tail.once {
+        true => 32,
+        // each level has twice the calls of the one around it
+        false => 6,
+    }
+}
 
 /// The recursion a loop can run that is unfolded first
 pub(super) struct Unfolded {
@@ -42,8 +53,21 @@ struct Loop<'c, 'a> {
     frame: &'c Frame<'a>,
     /// The places of the arguments its calls change
     carried: Vec<usize>,
+    /// Whether an argument that may fail is carried
+    fallible: bool,
     /// Whether an argument cannot be carried
     unfit: Cell<bool>,
+    /// How TLC keeps each of them, as the calls read them
+    kept: RefCell<Vec<HeldAs>>,
+    /// The same of every one a call may give
+    given: RefCell<Vec<HeldAs>>,
+}
+
+impl Loop<'_, '_> {
+    /// Whether the calls read each argument as all of them give it
+    fn settled(&self) -> bool {
+        *self.kept.borrow() == *self.given.borrow()
+    }
 }
 
 /// What the body of a recursion is walked for
@@ -78,9 +102,43 @@ impl<'a> Spec<'a> {
             |s, _| s.unfolded.as_ref().is_some_and(|u| u.open),
         );
         self.unfolded = outer;
-        if let Some(value) = value {
-            return value.map(Some);
+        match value {
+            Some(value) => value.map(Some),
+            None => self.in_a_loop(call, tail, false, st, d),
         }
+    }
+
+    /// The value of `call`, which calls of the same body are around, where a loop runs it and
+    /// the calls it leads to
+    pub(super) fn rest_in_a_loop(
+        &mut self,
+        call: &Call<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Option<Evaluated>> {
+        let id = call.body.id();
+        let (Some(tail), false) = (
+            call.plan.loops(),
+            self.unfolded.as_ref().is_some_and(|u| u.body == id),
+        ) else {
+            return Ok(None);
+        };
+        if self.nested(id) != unfolded_first(tail) || self.loops(call, st, d)?.is_none() {
+            return Ok(None);
+        }
+        self.in_a_loop(call, tail, true, st, d)
+    }
+
+    /// The value of `call` from a loop, and from one whose arguments may fail where `fallible`
+    /// says so. None where a loop cannot run it
+    fn in_a_loop(
+        &mut self,
+        call: &Call<'a>,
+        tail: TailCalls,
+        fallible: bool,
+        st: &St,
+        d: Demand,
+    ) -> R<Option<Evaluated>> {
         let Some(frame) = call.env.as_deref() else {
             return Ok(None);
         };
@@ -89,17 +147,27 @@ impl<'a> Spec<'a> {
             body: call.body,
             frame,
             carried: (0..frame.slots.len()).filter(|&i| !passed_on(i)).collect(),
+            fallible,
             unfit: Cell::new(false),
+            kept: RefCell::default(),
+            given: RefCell::default(),
         };
         // such calls never end
         if run.carried.is_empty() {
             return Ok(None);
         }
-        let value = self.attempt(
-            |s| s.run_calls(&run, st, d),
-            |_, value| run.unfit.get() || matches!(value, Err(Halt::Decline(_))),
-        );
-        value.transpose()
+        loop {
+            let value = self.attempt(
+                |s| s.run_calls(&run, st, d),
+                |_, value| {
+                    !run.settled() || run.unfit.get() || matches!(value, Err(Halt::Decline(_)))
+                },
+            );
+            if value.is_some() || run.unfit.get() || run.settled() {
+                return value.transpose();
+            }
+            run.kept.replace(run.given.borrow().clone());
+        }
     }
 
     /// The value the calls of `run` end with
@@ -108,7 +176,11 @@ impl<'a> Spec<'a> {
         for &i in &run.carried {
             first.push(self.carried_slot(run, &run.frame.slots[i], st)?);
         }
-        let first = self.round(true, first);
+        if run.kept.borrow().is_empty() {
+            run.kept.replace(first.iter().map(HeldAs::of).collect());
+            run.given.replace(run.kept.borrow().clone());
+        }
+        let first = self.round(true, first.into_iter().map(|v| v.value).collect());
         let source = FoldSource::While { most: MAX_CALLS };
         let last = self.fold_steps(first.into(), source, Some(run.body.id()), |s, at| {
             let (env, args) = s.arguments(run, &at.value)?;
@@ -130,9 +202,9 @@ impl<'a> Spec<'a> {
         let mut slots = run.frame.slots.clone();
         let mut args = Vec::with_capacity(run.carried.len());
         for (at, &i) in run.carried.iter().enumerate() {
-            let at = self.int(at + 2)?;
-            let v = self.apply(held.clone(), at, None)?;
-            slots[i] = Bound::value(v.clone());
+            let key = self.int(at + 2)?;
+            let v = self.apply(held.clone(), key, None)?;
+            slots[i] = Bound::Val(run.kept.borrow()[at].entries(v.clone()));
             args.push(v);
         }
         Ok((self.push_env(&run.frame.next, slots), args))
@@ -166,8 +238,11 @@ impl<'a> Spec<'a> {
             _ => match (self.calls_itself(run.body, e, env), walk) {
                 (Some(next), Walk::Step) => {
                     let mut given = Vec::with_capacity(run.carried.len());
-                    for &i in &run.carried {
-                        given.push(self.carried(run, &next[i], env, st)?);
+                    for (at, &i) in run.carried.iter().enumerate() {
+                        let v = self.carried(run, &next[i], env, st)?;
+                        let mut kept = run.given.borrow_mut();
+                        kept[at] = kept[at].join(HeldAs::of(&v));
+                        given.push(v.value);
                     }
                     Ok(self.round(true, given).into())
                 }
@@ -198,26 +273,27 @@ impl<'a> Spec<'a> {
     }
 
     /// The value of the argument in `slot`, that the loop starts with
-    fn carried_slot(&mut self, run: &Loop<'_, 'a>, slot: &Bound<'a>, st: &St) -> R<CoreVal> {
+    fn carried_slot(&mut self, run: &Loop<'_, 'a>, slot: &Bound<'a>, st: &St) -> R<Evaluated> {
         match slot {
-            Bound::Val(v) if is_scalar(&v.value) => Ok(v.value.clone()),
+            Bound::Val(v) => Ok(v.clone()),
             Bound::Lazy(arg) => {
                 if matches!(st.mode, Mode::Init | Mode::Next) {
                     arg.read(self, st)?;
                 }
                 self.carried(run, arg.expr, &arg.env, st)
             }
-            Bound::Val(_) | Bound::Op(_) | Bound::Let(_) => unfit(run),
+            Bound::Op(_) | Bound::Let(_) => unfit(run),
         }
     }
 
-    /// The value of the argument `e`, evaluated before the body may read it. An integer past
-    /// its range stops the run without an answer, as the body may never read it
-    fn carried(&mut self, run: &Loop<'_, 'a>, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    /// The value of the argument `e`, evaluated before the body may read it. Where it fails, or
+    /// an integer is past its range, the run stops without an answer, as the body may never
+    /// read it
+    fn carried(&mut self, run: &Loop<'_, 'a>, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
         let first = self.b.sites().len();
-        let v = self.raising(self.raising.entry(), |s| s.value(e, env, st));
+        let v = self.raising(self.raising.entry(), |s| s.operand(e, env, st));
         match v {
-            Ok(v) if is_scalar(&v) && self.only_overflows(first) => Ok(v),
+            Ok(v) if run.fallible && self.only_stops(first) || self.only_overflows(first) => Ok(v),
             Err(halt @ Halt::Halted(_)) => Err(halt),
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => unfit(run),
         }
