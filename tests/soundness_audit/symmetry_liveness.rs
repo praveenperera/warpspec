@@ -489,6 +489,47 @@ fn a_violation_through_orbits_after_a_stop_is_named_only_where_it_is_a_behavior(
     }
 }
 
+/// Init steps to three states of one orbit, and a stop comes as the search steps from the one it
+/// kept. TLC (2026.11.28, `-workers 1 -fp 0`) expands the other two only for a step to them after
+/// that, which none of these models makes, so an error they would raise as well never comes first
+#[test]
+fn states_of_one_orbit_found_by_one_step_leave_the_stop_after_it_the_answer() {
+    for (name, next, inv, deadlock, want) in [
+        (
+            "GrownRaise",
+            "1 \\div (1 - Cardinality(s)) >= 0 /\\ s' = s \\cup {p}",
+            "TRUE",
+            "FALSE",
+            (255, (2, 4, 2), 2),
+        ),
+        (
+            "GrownInv",
+            "s' = s \\cup {p}",
+            "Cardinality(s) < 2",
+            "FALSE",
+            (12, (3, 5, 3), 3),
+        ),
+        (
+            "GrownDead",
+            "Cardinality(s) < 2 /\\ s' = s \\cup {p}",
+            "TRUE",
+            "TRUE",
+            (11, (3, 6, 3), 3),
+        ),
+    ] {
+        let text = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\nCONSTANT P\nVARIABLE s\n\
+             Init == s = {{}}\nNext == \\E p \\in P \\ s : {next}\nInv == {inv}\n\
+             Spec == Init /\\ [][Next]_s /\\ WF_s(Next)\nSym == Permutations(P)\nLive == <>(s = P)\n====\n"
+        );
+        let cfg = format!(
+            "SPECIFICATION Spec\nCONSTANT P = {{p1, p2, p3}}\nSYMMETRY Sym\nPROPERTY Live\n\
+             INVARIANT Inv\nCHECK_DEADLOCK {deadlock}\n"
+        );
+        stopped_under_symmetry(name, &text, &cfg, want);
+    }
+}
+
 /// From `b` the search by orbits steps to `{p2}`, which `{p1}` stands for and was expanded
 /// before the tableau of Prop reached `b`. TLC (2026.11.28, `-workers 1 -fp 0`) expands it again
 /// as `{p2}`, where the fairness condition divides by zero, so it exits 255 before the search

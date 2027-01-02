@@ -91,22 +91,33 @@ impl Before {
 }
 
 /// What TLC may have met before this search's error, as it expanded one of the first `rows`
-/// discoveries again from another state of its orbit. Reads every such state a path of them
-/// reaches, of which TLC expands those a new tableau node needs
+/// discoveries again from another state of its orbit. TLC does so while it steps from a
+/// discovery, for an orbit it has stepped from by then, and for those the state leads to. Reads
+/// each such state once, of which TLC expands those a new tableau node needs
 pub(super) fn before<P: Spec>(states: &Discovered<P>, table: &Visited, roots: usize, rows: usize) -> Result<Option<Before>> {
     if P::meta().runtime.is_some() {
         return Ok(Some(Before::Raised));
     }
     let mut met: HashSet<Vec<u64>> = HashSet::new();
+    let mut others: Vec<P::St> = Vec::new();
     let mut again: Vec<P::St> = Vec::new();
-    for row in 0..rows {
-        let (next, failed) = successors::<P>(&states.get(row)?)?;
-        if failed {
-            continue;
-        }
-        add_others(states, table, rows, &next, &mut met, &mut again)?;
-        while let Some(s) = again.pop() {
-            let (next, failed) = successors::<P>(&s)?;
+    // a later step reaches through every orbit an earlier one does, so a state met needs no
+    // second look on the way back
+    for row in (0..rows).rev() {
+        let mut next = successors::<P>(&states.get(row)?)?.0;
+        loop {
+            for t in next {
+                let stepped = table.find(table.key::<P>(&t))?.is_some_and(|id| id as usize <= row);
+                if stepped && met.insert(t.as_ref().to_vec()) {
+                    again.push(t);
+                }
+            }
+            let Some(s) = again.pop() else { break };
+            let failed;
+            (next, failed) = successors::<P>(&s)?;
+            if is_kept(states, table, &s)? {
+                continue;
+            }
             if failed {
                 return Ok(Some(Before::Raised));
             }
@@ -114,13 +125,12 @@ pub(super) fn before<P: Spec>(states: &Discovered<P>, table: &Visited, roots: us
                 Next::Passed => {}
                 Next::Atom(_) | Next::Safety { .. } => return Ok(Some(Before::Raised)),
             }
-            add_others(states, table, rows, &next, &mut met, &mut again)?;
+            others.push(s);
         }
     }
     if !P::meta().live.has_safety_temporal() {
         return Ok(None);
     }
-    let others = met.into_iter().map(|words| P::load(&words)).collect();
     Ok(reaches_sink(states, table, roots.min(rows), rows, others)?.then_some(Before::Violated))
 }
 
@@ -177,26 +187,10 @@ fn reaches_sink<P: Spec>(states: &Discovered<P>, table: &Visited, roots: usize, 
     Ok(false)
 }
 
-/// Adds to `again` the states of `next` that are not in `met` and are another state of the orbit
-/// of one of the first `rows` discoveries
-fn add_others<P: Spec>(
-    states: &Discovered<P>,
-    table: &Visited,
-    rows: usize,
-    next: &[P::St],
-    met: &mut HashSet<Vec<u64>>,
-    again: &mut Vec<P::St>,
-) -> Result<()> {
-    for t in next {
-        let kept = table.find(table.key::<P>(t))?.map(|id| id as usize).filter(|&id| id < rows);
-        if let Some(id) = kept
-            && states.get(id)?.as_ref() != t.as_ref()
-            && met.insert(t.as_ref().to_vec())
-        {
-            again.push(*t);
-        }
-    }
-    Ok(())
+/// Whether the search kept `s` itself for its orbit
+fn is_kept<P: Spec>(states: &Discovered<P>, table: &Visited, s: &P::St) -> Result<bool> {
+    let Some(id) = table.find(table.key::<P>(s))? else { return Ok(false) };
+    Ok(states.get(id as usize)?.as_ref() == s.as_ref())
 }
 
 /// The successors of `s` the constraints keep, and whether computing them failed past those
