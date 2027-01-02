@@ -267,6 +267,15 @@ pub(crate) fn load_under(
     mode: LoadMode,
     policy: ReadPolicy,
 ) -> L<Program> {
+    let opts = &Options {
+        generate_spec_te: warpspec_sema::shadow::loads_tlc_trace(
+            opts.generate_spec_te,
+            opts.tool_messages,
+            opts.continue_search,
+            spec,
+        ),
+        ..opts.clone()
+    };
     let inputs = Inputs::read(spec, cfg_path, opts, policy)?;
     let (cfg, checked) = (&inputs.cfg, &inputs.checked);
     let option_modules = inputs.spec_library.beside_root();

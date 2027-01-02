@@ -173,6 +173,13 @@ pub fn is_te_spec_file(path: &Path) -> bool {
 /// generation is off
 pub const TLC_TRACE_MODULE: &str = "_TLCTrace";
 
+/// Whether TLC loads [`TLC_TRACE_MODULE`] beside the spec in `spec`, as `tlc2.TLC` decides
+/// `generateTESpec`: unless the command line turned it off (`requested`), or the run is in
+/// `-tool` mode, continues past violations, or checks a trace-exploration spec itself
+pub fn loads_tlc_trace(requested: bool, tool: bool, continues: bool, spec: &Path) -> bool {
+    requested && !tool && !continues && !is_te_spec_file(spec)
+}
+
 /// The file of a local `_TLCTrace` among `loaded` whose text differs from the built-in module
 /// per [`same_module_text`], which no engine may stand in for. `loaded` holds every file the
 /// check loaded, so what is compared is what was loaded. The modules `_TLCTrace` reaches are
