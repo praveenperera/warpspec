@@ -938,6 +938,29 @@ impl<'a> Spec<'a> {
         }
     }
 
+    fn combine_right_choice(
+        &mut self,
+        op: SetOp,
+        left: (&'a Expr, &Env<'a>),
+        choice: &Choice<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.conditional_value(
+                    test,
+                    |s| s.combine_sets_in(op, left, (set, &choice.env), st, d, id),
+                    |s| s.combine_right_choice(op, left, &rest, st, d, id),
+                )
+            }
+            Arm::Other(set) => self.combine_sets_in(op, left, (set, &choice.env), st, d, id),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
     /// `left \cap right` where `left` is known not to be `Reducible` at run time. TLC's
     /// `SetCapValue` runs `right.cap(left)` if `right` is `Reducible`; otherwise it stays lazy,
     /// and when listed `SetCapValue$Enumerator` opens `left` if it implements `Enumerable`, else
@@ -1058,6 +1081,16 @@ impl<'a> Spec<'a> {
             && let Some(choice) = self.unsettled_choice(left, left_env, st)?
         {
             return self.combine_left_choice(op, &choice, (right, right_env), st, d, id);
+        }
+        // the set a choice gives tells whether TLC keeps what it builds and never lists
+        if d.is_evaluated() {
+            if let Some(choice) = self.evaluated_choice(left, left_env, st)? {
+                return self.combine_left_choice(op, &choice, (right, right_env), st, d, id);
+            }
+            if let Some(choice) = self.evaluated_choice(right, right_env, st)? {
+                self.value_by(left, left_env, st, d)?;
+                return self.combine_right_choice(op, (left, left_env), &choice, st, d, id);
+            }
         }
         let forms = [
             self.value_class(st, left, left_env),

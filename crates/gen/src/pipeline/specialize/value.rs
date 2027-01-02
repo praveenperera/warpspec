@@ -520,6 +520,14 @@ impl<'a> Spec<'a> {
             (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
                 self.combine_sets(b, [x, y], env, st, d, id)
             }
+            // an infinite set has nothing to evaluate, and no value
+            (BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings, []) if d.is_evaluated() => {
+                self.discarded_set(id).map(Evaluated::from)
+            }
+            (BuiltinId::Seq, [base]) if d.is_evaluated() => {
+                self.value_by(base, env, st, Demand::Evaluated)?;
+                self.discarded_set(id).map(Evaluated::from)
+            }
             (BuiltinId::BigUnion, [sets]) => {
                 let d = d.of_tested();
                 match self.or_declined(|s| s.union_of(sets, env, st, d, id))? {

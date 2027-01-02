@@ -461,6 +461,34 @@ impl<'a> Spec<'a> {
         Ok(None)
     }
 
+    /// The choice of the set `s` that a set operation TLC evaluates and never lists is of, where
+    /// one of its sets may keep that operation lazy and another may not
+    pub(in crate::pipeline::specialize) fn evaluated_choice(
+        &mut self,
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Choice<'a>>> {
+        if self.facts.effects.at(s.id()).any() || self.value_class(st, s, env).always_reduces() {
+            return Ok(None);
+        }
+        if let Some(choice) = self.unsettled_choice(s, env, st)? {
+            return Ok(Some(choice));
+        }
+        let Some((s, env)) = self.unwrap_set_tracked(st, s, env) else {
+            return Ok(None);
+        };
+        let Some(choice) = Choice::of(s, env) else {
+            return Ok(None);
+        };
+        for set in choice.sets() {
+            if self.never_at_once(set, &choice.env, st)? {
+                return Ok(Some(choice));
+            }
+        }
+        Ok(None)
+    }
+
     fn member_of_choice(
         &mut self,
         (x, x_env, xv): (&'a Expr, &Env<'a>, CoreVal),

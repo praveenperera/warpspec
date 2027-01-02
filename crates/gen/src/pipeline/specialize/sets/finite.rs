@@ -1,12 +1,12 @@
 //! `IsFiniteSet` of a set TLC keeps lazily, which asks the operands and lists none of them
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 
 use super::super::env::Env;
 use super::super::undo::Trial;
 use super::super::value::{Demand, all_static};
-use super::super::{Halt, R, Spec, St, members, sorts, static_int};
+use super::super::{Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
 use super::choice::{Arm, Choice};
 use crate::pipeline::analysis::{LazySet, SetClass, SetForm};
 use crate::pipeline::core_ir::{CoreVal, SetOp, Sort};
@@ -18,7 +18,7 @@ enum Finite {
     No,
     /// TLC's error: a value that is no set, or an operation that bounds no infinite operand
     Fails,
-    /// Not told without the run
+    /// Not told by the form
     Unknown,
 }
 
@@ -47,6 +47,90 @@ impl Finite {
     }
 }
 
+/// What is told of a set, apart for each set an `IF` or a `CASE` in it chooses
+#[derive(Clone)]
+enum Told<'a, T> {
+    Is(T),
+    /// Nothing, as evaluating the set fails: no guard of this `CASE` holds
+    NoCase(&'a Expr),
+    /// What the first tells where the test holds, and the second where it does not
+    Either(CoreVal, Box<[Self; 2]>),
+}
+
+/// The sets a literal names, each with the frames it is evaluated in
+type Sets<'a> = Vec<(&'a Expr, Env<'a>)>;
+
+impl<'a, T> Told<'a, T> {
+    /// What `f` tells of each
+    fn then<U>(self, f: &mut dyn FnMut(T) -> R<Told<'a, U>>) -> R<Told<'a, U>> {
+        match self {
+            Self::Is(told) => f(told),
+            Self::NoCase(case) => Ok(Told::NoCase(case)),
+            Self::Either(test, arms) => {
+                let [yes, no] = *arms;
+                let arms = [yes.then(f)?, no.then(f)?];
+                Ok(Told::Either(test, Box::new(arms)))
+            }
+        }
+    }
+
+    fn all(&self, f: &dyn Fn(&T) -> bool) -> bool {
+        match self {
+            Self::Is(told) => f(told),
+            Self::NoCase(_) => true,
+            Self::Either(_, arms) => arms.iter().all(|arm| arm.all(f)),
+        }
+    }
+}
+
+/// What the factors of a product asked so far tell
+#[derive(Clone, Copy)]
+enum Factors {
+    /// What the product is where none of them is empty, and whether one may be
+    Open { all: Finite, may_be_empty: bool },
+    /// One of them settles it
+    Settled(Finite),
+}
+
+impl Factors {
+    /// With one more factor, `empty` where that is told. TLC asks each whether it is finite, and
+    /// empty where it is
+    fn and(self, finite: Finite, empty: Option<bool>) -> Self {
+        let Self::Open { all, may_be_empty } = self else {
+            return self;
+        };
+        match (finite, empty) {
+            (Finite::Yes, Some(true)) => Self::Settled(Finite::Yes),
+            (Finite::Yes, Some(false)) => self,
+            (Finite::Yes, None) => Self::Open {
+                all,
+                may_be_empty: true,
+            },
+            (Finite::No, _) => Self::Open {
+                all: Finite::No,
+                may_be_empty,
+            },
+            (Finite::Fails, _) if !may_be_empty => Self::Settled(Finite::Fails),
+            (Finite::Fails | Finite::Unknown, _) => Self::Settled(Finite::Unknown),
+        }
+    }
+
+    fn finite(self) -> Finite {
+        match self {
+            Self::Settled(finite) => finite,
+            Self::Open {
+                all: Finite::No,
+                may_be_empty: true,
+            } => Finite::Unknown,
+            Self::Open { all, .. } => all,
+        }
+    }
+}
+
+fn named<'a>(sets: &'a [Expr], env: &Env<'a>) -> Sets<'a> {
+    sets.iter().map(|set| (set, env.clone())).collect()
+}
+
 impl<'a> Spec<'a> {
     /// `IsFiniteSet(set)` where the form TLC keeps `set` in settles it, none where TLC or the
     /// compiler has to list the set first
@@ -67,31 +151,48 @@ impl<'a> Spec<'a> {
             return self.finite_choice(&choice, st, e).map(Some);
         }
         let form = self.inspected(set, env, st);
-        let form = if let SetForm::Sourced(inner) = form {
-            *inner
-        } else {
-            form
-        };
-        let finite = self.probe(|s| s.finite(form, st).map(Trial::Proof));
-        let finite = match finite {
-            Ok(finite) => finite,
-            Err(Halt::Fails(_) | Halt::Decline(_)) => Finite::Unknown,
+        let told = self.probe(|s| {
+            let told = s.finite(&form, st)?;
+            Ok(
+                match told.all(&|finite: &Finite| *finite != Finite::Unknown) {
+                    true => Trial::Kept(Some(told)),
+                    false => Trial::Proof(None),
+                },
+            )
+        });
+        let told = match told {
+            Ok(Some(told)) => told,
+            Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
+                // TLC asks nothing where evaluating an operand fails
+                let evaluated = |s: &mut Self| s.value_by(set, env, st, Demand::Evaluated);
+                if let Err(Halt::Fails(_)) = self.trial(evaluated) {
+                    evaluated(self)?;
+                }
+                return Ok(None);
+            }
             Err(h @ Halt::Halted(_)) => return Err(h),
         };
-        if finite == Finite::Unknown {
-            return Ok(None);
-        }
         // TLC evaluates the operands, and fails where one of them does, before it asks
         self.value_by(set, env, st, Demand::Evaluated)?;
-        match finite {
-            Finite::Yes => Ok(Some(self.bool(true))),
-            Finite::No => Ok(Some(self.bool(false))),
-            Finite::Fails => self.fail(
+        self.told_finite(&told, id).map(Some)
+    }
+
+    fn told_finite(&mut self, told: &Told<'a, Finite>, id: Option<ExprId>) -> R<CoreVal> {
+        match told {
+            Told::Is(Finite::Yes) => Ok(self.bool(true)),
+            Told::Is(Finite::No) => Ok(self.bool(false)),
+            Told::Is(Finite::Fails) => self.fail(
                 FaultCause::EvalError,
                 "Attempted to check if an operation on a value that is no set is finite".into(),
                 id,
             ),
-            Finite::Unknown => Ok(None),
+            Told::Is(Finite::Unknown) => unsupported("whether a set is finite"),
+            Told::NoCase(case) => self.no_case(case),
+            Told::Either(test, arms) => self.cond(
+                test.clone(),
+                |s| s.told_finite(&arms[0], id),
+                |s| s.told_finite(&arms[1], id),
+            ),
         }
     }
 
@@ -111,137 +212,329 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn finite(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<Finite> {
-        Ok(match form {
+    /// What `tell` tells of each set `form` chooses, or of `form` itself
+    fn told_each<T>(
+        &mut self,
+        form: &SetForm<'a, Env<'a>>,
+        st: &St,
+        tell: &dyn Fn(&mut Self, &SetForm<'a, Env<'a>>) -> R<Told<'a, T>>,
+    ) -> R<Told<'a, T>> {
+        if let SetForm::Value { expr, frames, .. } = form
+            && let Some((chosen, at)) = self.unwrap_set_tracked(st, expr, frames)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            return self.told_choice(&choice, st, &|s, set, env| {
+                let form = s.inspected(set, env, st);
+                s.told_each(&form, st, tell)
+            });
+        }
+        tell(self, form)
+    }
+
+    fn told_choice<T>(
+        &mut self,
+        choice: &Choice<'a>,
+        st: &St,
+        tell: &dyn Fn(&mut Self, &'a Expr, &Env<'a>) -> R<Told<'a, T>>,
+    ) -> R<Told<'a, T>> {
+        self.charge(1)?;
+        let arm = |s: &mut Self, set: &'a Expr| tell(s, set, &choice.env);
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                // TLC evaluates the test with the operands, which the caller does before it uses
+                // what is told. So the test must do nothing here that it would show first
+                let sites = self.b.sites().len();
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                if self.b.sites().len() != sites {
+                    return unsupported("whether a set is finite that a failing test chooses");
+                }
+                match static_bool(&test) {
+                    Some(true) => arm(self, set),
+                    Some(false) => self.told_choice(&rest, st, tell),
+                    None => {
+                        let arms = [arm(self, set)?, self.told_choice(&rest, st, tell)?];
+                        Ok(Told::Either(test, Box::new(arms)))
+                    }
+                }
+            }
+            Arm::Other(set) => arm(self, set),
+            Arm::None(case) => Ok(Told::NoCase(case)),
+        }
+    }
+
+    fn finite(&mut self, form: &SetForm<'a, Env<'a>>, st: &St) -> R<Told<'a, Finite>> {
+        self.told_each(form, st, &|s, form| s.finite_form(form, st))
+    }
+
+    fn finite_form(&mut self, form: &SetForm<'a, Env<'a>>, st: &St) -> R<Told<'a, Finite>> {
+        Ok(Told::Is(match form {
             SetForm::Interval(..) => Finite::Yes,
             SetForm::Nat | SetForm::Int | SetForm::Strings => Finite::No,
-            SetForm::Sourced(base) | SetForm::Subset(base) => self.finite(*base, st)?,
+            // TLC asks whether the elements are finite, and then whether there are none
+            SetForm::Sequences(base) => {
+                let base = self.finite_and_empty(base, st)?;
+                return base.then(&mut |(finite, empty)| {
+                    Ok(Told::Is(match (finite, empty) {
+                        (Finite::Yes, Some(true)) => Finite::Yes,
+                        (Finite::Yes, Some(false)) => Finite::No,
+                        (Finite::Yes, None) => Finite::Unknown,
+                        (Finite::No | Finite::Fails | Finite::Unknown, _) => finite,
+                    }))
+                });
+            }
+            SetForm::Sourced(base) | SetForm::Subset(base) => return self.finite(base, st),
             SetForm::Union { parts, .. } => {
-                let mut all = Finite::Yes;
+                let mut all = Told::Is(Finite::Yes);
                 for part in parts {
-                    all = Finite::of_operation(SetOp::Union, all, self.finite(part, st)?);
+                    let part = self.finite(part, st)?;
+                    all = Self::operated(SetOp::Union, all, &part)?;
                 }
-                all
+                return Ok(all);
             }
             SetForm::Intersect(a, b) => {
-                let (a, b) = (self.finite(*a, st)?, self.finite(*b, st)?);
-                Finite::of_operation(SetOp::Intersect, a, b)
+                return self.finite_operation(SetOp::Intersect, [a, b], st);
             }
             SetForm::Difference(a, b) => {
-                let (a, b) = (self.finite(*a, st)?, self.finite(*b, st)?);
-                Finite::of_operation(SetOp::Difference, a, b)
+                return self.finite_operation(SetOp::Difference, [a, b], st);
             }
-            SetForm::Filter { base, .. } => self.finite(*base, st)?.of_filter(),
-            SetForm::IfSets(form) => match form.lazy {
+            SetForm::Filter { base, .. } => return self.finite_filter(base, st),
+            SetForm::IfSets(form) => match &form.lazy {
                 // what TLC computes of finite sets at once is finite, where computing it does
                 // not fail, which evaluating it tells
                 LazySet::Operation(op, [a, b]) => {
-                    let (a, b) = (self.finite(a, st)?, self.finite(b, st)?);
-                    Finite::of_operation(op, a, b)
+                    return self.finite_operation(*op, [a, b], st);
                 }
-                LazySet::Filter { base, .. } => self.finite(base, st)?.of_filter(),
-                LazySet::BigUnion {
-                    sets,
-                    parts,
-                    frames,
-                } => self.finite_union(sets, parts, &frames, st)?,
+                LazySet::Filter { base, .. } => return self.finite_filter(base, st),
+                LazySet::BigUnion { sets, frames, .. } => {
+                    return self.finite_union(&named(sets, frames), st);
+                }
             },
-            // a product of sets asks each, and whether it is empty, which an operation that
-            // tests its members may fail to tell
-            SetForm::FuncSet(a, b) => match self.finite_product([*a, *b], st)? {
-                // one function is finite over any domain where its range has one member
-                Finite::No => Finite::Unknown,
-                told @ (Finite::Yes | Finite::Fails | Finite::Unknown) => told,
-            },
-            SetForm::Product(parts) => self.finite_product(parts, st)?,
-            SetForm::RecordSet(fields) => {
-                self.finite_product(fields.into_iter().map(|(_, s)| s), st)?
+            SetForm::FuncSet(a, b) => {
+                let product = self.finite_product(&mut [&**a, &**b].into_iter(), st)?;
+                return product.then(&mut |finite| {
+                    Ok(Told::Is(match finite {
+                        // one function is finite over any domain where its range has one member
+                        Finite::No => Finite::Unknown,
+                        Finite::Yes | Finite::Fails | Finite::Unknown => finite,
+                    }))
+                });
             }
-            SetForm::BigUnion {
-                sets,
-                parts,
-                frames,
-            } => self.finite_union(sets, parts, &frames, st)?,
+            SetForm::Product(parts) => return self.finite_product(&mut parts.iter(), st),
+            SetForm::RecordSet(fields) => {
+                return self.finite_product(&mut fields.iter().map(|(_, s)| s), st);
+            }
+            SetForm::BigUnion { sets, frames, .. } => {
+                return self.finite_union(&named(sets, frames), st);
+            }
             SetForm::Value {
                 expr,
                 frames,
                 class,
-            } => self.finite_value(expr, &frames, class, st)?,
-            SetForm::SharedDomain | SetForm::Sequences(_) | SetForm::BigUnionProduct { .. } => {
-                Finite::Unknown
+            } => {
+                // a set TLC lists already is finite, whether or not one value holds its members
+                if self.value_class(st, expr, frames).always_reduces() {
+                    return Ok(Told::Is(Finite::Yes));
+                }
+                if let Some(finite) = self.finite_literal_union(expr, frames, st)? {
+                    return Ok(finite);
+                }
+                self.finite_value(expr, frames, *class, st)?
             }
+            SetForm::BigUnionProduct { expr, frames } => {
+                match self.finite_literal_union(expr, frames, st)? {
+                    Some(finite) => return Ok(finite),
+                    None => Finite::Unknown,
+                }
+            }
+            SetForm::SharedDomain => Finite::Unknown,
+        }))
+    }
+
+    fn finite_filter(&mut self, base: &SetForm<'a, Env<'a>>, st: &St) -> R<Told<'a, Finite>> {
+        let base = self.finite(base, st)?;
+        base.then(&mut |finite| Ok(Told::Is(finite.of_filter())))
+    }
+
+    fn finite_operation(
+        &mut self,
+        op: SetOp,
+        [a, b]: [&SetForm<'a, Env<'a>>; 2],
+        st: &St,
+    ) -> R<Told<'a, Finite>> {
+        let (a, b) = (self.finite(a, st)?, self.finite(b, st)?);
+        Self::operated(op, a, &b)
+    }
+
+    fn operated(op: SetOp, a: Told<'a, Finite>, b: &Told<'a, Finite>) -> R<Told<'a, Finite>> {
+        a.then(&mut |a| {
+            let of = &mut |b| Ok(Told::Is(Finite::of_operation(op, a, b)));
+            b.clone().then(of)
         })
+    }
+
+    /// Whether `e` is finite where it is a `UNION` of sets a literal names
+    fn finite_literal_union(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Told<'a, Finite>>> {
+        let ExprKind::Builtin(BuiltinId::BigUnion, args) = &e.kind else {
+            return Ok(None);
+        };
+        let [sets] = args.as_slice() else {
+            return Ok(None);
+        };
+        let Some((sets, at)) = self.unwrap_set_tracked(st, sets, env) else {
+            return Ok(None);
+        };
+        let ExprKind::SetEnum(sets) = &sets.kind else {
+            return Ok(None);
+        };
+        self.finite_union(&named(sets, &at), st).map(Some)
     }
 
     /// `UnionValue.isFinite`. It lists the sets, which sorts several and so lists each of them,
     /// and then asks one after the other. A union made at once is finite where that fails nowhere
-    fn finite_union(
-        &mut self,
-        sets: &'a [Expr],
-        parts: Vec<SetForm<'a, Env<'a>>>,
-        env: &Env<'a>,
-        st: &St,
-    ) -> R<Finite> {
-        let id = sets.first().map(Expr::id);
-        if sets.len() > 1 {
-            let sorting = |s: &mut Self, _| {
-                s.listed_sets(sets, env, st)?;
-                Ok(s.bool(true))
-            };
-            if self.each_raises(1, sorting)? {
-                return Ok(Finite::Fails);
-            }
-            let first = self.b.sites().len();
-            let values = self.listed_sets(sets, env, st)?;
-            let sorted = match all_static(&values) {
-                Some(values) => self.set_order(&values, id)?.is_some(),
-                None => false,
-            };
-            if !sorted || self.b.sites().len() != first {
-                return Ok(Finite::Unknown);
+    fn finite_union(&mut self, sets: &Sets<'a>, st: &St) -> R<Told<'a, Finite>> {
+        for (i, (set, env)) in sets.iter().enumerate() {
+            if let Some((chosen, at)) = self.unwrap_set_tracked(st, set, env)
+                && let Some(choice) = Choice::of(chosen, at)
+            {
+                return self.told_choice(&choice, st, &|s, set, env| {
+                    let mut sets = sets.clone();
+                    sets[i] = (set, env.clone());
+                    s.finite_union(&sets, st)
+                });
             }
         }
-        let mut all = Finite::Yes;
-        for part in parts {
-            all = match (all, self.finite(part, st)?) {
-                (Finite::Yes, told) | (told, Finite::Yes) => told,
-                (Finite::No, Finite::No) => Finite::No,
-                (Finite::Fails, Finite::Fails) => Finite::Fails,
-                // the first of them TLC asks settles it
-                (Finite::No, Finite::Fails) | (Finite::Fails, Finite::No) => Finite::Unknown,
-                (Finite::Unknown, _) | (_, Finite::Unknown) => Finite::Unknown,
-            };
+        let parts: Vec<_> = (sets.iter())
+            .map(|(set, env)| self.inspected(set, env, st))
+            .collect();
+        if sets.len() > 1 {
+            match self.sorts_sets(sets, &parts, st)? {
+                Some(true) => {}
+                Some(false) => return Ok(Told::Is(Finite::Fails)),
+                None => return Ok(Told::Is(Finite::Unknown)),
+            }
+        }
+        let mut all = Told::Is(Finite::Yes);
+        for part in &parts {
+            let part = self.finite(part, st)?;
+            all = all.then(&mut |all| {
+                part.clone().then(&mut |part| {
+                    Ok(Told::Is(match (all, part) {
+                        (Finite::Yes, told) | (told, Finite::Yes) => told,
+                        (Finite::No, Finite::No) => Finite::No,
+                        (Finite::Fails, Finite::Fails) => Finite::Fails,
+                        // the first of them TLC asks settles it
+                        (Finite::No, Finite::Fails) | (Finite::Fails, Finite::No) => {
+                            Finite::Unknown
+                        }
+                        (Finite::Unknown, _) | (_, Finite::Unknown) => Finite::Unknown,
+                    }))
+                })
+            })?;
         }
         Ok(all)
     }
 
+    /// Whether TLC sorts `sets`, of the forms `parts`, or fails, where that is told
+    fn sorts_sets(
+        &mut self,
+        sets: &Sets<'a>,
+        parts: &[SetForm<'a, Env<'a>>],
+        st: &St,
+    ) -> R<Option<bool>> {
+        let id = sets.first().map(|(set, _)| set.id());
+        let listed = |s: &mut Self| -> R<Vec<CoreVal>> {
+            (sets.iter())
+                .map(|(set, env)| s.value_by(set, env, st, Demand::Normalized))
+                .collect()
+        };
+        if self.each_raises(1, |s, _| listed(s).map(|_| s.bool(true)))? {
+            return Ok(Some(false));
+        }
+        // an infinite set compares with others and with model values alone, and a listed set with
+        // no infinite one. So no order of the two is found without comparing such a pair
+        let infinite = |part: &SetForm<'a, Env<'a>>| {
+            matches!(
+                part,
+                SetForm::Nat | SetForm::Int | SetForm::Strings | SetForm::Sequences(_)
+            )
+        };
+        if parts.iter().any(infinite) {
+            for (set, env) in sets {
+                let set = self.told_quietly(|s| s.value(set, env, st))?;
+                if matches!(set, Some(CoreVal::Static(v)) if members(&v).is_some()) {
+                    return Ok(Some(false));
+                }
+            }
+            return Ok(None);
+        }
+        let Some(values) = self.told_quietly(listed)? else {
+            return Ok(None);
+        };
+        let Some(values) = all_static(&values) else {
+            return Ok(None);
+        };
+        let order = self.told_quietly(|s| s.set_order(&values, id))?;
+        Ok(order.flatten().map(|_| true))
+    }
+
+    /// What `f` gives where it is certain to and can raise nothing
+    fn told_quietly<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<Option<T>> {
+        let quiet = self.trial(|s| {
+            let sites = s.b.sites().len();
+            let told = f(s)?;
+            Ok((s.b.sites().len() == sites).then_some(told))
+        });
+        match quiet {
+            Ok(told) => Ok(told),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            Err(h @ Halt::Halted(_)) => Err(h),
+        }
+    }
+
+    /// Whether a set is finite, and whether it is empty where that is told
+    fn finite_and_empty(
+        &mut self,
+        form: &SetForm<'a, Env<'a>>,
+        st: &St,
+    ) -> R<Told<'a, (Finite, Option<bool>)>> {
+        self.told_each(form, st, &|s, form| {
+            let empty = s.told_empty(form, st)?;
+            let finite = s.finite_form(form, st)?;
+            finite.then(&mut |finite| Ok(Told::Is((finite, empty))))
+        })
+    }
+
+    /// A product of sets asks each, and whether it is empty, which an operation that tests its
+    /// members may fail to tell
     fn finite_product(
         &mut self,
-        factors: impl IntoIterator<Item = SetForm<'a, Env<'a>>>,
+        factors: &mut dyn Iterator<Item = &SetForm<'a, Env<'a>>>,
         st: &St,
-    ) -> R<Finite> {
-        // what it gives where no factor is empty, and whether one before may be
-        let (mut all, mut may_be_empty) = (Finite::Yes, false);
+    ) -> R<Told<'a, Finite>> {
+        let mut all = Told::Is(Factors::Open {
+            all: Finite::Yes,
+            may_be_empty: false,
+        });
         for factor in factors {
-            let empty = self.told_empty(&factor, st)?;
-            let finite = self.finite(factor, st)?;
-            match (finite, empty) {
-                (Finite::Yes, Some(true)) => return Ok(Finite::Yes),
-                (Finite::Yes, Some(false)) => {}
-                (Finite::Yes, None) => may_be_empty = true,
-                (Finite::No, _) => all = Finite::No,
-                (Finite::Fails, _) if !may_be_empty => return Ok(Finite::Fails),
-                (Finite::Fails | Finite::Unknown, _) => return Ok(Finite::Unknown),
-            }
+            let factor = self.finite_and_empty(factor, st)?;
+            all = all.then(&mut |all| {
+                let of = &mut |(finite, empty)| Ok(Told::Is(all.and(finite, empty)));
+                factor.clone().then(of)
+            })?;
         }
-        Ok(match (all, may_be_empty) {
-            (Finite::No, true) => Finite::Unknown,
-            (_, _) => all,
-        })
+        all.then(&mut |all| Ok(Told::Is(all.finite())))
     }
 
     /// Whether TLC finds a factor empty, where it asks that without sorting it
     fn told_empty(&mut self, factor: &SetForm<'a, Env<'a>>, st: &St) -> R<Option<bool>> {
+        if let SetForm::Nat | SetForm::Int | SetForm::Strings | SetForm::Sequences(_) = factor {
+            return Ok(Some(false));
+        }
         if let SetForm::Interval(lo, hi, env) = factor {
             let ends = self.or_declined(|s| Ok([s.value(lo, env, st)?, s.value(hi, env, st)?]))?;
             return Ok(ends.and_then(|[lo, hi]| Some(static_int(&lo)? > static_int(&hi)?)));
@@ -260,7 +553,9 @@ impl<'a> Spec<'a> {
             }
             return Ok(Some(empty));
         }
-        if let SetForm::Value { expr, frames, .. } = factor {
+        if let SetForm::Value { expr, frames, .. } | SetForm::BigUnionProduct { expr, frames } =
+            factor
+        {
             if let ExprKind::SetEnum(xs) = &expr.kind {
                 return Ok(Some(xs.is_empty()));
             }
@@ -272,11 +567,7 @@ impl<'a> Spec<'a> {
     }
 
     fn finite_value(&mut self, e: &'a Expr, env: &Env<'a>, class: SetClass, st: &St) -> R<Finite> {
-        // a set TLC lists already is finite, whether or not one value holds its members
-        if self.value_class(st, e, env).always_reduces() {
-            return Ok(Finite::Yes);
-        }
-        let v = self.value(e, env, st)?;
+        let v = self.trial(|s| s.value(e, env, st))?;
         let set = match &v {
             // TLC calls a tuple or a record finite, and some functions it holds
             _ if sorts::kind_of(&v) == Some(sorts::Kind::Function) => None,

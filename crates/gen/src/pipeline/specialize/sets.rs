@@ -967,6 +967,16 @@ impl<'a> Spec<'a> {
     /// Whether `e` is a set TLC may keep lazily because an operand may be no set. The operands
     /// are specialized to find out, and what that emits is dropped
     pub(super) fn may_stay_lazy(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if let Some((chosen, at)) = self.unwrap_set_tracked(st, e, env)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            for set in choice.sets() {
+                if self.may_stay_lazy(set, &choice.env, st)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let SetForm::IfSets(form) = self.inspected(e, env, st) else {
             return Ok(false);
         };
@@ -989,6 +999,16 @@ impl<'a> Spec<'a> {
         if class.always_reduces() || self.facts.effects.at(e.id()).any() {
             return Ok(false);
         }
+        if let Some((chosen, at)) = self.unwrap_set_tracked(st, e, env)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            for set in choice.sets() {
+                if !self.stays_lazy(set, &choice.env, st)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         let SetForm::IfSets(form) = self.inspected(e, env, st) else {
             return Ok(false);
         };
@@ -1007,6 +1027,16 @@ impl<'a> Spec<'a> {
     /// Whether no state makes `e` a set TLC computes with at once: it keeps it lazily, or `e` is
     /// no set. What is built of it is then kept lazily too
     pub(super) fn never_at_once(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if let Some((chosen, at)) = self.unwrap_set_tracked(st, e, env)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            for set in choice.sets() {
+                if !self.never_at_once(set, &choice.env, st)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         if self.stays_lazy(e, env, st)? {
             return Ok(true);
         }
