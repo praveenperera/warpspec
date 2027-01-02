@@ -5,8 +5,8 @@ use warpspec_trace::{
     Admission::{New, Seen},
     Build,
     Candidate::{self, Fault, Incomplete, Kept, Overflow, Pruned},
-    Edge, Expand, Expansion, Initial, OrderedEnd, OrderedPath, Row, States, reconstruct_graph,
-    reconstruct_ordered,
+    Edge, Expand, Expansion, Initial, LaterBuild, LaterStanding, OrderedEnd, OrderedPath, Row,
+    States, reconstruct_graph, reconstruct_ordered,
     twopass::OrderedOffsets,
 };
 
@@ -439,6 +439,60 @@ fn failing_discovery_is_inserted_but_not_queued() {
             diameter: 2
         }
     );
+    assert_eq!(
+        p.later(),
+        [LaterBuild {
+            state: vec![7],
+            standing: LaterStanding::New,
+        }]
+    );
+}
+
+#[test]
+fn builds_after_a_failed_successor_name_what_the_search_made_of_them() {
+    let fails = Kept {
+        state: vec![52],
+        key: 9,
+        code: 2,
+    };
+    let same_view = Kept {
+        state: vec![53],
+        key: 9,
+        code: 0,
+    };
+    let row = vec![
+        build(0, 1, kept(1)),
+        build(1, 2, fails),
+        build(1, 3, Candidate::Intermediate),
+        build(1, 4, same_view),
+        build(1, 5, prune(80, 3)),
+        build(2, 6, kept(0)),
+        build(2, 7, kept(4)),
+        build(2, 8, Candidate::Trapped(vec![2])),
+        build(2, 9, kept(5)),
+    ];
+    let later = |state, standing| LaterBuild {
+        state: vec![state],
+        standing,
+    };
+    let seen = |discovery, state| LaterStanding::Seen {
+        discovery,
+        representative: vec![state],
+    };
+    for chunk in [1, 10] {
+        let p = run(vec![kept(0)], vec![row.clone()], chunk);
+        assert_eq!(p.rows()[0].len(), 2);
+        assert_eq!(p.counts.generated, 3);
+        assert_eq!(
+            p.later(),
+            [
+                later(53, seen(2, 52)),
+                later(80, LaterStanding::Pruned),
+                later(0, seen(0, 0)),
+                later(4, LaterStanding::New),
+            ]
+        );
+    }
 }
 
 #[test]

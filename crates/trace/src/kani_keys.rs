@@ -108,7 +108,13 @@ impl<K: Eq> Index<K> {
         Entry(self, k)
     }
     fn contains_key(&self, k: &K) -> bool {
-        self.0.as_ref().is_some_and(|(stored, _)| stored == k)
+        self.get(k).is_some()
+    }
+    pub(super) fn get(&self, k: &K) -> Option<&u32> {
+        self.0
+            .as_ref()
+            .filter(|(stored, _)| stored == k)
+            .map(|(_, id)| id)
     }
 }
 

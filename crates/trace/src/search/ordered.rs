@@ -134,6 +134,29 @@ pub enum OrderedEnd {
     Deadlock,
 }
 
+/// A successor the last row generates after the one the search stopped on
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaterBuild {
+    /// State words
+    pub state: Vec<u64>,
+    /// What the search had made of the state when it stopped
+    pub standing: LaterStanding,
+}
+
+/// What a stopped search had made of a state it never checked
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaterStanding {
+    /// The constraints exclude it
+    Pruned,
+    /// No discovery stands for it
+    New,
+    /// An earlier discovery stands for it, whose words can differ under a VIEW or SYMMETRY
+    Seen {
+        discovery: u64,
+        representative: Vec<u64>,
+    },
+}
+
 /// The checked BFS prefix and the exact path into it, including the failing emission. Only
 /// the ordered search builds one, so its indices always point into its own rows
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +169,8 @@ pub struct OrderedPath {
     initial: usize,
     /// (Parent discovery, emission index) pairs into rows
     steps: Vec<(usize, usize)>,
+    /// What the last row generates past a failed successor
+    later: Vec<LaterBuild>,
     /// First stop in serial order
     pub end: OrderedEnd,
     /// Search counts at the stop, excluding speculative work
@@ -182,6 +207,12 @@ impl OrderedPath {
     /// The path's steps as (parent discovery, emission index) pairs into `rows`
     pub fn steps(&self) -> &[(usize, usize)] {
         &self.steps
+    }
+
+    /// The successors the last row generates after the one that failed, up to a build that
+    /// fails or traps, none of which the search checked
+    pub fn later(&self) -> &[LaterBuild] {
+        &self.later
     }
 }
 
@@ -228,6 +259,7 @@ struct Recording {
     rows: Vec<Vec<Edge>>,
     bfs: Option<BreadthFirst>,
     counts: Option<WorkerStop>,
+    later: Vec<LaterBuild>,
     stop: Option<(Origin, OrderedEnd, WorkerStop)>,
 }
 
@@ -338,6 +370,37 @@ impl Candidate<Admission> {
     }
 }
 
+impl Queue {
+    /// What the search made of the builds past its stop, which it discovers none of
+    fn later(&self, builds: impl Iterator<Item = Candidate>) -> Vec<LaterBuild> {
+        builds
+            .filter(|b| !matches!(b, Candidate::Intermediate))
+            .map_while(|b| match b {
+                Candidate::Kept { state, key, .. } => {
+                    let standing = match self.discovery(key) {
+                        Some(id) => LaterStanding::Seen {
+                            discovery: id.into(),
+                            representative: self.state(id as usize).to_vec(),
+                        },
+                        None => LaterStanding::New,
+                    };
+                    Some(LaterBuild { state, standing })
+                }
+                Candidate::Pruned { state, .. } => Some(LaterBuild {
+                    state,
+                    standing: LaterStanding::Pruned,
+                }),
+                Candidate::Intermediate
+                | Candidate::BeforeInsertion { .. }
+                | Candidate::Fault { .. }
+                | Candidate::Overflow { .. }
+                | Candidate::Incomplete(_)
+                | Candidate::Trapped(_) => None,
+            })
+            .collect()
+    }
+}
+
 impl<X: Expand> Visit<X> for Recording {
     type Output = OrderedPath;
     type History = Evidence;
@@ -401,7 +464,8 @@ impl<X: Expand> Visit<X> for Recording {
             let mut last = None;
             let mut complete = 0;
             let mut copies = HashMap::new();
-            for (j, b) in row.into_builds().into_iter().enumerate() {
+            let mut builds = row.into_builds().into_iter().enumerate();
+            for (j, b) in builds.by_ref() {
                 let action = *x
                     .action_ids()
                     .get(b.slot as usize)
@@ -462,6 +526,9 @@ impl<X: Expand> Visit<X> for Recording {
                 }
             }
             self.rows.push(edges);
+            if let Some((_, OrderedEnd::Successor)) = stop {
+                self.later = q.later(builds.map(|(_, b)| b.result));
+            }
             let delta = ExpansionDelta::from_visit(
                 complete,
                 0,
@@ -504,6 +571,7 @@ impl<X: Expand> Visit<X> for Recording {
             rows: std::mem::take(&mut self.rows),
             initial,
             steps: chain.into_iter().map(|(p, _, j)| (p, j)).collect(),
+            later: std::mem::take(&mut self.later),
             end,
             counts,
         }))

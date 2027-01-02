@@ -389,6 +389,19 @@ impl Queue {
         Ok(Admission::New)
     }
 
+    /// The discovery that holds `key`
+    fn discovery(&self, key: u128) -> Option<u32> {
+        match u64::try_from(key) {
+            Ok(low) => self.history.narrow.get(&low).copied(),
+            Err(_) => self.history.wide.get(&key).copied(),
+        }
+    }
+
+    /// The words of discovery `id`
+    fn state(&self, id: usize) -> &[u64] {
+        &self.words[id * self.width..(id + 1) * self.width]
+    }
+
     fn chain(&self, mut at: Origin) -> (usize, Vec<(usize, u32, usize)>) {
         let mut steps = Vec::new();
         loop {
