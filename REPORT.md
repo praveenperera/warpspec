@@ -1,8 +1,8 @@
-WORKING
+BLOCKED: design ready
 Mode:       1 "permissionMode":"auto"
 
 A second session continues from here. Its setup: clone, fetch and push work, Rust 1.100.1, TLC built from tlaplus `faafd1753` (Ant 1.10.15,
-Java 21), CommunityModules checksum matches, WarpSpec v0.4.0 runs, `tlaplus/Examples` at `286420be1`, 60 GB free. The design is being written.
+Java 21), CommunityModules checksum matches, WarpSpec v0.4.0 runs, `tlaplus/Examples` at `286420be1`, 60 GB free. The design is in `DESIGN.md` beside this file. The work goes on with it, since nobody is there to review it.
 
 # GPU backends check every model v0.4.0 could check on a GPU
 
