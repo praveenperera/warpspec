@@ -15859,13 +15859,24 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     // the whole record holds where TLC is installed, which warpspec does not know, and a
     // search's holds the seed and the fingerprint polynomial, which TLC picks at random
     // without -seed and -fp, so both are refused, while their other fields read
-    for extra in [&sim[..], &["--threads", "2"]] {
+    let installed = "TLCGet(\"config\").install: TLC reports the directory its own installation \
+                     runs from, which warpspec does not know";
+    let seeded = "TLCGet(\"config\").seed: TLC picks its seed at random unless the command line \
+                  gives one, so the value it reports is not known; give warpspec tlc -seed N";
+    for (extra, why) in [(&sim[..], installed), (&["--threads", "2"], seeded)] {
         let (code, _, v) = printed("Post", "PostConfig", extra);
         assert_eq!(code, Some(1), "{extra:?}: {v}");
         assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
         assert_eq!(
-            v["error"]["message"], "TLCGet(\"config\")",
+            v["error"]["message"],
+            format!("POSTCONDITION Config: {why}"),
+            "{extra:?}: {v}"
+        );
+        assert_eq!(
+            v["error"]["hint"],
+            "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from \
+             the cfg to check the model without it",
             "{extra:?}: {v}"
         );
         assert_eq!(

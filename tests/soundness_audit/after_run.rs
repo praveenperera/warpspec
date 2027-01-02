@@ -404,7 +404,7 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(
-                "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"
+                "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"
             ),
             "{b}: {v}"
         );

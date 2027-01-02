@@ -710,8 +710,8 @@ impl Output {
             Err(ResolveStop::Verdict(why)) => {
                 return stop::show(self, &Stop::Unsupported(why), startup);
             }
-            Err(ResolveStop::Checks(why)) => {
-                return stop::checks(self, why, answer.final_checks(), startup);
+            Err(ResolveStop::Checks { why, hint }) => {
+                return stop::checks(self, why, hint, answer.final_checks(), startup);
             }
         };
         let transcript = match OrderedTranscript::of(&resolved) {

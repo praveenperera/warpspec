@@ -184,6 +184,7 @@ impl<'p> Machine<'p> {
             Value::Str(s) if GetKey::literal(s.as_str()).is_none() => {
                 Err(undefined_get(s.as_str()))
             }
+            Value::Str(s) if s.as_str() == "config" => Err(self.config_refusal()),
             v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
             v => Err(invalid_get_key(&v)),
         }
@@ -210,6 +211,19 @@ impl<'p> Machine<'p> {
         self.startup.at.get().is_some() || self.startup.splitting.get()
     }
 
+    /// Why `TLCGet("config")` as a whole has no value: the first of its fields that has none
+    fn config_refusal(&self) -> Fault {
+        let fields: &[&str] = match self.prog.walk {
+            Some(_) => &[
+                "mode", "depth", "traces", "deadlock", "worker", "seed", "sched", "aril",
+            ],
+            None => &["mode", "deadlock", "worker", "seed", "fingerprint"],
+        };
+        let refused = |field: &&str| self.config_field(field).err();
+        (fields.iter().chain(&["install"]).find_map(refused))
+            .unwrap_or_else(|| Fault::unsupported("TLCGet(\"config\")"))
+    }
+
     /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
     /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
     /// command line gives them, as TLC picks them at random otherwise. TLC's installation
@@ -225,6 +239,11 @@ impl<'p> Machine<'p> {
             Fault::unsupported(format!(
                 "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
             ))
+        };
+        let install = || {
+            Fault::unsupported(
+                "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know",
+            )
         };
         if self.prog.walk.is_some() {
             match name {
@@ -261,7 +280,8 @@ impl<'p> Machine<'p> {
                 // Simulator.<init> initializes aril = 0L before createConfig(), formatted as a
                 // StringValue
                 "aril" => Ok(long(0)),
-                "depth" | "traces" | "install" => Err(Fault::unsupported(format!(
+                "install" => Err(install()),
+                "depth" | "traces" => Err(Fault::unsupported(format!(
                     "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
                 ))),
                 _ => Err(no_field(name, "config")),
@@ -285,9 +305,7 @@ impl<'p> Machine<'p> {
                     .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
                     .map(|&p| long(p))
                     .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
-                "install" => Err(Fault::unsupported(
-                    "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report",
-                )),
+                "install" => Err(install()),
                 _ => Err(no_field(name, "config")),
             }
         }

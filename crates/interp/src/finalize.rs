@@ -144,6 +144,20 @@ pub struct PostconditionOutcome {
     pub held: PostconditionHeld,
 }
 
+impl PostconditionOutcome {
+    /// Why it has no answer, naming it
+    pub fn refusal(&self) -> Option<String> {
+        match &self.held {
+            PostconditionHeld::Refused(why) => {
+                Some(format!("{} {}: {why}", self.kind.section(), self.name))
+            }
+            PostconditionHeld::True
+            | PostconditionHeld::False
+            | PostconditionHeld::Failed { .. } => None,
+        }
+    }
+}
+
 /// What one POSTCONDITION came to
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PostconditionHeld {
@@ -1748,15 +1762,12 @@ fn admit_continued(
         && let Postconditions::Ran { outcomes } = post
         && let Some(o) = outcomes.iter().find(|o| !held(o))
     {
-        return Err(Stop::Unsupported(match &o.held {
-            PostconditionHeld::Refused(why) => why.clone(),
-            PostconditionHeld::True
-            | PostconditionHeld::False
-            | PostconditionHeld::Failed { .. } => format!(
+        return Err(Stop::Unsupported(o.refusal().unwrap_or_else(|| {
+            format!(
                 "the postcondition {}, which does not hold after the violations -continue went on from",
                 o.name
-            ),
-        }));
+            )
+        })));
     }
     Ok(())
 }
@@ -2082,8 +2093,30 @@ impl Finalizers {
 
 #[cfg(test)]
 mod tests {
-    use super::view_fault;
+    use super::{CheckKind, PostconditionHeld, PostconditionOutcome, view_fault};
     use crate::error::Fault;
+
+    #[test]
+    fn a_refused_postcondition_names_its_reason() {
+        let why = r#"TLCGet("stats") in a POSTCONDITION: unknown"#;
+        let outcome = |kind, held| PostconditionOutcome {
+            kind,
+            name: "P".into(),
+            at: "x".into(),
+            held,
+        };
+        let refused = || PostconditionHeld::Refused(why.into());
+        for (kind, section) in [
+            (CheckKind::Postcondition, "POSTCONDITION"),
+            (CheckKind::Possible, "_POSSIBLE"),
+        ] {
+            assert_eq!(
+                outcome(kind, refused()).refusal(),
+                Some(format!("{section} P: {why}"))
+            );
+            assert_eq!(outcome(kind, PostconditionHeld::False).refusal(), None);
+        }
+    }
 
     /// A VIEW's TLC error is declined, while an internal fault and a refusal keep their class
     #[test]

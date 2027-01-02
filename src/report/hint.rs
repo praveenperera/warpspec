@@ -29,6 +29,8 @@ pub(crate) enum Hint {
     /// Move a temporal INVARIANT to PROPERTY
     TemporalProperty,
     InstallCargo,
+    /// Leave out the POSTCONDITION or `_POSSIBLE` that has no answer after a passing search
+    DropCheck,
     /// Leave out the cfg's `_POSSIBLE` predicates or what does not count them
     UncountedPossible(Uncounted),
 }
@@ -109,6 +111,10 @@ impl fmt::Display for Hint {
             Self::SafetyOnly => f.write_str("Use --skip-liveness to check only safety properties"),
             Self::TemporalProperty => f.write_str("Check temporal formulas with PROPERTY."),
             Self::InstallCargo => f.write_str(NoCargo::HINT),
+            Self::DropCheck => f.write_str(
+                "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry \
+                 from the cfg to check the model without it",
+            ),
             Self::UncountedPossible(by) => match by.option() {
                 Some(option) => write!(f, "drop {option}, or the cfg's _POSSIBLE section"),
                 None => f.write_str("drop the cfg's _POSSIBLE section"),

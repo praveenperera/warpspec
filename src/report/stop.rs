@@ -209,10 +209,12 @@ pub(super) fn show(output: &Output, stop: &Stop, startup: &[Vec<String>]) -> Exi
 pub(super) fn checks(
     output: &Output,
     why: String,
+    hint: Option<Hint>,
     checks: FinalChecks<'_>,
     startup: &[Vec<String>],
 ) -> ExitCode {
-    let (tag, hint) = unsupported(output);
+    let (tag, other) = unsupported(output);
+    let hint = hint.map(|hint| hint.to_string()).or(other);
     let stop = Stop::Unsupported(why);
     let message = stop.message();
     let cause = StopCause::Checks(checks);
