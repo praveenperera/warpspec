@@ -19,16 +19,18 @@ use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
-use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept, kept_domain};
+use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
 enum TupleUse {
     SingleFormal,
-    /// The formals take the first parts of a longer key, as no use has built the function
+    /// The formals take the first parts of a longer key
     FirstParts,
-    /// An earlier use may have built the function, whose graph then has no longer key
-    MultipleFormals,
+    /// The graph of a built function has no longer key
+    WholeKey,
+    /// The formals or the graph read the key, as the function is built or not
+    Unsettled,
     Binding(TupleWidth),
 }
 
@@ -39,6 +41,8 @@ pub(super) struct Constructor<'a> {
     pub env: Env<'a>,
     /// Whether TLC constructs it where it is applied, so that no earlier use built it
     pub anew: bool,
+    /// The definition startup evaluated it for, where the expression names one
+    kept: Option<OpId>,
     /// How the definition that holds it recurses
     plan: Option<RecursionPlan>,
     /// A recursive constructor stays lazy independently of its unfolding plan
@@ -111,6 +115,15 @@ impl<'a> Spec<'a> {
         self.constructor_at(f, env, None, 32)
     }
 
+    /// What TLC holds of the function of `c` at the operation `at`
+    pub(super) fn held(&self, c: &Constructor<'a>, at: Option<ExprId>) -> Held {
+        match c.kept {
+            _ if c.anew => Held::Unbuilt,
+            Some(op) => self.facts.kept_functions.at(op, at),
+            None => Held::Either,
+        }
+    }
+
     fn constructor_at(
         &mut self,
         f: &'a Expr,
@@ -125,6 +138,7 @@ impl<'a> Spec<'a> {
                 body,
                 env: env.clone(),
                 anew: true,
+                kept: None,
                 plan,
                 recursive: self.facts.recursion.recursive_function(f.id()),
             });
@@ -170,7 +184,8 @@ impl<'a> Spec<'a> {
             let c = self.constructor_at(body, &outer, plan, next)?;
             // TLC evaluates a constant once, at startup
             let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
-            return Some(Constructor { anew, ..c });
+            let kept = args.is_empty().then_some(*op);
+            return Some(Constructor { anew, kept, ..c });
         }
         None
     }
@@ -219,9 +234,10 @@ impl<'a> Spec<'a> {
             };
             inner = self.push_env(&inner, slots);
         } else {
-            let usage = match c.anew {
-                true => TupleUse::FirstParts,
-                false => TupleUse::MultipleFormals,
+            let usage = match self.held(&c, id) {
+                Held::Unbuilt => TupleUse::FirstParts,
+                Held::Built => TupleUse::WholeKey,
+                Held::Either => TupleUse::Unsettled,
             };
             self.check_tuple_width(&key.value, c.binds.len(), usage, id)?;
             let mut parts = Vec::with_capacity(c.binds.len());
@@ -327,14 +343,15 @@ impl<'a> Spec<'a> {
         };
         let want = self.int(width)?;
         let extra = match usage {
-            TupleUse::MultipleFormals => {
-                Some("a lazy function applied to a tuple with extra arguments")
-            }
+            TupleUse::Unsettled => Some(
+                "a key longer than the bounds of a function that another operation may have built",
+            ),
             TupleUse::Binding(TupleWidth::Unsettled) => {
                 Some("a tuple of names bound to more parts, which TLC reads or refuses by its form")
             }
             TupleUse::SingleFormal
             | TupleUse::FirstParts
+            | TupleUse::WholeKey
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => None,
         };
         if let Some(why) = extra {
@@ -351,7 +368,8 @@ impl<'a> Spec<'a> {
                 self.compare(CoreBinOp::Ge, len, want, id)?
             }
             TupleUse::SingleFormal
-            | TupleUse::MultipleFormals
+            | TupleUse::WholeKey
+            | TupleUse::Unsettled
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::Unsettled) => {
                 self.eq(len, want, id)?
             }
@@ -363,9 +381,10 @@ impl<'a> Spec<'a> {
                 "a tuple member of the wrong width makes a lazy function return Java null",
                 id,
             ),
-            TupleUse::Binding(_) | TupleUse::FirstParts | TupleUse::MultipleFormals => {
-                self.check(valid, FaultCause::EvalError, wrong.into(), id)
-            }
+            TupleUse::Binding(_)
+            | TupleUse::FirstParts
+            | TupleUse::WholeKey
+            | TupleUse::Unsettled => self.check(valid, FaultCause::EvalError, wrong.into(), id),
         }
     }
 

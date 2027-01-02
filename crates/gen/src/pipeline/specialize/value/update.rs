@@ -6,17 +6,29 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env, Source};
+use super::super::sets::SetVal;
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
-use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
+use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys, Held};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
+
+/// What the first key of an EXCEPT is tested against
+enum Receiver<'a> {
+    /// The domain of a function TLC still holds unbuilt
+    Unbuilt(SetVal<'a>),
+    /// The keys of the graph of a function startup kept and an earlier operation built
+    Built,
+    /// What the form of the function gives
+    Value,
+}
 
 enum UpdateBase {
     InDomain(CoreVal),
     Graph(CoreVal),
+    Listed(CoreVal),
 }
 
 impl<'a> Spec<'a> {
@@ -71,13 +83,13 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
-        let domain = if kind.is_built()
+        let receiver = if kind.is_built()
             || kind == FuncKind::LazyListed
             || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
                 || self.form_scope(st).takes_whole_key(self.input, f, env))
                 && self.constructor(f, env).is_none())
         {
-            None
+            Receiver::Value
         } else {
             let Some(c) = self.constructor(f, env) else {
                 return unsupported(
@@ -98,13 +110,19 @@ impl<'a> Spec<'a> {
                     "repeating an effectful lazy domain for EXCEPT",
                 );
             }
-            if b.tuple || !c.fresh_at(f, env) {
+            if b.tuple {
                 return unsupported(
                     DeclineRule::LazyValue,
                     "EXCEPT without a fresh, repeatable lazy function domain",
                 );
             }
-            Some(self.set_val(&b.set, &c.env, st)?)
+            match self.held(&c, id) {
+                Held::Built => Receiver::Built,
+                Held::Either if !c.fresh_at(f, env) => Receiver::Value,
+                Held::Unbuilt | Held::Either => {
+                    Receiver::Unbuilt(self.set_val(&b.set, &c.env, st)?)
+                }
+            }
         };
         let mut fv = self.value(f, env, st)?;
         let mut prior_keys = Vec::new();
@@ -117,7 +135,7 @@ impl<'a> Spec<'a> {
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?.value,
                 });
             }
-            if let Some(domain) = &domain
+            if let Receiver::Unbuilt(domain) = &receiver
                 && let Some(key) = keys.first()
             {
                 if ups.len() > 1 {
@@ -140,7 +158,11 @@ impl<'a> Spec<'a> {
                     |_| Ok(fv.clone()),
                 )?;
             } else {
-                fv = self.except_at(UpdateBase::Graph(fv), update, &keys, env, st, id)?;
+                let base = match receiver {
+                    Receiver::Built => UpdateBase::Listed(fv),
+                    Receiver::Unbuilt(_) | Receiver::Value => UpdateBase::Graph(fv),
+                };
+                fv = self.except_at(base, update, &keys, env, st, id)?;
             }
         }
         Ok(fv)
@@ -166,6 +188,7 @@ impl<'a> Spec<'a> {
         };
         let (f, graph) = match base {
             UpdateBase::InDomain(f) => (f, None),
+            UpdateBase::Listed(f) => (f, Some(GraphKeys::Listed)),
             UpdateBase::Graph(f) => {
                 let depth = clause.path.len() - keys.len();
                 let kind = self.func_kind_at(st, clause, env, depth);
