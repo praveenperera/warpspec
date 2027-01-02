@@ -553,8 +553,7 @@ fn a_replaced_definition_outside_the_root_that_shows_is_refused() {
 /// TLC computes only constant definitions at startup, so a replacement that reads a variable
 /// runs where the replaced name is used and nowhere else. `Init` and `Good` are written in `Z`,
 /// and each replacement prints once for the one initial state, unless it is scoped to `Z`,
-/// which never uses it. A false ASSUME is reported before either runs (TLC 2026.11, exit 10).
-/// The compiled backends leave a run with effects to the interpreter
+/// which never uses it. A false ASSUME is reported before either runs (TLC 2026.11, exit 10)
 #[test]
 fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
     let z =
@@ -564,39 +563,30 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
     let init = "INIT Init\nNEXT Next\nCONSTANT Init <- P\n";
     let scoped = "INIT Init\nNEXT Next\nCONSTANT Init <- [Z] P\n";
     let good = "INIT Init\nNEXT Next\nINVARIANT Good\nCONSTANT Good <- P\n";
-    let passes = Answer::Ok(1, 2);
-    let interpreted = Answer::ForcedDecline(
-        "unsupported effect: the compilation is granted no effects",
-        &passes,
-    );
-    for (what, p, cfg, prints, want) in [
+    for (what, p, cfg, prints) in [
         (
             "Init prints",
             r#"P == x = 1 /\ PrintT("p")"#,
             init,
             &["\"p\""][..],
-            interpreted,
         ),
         (
             "[Z] Init prints",
             r#"P == x = 1 /\ PrintT("p")"#,
             scoped,
             &[],
-            passes,
         ),
         (
             "Init sets a register",
             r"P == x = 1 /\ TLCSet(1, 7)",
             init,
             &[],
-            interpreted,
         ),
         (
             "Good prints",
             r#"P == x < 7 /\ PrintT("p")"#,
             good,
             &["\"p\""],
-            interpreted,
         ),
     ] {
         assert_tlc_or_stop_showing(
@@ -604,7 +594,7 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
             &tla(p),
             cfg,
             &[("Z", z)],
-            want,
+            Answer::Ok(1, 2),
             Shown {
                 prints,
                 message: None,
