@@ -32,7 +32,7 @@ No row here is accepted as a loss.
 ### Checks that did not run or did not finish
 - `soundness_audit`: I ran 71 tests, all passing. Not run from the modules I chose: `startup` (51), `liveness_atoms` (40), `multiplicity` (38), `init_order` (35), `shadowing` (16), `successor_order` (16), `stored_sets` (15), `first_failure` (9), `level_bounds` (9), `stop_counts` (9), `jvm_properties` (8), `instance_enabled` (7), `primed_split` (2). **`startup`, `stop_counts`, `stored_sets`, `jvm_properties` and `shadowing` contain `\cdot` cases, so one may still expect an old stop.** Other modules were not run.
 - `tests/check.rs`: 83 of 227 tests passed before I stopped it. One failed, `a_model_value_key_on_an_initial_tuple_is_tlcs_error`: TLC gives 75, the check stops. The base binary stops with the same message, so it is not from this branch; it concerns error totals in Init.
-- `cross_product` (9 tests passed) and `view_identity` were stopped part way. `generate_mode` too. About 45 other root suites were not started.
+- `cross_product` (9 tests passed) and `view_identity` were stopped part way. `generate_mode` too. The other 59 root suites were not started.
 - Compile time was measured only on a busy machine (below). No GPU and no `ptxas` here: kernels were emitted, never assembled or run.
 - `just pre-push` was not run as such; its parts that ran are listed below.
 
@@ -41,12 +41,12 @@ No row here is accepted as a loss.
 | --- | --- |
 | The 15 rows and 225 neighbours on a binary of `e57d1c05f`, the same product code as this tip | 15 of 15, 214 of 225; the other 11 are in the table above |
 | New `soundness_audit/composition_places`: 207 cases in 15 tests | pass. Each test has cases that the base binary gets wrong or refuses |
-| The seven existing tests whose stops became answers (`check`, `assigned`, `first_failure`, `liveness_atoms`) | pass |
+| The eight existing tests whose stops became answers (`check`, `assigned`, `first_failure`, `liveness_atoms`) | pass |
 | `warpspec-gen`, library and all integration tests | pass |
 | `warpspec-interp`, library and all integration tests | pass. 8 tests needed the example specs and passed once those were there |
 | `warpspec-ptx` library, `migrated_packed`, `ptxas` without the tool | pass |
 | `warpspec` library and 36 root suites, among them `tlc_ints`, `nested_temporal`, `parallel_cdot_count_parity`, `forced_backends`, `symmetry`, `live_spill`, `device_emission`, `cli_surface` and `widen` | pass |
-| `cargo fmt --check`, `check-arch`, `check-internal-ids` | pass; the last two before the final test commits |
+| `cargo fmt --check`, `check-arch`, `check-internal-ids` | pass on this tip |
 | clippy `-D warnings` | workspace passes on Rust 1.100.1, `xtask` on 1.101.0, both before the final test commits. On 1.100.1 the tests of `xtask/src/sentinel.rs:518`, untouched here, do not compile |
 | `xtask` library and `bench_cli` | pass. 3 `tlc_cache` tests fail only because this container sets `_JAVA_OPTIONS` |
 
