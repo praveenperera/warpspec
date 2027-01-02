@@ -72,8 +72,8 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 
 ### Sets of the standard modules
 
-- **Must hold:** `Nat`, `Int`, `STRING`, `Seq(S)` and `Any` have no value the compiler can store, and answer membership and equality as TLC's `UserValue` does. Two sets of one module compare, two of different modules are an error, and so is such a set against any other value but a model value. TLC asks the left operand, and a listed member rather than the value looked for.
-- **Owners:** `ModuleSet` in `crates/gen/src/pipeline/analysis/forms.rs` names the set an expression stands for. `Comparison` in `crates/gen/src/pipeline/specialize/value/compare.rs` holds the operands of an equality, apart as far as they hold such a set, and `SetVal` in `crates/gen/src/pipeline/specialize/sets.rs` tests members.
+- **Must hold:** `Nat`, `Int`, `STRING`, `Seq(S)` and `Any` have no value the compiler can store, and answer membership and equality as TLC's `UserValue` does. Two sets of one module compare, two of different modules are an error, and so is such a set against any other value but a model value. TLC asks the left operand, and a listed member rather than the value looked for. A set of functions, records or tuples with such a part has a value only where an empty part, asked for in order, makes it finite.
+- **Owners:** `ModuleSet` in `crates/gen/src/pipeline/analysis/forms.rs` names the set an expression stands for. `Comparison` in `crates/gen/src/pipeline/specialize/value/compare.rs` holds the operands of an equality, apart as far as they hold such a set, and `SetVal` in `crates/gen/src/pipeline/specialize/sets.rs` tests members. `crates/gen/src/pipeline/specialize/sets/unlisted.rs` asks the parts whether they are empty.
 - **On failure:** a comparison TLC refuses raises its error. A use that needs the set as a value stops the compiled run.
 - **Affects:** every compiled backend. The interpreter compares TLC's own representations.
 - **Tests:** `tests/module_sets.rs` and `tests/soundness_audit/membership_eval.rs`.

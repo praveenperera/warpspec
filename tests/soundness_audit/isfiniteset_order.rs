@@ -240,11 +240,6 @@ fn lazy_set_constructors_do_not_trigger_isfiniteset_errors() {
     for backend in ALL_BACKENDS {
         let (code, v) = check(&fn_tla, &fn_cfg, backend, &[]);
         let at = format!("LazyFuncEmptyDomSeqIntv {backend}: {v}");
-        // a compiled backend holds no infinite set as a value
-        if matches!(backend, "jit" | "rustc") {
-            assert_report(&at, code, v, &Tlc::Unsupported);
-            continue;
-        }
         assert_eq!(code, Some(0), "{at}");
         assert_eq!(v["result"], "ok", "{at}");
         assert_eq!(v["stats"]["distinct"], 1, "{at}");

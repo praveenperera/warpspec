@@ -216,6 +216,11 @@ impl<'a> Spec<'a> {
             ExprKind::Record(fs) => self.record(fs, env, st, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
             ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
+            ExprKind::FuncSet(..) | ExprKind::RecordSet(_) | ExprKind::Product(_)
+                if self.has_infinite_part(e, env, st) =>
+            {
+                self.beside_infinite(e, env, st)
+            }
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
             ExprKind::Product(xs) => self.product_set(xs, id, env, st),

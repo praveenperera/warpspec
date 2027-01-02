@@ -102,3 +102,20 @@ fn to_string_of_a_scalar_answers() {
     }
     answers("Text", r#"ToString(x) # "1""#, 12, (2, 2, 2));
 }
+
+/// TLC asks the parts of a set of functions, records or tuples in order whether they are empty,
+/// so an infinite part beside an empty one is never listed
+#[test]
+fn an_empty_part_makes_a_set_finite() {
+    for inv in [
+        r"[{} -> Nat] = {<<>>} /\ [Nat -> {}] = {}",
+        r"[a : {}, b : Nat] = {} /\ [a : Nat, b : {}] = {}",
+        r"{} \X Nat = {} /\ STRING \X {} = {}",
+        r"[a : x + 1 .. x, b : Int] = {} /\ [x + 1 .. x -> Seq({x})] = {<<>>}",
+        r"Cardinality([1..2 -> [a : {}, b : Nat]]) = 0",
+        r"[a : [1..2 -> Nat], b : {y \in {x} : y > 5}] = {}",
+        r"<<[{} -> Nat]>>[1] = {[i \in {} |-> x]}",
+    ] {
+        answers("EmptyPart", inv, 0, (3, 3, 3));
+    }
+}
