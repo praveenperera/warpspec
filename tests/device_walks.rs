@@ -241,6 +241,7 @@ fn with_case(
                         distinct,
                     },
                     claim,
+                    &[],
                 )
                 .map(|done| {
                     let stats = done.simulation.expect("walks").stats;

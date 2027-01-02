@@ -50,8 +50,8 @@ use visited::{Admitted, IndexStop};
 
 /// What a search discovered, in the order one worker finds it, and what it used
 pub(crate) struct Discoveries<P: Spec> {
-    /// The behavior a random walk leaves to the interpreter
-    pub(crate) walk_handoff: Option<crate::WalkHandoff>,
+    /// What random walks leave the interpreter
+    pub(crate) walks: walk::Left,
     /// The store the visited keys ended in
     pub(crate) index: Option<VisitedIndex>,
     /// What the liveness pass used, where the search recorded a graph for one
@@ -128,7 +128,7 @@ impl<P: Spec> Discoveries<P> {
     pub(crate) fn new(storage: &Storage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
-            walk_handoff: None,
+            walks: walk::Left::default(),
             index: None,
             liveness: None,
             checkpoint: None,
@@ -177,7 +177,7 @@ pub(crate) fn run_sized<P: Spec>(
     sizes: Option<Sizes>,
 ) -> Result<SearchExit> {
     seen.encoding = None;
-    seen.walk_handoff = None;
+    seen.walks = walk::Left::default();
     let route = Route::of::<P>(request, storage);
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
@@ -250,7 +250,7 @@ fn begin<P: Spec>(
     if let Some(w) = walks
         && (meta.init_error.is_some() || (P::init().is_empty() && meta.init_generated > 0))
     {
-        return Ok(walk::hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walk_handoff));
+        return Ok(walk::hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walks));
     }
     if batch && meta.init_error.is_some() {
         return Ok(refusal("incomplete Init batch", Progress::Unavailable));
@@ -299,7 +299,7 @@ fn begin<P: Spec>(
             Err(e) => return refused(e),
         };
         let checks = walk::Checks { mode, deadlock: request.deadlock, properties: checked, temporal: temporal.as_ref() };
-        return walk::search::<P>(w, checks, &mut seen.walk_handoff);
+        return walk::search::<P>(w, checks, &mut seen.walks);
     }
     let progress = claim_progress::<P>(mode, roots.len(), seen.states.len());
     let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == roots.len()) else {

@@ -142,16 +142,6 @@ fn execute(
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
         retry(ready, Fallback::runner(why), output)
     };
-    if ready.writes_behavior_files() {
-        return retry(
-            ready,
-            Fallback::new(
-                FallbackKind::Routed(Route::BehaviorFiles),
-                "compiled walks do not emit behavior trace files".into(),
-            ),
-            output,
-        );
-    }
     if ready.needs_tlc_runtime() {
         return retry(
             ready,
@@ -269,16 +259,24 @@ fn execute(
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
         Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
     };
+    let behaviors = exit.take_behaviors();
+    let arena = exit.take_arena();
     if let Some(handoff) = exit.walk_handoff() {
         if handoff.before.initial != init.generated {
             return Err(Stop::Fault(
                 "walk handoff does not match the compiled model".into(),
             ));
         }
-        let finished = ready.resume_walk(interp::Resume {
+        if !behaviors.is_empty() {
+            exec_model
+                .install_arena(arena.as_deref())
+                .map_err(Stop::Fault)?;
+        }
+        let resume = interp::Resume {
             behavior: handoff.behavior,
             before: handoff.before,
-        })?;
+        };
+        let finished = ready.resume_walk(&bound, &exec_model, resume, &behaviors)?;
         if !confirmed(handoff, &finished) {
             return Err(Stop::Fault(
                 "compiled walk disagrees with the interpreter's".into(),
@@ -288,7 +286,7 @@ fn execute(
     }
     if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
         exec_model
-            .install_arena(exit.take_arena().as_deref())
+            .install_arena(arena.as_deref())
             .map_err(Stop::Fault)?;
     }
     let (claim, regs, seen) = exit.into_parts();
@@ -336,7 +334,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, init, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, init, claim, &behaviors)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }

@@ -100,6 +100,7 @@ fn object<'de, D: Deserializer<'de>, T: Wire<'de>>(d: D) -> std::result::Result<
 #[serde(deny_unknown_fields)]
 struct Envelope {
     walk_handoff: Option<warpspec_host::WalkHandoff>,
+    behaviors: Vec<warpspec_abi::wire::claim::Path>,
     index: Option<warpspec_abi::wire::VisitedIndex>,
     liveness: Option<warpspec_abi::wire::LivenessStats>,
     version: u64,
@@ -123,7 +124,7 @@ pub fn receive(expected: &Request, bytes: &[u8]) -> Result<HostExit> {
     let claim = ExitClaim::decode(envelope.claim.as_bytes(), expected)?;
     Ok(
         HostExit::admit(claim, envelope.registers, envelope.seen_states)?
-            .with_walk_handoff(envelope.walk_handoff)?
+            .with_walks(envelope.walk_handoff, envelope.behaviors)?
             .with_state(envelope.arena, envelope.checkpoint)
             .with_index(envelope.index)
             .with_liveness(envelope.liveness),

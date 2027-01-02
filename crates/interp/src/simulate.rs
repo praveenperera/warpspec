@@ -12,11 +12,13 @@ mod choice;
 mod evidence;
 mod walk;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::action::Label;
 use crate::check::{Limits, PrintLog, Stop, Trace, Verdict};
+use crate::diag::sim_behavior_file;
+use crate::error::R;
 use crate::eval::{Draws, Machine};
 use crate::list::List;
 use crate::load::Program;
@@ -42,6 +44,26 @@ pub struct SimOptions {
     pub workers: u32,
     /// Behaviors per worker for `-simulate file=` naming (`None` when `num=` was omitted).
     pub per_worker: Option<u64>,
+}
+
+impl SimOptions {
+    /// The trace file of finished behavior `id`
+    pub(crate) fn behavior_file(
+        &self,
+        m: &Machine<'_>,
+        prefix: &Path,
+        id: u64,
+        states: &[(Vec<Value>, Option<String>)],
+    ) -> R<crate::HeldWrite> {
+        // TLC numbers the files independently for each worker
+        let workers = u64::from(self.workers.max(1));
+        let each = self
+            .per_worker
+            .unwrap_or_else(|| (self.traces / workers).max(1))
+            .max(1);
+        let worker = (id / each).min(workers - 1);
+        sim_behavior_file(prefix, worker, id - worker * each, m, states)
+    }
 }
 
 /// Statistics collected by a tier-0 simulation run.
@@ -281,7 +303,6 @@ fn mean(total: u128, count: u64) -> f64 {
 mod tests {
     use super::*;
     use crate::load::{LoadMode, Options, load};
-    use std::path::Path;
 
     #[test]
     fn simulation_reuses_dead_closures_and_keeps_constant_ones() {

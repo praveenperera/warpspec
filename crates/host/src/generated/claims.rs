@@ -79,15 +79,19 @@ impl WithModel for ClaimSearch<'_> {
         // admitting the claim
         let conclusive_stop = match &outcome {
             SearchExit::Stopped(stop) => match stop.reason {
-                Stop::Unsettled { .. } | Stop::Internal { .. } => seen.walk_handoff.is_none(),
+                Stop::Unsettled { .. } | Stop::Internal { .. } => seen.walks.handoff.is_none(),
                 Stop::Capacity { .. } | Stop::Encoding { .. } | Stop::Fork { .. } | Stop::Refusal { .. } => false,
             },
             SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
             | SearchExit::Continue(_) | SearchExit::Simulate(_) => false,
         };
-        // the states of an answer and of a fork name values by handle, so the arena goes with them
+        // the states of an answer, a fork and a kept behavior name values by handle, so the arena
+        // goes with them
         let carries_arena = match &outcome {
-            SearchExit::Stopped(stop) => matches!(stop.reason, Stop::Fork { .. }),
+            SearchExit::Stopped(stop) => {
+                matches!(stop.reason, Stop::Fork { .. })
+                    || (seen.walks.handoff.is_some() && !seen.walks.behaviors.is_empty())
+            }
             SearchExit::Bfs(BfsExit::Paused(_)) => false,
             SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
             | SearchExit::Continue(_) | SearchExit::Simulate(_) => true,
@@ -100,7 +104,7 @@ impl WithModel for ClaimSearch<'_> {
         let (outcome, arena) = match arena {
             Ok(arena) => (outcome, arena),
             Err(why) => {
-                seen.walk_handoff = None;
+                seen.walks = Default::default();
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
@@ -109,8 +113,9 @@ impl WithModel for ClaimSearch<'_> {
             claim = claim.with_dispatch(dispatch);
         }
         if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+            let walks = seen.walks.of_stop();
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
-                .with_state(arena, None).with_walk_handoff(seen.walk_handoff);
+                .with_state(arena, None).with_walks(walks.handoff, walks.behaviors);
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
@@ -127,6 +132,7 @@ impl WithModel for ClaimSearch<'_> {
         };
         let index = seen.index;
         let liveness = seen.liveness.take();
+        let behaviors = std::mem::take(&mut seen.walks.behaviors);
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else if request.seen_states {
@@ -134,9 +140,10 @@ impl WithModel for ClaimSearch<'_> {
         } else {
             SeenStates::Verify {}
         };
-        Ok(HostExit::admit(claim, registers, states)?
+        HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)
-            .with_liveness(liveness))
+            .with_liveness(liveness)
+            .with_walks(None, behaviors)
     }
 }

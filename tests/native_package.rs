@@ -348,6 +348,7 @@ fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
             selected_walk: Some(2),
             actions: 1,
             refuse_draws: false,
+            keep_behaviors: false,
         }),
         Search::Generate(WalkRequest {
             seed: 1,
@@ -357,6 +358,7 @@ fn mismatched_request_checks_and_search_modes_are_refused_before_compile() {
             selected_walk: Some(5),
             actions: 1,
             refuse_draws: false,
+            keep_behaviors: false,
         }),
     ] {
         let mut walk = base.clone();

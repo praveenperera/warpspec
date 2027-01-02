@@ -583,6 +583,7 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
                 selected_walk: None,
                 actions: 1,
                 refuse_draws: false,
+                keep_behaviors: false,
             });
             let run = JitRun::new(&package, &request).unwrap();
             assert!(run.model.traced.get().is_none());

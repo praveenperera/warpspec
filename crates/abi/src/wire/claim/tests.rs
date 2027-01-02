@@ -312,6 +312,7 @@ fn claims_bind_startup_completion_and_pause_to_the_request() {
         selected_walk: None,
         actions: 1,
         refuse_draws: false,
+        keep_behaviors: false,
     };
     for search in [Search::Generate(walk.clone()), Search::Simulate(walk)] {
         round(

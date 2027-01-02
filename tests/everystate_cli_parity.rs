@@ -156,16 +156,8 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
 
-    for backend in ["jit", "rustc"] {
-        let out_dir = tempfile::tempdir().expect("out_dir");
-        let sim_opt = format!("num=3,file={}", out_dir.path().join("sim").display());
-        let args = ["-workers", "1", "-simulate", &sim_opt, "TwoVar"];
-        let out = tlc_on(backend, dir.path(), &args);
-        assert_declined(&out, "compiled walks do not emit behavior trace files");
-        let files = std::fs::read_dir(out_dir.path()).expect("out_dir").count();
-        assert_eq!(files, 0, "{backend}: a refused walk wrote a trace file");
-    }
-    for backend in ["interp", AUTO_COLD] {
+    let mut interpreted = Vec::new();
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("sim");
         let sim_opt = format!("num=3,file={}", prefix.display());
@@ -195,6 +187,10 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
             let file = out_dir.path().join(format!("sim_0_{i}"));
             assert!(file.is_file(), "{backend}: missing {}", file.display());
             let body = std::fs::read_to_string(&file).expect("read trace file");
+            if backend == "interp" {
+                interpreted.push(body.clone());
+            }
+            assert_eq!(body, interpreted[i], "{backend}: {}", file.display());
             assert!(
                 body.contains(&format!("MODULE sim_0_{i}")),
                 "{backend}: {body}"
@@ -327,6 +323,62 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         );
     }
     assert!(!stut_dir.path().join("stut_0_1").exists());
+}
+
+/// A compiled walk leaves a failed `[][A]_v` conjunct to the interpreter, which reports it
+/// after the files of the behaviors before it. `log` grows, so its values live in an arena
+#[test]
+fn a_late_failure_keeps_the_trace_files_before_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "LateStep.tla",
+        "---- MODULE LateStep ----\nEXTENDS Naturals, Sequences\nVARIABLES x, log\nInit == x \\in 0..15 /\\ log = <<>>\nNext == UNCHANGED x /\\ log' = Append(log, x)\nP == [][x # 15]_log\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "LateStep.cfg",
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        // the first behavior fails in one run of 16
+        let wrote = (0..8).any(|_| {
+            let out_dir = tempfile::tempdir().expect("out_dir");
+            let opt = format!("num=600,file={}", out_dir.path().join("late").display());
+            let out = tlc_on(
+                backend,
+                dir.path(),
+                &[
+                    "-workers",
+                    "1",
+                    "-simulate",
+                    &opt,
+                    "-depth",
+                    "3",
+                    "LateStep",
+                ],
+            );
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+            let files = std::fs::read_dir(out_dir.path()).expect("out_dir").count();
+            for i in 0..files {
+                let path = out_dir.path().join(format!("late_0_{i}"));
+                let body = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{backend}: {}: {e}", path.display()));
+                let x = body
+                    .lines()
+                    .find_map(|line| line.strip_prefix("/\\ x = "))
+                    .unwrap_or_else(|| panic!("{backend}: {body}"));
+                assert_ne!(x, "15", "{backend}: {body}");
+                assert!(
+                    body.contains(&format!("/\\ log = <<{x}, {x}, {x}>>")),
+                    "{backend}: {body}"
+                );
+            }
+            files > 0
+        });
+        assert!(wrote, "{backend}: no run wrote a trace file");
+    }
 }
 
 #[test]

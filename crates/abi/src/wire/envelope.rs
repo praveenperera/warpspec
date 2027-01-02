@@ -4,7 +4,10 @@
 //! duplicate keys cannot disappear before [`ExitClaim::decode`] sees them
 //!
 //! [`ExitClaim::decode`]: super::claim::ExitClaim::decode
-use super::{CheckpointReport, LivenessStats, VisitedIndex, claim::Check};
+use super::{
+    CheckpointReport, LivenessStats, VisitedIndex,
+    claim::{Check, Path},
+};
 use crate::search_counts::WalkStats;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,8 @@ pub struct Envelope<'a> {
     pub arena: Option<&'a [u8]>,
     pub checkpoint: Option<&'a CheckpointReport>,
     pub walk_handoff: Option<&'a WalkHandoff>,
+    /// The behaviors random walks completed, in order, where the request keeps them
+    pub behaviors: &'a [Path],
 }
 
 /// Register evidence at the original stop

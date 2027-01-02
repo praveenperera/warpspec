@@ -17,7 +17,6 @@ use crate::check::{
     PropertyKind, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::constraints::Asked;
-use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, TlcError};
 use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
@@ -383,7 +382,6 @@ pub(super) fn walk<'a>(
         max_depth_reached = before.max_depth_reached;
         total_depth = u128::from(before.total_depth);
     }
-    let workers = u64::from(sim.workers.max(1));
 
     for trace_id in trace_range {
         let roots = ClosureRoots {
@@ -797,23 +795,12 @@ pub(super) fn walk<'a>(
         }
 
         if let Some(prefix) = &sim.file {
-            // TLC numbers the files independently for each worker
-            let pw = sim
-                .per_worker
-                .unwrap_or_else(|| (sim.traces / workers).max(1))
-                .max(1);
-            let worker = (trace_id / pw).min(workers - 1);
-            let local_id = if worker < workers - 1 {
-                trace_id % pw
-            } else {
-                trace_id - worker * pw
-            };
             let flat: Vec<(Vec<Value>, Option<String>)> = path
                 .iter()
                 .map(|(s, l)| (s.clone(), l.as_ref().map(|x| x.name.to_string())))
                 .collect();
             files.push(
-                sim_behavior_file(prefix, worker, local_id, m, &flat)
+                sim.behavior_file(m, prefix, trace_id, &flat)
                     .map_err(stop_without_verdict)?,
             );
         }

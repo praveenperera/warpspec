@@ -120,7 +120,7 @@ pub(super) fn admit<P: Spec>(
         let (state, init_index, fate) = match item {
             ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Some(index), Fate::Kept),
             ClaimRoot::Listed(Item::Pruned(_)) if let Some(w) = walk => {
-                return Ok(Some(hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walk_handoff)));
+                return Ok(Some(hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walks)));
             }
             ClaimRoot::Listed(Item::Pruned(_)) => return Ok(Some(refusal(
                 "missing pruned Init state",
@@ -232,7 +232,7 @@ pub(super) fn admit<P: Spec>(
                 }
                 // a walk's replay reads only a false invariant
                 Search::Generate(ref w) | Search::Simulate(ref w) if predicate == (Predicate::Unclassified {}) => {
-                    return Ok(Some(hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walk_handoff)));
+                    return Ok(Some(hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walks)));
                 }
                 Search::Continue if predicate == (Predicate::Violated {}) => {
                     rows.events.push(Event::Initial { ordinal, failure });

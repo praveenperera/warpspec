@@ -569,6 +569,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             selected_walk: sim.replay,
             actions,
             refuse_draws: sim.refuse_draws,
+            keep_behaviors: sim.file.is_some(),
         };
         request.search = match plan.kind {
             crate::WalkKind::Simulate => claim::Search::Simulate(w),
@@ -577,17 +578,63 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(request)
     }
 
-    /// Verify the runner's counts and decoded counterexample on this startup before finalizing
+    /// The trace files of `behaviors`, the first `completed` ones a compiled search finished
+    fn claimed_files(
+        &self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+        completed: u64,
+        behaviors: &[claim::Path],
+    ) -> Result<Vec<crate::HeldWrite>, Stop> {
+        let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
+        let sim = &plan.options;
+        let Some(prefix) = &sim.file else {
+            return match behaviors {
+                [] => Ok(Vec::new()),
+                _ => Err(self.rejected()),
+            };
+        };
+        if behaviors.len() as u64 != completed {
+            return Err(self.rejected());
+        }
+        let value = self.decoder(input, model.made_strings());
+        let decode = |words: &[u64]| -> Result<Vec<Value>, Stop> {
+            let row = model
+                .decode(&input.input.startup.tree, words)
+                .map_err(|_| self.rejected())?;
+            row.iter().map(value).collect()
+        };
+        let actions = self.m.actions.get().expect("startup split");
+        behaviors
+            .iter()
+            .zip(sim.replay.unwrap_or(0)..)
+            .map(|(path, id)| {
+                let mut states = Vec::with_capacity(path.steps.len() + 1);
+                states.push((decode(&path.initial.state)?, None));
+                for step in &path.steps {
+                    let action = actions
+                        .get(step.occurrence.action as usize)
+                        .ok_or_else(|| self.rejected())?;
+                    states.push((decode(&step.state)?, Some(action.act.name.to_string())));
+                }
+                sim.behavior_file(&self.m, prefix, id, &states)
+                    .map_err(crate::check::stop_without_verdict)
+            })
+            .collect()
+    }
+
+    /// Verify the runner's counts and decoded counterexample on this startup before finalizing.
+    /// `behaviors` are those it completed, where the run writes each to a file
     pub fn accept_walk(
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
         init: crate::InitCount,
         claim: claim::ExitClaim,
+        behaviors: &[claim::Path],
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
             || !model.matches_slots(&claim)
-            || self.writes_behavior_files()
             || self.needs_tlc_runtime()
         {
             return Err(self.rejected());
@@ -598,6 +645,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         if init.distinct == 0 || exit.stats.initial != init.generated {
             return Err(self.rejected());
         }
+        let files = self.claimed_files(input, model, exit.stats.completed_walks, behaviors)?;
         let value = self.decoder(input, model.made_strings());
         let evidence = crate::simulate::Evidence::decode(exit, init.distinct, |words| {
             let row = model
@@ -605,30 +653,41 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .map_err(|_| self.rejected())?;
             row.iter().map(value).collect()
         })?;
-        self.finish_walk(Walks::Claimed(evidence))
+        self.finish_walk(Walks::Claimed(evidence), files)
     }
 
     /// Walk on the machine that evaluated the assumptions, then apply its finalizers once
     pub fn walk(self) -> Result<FinalReport, Stop> {
-        self.finish_walk(Walks::Run(None))
+        self.finish_walk(Walks::Run(None), Vec::new())
     }
 
-    /// As [`Self::walk`], from the first behavior a compiled search left unsettled
-    pub fn resume_walk(self, resume: crate::Resume) -> Result<FinalReport, Stop> {
-        if self.needs_tlc_runtime() || self.writes_behavior_files() {
+    /// As [`Self::walk`], from the first behavior a compiled search left unsettled.
+    /// `behaviors` are those before it, where the run writes each to a file
+    pub fn resume_walk(
+        self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+        resume: crate::Resume,
+        behaviors: &[claim::Path],
+    ) -> Result<FinalReport, Stop> {
+        if self.needs_tlc_runtime() {
             return Err(self.rejected());
         }
-        self.finish_walk(Walks::Run(Some(resume)))
+        let files = self.claimed_files(input, model, resume.before.completed_walks, behaviors)?;
+        self.finish_walk(Walks::Run(Some(resume)), files)
     }
 
-    fn finish_walk(self, walks: Walks) -> Result<FinalReport, Stop> {
+    fn finish_walk(
+        self,
+        walks: Walks,
+        mut files: Vec<crate::HeldWrite>,
+    ) -> Result<FinalReport, Stop> {
         let m = &self.m;
         let Some(mut context) = m.search.walk.get() else {
             return Err(self.rejected());
         };
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
         let sim = &plan.options;
-        let mut files = Vec::new();
         let found = settle_result(
             m,
             &self.limits,

@@ -1040,7 +1040,8 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
 
-    for backend in ["interp", AUTO_COLD] {
+    let mut interpreted = Vec::new();
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         // -generate num=3,file=PREFIX,stats=off writes 3 valid TLA+ modules
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("gen");
@@ -1071,6 +1072,10 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
             let p = out_dir.path().join(format!("gen_0_{idx}"));
             let body = std::fs::read_to_string(&p)
                 .unwrap_or_else(|e| panic!("{backend}: missing {}: {e}", p.display()));
+            if backend == "interp" {
+                interpreted.push(body.clone());
+            }
+            assert_eq!(body, interpreted[idx], "{backend}: {}", p.display());
             assert!(
                 body.contains(&format!("MODULE gen_0_{idx}"))
                     && body.contains("STATE_1 ==")
@@ -1137,15 +1142,6 @@ fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
     }
 
     for backend in ["jit", "rustc"] {
-        let refused = tlc_on(
-            backend,
-            dir.path(),
-            &["-generate", "num=3,file=gen", "-depth", "4", "TwoVar"],
-        );
-        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
-        assert!(stdout(&refused).contains("compiled walks do not emit behavior trace files"));
-        assert!(!dir.path().join("gen_0_0").exists());
-
         // --generate --seed + --aril + --replay reproducibility
         let run1 = check_on(
             backend,
@@ -1941,6 +1937,7 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                         distinct,
                     },
                     claim,
+                    &[],
                 )
             },
         );

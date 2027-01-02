@@ -888,7 +888,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 6;
+pub const HOST_VERSION: u64 = 7;
 
 pub use warpspec_abi::wire::envelope::{WalkFound, WalkHandoff};
 
@@ -921,6 +921,7 @@ pub enum SeenStates {
 #[derive(Debug, PartialEq)]
 pub struct HostExit {
     walk_handoff: Option<WalkHandoff>,
+    behaviors: Vec<warpspec_abi::wire::claim::Path>,
     index: Option<warpspec_abi::wire::VisitedIndex>,
     liveness: Option<warpspec_abi::wire::LivenessStats>,
     /// Search facts admitted by the shared ABI
@@ -1081,6 +1082,7 @@ impl HostExit {
             index: None,
             liveness: None,
             walk_handoff: None,
+            behaviors: Vec::new(),
             claim,
             registers,
             seen_states,
@@ -1088,8 +1090,45 @@ impl HostExit {
         })
     }
 
-    pub fn with_walk_handoff(mut self, handoff: Option<WalkHandoff>) -> Result<Self> {
+    /// Attach what random walks left beside their claim: the behavior handed over, and the
+    /// completed ones of a request that keeps them
+    pub fn with_walks(
+        mut self,
+        handoff: Option<WalkHandoff>,
+        behaviors: Vec<warpspec_abi::wire::claim::Path>,
+    ) -> Result<Self> {
         use warpspec_abi::wire::claim::{EngineStop, Progress, Search, SearchExit, Stop};
+        let request = self.claim.request();
+        let kept = match &request.search {
+            Search::Simulate(w) | Search::Generate(w) if w.keep_behaviors => Some(w),
+            Search::Simulate(_) | Search::Generate(_) | Search::Bfs | Search::Continue | Search::Dfid { .. } => None,
+        };
+        let passed = match (self.claim.outcome(), &handoff) {
+            (SearchExit::Simulate(exit), None) => Some(exit.stats),
+            (SearchExit::Stopped(_), Some(handoff)) => Some(handoff.before),
+            _ => None,
+        };
+        let listed = match kept.zip(passed) {
+            Some((w, stats)) => {
+                let words = request.words.get();
+                let depths = || behaviors.iter().map(|path| path.steps.len() as u64);
+                behaviors.len() as u64 == stats.completed_walks
+                    && depths().sum::<u64>() == stats.total_depth
+                    && depths().max().unwrap_or(0) == stats.max_depth_reached
+                    && behaviors.iter().all(|path| {
+                        path.initial.ordinal < stats.initial
+                            && path.initial.state.len() as u64 == words
+                            && path.steps.iter().all(|step| {
+                                step.occurrence.action < w.actions && step.state.len() as u64 == words
+                            })
+                    })
+            }
+            None => behaviors.is_empty(),
+        };
+        if !listed {
+            bail!("invalid walk behaviors");
+        }
+        self.behaviors = behaviors;
         if let Some(handoff) = handoff {
             let (Search::Simulate(w) | Search::Generate(w)) = &self.claim.request().search else {
                 bail!("walk handoff outside a walk");
@@ -1118,6 +1157,11 @@ impl HostExit {
 
     pub fn walk_handoff(&self) -> Option<&WalkHandoff> {
         self.walk_handoff.as_ref()
+    }
+
+    /// The completed behaviors of a request that keeps them
+    pub fn take_behaviors(&mut self) -> Vec<warpspec_abi::wire::claim::Path> {
+        std::mem::take(&mut self.behaviors)
     }
 
     /// Attach the runner's state to its original evidence
@@ -1163,6 +1207,7 @@ impl HostExit {
             arena: self.arena.as_deref(),
             checkpoint: self.checkpoint.as_ref(),
             walk_handoff: self.walk_handoff.as_ref(),
+            behaviors: &self.behaviors,
         })?)
     }
 }

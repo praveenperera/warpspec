@@ -317,6 +317,7 @@ fn original_init_stops_before_the_next_check() {
         selected_walk: None,
         actions: 1,
         refuse_draws: false,
+        keep_behaviors: false,
     };
     for search in [Search::Simulate(walks.clone()), Search::Generate(walks)] {
         let claim = both("trace_initinv", search);

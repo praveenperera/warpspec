@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -1147,6 +1147,8 @@ pub struct WalkRequest {
     /// Whether to stop where the behavior depends on a draw of TLC's own, which a run given
     /// TLC's `-seed` cannot reproduce
     pub refuse_draws: bool,
+    /// Whether the exit carries every behavior that completed
+    pub keep_behaviors: bool,
 }
 /// One unverified runner result
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
