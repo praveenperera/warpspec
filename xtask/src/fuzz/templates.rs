@@ -1105,6 +1105,8 @@ fn instance_enabled(rng: &mut Rng) -> TextSpec {
         ("CanSame", "apart_conflict"),
         ("ByArgument", "apart_operator_argument"),
         ("ByLet", "apart_let_operator"),
+        ("LetPair", "apart_let_definition"),
+        ("LetClash", "apart_let_conflict"),
         ("Again", "apart_nested_enabled"),
     ]);
     features.insert(place);
@@ -1178,6 +1180,8 @@ CanStep == ENABLED Step
 CanRead == ENABLED (c' = c /\ d' = c + 1 /\ c < 2)
 CanSame == ENABLED Same
 ByArgument == Uses(Set)
+LetPair == LET S == Step  T == S IN ENABLED T
+LetClash == LET S == c' = 1 IN ENABLED (S /\ c' = 2)
 ByLet == LET S(v) == d' = v IN ENABLED (S(1) /\ c' = 2)
 Again == ENABLED (c' = 1 /\ ENABLED (c' = 2 /\ d' = 3) /\ d' = 2)
 Weak == WF_c(Step)
@@ -6804,6 +6808,8 @@ mod tests {
                 "apart_conflict",
                 "apart_operator_argument",
                 "apart_let_operator",
+                "apart_let_definition",
+                "apart_let_conflict",
                 "apart_nested_enabled",
                 "apart_guard",
                 "apart_negated",
