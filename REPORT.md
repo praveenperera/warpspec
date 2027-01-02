@@ -12,8 +12,8 @@ The branch started at `0fa0f783`, the last commit of `cloud/default-losses`, whi
 | `86439471` | the exception to `-lncheck off` in `AGENTS.md` |
 | `b578d26c` | a print leaves the members of a set sorted, as in TLC |
 | `4884b20e`, `def40d09` | `IOExec(..) = [..]` answers again |
-| `2f6f1b4c`, `c9ea3c14` | two tests brought up to date |
-| `66e7e286` | `ffabdf15` no longer refuses a path that merges nothing |
+| `2f6f1b44`, `c9ea3c1c` | two tests brought up to date |
+| `66e7e285` | `ffabdf15` no longer refuses a path that merges nothing |
 
 # Item 1: `-lncheck off` with `VIEW` and `SYMMETRY`
 
@@ -44,7 +44,7 @@ Each was run on TLC, v0.4.0, a build from just before the commit, and now.
 | `ffabdf15` | Under a `VIEW`, a path to a violated safety part must really violate the property, or the check stops. | `CrossedPath`: TLC exits 12 with a path that violates nothing. Without the `VIEW` TLC finds no such path (7/5). v0.4.0 stops. Before: TLC's wrong 12. Now: stop. The neighbor `RealPath` gives TLC's 12, 5/3 and trace. **It stopped too much, and I narrowed it**, see below. |
 | `47cdbe7c` | One test only. A forced `jit` or `rustc` must stop on `OpenIntLimit` under `--no-auto-widen`, and no longer without the flag. | See open problems: without the flag v0.4.0's forced `jit` answers, and this branch still stops. |
 
-**The fault in `ffabdf15`.** It broke a test that the branch passed before, `identity_view_preserves_the_first_safety_trace_and_checks_representation`, and its author did not report that. With `VIEW` equal to the state, `x = {2}`, `x' = 2..2` and `[][](ToString(x) = "{2}")`, TLC exits 12 with 2/1 and one state. The branch gave that answer before `ffabdf15` and stopped after it (v0.4.0 refuses). The `VIEW` merges nothing there, only the written form of the value differs. `66e7e286` now keeps TLC's path if every state merged into it equals the one kept. `CrossedPath` still stops.
+**The fault in `ffabdf15`.** It broke a test that the branch passed before, `identity_view_preserves_the_first_safety_trace_and_checks_representation`, and its author did not report that. With `VIEW` equal to the state, `x = {2}`, `x' = 2..2` and `[][](ToString(x) = "{2}")`, TLC exits 12 with 2/1 and one state. The branch gave that answer before `ffabdf15` and stopped after it (v0.4.0 refuses). The `VIEW` merges nothing there, only the written form of the value differs. `66e7e285` now keeps TLC's path if every state merged into it equals the one kept. `CrossedPath` still stops.
 
 # Item 2: `CountedLogs`
 
