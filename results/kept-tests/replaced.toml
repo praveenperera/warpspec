@@ -2159,3 +2159,349 @@ protected_by = [
     "warpspec-ptx/lib::tests::trace_sim::ordered_trace_kernel_matches_the_interpreter",
 ]
 reason = "The helper still compares every field of a successor with the interpreter: key, failure, kept, generated, error, place and discarded"
+
+[[replaced]]
+test = "warpspec/warpspec::alias::tests::lasso_last_state_steps_back_to_the_cycle"
+change = "deleted"
+protected_by = [
+    "warpspec/alias::a_lasso_is_aliased_as_tlc_aliases_it",
+    "warpspec-interp/finalize::a_lassos_last_state_steps_back_to_the_cycles_first",
+    "warpspec/soundness_audit::lasso_recovery::lasso_recovery_and_view_successors_follow_tlc",
+    "warpspec/alias::json_steps_hold_the_alias_fields_and_the_state",
+]
+reason = "The next state an ALIAS reads at the end of a trace, a cycle and a stuttering lasso is checked on real models"
+
+[[replaced]]
+test = "warpspec/warpspec::backend::tests::oxide_is_refused_where_no_compiler_may_run"
+change = "deleted"
+code_gone = ["compiler_choice"]
+reason = "The cuda-oxide GPU backend was removed on purpose, and with it the rule on where its compiler may run"
+
+[[replaced]]
+test = "warpspec/warpspec::backend::tests::oxide_needs_the_kernel_crate_but_ptx_and_nvrtc_do_not"
+change = "deleted"
+code_gone = ["NO_CUDA_OXIDE_KERNELS", "compiler_choice"]
+reason = "The cuda-oxide GPU backend was removed on purpose, and no other GPU compiler needs its kernel crate"
+
+[[replaced]]
+test = "warpspec/warpspec::backend::tests::oxide_refuses_a_simulation_before_any_toolchain"
+change = "deleted"
+code_gone = ["Oxide"]
+reason = "The cuda-oxide GPU backend, the only one that could not simulate, was removed on purpose"
+
+[[replaced]]
+test = "warpspec/warpspec::check::tests::unknown_trace_rebuild_refuses_stop"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::model_abi::tests::v14_absent_overflow_next_leaves_the_trace_rebuild_unresolved",
+    "warpspec/soundness_audit::trace_rebuild::an_earlier_step_tlc_cannot_recover_is_refused",
+]
+reason = "A trace whose rebuild is unknown still stops the check, with no verdict and no trace"
+
+[[replaced]]
+test = "warpspec/warpspec::conform::tests::observe_accepts_json_arrays_and_envelope_metadata"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::conform::observe::tests::json_array_logs_parse_compact_and_multiline",
+    "warpspec-host/lib::conform::observe::tests::envelope_ignores_extra_metadata_while_flat_rejects_unknown_keys",
+    "warpspec-host/lib::conform::observe::tests::lines_resolve_against_the_spec_names",
+    "warpspec/conform::json_array_logs_and_envelope_metadata_work_end_to_end",
+]
+reason = "The same log forms and the same refusals are tested in the parser and through the command"
+
+[[replaced]]
+test = "warpspec/warpspec::conform::tests::runner_reports_parse_by_status"
+change = "deleted"
+protected_by = [
+    "warpspec/conform::transition_mismatch_exits_21_with_the_nearest_successor_diff",
+    "warpspec/conform::log_errors_exit_1_naming_their_line",
+    "warpspec/conform::behavior_flag_outputs_complete_matching_behavior_in_text_and_json",
+    "warpspec/runner_wire::both_transports_reject_corruption_and_noncanonical_options",
+]
+reason = "Mismatch, log error and behavior reports are tested through the command; only the rustc engine has a runner that can crash"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_false_initial_invariant_reports_no_init_totals"
+change = "deleted"
+protected_by = [
+    "warpspec/device_result::initial_failures_resolve_in_init_order_for_kept_and_pruned_states",
+    "warpspec/warpspec::report::answer::tests::initial_violation_omits_closing_totals",
+    "warpspec-lir/lib::meta::tests::first_init_failure_follows_init_at_order_and_dedups_fingerprints",
+    "warpspec/pipeline_cli::initial_invariant_violation_omits_closing_totals",
+]
+reason = "A false invariant on an initial state still settles as a violation without closing totals, and its cutoff counts are checked"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_traced_violation_keeps_the_gpu_verdict"
+change = "deleted"
+protected_by = [
+    "warpspec/device_result::a_kept_successor_failure_keeps_equal_children_and_pruned_siblings",
+    "warpspec/device_result::a_report_the_ordered_walk_contradicts_is_refused",
+]
+reason = "A violation found on the GPU keeps its verdict and gets its trace, now from the GPU instead of a second CPU run"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::another_failure_of_the_level_is_the_cpu_s_and_a_stranger_is_a_disagreement"
+change = "deleted"
+protected_by = [
+    "warpspec/device_result::a_fault_and_a_deadlock_resolve_by_dequeue_order",
+    "warpspec/device_result::a_report_the_ordered_walk_contradicts_is_refused",
+]
+reason = "The first failure in serial order decides, and a failure the GPU search did not report stops the run"
+
+[[replaced]]
+test = "warpspec/warpspec::doctor::tests::missing_cuda_oxide_kernels_are_reported_but_do_not_fail_the_doctor"
+change = "deleted"
+code_gone = ["NO_CUDA_OXIDE_KERNELS", "cuda_oxide_kernels"]
+reason = "The cuda-oxide GPU backend was removed on purpose, so `doctor` has no kernels of it to report"
+
+[[replaced]]
+test = "warpspec/warpspec::doctor::tests::the_cuda_oxide_line_shows_only_when_oxide_is_asked_for"
+change = "deleted"
+code_gone = ["NO_CUDA_OXIDE_KERNELS", "cuda_oxide_line"]
+reason = "The cuda-oxide GPU backend was removed on purpose, and with it its line in `doctor`"
+
+[[replaced]]
+test = "warpspec/warpspec::generator::tests::matches_running_exe_distinguishes_running_binary_from_other_file"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::install::tests::another_file_at_the_path_is_not_the_running_binary",
+]
+reason = "The same three cases are checked: another file, a missing file and the running program"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_trace::tests::decodes_a_pruned_successor_and_initial_state"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/pruned::trace_pruned_decoders_run",
+    "warpspec-lir/pruned::init_pruned_decoders_lower",
+    "warpspec-cranelift/models::a_discarded_successor_decodes_to_the_values_tlc_prints",
+    "warpspec/check::pruned_state_checks_run_on_the_jit",
+    "warpspec-trace/lib::render::tests::renders_a_pruned_end",
+]
+reason = "Other tests decode the same model's discarded successors and its discarded initial state x = 3, and print them as TLC does"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_trace::tests::the_cpu_fault_of_a_cut_is_no_error_tlc_raises"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::regression_specs",
+    "warpspec-ptx/lib::tests::trace_sim::ordered_cut_names_a_truncation_before_a_fault_in_the_same_slot",
+    "warpspec-cranelift/traced::a_raising_slot_is_named_and_leaves_no_site",
+]
+reason = "FamilyCut must give TLC's violation of Safe, not the later division by zero, a cut before a fault is named as the cut, and TraceOverflow's division at x = 2 keeps its code"
+
+[[replaced]]
+test = "warpspec/warpspec::gpu_trace::tests::visitor_calls_build_one_value"
+change = "deleted"
+code_gone = ["val_of"]
+reason = "Checked a private helper of the old generated-Rust trace decoder; values of discarded states are now decoded from the compiled model, and their printed form is tested there"
+
+[[replaced]]
+test = "warpspec/warpspec::interp::tests::rejecting_a_compiled_verdict_clears_public_traces_and_keeps_runner_diagnostics"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::report::draft::tests::a_stop_after_speculation_keeps_the_trap_but_no_answer",
+    "warpspec/soundness_audit::tier0_values::a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found",
+]
+reason = "A stopped check reports no verdict, trace, lasso or totals after a rejected compiled answer; the raw runner record it once kept repeated that answer and is no longer reported"
+
+[[replaced]]
+test = "warpspec/warpspec::metal::tests::older_metadata_still_loads"
+change = "deleted"
+protected_by = ["warpspec-lir/lib::meta::tests::older_metadata_leaves_liveness_to_the_cpu"]
+reason = "The same older model metadata still parses without liveness, and metadata that had liveness checks is still marked unsupported instead of passing"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::an_invariant_error_on_a_successor_exits_as_tlcs_replay_says"
+change = "deleted"
+protected_by = [
+    "warpspec-abi/lib::check_order::tests::the_replay_overrides_the_exit_as_tlc_does_in_each_mode",
+    "warpspec-abi/lib::check_order::tests::a_dfid_replay_records_its_first_failed_check_whatever_its_class",
+    "warpspec/warpspec::report::answer::tests::a_verdict_without_a_known_exit_stops_with_no_answer",
+    "warpspec/soundness_audit::replay_raise::continue_exits_with_the_errors_own_class",
+]
+reason = "The same exit codes (75, 255, 14, 76, 12, 13) after an invariant error are tested for breadth-first, continued and depth-first search, and an unknown class still stops"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::exit_codes_follow_tlcs_search_mode"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::next_core",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::next_module",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::next_assert",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::action_property_core",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::action_property_module",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::action_property_assert",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::first_init_constraint",
+    "warpspec/soundness_audit::exit_codes::errors_exit_with_tlc_s_code_for_their_raiser_and_mode::second_init_constraint",
+    "warpspec/soundness_audit::pruned_invariant::pruned_invariant_origin_is_independent_of_trace_limit_and_mode",
+    "warpspec-abi/lib::check_order::tests::a_liveness_error_on_the_stopped_state_leaves_the_recorded_exit",
+    "warpspec/warpspec::report::answer::tests::error_exits_follow_the_replay_schedule",
+]
+reason = "A table of whole checks gives TLC's exit code for each kind of error in breadth-first, simulation and depth-first search, and two tests give the codes when no replay runs"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::malformed_runner_wire_fields_stop_cleanly"
+change = "deleted"
+protected_by = [
+    "warpspec-abi/lib::wire::claim::tests::malformed_trap_fields_and_versions_never_decode",
+    "warpspec-abi/claim_roundtrip::only_the_records_own_shape_decodes",
+    "warpspec-abi/lib::wire::summary::tests::inconsistent_records_never_reach_a_verdict",
+    "warpspec-abi/lib::wire::stop::tests::runner_stop_tags_reject_wrong_types_unknown_labels_and_truncation",
+    "warpspec/runner_wire::both_transports_reject_corruption_and_noncanonical_options",
+]
+reason = "The record a search hands back is now one typed message; tests reject missing, unknown, wrongly typed and extra fields, so none of them reaches a verdict"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::parses_counterexample_trace_and_liveness_violations"
+change = "deleted"
+protected_by = [
+    "warpspec/check::liveness_and_action_properties_check_with_tlc_exit_codes",
+    "warpspec-trace/lib::lasso::tests::renders_as_the_cpu_runner",
+    "warpspec-trace/lib::render::tests::renders_as_the_cpu_runner",
+    "warpspec/schema::every_kind_of_report_matches_the_schema",
+    "warpspec/check::simulate_finds_the_same_violation_on_any_thread_count",
+    "warpspec/check::simulate_safe_spec_walks_every_trace",
+]
+reason = "Whole checks give exit 12 and 13 with the violated name, the trace, the lasso's lengths and states, and the failing or null trace number of a simulation"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::stop_totals_write_init_generated_once_init_is_done"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::stop_counts::expansion_atom_error_preserves_init_progress_counts",
+    "warpspec/soundness_audit::init_order::initial_temporal_atom_error_beats_later_initial_invariant_violation",
+]
+reason = "A check stopped after Init reports init 1 and init_generated 1, and one stopped inside Init reports exactly its totals with init null and no init_generated"
+
+[[replaced]]
+test = "warpspec/warpspec::postcondition::tests::a_failed_evaluation_carries_its_message"
+change = "deleted"
+protected_by = ["warpspec/check::postconditions_read_the_finished_run"]
+reason = "Whole checks print the same text for a POSTCONDITION that fails to evaluate, with its place, and the message that TLCGet(distinct) was undefined"
+
+[[replaced]]
+test = "warpspec/warpspec::postcondition::tests::the_first_postcondition_that_fails_is_tlcs_error"
+change = "deleted"
+protected_by = [
+    "warpspec/check::postconditions_read_the_finished_run",
+    "warpspec/check::trace_validation_reads_the_diameter",
+    "warpspec-abi/lib::finalization::tests::postconditions_stop_at_the_first_that_does_not_hold",
+]
+reason = "Whole checks report the first false POSTCONDITION after the ones that hold, with TLC's text and place, after the lines it printed"
+
+[[replaced]]
+test = "warpspec/warpspec::progress::tests::counts_group_as_tlc_prints_them"
+change = "deleted"
+protected_by = ["warpspec/warpspec::progress::tests::human_lines_name_the_counts_and_the_rate"]
+reason = "The same grouping of thousands is checked for 999, 1,234, 5,000 and 11,513,569, and TLC's progress line is checked with zero counts"
+
+[[replaced]]
+test = "warpspec/warpspec::progress::tests::runner_lines_are_parsed_and_others_left_alone"
+change = "deleted"
+protected_by = [
+    "warpspec-host/lib::progress::tests::a_line_reads_back_as_the_event_it_was_written_for",
+    "warpspec-host/lib::progress::tests::lines_carry_each_kind_of_count",
+]
+reason = "Progress lines of a search and of a simulation read back as the counts they were written from, and other lines are left alone"
+
+[[replaced]]
+test = "warpspec/warpspec::runner::tests::a_staged_dump_and_tlcs_set_size_reach_the_cpu_driver"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::report::dump::tests::a_dump_replaces_its_destination_only_when_committed",
+    "warpspec/cli_surface::a_check_that_stops_leaves_no_dump",
+    "warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable",
+]
+reason = "These tests check that a dump replaces its file only when the check commits it, and that the set size limit reaches every engine"
+
+[[replaced]]
+test = "warpspec/warpspec::runner::tests::simulation_runs_the_cpu_simulator_with_its_seed"
+change = "deleted"
+protected_by = [
+    "warpspec/generate_mode::seeded_walks_replay_the_same_failure_across_cpu_backends",
+    "warpspec/check::simulate_finds_the_same_violation_on_any_thread_count",
+    "warpspec/soundness_audit::tlc_seed::a_signed_seed_prints_as_tlc_prints_it",
+    "warpspec/soundness_audit::tlc_seed::a_seeded_walk_that_draws_is_refused",
+    "warpspec/warpspec::tlc::tests::resolves_worker_seed_and_depth_before_dispatch",
+]
+reason = "These tests check that a walk takes its seed, number of walks and depth, and finds the same violation again on every CPU engine"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_finished_tree_holding_anything_else_or_edited_is_refused"
+change = "deleted"
+code_gone = ["Bundled", "TreeKind", "bundled_dir", "for_test", "is_complete", "modules_dir"]
+reason = "The program no longer writes the standard modules to a cache directory; it reads its own built-in text, so no edited copy can be used"
+
+[[replaced]]
+test = "warpspec/warpspec::sim_file::tests::trace_file_path_appends_worker_and_index"
+change = "deleted"
+protected_by = [
+    "warpspec/generate_mode::generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal",
+    "warpspec/generate_mode::simulation_files_wait_for_postconditions_and_alias_precedes_post",
+]
+reason = "These tests check the names of the trace files a simulation writes, with the worker and the walk in each name"
+
+[[replaced]]
+test = "warpspec/warpspec::tests::conform_parses_behavior_flag"
+change = "deleted"
+protected_by = [
+    "warpspec/conform::behavior_flag_outputs_complete_matching_behavior_in_text_and_json",
+]
+reason = "This test runs conform with --behavior and checks the whole matching behavior in text and JSON"
+
+[[replaced]]
+test = "warpspec/warpspec::tlc::tests::frames_messages_as_tlc_tool_does"
+change = "deleted"
+protected_by = [
+    "warpspec/tlc::tool_frames_every_message_as_tlc_does",
+    "warpspec/tlc::prints_what_print_and_printt_print_unframed_as_tlc_does",
+    "warpspec/tlc::plain_output_reads_as_tlcs",
+    "warpspec/tool_frames::runtime_events_survive_compiled_cpu_preferences",
+    "warpspec/tool_frames::temporal_warning_and_loop_closure",
+]
+reason = "These tests check real runs: each message framed under -tool and plain without it, prints outside frames, and the step back to a state"
+
+[[replaced]]
+test = "warpspec/warpspec::tlc::tests::init_done_includes_generated_count_when_init_prunes_or_dedups"
+change = "deleted"
+protected_by = [
+    "warpspec/tlc::tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct",
+    "warpspec/tlc::tier0_closes_a_failure_with_tlcs_totals_where_it_stopped",
+    "warpspec/progress::tool_reports_progress_in_tlcs_frames_and_order",
+    "warpspec/tlc::an_initial_state_failure_reads_as_tlcs",
+]
+reason = "These tests check the message after the initial states for one and for several states, with and without repeated or pruned ones"
+
+[[replaced]]
+test = "warpspec/warpspec::tlc::tests::reads_the_runners_trace"
+change = "deleted"
+protected_by = [
+    "warpspec/tool_frames::temporal_warning_and_loop_closure",
+    "warpspec-trace/lib::lasso::tests::renders_as_the_cpu_runner",
+    "warpspec/tlc::view_prints_the_states_as_tlc_does",
+    "warpspec/tlc::tool_frames_every_message_as_tlc_does",
+]
+reason = "These tests check the printed traces themselves: states with one or more variables, a step back, stuttering, and -view without blank lines"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::failed_second_swap_keeps_both_old_binaries"
+change = "deleted"
+protected_by = ["warpspec/warpspec::upgrade::replace::tests::failed_swap_leaves_the_install_alone"]
+reason = "This test checks that a failed swap says nothing was replaced and keeps the old program; releases no longer hold a second program"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::legacy_gen_removed_only_on_request"
+change = "deleted"
+code_gone = ["LegacyGen", "legacy_gen_choice"]
+reason = "The option that deleted the separate generator program of old releases is gone, because no supported release installs it"
+
+[[replaced]]
+test = "warpspec/warpspec::upgrade::tests::versions_order_as_semver"
+change = { weakened = "9236e738e5e614e43ccd28adf71034df1196ac45bccb09cffe37b57fdbc4eb4b" }
+protected_by = [
+    "warpspec/warpspec::upgrade::version::tests::versions_order_as_semver",
+    "warpspec/warpspec::upgrade::tests::only_a_newer_release_is_available",
+]
+reason = "The order of versions and the refused spellings are checked as before; a second test holds available, up to date and ahead"
