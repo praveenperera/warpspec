@@ -18,7 +18,7 @@ pub fn rejected(call: &JavaCall, fails: Fails, v: &Value, b: Budget<'_>) -> Faul
     let printed = match fails {
         Fails::Argument { .. } | Fails::Applied { .. } => match v.argument_text(b) {
             Ok(text) => crate::formats::ppr(&text),
-            Err(fault) => return fault,
+            Err(fault) => return wrapped(call, fault),
         },
         Fails::Null(_) | Fails::Cast { .. } => String::new(),
     };
@@ -39,15 +39,34 @@ pub fn failed(call: &JavaCall, fails: Fails, class: &str, printed: &str) -> Faul
     }
 }
 
+/// `fault` as it leaves the method `call`, which gives its signature to every Java exception
+/// but the ones TLC's own modules raise
+pub fn wrapped(call: &JavaCall, fault: Fault) -> Fault {
+    match fault {
+        Fault::Eval(m) | Fault::Method(m) => Fault::eval(call.exception(&m)),
+        Fault::Sourced(m) => Fault::eval(call.exception(&m)).sourced(),
+        other => other,
+    }
+}
+
 /// Checks the value `v` as `check` of `call` does
 pub fn checked(call: &JavaCall, check: Check, v: &Value, b: Budget<'_>) -> R<()> {
+    if meets(check.wants, v, b).map_err(|fault| wrapped(call, fault))? {
+        Ok(())
+    } else {
+        Err(rejected(call, check.fails, v, b))
+    }
+}
+
+/// Whether the value `v` is what a method wants
+fn meets(wants: Wants, v: &Value, b: Budget<'_>) -> R<bool> {
     let listed = |v: &Value| match v {
         Value::Lazy(l) if tlc_enumerable(v) && is_unlisted(l) => Err(Fault::unsupported(format!(
             "a Java method listing the non-enumerable set {v}"
         ))),
         v => Ok(tlc_enumerable(v)),
     };
-    let meets = match check.wants {
+    Ok(match wants {
         Wants::Sequence => v.tuple_items(b)?.is_some(),
         Wants::Tuple => matches!(v, Value::Seq(..)),
         Wants::Set | Wants::Enumerable => listed(v)?,
@@ -68,12 +87,7 @@ pub fn checked(call: &JavaCall, check: Check, v: &Value, b: Budget<'_>) -> R<()>
                 "a value where a Java method takes an operator",
             ));
         }
-    };
-    if meets {
-        Ok(())
-    } else {
-        Err(rejected(call, check.fails, v, b))
-    }
+    })
 }
 
 /// Checks the operands of `id`, a method that takes only values, in the method's order

@@ -24,7 +24,7 @@ fn unsupported_method_retains_the_call_site_and_stage() {
 VARIABLE x
 Init == x = 0
 Next == /\ x = 0
-        /\ Contains(<<x>>, x)
+        /\ ReplaceFirstSubSeq(<<x>>, <<x>>, <<x>>) = <<x>>
         /\ x' = 1"#,
             "INIT Init\nNEXT Next\n",
         );
