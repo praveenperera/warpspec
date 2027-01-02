@@ -209,10 +209,11 @@ pub(crate) struct ResolvedChecks<'p> {
 
 impl<'p> ResolvedChecks<'p> {
     /// Whether a fixed fingerprint table (`--slots`) bounds the search. It does not when an
-    /// initial-state or `[][A]_v` PROPERTY is checked: a full table would stop the run before
-    /// the step that fails
+    /// initial-state or `[][A]_v` PROPERTY is checked, as a full table would stop the run before
+    /// the step that fails, nor when a temporal one is, whose state graph keeps every state
+    /// whatever the table holds
     pub(crate) fn bounded_by_slots(&self) -> bool {
-        self.init_props.is_empty() && self.action_props.is_empty()
+        self.init_props.is_empty() && self.action_props.is_empty() && self.temporal.is_empty()
     }
 
     /// What startup decided, in the order the cfg schedules the checks

@@ -161,7 +161,7 @@ A storage option says how a compiled search keeps its states. Where the compiler
 | Option | What the interpreter may keep |
 |---|---|
 | `--compact BUCKETS` | As many states as the buckets hold, 512 for 64 buckets |
-| `--slots N` | N states, or with `--compact` N new states per level, or with `--compact` and `--spill` N new states per expanded state |
+| `--slots N` | N states where the cfg checks no PROPERTY, or with `--compact` N new states per level, or with `--compact` and `--spill` N new states per expanded state |
 | `--frontier N` | N new states per level |
 | `--spill DIR`, `--auto-ram BYTES`, `--compact` with `--spill` | The bytes of `--spill-ram` or `--auto-ram`, by default half the available memory and never less than 64 MiB |
 
@@ -352,7 +352,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states (at least 2), as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
 | `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects on a timer and on Ctrl-C or SIGTERM (exit 3). Use `--checkpoint-interval N` for a minimum of N seconds between saves (default 300, zero saves every level). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
-| `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level, or per expanded state when `--spill` is given too. Without `--compact`, a check of an initial-state or `[][A]_v` property ignores `--slots` |
+| `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level, or per expanded state when `--spill` is given too. Without `--compact`, a check of any PROPERTY ignores `--slots` |
 | `--fp128` | Keep both fingerprint words, including when the index spills. Incompatible with `--compact`, `--no-dense-bitmap`, `--simulate` and `--generate` |
 | `--no-dense-bitmap` | Use a narrow fingerprint table even when a bitmap can represent every packed state. Incompatible with `--compact` |
 | `--spill DIR` | Move the visited index into sorted runs under DIR once the resident index reaches its share of the budget or a compact set fills, and the oldest states the search keeps into files there. `--spill-ram BYTES` sets the budget, which defaults to half the available memory |

@@ -41,7 +41,7 @@ pub(super) fn tlc_flag(flag: &'static str) -> &'static str {
 /// Proof that the interpreter may search for a check, and within what
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MayInterpret {
-    room: Room,
+    pub(super) room: Room,
 }
 
 impl MayInterpret {
@@ -198,7 +198,7 @@ pub(super) struct Plan {
     /// The option that bars the interpreter whatever the spec
     pub(super) barred: Option<NeedsCompiled>,
     pub(super) live_spill_ram: LiveSpillRam,
-    /// How much the options let a search keep
+    /// How much the options let a search keep that a fixed table bounds
     pub(super) room: Room,
     /// Whether an option makes a compiled search keep its states another way
     pub(super) stored: bool,
@@ -220,6 +220,8 @@ pub(super) struct Plan {
 /// A [`Plan`] joined with the spec that loaded, which settles who may search for the check
 pub(super) struct DispatchPlan<'a> {
     pub(super) options: &'a Plan,
+    /// How much the options let this spec's search keep
+    pub(super) room: Room,
     interpreter: Result<MayInterpret, NeedsCompiled>,
     graph_budget: Option<GraphBudget>,
 }
@@ -265,11 +267,21 @@ impl Plan {
         self.probes.then_some(self.room)
     }
 
-    /// Whether the interpreter has what the options ask for whatever the spec
-    fn interpreter(&self) -> Result<MayInterpret, NeedsCompiled> {
+    /// The room a spec's search has. A fixed table leaves it all where `bounded_by_slots` says
+    /// it bounds none of the spec's checks
+    pub(super) fn room(&self, bounded_by_slots: bool) -> Room {
+        if bounded_by_slots {
+            self.room
+        } else {
+            self.room.past_table()
+        }
+    }
+
+    /// Whether the interpreter has what the options ask for whatever the spec, within `room`
+    fn interpreter(&self, room: Room) -> Result<MayInterpret, NeedsCompiled> {
         match self.barred {
             Some(barred) => Err(barred),
-            None => Ok(MayInterpret { room: self.room }),
+            None => Ok(MayInterpret { room }),
         }
     }
 
@@ -326,18 +338,20 @@ impl Plan {
             return Err(invalid.to_string());
         }
         let graph_budget = self.graph_budget(ready.has_liveness());
+        let room = self.room(ready.bounded_by_slots());
         let interpreter = match self.storage.table {
             // without variables there is no search, so there is nothing to save
             _ if ready.is_stateless() && self.barred == Some(NeedsCompiled::Checkpoint) => {
-                Ok(MayInterpret { room: self.room })
+                Ok(MayInterpret { room })
             }
             Keys::Compact(_) if ready.has_liveness() => {
                 Err(self.barred.unwrap_or(NeedsCompiled::CompactLiveness))
             }
-            Keys::Compact(_) | Keys::Automatic | Keys::Exact | Keys::Wide => self.interpreter(),
+            Keys::Compact(_) | Keys::Automatic | Keys::Exact | Keys::Wide => self.interpreter(room),
         };
         Ok(DispatchPlan {
             options: self,
+            room,
             interpreter,
             graph_budget,
         })

@@ -1,15 +1,15 @@
 //! An option that says how a compiled search keeps its states takes no answer away. Where the
 //! compiler declines a spec, the interpreter answers under `--compact`, `--spill`, `--auto-ram`,
 //! `--slots` and `--frontier` as it does without them, within the limit the option states, and a
-//! limit too small for the spec stops the check with no part of an answer. Every spec here
-//! prints, which the compiler declines
+//! limit too small for the spec stops the check with no part of an answer. The specs written
+//! here print, which the compiler declines
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Answer, assert_answer};
-use crate::harness::{AUTO_COLD, json, run};
+use crate::harness::{AUTO_COLD, active_backends, json, run};
 use crate::support::{Ends, arg, ends_as, write_spec};
 
 /// The backends that may leave a check to the interpreter
@@ -388,5 +388,42 @@ fn the_named_interpreter_still_refuses_a_compiled_search_s_storage() {
         }
         ends_as(&format!("{extra:?}"), code, &v, Ends::Stops);
         assert_eq!(v["prints"], json!([]), "{extra:?}: {v}");
+    }
+}
+
+/// A temporal check keeps every state in its graph, so a fixed table bounds none of them: TLC
+/// passes the spec with 1763 generated, 860 distinct and depth 9. The compiled search traps on
+/// it once it is past the table's 3 states, and the interpreter's search of the states a
+/// SYMMETRY merges keeps 956
+#[test]
+fn a_fixed_table_bounds_no_temporal_check() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let (spec, cfg) = ["tla", "cfg"]
+        .map(|ext| format!("{root}/specs/regress/SnapshotFold.{ext}"))
+        .into();
+    for backend in ["auto", AUTO_COLD, "interp"] {
+        for slots in ["3", "860"] {
+            let args = ["check", &spec, &cfg, "--cpu", "--cpu-backend", backend];
+            let out = run(&[&args[..], &["--slots", slots, "--json"]].concat());
+            let (at, v) = (format!("{backend} --slots {slots}"), json(&out));
+            assert_answer(&at, out.status.code(), &v, &Answer::passed((860, 1763, 9)));
+            assert!(v["storage"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// The compiled liveness pass is not bounded either. TLC passes with 5 generated, 4 distinct
+/// and depth 4
+#[test]
+fn a_fixed_table_bounds_no_compiled_temporal_check() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let (spec, cfg) = ["tla", "cfg"]
+        .map(|ext| format!("{root}/specs/regress/LiveCounter.{ext}"))
+        .into();
+    for backend in active_backends(&["jit", "rustc", "auto", AUTO_COLD, "interp"]) {
+        let args = ["check", &spec, &cfg, "--cpu", "--cpu-backend", backend];
+        let out = run(&[&args[..], &["--slots", "2", "--json"]].concat());
+        let (at, v) = (format!("{backend} --slots 2"), json(&out));
+        assert_answer(&at, out.status.code(), &v, &Answer::passed((4, 5, 4)));
     }
 }

@@ -371,14 +371,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if E::LIVE
             && let Some(bound) = self.no_place(&node)
         {
-            // the table the search by orbits filled no further is the compiled checker's,
-            // whose liveness pass keeps the states of every orbit apart from it
-            if self.checks == Checks::Temporal && bound == CapacityKind::TableFull {
-                return Err(Fault::unsupported(
-                    "--slots with temporal PROPERTIES under a SYMMETRY, whose search over every \
-                     state keeps more states than the table holds",
-                ));
-            }
             match self.prog.on_full {
                 OnFull::Stop => return Err(self.stop_full(bound)),
                 OnFull::EndOfLevel => self.past = self.past.or(Some(bound)),

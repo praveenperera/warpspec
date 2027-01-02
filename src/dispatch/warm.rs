@@ -107,6 +107,7 @@ pub(super) fn try_run(
     let storage = if walk_plan.is_some() {
         Storage::default()
     } else {
+        output.room = plan.room(warm.bounded_by_slots);
         plan.search_storage(warm.bounded_by_slots)
     };
     let fallthrough = |mut output: report::Output| {

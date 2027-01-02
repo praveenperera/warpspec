@@ -129,7 +129,6 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         }
     }
     r.options.dfid = plan.depth;
-    output.room = plan.room;
     r.options.continue_search = matches!(r.mode, Mode::Continue);
     if r.options.continue_search
         && let Backend::Gpu { cuda } = r.backend
@@ -208,6 +207,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     Ok(plan) => plan,
                     Err(why) => return Ok(report::Completion::declined(why)),
                 };
+                output.room = plan.room;
                 let probe = plan.probe_answers();
                 if let Err(alone) = probe {
                     r.race_policy.admits(alone)?;

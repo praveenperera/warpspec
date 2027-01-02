@@ -155,6 +155,15 @@ impl Room {
         }
     }
 
+    /// This room for a spec whose checks no fixed table bounds
+    pub(super) fn past_table(mut self) -> Self {
+        self.limits.slots = match self.limits.slots {
+            Some(interp::Slots::Search(_)) | None => None,
+            Some(slots @ (interp::Slots::Level(_) | interp::Slots::Expansion(_))) => Some(slots),
+        };
+        self
+    }
+
     pub(crate) fn limits(self) -> interp::Room {
         self.limits
     }
