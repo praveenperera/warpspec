@@ -9,8 +9,7 @@ use warpspec_sema::hir::{self, ExprId};
 use warpspec_sema::startup::{
     ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
     CapturedScope, CheckerOptions, CompileRequest, CompilerView, ConstraintUse, DeferredBinding,
-    Permutation, StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest,
-    UnderSymmetry,
+    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
 };
 use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};

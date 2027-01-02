@@ -10,6 +10,7 @@ use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, static_bool, too_large, unsupported};
 use super::{SetVal, member_frames};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::{
     Application, FuncKind, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
     private_union,

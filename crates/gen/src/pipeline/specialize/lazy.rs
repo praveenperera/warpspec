@@ -19,6 +19,7 @@ use super::env::{Bound, Callable, Env, Frame, FrameId, Named, NamedKey, lookup};
 use super::folds::free_slots;
 use super::value::Demand;
 use super::{FunctionTarget, Halt, Mode, R, Spec, St, unsupported};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::EffectSummary;
 use crate::pipeline::core_ir::{CoreVal, EffectPhase};
 use crate::pipeline::types::DeclineReason;

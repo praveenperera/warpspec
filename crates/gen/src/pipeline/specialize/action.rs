@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::{
     Application, Assignment, Given, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
     kept, scan_target,

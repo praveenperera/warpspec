@@ -14,7 +14,7 @@ use super::super::core_ir::{
     Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
     StateValue, StepAtom, action_raises, run_register,
 };
-use super::super::types::{CoreVal, DeclineReason};
+use super::super::types::{CoreVal, DeclineReason, DeclineRule};
 use super::outcome::{Fails, refused, unsupported};
 use super::sites::Raising;
 use super::{LeftByInit, Mode, R, RegisterValue, Spec, St, env, static_bool};
