@@ -13,7 +13,7 @@ A new session continues from the handover below, which it has read. Everything i
 | 0.4.0 | release binary, checksum matches |
 | Free disk | 60 GB |
 
-**State at 14:58 UTC:** both parts are written and pushed, up to `48c153e`. The IOUtils check gives no WRONG and no loss, from `FROM=0` and from `FROM=400` (400 specs each):
+**State at 15:15 UTC:** both parts are written and pushed, up to `cb2a152`. `warpspec-interp`, `warpspec-sema` and `warpspec-tlc-value` pass there, but for the 8 tests that need the example corpus. The IOUtils check gives no WRONG and no loss, from `FROM=0` and from `FROM=400` (400 specs each):
 
 | Engine | Seeds | same as TLC, where 0.4.0 was: same / WRONG / stop | WRONG | stop, where 0.4.0 was: same / WRONG / stop |
 | --- | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ A new session continues from the handover below, which it has read. Everything i
 | `jit` | 400 to 799 | 113 / 79 / 1 | 0 | 0 / 42 / 165 |
 | `interp` | 400 to 799 | 173 / 0 / 63 | 0 | 0 / 0 / 164 |
 
-Now running: the full test suites on `48c153e`.
+Now running on `cb2a152`: the `soundness_audit` modules, the root suites and the tests of `warpspec-gen`.
 
 Message 6 of the owner has arrived (its text is at the end of "Messages received after the brief"). Order of work: the invariant that is no Boolean, then the four IOUtils record cases of message 6.
 
