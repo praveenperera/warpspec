@@ -122,7 +122,8 @@ pub(super) struct Scan<'a, 'r> {
     recursion: &'r RecursionPlans,
     kept: &'r KeptFunctions,
     input: &'a CompilerInput<'a>,
-    assignment: Assignment,
+    /// What an equation assigns, none where the scan reads a check
+    assignment: Option<Assignment>,
     sites: Vec<(VarId, Given, &'a Expr, Scope<'a>)>,
     writes: Vec<FormalWrite<'a>>,
     /// What each call gives a parameter
@@ -161,7 +162,7 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
         input,
         recursion,
         kept,
-        assignment: Assignment::Init,
+        assignment: Some(Assignment::Init),
         sites: Vec::new(),
         writes: Vec::new(),
         passed: Vec::new(),
@@ -181,18 +182,21 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
         }
         counts
     };
-    scan.assignment = Assignment::Next { slots: 0 };
+    scan.assignment = Some(Assignment::Next { slots: 0 });
     scan.seen.fill(false);
     for a in &search.actions {
-        let scope = a.frames.iter().fold(Scope::global(), |s, f| match f {
-            Capture::Values(vals) => s.push(Layer::Constants(ConstProps::of(vals))),
-            Capture::Definitions(g) => scan.group(g, &s),
-        });
+        let scope = scan.captured(&a.frames);
         scan.visit(a.root.expr, &scope);
     }
     scan.resolve_writes();
     if scan.indirect {
         (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
+    }
+    // a check can be the only reader of a definition, or give its parameters other values
+    scan.assignment = None;
+    for (roots, frames) in search.checks(input) {
+        let scope = scan.captured(frames);
+        roots.into_iter().for_each(|e| scan.visit(e, &scope));
     }
     let forms = scan.settle();
     let holds: Vec<bool> = (scan.changed.iter().zip(&scan.escaped))
@@ -212,6 +216,14 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
 }
 
 impl<'a> Scan<'a, '_> {
+    /// The scope inside `frames`, whose definitions the scan visits
+    fn captured(&mut self, frames: &[Capture<'a>]) -> Scope<'a> {
+        frames.iter().fold(Scope::global(), |scope, f| match f {
+            Capture::Values(vals) => scope.push(Layer::Constants(ConstProps::of(vals))),
+            Capture::Definitions(g) => self.group(g, &scope),
+        })
+    }
+
     /// The variables and parameters the scan sees everything given to
     fn unasked(&self) -> Holders {
         Holders {
@@ -323,7 +335,10 @@ impl<'a> Scan<'a, '_> {
     }
 
     pub(super) fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
-        let v = match scan_target(self.input, lhs, self.assignment, scope) {
+        let Some(assignment) = self.assignment else {
+            return;
+        };
+        let v = match scan_target(self.input, lhs, assignment, scope) {
             AliasTarget::Variable(v) => v,
             AliasTarget::Argument
                 if let ExprKind::Prime(arg) = &lhs.kind
@@ -345,7 +360,7 @@ impl<'a> Scan<'a, '_> {
             AliasTarget::Apart(..) | AliasTarget::NotAVariable => return,
         };
         let same = matches!((given, &x.kind), (Given::Value, ExprKind::Var(w)) if *w == v);
-        if matches!(self.assignment, Assignment::Next { .. }) && !same {
+        if matches!(assignment, Assignment::Next { .. }) && !same {
             self.changed[v.index()] = true;
         }
         self.sites.push((v, given, x, scope.clone()));
@@ -431,9 +446,11 @@ impl<'a> Scan<'a, '_> {
                     self.assigned(l, Given::Part, r, scope);
                 }
             }
-            ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) => {
+            ExprKind::Call(_, args) | ExprKind::CallLocal(_, args)
+                if let Some(assignment) = self.assignment =>
+            {
                 for a in args {
-                    match scan_target(self.input, a, self.assignment, scope) {
+                    match scan_target(self.input, a, assignment, scope) {
                         AliasTarget::Variable(v) => self.escaped[v.index()] = true,
                         AliasTarget::Argument | AliasTarget::Unresolved(_) => self.indirect = true,
                         AliasTarget::Apart(..) | AliasTarget::NotAVariable => {}

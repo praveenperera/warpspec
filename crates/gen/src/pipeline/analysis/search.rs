@@ -38,6 +38,29 @@ pub(in crate::pipeline) struct SearchPlan<'a> {
     pub step_atoms: Vec<Scoped<'a, TemporalAtom<'a>>>,
 }
 
+impl<'a> SearchPlan<'a> {
+    /// What the search evaluates on the states and steps it has built, which assigns nothing,
+    /// with the frames each is read in
+    pub fn checks<'s>(
+        &'s self,
+        input: &'a CompilerInput<'_>,
+    ) -> impl Iterator<Item = (Vec<&'a Expr>, &'s [Capture<'a>])> {
+        let predicates = (self.invariants.iter())
+            .chain(&self.init_properties)
+            .chain(&self.action_properties)
+            .map(|c| (vec![c.root.expr], c.frames.as_slice()));
+        let atoms = (self.state_atoms.iter())
+            .chain(&self.step_atoms)
+            .map(|a| (tested(&a.root.test), a.frames.as_slice()));
+        let unframed = (input.checks.constraints.iter())
+            .chain(&input.checks.action_constraints)
+            .map(|c| c.expr)
+            .chain(&input.plan.view)
+            .map(|e| (vec![e], [].as_slice()));
+        predicates.chain(atoms).chain(unframed)
+    }
+}
+
 /// The expressions a liveness atom evaluates
 pub(super) fn tested<'a>(test: &TemporalTest<&'a Expr>) -> Vec<&'a Expr> {
     match *test {
