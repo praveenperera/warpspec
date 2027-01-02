@@ -84,7 +84,7 @@ impl<'a> Spec<'a> {
     ) -> R<Shown> {
         if let CoreVal::Static(c) = &v
             && let Some((lo, hi)) = ends(c)
-            && let Some((x, _)) = self.unwrap_set_tracked(st, e, env)
+            && let Some((x, _)) = self.named_set(st, e, env)
             && self.holds_interval(x)
         {
             return Ok(Shown::text(&format!("{lo}..{hi}")));
@@ -112,6 +112,31 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// The expression whose value `e` names, and its frames, through names and calls that only
+    /// give it
+    fn named_set(
+        &mut self,
+        st: &St<'a>,
+        e: &'a Expr,
+        env: &Env<'a>,
+    ) -> Option<(&'a Expr, Env<'a>)> {
+        let mut named = self.unwrap_set_tracked(st, e, env)?;
+        for _ in 0..DEPTH {
+            let (e, env) = &named;
+            let ExprKind::Call(op, args) = &e.kind else {
+                return Some(named);
+            };
+            let def = &self.input.program.ops[*op];
+            let plain = !def.recursive && !def.rec_fn && def.rec_dom_owner.is_none();
+            if args.is_empty() || !plain || self.effects_of(e, env).any() {
+                return Some(named);
+            }
+            let (body, inner) = self.call_frame(&Callable::Global(*op), args, env).ok()?;
+            named = self.unwrap_set_tracked(st, body, &inner)?;
+        }
+        None
+    }
+
     /// Whether TLC fails to write the set `e`, as it lists or sizes an infinite set, or no set, to
     /// write it. Nothing else `e` evaluates may fail or have an effect
     fn never_lists(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>, depth: u32) -> bool {
@@ -119,7 +144,7 @@ impl<'a> Spec<'a> {
         let Some(depth) = depth.checked_sub(1) else {
             return false;
         };
-        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+        let Some((e, env)) = self.named_set(st, e, env) else {
             return false;
         };
         let mut fails =
@@ -155,7 +180,7 @@ impl<'a> Spec<'a> {
     /// Whether `e` is an infinite set TLC writes by its name
     fn unlisted(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
         use BuiltinId as B;
-        self.unwrap_set_tracked(st, e, env).is_some_and(|(e, _)| {
+        self.named_set(st, e, env).is_some_and(|(e, _)| {
             matches!(
                 e.kind,
                 ExprKind::Builtin(B::Nat | B::IntSet | B::Strings | B::Seq, _)
@@ -180,7 +205,7 @@ impl<'a> Spec<'a> {
     /// may not hold `e` listed
     fn lists_members(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
         let joined = self.joins(e, env, st);
-        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+        let Some((e, env)) = self.named_set(st, e, env) else {
             return false;
         };
         let scope = self.form_scope(st);
@@ -200,7 +225,7 @@ impl<'a> Spec<'a> {
     /// Whether the set `e` is a union TLC lists whatever its size: the union of an empty set and
     /// another is the other
     fn joins(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
-        self.unwrap_set_tracked(st, e, env)
+        self.named_set(st, e, env)
             .is_some_and(|(e, env)| match &e.kind {
                 ExprKind::Builtin(BuiltinId::Union, xs) => match xs.as_slice() {
                     [a, _] => self.has_member(a, &env, st, DEPTH),
@@ -216,7 +241,7 @@ impl<'a> Spec<'a> {
         let Some(depth) = depth.checked_sub(1) else {
             return false;
         };
-        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+        let Some((e, env)) = self.named_set(st, e, env) else {
             return false;
         };
         match &e.kind {
@@ -472,7 +497,7 @@ impl<'a> Spec<'a> {
         depth: u32,
     ) -> Option<(Described<'a>, Env<'a>)> {
         let depth = depth.checked_sub(1)?;
-        let (e, env) = self.unwrap_set_tracked(st, e, env)?;
+        let (e, env) = self.named_set(st, e, env)?;
         if self.holds_interval(e) || self.lists_members(e, &env, st) {
             return Some((Described::Set(e), env));
         }
@@ -558,7 +583,13 @@ fn ends(v: &CanonValue) -> Option<(i32, i32)> {
 
 /// Whether `e` is a set of literals and variables, which no evaluation fails on
 fn listed(e: &Expr) -> bool {
-    let plain = |x: &Expr| matches!(x.kind, ExprKind::Lit(_) | ExprKind::Var(_));
+    let plain = |x: &Expr| match &x.kind {
+        ExprKind::Lit(_) | ExprKind::Var(_) => true,
+        ExprKind::Builtin(BuiltinId::Neg, xs) => {
+            matches!(xs.as_slice(), [x] if matches!(x.kind, ExprKind::Lit(Literal::Int(_))))
+        }
+        _ => false,
+    };
     matches!(&e.kind, ExprKind::SetEnum(xs) if xs.iter().all(plain))
 }
 
