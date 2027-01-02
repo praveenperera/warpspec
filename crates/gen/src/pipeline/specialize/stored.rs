@@ -617,11 +617,23 @@ impl Spec<'_> {
         if let CoreVal::Static(set) = set {
             return all_in(&self.shapes, x, set);
         }
-        // an integer outside the range of every member the set may have
         let set = self.shape(set);
+        self.apart(x, set).then_some(false)
+    }
+
+    /// Whether `x` is an integer outside the range of every member the set `set` may have
+    fn apart(&mut self, x: ProvenShape, set: ProvenShape) -> bool {
         let elem = self.shapes.elem(set);
-        let (x, elem) = (self.shapes.span(x)?, self.shapes.span(elem)?);
-        x.meet(elem).is_none().then_some(false)
+        let (x, elem) = (self.shapes.span(x), self.shapes.span(elem));
+        x.zip(elem).is_some_and(|(x, elem)| x.meet(elem).is_none())
+    }
+
+    /// Whether no value `f` may take has a key `k` may be, which needs no run to build the
+    /// domain it would test
+    pub(super) fn never_applies(&mut self, f: &CoreVal, k: &CoreVal) -> bool {
+        let (f, k) = (self.shape(f), self.shape(k));
+        let keys = self.shapes.builtin(BuiltinId::Domain, &[f]);
+        self.apart(k, keys)
     }
 
     /// Whether every member the set `a` may have is in the known set `b`

@@ -199,6 +199,9 @@ impl<'a> Spec<'a> {
         // a field every form of the record has needs no test
         let shape = self.shape(&f);
         if !matches!(&k, CoreVal::Static(name) if self.shapes.every_row_has(shape, name)) {
+            if self.never_applies(&f, &k) {
+                self.check_inside(self.bool(false), id)?;
+            }
             let dom = self.domain(f.clone(), id)?;
             let member = sorts::elem(&sorts::of(&dom));
             if self.has_arena()

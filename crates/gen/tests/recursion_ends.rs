@@ -192,3 +192,31 @@ G(n) == IF n = 12 THEN 0 ELSE G(n + 1)",
         .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::RecursionDepth));
     });
 }
+
+/// A branch that applies a sequence to a key it never has holds TLC's error alone. The domain
+/// of the sequence, one test for each length it may have, is not built to find that out
+#[test]
+fn a_key_out_of_reach_builds_no_domain() {
+    on_checker_stack(|| {
+        let spec = |name: &str, step: usize| {
+            // `c` walks the multiples of 100 alone when it steps by 100
+            let terms: Vec<String> = (1..400)
+                .filter(|k| k % 100 != 0)
+                .map(|k| format!("(IF c = {k} THEN s[0] ELSE {k})"))
+                .collect();
+            Case::new(
+                name,
+                &format!(
+                    "EXTENDS Integers, Sequences\nVARIABLES c, s, r\n\
+                     Init == c = 0 /\\ s = <<>> /\\ r = 0\n\
+                     Next == c' = (c + {step}) % 400 /\\ s' = [i \\in 1..(c % 50) |-> i + c]\n\
+                     \x20 /\\ r' = {}",
+                    terms.join(" + ")
+                ),
+                CFG,
+            )
+        };
+        spec("NeverReached", 100).compiles(End::Pass, (5, 6, 5));
+        spec("Reached", 3).compiles(End::NextError, (2, 2, 2));
+    });
+}
