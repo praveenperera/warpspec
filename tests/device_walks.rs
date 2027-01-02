@@ -98,6 +98,18 @@ Inv == x # 4
 ";
 const INV: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
+/// The invariant raises on the initial state 0, which the constraint of `RAISE_PRUNED` prunes
+const RAISE_INIT: &str = r"---- MODULE RaiseInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {1, 0}
+Next == x' = x
+Inv == 1 \div x = 1
+Positive == x > 0
+====
+";
+const RAISE_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Positive\nINVARIANT Inv\n";
+
 /// The constraint prunes every other initial state, so a behavior's draw and the place of its
 /// first state in Init's order differ
 const GATE: &str = r"---- MODULE Gate ----
@@ -844,6 +856,26 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
     }
 }
 
+/// The kernels report that an invariant raised on an initial state and not what it raised, so the
+/// CPU settles it, kept or pruned. It fails there whatever the walks would draw
+#[test]
+fn an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu() {
+    for cfg in [INV, RAISE_PRUNED] {
+        for kind in [WalkKind::Simulate, WalkKind::Generate] {
+            let stop = damaged(RAISE_INIT, cfg, ask(kind, 5, 5, 7), |_| {});
+            let DeviceStop::Unsettled(left) = stop else {
+                panic!("{cfg}{kind:?}: {stop:?}")
+            };
+            assert_eq!(left.sighting, Sighting::Certain, "{cfg}{kind:?}");
+            assert_eq!(
+                left.why.reason,
+                DeviceStop::Evidence(Evidence::UnraisedInvariant(0)).to_string(),
+                "{cfg}{kind:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn walks_with_no_state_to_start_from_are_declined_before_any_kernel() {
     let src = GRID.replace(r"x \in 0..2", r"x \in 6..7");
@@ -1120,35 +1152,36 @@ fn the_gpu_walks_past_one_chunk() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_cpu_settles_a_fault_among_choices_the_gpu_walks_met() {
-    with_case(CHOICE, NEXT, ask(WalkKind::Simulate, 5, 5, 7), |case| {
-        let stop = on_gpu(case).expect_err("an unjudged step settled");
-        assert!(
-            matches!(&stop, DeviceStop::Unsettled(left)
-                if left.why.reason == WalkDecline::ChoiceFault.to_string()),
-            "{stop:?}"
-        );
-        None
-    });
-    let cache = tempfile::tempdir().unwrap();
-    let cpu = check(
-        CHOICE,
-        NEXT,
-        &[&WALK[..], &["--cpu"]].concat(),
-        &[],
-        cache.path(),
-    );
-    for choice in [&["--gpu"][..], &[]] {
-        let got = check(
-            CHOICE,
-            NEXT,
-            &[&WALK[..], choice].concat(),
-            &[],
-            cache.path(),
-        );
-        assert_eq!(answer(&got), answer(&cpu), "{choice:?}");
-        let r = json(&got);
-        assert_eq!(r["backend"], "cpu", "{r}");
-        assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_settled", "{r}");
+    for (src, cfg, why) in [
+        (CHOICE, NEXT, WalkDecline::ChoiceFault.to_string()),
+        (RAISE_INIT, INV, Evidence::UnraisedInvariant(0).to_string()),
+        (
+            RAISE_INIT,
+            RAISE_PRUNED,
+            Evidence::UnraisedInvariant(0).to_string(),
+        ),
+    ] {
+        with_case(src, cfg, ask(WalkKind::Simulate, 5, 5, 7), |case| {
+            let stop = on_gpu(case).expect_err("an unjudged state settled");
+            assert!(
+                matches!(&stop, DeviceStop::Unsettled(left) if left.why.reason == why),
+                "{cfg}: {stop:?}"
+            );
+            None
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let run = |choice: &[&str]| {
+            let args = [&WALK[..], choice].concat();
+            check(src, cfg, &args, &[], cache.path())
+        };
+        let cpu = run(&["--cpu"]);
+        for choice in [&["--gpu"][..], &[]] {
+            let got = run(choice);
+            assert_eq!(answer(&got), answer(&cpu), "{cfg}{choice:?}");
+            let r = json(&got);
+            assert_eq!(r["backend"], "cpu", "{r}");
+            assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_settled", "{r}");
+        }
     }
 }
 

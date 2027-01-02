@@ -225,7 +225,9 @@ where
         (code != 0).then_some((ordinal as u64, state, code, fate))
     });
     if let Some((ordinal, state, code, fate)) = failed {
-        let failure = match invariant(&request.run, code, fate)? {
+        let checked = invariant(&request.run, code, fate)
+            .map_err(|stop| stop.after_failure(Sighting::Certain))?;
+        let failure = match checked {
             Failure::Check {
                 check: (which, _, predicate),
                 ..
