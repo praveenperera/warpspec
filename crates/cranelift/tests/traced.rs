@@ -174,12 +174,20 @@ fn a_value_past_its_encoding_stops_before_pruning() {
     );
 }
 
-/// A build that stops on a value too large for its variable names that variable
+/// A build that stops on a value too large for its variable names it and the limit it is past
 #[test]
 fn a_value_past_its_encoding_leaves_its_number() {
+    use warpspec_lir::ir::MisfitKind;
+
     let m = source::module("numbered_misfit");
     let traced = TracedModel::compile(&m).expect("compile");
-    for (slot, variable) in [(0, "x"), (1, "y")] {
+    let values = [
+        (0, "x", MisfitKind::Int),
+        (1, "y", MisfitKind::Int),
+        (2, "z", MisfitKind::Int),
+        (3, "z", MisfitKind::SeqLen),
+    ];
+    for (slot, at, kind) in values {
         let mut state = m.meta.init.clone();
         let found = loop {
             if let Some(found) = traced.first_failure(&state, None) {
@@ -205,7 +213,8 @@ fn a_value_past_its_encoding_leaves_its_number() {
         assert_eq!(stopped, slot);
         assert_eq!(fault, warpspec_abi::FaultKind::EncodingLimit);
         let misfit = m.meta.misfit(warpspec_abi::classify_site(site));
-        assert_eq!(misfit.map(|v| v.at.as_str()), Some(variable), "{site}");
+        let named = misfit.map(|v| (v.at.as_str(), v.kind));
+        assert_eq!(named, Some((at, kind)), "{site}");
     }
 }
 

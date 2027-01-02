@@ -1008,16 +1008,23 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
     assert_eq!(code3, FaultKind::UnknownError.to_code());
 }
 
-/// A build that stops on a value too large for its variable leaves that variable's number in
-/// the trace kernels as in the interpreter
+/// A build that stops on a value too large for its variable leaves the number of that value and
+/// of the limit it is past in the trace kernels as in the interpreter
 #[test]
 fn trace_kernels_number_the_value_that_does_not_fit() {
     use warpspec_abi::{FaultKind, NO_SLOT, classify_site};
+    use warpspec_lir::ir::MisfitKind;
 
     let m = model("numbered_misfit");
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
-    for (slot, variable) in [(0, "x"), (1, "y")] {
+    let values = [
+        (0, "x", MisfitKind::Int),
+        (1, "y", MisfitKind::Int),
+        (2, "z", MisfitKind::Int),
+        (3, "z", MisfitKind::SeqLen),
+    ];
+    for (slot, at, kind) in values {
         let mut s = m.meta.init.clone();
         let want = loop {
             let found = interp_traced(&m, &it, &s).expect("interp");
@@ -1028,19 +1035,15 @@ fn trace_kernels_number_the_value_that_does_not_fit() {
             s = next.expect("the slot has a successor").1.clone();
         };
         let got = ptx_traced(&p, m.meta.words, 1, &s).expect("ptx");
-        assert_eq!(got, want, "{variable}");
+        assert_eq!(got, want, "{at}");
         assert_eq!(got.over, slot);
         assert_eq!(
             fault_code(&p, &it, &s, slot),
             FaultKind::EncodingLimit.to_code()
         );
         let misfit = m.meta.misfit(classify_site(got.site));
-        assert_eq!(
-            misfit.map(|v| v.at.as_str()),
-            Some(variable),
-            "{}",
-            got.site
-        );
+        let named = misfit.map(|v| (v.at.as_str(), v.kind));
+        assert_eq!(named, Some((at, kind)), "{}", got.site);
     }
 }
 

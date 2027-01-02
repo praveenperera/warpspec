@@ -309,13 +309,21 @@ fn fault_before_wide_guard() {
     );
 }
 
-/// Every emitter's walk leaves the number of the variable whose value did not fit
+/// Every emitter's walk leaves the number of the value that did not fit and the limit it was past
 #[test]
 fn numbered_misfits() {
+    use warpspec_lir::ir::MisfitKind;
+
     let m = fixture("NumberedMisfit");
     let it = Interp::new(&m).unwrap();
     let mut stops = Vec::new();
-    for (slot, variable) in [("0", "x"), ("1", "y")] {
+    let values = [
+        ("0", "x", MisfitKind::Int),
+        ("1", "y", MisfitKind::Int),
+        ("2", "z", MisfitKind::Int),
+        ("3", "z", MisfitKind::SeqLen),
+    ];
+    for (slot, at, kind) in values {
         let mut s = m.meta.init.clone();
         let (lines, n) = loop {
             let (lines, n) = walk(&it, &s, TraceWalk::Full, 10);
@@ -339,7 +347,8 @@ fn numbered_misfits() {
         assert_eq!(fields.next(), Some(slot), "{stop}");
         let site = warpspec_abi::classify_site(fields.next().unwrap().parse().unwrap());
         let misfit = m.meta.misfit(site);
-        assert_eq!(misfit.map(|v| v.at.as_str()), Some(variable), "{stop}");
+        let named = misfit.map(|v| (v.at.as_str(), v.kind));
+        assert_eq!(named, Some((at, kind)), "{stop}");
         stops.push((s, n));
     }
     let inputs: Vec<_> = stops.iter().map(|(s, n)| (s.as_slice(), 10, *n)).collect();
