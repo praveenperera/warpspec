@@ -141,7 +141,7 @@ impl<'a> Spec<'a> {
             self.check_listed(rows.len() as u64, id)?;
             CoreVal::Static(self.op(self.tree.set(rows), id)?)
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
-            self.func_set(d, r, Some(b.set.id()), env, st, true)?
+            self.listing(|s| s.func_set(d, r, Some(b.set.id()), env, st, true))?
         } else {
             self.value(&b.set, env, st)?
         };

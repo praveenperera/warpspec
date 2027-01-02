@@ -228,12 +228,25 @@ pub enum Node<'s, S: Read + ?Sized + 's> {
     /// compares, prints or stores it fails, and only a test of membership, or an operation that
     /// passes it on, answers
     Unsorted(&'s [S::Child]),
+    /// A set of functions, records, tuples or subsets that is not empty and made of a set TLC
+    /// fails to sort, which the node names. TLC holds such a set as written and sorts that part
+    /// once it lists the set: every operation that reads a member fails. A store holds it as a
+    /// set of that one member it cannot sort, which no enumeration is
+    Unlisted(&'s S::Child),
     /// A sequence or tuple: the function on `1..n`, the empty one included
     Seq(&'s [S::Child]),
     /// A function on a nonempty set of strings, sorted by field name in TLC's order
     Rec(&'s [(S::Str, S::Child)]),
     /// Any other function, sorted by key in TLC's order
     Fun(&'s [(S::Child, S::Child)]),
+}
+
+/// What a store that holds `members` as a set TLC fails to sort holds
+pub fn held_node<S: Read + ?Sized>(members: &[S::Child]) -> Node<'_, S> {
+    match members {
+        [part] => Node::Unlisted(part),
+        _ => Node::Unsorted(members),
+    }
 }
 
 impl<'s, S: Read + ?Sized> Clone for Node<'s, S> {
@@ -252,7 +265,7 @@ impl<S: Read + ?Sized> Node<'_, S> {
             Node::Int(_) => "an integer",
             Node::Str(_) => "a string",
             Node::Model(_) => "a model value",
-            Node::Set(_) | Node::Unsorted(_) => "a set",
+            Node::Set(_) | Node::Unsorted(_) | Node::Unlisted(_) => "a set",
             Node::Seq(_) => "a sequence",
             Node::Rec(_) => "a record",
             Node::Fun(_) => "a function",

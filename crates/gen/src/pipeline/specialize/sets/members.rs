@@ -685,7 +685,8 @@ impl<'a> Spec<'a> {
                         | Node::Str(_)
                         | Node::Model(_)
                         | Node::Set(_)
-                        | Node::Unsorted(_) => {}
+                        | Node::Unsorted(_)
+                        | Node::Unlisted(_) => {}
                     },
                     (CoreVal::Dynamic(..), Sort::Tuple(xs)) if xs.is_empty() => {
                         return empty_result(self);
@@ -753,6 +754,7 @@ impl<'a> Spec<'a> {
                     | Node::Str(_)
                     | Node::Set(_)
                     | Node::Unsorted(_)
+                    | Node::Unlisted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => match super::super::tuple_parts(c) {

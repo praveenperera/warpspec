@@ -31,7 +31,7 @@ use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
-use warpspec_value::canon::{CanonValue, Held, Node, RankedFields, Reader, ops};
+use warpspec_value::canon::{CanonValue, Held, Node, OpError, RankedFields, Reader, ops};
 
 use super::builtin::holds_set;
 use super::env::{
@@ -321,6 +321,11 @@ impl<'a> Spec<'a> {
         {
             return Ok(self.bool(xs.is_empty()));
         }
+        if let CoreVal::Static(c) = set
+            && let Node::Unlisted(_) = c.node()
+        {
+            return Ok(self.bool(false));
+        }
         if self.always_sorted(set) {
             // it is listed without an error exactly where it is a set
             let set = self.enumerable(set.clone(), id)?;
@@ -358,13 +363,59 @@ impl<'a> Spec<'a> {
                 empty,
                 |_| Ok(none),
                 |s| {
-                    for set in &sets {
-                        s.enumerable(set.clone(), id)?;
-                    }
-                    build(s, sets)
+                    let parts = sets.clone();
+                    s.as_written(parts, id, |s| {
+                        for set in &sets {
+                            s.enumerable(set.clone(), id)?;
+                        }
+                        build(s, sets)
+                    })
                 },
             )
         })
+    }
+
+    /// What `build` lists of a set of functions, records, tuples or subsets that is not empty and
+    /// made of `parts`. Where TLC keeps that set as written and fails to sort one of them, the
+    /// set is the value it holds instead, which fails once something lists it
+    pub(super) fn as_written(
+        &mut self,
+        parts: Vec<CoreVal>,
+        id: Option<ExprId>,
+        build: impl FnOnce(&mut Self) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let mut held = Vec::new();
+        if !self.listing {
+            for part in parts {
+                if let CoreVal::Static(c) = &part {
+                    if let Node::Unsorted(_) | Node::Unlisted(_) = c.node()
+                        && held.is_empty()
+                        && let Some(set) = self.op(ops::unlisted::<_, OpError>(self.tree, c), id)?
+                    {
+                        return Ok(CoreVal::Static(set));
+                    }
+                } else if self.has_arena() && !self.always_sorted(&part) && self.always_a_set(&part)
+                {
+                    held.push(part);
+                }
+            }
+        }
+        self.first_unlisted(held.into(), id, Box::new(build))
+    }
+
+    fn first_unlisted(
+        &mut self,
+        mut parts: std::collections::VecDeque<CoreVal>,
+        id: Option<ExprId>,
+        build: Box<dyn FnOnce(&mut Self) -> R<CoreVal> + '_>,
+    ) -> R<CoreVal> {
+        let Some(part) = parts.pop_front() else {
+            return build(self);
+        };
+        let set = self.on_arena(ArenaOp::Unlisted, [part], id)?;
+        let none = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        let sorts = self.on_arena(ArenaOp::IsEmptySet, [set.clone(), none], id)?;
+        self.cond(sorts, |s| s.first_unlisted(parts, id, build), |_| Ok(set))
     }
 
     pub(super) fn set_members<'v>(

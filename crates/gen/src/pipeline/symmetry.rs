@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::startup::CompilerInput;
-use warpspec_value::canon::{CanonValue, Node, OpError, Tree};
+use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
 use crate::pipeline::types::DeclineReason;
 
@@ -143,6 +143,7 @@ impl Group {
             Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
                 xs.iter().any(|x| self.touches(x))
             }
+            Node::Unlisted(part) => self.touches(part),
             Node::Rec(fs) => fs.iter().any(|(_, x)| self.touches(x)),
             Node::Fun(kv) => kv.iter().any(|(k, x)| self.touches(k) || self.touches(x)),
         }
@@ -162,6 +163,9 @@ impl Group {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => Ok(v.clone()),
             Node::Model(_) => Ok(self.atom(k, v)),
             Node::Set(xs) | Node::Unsorted(xs) => tree.set(all(xs)?).map_err(unbuilt),
+            Node::Unlisted(part) => ops::unlisted(tree, &self.image(k, part, tree)?)
+                .map_err(unbuilt)?
+                .ok_or_else(|| unsupported("a SYMMETRY image TLC lists of a set it does not")),
             Node::Seq(xs) => tree.seq(all(xs)?).map_err(unbuilt),
             Node::Rec(fs) => {
                 let fields = fs

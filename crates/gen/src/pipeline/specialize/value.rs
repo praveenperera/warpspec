@@ -110,6 +110,14 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Runs `f` for a set that TLC lists at once
+    pub(super) fn listing<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.listing, true);
+        let result = f(self);
+        self.listing = outer;
+        result
+    }
+
     /// What TLC's failure to sort a part of a set of functions, records, tuples or subsets does
     pub(super) fn described_raising(&self) -> super::Raising {
         match self.listing {

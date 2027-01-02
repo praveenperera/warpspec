@@ -101,6 +101,10 @@ impl<'a> Permuter<'a> {
         }
         let img = match &node.val {
             ArenaVal::Model(m) => a.intern_model(self.perm.apply(*m))?,
+            ArenaVal::Unsorted(xs) if let [part] = **xs => {
+                let part = self.permute(part)?;
+                a.rt_unlisted(part)?
+            }
             ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => {
                 let xs = xs
                     .iter()

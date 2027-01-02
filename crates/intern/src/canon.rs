@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 use std::fmt::{self, Write};
 
 use warpspec_value::canon::{
-    self, Build, Held, Node, Read, ResourceStop, Sealed, SortId, Sorts, Store, Told, ops,
+    self, Build, Held, Node, Read, ResourceStop, Sealed, SortId, Sorts, Store, Told, held_node, ops,
 };
 
 use crate::arena::{InternArena, Scalar};
-use crate::error::Rt;
+use crate::error::{Rt, RtError};
 use crate::value::{ArenaVal, Handle, Key, ModelId, StrId};
 
 /// A node of the arena's form, as a [`Node`] of any store with the arena's parts: the arena
@@ -27,7 +27,7 @@ where
         ArenaVal::Str(s) => Node::Str(s),
         ArenaVal::Model(m) => Node::Model(m),
         ArenaVal::Set(xs) => Node::Set(xs),
-        ArenaVal::Unsorted(xs) => Node::Unsorted(xs),
+        ArenaVal::Unsorted(xs) => held_node(xs),
         ArenaVal::Seq(xs) => Node::Seq(xs),
         ArenaVal::Record(fs) => Node::Rec(fs),
         ArenaVal::Func(kv) => Node::Fun(kv),
@@ -316,6 +316,15 @@ impl InternArena {
     /// `SUBSET s`, listed, for a set of at most [`crate::MAX_SUBSET_BASE`] members
     pub fn rt_subset(&self, s: Handle) -> Rt<Handle> {
         ops::subset(self, self.checked(s)?)
+    }
+
+    /// What TLC holds for a set of functions, records, tuples or subsets made of `part`, a set it
+    /// fails to sort ([`Node::Unlisted`]), and `{}` where it sorts `part`
+    pub fn rt_unlisted(&self, part: Handle) -> Rt<Handle> {
+        match ops::unlisted::<_, RtError>(self, self.checked(part)?)? {
+            Some(set) => Ok(set),
+            None => ops::set(self, Vec::new()),
+        }
     }
 
     /// `UNION s`, for a set of sets

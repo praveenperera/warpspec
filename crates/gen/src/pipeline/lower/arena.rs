@@ -54,6 +54,7 @@ impl Seed {
             Node::Unsorted(xs) => {
                 SeedOp::Unsorted(xs.iter().map(|x| self.value(x)).collect::<Rt<_>>()?)
             }
+            Node::Unlisted(part) => SeedOp::Unsorted(vec![self.value(part)?]),
             Node::Rec(fs) => SeedOp::Rec(
                 fs.iter()
                     .map(|(n, x)| {
@@ -250,6 +251,7 @@ impl Sink for ArenaSink {
             ArenaFn::Card => pair_i64(a.card(u32_arg(0)?)),
             ArenaFn::BigUnion => pair_u32(a.big_union(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Powerset => pair_u32(a.powerset(u32_arg(0)?)),
+            ArenaFn::Unlisted => pair_u32(a.unlisted(u32_arg(0)?)),
             ArenaFn::Len => pair_i64(a.len(u32_arg(0)?)),
             ArenaFn::Head => pair_u32(a.head(u32_arg(0)?)),
             ArenaFn::Tail => pair_u32(a.tail(u32_arg(0)?)),

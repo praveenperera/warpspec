@@ -45,6 +45,10 @@ impl<'t, C: Claim> Shapes<'t, C> {
                     card: u32::try_from(xs.len()).ok(),
                 }
             }
+            Node::Unlisted(_) => Shape::Set {
+                elem: Self::DYNAMIC,
+                card: None,
+            },
             Node::Seq([]) => Shape::Seq {
                 elem: Self::BOTTOM,
                 len: Some(0),

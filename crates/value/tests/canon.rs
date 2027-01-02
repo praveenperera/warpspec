@@ -5,8 +5,8 @@
 use std::cmp::Ordering;
 
 use warpspec_value::canon::{
-    CanonValue, CheckError, CheckedFields, CheckedGraph, CheckedSet, Decline, Held, NameTable,
-    OpError, OpFault, Told, Tree, cmp, eq, ops,
+    CanonValue, CheckError, CheckedFields, CheckedGraph, CheckedSet, Compared, Decline, Held,
+    NameTable, Node, OpError, OpFault, Told, Tree, cmp, compare, eq, ops,
 };
 
 /// What holds where TLC has listed every set, whatever class it keeps a function in
@@ -951,4 +951,37 @@ fn probe_checks_member_sort_without_misreading_container_as_member() {
         ops::apply::<_, OpError>(&t, &outer, &v.int(1)),
         Err(OpError::Tlc(OpFault::KindClash { .. }))
     ));
+}
+
+/// TLC keeps `SUBSET {1, "a"}` as written, so it is a value until something lists it
+#[test]
+fn a_set_made_of_one_tlc_cannot_sort_fails_once_listed() {
+    let t = tree();
+    let v = V(&t);
+    let (one, a) = (t.int(1), v.str("a"));
+    let part = t.set(vec![one.clone(), a.clone()]).unwrap();
+    let held = ops::unlisted::<_, OpError>(&t, &part).unwrap().unwrap();
+    assert!(matches!(held.node(), Node::Unlisted(p) if *p == part));
+    assert_ne!(held, t.set(vec![part.clone()]).unwrap());
+
+    let beside = t.seq(vec![held.clone(), one.clone()]).unwrap();
+    assert!(ops::holds_unsorted(&t, &beside));
+    for listed in [
+        ops::cardinality(&t, &held).map(drop),
+        ops::set_members(&t, &held, "enumeration").map(drop),
+    ] {
+        assert!(matches!(listed, Err(OpFault::Unsorted { .. })));
+    }
+    // another kind is TLC's error, and a set may be compared part by part
+    let empty = t.set(vec![]).unwrap();
+    assert_eq!(compare(&t, &held, &one), Compared::Fails);
+    assert_eq!(compare(&t, &held, &empty), Compared::Unfixed);
+    assert_eq!(compare(&t, &empty, &held), Compared::Unfixed);
+
+    // one made of it is such a set too, and one made of a set TLC sorts is not
+    let outer = ops::unlisted::<_, OpError>(&t, &held).unwrap().unwrap();
+    assert!(matches!(outer.node(), Node::Unlisted(p) if *p == held));
+    let sorted = t.set(vec![one]).unwrap();
+    assert!(ops::unlisted::<_, OpError>(&t, &sorted).unwrap().is_none());
+    assert!(ops::unlisted::<_, OpError>(&t, &a).is_err());
 }

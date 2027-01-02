@@ -46,6 +46,7 @@ pub(super) fn model_values<'t>(
             Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
                 xs.iter().for_each(|x| models(x, out))
             }
+            Node::Unlisted(part) => models(part, out),
             Node::Rec(fs) => fs.iter().for_each(|(_, x)| models(x, out)),
             Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
                 models(k, out);
@@ -326,6 +327,7 @@ impl Spec<'_> {
             | ArenaOp::Combine(_)
             | ArenaOp::Flatten
             | ArenaOp::Power
+            | ArenaOp::Unlisted
             | ArenaOp::SetSize
             | ArenaOp::First
             | ArenaOp::Domain
@@ -411,8 +413,10 @@ impl Spec<'_> {
             false => self.described_raising(),
         };
         self.raising(raising, |s| {
-            s.no_more_than(&v, POWER_ROOM, id)?;
-            s.on_arena(ArenaOp::Power, [v], id)
+            s.as_written(vec![v.clone()], id, |s| {
+                s.no_more_than(&v, POWER_ROOM, id)?;
+                s.on_arena(ArenaOp::Power, [v], id)
+            })
         })
     }
 

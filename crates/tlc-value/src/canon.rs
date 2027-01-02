@@ -60,6 +60,11 @@ impl Value {
                 let members = b.try_collect(xs.iter().map(|x| Self::from_canon(x, interner, b)))?;
                 Value::set_unsized(members, b, true)
             }
+            // listing it sorts the set it is made of, which raises the error TLC does
+            Node::Unlisted(part) => {
+                let part = Self::from_canon(part, interner, b)?;
+                Value::set_unsized(vec![part], b, true)
+            }
             Node::Seq(xs) => {
                 let elems = b.try_collect(xs.iter().map(|x| Self::from_canon(x, interner, b)))?;
                 Value::seq(elems, b)

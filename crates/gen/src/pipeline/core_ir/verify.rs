@@ -883,7 +883,7 @@ impl Verifier<'_> {
                         | Node::Str(_)
                         | Node::Model(_)
                         | Node::Set(_)
-                        | Node::Unsorted(_) => false,
+                        | Node::Unsorted(_) | Node::Unlisted(_) => false,
                     };
                 }
                 match sorts::of(f) {
@@ -1265,6 +1265,7 @@ fn known_bool(v: &CoreVal) -> Option<bool> {
             | Node::Model(_)
             | Node::Set(_)
             | Node::Unsorted(_)
+            | Node::Unlisted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -1305,6 +1306,7 @@ fn static_int(v: &CoreVal) -> Option<i32> {
             | Node::Model(_)
             | Node::Set(_)
             | Node::Unsorted(_)
+            | Node::Unlisted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -1328,6 +1330,7 @@ fn total_on(e: &CoreExpr) -> bool {
                 | Node::Model(_)
                 | Node::Set(_)
                 | Node::Unsorted(_)
+                | Node::Unlisted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => false,

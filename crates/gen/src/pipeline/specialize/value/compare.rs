@@ -479,6 +479,7 @@ impl<'a> Spec<'a> {
                 | Node::Model(_)
                 | Node::Set(_)
                 | Node::Unsorted(_)
+                | Node::Unlisted(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => return self.eq(a, b, id),
             },
@@ -666,6 +667,7 @@ impl<'a> Spec<'a> {
                 | Node::Model(_)
                 | Node::Set(_)
                 | Node::Unsorted(_)
+                | Node::Unlisted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => self.fail_on(

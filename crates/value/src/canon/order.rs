@@ -217,7 +217,7 @@ pub(crate) fn top<'s, S: Read + ?Sized>(s: &'s S, v: Node<'s, S>) -> Top {
         Node::Int(_) => Top::Int,
         Node::Str(_) => Top::Str,
         Node::Model(m) => Top::Model(s.model_type(m)),
-        Node::Set(_) | Node::Unsorted(_) => Top::Set,
+        Node::Set(_) | Node::Unsorted(_) | Node::Unlisted(_) => Top::Set,
         Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Top::Fcn,
     }
 }
@@ -228,6 +228,10 @@ fn compare_nodes<'s, S: Store + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>
         // an untyped model value is before every value of another kind
         Some(Clash::Unequal) => return cmp_nodes(s, a, b).into(),
         None => {}
+    }
+    // TLC may compare the sets one is made of, without listing it
+    if matches!(a, Node::Unlisted(_)) || matches!(b, Node::Unlisted(_)) {
+        return Compared::Unfixed;
     }
     if matches!(a, Node::Unsorted(_)) || matches!(b, Node::Unsorted(_)) {
         return Compared::Fails;
@@ -862,7 +866,7 @@ fn kind_rank<S: Read + ?Sized>(v: &Node<'_, S>) -> u8 {
         Node::Bool(_) => 1,
         Node::Int(_) => 2,
         Node::Str(_) => 3,
-        Node::Set(_) | Node::Unsorted(_) => 4,
+        Node::Set(_) | Node::Unsorted(_) | Node::Unlisted(_) => 4,
         Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => 5,
     }
 }
@@ -891,6 +895,7 @@ fn cmp_nodes<'s, S: Read + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>) -> 
                     .unwrap_or(Ordering::Equal)
             })
         }
+        (N::Unlisted(x), N::Unlisted(y)) => cmp_proven(s, s.child(x), s.child(y)),
         _ => match (Fcn::of(a), Fcn::of(b)) {
             (Some(f), Some(g)) => cmp_fcn(s, f, g),
             _ => kind_rank(&a).cmp(&kind_rank(&b)),
@@ -950,6 +955,7 @@ pub(crate) fn identical_nodes<'s, S: Read + ?Sized>(
         (Node::Set(xs), Node::Set(ys))
         | (Node::Unsorted(xs), Node::Unsorted(ys))
         | (Node::Seq(xs), Node::Seq(ys)) => all(xs, ys),
+        (Node::Unlisted(x), Node::Unlisted(y)) => s.identical(s.child(x), s.child(y)),
         (Node::Rec(xs), Node::Rec(ys)) => {
             xs.len() == ys.len()
                 && xs

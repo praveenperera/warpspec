@@ -882,10 +882,19 @@ impl<'a> Spec<'a> {
             // TLC keeps the operation as written, and to list it asks the right operand, which it
             // never lists, about each member of the left one
             let a = self.operand(left, env, st)?;
+            let sorted = self.always_sorted(&a.value);
             let raising = self.described_raising();
             return self.holding([left, right], env, st, |s| {
-                s.raising(raising, |s| s.narrow_by(a, right, (left, env, st), op, id))
-                    .map(|v| v.reducible(false))
+                s.raising(raising, |s| match sorted {
+                    true => s.narrow_by(a, right, (left, env, st), op, id),
+                    false => s
+                        .as_written(vec![a.value.clone()], id, |s| {
+                            let v = s.narrow_by(a, right, (left, env, st), op, id)?;
+                            Ok(v.value)
+                        })
+                        .map(Evaluated::from),
+                })
+                .map(|v| v.reducible(false))
             });
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
@@ -907,6 +916,27 @@ impl<'a> Spec<'a> {
         let known = self.computed_val(st, left, env, &a.value)
             && self.computed_val(st, right, env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
+        // TLC keeps a union of sets it does not all hold listed as written too
+        if !self.listing
+            && op == SetOp::Union
+            && let (Some(x), Some(y)) = (ca, cb)
+            && !(x && y)
+            && !(self.always_sorted(&a.value) && self.always_sorted(&b.value))
+        {
+            let parts = vec![a.value.clone(), b.value.clone()];
+            let raising = self.described_raising();
+            return self
+                .holding([left, right], env, st, |s| {
+                    s.raising(raising, |s| {
+                        s.as_written(parts, id, |s| {
+                            let classes = ([ca, cb], known);
+                            let v = s.combine_values(op, right, [a, b], classes, env, st, id)?;
+                            Ok(v.value)
+                        })
+                    })
+                })
+                .map(|v| Evaluated::from(v).reducible(false));
+        }
         self.compared(&sa, &sb, id, |_| !known)?;
         let combine =
             |s: &mut Self| s.combine_values(op, right, [a, b], ([ca, cb], known), env, st, id);

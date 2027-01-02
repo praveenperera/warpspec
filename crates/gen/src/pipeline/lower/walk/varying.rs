@@ -97,6 +97,7 @@ impl Ctx<'_> {
             ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,
             ArenaOp::Flatten => ArenaFn::BigUnion,
             ArenaOp::Power => ArenaFn::Powerset,
+            ArenaOp::Unlisted => ArenaFn::Unlisted,
             ArenaOp::SetSize | ArenaOp::Card => ArenaFn::Card,
             ArenaOp::IsEmptySet => {
                 self.needs_arena()?;

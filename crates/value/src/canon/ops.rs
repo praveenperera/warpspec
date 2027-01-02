@@ -68,7 +68,7 @@ fn printing<'s, S: Read + ?Sized>(s: &'s S, class: OpErrorClass, v: S::Ref<'s>) 
 pub fn holds_unsorted<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> bool {
     let holds = |x: &'s S::Child| holds_unsorted(s, s.child(x));
     match s.node(v) {
-        Node::Unsorted(_) => true,
+        Node::Unsorted(_) | Node::Unlisted(_) => true,
         Node::Set(xs) | Node::Seq(xs) => xs.iter().any(holds),
         Node::Rec(fs) => fs.iter().any(|(_, x)| holds(x)),
         Node::Fun(kv) => kv.iter().any(|(k, x)| holds(k) || holds(x)),
@@ -86,6 +86,9 @@ fn set_members_as<'s, S: Read + ?Sized>(
         Node::Set(xs) => Ok(xs),
         Node::Unsorted(_) => Err(OpFault::Unsorted {
             value: to_tlc_string(s, v),
+        }),
+        Node::Unlisted(part) => Err(OpFault::Unsorted {
+            value: to_tlc_string(s, s.child(part)),
         }),
         _ => Err(mismatch(s, class, op, "a set", v)),
     }
@@ -466,6 +469,23 @@ pub fn product_rows<'a, V: Clone>(
 /// needs it sorted, so one it cannot sort is a value too ([`Node::Unsorted`])
 pub fn set<S: Build + ?Sized, E: OpErr>(s: &S, xs: Vec<S::Child>) -> Result<S::Child, E> {
     Ok(CheckedSet::new(s, xs)?.build()?)
+}
+
+/// What TLC holds for a set of functions, records, tuples or subsets that is not empty and made
+/// of `part`, where it fails to sort `part`: none where it sorts it
+pub fn unlisted<'s, S: Build + ?Sized, E: OpErr>(
+    s: &'s S,
+    part: S::Ref<'s>,
+) -> Result<Option<S::Child>, E> {
+    match s.node(part) {
+        Node::Unsorted(_) | Node::Unlisted(_) => {
+            Ok(Some(CheckedSet::unlisted(s, s.own(part))?.build()?))
+        }
+        _ => {
+            set_members(s, part, "listing")?;
+            Ok(None)
+        }
+    }
 }
 
 /// `x \in s`, for a set TLC lists

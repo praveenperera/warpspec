@@ -184,11 +184,45 @@ crate::support::case_tests! {
     functions_on_other_keys => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"(IF x = 0 THEN [{"a", "b"} -> {1}] ELSE [{"a", "c"} -> {1}]) # [{"a", "b"} -> {TRUE}]"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     records => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [a : 0..1] ELSE [a : BOOLEAN]) # [a : BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     records_second_field => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [a : {1}, b : {1, 2}] ELSE [a : {2}, b : {1, 2}]) # [a : {1}, b : BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    records_of_other_names => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"[b : {"bad"}, a : {1}] # [b : {0}, c : {1}]"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    records_of_another_first_name => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r#"[a : {"bad"}, b : {1}] # [b : {0}, c : {1}]"#, view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
     tuples => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"(IF x = 0 THEN (1..1) \X (0..1) ELSE (1..1) \X BOOLEAN) # ((1..1) \X BOOLEAN)", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     subsets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN SUBSET (0..1) ELSE SUBSET BOOLEAN) # SUBSET BOOLEAN", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     subsets_of_functions => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN SUBSET [1..1 -> {1, 2}] ELSE SUBSET [1..1 -> {1, 3}]) # SUBSET [1..1 -> {TRUE, FALSE}]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     functions_to_subsets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN [1..1 -> SUBSET {1, 2}] ELSE [1..1 -> SUBSET {1}]) # [1..1 -> SUBSET BOOLEAN]", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     subsets_of_nothing => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "(IF x = 0 THEN SUBSET {} ELSE SUBSET {1}) # SUBSET {TRUE}", view: "", exit: 76, counts: (2, 2, 2), trace: &["x = 0, y = 0", "x = 1, y = 0"] },
+}
+
+crate::support::case_tests! {
+    /// A constant function whose keys sort only in the order it was written in
+    a_constant_keeps_the_order_of_its_keys, answers;
+    in_a_set => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN (IF x = 0 THEN {f} ELSE {}) = {} \/ TRUE", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    chosen => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN (IF x = 0 THEN f ELSE <<1>>) = <<1>> \/ TRUE", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    beside_a_value => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN (IF x = 0 THEN <<f, 1>> ELSE <<1, 2>>)[2] \in {1, 2}", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    applied => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN (IF x = 0 THEN f ELSE <<1>>)[IF x = 0 THEN <<>> ELSE 1] \in {1, 2}", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    against_a_number => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN (IF x = 0 THEN {f} ELSE {{}}) # {5}", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+}
+
+crate::support::case_tests! {
+    /// TLC keeps a set of functions, records, tuples or subsets as written, and sorts the sets it
+    /// is made of only to list it
+    a_described_set_fails_once_listed, answers;
+    beside => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"<<(SUBSET {x, "a"}), 2>>[2] = 2"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    beside_a_known_one => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"<<SUBSET {1, "a"}, 2>>[2] = 2"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    in_a_field => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"[a |-> [{1} -> {x, "a"}], b |-> x].b = x"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    appended => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len(Append(<<>>, [{x, "a"} -> {1}])) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    chosen => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len(<<IF x = 0 THEN [a : {x, "a"}] ELSE {}>>) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    alone_in_a_set => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality({({x, "a"} \X {1})}) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    of_subsets => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len(<<SUBSET (SUBSET {x, "a"})>>) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    joined => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len(<<(SUBSET {x, "a"}) \cup {1}>>) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    met => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len(<<(SUBSET {x, "a"}) \cap (SUBSET {1})>>) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    finite => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"IsFiniteSet([{1} -> {x, "a"}])"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    tested_by_nothing => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"({x, "a"} \X {1}) \notin {}"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    taken_out => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"<<(SUBSET {x, "a"}), 1>>[1] # {}"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    counted => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality([{x, "a"} -> {1}]) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
+    counted_over => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality([{1} -> {x, "a"}]) = 2"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    printed_in_an_error => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"SubSeq(<<(SUBSET {x, "a"})>>, 2, 2) = <<>>"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    measured => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len([a : {x, "a"}]) = 1"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
 }
 
 /// `Assert` writes its message before it raises, so a set there that TLC cannot sort is the

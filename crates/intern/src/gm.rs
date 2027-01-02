@@ -421,6 +421,12 @@ pub fn powerset(a: &InternArena, s: u32) -> (u32, bool) {
     hon(a, [s], |[s]| a.rt_subset(s))
 }
 
+/// A set of functions, records, tuples or subsets made of a set `part` TLC fails to sort, `{}`
+/// where it sorts it
+pub fn unlisted(a: &InternArena, part: u32) -> (u32, bool) {
+    hon(a, [part], |[part]| a.rt_unlisted(part))
+}
+
 pub fn len(a: &InternArena, s: u32) -> (i64, bool) {
     on(a, [s], 0, |[s]| a.rt_len(s).map(|n| n as i64))
 }

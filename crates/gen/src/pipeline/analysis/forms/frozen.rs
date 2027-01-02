@@ -45,6 +45,11 @@ impl ConstProps {
                 listed: false,
                 non_interval: xs.iter().all(|x| Self::of_value(x).non_interval),
             },
+            Node::Unlisted(_) => Self {
+                enum_sets: false,
+                listed: false,
+                non_interval: false,
+            },
             Node::Seq(xs) => Self {
                 enum_sets: xs.iter().all(|x| Self::of_value(x).enum_sets),
                 listed: false,

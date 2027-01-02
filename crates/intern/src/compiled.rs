@@ -201,6 +201,10 @@ impl CompiledArena {
         gm::powerset(self.get(), s)
     }
 
+    pub fn unlisted(&self, part: u32) -> (u32, bool) {
+        gm::unlisted(self.get(), part)
+    }
+
     pub fn len(&self, s: u32) -> (i64, bool) {
         tlc_int(gm::len(self.get(), s))
     }

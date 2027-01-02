@@ -129,6 +129,9 @@ impl<'s, S: Store + ?Sized> CheckedSet<'s, S> {
     /// program builds ([`super::Held`]) and the order the members were written in, which a
     /// restored value does not tell, so a sort that depends on those may have failed
     pub fn unsorted(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
+        if let [part] = members.as_slice() {
+            return Self::unlisted(store, part.clone());
+        }
         let sorts = one_sort(store, members.iter().map(|x| store.child(x)))?.is_some()
             || matches!(every_two(store, &members), Sorting::Sorted(_));
         match sorts {
@@ -138,6 +141,22 @@ impl<'s, S: Store + ?Sized> CheckedSet<'s, S> {
                 members,
                 sort: SortId::UNSORTED_SET,
             }),
+        }
+    }
+
+    /// A set of functions, records, tuples or subsets that TLC holds as written and that is made
+    /// of `part`, a set it fails to sort or another such set ([`Node::Unlisted`])
+    pub fn unlisted(store: &'s S, part: S::Child) -> Result<Self, Decline> {
+        owned(store, store.child(&part))?;
+        match store.node(store.child(&part)) {
+            Node::Unsorted(_) | Node::Unlisted(_) => Ok(CheckedSet {
+                store,
+                members: vec![part],
+                sort: SortId::UNSORTED_SET,
+            }),
+            _ => Err(Decline::Layout(
+                "a set that TLC lists is held as one it cannot list".into(),
+            )),
         }
     }
 

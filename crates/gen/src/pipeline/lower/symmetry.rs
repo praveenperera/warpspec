@@ -92,6 +92,7 @@ fn value_holds_model(v: &CanonValue) -> bool {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) => false,
         Node::Model(_) => true,
         Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => xs.iter().any(value_holds_model),
+        Node::Unlisted(part) => value_holds_model(part),
         Node::Rec(fs) => fs.iter().any(|(_, x)| value_holds_model(x)),
         Node::Fun(kv) => kv
             .iter()

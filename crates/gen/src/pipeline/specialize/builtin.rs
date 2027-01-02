@@ -270,6 +270,8 @@ impl<'a> Spec<'a> {
             B::IsFiniteSet => match arg(0) {
                 CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
                 CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
+                // a value holds no infinite set
+                v if self.always_a_set(&v) => Ok(self.bool(true)),
                 CoreVal::Static(_) | CoreVal::Dynamic(..) => {
                     unsupported("IsFiniteSet of a value that is no listed set")
                 }

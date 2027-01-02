@@ -276,6 +276,10 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
                 self.tag(5);
                 self.list(xs, Self::canon_value);
             }
+            Node::Unlisted(part) => {
+                self.tag(9);
+                self.canon_value(part);
+            }
             Node::Seq(xs) => {
                 self.tag(6);
                 self.list(xs, Self::canon_value);

@@ -261,6 +261,7 @@ impl<'a> Spec<'a> {
                 | Node::Model(_)
                 | Node::Set(_)
                 | Node::Unsorted(_)
+                | Node::Unlisted(_)
                 | Node::Seq(_)
                 | Node::Fun(_) => return Ok(RecordNames::Unknown),
             },

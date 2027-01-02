@@ -129,6 +129,9 @@ impl ValInfo {
                 });
                 Self::Set(Box::new(joined))
             }
+            (_, Node::Unlisted(part)) => {
+                Self::Set(Box::new(Self::from_const_as(&sorts::of_value(part), part)))
+            }
             (Sort::Function { range, .. }, Node::Fun(kvs)) => {
                 let joined = kvs.iter().fold(Self::Bottom, |acc, (_, v)| {
                     acc.join(&Self::from_const_as(range, v))

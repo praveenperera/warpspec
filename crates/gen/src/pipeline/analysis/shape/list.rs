@@ -207,7 +207,7 @@ pub(super) fn cmp_canon(a: &CanonValue, b: &CanonValue) -> Ordering {
             Node::Seq(_) => 5,
             Node::Rec(_) => 6,
             Node::Fun(_) => 7,
-            Node::Unsorted(_) => 8,
+            Node::Unsorted(_) | Node::Unlisted(_) => 8,
         }
     };
     let cmp_slice = |xs: &[CanonValue], ys: &[CanonValue]| -> Ordering {

@@ -198,6 +198,7 @@ fn set_members_of(v: &CanonValue, out: &mut BTreeSet<i32>) {
             }
             _ => set_members_of(x, out),
         }),
+        Node::Unlisted(part) => set_members_of(part, out),
         Node::Seq(xs) => xs.iter().for_each(|x| set_members_of(x, out)),
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| set_members_of(x, out)),
         Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
@@ -697,7 +698,12 @@ impl Spec<'_> {
 
     /// Whether `v` is a set, of whatever members
     pub(super) fn always_a_set(&mut self, v: &CoreVal) -> bool {
-        let set = |v: &CanonValue| matches!(v.node(), Node::Set(_) | Node::Unsorted(_));
+        let set = |v: &CanonValue| {
+            matches!(
+                v.node(),
+                Node::Set(_) | Node::Unsorted(_) | Node::Unlisted(_)
+            )
+        };
         if matches!(sorts::of(v), Sort::Set(_)) {
             return true;
         }
@@ -800,6 +806,13 @@ impl Spec<'_> {
             | ArenaOp::RecordKey
             | ArenaOp::IsABag => {
                 return self.shapes.booleans();
+            }
+            // of a set TLC does not list, nothing but that it is a set is known
+            ArenaOp::Unlisted => {
+                return self.shapes.add(Shape::Set {
+                    elem: ProvenShapes::DYNAMIC,
+                    card: None,
+                });
             }
             ArenaOp::First => return self.shapes.elem(xs[0]),
             ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),

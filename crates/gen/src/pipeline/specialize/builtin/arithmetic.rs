@@ -2,7 +2,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
-use warpspec_value::canon::{CanonValue, OpError, ops};
+use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
@@ -22,11 +22,13 @@ impl<'a> Spec<'a> {
         set: &CanonValue,
         id: Option<ExprId>,
     ) -> R<CanonValue> {
-        let raising = match set.node() {
-            warpspec_value::canon::Node::Unsorted(_) => self.described_raising(),
-            _ => self.raising,
-        };
-        let width = self.raising(raising, |s| s.set_members(set, id).map(<[_]>::len))?;
+        if !self.listing
+            && let Node::Unsorted(_) | Node::Unlisted(_) = set.node()
+            && let Some(held) = self.op(ops::unlisted::<_, OpError>(self.tree, set), id)?
+        {
+            return Ok(held);
+        }
+        let width = self.set_members(set, id)?.len();
         if width > 16 {
             return super::super::too_large("SUBSET of a set", Some(width), id);
         }

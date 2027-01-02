@@ -535,6 +535,9 @@ pub enum ArenaFn {
     Card,
     BigUnion,
     Powerset,
+    /// `unlisted(part: u32) -> (u32, bool)`, a set made of a set TLC fails to sort, `{}` where
+    /// TLC sorts it
+    Unlisted,
     /// `len(s: u32) -> (i64, bool)`
     Len,
     Head,
@@ -595,7 +598,7 @@ impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 45] = [
+    pub const ALL: [ArenaFn; 46] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -611,6 +614,7 @@ impl ArenaFn {
         ArenaFn::Card,
         ArenaFn::BigUnion,
         ArenaFn::Powerset,
+        ArenaFn::Unlisted,
         ArenaFn::Len,
         ArenaFn::Head,
         ArenaFn::Tail,
@@ -662,6 +666,7 @@ impl ArenaFn {
             ArenaFn::Card => "card",
             ArenaFn::BigUnion => "big_union",
             ArenaFn::Powerset => "powerset",
+            ArenaFn::Unlisted => "unlisted",
             ArenaFn::Len => "len",
             ArenaFn::Head => "head",
             ArenaFn::Tail => "tail",
@@ -754,6 +759,7 @@ impl ArenaFn {
             | ArenaFn::Single => (vec![h.clone(), h.clone()], ok(h)),
             ArenaFn::BigUnion
             | ArenaFn::Powerset
+            | ArenaFn::Unlisted
             | ArenaFn::Head
             | ArenaFn::Tail
             | ArenaFn::Range

@@ -211,6 +211,7 @@ tramps! {
     Card => card |a, x, y, z, w| pack_i(a.card(x as u32));
     BigUnion => big_union |a, x, y, z, w| pack_h(a.big_union(x as u32, y as u32));
     Powerset => powerset |a, x, y, z, w| pack_h(a.powerset(x as u32));
+    Unlisted => unlisted |a, x, y, z, w| pack_h(a.unlisted(x as u32));
     Len => len |a, x, y, z, w| pack_i(a.len(x as u32));
     Head => head |a, x, y, z, w| pack_h(a.head(x as u32));
     Tail => tail |a, x, y, z, w| pack_h(a.tail(x as u32));

@@ -92,7 +92,12 @@ impl Kind {
             Node::Int(_) => Some(Kind::Int),
             Node::Str(_) => Some(Kind::Str),
             Node::Model(_) => Some(Kind::Model),
-            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
+            Node::Set(_)
+            | Node::Unsorted(_)
+            | Node::Unlisted(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
         }
     }
 }
@@ -645,7 +650,8 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
         | Node::Str(_)
         | Node::Model(_)
         | Node::Set(_)
-        | Node::Unsorted(_) => None,
+        | Node::Unsorted(_)
+        | Node::Unlisted(_) => None,
     }
 }
 

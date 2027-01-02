@@ -86,7 +86,14 @@ impl<'a> Spec<'a> {
             intervals: !self.union_walk(sets, env, st).reducible(),
             ..self.held(st, sets, env)
         };
-        self.holding_all([held], |s| s.flattened(v, sets, env, st, id))
+        // and keeps one it does not list as written, whatever its sets hold
+        let raising = match self.always_sorted(&v) {
+            true => self.raising,
+            false => self.described_raising(),
+        };
+        self.raising(raising, |s| {
+            s.holding_all([held], |s| s.flattened(v, sets, env, st, id))
+        })
     }
 
     fn flattened(
@@ -105,7 +112,8 @@ impl<'a> Spec<'a> {
                         .iter()
                         .map(|part| match part.node() {
                             Node::Set(xs) | Node::Unsorted(xs) => Some(xs.len() as u64),
-                            Node::Bool(_)
+                            Node::Unlisted(_)
+                            | Node::Bool(_)
                             | Node::Int(_)
                             | Node::Str(_)
                             | Node::Model(_)
@@ -114,7 +122,8 @@ impl<'a> Spec<'a> {
                             | Node::Fun(_) => None,
                         })
                         .collect::<Option<Vec<_>>>(),
-                    Node::Bool(_)
+                    Node::Unlisted(_)
+                    | Node::Bool(_)
                     | Node::Int(_)
                     | Node::Str(_)
                     | Node::Model(_)

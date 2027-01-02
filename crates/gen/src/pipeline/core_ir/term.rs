@@ -249,6 +249,9 @@ pub enum ArenaOp {
     Combine(SetOp),
     Flatten,
     Power,
+    /// A set of functions, records, tuples or subsets made of the operand, a set TLC fails to sort,
+    /// as TLC holds it until it lists it, and `{}` where TLC sorts the operand
+    Unlisted,
     /// Core set-size check used to bound sets for `SUBSET`, `UNION`, `\cup`/`\cap`/`\`, set maps,
     /// set filters, and function constructors (raises TLC core `EvalError` on non-sets, never
     /// `FiniteSets`)
@@ -296,6 +299,7 @@ impl ArenaOp {
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
+            | Self::Unlisted
             | Self::First
             | Self::Domain
             | Self::ModuleDomain
@@ -323,6 +327,7 @@ impl ArenaOp {
             | Self::Combine(_)
             | Self::Flatten
             | Self::Power
+            | Self::Unlisted
             | Self::SetSize
             | Self::First
             | Self::Domain

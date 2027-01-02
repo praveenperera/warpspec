@@ -131,6 +131,7 @@ imports! {
     106 => Arena(ArenaFn::FunOfVec),
     107 => Arena(ArenaFn::IsABag),
     108 => Arena(ArenaFn::IsInjective),
+    109 => Arena(ArenaFn::Unlisted),
     254 => ArenaCtx,
     255 => I128,
 }

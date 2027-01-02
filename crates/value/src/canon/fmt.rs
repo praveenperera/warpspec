@@ -62,6 +62,11 @@ fn write_node<'s, S: Read + ?Sized>(s: &'s S, v: Node<'s, S>, out: &mut impl Wri
             write_list(s, xs, out)?;
             out.write_char('}')
         }
+        // an error that prints one sorts the part first, and so never gets here
+        Node::Unlisted(part) => {
+            out.write_str("a set of values of ")?;
+            write_tlc(s, s.child(part), out)
+        }
         Node::Seq(xs) => {
             out.write_str("<<")?;
             write_list(s, xs, out)?;

@@ -33,6 +33,7 @@ impl<S: Read + ?Sized> Read for Told<'_, S> {
             Node::Model(m) => Node::Model(m),
             Node::Set(xs) => Node::Set(xs),
             Node::Unsorted(xs) => Node::Unsorted(xs),
+            Node::Unlisted(part) => Node::Unlisted(part),
             Node::Seq(xs) => Node::Seq(xs),
             Node::Rec(fs) => Node::Rec(fs),
             Node::Fun(kv) => Node::Fun(kv),

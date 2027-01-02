@@ -105,7 +105,7 @@ macro_rules! impl_canon_read {
                     Repr::Str(s) => Node::Str(s),
                     Repr::Model(m) => Node::Model(m),
                     Repr::Set(xs) => Node::Set(xs),
-                    Repr::Unsorted(xs) => Node::Unsorted(xs),
+                    Repr::Unsorted(xs) => super::held_node(xs),
                     Repr::Seq(xs) => Node::Seq(xs),
                     Repr::Rec(fs) => Node::Rec(fs),
                     Repr::Fun(kv) => Node::Fun(kv),

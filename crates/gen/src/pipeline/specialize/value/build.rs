@@ -627,7 +627,9 @@ impl<'a> Spec<'a> {
                 |s| s.only_empty_function(id),
                 |s| {
                     let listed = rng.clone();
-                    s.product_of(vec![rng], id, |s, _| build(s, dom, listed))
+                    s.product_of(vec![rng], id, |s, _| {
+                        s.as_written(vec![dom.clone()], id, |s| build(s, dom, listed))
+                    })
                 },
             )
         })

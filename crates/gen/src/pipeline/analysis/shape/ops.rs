@@ -881,7 +881,8 @@ mod tests {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
-            | Node::Unsorted(_) => {
+            | Node::Unsorted(_)
+            | Node::Unlisted(_) => {
                 return None;
             }
         })
