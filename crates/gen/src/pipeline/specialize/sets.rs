@@ -456,7 +456,9 @@ impl<'a> Spec<'a> {
             Collect::Map => match &body.end {
                 End::Yield(v) if varies(v) => Sort::Dynamic,
                 End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
-                End::If { .. } | End::Raise(_) => {
+                // no member gets past the body, so the set is empty wherever the loop ends
+                End::Raise(_) => Sort::Bottom,
+                End::If { .. } => {
                     return unsupported("a set map without a returning body");
                 }
             },

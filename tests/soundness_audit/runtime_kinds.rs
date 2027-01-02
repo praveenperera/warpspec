@@ -739,3 +739,29 @@ Inv == \A i \in DOMAIN q : q[i] \in [SUBSET (SUBSET {1}) -> {0}]"#,
         want: Want::Violates("Inv", (3, 3, 3), &[r#"{"q":"<<>>"}"#, r#"{"q":"<<({} :> 0 @@ {{}} :> 0 @@ {{1}} :> 0 @@ {{}, {1}} :> 0)>>"}"#, r#"{"q":"<<({} :> 0 @@ {{}} :> 0 @@ {{1}} :> 0 @@ {{}, {1}} :> 0), ({} :> 1 @@ {{}} :> 1 @@ {{1}} :> 1 @@ {{}, {1}} :> 1)>>"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// The set map of a body that gives no value for any member is empty until the domain has one
+    a_set_map_whose_body_always_fails, agrees;
+    over_no_member => Case {
+        body: r#"VARIABLES g, x
+Init == g = {} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = {p + 1 : p \in g}"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    over_a_filter => Case {
+        body: r#"VARIABLES g, x
+Init == g = {} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = {p.a : p \in {q \in g : q[1]}}"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    over_a_member_a_run_adds => Case {
+        body: r#"VARIABLES g, x
+Init == g = {} /\ x = 0
+Next == x < 2 /\ x' = x + 1 /\ g' = {p + 1 : p \in (IF x = 1 THEN {TRUE} ELSE {})}"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"g":"{}","x":"0"}"#, r#"{"g":"{}","x":"1"}"#]),
+    },
+}
