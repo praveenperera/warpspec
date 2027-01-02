@@ -1402,6 +1402,10 @@ mod tests {
             assert_eq!(with_width!(w, D, D::W), w);
             assert_eq!(Width::of(w).unwrap().driver(), w);
         }
+        // past 16 words the padding stays within a third of the driver's states
+        for p in WIDTHS.windows(2).filter(|p| p[0] >= 16) {
+            assert!(3 * (p[1] - p[0] - 1) <= p[1], "{} to {}", p[0], p[1]);
+        }
         for words in [0, MAX_WORDS + 1, usize::MAX] {
             assert_eq!(Width::of(words), Err(WidthRefusal { words }));
         }
