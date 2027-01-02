@@ -15,7 +15,7 @@ use super::rep::{Rep, Seen, SeqPack, Universes, index, visit_program};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, bitmask_less, u64v};
 use crate::pipeline::core_ir::CoreProgram;
-use crate::pipeline::types::Sort;
+use crate::pipeline::types::{DeclineReason, Sort};
 
 impl Edit {
     /// Compare the unchanged bits (including the length) and just the replaced scalar.
@@ -518,7 +518,12 @@ impl Lowering<'_> {
     ) -> LR<StagedVal> {
         let u = self.u;
         match rep {
-            Rep::Handle if self.view.is_some() => self.no("an ambiguous handle order under VIEW"),
+            Rep::Handle if self.view.is_some() => Err(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: None,
+                why: "an ambiguous handle order under VIEW".into(),
+            }
+            .into()),
             Rep::Handle => Ok(StagedVal::arena(
                 warpspec_lir::ir::ArenaFn::SymLess,
                 vec![x, y],
