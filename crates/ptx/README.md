@@ -39,6 +39,7 @@ with a `Blocker` before anything runs.
 
 `cargo test -p warpspec-ptx` runs the emitted kernels in a PTX interpreter
 (`crates/ptx/src/test_support.rs`) against the LIR interpreter.
-`crates/ptx/tests/ptxas.rs` assembles them where `ptxas` is installed.
+The ignored tests of `crates/ptx/tests/ptxas.rs` and `crates/ptx/src/tests.rs`
+assemble them with `ptxas`. `docs/releasing.md` has the commands that run them.
 `crates/ptx/fixtures/` holds the specs whose trace kernels
 `crates/ptx/src/tests/trace_sim.rs` compares.

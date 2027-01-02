@@ -144,9 +144,15 @@ pub(super) fn cmp(_: &mut Block<'_, '_>, args: &[V]) -> R<V> {
 
 #[test]
 fn wide_arithmetic_matches_both_halves_and_traps() {
+    let (cases, rows) = arithmetic();
+    assert_eq!(super::run_cases(&cases), (rows, rows, 2));
+}
+
+/// Cases of every 128-bit operation, and the rows they have together
+pub fn arithmetic() -> (Vec<super::case::Case>, usize) {
     use super::{
         case::{Step, chain},
-        run_cases, wm,
+        wm,
     };
     // force carry, borrow, the sign bit, shifts across a word and a quotient adjustment
     let word = 1i128 << 64;
@@ -208,8 +214,5 @@ fn wide_arithmetic_matches_both_halves_and_traps() {
         }
     }
     let expected = values.len() * values.len() * 18;
-    assert_eq!(
-        run_cases(&cases, "wide-arithmetic"),
-        (expected, expected, 2)
-    );
+    (cases, expected)
 }

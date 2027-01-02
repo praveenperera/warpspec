@@ -852,3 +852,219 @@ test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
 change = { weakened = "97dbdb7f5feac7bfc6f94a9a01463dd854341efb136e1901d96dbc549cbec381" }
 protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
 reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
+
+[[replaced]]
+test = "warpspec-cuda/lib::driver::tests::driver_resolves_every_entry_point"
+change = "not_run"
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks only what a check says without a device"
+
+[[replaced]]
+test = "warpspec-cuda/live::live_models_on_the_gpu"
+change = "not_run"
+protected_by = ["warpspec-cuda/live::live_models_fail_their_properties_as_on_the_cpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the kernels on the PTX simulator"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_64_bit_model_without_128_bit_integers"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles the same kind of source with the host's C++ compiler"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_bare_kernel_to_ptx_and_cubin"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles CUDA source with the host's C++ compiler, and nothing to PTX or a CUBIN"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_generated_model_with_a_view"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc::a_generated_model_with_a_view_lowers_to_cuda"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps every check made before NVRTC compiles the source"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_a_model_that_checks_its_pruned_states"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc::a_model_that_checks_its_pruned_states_lowers_to_cuda"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps every check made before NVRTC compiles the source"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_the_bfs_program_around_a_model"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles the models with the host's C++ compiler and a host search"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::compiles_the_wide_and_narrow_integer_helpers"
+change = "not_run"
+protected_by = ["warpspec-cuda/prelude::integer_helpers_match_rust_without_undefined_behavior"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the same helpers on the host"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::refuses_a_target_nvrtc_does_not_support"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc_discovery::discovery_passes_over_an_nvrtc_that_cannot_compile_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the targets of stand-in libraries"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc::reports_the_log_when_the_model_does_not_compile"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_searches_to_tlc_counts_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here compiles working models only, so no CI test reads the log"
+
+[[replaced]]
+test = "warpspec-cuda/nvrtc_discovery::an_installed_nvrtc_compiles_from_a_directory_of_its_own"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc_discovery::a_library_needs_its_builtins_beside_it"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the lookup with a stand-in library"
+
+[[replaced]]
+test = "warpspec-cuda/sim::no_initial_state_walks_nothing"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_simulates_the_cpu_s_behaviors_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here simulates models that have initial states, on the host"
+
+[[replaced]]
+test = "warpspec-cuda/sim::nvrtc_compiles_the_simulation_program"
+change = "not_run"
+protected_by = ["warpspec-cuda/sim::a_step_rule_without_actions_has_no_source"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the check that needed no NVRTC"
+
+[[replaced]]
+test = "warpspec-cuda/sim::walks_the_cpu_s_behaviors_on_the_gpu"
+change = "not_run"
+protected_by = ["warpspec-lir/cuda_host::cuda_simulates_the_cpu_s_behaviors_on_the_host"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the same walks built for the host"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::liveness_modules_emit_and_assemble"
+change = "deleted"
+protected_by = ["warpspec-ptx/lib::tests::every_liveness_module_emits"]
+reason = "It makes every check but the one by ptxas, which no CI job has. The ignored every_simulated_program_assembles makes that one, and docs/releasing.md runs it"
+
+[[replaced]]
+test = "warpspec-ptx/lib::tests::nested_range_step_matches_the_interpreter"
+change = { weakened = "6ff83a2d140b545c007ef67a81386c94d2f3fc8a1805f43ef4dba8eaec91b417" }
+protected_by = ["warpspec-ptx/lib::tests::nested_range_step_matches_the_interpreter"]
+reason = "It makes every check but the one by ptxas, which no CI job has. The ignored every_simulated_program_assembles makes that one, and docs/releasing.md runs it"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::every_model_assembles"
+change = "not_run"
+protected_by = ["warpspec-ptx/lib::tests::searches_match_the_interpreter"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the PTX on the simulator"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::every_width_assembles"
+change = "not_run"
+protected_by = ["warpspec-ptx/ptxas::width_fixtures_emit_without_an_assembler"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here writes the PTX of four widths"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::kernels_with_recursive_calls_and_large_locals_assemble"
+change = "not_run"
+protected_by = ["warpspec-ptx/lib::tests::recursive_calls_and_large_constant_index_locals_match_the_interpreter"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the same functions on the simulator"
+
+[[replaced]]
+test = "warpspec-ptx/ptxas::ordered_cut_assembles"
+change = "not_run"
+protected_by = ["warpspec-ptx/lib::tests::trace_sim::ordered_trace_kernel_matches_the_interpreter"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here runs the trace kernel on the simulator"
+
+[[replaced]]
+test = "warpspec/backend_contract::cuda_compilers"
+change = "not_run"
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device, and now runs on every machine"
+
+[[replaced]]
+test = "warpspec/backend_contract::cuda_compilers"
+change = { weakened = "36a18ca9ab263f724f4b29c5586403a66b9ddff2871de6a7128038bbb0c79438" }
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "It only lost the ways to pass without running"
+
+[[replaced]]
+test = "warpspec/check::a_cuda_violation_is_traced_without_cargo"
+change = "not_run"
+protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here covers direct PTX and a CPU trace, not the retrace after a GPU search"
+
+[[replaced]]
+test = "warpspec/check::a_cuda_violation_is_traced_without_cargo"
+change = { weakened = "4f909c8f471bbf6e6a42fda0b8a3365714042e094b1fdd0c77843c306253bd85" }
+protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
+reason = "It only lost the ways to pass without running"
+
+[[replaced]]
+test = "warpspec/check::an_initial_state_the_constraint_prunes_fails_on_cuda"
+change = "not_run"
+protected_by = ["warpspec/check::an_initial_state_the_constraint_prunes_fails_on_the_cpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks of the CPU's answer"
+
+[[replaced]]
+test = "warpspec/check::compact_and_spill_on_cuda_check_invariants_only_on_new_orbits"
+change = "not_run"
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device"
+
+[[replaced]]
+test = "warpspec/check::cuda_pruned_initial_cli_never_reports_success"
+change = "not_run"
+protected_by = ["warpspec/check::a_cuda_check_of_pruned_states_without_a_device_gives_no_answer"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device, and now runs on every machine"
+
+[[replaced]]
+test = "warpspec/check::cuda_pruned_successor_cli_trims_new_kernels"
+change = "not_run"
+protected_by = ["warpspec/check::a_cuda_check_of_pruned_states_without_a_device_gives_no_answer"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device, and now runs on every machine"
+
+[[replaced]]
+test = "warpspec/check::cuda_pruned_successor_cli_trims_new_kernels"
+change = { weakened = "b28b36cbd2d5ac8d5632db9996d702f306bd36b581795eb2fc6cd5cc44506f51" }
+protected_by = ["warpspec/check::a_cuda_check_of_pruned_states_without_a_device_gives_no_answer"]
+reason = "It only lost the ways to pass without running"
+
+[[replaced]]
+test = "warpspec/check::nvrtc_builds_kernels_ahead_without_a_gpu"
+change = "not_run"
+protected_by = ["warpspec/check::direct_ptx_kernels_cache_apart_from_nvrtc"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the cache of direct PTX"
+
+[[replaced]]
+test = "warpspec/check::nvrtc_names_a_target_it_does_not_support"
+change = "not_run"
+protected_by = ["warpspec-cuda/nvrtc_discovery::discovery_passes_over_an_nvrtc_that_cannot_compile_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here checks the targets of stand-in libraries"
+
+[[replaced]]
+test = "warpspec/check::pruned_state_checks_run_on_the_gpu"
+change = "not_run"
+protected_by = ["warpspec/check::pruned_state_checks_build_for_the_gpu"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks of direct PTX and of the CPU's trace"
+
+[[replaced]]
+test = "warpspec/check::the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses"
+change = "not_run"
+protected_by = ["warpspec/check::direct_ptx_names_an_old_arch_and_keeps_nothing"]
+reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without NVRTC"
+
+[[replaced]]
+test = "warpspec/symmetry_generated::c2c_gpu_matches_tlc_when_device_available"
+change = "deleted"
+protected_by = ["warpspec/symmetry_generated::c2c_generated_count_is_deterministic_across_modes_and_threads"]
+reason = "No CI job has a GPU, and without one it passed with no check. It is now the ignored c2c_gpu_matches_tlc, which docs/releasing.md runs. The test named here checks the CPU"
+
+[[replaced]]
+test = "warpspec/backend_contract::check_spec"
+change = { weakened = "9840079a059411c12a2331a45d08b01c745c890ae07d762acaca636dffd7615d" }
+protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
+reason = "It still validates every report. The schema moved out of it, so that the test named here can use it too"
+
+[[replaced]]
+test = "warpspec/check::gpu_orbit_checks"
+change = { weakened = "7c703d07ed4efe9f2f4c3119ede83765975f5ed90cc0ca3d4e8f41376d1a3778" }
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+reason = "It makes the same checks through a helper that the test named here calls as well"

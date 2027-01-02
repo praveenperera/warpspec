@@ -773,7 +773,7 @@ jobs:
           cargo test --locked --no-fail-fast -p warpspec --test check -- --test-threads=2 metal view_shared_by_a_violating_state frontier_states_with_a_shared_view one_worker_under_a_view_checks view_specs_match_tlc a_model_past_64_words gpu_refuses_by_name
           cargo test --locked --no-fail-fast -p warpspec --test alias -- metal
           cargo test --locked --no-fail-fast -p warpspec --test device_walks -- --include-ignored --test-threads=1
-          cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- c2c_gpu
+          cargo test --locked --no-fail-fast -p warpspec --test symmetry_generated -- --include-ignored c2c_gpu
 
   windows:
     if: needs.test-plan.outputs.run_windows == 'true'

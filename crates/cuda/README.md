@@ -37,4 +37,6 @@ refuses.
 
 ## Tests
 
-`cargo test -p warpspec-cuda` runs without a GPU and skips what needs one.
+`cargo test -p warpspec-cuda` runs without a GPU. The tests that need a device or
+NVRTC are ignored, and fail where it is missing. `docs/releasing.md` has the commands
+that run them.

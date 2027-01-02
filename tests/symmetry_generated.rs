@@ -733,33 +733,14 @@ INVARIANT TypeOK
     }
 }
 
-/// GPU check for `C2c`. A Metal build fails without a GPU. Elsewhere the check is skipped when
-/// no CUDA device is visible, as under `CUDA_VISIBLE_DEVICES=""` on CPU-only CI
+/// `C2c` on the GPU, Metal's or CUDA's
 #[test]
-fn c2c_gpu_matches_tlc_when_device_available() {
-    if std::env::var("CUDA_VISIBLE_DEVICES")
-        .map(|v| v.trim().is_empty())
-        .unwrap_or(false)
-        && !cfg!(target_os = "macos")
-    {
-        return;
-    }
+#[ignore = "needs a GPU"]
+fn c2c_gpu_matches_tlc() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (spec, cfg) = write_spec(dir.path(), "C2c", C2C_TLA, C2C_CFG);
     let o = run(&["check", arg(&spec), arg(&cfg), "--gpu", "--json"]);
     let v = json(&o);
-    if o.status.code() != Some(0)
-        && v["result"] == "stopped"
-        && matches!(
-            v["error"]["kind"].as_str(),
-            Some("gpu_unavailable" | "device")
-        )
-    {
-        if cfg!(all(target_os = "macos", feature = "metal")) {
-            panic!("GPU C2c: {v}");
-        }
-        return;
-    }
     assert_eq!(o.status.code(), Some(0), "GPU C2c: {v}");
     assert_eq!(v["result"], "ok", "GPU C2c: {v}");
     assert_eq!(counts(&v), (12_288, 28_672, 2), "GPU C2c: {v}");

@@ -41,6 +41,13 @@ fn fixture(cfg: &str) -> tempfile::TempDir {
     dir
 }
 
+static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+    jsonschema::draft202012::new(
+        &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
+    )
+    .unwrap()
+});
+
 fn check_spec(
     name: &str,
     tla: &str,
@@ -49,12 +56,6 @@ fn check_spec(
     cuda: Option<&str>,
     exit: i32,
 ) -> Value {
-    static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-        jsonschema::draft202012::new(
-            &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
-        )
-        .unwrap()
-    });
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
     fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
@@ -338,17 +339,31 @@ fn metal_and_automatic_selection() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
+fn a_forced_check_without_a_cuda_device_is_refused() {
+    let dir = fixture("");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "Cut.tla", "--json", "--gpu"])
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("WARPSPEC_TIER0", "off")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .output()
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    SCHEMA.validate(&r).unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(out.status.code(), Some(1), "{r}");
+    assert_eq!(r["exit_code"], 1);
+    assert_eq!(r["error"]["kind"], "gpu_unavailable");
+    assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
+    assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn cuda_compilers() {
-    if warpspec_cuda::driver::Driver::load()
-        .and_then(|driver| driver.device(0))
-        .is_err()
-    {
-        let r = check("", &["--gpu"], None, 1);
-        assert_eq!(r["error"]["kind"], "gpu_unavailable");
-        assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
-        assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
-        return;
-    }
     for compiler in ["ptx", "nvrtc"] {
         cut(&["--gpu"], Some(compiler), "gpu", None);
         check_unsupported_gpu_evidence_falls_back_to_tlc(Some(compiler));

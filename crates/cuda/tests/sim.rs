@@ -1,27 +1,20 @@
 //! `--simulate` on an NVIDIA GPU: NVRTC compiles cu/sim.cuh around the generator's CUDA
 //! lowering of checked-in models, and its walks must be the CPU's from the same seed, so their
 //! counts are those `warpspec check --simulate` gives on the CPU, whatever the chunk size.
-//! Skipped with a note where no NVRTC is installed or no device runs the kernels;
+//! The tests that need NVRTC or a device are ignored;
 //! lir/tests/cuda_host.rs checks the same walks built for the host everywhere
 
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
 use warpspec_cuda::compile::{compile_program, options};
-use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
+use warpspec_cuda::nvrtc::Nvrtc;
 use warpspec_cuda::search::SearchError;
 use warpspec_cuda::sim::{CHUNK, ERR_DEADLOCK, ERR_INVARIANT, Options, Simulator};
 use warpspec_cuda::{Model, Program, StepRule};
 use warpspec_lir::Dialect;
 
-fn nvrtc() -> Option<Nvrtc> {
-    match Nvrtc::load() {
-        Ok(n) => Some(n),
-        Err(e @ NvrtcError::Missing { .. }) => {
-            eprintln!("skipped: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
+fn nvrtc() -> Nvrtc {
+    Nvrtc::load().unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn compile_file(name: &str, spec: &std::path::Path, cfg: &std::path::Path) -> Model {
@@ -89,8 +82,9 @@ fn target(nvrtc: &Nvrtc) -> String {
 
 /// The simulation program compiles to PTX for any target, with no device
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 fn nvrtc_compiles_the_simulation_program() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let model = lowered("trace_diehard");
     let arch = target(&nvrtc).replace("sm_", "compute_");
     for rule in [by_action(&model), StepRule::Successor] {
@@ -111,9 +105,19 @@ fn nvrtc_compiles_the_simulation_program() {
             assert!(ptx.contains(&format!(".entry {k}(")), "{k}");
         }
     }
-    // a rule its tables have no room for is refused before any compile
+}
+
+/// A rule the simulation's tables have no room for is refused before any compile
+#[test]
+fn a_step_rule_without_actions_has_no_source() {
+    let model = lowered("trace_diehard");
     let none = StepRule::Action { actions: 0 };
     assert!(model.program_source(Program::Simulate(none)).is_err());
+    assert!(
+        model
+            .program_source(Program::Simulate(by_action(&model)))
+            .is_ok()
+    );
 }
 
 /// The rule `--simulate` steps the model by
@@ -124,25 +128,15 @@ fn by_action(model: &Model) -> StepRule {
     }
 }
 
-/// `model`'s simulation kernels on device 0, or None with a note when there is none
-fn simulator_of(nvrtc: &Nvrtc, model: &Model, rule: StepRule) -> Option<Simulator> {
-    let arch = match warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0)) {
-        Ok(dev) => dev.arch(),
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            return None;
-        }
-    };
+/// `model`'s simulation kernels on device 0
+fn simulator_of(nvrtc: &Nvrtc, model: &Model, rule: StepRule) -> Simulator {
+    let arch = warpspec_cuda::driver::Driver::load()
+        .and_then(|d| d.device(0))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .arch();
     let kernels = compile_program(nvrtc, model, Program::Simulate(rule), &arch, None)
         .unwrap_or_else(|e| panic!("{e}"));
-    match Simulator::open(&kernels, 0) {
-        Ok(s) => Some(s),
-        Err(SearchError::Device(e)) => {
-            eprintln!("skipped: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
+    Simulator::open(&kernels, 0).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
@@ -157,17 +151,16 @@ fn opts(model: &Model, traces: u64, depth: u64, seed: u64) -> Options {
 }
 
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn walks_the_cpu_s_behaviors_on_the_gpu() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let model = lowered("trace_diehard");
     // the lowest failing behavior and the states the CPU counts up to it
     for (rule, behavior, states) in [
         (by_action(&model), 265, 7976),
         (StepRule::Successor, 230, 6909),
     ] {
-        let Some(sim) = simulator_of(&nvrtc, &model, rule) else {
-            return;
-        };
+        let sim = simulator_of(&nvrtc, &model, rule);
         let o = opts(&model, 2000, 30, 7);
         let out = sim.run(&o).expect("the walks run");
         let failed = out.failed.expect("the jugs reach 4 gallons");
@@ -211,9 +204,7 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     }
 
     let model = lowered("trace_widedead");
-    let Some(sim) = simulator_of(&nvrtc, &model, by_action(&model)) else {
-        return;
-    };
+    let sim = simulator_of(&nvrtc, &model, by_action(&model));
     let out = sim.run(&opts(&model, 50, 100, 1)).unwrap();
     assert_eq!(out.failed.map(|f| f.err), Some(ERR_DEADLOCK));
 }
@@ -221,8 +212,9 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
 /// With no initial state neither the walks nor a replay start, as the kernels would read past
 /// Init's buffer
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn no_initial_state_walks_nothing() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let mut raw = warpspec_gen::fixtures::width(1).into_module();
     raw.meta.init.clear();
     raw.meta.init_generated = 0;
@@ -232,9 +224,7 @@ fn no_initial_state_walks_nothing() {
         .expect("CUDA lower")
         .into_runnable();
     let model = Model::from_runnable(&runnable).expect("sealed model");
-    let Some(sim) = simulator_of(&nvrtc, &model, StepRule::Successor) else {
-        return;
-    };
+    let sim = simulator_of(&nvrtc, &model, StepRule::Successor);
     let o = opts(&model, 10, 5, 1);
     for e in [sim.run(&o).err(), sim.replay(&o, 0, 5).err()] {
         assert!(

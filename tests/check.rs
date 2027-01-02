@@ -983,10 +983,18 @@ fn compact_and_spill_check_invariants_only_on_new_orbits_with_rustc() {
     cpu_orbit_checks("rustc");
 }
 
-/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC,
-/// where a device runs them. Metal's is in `metal::`
+/// The command refuses the orbit cases on a GPU, with or without a device
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
+fn compact_and_spill_of_orbits_are_refused_on_a_gpu() {
+    gpu_refuses_orbit_checks(&spill_dir("compact-sym-defer-refused"));
+}
+
+/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC.
+/// Metal's is in `metal::`
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn compact_and_spill_on_cuda_check_invariants_only_on_new_orbits() {
     gpu_orbit_checks();
 }
@@ -1147,18 +1155,24 @@ fn gpu_refuses_flag(args: &[&str], flag: &str) {
 /// flags by name, and the device searches run on the model the check compiles
 fn gpu_orbit_checks() {
     let dir = spill_dir("compact-sym-defer-gpu");
+    gpu_refuses_orbit_checks(&dir);
+    device_orbit_checks(&dir);
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
+/// Asserts that the command refuses `orbit_cases` on a GPU, leaving nothing in `dir`
+fn gpu_refuses_orbit_checks(dir: &Path) {
     for c in &orbit_cases() {
         gpu_refuses_flag(
             &[&["check", c.spec, c.cfg][..], ORBIT_COMPACT].concat(),
             "--compact",
         );
         gpu_refuses_flag(
-            &[&["check", c.spec, c.cfg][..], &orbit_spill(&dir)].concat(),
+            &[&["check", c.spec, c.cfg][..], &orbit_spill(dir)].concat(),
             "--spill",
         );
     }
-    device_orbit_checks(&dir);
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+    assert_eq!(std::fs::read_dir(dir).expect("spill dir").count(), 0);
 }
 
 /// The repository file at `path`
@@ -1214,27 +1228,15 @@ fn device_orbit_checks(dir: &Path) {
     }
 }
 
-/// Skipped where no CUDA device runs a search
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn device_orbit_checks(dir: &Path) {
     use cuda_fixture::device::CudaCompiler;
     use warpspec_abi::ERR_INVARIANT;
-    use warpspec_cuda::{Program, driver::Driver, search};
+    use warpspec_cuda::{Program, search};
     use warpspec_gpu::LevelStop;
 
-    let dev = match Driver::load().and_then(|d| d.device(0)) {
-        Ok(dev) => dev,
-        Err(e) => {
-            eprintln!("skipped: no GPU runs the search here: {e}");
-            return;
-        }
-    };
-    let mut compilers = vec![CudaCompiler::DirectPtx];
-    match warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
-        Ok(_) => compilers.push(CudaCompiler::Nvrtc),
-        Err(e) => eprintln!("no NVRTC on this machine ({e}): only direct PTX runs"),
-    }
-    for compiler in compilers {
+    let dev = cuda_fixture::device();
+    for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
         for c in &orbit_cases() {
             let model = cuda_model(&[c.spec, c.cfg], Some(16));
             let kernels =
@@ -5380,15 +5382,12 @@ TypeOK == \A i \in 1..5 : f[i] \in {0, 30000, 60000}
 const WIDE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
 
 /// The direct PTX emitter names an arch older than sm_70 it does not write for, keeping
-/// nothing, and an NVRTC on this machine compiles the same model for it or names the targets
-/// it has
+/// nothing
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
-    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
-
+fn direct_ptx_names_an_old_arch_and_keeps_nothing() {
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
+    let [ptx, _] = kernel_dirs(cache.path());
     let model = cuda_model(&JUGS, None);
     let err = compile_direct_error(&model, "sm_61", &ptx);
     assert_eq!(
@@ -5396,14 +5395,20 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         "the direct PTX backend targets sm_70 and newer, not sm_61"
     );
     assert!(!cache.path().join("v1/ptx").exists());
-    let nvrtc = match Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC on this machine ({e}): its half is skipped");
-            return;
-        }
-    };
-    match compile(&nvrtc, &model, "sm_61", Some(&cuda)) {
+}
+
+/// NVRTC compiles the model `direct_ptx_names_an_old_arch_and_keeps_nothing` refuses, or names
+/// the targets it has
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
+    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
+
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let [_, cuda] = kernel_dirs(cache.path());
+    let nvrtc = Nvrtc::load().expect("NVRTC");
+    match compile(&nvrtc, &cuda_model(&JUGS, None), "sm_61", Some(&cuda)) {
         Ok(kernels) => has_kernels(kernels.ptx().expect("the PTX"), &SEARCH_KERNELS),
         Err(CompileError::UnsupportedArch {
             arch, supported, ..
@@ -5545,16 +5550,15 @@ fn direct_ptx_writes_the_simulation_without_nvrtc() {
     assert!(!cache.path().join("v1/cuda").exists());
 }
 
-/// Direct PTX's kernels are cached under `ptx/`, apart from NVRTC's `cuda/`: an NVRTC build of
-/// the same model (where there is one) keys and stores its own, and a second PTX build reads
-/// its PTX back, keyed by the model, so it emits nothing
+/// Direct PTX's kernels are cached under `ptx/`, apart from NVRTC's `cuda/`, and a second PTX
+/// build reads its PTX back, keyed by the model, so it emits nothing
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn direct_ptx_kernels_cache_apart_from_nvrtc() {
-    use warpspec_cuda::compile::{compile, compile_direct};
+    use warpspec_cuda::compile::compile_direct;
 
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
+    let [ptx, _] = kernel_dirs(cache.path());
     let model = cuda_model(&JUGS, None);
     let build = || compile_direct(&model, "sm_89", Some(&ptx)).expect("the kernels");
     let cold = build();
@@ -5573,17 +5577,23 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     let damaged = build();
     assert!(!damaged.cached());
     assert_eq!(damaged.ptx(), cold.ptx());
+}
 
-    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC here ({e}): the NVRTC half is skipped");
-            return;
-        }
-    };
+/// NVRTC keys and stores its own build of a model that direct PTX has already built
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_kernels_cache_apart_from_direct_ptx() {
+    use warpspec_cuda::compile::{compile, compile_direct};
+
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let [ptx, cuda] = kernel_dirs(cache.path());
+    let model = cuda_model(&JUGS, None);
+    let direct = compile_direct(&model, "sm_89", Some(&ptx)).expect("the kernels");
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     let other = compile(&nvrtc, &model, "sm_89", Some(&cuda)).expect("the kernels");
     assert!(!other.cached());
-    assert_ne!(other.key(), cold.key());
+    assert_ne!(other.key(), direct.key());
     assert!(cuda.path().join(format!("{}.ptx", other.key())).exists());
 }
 
@@ -5599,17 +5609,12 @@ fn install_nvrtc_is_refused_with_consent_given() {
 /// On a machine with NVRTC and no GPU a model's kernels compile in this process for the arch
 /// asked for, and a second build of it loads them from the cache
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     use warpspec_cuda::{compile, nvrtc::Nvrtc};
 
-    let nvrtc = match Nvrtc::load() {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("skipped: no NVRTC on this machine ({e})");
-            return;
-        }
-    };
+    let nvrtc = Nvrtc::load().expect("NVRTC");
     // the newest target this NVRTC has, so the test runs with whichever toolkit is installed
     let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
     let arch = format!("sm_{}", archs.last().expect("a target"));
@@ -5637,15 +5642,10 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
 /// A target the installed NVRTC does not compile for is refused with the toolkit and the
 /// targets it has named, not as a fault in the model's lowering
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_names_a_target_it_does_not_support() {
-    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("skipped: no NVRTC on this machine ({e})");
-            return;
-        }
-    };
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     let err = match warpspec_cuda::compile(&nvrtc, &cuda_model(&JUGS, None), "sm_10", None) {
         Ok(_) => panic!("NVRTC compiled for sm_10"),
         Err(e) => e,
@@ -5663,8 +5663,9 @@ fn nvrtc_names_a_target_it_does_not_support() {
 
 /// A violation the exhaustive CUDA search finds gets its counterexample trace from the
 /// zero-rustc CPU runner, with no cargo on PATH: the search's rerun lowers the model for the
-/// Cranelift JIT as a CPU check does. Skipped where no CUDA device runs the search
+/// Cranelift JIT as a CPU check does
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(target_os = "linux")]
 fn a_cuda_violation_is_traced_without_cargo() {
     let cache = tempfile::tempdir().expect("a temporary directory");
@@ -5685,10 +5686,6 @@ fn a_cuda_violation_is_traced_without_cargo() {
         .output()
         .expect("run warpspec");
     let v = json(&out);
-    if v["error"]["kind"] == "gpu_unavailable" {
-        eprintln!("skipped: no CUDA device runs the search here: {v}");
-        return;
-    }
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
@@ -5702,67 +5699,72 @@ fn a_cuda_violation_is_traced_without_cargo() {
     );
 }
 
+/// `warpspec check` of TracePruned with `backend`, and the exit code it gives
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn check_trace_pruned(backend: &str) -> (Option<i32>, Value) {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
+        .args(["check", "specs/regress/TracePruned.tla", "--json", backend])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_INSTALL_NVRTC")
+        .stdin(std::process::Stdio::null())
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    (out.status.code(), json(&out))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const TRACE_PRUNED: [&str; 2] = [
+    "specs/regress/TracePruned.tla",
+    "specs/regress/TracePruned.cfg",
+];
+
+/// The kernels that check the states a CONSTRAINT prunes, and end a counterexample at one
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const PRUNED_KERNELS: [&str; 4] = ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+
 /// A model that checks the states its CONSTRAINT prunes, as TLC does, builds for direct PTX
-/// and NVRTC, whose kernels make those checks and whose trace kernels end a counterexample at
-/// the pruned state; where a CUDA device runs the search it finds TLC's violation with the
-/// CPU runner's trace, reconstructed on the GPU
+/// with the kernels that make those checks, and the CPU's trace ends at the pruned state
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn pruned_state_checks_run_on_the_gpu() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let check = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args(["check", "specs/regress/TracePruned.tla", "--json"])
-            .args(extra)
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .env_remove("WARPSPEC_NO_GPU")
-            .env_remove("WARPSPEC_INSTALL_NVRTC")
-            .stdin(std::process::Stdio::null())
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        (out.status.code(), json(&out))
-    };
-
-    let model = cuda_model(
-        &[
-            "specs/regress/TracePruned.tla",
-            "specs/regress/TracePruned.cfg",
-        ],
-        None,
-    );
-    let traced = ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+fn pruned_state_checks_build_for_the_gpu() {
+    let model = cuda_model(&TRACE_PRUNED, None);
     let direct = warpspec_cuda::compile::compile_direct(&model, "sm_89", None).expect("PTX");
-    has_kernels(direct.ptx().expect("the PTX"), &traced);
-    match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(nvrtc) => {
-            let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
-            let arch = format!("sm_{}", archs.last().expect("a target"));
-            let built = warpspec_cuda::compile(&nvrtc, &model, &arch, None).expect("kernels");
-            has_kernels(built.ptx().expect("the PTX"), &traced);
-        }
-        Err(e) => eprintln!("no NVRTC on this machine ({e}): the NVRTC build is skipped"),
-    }
+    has_kernels(direct.ptx().expect("the PTX"), &PRUNED_KERNELS);
 
     // TLC: Inv is violated at x = 4, a successor Small prunes
-    let (code, cpu) = check(&["--cpu"]);
+    let (code, cpu) = check_trace_pruned("--cpu");
     assert_eq!(code, Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
     let trace = cpu["trace"].as_array().expect("a trace");
     assert_eq!(trace.len(), 3, "{cpu}");
     assert_eq!(trace[2]["pruned"], true, "{cpu}");
     assert_eq!(trace[2]["tla"]["r"], "[a |-> 4, b |-> \"hi\"]", "{cpu}");
+}
 
-    let (code, v) = check(&["--gpu"]);
-    if v["error"]["kind"] == "gpu_unavailable" {
-        eprintln!("skipped: no CUDA device runs the search here: {v}");
-        return;
-    }
+/// NVRTC builds the same kernels as `pruned_state_checks_build_for_the_gpu`, and the search
+/// finds TLC's violation with the CPU's trace, reconstructed on the GPU
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn pruned_state_checks_run_on_the_gpu() {
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    let arch = format!("sm_{}", archs.last().expect("a target"));
+    let model = cuda_model(&TRACE_PRUNED, None);
+    let built = warpspec_cuda::compile(&nvrtc, &model, &arch, None).expect("kernels");
+    has_kernels(built.ptx().expect("the PTX"), &PRUNED_KERNELS);
+
+    let (_, cpu) = check_trace_pruned("--cpu");
+    let (code, v) = check_trace_pruned("--gpu");
     assert_eq!(code, Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
     assert_eq!(v["trace"], cpu["trace"], "{v}");
     assert!(
         !v["notes"].to_string().contains("the CPU runner"),
@@ -5779,8 +5781,42 @@ pub mod cuda_fixture;
 #[path = "metal_matrix/fixture.rs"]
 pub mod metal_fixture;
 
-/// A forced GPU check must refuse cleanly or return TLC's pruned initial violation
+/// A forced GPU check without a device refuses, with no part of an answer
 #[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_cuda_check_of_pruned_states_without_a_device_gives_no_answer() {
+    for spec in [
+        "specs/regress/SpillAllPruned.tla",
+        "specs/regress/SpillFullPruned.tla",
+    ] {
+        let cache = tempfile::tempdir().unwrap();
+        let out = warpspec(&["check", spec, "--gpu", "--json", "--cache-dir"])
+            .arg(cache.path())
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .output()
+            .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["exit_code"], 1, "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        for field in [
+            "stats",
+            "backend",
+            "violation",
+            "trace",
+            "lasso_trace",
+            "simulation",
+        ] {
+            assert!(v[field].is_null(), "{field}: {v}");
+        }
+    }
+}
+
+/// A forced GPU check returns TLC's pruned initial violation
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn cuda_pruned_initial_cli_never_reports_success() {
     let spec = "specs/regress/SpillAllPruned.tla";
@@ -5790,42 +5826,22 @@ fn cuda_pruned_initial_cli_never_reports_success() {
         .output()
         .unwrap();
     let gpu = json(&out);
-    assert_eq!(gpu["exit_code"], out.status.code().unwrap(), "{gpu}");
+    assert_eq!(out.status.code(), Some(12), "{gpu}");
+    assert_eq!(gpu["exit_code"], 12, "{gpu}");
     assert!(gpu["stats"].is_null(), "{gpu}");
-    match out.status.code() {
-        Some(1) => {
-            assert_eq!(gpu["result"], "stopped", "{gpu}");
-            assert_eq!(gpu["gpu_ineligible"]["outcome"], "refused", "{gpu}");
-            for field in ["backend", "violation", "trace", "lasso_trace", "simulation"] {
-                assert!(gpu[field].is_null(), "{field}: {gpu}");
-            }
-        }
-        Some(12) => {
-            let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
-            let cpu = json(&reference);
-            assert_eq!(reference.status.code(), Some(12), "{cpu}");
-            assert_eq!(gpu["result"], "violation", "{gpu}");
-            assert_eq!(gpu["backend"], "gpu", "{gpu}");
-            assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
-            assert_eq!(gpu["trace"], cpu["trace"], "{gpu}");
-        }
-        _ => panic!("unexpected GPU result: {gpu}"),
-    }
+    assert_eq!(gpu["result"], "violation", "{gpu}");
+    assert_eq!(gpu["backend"], "gpu", "{gpu}");
+    assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
+    assert_eq!(gpu["trace"], pruned_initial_on_the_cpu()["trace"], "{gpu}");
 }
 
 /// A cold kernel write trims the cache even when the search ends at a pruned successor
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn cuda_pruned_successor_cli_trims_new_kernels() {
     let dir = tempfile::tempdir().unwrap();
     for (compiler, area) in [("ptx", "v1/ptx"), ("nvrtc", "v1/cuda")] {
-        if compiler == "nvrtc" {
-            let dev = cuda_fixture::device();
-            if let Err(error) = warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
-                eprintln!("skipped NVRTC comparison: {error}");
-                continue;
-            }
-        }
         let out = warpspec(&[
             "check",
             "specs/regress/SpillFullPruned.tla",
@@ -5839,20 +5855,6 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
         .output()
         .unwrap();
         let v = json(&out);
-        if v["error"]["kind"] == "gpu_unavailable" {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            return;
-        }
-        if compiler == "ptx"
-            && v["error"]["kind"] == "build"
-            && let Ok(dev) = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0))
-            && let (major, minor) = dev.compute_capability()
-            && major * 10 + minor < warpspec_ptx::MIN_SM as i32
-        {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            eprintln!("skipped CUDA CLI check on pre-Volta GPU {}", dev.arch());
-            continue;
-        }
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["backend"], "gpu", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
@@ -5863,51 +5865,43 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
     }
 }
 
-/// TLC fails on Init's only state even though the constraint leaves no state to expand.
-/// The CUDA matrix also checks this endpoint in compact, spill and simulation kernels
-#[test]
+/// The interpreter's report of SpillAllPruned, whose only initial state the constraint prunes
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
-    use cuda_fixture::device::CudaCompiler;
-    use warpspec_cuda::{CompileError, driver::Driver};
-
+fn pruned_initial_on_the_cpu() -> Value {
     let spec = "specs/regress/SpillAllPruned.tla";
     let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
     let cpu = json(&reference);
     assert_eq!(reference.status.code(), Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
+    cpu
+}
+
+/// TLC fails on Init's only state even though the constraint leaves no state to expand
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_the_cpu() {
+    let cpu = pruned_initial_on_the_cpu();
     assert_eq!(cpu["trace"].as_array().unwrap().len(), 1);
     assert_eq!(cpu["trace"][0]["pruned"], true);
     assert_eq!(cpu["trace"][0]["tla"]["x"], "1");
     assert!(cpu["stats"].is_null());
-    // this suite also runs on CPU hosts. cuda_matrix requires the device unconditionally
-    if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
-        eprintln!("skipped CUDA comparison because WARPSPEC_NO_GPU is set");
-        return;
-    }
-    let dev = match Driver::load().and_then(|driver| driver.device(0)) {
-        Ok(dev) => dev,
-        Err(error) => {
-            eprintln!("skipped CUDA comparison: {error}");
-            return;
-        }
-    };
+}
+
+/// The CUDA kernels fail on the same state with the CPU's trace, in the plain, compact, spill
+/// and simulation programs
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
+    use cuda_fixture::device::CudaCompiler;
+
+    let cpu = pruned_initial_on_the_cpu();
+    let dev = cuda_fixture::device();
     for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let rendered = match cuda_fixture::initial(&dev, backend) {
-            Ok(rendered) => rendered,
-            Err(error @ CompileError::ArchTooOld { .. }) => {
-                eprintln!("skipped CUDA comparison: {error}");
-                continue;
-            }
-            Err(error @ (CompileError::Nvrtc(_) | CompileError::UnsupportedArch { .. })) => {
-                eprintln!("skipped NVRTC comparison: {error}");
-                continue;
-            }
-            Err(error) => panic!("{backend:?}: {error}"),
-        };
+        let rendered =
+            cuda_fixture::initial(&dev, backend).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
         assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
-        eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
     }
 }
 

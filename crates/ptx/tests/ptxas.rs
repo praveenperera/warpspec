@@ -2,9 +2,8 @@
 //! `WARPSPEC_PTX_MODELS` lists) and a synthetic model of each width 1..=64 words emits PTX
 //! that ptxas assembles for sm_75, sm_80, sm_89 and sm_120, the architectures the CUDA backend
 //! meets most: the search's module, its counterexample kernels included, and the
-//! simulation's, a model that checks pruned states lowered with those checks. Skipped, saying
-//! so, where there is no ptxas: `WARPSPEC_PTXAS` names it, else /usr/local/cuda/bin/ptxas or
-//! one on PATH
+//! simulation's, a model that checks pruned states lowered with those checks. The tests that run
+//! ptxas are ignored: `WARPSPEC_PTXAS` names it, else /usr/local/cuda/bin/ptxas or one on PATH
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,13 +16,13 @@ use warpspec_ptx::{Target, emit, emit_simulation, emit_skipping_pruned_checks};
 #[path = "support/packed.rs"]
 mod packed;
 
-fn ptxas() -> Option<PathBuf> {
+fn ptxas() -> PathBuf {
     if let Some(p) = std::env::var_os("WARPSPEC_PTXAS") {
-        return Some(p.into());
+        return p.into();
     }
     let cuda = PathBuf::from("/usr/local/cuda/bin/ptxas");
     if cuda.is_file() {
-        return Some(cuda);
+        return cuda;
     }
     match Command::new("ptxas").arg("--version").output() {
         Ok(output) => {
@@ -31,9 +30,8 @@ fn ptxas() -> Option<PathBuf> {
                 output.status.success(),
                 "ptxas --version failed: {output:?}"
             );
-            Some("ptxas".into())
+            "ptxas".into()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => panic!("cannot run ptxas: {e}"),
     }
 }
@@ -177,11 +175,9 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
+#[ignore = "needs ptxas: run with --ignored where it is installed"]
 fn every_model_assembles() {
-    let Some(ptxas) = ptxas() else {
-        eprintln!("skipped: no ptxas");
-        return;
-    };
+    let ptxas = ptxas();
     let dir = scratch("ptxas-models");
     let models = packed::compiled_models();
     let mut failed = failures(models, |(name, m, _), arch| {
@@ -196,11 +192,9 @@ fn every_model_assembles() {
 }
 
 #[test]
+#[ignore = "needs ptxas: run with --ignored where it is installed"]
 fn ordered_cut_assembles() {
-    let Some(ptxas) = ptxas() else {
-        eprintln!("skipped: no ptxas");
-        return;
-    };
+    let ptxas = ptxas();
     let (m, _) = packed::recorded("ordered_cut").expect("compile OrderedCut");
     let dir = scratch("ptxas-ordered-cut");
     let failed = failures(&[m], |m, arch| {
@@ -214,11 +208,9 @@ fn ordered_cut_assembles() {
 }
 
 #[test]
+#[ignore = "needs ptxas: run with --ignored where it is installed"]
 fn every_width_assembles() {
-    let Some(ptxas) = ptxas() else {
-        eprintln!("skipped: no ptxas");
-        return;
-    };
+    let ptxas = ptxas();
     let dir = scratch("ptxas-widths");
     let widths: Vec<_> = (1..=64)
         .map(|w| (w, warpspec_gen::fixtures::width(w)))
@@ -248,12 +240,13 @@ mod outlined;
 mod spill;
 
 #[test]
+#[ignore = "needs ptxas: run with --ignored where it is installed"]
 fn kernels_with_recursive_calls_and_large_locals_assemble() {
     use warpspec_lir::{
         build::{ModuleBuilder, StagedArg as A, StagedVal as V},
         ir::{Int, Pass, Ty},
     };
-    let Some(ptxas) = ptxas() else { return };
+    let ptxas = ptxas();
     let dir = scratch("ptxas-calls");
     let mut model = warpspec_gen::fixtures::width(1).into_module();
     let mut m = ModuleBuilder::new();
