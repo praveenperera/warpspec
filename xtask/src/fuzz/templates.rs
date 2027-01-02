@@ -1814,7 +1814,7 @@ Inv == x > 0"#
     }
     let n = rng.range(2, 12);
     let (feature, init, check, config) = match rng.below(8) {
-        0 if rng.chance(1, 2) => return init_part_error(rng, n),
+        0 | 4 if rng.chance(1, 2) => return init_part_error(rng, n),
         0 => (
             "late_init",
             r"x \in 0..N \/ x = 1 \div 0",
