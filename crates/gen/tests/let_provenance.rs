@@ -344,7 +344,8 @@ Keep == IF v = FromCBOR(<<1>>) THEN PrintT(v) ELSE v = 0",
     .declines(End::Pass, (2, 2, 2), Decline::Feature);
 }
 
-/// 200 pure calls beside one print, which TLC makes once though the binding is read twice
+/// 200 pure calls beside one print, which TLC makes once though the binding is read twice, and
+/// not at all in the step whose first conjunct is false
 #[test]
 fn a_print_bound_beside_many_calls_is_made_once() {
     let m = Case::new(
@@ -360,7 +361,7 @@ TypeOK == x \in 0..1"#,
         TYPED,
     )
     .compiles(End::Pass, (2, 3, 2));
-    assert_eq!(m.prints(), [[r#""once""#], [r#""once""#]]);
+    assert_eq!(m.prints(), [[r#""once""#]]);
 }
 
 /// Inner bindings shadow parameters and capture the binding in scope where they are written

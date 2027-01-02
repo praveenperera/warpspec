@@ -1970,6 +1970,7 @@ mod tests {
             claims: &SpanClaims::new(2, false).unwrap(),
             checks: Checks { deadlock: false, actions: false, plain: true },
             live: false,
+            lent: None,
             cut: &Apart(AtomicU32::new(NONE)),
         };
         let mut worker = Spans::<FanSpike>::new_worker().into_inner().unwrap();

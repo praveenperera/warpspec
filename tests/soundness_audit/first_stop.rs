@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::evaluation_order::{Answer, assert_answer};
 use crate::harness::{AUTO_COLD, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, tlc, write_spec};
 
 /// TLC (2026.11.28): x = 0 expands first, so Inv fails at x = 2 before the deadlock at x = 1,
 /// exit 12, `[Seen |-> 1, Never |-> 0]`

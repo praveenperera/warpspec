@@ -3684,8 +3684,8 @@ Next == LET a == PrintT("let_arg") IN Op(a)
         )
     );
 
-    // a zero-arity effectful LET still evaluated in the search declines
-    for (name, spec) in [
+    // TLC prints at each use of a LET the search evaluates, and once where a value keeps it
+    for (name, spec, printed) in [
         (
             "let_arg_effect_action",
             r#"---- MODULE LetArgEffectAction ----
@@ -3696,6 +3696,7 @@ Init == x = 0
 Next == TRUE /\ (LET a == PrintT("let_arg") IN Op(a))
 ====
 "#,
+            vec![&["\"let_arg\""][..]; 4],
         ),
         (
             "let_local_effect_action",
@@ -3706,6 +3707,7 @@ Init == x = 0
 Next == LET a == PrintT("let_local") IN a /\ a /\ x' = 1
 ====
 "#,
+            vec![&["\"let_local\""][..]; 4],
         ),
         (
             "let_arg_effect_value",
@@ -3717,6 +3719,7 @@ Init == x = 0
 Next == x' = (LET a == Print("v", 1) IN Op(a))
 ====
 "#,
+            vec![&["\"v\"", "1"][..]; 2],
         ),
     ] {
         let ran = run(
@@ -3726,11 +3729,10 @@ Next == x' = (LET a == Print("v", 1) IN Op(a))
             |_| vec![(Sort::Int, int(0, 2))],
             ModelPurpose::VerdictReady,
         );
-        assert!(
-            matches!(ran.core, Err(Declined::Effect)),
-            "{name}: effectful zero-arity LET must decline as Effect: {:?}",
-            ran.core
-        );
+        let (found, prints) = both_printing(&ran);
+        assert_eq!((found.distinct, found.generated), (2, 3), "{name}");
+        assert_eq!(prints, printed, "{name}");
+        assert_eq!(reference(&ran).report.prints.values(), printed, "{name}");
     }
 
     // 4. Non-integer membership in an empty interval returns FALSE, never EvalError
@@ -4185,5 +4187,5 @@ Keep == x = 1
         Verdict::InvariantError { .. }
     ));
     let m = verdict(&pruned);
-    assert!(m.meta.runtime && m.meta.one_worker);
+    assert!(m.meta.runtime && !m.meta.one_worker);
 }

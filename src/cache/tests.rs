@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     device::{CudaCompiler, cuda::KernelCache},
+    dispatch::CPU_REQUEST,
     request::{CacheLimit, CachePolicy},
 };
 use warpspec_cachefile::Replace;

@@ -160,6 +160,7 @@ fn finish(mut hash: Sha256, compiler: &str) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::CPU_REQUEST;
     use std::fs;
     use warpspec_gen::pipeline;
     use warpspec_interp::{RunConfig, StartupOutcome, Stop, startup};
