@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::Options;
 use crate::bench::cli::SearchTotals;
-use crate::bench::cli::completion::{Expected, Probe};
+use crate::bench::cli::completion::{Expected, Gap, Mode, Probe};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +18,38 @@ struct Manifest {
     anchors: Vec<String>,
     rotation: Rotation,
     scaling: Scaling,
+    /// Seconds for a model that finishes, but not safely within the default limit
+    #[serde(default)]
+    limits: BTreeMap<String, NonZeroU64>,
+    /// Models some process of which leaves no evidence
+    #[serde(default)]
+    gaps: BTreeMap<String, Known>,
+    /// Models that read files by their path from the Examples folder
+    #[serde(default)]
+    reads_examples: BTreeSet<String>,
+}
+
+/// The processes of a model that leave no evidence, and why no input or limit helps
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    pub build: Option<Gap>,
+    pub jit: Option<Gap>,
+    pub auto: Option<Gap>,
+    pub reason: String,
+}
+
+impl Known {
+    pub fn gaps(&self) -> BTreeMap<Mode, Gap> {
+        let gaps = [
+            (Mode::Build, self.build),
+            (Mode::Jit, self.jit),
+            (Mode::Auto, self.auto),
+        ];
+        gaps.into_iter()
+            .filter_map(|(mode, gap)| Some((mode, gap?)))
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,9 +108,22 @@ pub struct Case {
     pub spec: PathBuf,
     pub cfg: PathBuf,
     pub oracle: Expected,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_secs: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Known>,
+    #[serde(skip)]
+    pub folder: Option<PathBuf>,
 }
 
 impl Case {
+    /// The model's own limit is for the processes that finish
+    pub fn limit(&self, mode: Mode, default: NonZeroU64) -> Duration {
+        let known = self.known.as_ref().map(Known::gaps).unwrap_or_default();
+        let limit = self.limit_secs.filter(|_| !known.contains_key(&mode));
+        Duration::from_secs(limit.unwrap_or(default).get())
+    }
+
     /// How to run the case. Traces stay out, since a changed tie break is no regression
     pub fn probe<'a>(&'a self, bin: &'a Path, limit: Duration) -> Probe<'a> {
         Probe {
@@ -86,6 +132,7 @@ impl Case {
             cfg: &self.cfg,
             limit,
             flags: &["--no-trace"],
+            folder: self.folder.as_deref(),
         }
     }
 
@@ -179,6 +226,9 @@ fn examples(rotation: &Rotation, root: &Path) -> Result<BTreeMap<String, Case>> 
                 spec: root.join(spec),
                 cfg: root.join(cfg),
                 oracle,
+                limit_secs: None,
+                known: None,
+                folder: None,
             },
         );
     }
@@ -210,7 +260,10 @@ fn holdouts(root: &Path, manifest: &str) -> Result<Vec<Case>> {
                         pool: Pool::Holdout,
                         spec: root.join(spec),
                         cfg: root.join(cfg),
-                        oracle
+                        oracle,
+                        limit_secs: None,
+                        known: None,
+                        folder: None,
                     }
                 )
                 .is_none(),
@@ -238,11 +291,39 @@ fn rotate(cases: &mut [Case], seed: &str, size: usize) {
     cases.rotate_left(offset);
 }
 
+/// Gives each named model its limit or its listing
+fn annotate(
+    inventory: &mut BTreeMap<String, Case>,
+    limits: BTreeMap<String, NonZeroU64>,
+    gaps: BTreeMap<String, Known>,
+) -> Result<()> {
+    for (id, secs) in limits {
+        let case = inventory
+            .get_mut(&id)
+            .ok_or_else(|| eyre!("limit for unknown model or anchor {id}"))?;
+        case.limit_secs = Some(secs);
+    }
+    for (id, known) in gaps {
+        let case = inventory
+            .get_mut(&id)
+            .ok_or_else(|| eyre!("gap of unknown model or anchor {id}"))?;
+        ensure!(
+            !known.gaps().is_empty() && !known.reason.trim().is_empty(),
+            "the gaps of {id} need a build, jit or auto process and a reason"
+        );
+        case.known = Some(known);
+    }
+    Ok(())
+}
+
 pub fn plan(opts: &Options) -> Result<Plan> {
     let Manifest {
         anchors,
         rotation,
         scaling,
+        limits,
+        gaps,
+        reads_examples,
     } = toml::from_str(&fs::read_to_string("specs/continuous/manifest.toml")?)?;
     let mut inventory = examples(&rotation, &opts.examples_dir)?;
     let mut selected = Vec::new();
@@ -252,6 +333,13 @@ pub fn plan(opts: &Options) -> Result<Plan> {
             .ok_or_else(|| eyre!("unknown or duplicate anchor {id}"))?;
         case.pool = Pool::Anchor;
         selected.push(case);
+    }
+    annotate(&mut inventory, limits, gaps)?;
+    for id in reads_examples {
+        let case = inventory
+            .get_mut(&id)
+            .ok_or_else(|| eyre!("unknown model or anchor {id} reads the examples"))?;
+        case.folder = Some(opts.examples_dir.join("specifications"));
     }
     for (family, points) in [
         (Family::Invariants, scaling.invariants),
@@ -281,6 +369,9 @@ pub fn plan(opts: &Options) -> Result<Plan> {
                     distinct,
                     depth: distinct,
                 }),
+                limit_secs: None,
+                known: None,
+                folder: None,
             });
         }
     }
@@ -320,6 +411,7 @@ mod tests {
         for id in manifest.anchors {
             all.remove(&id).unwrap();
         }
+        annotate(&mut all, manifest.limits, manifest.gaps).unwrap();
         let mut pool: Vec<_> = all.into_values().collect();
         let mut seen = std::collections::BTreeSet::new();
         for i in 0..8 {
@@ -333,6 +425,56 @@ mod tests {
         let first = pool[0].id.clone();
         rotate(&mut pool, "2026-12-31", 24);
         assert_eq!(pool[0].id, first);
+    }
+
+    #[test]
+    fn a_gap_names_a_rotating_model_its_processes_and_a_reason() {
+        let models = || {
+            let (spec, cfg) = (PathBuf::from("X.tla"), PathBuf::from("X.cfg"));
+            let case = Case {
+                id: "X.cfg".into(),
+                pool: Pool::Examples,
+                spec,
+                cfg,
+                oracle: Expected::Timeout,
+                limit_secs: None,
+                known: None,
+                folder: None,
+            };
+            BTreeMap::from([(case.id.clone(), case)])
+        };
+        let annotated = |limits: &str, gaps: &str| {
+            let mut inventory = models();
+            annotate(
+                &mut inventory,
+                toml::from_str(limits).unwrap(),
+                toml::from_str(gaps)?,
+            )?;
+            Ok::<_, color_eyre::Report>(inventory.remove("X.cfg").unwrap())
+        };
+        let good = "[\"X.cfg\"]\nauto = \"timeout\"\nreason = \"60 million states\"";
+        let case = annotated("", good).unwrap();
+        assert_eq!(
+            case.known.unwrap().gaps(),
+            BTreeMap::from([(Mode::Auto, Gap::Timeout)])
+        );
+        let default = NonZeroU64::new(20).unwrap();
+        let limits = |gaps: &str| {
+            let case = annotated("\"X.cfg\" = 60", gaps).unwrap();
+            [Mode::Build, Mode::Auto].map(|mode| case.limit(mode, default).as_secs())
+        };
+        assert_eq!(limits(""), [60, 60]);
+        assert_eq!(limits(good), [60, 20]);
+        for (limits, gaps) in [
+            ("\"Y.cfg\" = 60", ""),
+            ("", &good.replace("X.cfg", "Y.cfg")),
+            ("", &good.replace("60 million states", " ")),
+            ("", &good.replace("auto = \"timeout\"", "")),
+            ("", &good.replace("auto", "interp")),
+            ("", &good.replace("timeout", "crash")),
+        ] {
+            assert!(annotated(limits, gaps).is_err(), "{limits} {gaps}");
+        }
     }
 
     #[test]

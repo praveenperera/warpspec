@@ -5,6 +5,9 @@ anchors = [
   "specifications/DieHard/DieHard.cfg",
 ]
 
+# They read files by a path from the Examples folder
+reads_examples = ["specifications/ewd998/EWD998ChanTrace.cfg"]
+
 [rotation]
 models = "results/examples-models.tsv"
 oracle = "results/examples-oracle.tsv"
@@ -16,3 +19,132 @@ depth = [4096, 16384, 65536]
 words = [63, 64, 65]
 packing = [63, 64, 65]
 keys = [2, 3]
+
+# Models that finish, but not safely within the default limit, each with at least twice its time on
+# a hosted runner in seconds
+[limits]
+"specifications/CheckpointCoordination/MCCheckpointCoordination.cfg" = 60
+"specifications/KeyValueStore/MCKVSSafetyMedium.cfg" = 45
+"specifications/KeyValueStore/MCKVsnap.cfg" = 60
+"specifications/LeastCircularSubstring/MCLeastCircularSubstringMedium.cfg" = 75
+"specifications/LoopInvariance/MCQuicksort.cfg" = 45
+"specifications/MultiCarElevator/ElevatorSafetyMedium.cfg" = 180
+"specifications/NanoBlockchain/MCNanoMedium.cfg" = 120
+"specifications/aba-asyn-byz/aba_asyn_byz.cfg" = 45
+"specifications/allocator/AllocatorImplementation.cfg" = 30
+"specifications/bcastFolklore/bcastFolklore.cfg" = 200
+"specifications/braf/BufferedRandomAccessFile.cfg" = 200
+"specifications/byzpaxos/PConProof.cfg" = 30
+"specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg" = 45
+"specifications/ewd998/EWD998ChanID_export.cfg" = 75
+"specifications/ewd998/EWD998ChanID_shiviz.cfg" = 75
+
+# Processes that leave no evidence. The row fails once one of them does, or another one does not
+[gaps."specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg"]
+build = "timeout"
+jit = "timeout"
+auto = "timeout"
+reason = "startup does not end within a minute, and TLC ran out of time too"
+
+[gaps."specifications/CoffeeCan/CoffeeCan3000Beans.cfg"]
+auto = "timeout"
+reason = "the JIT refuses 9,006,001 initial candidates, and the interpreter needs over a minute for 4.5 million states"
+
+[gaps."specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg"]
+auto = "refusal"
+reason = "liveness under a VIEW that hides a growing value is refused, see docs/tlc-compatibility.md"
+
+[gaps."specifications/Huang/Huang.cfg"]
+auto = "timeout"
+reason = "the JIT stops on a construct it does not support, and the interpreter needs over a minute"
+
+[gaps."specifications/KeyValueStore/MCKVSSafetyLarge.cfg"]
+jit = "timeout"
+auto = "timeout"
+reason = "over a minute on the JIT, and TLC ran out of time too"
+
+[gaps."specifications/MultiCarElevator/ElevatorSafetyLarge.cfg"]
+auto = "timeout"
+reason = "the JIT refuses an assignment of 15,625 members, and the interpreter needs over a minute for 59 million states"
+
+[gaps."specifications/MultiPaxos-SMR/MultiPaxos_MC.cfg"]
+jit = "timeout"
+auto = "timeout"
+reason = "over a minute on the JIT, and TLC ran out of time too"
+
+[gaps."specifications/NanoBlockchain/MCNanoLarge.cfg"]
+auto = "timeout"
+reason = "the JIT refuses EXCEPT on a lazy function, and TLC ran out of time too"
+
+[gaps."specifications/SlushProtocol/SlushLarge.cfg"]
+jit = "timeout"
+auto = "timeout"
+reason = "over a minute on the JIT, and TLC ran out of time too"
+
+[gaps."specifications/SpanningTree/SpanTreeTest5Nodes.cfg"]
+auto = "timeout"
+reason = "the JIT refuses SUBSET of 32 elements, and TLC ran out of time too"
+
+[gaps."specifications/TLC/TestMCReachability.cfg"]
+auto = "timeout"
+reason = "the JIT refuses an expansion of 250,004 nodes, and TLC ran out of time too"
+
+[gaps."specifications/byzpaxos/BPConProof.cfg"]
+auto = "timeout"
+reason = "the JIT stops on a construct it does not support, and TLC ran out of time too"
+
+[gaps."specifications/c1cs/c1cs.cfg"]
+jit = "timeout"
+auto = "timeout"
+reason = "over a minute on the JIT, and TLC ran out of time too"
+
+[gaps."specifications/dag-consensus/TLCSailfish1.cfg"]
+auto = "timeout"
+reason = "the JIT refuses a function over more than 64 values of one kind, and the interpreter needs over a minute"
+
+[gaps."specifications/dag-consensus/TLCSailfish2.cfg"]
+auto = "timeout"
+reason = "the JIT refuses a function over more than 64 values of one kind, and TLC ran out of time too"
+
+[gaps."specifications/detector_chan96/EnvironmentController.cfg"]
+auto = "timeout"
+reason = "the JIT refuses a function too large to compile, and TLC ran out of time too"
+
+[gaps."specifications/diskpaxos/MC_HDiskSynod.cfg"]
+jit = "timeout"
+auto = "timeout"
+reason = "over a minute on the JIT, and TLC ran out of time too"
+
+[gaps."specifications/ewd998/EWD998.cfg"]
+jit = "timeout"
+auto = "timeout"
+reason = "over a minute on the JIT, and TLC ran out of time too"
+
+[gaps."specifications/ewd998/EWD998Chan.cfg"]
+auto = "timeout"
+reason = "the JIT stops on a comparison of mixed value kinds, and the interpreter needs over a minute for 1.5 million states"
+
+[gaps."specifications/ewd998/EWD998ChanID_export.cfg"]
+auto = "timeout"
+reason = "the JIT refuses an argument with effects, and TLC ran out of time too"
+
+[gaps."specifications/ewd998/EWD998ChanID_shiviz.cfg"]
+auto = "timeout"
+reason = "the JIT refuses the register \"level\", and TLC ran out of time too"
+
+[gaps."specifications/ewd998/EWD998ChanTrace.cfg"]
+auto = "refusal"
+reason = "the answer depends on TLC's fingerprint seed, which `check` does not take"
+
+[gaps."specifications/ewd998/EWD998PCal.cfg"]
+auto = "timeout"
+reason = "the JIT stops on a construct it does not support, and the interpreter needs over a minute"
+
+[gaps."specifications/ewd998/SmokeEWD998_SC.cfg"]
+build = "refusal"
+auto = "refusal"
+reason = "it writes a CSV file at startup and reads a TLC setting that WarpSpec does not have"
+
+[gaps."specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg"]
+auto = "refusal"
+reason = "it replaces a module with a Java class, which WarpSpec does not run"

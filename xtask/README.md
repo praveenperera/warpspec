@@ -84,7 +84,9 @@ still matches. `xtask/src/completion.rs` is the only place that decides whether 
 | Either search answers differently, or contradicts the reviewed or TLC answer | `AnswerChanged` |
 | A process times out, crashes or reports something contradictory, or a binary has no row | `Undecided` |
 
-`Undecided` always fails and no ledger entry can cover it.
+`Undecided` always fails and no ledger entry can cover it. Only `continuous-check` can go on
+without whole receipts: `compare_partial` then compares process by process, for a model whose
+previous binary left no evidence or that `specs/continuous/manifest.toml` lists with a gap.
 
 `Mode::Auto` is the automatic search as users get it, where a fast interpreter may win the
 tier 0 race. `Mode::Diagnostic` turns the race off. Only the first is completion evidence.
