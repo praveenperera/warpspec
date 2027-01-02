@@ -140,7 +140,7 @@ fn parts(v: &Value) -> usize {
     1 + match v {
         Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().map(parts).sum(),
         Value::Rec(fs, _) => fs.stored().iter().map(|(_, x)| parts(x)).sum(),
-        Value::Misread(m) => m.readings().into_iter().map(parts).sum(),
+        Value::Misread(m) => m.both().into_iter().map(parts).sum(),
         Value::Fun(kv, _) => kv.stored().iter().map(|(k, x)| parts(k) + parts(x)).sum(),
         Value::Bool(_)
         | Value::Int(_)

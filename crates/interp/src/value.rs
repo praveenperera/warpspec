@@ -94,7 +94,7 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
     f(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
-        Value::Misread(m) => m.readings().into_iter().for_each(|x| visit_values(x, f)),
+        Value::Misread(m) => m.both().into_iter().for_each(|x| visit_values(x, f)),
         Value::Set(xs) | Value::Seq(xs, _) => {
             for x in xs.stored() {
                 visit_values(x, f);

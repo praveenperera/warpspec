@@ -453,7 +453,7 @@ impl<'p> Machine<'p> {
                         return res;
                     }
                 }
-                let rv = self.eval(r, env, cx)?;
+                let rv = self.taken_whole(self.held(r, env, cx)?)?;
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
                 let rv = concrete_function(&rv, self.budget())?;

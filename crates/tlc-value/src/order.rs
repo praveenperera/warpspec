@@ -190,13 +190,13 @@ impl Misread {
     }
 
     /// The value under each reading, for a walk no answer of TLC's depends on
-    pub fn readings(&self) -> [&Value; 2] {
+    pub fn both(&self) -> [&Value; 2] {
         [&self.own, &self.beside]
     }
 
     /// Whether `holds` of the value under either reading
     pub fn either(&self, holds: impl Fn(&Value) -> bool) -> bool {
-        self.readings().into_iter().any(holds)
+        self.both().into_iter().any(holds)
     }
 
     /// Notes that an answer rests on which value it is, and gives the field's own to go on with
@@ -329,6 +329,20 @@ impl Order {
         match self {
             Order::Sorted => Order::Sorted,
             Order::Written(w) => Order::Written(w.copied()),
+            Order::Unbuilt => Order::Unbuilt,
+            Order::Unsortable(f) => Order::Unsortable(f.clone()),
+        }
+    }
+
+    /// The order of a stand-in for the very list, which a normalization of either sorts in both
+    pub(crate) fn shared(&self) -> Self {
+        match self {
+            Order::Sorted => Order::Sorted,
+            Order::Written(w) => Order::Written(Written {
+                slots: w.slots.clone(),
+                flag: Rc::clone(&w.flag),
+                names: w.names.clone(),
+            }),
             Order::Unbuilt => Order::Unbuilt,
             Order::Unsortable(f) => Order::Unsortable(f.clone()),
         }
@@ -1508,7 +1522,13 @@ mod tests {
         assert_eq!(field(&changed, &a), Value::Int(9));
         names.check().unwrap();
         names.rehearse(|| {
-            field(&changed, &z);
+            // what TLC reads for `z` stands beside its name, and only a look into it is refused
+            let Value::Misread(read) = field(&changed, &z) else {
+                panic!("a misread field")
+            };
+            assert_ne!(read.under(Reading::Own), read.under(Reading::Beside));
+            names.check().unwrap();
+            read.look();
             names.check().unwrap_err();
         });
         names.check().unwrap();

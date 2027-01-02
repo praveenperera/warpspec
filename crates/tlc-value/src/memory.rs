@@ -259,7 +259,7 @@ impl Gate {
 
     /// How many admissions so far read what the process holds, each a system call
     #[inline]
-    pub fn readings(&self) -> u64 {
+    pub fn both(&self) -> u64 {
         self.readings.get()
     }
 
@@ -1182,15 +1182,15 @@ mod tests {
         for _ in 0..100_000 {
             gate.admit_batched(64, || "pairs".into()).unwrap();
         }
-        assert_eq!(gate.readings(), 6);
+        assert_eq!(gate.both(), 6);
         // a growth of a whole batch is read at once, as is every plain admission
         gate.admit_batched(ADMIT_FROM, || "a table".into()).unwrap();
-        assert_eq!(gate.readings(), 7);
+        assert_eq!(gate.both(), 7);
         gate.admit(0, || "a state being evaluated".into()).unwrap();
-        assert_eq!(gate.readings(), 8);
+        assert_eq!(gate.both(), 8);
         gate.admit_value_growth(ADMIT_FROM, || "a value".into())
             .unwrap();
-        assert_eq!(gate.readings(), 9);
+        assert_eq!(gate.both(), 9);
     }
 
     #[test]
@@ -1199,7 +1199,7 @@ mod tests {
         for _ in 0..1000 {
             gate.charge(64, || "pairs".into()).unwrap();
         }
-        assert_eq!((gate.tracked_bytes(), gate.readings()), (64_000, 0));
+        assert_eq!((gate.tracked_bytes(), gate.both()), (64_000, 0));
         assert!(gate.charge(1, || "pairs".into()).is_err());
         assert_eq!(gate.tracked_bytes(), 64_000);
         assert!(gate.stopped().is_some());
@@ -1207,7 +1207,7 @@ mod tests {
         let gate = Gate::with_byte_cap(AMPLE, 64);
         gate.admit_value_growth(64, || "a value".into()).unwrap();
         assert!(gate.admit_value_growth(65, || "a value".into()).is_err());
-        assert_eq!(gate.readings(), 0);
+        assert_eq!(gate.both(), 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -1221,7 +1221,7 @@ mod tests {
         let admitted = (0..1000)
             .take_while(|_| gate.admit_batched(64, || "pairs".into()).is_ok())
             .count();
-        assert_eq!((admitted, gate.readings()), (127, 1));
+        assert_eq!((admitted, gate.both()), (127, 1));
         assert!(gate.stopped().unwrap().contains("address space"));
     }
 }

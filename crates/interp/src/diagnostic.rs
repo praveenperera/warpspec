@@ -291,7 +291,7 @@ fn holds_no_source(v: &Value) -> bool {
             false
         }
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Misread(m) => m.readings().into_iter().all(holds_no_source),
+        Value::Misread(m) => m.both().into_iter().all(holds_no_source),
     }
 }
 

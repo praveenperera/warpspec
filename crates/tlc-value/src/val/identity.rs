@@ -210,8 +210,8 @@ impl Value {
         }
     }
 
-    /// The value with each [`Value::Misread`] in it read as `reading` has it, every one but
-    /// those in a list a normalization has yet to sort, as it would pass the copy by
+    /// The value with each [`Value::Misread`] in it read as `reading` has it. It stands for the
+    /// very value, so what normalizes one normalizes both
     pub fn under(&self, reading: Reading, b: Budget<'_>) -> R<Value> {
         if !self.holds_misread() {
             return Ok(self.clone());
@@ -219,26 +219,35 @@ impl Value {
         let under = |x: &Value| x.under(reading, b);
         Ok(match self {
             Value::Misread(read) => under(read.under(reading))?,
-            Value::Seq(xs, dom) if !xs.order().may_move() => {
-                let entries = b.try_collect(xs.stored().iter().map(under))?;
-                Value::Seq(xs.updated(entries, b)?, *dom)
+            Value::Set(xs) => {
+                let members = b.try_collect(xs.stored().iter().map(under))?;
+                Value::Set(b.entries(members, xs.order().shared())?)
             }
-            // a record whose names were sorted under it stands as a normalized one does
-            Value::Rec(fs, form) if fs.order().is_misread() || !fs.order().may_move() => {
+            Value::Seq(xs, dom) => {
+                let entries = b.try_collect(xs.stored().iter().map(under))?;
+                Value::Seq(b.entries(entries, xs.order().shared())?, *dom)
+            }
+            Value::Rec(fs, form) => {
                 let fields = (fs.stored().iter().enumerate())
                     .map(|(slot, (name, _))| Ok((name.clone(), under(&fs.field(slot))?)));
+                // the names were sorted under the record, which no normalization moves again
                 let order = match fs.order().is_misread() {
                     true => Order::Sorted,
-                    false => fs.order().copied(),
+                    false => fs.order().shared(),
                 };
-                let fields = b.entries(b.try_collect(fields)?, order)?;
-                Value::Rec(fields.noting_misread(), *form)
+                Value::Rec(b.entries(b.try_collect(fields)?, order)?, *form)
             }
-            Value::Fun(kv, dom) if !kv.order().may_move() => {
+            Value::Fun(kv, dom) => {
                 let entries = kv.stored().iter().map(|(k, x)| Ok((k.clone(), under(x)?)));
-                Value::Fun(kv.updated(b.try_collect(entries)?, b)?, *dom)
+                let entries = b.entries(b.try_collect(entries)?, kv.order().shared())?;
+                Value::Fun(entries, *dom)
             }
-            pending => pending.clone(),
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Model(_)
+            | Value::Lazy(_)
+            | Value::LazyFun(_) => self.clone(),
         })
     }
 
