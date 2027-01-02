@@ -13,7 +13,7 @@ WORKING
 - `cloud/data` has no `symmetry-factors.tsv`. Two rows of its `lost-tests-2.tsv` are about this work: `a_symmetry_past_usize_reports_its_order` and `symmetry_factors_only_when_exact`.
 
 ## State of the branch (work in progress)
-- The draft is rewritten in two new commits on top of `707cec112`. One owner (`crates/sema/src/symmetry.rs`) holds the group, its factors, its exact order and the condition for taking factors one after another.
-- The draft limited the *sum* of the factors' orders to 40,320 and so refused two sets of 8 and 3, which v0.4.0 answered (199 generated, 36 distinct). The limit is now per factor, as in v0.4.0.
-- Compiled engines sort the parts of a state that belong to one model value where a factor only exchanges them, instead of walking up to 40,320 images per factor.
-- The three models give TLC's counts on `jit` and `interp`. Storage modes, random comparison with TLC and the audit tests are next.
+- One owner (`crates/sema/src/symmetry.rs`) holds the group, its factors, its exact order and the condition for taking factors one after another. The limit is 40,320 permutations per factor, as in v0.4.0.
+- The three models give TLC's counts on `auto`, `jit` and `interp`.
+- 680 random models with small groups: the sort, the factor-by-factor walk and the whole group agree with TLC wherever they answer.
+- Running: random models with groups above 40,320, crate suites, audit module.
