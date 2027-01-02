@@ -283,7 +283,7 @@ fn stopped_under_symmetry(name: &str, text: &str, cfg: &str, want: Stopped) {
 fn an_error_in_a_temporal_predicate_on_a_state_the_symmetry_keeps_is_the_answer() {
     let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANT P = {p1, p2}\nCHECK_DEADLOCK FALSE\nSYMMETRY Perms\n";
     let wf = "WF_vars(Bad)";
-    let one = (255, (3, 4, 2), 2);
+    let one = (255, (3, 4, 3), 2);
     for (name, bad, spec, prop, want) in [
         (
             "WfLater",
