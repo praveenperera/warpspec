@@ -41,6 +41,9 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
+  ci_tests.py script-tests                  runs the tests of scripts/, each class on its own
+  ci_tests.py slice-plan [--base REF]       says whether the changes since REF need Rust and the product
+  ci_tests.py slice --base REF              runs the tests the changed lines since REF reach
   ci_tests.py fast-audit                    runs fixed soundness regressions
   ci_tests.py audit-matrix FILE             plans workers for the selected audit modules
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
@@ -65,7 +68,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
@@ -351,7 +356,7 @@ def kani_matrix(root: Path, base: str | None = None) -> None:
     selected = kani_crates(root)
     if base is not None:
         try:
-            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+            changed = changed_since(base)
         except subprocess.CalledProcessError:
             changed = {"Cargo.toml"}
         selected = affected_kani_crates(root, changed)
@@ -754,7 +759,7 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
     changed: set[str] = set()
     if not full_batch and base is not None:
         try:
-            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+            changed = changed_since(base)
         except subprocess.CalledProcessError:
             full_batch = True
     plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
@@ -801,7 +806,7 @@ def quick_pr(base: str | None = None) -> None:
     changed: set[str] = set()
     if base:
         try:
-            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+            changed = changed_since(base)
         except subprocess.CalledProcessError:
             changed = {"Cargo.toml"}
     checks = list(quick_checks(workspace_at(ROOT), changed))
@@ -1440,7 +1445,9 @@ def target_owner(target: Target) -> str:
 
 
 def needs_gpu(target: Target) -> bool:
-    return target.package in {"warpspec-metal", "warpspec-cuda"} or target.suite in GPU_ONLY_SUITES
+    """Whether the target runs only through the GPU queue; unit tests need no device"""
+    gpu = target.package in {"warpspec-metal", "warpspec-cuda"}
+    return gpu and target.suite is not None or target.suite in GPU_ONLY_SUITES
 
 
 def edited_target(path: str) -> Target | None:
@@ -1454,8 +1461,14 @@ def edited_target(path: str) -> Target | None:
     return Target(package.name, None)
 
 
+# the checks that run tests
+TEST_CHECKS = {"slice", "test", "audit", "fast-audit"}
+
+
 def slice_checks(paths: set[str], edits: Mapping[str, Edit] | None) -> Iterator[Check]:
     """The tests `paths` reach by name, then the whole targets that were edited"""
+    if any(p.startswith("scripts/") for p in paths):
+        yield Check("scripts", "scripts/", ("python3", "scripts/ci_tests.py", "script-tests"))
     prof = tuple(profile_args())
     edited = {target for path in paths if (target := edited_target(path))}
     found = slice_of(workspace_at(ROOT), edits) if edits else None
@@ -1503,10 +1516,94 @@ def slice_checks(paths: set[str], edits: Mapping[str, Edit] | None) -> Iterator[
         print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)
 
 
+def script_test_classes() -> dict[str, int]:
+    """The classes of the script tests, by the tests each holds"""
+    import unittest
+
+    def cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
+        for test in suite:
+            if isinstance(test, unittest.TestSuite):
+                yield from cases(test)
+            else:
+                yield test
+
+    loader = unittest.TestLoader()
+    found = list(cases(loader.discover(str(ROOT / "scripts"))))
+    if loader.errors:
+        fail(loader.errors[0])
+    return dict(Counter(f"{type(t).__module__}.{type(t).__qualname__}" for t in found))
+
+
+def script_tests() -> None:
+    """Every script test, each class in a process of its own"""
+    classes = script_test_classes()
+
+    def attempt(name: str) -> tuple[str, str, bool]:
+        ran = subprocess.run([sys.executable, "-m", "unittest", name], cwd=ROOT / "scripts",
+                             capture_output=True, text=True)
+        whole = re.search(rf"^Ran {classes[name]} tests? in", ran.stderr, re.M)
+        return name, ran.stdout + ran.stderr, ran.returncode == 0 and whole is not None
+
+    # the slowest hold the most tests, so they start first
+    order = sorted(classes, key=lambda name: -classes[name])
+    with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        failed = []
+        for name, output, passed in pool.map(attempt, order):
+            if not passed:
+                print(output, file=sys.stderr, flush=True)
+                failed.append(name)
+    if failed:
+        fail(f"script tests failed: {', '.join(failed)}")
+    print(f"script tests: {sum(classes.values())} passed")
+
+
+SENTINEL_INPUTS = (".github/workflows/pr-fast-feedback.yml", "specs/sentinel/", "xtask/")
+
+
+def changes_rust(paths: Iterable[str]) -> bool:
+    return any(path.endswith((".rs", "Cargo.toml", "Cargo.lock")) for path in paths)
+
+
+def require_tests(paths: set[str], checks: list[Check]) -> None:
+    """A change to Rust that runs no test has shown nothing, so it is no pass"""
+    if changes_rust(paths) and not any(c.name in TEST_CHECKS for c in checks):
+        fail("no test ran for this change to Rust. The jobs of ci.yml decide it")
+
+
+def reaches_product(workspace: Workspace, paths: set[str]) -> bool:
+    """Whether a change can alter what the sentinel models answer, or how they are checked"""
+    claim = combined_claim(workspace, paths)
+    return claim is None or bool(claim.linked) or any(p.startswith(SENTINEL_INPUTS) for p in paths)
+
+
+def changed_since(base: str) -> set[str]:
+    return git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+
+
+def slice_plan(base: str | None) -> None:
+    """What the slice job has to install and build, all of it without a base"""
+    paths = changed_since(base) if base else set()
+    edits = {path: read_edit(ROOT, base, path) for path in sorted(paths)} if base else {}
+    runs = base is None or changes_rust(paths) or any(
+        check.name in TEST_CHECKS for check in slice_checks(paths, edits))
+    product = base is None or reaches_product(workspace_at(ROOT), paths)
+    print(f"rust={json.dumps(runs or product)}\nproduct={json.dumps(product)}")
+
+
+def run_slice(base: str) -> None:
+    """Run the tests a pull request's changed lines reach"""
+    started = time.monotonic()
+    paths = changed_since(base)
+    checks = list(slice_checks(paths, {p: read_edit(ROOT, base, p) for p in sorted(paths)}))
+    passed = run_checks(checks)
+    require_tests(paths, checks)
+    if not passed:
+        sys.exit(1)
+    print(f"slice: passed {len(checks)} checks in {time.monotonic() - started:.2f}s")
+
+
 def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
            edits: Mapping[str, Edit] | None = None) -> Iterator[Check]:
-    if any(p.startswith("scripts/") for p in paths):
-        yield Check("scripts", "scripts/", ("python3", "-m", "unittest", "discover", "-s", "scripts"))
     workflows = sorted(p for p in paths if p.startswith(".github/workflows/")
                        and p.endswith((".yml", ".yaml")) and (ROOT / p).is_file())
     if workflows:
@@ -1619,7 +1716,10 @@ def fast_local(argv: list[str]) -> None:
         if not valid:
             checks = [c for c in checks if c.name not in {"slice", "test", "audit", "fast-audit",
                                                           "gpu-ratchet", "metamorphic-ratchet"}]
-        if not run_checks(checks) or not valid:
+        passed = run_checks(checks) and valid
+        if valid:
+            require_tests(paths, checks)
+        if not passed:
             sys.exit(1)
         if snapshot(options.base)[1] != tree:
             fail("inputs changed during fast-local, rerun the checks")
@@ -1691,6 +1791,14 @@ def dispatch(argv: list[str]) -> None:
             quick_pr()
         case ["quick-pr", "--base", base] if not extra:
             quick_pr(base=base)
+        case ["script-tests"] if not extra:
+            script_tests()
+        case ["slice-plan"] if not extra:
+            slice_plan(None)
+        case ["slice-plan", "--base", base] if not extra:
+            slice_plan(base)
+        case ["slice", "--base", base] if not extra:
+            run_slice(base)
         case ["kani-matrix"] if not extra:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:

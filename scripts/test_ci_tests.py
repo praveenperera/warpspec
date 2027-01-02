@@ -45,6 +45,55 @@ class FastLocal(unittest.TestCase):
                 self.assertFalse(ci.run_checks([broken]))
             self.assertIn(message, log.getvalue())
 
+    def test_a_rust_change_that_runs_no_test_is_a_failure(self):
+        for path, message in [("tests/support/harness.rs", "no test ran for this change to Rust"),
+                              ("tests/metal_matrix.rs", "no test ran for this change to Rust"),
+                              ("docs/cli.md", None)]:
+            with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
+                    patch.object(ci, "read_edit", return_value=ci.Edit("", frozenset(), frozenset())), \
+                    patch.object(ci, "run_checks", return_value=True), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
+                if message:
+                    with self.assertRaises(SystemExit):
+                        ci.main(["slice", "--base", "master"])
+                    self.assertIn(message, log.getvalue())
+                else:
+                    ci.main(["slice", "--base", "master"])
+
+    def test_script_tests_run_every_class_and_report_a_failure(self):
+        classes = ci.script_test_classes()
+        self.assertGreaterEqual(classes["test_ci_tests.FastLocal"], 8)
+        self.assertEqual(sum(classes.values()), sum(
+            len(re.findall(r"^    def test_", path.read_text(), re.M))
+            for path in (ci.ROOT / "scripts").glob("test_*.py")))
+        done = subprocess.CompletedProcess([], 0, "", "Ran 2 tests in 1s")
+        for count, code, passes in [(2, 0, True), (3, 0, False), (2, 1, False)]:
+            done.returncode = code
+            with patch.object(ci, "script_test_classes", return_value={"a.B": count}), \
+                    patch.object(ci.subprocess, "run", return_value=done), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                if passes:
+                    ci.script_tests()
+                else:
+                    with self.assertRaises(SystemExit):
+                        ci.script_tests()
+
+    def test_the_slice_job_builds_only_what_the_change_can_alter(self):
+        for path, rust, product in [
+            (None, True, True), ("src/main.rs", True, True), ("crates/gen/src/lib.rs", True, True),
+            ("tests/support/harness.rs", True, True), ("Cargo.lock", True, True),
+            ("specs/sentinel/Live.tla", True, True), ("xtask/src/sentinel.rs", True, True),
+            (".github/workflows/pr-fast-feedback.yml", True, True),
+            ("tests/alias.rs", True, False), ("tests/specs/AliasTrace.tla", True, False),
+            ("README.md", False, False), ("scripts/ci_timings.py", False, False),
+        ]:
+            with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
+                    patch.object(ci, "read_edit", return_value=ci.Edit("", frozenset(), frozenset())), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                ci.main(["slice-plan", *(["--base", "master"] if path else [])])
+            self.assertEqual(out.getvalue(),
+                             f"rust={json.dumps(rust)}\nproduct={json.dumps(product)}\n")
+
     def test_no_check_runs_a_fixed_test_in_place_of_the_edited_ones(self):
         for path in ("tests/check.rs", "tests/tlc.rs", "crates/gen/src/pipeline/specialize.rs",
                      "crates/interp/src/eval/closures.rs"):
