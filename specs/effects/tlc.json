@@ -109,6 +109,17 @@
       "<<\"recv\", 1, 4>>"
     ]
   },
+  "PrintBeforeTemporalError": {
+    "exit": 255, "counts": [3, 3, 1],
+    "trace": [],
+    "prints": [
+      "<<\"init\", 0>>",
+      "<<\"init\", 1>>",
+      "<<\"init\", 0>>",
+      "<<\"init\", 1>>",
+      "<<\"init\", 2>>"
+    ]
+  },
   "PrintBeforeViolation": {
     "exit": 12, "counts": [4, 4, 4],
     "trace": [
@@ -788,6 +799,24 @@
       "<<\"step\", 97>>",
       "<<\"step\", 98>>",
       "<<\"step\", 99>>"
+    ]
+  },
+  "PrintWhenExpandedAgain": {
+    "exit": 0, "counts": [5, 9, 5],
+    "trace": [],
+    "prints": [
+      "<<\"up\", 0>>",
+      "<<\"stay\", 0>>",
+      "<<\"up\", 0>>",
+      "<<\"stay\", 0>>",
+      "<<\"up\", 1>>",
+      "<<\"stay\", 1>>",
+      "<<\"up\", 2>>",
+      "<<\"stay\", 2>>",
+      "<<\"up\", 2>>",
+      "<<\"stay\", 2>>",
+      "<<\"up\", 3>>",
+      "<<\"stay\", 3>>"
     ]
   },
   "RegisterCountsEveryCheck": {
