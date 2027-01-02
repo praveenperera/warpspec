@@ -1508,7 +1508,7 @@ fn module_argument_diagnostics_retain_tlc_operator_names() {
         ),
         (
             formats::nd_json_file_text(&set(vec![Int(1)]), B).unwrap_err(),
-            "ndJsonSerialize of {1}, which is not a sequence",
+            "The second argument of ndJsonSerialize should be a sequence, but instead it is:\n{1}",
         ),
         (
             stdlib::set_to_seqs(&three, B).unwrap_err(),

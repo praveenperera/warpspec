@@ -2149,6 +2149,7 @@ fn clashing_names_and_evaluation_order_agree_in_every_language() {
     let mut mb = ModuleBuilder::new();
     mb.set_init(1, vec![0], 1).set_check_deadlock(false);
     mb.add_abi_model_consts().unwrap();
+    mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
     for (name, v) in [
         ("FAIL", 1000),
         ("ws_sink", 3),
@@ -2172,13 +2173,15 @@ fn clashing_names_and_evaluation_order_agree_in_every_language() {
                 .eq(TypedVal::lit(0u64))
                 .select(TypedVal::lit(i32::MIN), TypedVal::lit(0i32)),
         )?;
-        let arm = b.let_typed::<u64>("arm", TypedVal::lit(0u64))?;
-        b.switch(key.get(), |sw| {
-            sw.arm(&[i128::from(i32::MIN)], |a| {
-                a.assign_typed(&arm, TypedVal::lit(100_000u64))
-            })?;
-            sw.default(|a| a.assign_typed(&arm, TypedVal::lit(200_000u64)))
+        let chosen = b.expr_block(u64_ty.clone(), |eb, lbl| {
+            eb.switch(key.get(), |sw| {
+                sw.arm(&[i128::from(i32::MIN)], |a| {
+                    a.exit_val(lbl, StagedVal::u64(100_000))
+                })?;
+                sw.default(|a| a.exit_val(lbl, StagedVal::u64(200_000)))
+            })
         })?;
+        let arm = TypedVal::<u64>::from_val(chosen)?;
         let one = |v| StagedVal::array(Ty::Int(Int::U64), vec![StagedVal::u64(v)]);
         let left = b.let_val("left", one(1)?)?;
         let right = b.expr_block(Ty::Array(Box::new(Ty::Int(Int::U64)), 1), |eb, lbl| {
@@ -2189,7 +2192,7 @@ fn clashing_names_and_evaluation_order_agree_in_every_language() {
         let same = TypedVal::<bool>::from_val(same.get())?;
         let written = TypedVal::<u64>::from_val(left.get().index(StagedVal::u64(0))?)?;
         b.ret(
-            sum + arm.get()
+            sum + arm
                 + same.select(TypedVal::lit(1_000_000u64), TypedVal::lit(0u64))
                 + written * TypedVal::lit(10_000_000u64),
         )
