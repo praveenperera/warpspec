@@ -74,7 +74,12 @@ impl Step {
                 .and_then(|i| i.checked_sub(1))
                 .map_or(Self::Entry, Self::Place),
             Node::Str(name) => Self::Named(name.as_str().into()),
-            _ => Self::Entry,
+            Node::Bool(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => Self::Entry,
         }
     }
 
@@ -164,7 +169,20 @@ impl Visit<'_> for Values {
                 let lengthens = match e {
                     CoreExpr::Binary(CoreBinOp::Append, ..) => Some(Lengthens::Append),
                     CoreExpr::Binary(CoreBinOp::Concat, ..) => Some(Lengthens::Concat),
-                    _ => None,
+                    CoreExpr::Val(_)
+                    | CoreExpr::ReadVar(_)
+                    | CoreExpr::ReadPrime(_)
+                    | CoreExpr::Unary(..)
+                    | CoreExpr::Binary(..)
+                    | CoreExpr::Select { .. }
+                    | CoreExpr::Set(_)
+                    | CoreExpr::First(_)
+                    | CoreExpr::MakeSeq(_)
+                    | CoreExpr::MakeRecord(_)
+                    | CoreExpr::Except { .. }
+                    | CoreExpr::Insert { .. }
+                    | CoreExpr::Convert { .. }
+                    | CoreExpr::Arena { .. } => None,
                 };
                 self.bind(dst, operator(e), lengthens, held(e));
             }

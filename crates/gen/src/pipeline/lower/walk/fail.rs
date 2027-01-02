@@ -249,9 +249,10 @@ impl<'m> Ctx<'m> {
             },
             At::Room(room) => {
                 // only a build says which value it was
-                let site = match self.role {
-                    Role::Slot(Delivery::Build(_)) => self.misfits(&[room])?.site(),
-                    _ => SiteRef::None,
+                let site = if matches!(self.role, Role::Slot(Delivery::Build(_))) {
+                    self.misfits(&[room])?.site()
+                } else {
+                    SiteRef::None
                 };
                 return self.fail_at(b, MISFIT, site);
             }
