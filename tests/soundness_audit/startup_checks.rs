@@ -557,6 +557,7 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
             r#"P == x = 1 /\ PrintT("p")"#,
             scoped,
             &[],
+            passes,
         ),
         (
             "Init sets a register",
