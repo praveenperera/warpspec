@@ -163,6 +163,7 @@ fn traced_answer(finished: &Finished<'_>) {
             Item::Message(Message::Unresolved(unresolved)) => {
                 println!("Error: {}", unresolved.message)
             }
+            Item::Message(Message::Unnamed(error)) => plain.unnamed(error),
             Item::Message(Message::AlsoViolated(property)) => {
                 plain.failure(&Failure::TemporalProperty(property));
             }
@@ -245,6 +246,7 @@ impl Text<'_> {
                 println!("{}", resolved.message);
             }
             Item::Message(Message::Unresolved(unresolved)) => println!("{}", unresolved.message),
+            Item::Message(Message::Unnamed(error)) => tlc::PLAIN.unnamed(error),
             Item::Message(Message::AlsoViolated(property)) => {
                 tlc::PLAIN.failure(&Failure::TemporalProperty(property));
             }

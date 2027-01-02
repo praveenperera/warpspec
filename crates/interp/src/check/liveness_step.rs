@@ -197,8 +197,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 "a safety-temporal violation with no liveness graph",
             ));
         };
-        // TLC evaluates the properties again on the trace to name the violated one, which the
-        // interpreter does not repeat
+        // TLC evaluates the properties again on the trace to name the violated ones, which the
+        // interpreter repeats with no effect
         self.exec
             .property_naming()
             .map_err(|r| Fault::unsupported(r.to_string()))?;
@@ -285,6 +285,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 recover_liveness(lasso, &states, recovery)
             })?,
         }
+        // TLC reads the trace as a lasso whose last state stutters
+        let named = g.plan.attribute_if_known(m, &states, states.len() - 1)?;
+        let property = live::record_named(m, &property, named);
         self.prefix = Some(PrefixStates { states, actions });
         let kind = PropertyKind::SafetyTemporal;
         let trace = self.render(&steps, Head::Property(kind, &property))?;
@@ -471,7 +474,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
         };
         Ok(match second {
-            SecondError::None | SecondError::Atom(AtomFault::AfterEval(_)) => Replay::Quiet,
+            SecondError::None
+            | SecondError::Atom(AtomFault::AfterEval(_) | AtomFault::Incomparable(_)) => {
+                Replay::Quiet
+            }
             SecondError::Atom(AtomFault::Raised(_)) if keeps => Replay::Skipped,
             // TLC prints the call stack of a retry of the step after the trace, which words a
             // diagnostic only, and keeps the first failure's exit; the retry evaluates the

@@ -30,7 +30,7 @@ pub(crate) use graph::{AtomFault, Expansion, Regenerate};
 use serde_json::{Value as Json, json};
 
 use crate::action::Label;
-use crate::check::{Lasso, PrintPhase};
+use crate::check::{Lasso, PrintPhase, Violated};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::finalize::{
@@ -42,7 +42,6 @@ use crate::render::show_state;
 use crate::value::Value;
 use warpspec_abi::check_order::CycleSearch;
 use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts};
-use warpspec_tableau::Tf;
 
 pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Nodes, Recorder, settled};
@@ -83,6 +82,32 @@ pub(crate) struct Violation {
     walk: Option<Vec<u32>>,
 }
 
+/// Records the PROPERTIES `named` for the violation found by the check of `property`, and
+/// gives the one name its report carries
+pub(crate) fn record_named(m: &Machine<'_>, property: &str, named: Option<Violated>) -> String {
+    let primary = match &named {
+        Some(named) => named.primary(property),
+        None => property.to_owned(),
+    };
+    m.output.messages.borrow_mut().violated = named.map(Box::new);
+    primary
+}
+
+/// [`record_named`] for the violation `lasso` shows, whose header names them too
+pub(crate) fn name_lasso(
+    m: &Machine<'_>,
+    property: &str,
+    lasso: &mut Lasso,
+    named: Option<Violated>,
+) -> String {
+    if let Some(named) = &named
+        && let Some((_, rest)) = lasso.text.split_once('\n')
+    {
+        lasso.text = format!("Error: {}\n{rest}", Violated::message(&named.names));
+    }
+    record_named(m, property, named)
+}
+
 impl Violation {
     /// Whether [`Self::print`] runs Init and Next again as TLC's recovery does
     pub(crate) fn replays(&self) -> bool {
@@ -93,7 +118,7 @@ impl Violation {
     /// `g` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
     /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`
     pub(crate) fn print<'p>(
-        &self,
+        &mut self,
         m: &Machine<'p>,
         g: &Recorder<'p>,
         replay: &dyn Replay,
@@ -116,15 +141,12 @@ impl Violation {
             reported: true,
             close: Some(&closing),
         };
-        let mut walked;
-        let recovery: &mut dyn LivenessRecovery = match &self.walk {
-            Some(walk) => {
-                walked = WalkReplay::lasso(m, g, replay, walk, *stem);
-                &mut walked
-            }
+        let mut walked = (self.walk.as_ref()).map(|w| WalkReplay::lasso(m, g, replay, w, *stem));
+        let recovery: &mut dyn LivenessRecovery = match &mut walked {
+            Some(walked) => walked,
             None => &mut Unreplayed,
         };
-        match finalizers {
+        let finalized = match finalizers {
             Some(f) => f
                 .print_liveness(m, lasso, (states, steps), counts, recovery)
                 .map(Some),
@@ -135,7 +157,11 @@ impl Violation {
                     finalize::recover_liveness(lasso, states, recovery)
                 })
                 .map(|()| None),
+        }?;
+        if let Some(walked) = walked {
+            self.property = name_lasso(m, &self.property, &mut self.lasso, walked.named);
         }
+        Ok(finalized)
     }
 }
 
@@ -150,6 +176,7 @@ pub(crate) struct WalkReplay<'a, 'p> {
     /// How many states come before the cycle, none for a safety-temporal violation's trace
     stem: Option<usize>,
     last: Option<List<Value>>,
+    named: Option<Violated>,
 }
 
 impl<'a, 'p> WalkReplay<'a, 'p> {
@@ -168,12 +195,13 @@ impl<'a, 'p> WalkReplay<'a, 'p> {
             walk,
             stem: Some(stem),
             last: None,
+            named: None,
         }
     }
 
     /// Over the finite trace `walk` to a state that violates a safety part of a temporal
     /// property. Naming the property evaluates nothing the check can observe, as the check
-    /// refuses a property that reaches a runtime operator there
+    /// refuses a property that reaches a runtime operator there, so its caller names it
     pub(crate) fn safety(
         m: &'a Machine<'p>,
         g: &'a Recorder<'p>,
@@ -187,6 +215,7 @@ impl<'a, 'p> WalkReplay<'a, 'p> {
             walk,
             stem: None,
             last: None,
+            named: None,
         }
     }
 }
@@ -217,7 +246,10 @@ impl LivenessRecovery for WalkReplay<'_, '_> {
 
     fn name(&mut self, safety_prefix: bool) -> R<()> {
         match (self.stem, safety_prefix) {
-            (Some(stem), false) => self.g.replay_properties(self.m, self.walk, stem),
+            (Some(stem), false) => {
+                self.named = self.g.replay_properties(self.m, self.walk, stem)?;
+                Ok(())
+            }
             (None, true) => Ok(()),
             (Some(_), true) | (None, false) => Err(Fault::unsupported(
                 "naming a property over a trace of another shape",
@@ -296,7 +328,7 @@ pub(crate) fn check<'p>(
             exec.unwalked_recovery()
                 .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
-        let (lasso, states, walk) = match (g.view(), replay) {
+        let (mut lasso, states, walk) = match (g.view(), replay) {
             (false, _) => {
                 let (stem, cycle) = (out.stem, out.cycle);
                 let (lasso, states, all) = render(m, g, property, stem, cycle)?;
@@ -312,11 +344,17 @@ pub(crate) fn check<'p>(
             }
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
         };
-        m.output.messages.borrow_mut().warn_stuttering = lasso.cycle == 1
-            && !m.prog.has_specification
-            && (!plan.fair.is_empty() || warns_on_stutter(&c.formula));
+        m.output.messages.borrow_mut().warn_stuttering =
+            lasso.cycle == 1 && !m.prog.has_specification && c.warns_on_stutter;
+        let property = match (&walk, recovery) {
+            (None, Recovery::Rerun(_)) => {
+                let named = plan.attribute_if_known(m, &states.states, states.stem)?;
+                name_lasso(m, property, &mut lasso, named)
+            }
+            (Some(_), _) | (None, Recovery::Own) => property.clone(),
+        };
         return Ok(Some(Violation {
-            property: property.clone(),
+            property,
             lasso,
             states,
             walk,
@@ -324,20 +362,6 @@ pub(crate) fn check<'p>(
     }
     agrees(g)?;
     Ok(None)
-}
-
-/// LiveWorker warns for a nonempty possible error model or a box inside a promise
-fn warns_on_stutter(formula: &Tf) -> bool {
-    fn visit(f: &Tf, top: bool, promise: bool) -> bool {
-        match f {
-            f if top && f.is_promise_free_pem() => true,
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().any(|x| visit(x, top, promise)),
-            Tf::Eventually(x) => visit(x, false, true),
-            Tf::Always(x) => promise || visit(x, false, false),
-            Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => false,
-        }
-    }
-    visit(formula, true, false)
 }
 
 /// The operator an action names: `Send` for the call `Send(p1, 0)`

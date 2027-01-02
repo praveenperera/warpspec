@@ -289,11 +289,7 @@ pub(super) fn walk<'a>(
         }
     }
 
-    if temporal.as_ref().is_some_and(|plan| {
-        plan.checks
-            .windows(2)
-            .any(|w| w[0].property != w[1].property)
-    }) {
+    if temporal.as_ref().is_some_and(|plan| plan.several) {
         return Err(Stop::Unsupported(
             "simulation with multiple temporal properties needs TLC’s joint violation report"
                 .into(),

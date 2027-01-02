@@ -180,6 +180,18 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
             | Verdict::ActionPropertyError { .. } => {}
         }
     }
+    if let Some(named) = a.violated()
+        && let Verdict::LivenessViolated { property, .. }
+        | Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            property,
+        } = v
+        && out["violation"]["property"].as_str() == Some(property)
+        && !(named.errors.is_empty() && named.names == [property.as_str()])
+    {
+        let errors: Vec<&str> = named.errors.iter().map(|e| e.message()).collect();
+        out["violated_properties"] = json!({"names": named.names, "errors": errors});
+    }
     if let Some(property) = a.also_violated() {
         out["also_violated"] = json!(property);
     }

@@ -21,8 +21,9 @@ use warpspec_abi::stop::{GENERATION_STOP_HINT, StopKind};
 use warpspec_abi::wire::{StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
-    EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
-    PostconditionHeld, PostconditionOutcome, RowFault, SpecLoc, Stats, TableauError,
+    EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NamingError, NonBooleanInit,
+    NumeralSite, PostconditionHeld, PostconditionOutcome, RowFault, SpecLoc, Stats, TableauError,
+    Violated,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
@@ -136,11 +137,12 @@ impl Stream {
             Failure::ActionProperty(name) => {
                 self.emit(2112, 1, format_args!("Action property {name} is violated."))
             }
-            Failure::TemporalProperty(name) => self.emit(
-                2116,
-                1,
-                format_args!("Temporal property {name} was violated.\n"),
-            ),
+            Failure::TemporalProperty(name) => {
+                self.emit(2116, 1, format_args!("{}\n", Violated::message(&[name])))
+            }
+            Failure::TemporalProperties(names) => {
+                self.emit(2116, 1, format_args!("{}\n", Violated::message(names)))
+            }
             Failure::InvariantRaised { name, error } => self.nested(
                 2111,
                 &format!("Evaluating invariant {name} failed.\n"),
@@ -288,6 +290,36 @@ impl Stream {
             self.unexpected("java.lang.RuntimeException", code, error);
         } else {
             self.emit(code, 1, error);
+        }
+    }
+
+    /// `Liveness.findViolatedProperties` prints a `TLCRuntimeException` as its message and
+    /// any other exception as unexpected. TLC's evaluator raises most of its own errors as
+    /// plain `RuntimeException`s
+    pub(super) fn unnamed(self, error: &NamingError) {
+        let text = error.message();
+        match error {
+            NamingError::NonBooleanState => self.emit(2250, 1, text),
+            NamingError::NonBooleanAction => self.emit(2252, 1, text),
+            NamingError::Raised(e @ TlcError::Method(_)) => self.emit(2169, 1, e),
+            NamingError::Raised(e @ TlcError::Undefined(_)) => self.emit(fault_code(e), 1, e),
+            NamingError::Raised(
+                e @ (TlcError::Eval(_)
+                | TlcError::Sourced(_)
+                | TlcError::Module(_)
+                | TlcError::Arithmetic(..)
+                | TlcError::EmptySequence(_)
+                | TlcError::Overflow(_)
+                | TlcError::Assert(_)),
+            ) => {
+                let class = match e.class().tlc_exception() {
+                    Some(TlcException::Eval) => TlcException::Eval.java_class(),
+                    Some(TlcException::Runtime | TlcException::Fingerprint) | None => {
+                        "java.lang.RuntimeException"
+                    }
+                };
+                self.unexpected(class, fault_code(e), e);
+            }
         }
     }
 
@@ -904,6 +936,7 @@ impl Tlc<'_> {
             ),
             Message::Unwritten { fault, .. } => s.threw(fault),
             Message::Unresolved(unresolved) => s.unresolved(unresolved),
+            Message::Unnamed(error) => s.unnamed(error),
             Message::AlsoViolated(property) => s.failure(&Failure::TemporalProperty(property)),
             Message::Walked(walked) => s.walked(walked),
             Message::Completed => s.emit(

@@ -70,6 +70,15 @@
       "type": "string",
       "description": "A temporal PROPERTY that the states up to the failure already violate, which TLC reports after the failure that stopped the search and which keeps its exit code; omitted where there is none"
     },
+    "violated_properties": {
+      "type": "object",
+      "required": ["names", "errors"],
+      "description": "Every temporal PROPERTY the counterexample violates, in the cfg's order, and the errors TLC prints before naming them for the PROPERTIES whose evaluation on it fails. Omitted where the one PROPERTY is `violation.property` and no error was raised",
+      "properties": {
+        "names": { "type": "array", "items": { "type": "string" } },
+        "errors": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "trace_unshown": {
       "enum": ["assert", "error", "module", "undefined", "unknown"],
       "description": "What TLC raised writing or fingerprinting the state after the last one in `trace`, which it prints no row for. Omitted where it printed every state"
@@ -365,6 +374,7 @@
         "runner": { "type": "null" },
         "trace_rebuild": false,
         "also_violated": false,
+        "violated_properties": false,
         "failures_before_stop": false,
         "error_before_stop": false,
         "speculative": false,

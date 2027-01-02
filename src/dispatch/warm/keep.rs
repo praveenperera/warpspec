@@ -173,4 +173,5 @@ fn plain_pass(report: &Report) -> bool {
         && pending_writes.is_empty()
         && messages.evaluation.is_none()
         && messages.also_violated.is_none()
+        && messages.violated.is_none()
 }

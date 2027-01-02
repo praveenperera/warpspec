@@ -1250,6 +1250,7 @@ mod tests {
             fair: Vec::new(),
             checks: Vec::new(),
             tableau_props: Vec::new(),
+            several: false,
             tableau_atoms: Vec::new(),
             source_atoms: Vec::new(),
             replay: None,

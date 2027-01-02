@@ -104,6 +104,7 @@ impl Stop {
                         (left, right),
                         (AtomFault::Raised(_), AtomFault::Raised(_))
                             | (AtomFault::AfterEval(_), AtomFault::AfterEval(_))
+                            | (AtomFault::Incomparable(_), AtomFault::Incomparable(_))
                     )
             }
             (Self::Atom(..), Self::Refuse(_))
@@ -246,7 +247,12 @@ impl<'p> Recorder<'p> {
     }
 
     /// TLC evaluates each implied temporal again to name the violated properties
-    pub(super) fn replay_properties(&self, m: &Machine<'p>, path: &[u32], cycle: usize) -> R<()> {
+    pub(super) fn replay_properties(
+        &self,
+        m: &Machine<'p>,
+        path: &[u32],
+        cycle: usize,
+    ) -> R<Option<crate::check::Violated>> {
         self.plan.attribute(m, &self.states, path, cycle)
     }
 

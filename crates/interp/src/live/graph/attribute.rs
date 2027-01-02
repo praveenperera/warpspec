@@ -1,11 +1,9 @@
 //! What a found behavior shows: which properties a lasso violates, the error a predicate
 //! raises on a step, and whether a finite behavior is bad already
 
-use super::atoms::{
-    AtomFault, eval_state_body, eval_state_raw, eval_step_body, state_atom, step_atom,
-};
-use crate::check::CheckRaised;
-use crate::error::{Fault, R};
+use super::atoms::{AtomFault, eval_state_raw, state_atom, step_atom};
+use crate::check::{CheckRaised, NamingError, Violated};
+use crate::error::{Fault, R, TlcError};
 use crate::eval::{Env, Machine};
 use crate::list::List;
 use crate::live::formula::Plan;
@@ -17,29 +15,52 @@ use warpspec_tableau::tlc_schedule::Read;
 
 impl<'p> Plan<'p> {
     /// TLC evaluates each implied temporal again to name the violated properties
-    /// on the lasso `path` over `states`, whose cycle starts at `cycle`
+    /// on the lasso `path` over `states`, whose cycle starts at `cycle`. None where the
+    /// plan keeps no formulas for it
     pub(crate) fn attribute(
         &self,
         m: &Machine<'p>,
         states: &[List<Value>],
         path: &[u32],
         cycle: usize,
-    ) -> R<()> {
+    ) -> R<Option<Violated>> {
         let Some(replay) = &self.replay else {
-            return Ok(());
+            return Ok(None);
         };
-        for f in &replay.formulas {
-            // TLC emits a separate diagnostic on a failed attribution. Do not
-            // publish a lasso without that diagnostic
-            on_lasso(m, (states, path, cycle), 0, f, &replay.atoms).map_err(|fault| {
-                if fault.is_tlc_error() {
-                    Fault::unsupported(format!("attributing a temporal violation raised {fault}"))
-                } else {
-                    fault
+        let mut found = Violated::default();
+        for (f, name) in replay.formulas.iter().zip(&replay.names) {
+            match on_lasso(m, (states, path, cycle), 0, f, &replay.atoms) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if !found.names.contains(name) {
+                        found.names.push(name.clone());
+                    }
                 }
-            })?;
+                Err(Unnamed::Raised(e)) => found.errors.push(e),
+                Err(Unnamed::Refused(fault)) => return Err(fault),
+            }
         }
-        Ok(())
+        Ok(Some(found))
+    }
+
+    /// [`Self::attribute`] where the check named the PROPERTIES without it before: what the
+    /// interpreter cannot evaluate there leaves the violation named after its check
+    pub(crate) fn attribute_if_known(
+        &self,
+        m: &Machine<'p>,
+        states: &[List<Value>],
+        cycle: usize,
+    ) -> R<Option<Violated>> {
+        let path: Vec<u32> = (0u32..).take(states.len()).collect();
+        let _deferred = m.defer_as(crate::eval::Deferral::Liveness);
+        match self.attribute(m, states, &path, cycle) {
+            Err(Fault::Unsupported(_) | Fault::MaybeEval(_) | Fault::EffectRequired)
+                if !m.expired() =>
+            {
+                Ok(None)
+            }
+            named => named,
+        }
     }
 
     /// The label and fault of the first state atom that raises on `s`, among those the
@@ -164,6 +185,24 @@ impl<'p> Plan<'p> {
     }
 }
 
+enum Unnamed {
+    Raised(NamingError),
+    Refused(Fault),
+}
+
+impl Unnamed {
+    fn of(fault: AtomFault, non_boolean: NamingError) -> Self {
+        let fault = match fault {
+            AtomFault::AfterEval(_) => return Self::Raised(non_boolean),
+            AtomFault::Raised(f) | AtomFault::Incomparable(f) => f,
+        };
+        match TlcError::of(&fault) {
+            Some(e) => Self::Raised(NamingError::Raised(e)),
+            None => Self::Refused(fault),
+        }
+    }
+}
+
 /// The value of `f` at position `i` of a lasso: its states, its walk over them and where the
 /// walk's cycle starts
 fn on_lasso<'p>(
@@ -172,10 +211,10 @@ fn on_lasso<'p>(
     i: usize,
     f: &warpspec_tableau::Tf,
     atoms: &warpspec_tableau::frontend::Atoms<&'p Expr, Env<'p>>,
-) -> R<bool> {
+) -> Result<bool, Unnamed> {
     use warpspec_tableau::Tf;
     let (states, path, cycle) = lasso;
-    m.budget().tick()?;
+    m.budget().tick().map_err(Unnamed::Refused)?;
     let state = |at: usize| &states[path[at] as usize];
     let eval = |x, at| on_lasso(m, lasso, at, x, atoms);
     Ok(match f {
@@ -184,16 +223,18 @@ fn on_lasso<'p>(
         // next state at the depth of the state it steps to, the cycle's first on closing
         Tf::State(k, positive) => {
             let level = (i + 1) as u64;
-            m.with_levels(level, None, || {
-                eval_state_body(m, &atoms.state[*k], state(i))
-            })? == *positive
+            m.with_levels(level, None, || state_atom(m, &atoms.state[*k], state(i)))
+                .map_err(|f| Unnamed::of(f, NamingError::NonBooleanState))?
+                == *positive
         }
         Tf::Step(k, positive) => {
             let next = if i + 1 == path.len() { cycle } else { i + 1 };
             let levels = ((i + 1) as u64, Some((next + 1) as u64));
             m.with_levels(levels.0, levels.1, || {
-                eval_step_body(m, &atoms.step[*k], state(i), state(next))
-            })? == *positive
+                step_atom(m, &atoms.step[*k], state(i), state(next))
+            })
+            .map_err(|f| Unnamed::of(f, NamingError::NonBooleanAction))?
+                == *positive
         }
         Tf::And(xs) | Tf::Or(xs) => {
             let all = matches!(f, Tf::And(_));

@@ -361,7 +361,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         && !g.orbits()
     {
         let rp = ViewReplay::new(&s);
-        if let Some(found) = live::check_finished(m, g, Some(&rp), &s.exec).map_err(stop)? {
+        if let Some(mut found) = live::check_finished(m, g, Some(&rp), &s.exec).map_err(stop)? {
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);

@@ -54,6 +54,8 @@ pub(crate) struct Plan<'p> {
     /// The PROPERTIES with a check that needs a tableau, in the cfg's order, as the generator
     /// lists them for a SYMMETRY (`UnderSymmetry`)
     pub tableau_props: Vec<String>,
+    /// Whether the checks are of more than one PROPERTY
+    pub several: bool,
     /// The state atoms the checks' tableaux read, ascending, which TLC tests on initial
     /// states (`LiveCheck.addInitState`) and on newly kept successors (`TableauLiveChecker`)
     pub tableau_atoms: Vec<usize>,
@@ -70,6 +72,8 @@ pub(crate) struct Plan<'p> {
 pub(crate) struct LassoProperties<'p> {
     pub atoms: Atoms<&'p Expr, Env<'p>>,
     pub formulas: Vec<Tf>,
+    /// The PROPERTY of each formula
+    pub names: Vec<String>,
 }
 
 /// The refusal of what the liveness pass does not check as TLC does
@@ -630,12 +634,14 @@ impl<'m, 'p> Build<'m, 'p> {
             fair: plan.fair,
             checks: plan.checks,
             tableau_props: plan.tableau_props,
+            several: plan.several,
             tableau_atoms,
             source_atoms,
             schedule: plan.schedule,
             replay: replay.then_some(LassoProperties {
                 atoms: self.atoms,
                 formulas: ordered,
+                names: self.temporal.into_iter().map(|(name, _)| name).collect(),
             }),
         }))
     }

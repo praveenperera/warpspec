@@ -1030,6 +1030,8 @@ pub struct PropertyPlan {
     /// The PROPERTIES with a check that needs a tableau, in the cfg's order, which a
     /// SYMMETRY's liveness rules name
     pub tableau_props: Vec<String>,
+    /// Whether the checks are of more than one PROPERTY
+    pub several: bool,
     /// The state atoms the checks' tableaux read, ascending, compounds included
     pub tableau_atoms: Vec<usize>,
     /// The state atoms the checks or the fairness read, ascending
@@ -1179,6 +1181,7 @@ pub fn assemble<X, E>(
     let mut bins = Bins::new(step_guards.clone(), state_order.len(), step_order.len());
     let mut checks = Vec::new();
     let mut with_tableau = BTreeSet::new();
+    let mut checked = BTreeSet::new();
     let mut tableau_atoms = BTreeSet::new();
     let mut scheduled = Vec::with_capacity(groups.len());
     for group in groups {
@@ -1201,6 +1204,8 @@ pub fn assemble<X, E>(
                 with_tableau.extend(pem.origins.iter().copied());
             }
             let first = pem.origins.iter().min().copied().unwrap_or(0);
+            checked.insert(&temporal[first].0);
+            checked.extend(pem.origins.iter().map(|&i| &temporal[i].0));
             let mut failed = None;
             let accepted = pem.formula(|b| {
                 bins.literal(b).unwrap_or_else(|e| {
@@ -1269,6 +1274,7 @@ pub fn assemble<X, E>(
         tableau_atoms: tableau_atoms.into_iter().collect(),
         schedule,
         tautology,
+        several: checked.len() > 1,
     })
 }
 

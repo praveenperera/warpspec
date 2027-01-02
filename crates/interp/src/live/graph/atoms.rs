@@ -21,13 +21,15 @@ pub(crate) enum AtomFault {
     /// values of v that cannot be compared. `[A]_v` is one action to TLC, `A \/ UNCHANGED
     /// v`, so all of its errors are raised inside the evaluator
     AfterEval(Fault),
+    /// As [`Self::AfterEval`], where v's two values cannot be compared
+    Incomparable(Fault),
 }
 
 impl AtomFault {
     /// The fault, whichever way the atom failed
     pub fn fault(&self) -> &Fault {
         match self {
-            Self::Raised(f) | Self::AfterEval(f) => f,
+            Self::Raised(f) | Self::AfterEval(f) | Self::Incomparable(f) => f,
         }
     }
 }
@@ -175,7 +177,7 @@ fn step_value<'p>(
         AtomKind::Angle { act: e, sub, .. } => {
             let (u, v) =
                 values(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)?;
-            if value::eq(&u, &v, m.budget()).map_err(AtomFault::AfterEval)? {
+            if value::eq(&u, &v, m.budget()).map_err(AtomFault::Incomparable)? {
                 return Ok(false);
             }
             value(e)?.as_bool().map_err(AtomFault::AfterEval)

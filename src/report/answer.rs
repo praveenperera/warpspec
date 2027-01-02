@@ -132,6 +132,14 @@ impl Answer {
         }
     }
 
+    /// The temporal properties the counterexample violates, where the check named them
+    pub(super) fn violated(&self) -> Option<&warpspec_interp::Violated> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => r.report.messages.violated.as_deref(),
+        }
+    }
+
     /// The temporal property TLC reports as violated after the failure that stopped the search
     pub(super) fn also_violated(&self) -> Option<&str> {
         match self {

@@ -17,9 +17,9 @@ use warpspec_abi::trace_recovery::{
 use warpspec_interp::{
     AliasedTrace, CheckError, CheckMessages, ContinueFailure, ContinueKind as K, ContinueRaise,
     CoverageReport, DiagnosticStack, DisplayRow, EvaluationDiagnostic, InitCount, InitDiagnostic,
-    InitReported, InitStep, InvariantErrorAt, Lasso, PostconditionHeld, PostconditionOutcome,
-    PrintAt, PrintLog, PrintPhase, PropertyKind, RepeatedDisplay, Replay, Report, RowFault,
-    Simulation, SpecLoc, Stats, TableauError, Trace, Verdict,
+    InitReported, InitStep, InvariantErrorAt, Lasso, NamingError, PostconditionHeld,
+    PostconditionOutcome, PrintAt, PrintLog, PrintPhase, PropertyKind, RepeatedDisplay, Replay,
+    Report, RowFault, Simulation, SpecLoc, Stats, TableauError, Trace, Verdict, Violated,
 };
 use warpspec_value::TlcError;
 
@@ -143,6 +143,8 @@ pub(crate) enum Message<'a> {
     },
     /// A POSTCONDITION that could not be called
     Unresolved(&'a Unresolved),
+    /// An error raised while naming the violated temporal properties
+    Unnamed(&'a NamingError),
     /// The temporal property TLC reports as violated after the failure that stopped the search
     AlsoViolated(&'a str),
     Walked(Walked<'a>),
@@ -191,6 +193,8 @@ pub(crate) enum Failure<'a> {
     },
     ActionProperty(&'a str),
     TemporalProperty(&'a str),
+    /// Every temporal property the counterexample violates, possibly none
+    TemporalProperties(&'a [String]),
     InvariantRaised {
         name: &'a str,
         error: &'a CheckError,
@@ -474,6 +478,7 @@ struct Builder<'a> {
     checked: bool,
     /// Where the items begin that follow an exception of TLC's trace printer
     threw: Option<usize>,
+    violated: Option<&'a Violated>,
 }
 
 /// One failure's place in the finalizers' events
@@ -502,6 +507,7 @@ impl<'a> Builder<'a> {
             checks_at: None,
             checked: false,
             threw: None,
+            violated: None,
         }
     }
 
@@ -515,6 +521,16 @@ impl<'a> Builder<'a> {
 
     fn failed(&mut self, failure: Failure<'a>) {
         self.message(Message::Failed(failure));
+    }
+
+    fn temporal(&mut self, property: &'a str) -> Failure<'a> {
+        let Some(violated) = self.violated else {
+            return Failure::TemporalProperty(property);
+        };
+        for error in &violated.errors {
+            self.message(Message::Unnamed(error));
+        }
+        Failure::TemporalProperties(&violated.names)
     }
 
     /// Places the print that stands at `at`, once: TLC's stream lists what the checks after
@@ -596,6 +612,7 @@ impl<'a> Builder<'a> {
         let a = resolved.answer;
         let verdict = a.verdict();
         let messages = &report.messages;
+        self.violated = messages.violated.as_deref();
         let init = report.init_diagnostic.as_ref();
         let states = States::shown(resolved).ok_or(TranscriptError::InvalidRow)?;
         self.opening(messages)?;
@@ -1217,10 +1234,11 @@ impl<'a> Builder<'a> {
             Verdict::PropertyViolated { kind, property } => match kind {
                 PropertyKind::Initial => return self.initial(InitCheck::Property(property), row),
                 PropertyKind::Action => Failure::ActionProperty(property),
-                PropertyKind::SafetyTemporal => Failure::TemporalProperty(property),
+                PropertyKind::SafetyTemporal => self.temporal(property),
             },
             Verdict::LivenessViolated { property, .. } => {
-                self.failed(Failure::TemporalProperty(property));
+                let failure = self.temporal(property);
+                self.failed(failure);
                 self.items.push(Item::Behavior(Behavior::Counterexample));
                 return Ok(());
             }

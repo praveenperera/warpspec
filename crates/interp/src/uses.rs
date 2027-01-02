@@ -557,7 +557,7 @@ impl ExecutionPlan {
     }
 
     /// TLC evaluates the temporal PROPERTIES again on a safety-temporal trace to name the
-    /// violated one, which the check does not repeat
+    /// violated ones, which the check repeats with no effect
     pub(crate) fn property_naming(&self) -> Result<(), PlanRefusal> {
         match self.temporal.observable() || self.may_differ(self.temporal, self.all_phases()) {
             true => Err(PlanRefusal::PropertyNaming),

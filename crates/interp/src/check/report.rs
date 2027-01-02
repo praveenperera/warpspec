@@ -189,10 +189,77 @@ pub struct CheckMessages {
     /// The temporal property TLC reports as violated after the failure that stopped the
     /// search, a second error its liveness step on the same state met
     pub also_violated: Option<String>,
+    /// The temporal PROPERTIES the counterexample violates, absent where the check does not
+    /// evaluate them again on it
+    pub violated: Option<Box<Violated>>,
     /// The selected liveness solution requires a warning on a stuttering loop
     pub warn_stuttering: bool,
     /// TLC's samples from expanded parents, absent for runners without this measurement
     pub outdegree: Option<Box<Outdegree>>,
+}
+
+/// What evaluating each temporal PROPERTY again on a counterexample gives
+/// (`Liveness.findViolatedProperties`)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Violated {
+    /// Each PROPERTY that is false on it, once, in the cfg's order
+    pub names: Vec<String>,
+    /// The errors raised by the others, which TLC prints before it names any
+    pub errors: Vec<NamingError>,
+}
+
+/// An error raised while naming the violated temporal PROPERTIES
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NamingError {
+    /// Evaluating a predicate raised
+    Raised(TlcError),
+    /// A state predicate's value is no Boolean
+    NonBooleanState,
+    /// An action predicate's value is no Boolean
+    NonBooleanAction,
+}
+
+impl NamingError {
+    /// What the error says
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Raised(e) => e.message(),
+            Self::NonBooleanState => "A state predicate was evaluated to a non-boolean value.",
+            Self::NonBooleanAction => "Encountered an action predicate that's not a boolean.",
+        }
+    }
+}
+
+impl Violated {
+    /// The one name a report gives the violation found by the check of `property`: that one
+    /// where TLC names it or names none, else the first TLC names
+    pub fn primary(&self, property: &str) -> String {
+        match self.names.first() {
+            Some(first) if !self.names.iter().any(|n| n == property) => first.clone(),
+            Some(_) | None => property.to_owned(),
+        }
+    }
+
+    /// TLC's message for the violation of the PROPERTIES `names`
+    pub fn message<S: AsRef<str>>(names: &[S]) -> String {
+        match names {
+            [] => "Temporal properties were violated.".into(),
+            [one] => format!("Temporal property {} was violated.", one.as_ref()),
+            [a, b] => format!(
+                "Temporal properties {} and {} were violated.",
+                a.as_ref(),
+                b.as_ref()
+            ),
+            [most @ .., last] => {
+                let most: Vec<&str> = most.iter().map(AsRef::as_ref).collect();
+                format!(
+                    "Temporal properties {}, and {} were violated.",
+                    most.join(", "),
+                    last.as_ref()
+                )
+            }
+        }
+    }
 }
 
 /// A finished check
