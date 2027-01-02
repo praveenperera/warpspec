@@ -533,18 +533,25 @@ Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)"
     );
 }
 
+/// A precision only cuts the text, so one of any size is answered, where a width pads to it.
+/// TLC 2026.11.28 passes the precision
 #[test]
-fn excessive_format_precision_is_a_refusal() {
-    verify(
-        r#"IOUtils
+fn excessive_format_precision_cuts_and_excessive_width_is_a_refusal() {
+    let pass = Tlc::Passed((1, 2, 1));
+    for (format, want) in [("%.2000000s", pass), ("%2000000s", Tlc::Refused)] {
+        verify(
+            &format!(
+                r#"IOUtils
 VARIABLE x
 Init == x = 0
 Next == x' = x
-ASSUME IOExecTemplate(<<"/bin/true", "%.2000000s">>, <<"x">>).exitValue = 0"#,
-        "",
-        Tlc::Refused,
-        Tlc::Refused,
-    );
+ASSUME IOExecTemplate(<<"/bin/true", "{format}">>, <<"x">>).exitValue = 0"#
+            ),
+            "",
+            want,
+            want,
+        );
+    }
 }
 
 #[test]
