@@ -789,3 +789,15 @@ protected_by = [
     "xtask/lib::verify::kept_tests::tests::a_stop_that_became_an_answer_and_a_new_test_are_kept",
 ]
 reason = "A test whose expected stop became an answer passes, and so does a new test beside it"
+
+[[replaced]]
+test = "warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable"
+change = { weakened = "2e2d77ec3cff38b7ff6f71f0c5c5ab7b2a0773e14f7ebe361d2c970914e178ed" }
+protected_by = ["warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable"]
+reason = "Every assertion is the same. The list of backends that may decline is the same one, read through a field that also holds the shorter list for pull requests"
+
+[[replaced]]
+test = "warpspec/tlc::tool_trace_includes_action_call_and_honors_max_set_size"
+change = { weakened = "3206ca30896cf99f234949223fe3934d20d017ed3133f91cabcd544a6de6700b" }
+protected_by = ["warpspec/tlc::tool_trace_includes_action_call_and_honors_max_set_size"]
+reason = "Every assertion is the same. The list of backends that may decline is the same one, read through a field that also holds the shorter list for pull requests"
