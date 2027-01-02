@@ -45,6 +45,12 @@ Counts are generated / distinct states. Time is wall time and memory the peak, w
 | `symmetry_factors_only_when_exact` | `symmetry_nested_values_and_liveness_match_tlc` in `tests/check.rs` now has SymFactor, SymFactor3, SymFactorCoupled, SymMapBag, SymNested, SymShapes, FastPaxos, MCVoting and MCGermanData with their counts on `interp`, `jit` and `auto`. MCKVSSafetyMedium is a case of `specs/bench/cases.toml` |
 | `a_closed_set_gives_its_generators`, `a_set_missing_a_product_is_refused` (gen, removed by the draft) | The group is now closed in `sema`: `a_group_is_its_closure_however_it_factors` and `a_member_is_a_bijection_of_its_domain` |
 
+## Fresh review
+An independent read of the whole diff found no wrong verdict, count or trace. It found three refusals worth fixing, all reproduced and fixed:
+- Forced `jit` refused a group of more than 64 factors where the layout could relate two of them. v0.4.0's `jit` answered 70 sets of two (145/41), so this was a second loss. The check now holds which factor moves a value, not a bit for each.
+- A forced compiled `--simulate` that met a state relating two factors stopped without the group's order. It now gives it. `auto` and `interp` answer there.
+- `P(s) == Permutations(s)` and `UNION {Permutations(S)}` over 12 model values stopped without the count. The refusal now gives it.
+
 ## Checks (so far)
 | Check | Result |
 |---|---|
