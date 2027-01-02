@@ -388,8 +388,8 @@ pub(crate) struct Probe<'s, S: Store + ?Sized> {
 impl<'s, S: Store + ?Sized> Probe<'s, S> {
     /// `x` as a probe of a collection `of` whose members or keys join to `members`; when `x`
     /// is not comparable with them, TLC's error naming `op` and `of` only if their top-level
-    /// kinds clash (`Sorts::clash`), since TLC compares `x` with a member whatever form it
-    /// holds `of` in, and a decline otherwise
+    /// kinds clash (`Sorts::clash_among`), since TLC compares `x` with such a member
+    /// whatever form it holds `of` in, and a decline otherwise
     pub(crate) fn check(
         store: &'s S,
         op: &'static str,
@@ -417,7 +417,7 @@ impl<'s, S: Store + ?Sized> Probe<'s, S> {
         if store.sorts().join(sx, members).is_some() {
             return Ok(Probe { store, x });
         }
-        let clashes = store.sorts().clash(sx, members);
+        let clashes = store.sorts().clash_among(sx, members);
         let (a, b) = (
             node_string(store, store.node(x)),
             node_string(store, store.node(of)),

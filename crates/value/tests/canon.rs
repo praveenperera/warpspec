@@ -481,10 +481,10 @@ fn a_name_table_keeps_ranks_fixed() {
     assert!(matches!(names.ranked("g", 7), Err(Decline::NameOrder(_))));
 }
 
-/// Booleans, integers and strings compare only within their kind, and TLC's sets and
-/// functions convert none of them, so a comparison across those kinds is TLC's error
-/// whichever is the receiver (checked against tla2tools.jar: `1 = "a"`, `"a" = 1`,
-/// `FALSE = 0`, `<<>> = 0`, `0 = {}`, `[a |-> 1] = 1`, `"ab" = <<"a", "b">>`)
+/// Booleans, integers, strings, sets and functions compare only within their kind, so a
+/// comparison across two kinds is TLC's error whichever is the receiver (checked against
+/// tla2tools.jar: `1 = "a"`, `"a" = 1`, `FALSE = 0`, `<<>> = 0`, `0 = {}`, `[a |-> 1] = 1`,
+/// `"ab" = <<"a", "b">>`, `{} = <<>>`, `<<1>> = {1}`, `{1} = [a |-> 1]`)
 #[test]
 fn kinds_tlc_never_compares_are_its_error_whichever_is_the_receiver() {
     let t = tree();
@@ -510,6 +510,9 @@ fn kinds_tlc_never_compares_are_its_error_whichever_is_the_receiver() {
         (&v.rec(vec![("a", v.int(1))]), &one),
         (&v.str("ab"), &v.seq(vec![v.str("a"), v.str("b")])),
         (&fls, &empty_set),
+        (&empty_set, &empty_seq),
+        (&v.set(vec![v.int(1)]), &v.seq(vec![v.int(1)])),
+        (&v.set(vec![v.int(1)]), &v.rec(vec![("a", v.int(1))])),
     ] {
         clash(x, y);
     }
@@ -518,11 +521,6 @@ fn kinds_tlc_never_compares_are_its_error_whichever_is_the_receiver() {
     assert_eq!(t.eq(&v.model("n"), &one), Ok(false));
     assert!(matches!(
         t.eq(&v.model("a_1"), &one),
-        Err(CheckError::Decline(Decline::Incomparable { .. }))
-    ));
-    // two kinds neither of which is a scalar may still answer for one receiver
-    assert!(matches!(
-        t.eq(&v.set(vec![one.clone()]), &v.seq(vec![one.clone()])),
         Err(CheckError::Decline(Decline::Incomparable { .. }))
     ));
     // a nested clash is no error: `<<1, 2>> = <<2, "a">>` is FALSE at the first element
@@ -890,5 +888,40 @@ fn probe_checks_member_sort_without_misreading_container_as_member() {
     assert!(matches!(
         ops::apply::<_, OpError>(&t, &outer, &v.int(1)),
         Err(OpError::Tlc(OpFault::KindClash { .. }))
+    ));
+}
+
+/// TLC tests every member of one operand of `\cup`, `\cap` and `\` in the other, so a member
+/// of another kind than one of the other's fails whatever order TLC holds the sets in, a model
+/// value beside it or not. `\subseteq` ends at the first member outside, which may come before
+/// the one that fails (checked against tla2tools.jar: `{a, 1} \cup {{}}`, `{{}} \cap {a, 1}`,
+/// `{a, 1} \ {"s"}`, `{a, 1} \subseteq {a, "s"}` and `"s" \in {a, 1}` fail, and
+/// `{a, 1} \subseteq {"s"}` is FALSE as TLC tests `a` first)
+#[test]
+fn a_member_of_another_kind_fails_every_walk_that_reaches_it() {
+    let t = tree();
+    let v = V(&t);
+    let (a, one, text, empty) = (v.model("a"), v.int(1), v.str("s"), v.set(vec![]));
+    let mixed = v.set(vec![a.clone(), one.clone()]);
+    let (sets, texts) = (v.set(vec![empty.clone()]), v.set(vec![text.clone()]));
+    let fails = |r: Result<CanonValue, OpError>, what: &str| {
+        assert!(
+            matches!(r, Err(OpError::Tlc(OpFault::KindClash { .. }))),
+            "{what}: {r:?}"
+        );
+    };
+    for (x, y) in [(&mixed, &sets), (&sets, &mixed), (&mixed, &texts)] {
+        fails(ops::union(&t, x, y), "union");
+        fails(ops::intersect(&t, x, y), "intersection");
+        fails(ops::diff(&t, x, y), "difference");
+    }
+    let test = |r: Result<bool, OpError>| r.map(|b| t.bool(b));
+    fails(test(ops::mem(&t, &text, &mixed)), "membership");
+    assert_eq!(ops::mem::<_, OpError>(&t, &a, &mixed), Ok(true));
+    let beside = v.set(vec![a.clone(), text.clone()]);
+    fails(test(ops::is_subseteq(&t, &mixed, &beside)), "inclusion");
+    assert!(matches!(
+        ops::is_subseteq::<_, OpError>(&t, &mixed, &texts),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
     ));
 }

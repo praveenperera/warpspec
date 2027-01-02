@@ -328,22 +328,24 @@ impl Sorts {
     /// so `1 = "a"`, `{} = 0`, `<<>> = 0`, and `{} = <<>>` all fail in both directions. A model
     /// value keeps the pair open, as a typed one's comparison depends on its letter
     pub fn clash(&self, a: SortId, b: SortId) -> bool {
-        /// The kind TLC's class of a value of this sort has, none for a model value
-        fn kind(s: &Sort) -> Option<u8> {
-            match s {
-                Sort::Never | Sort::UntypedModel | Sort::IntOrModel | Sort::Model(_) => None,
-                Sort::Bool => Some(0),
-                Sort::Int => Some(1),
-                Sort::Str => Some(2),
-                Sort::Set(_) => Some(3),
-                Sort::Fcn(_) => Some(4),
-            }
-        }
         let t = self.read();
         match (kind(&t.sorts[a.0 as usize]), kind(&t.sorts[b.0 as usize])) {
             (Some(x), Some(y)) => x != y,
             _ => false,
         }
+    }
+
+    /// Whether TLC fails looking for a value of sort `x` among values that join to `members`,
+    /// whatever order it holds them in: one of them is of another non-model kind than `x`. A
+    /// search in list order ends early only at a value equal to `x`, which is of its kind. A
+    /// binary search passes the model values, which come first, on its way to the others
+    pub(crate) fn clash_among(&self, x: SortId, members: SortId) -> bool {
+        // the join of integers and model values has both, and only the integers clash
+        let members = match members {
+            SortId::INT_OR_MODEL => SortId::INT,
+            other => other,
+        };
+        self.clash(x, members)
     }
 
     /// The join of every sort in `sorts`, or `None` when two of them do not join
@@ -353,6 +355,18 @@ impl Sorts {
             acc = self.join(acc, s)?;
         }
         Some(acc)
+    }
+}
+
+/// The kind TLC's class of a value of this sort has, none for a model value
+fn kind(s: &Sort) -> Option<u8> {
+    match s {
+        Sort::Never | Sort::UntypedModel | Sort::IntOrModel | Sort::Model(_) => None,
+        Sort::Bool => Some(0),
+        Sort::Int => Some(1),
+        Sort::Str => Some(2),
+        Sort::Set(_) => Some(3),
+        Sort::Fcn(_) => Some(4),
     }
 }
 
