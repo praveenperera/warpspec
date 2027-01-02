@@ -35,7 +35,21 @@ pub enum CanonMode {
         /// For each state variable, the one factor whose members move it, or none where more
         /// than one may or none does
         mover: Vec<Option<usize>>,
+        /// The state variables whose layout may hold a value that relates two factors. A state
+        /// that does is not taken by factors, and stops the check
+        checked: Vec<usize>,
     },
+}
+
+impl CanonMode {
+    /// Whether each kept state is judged, as the layout does not show that its factors may be
+    /// taken apart
+    pub fn judges(&self) -> bool {
+        match self {
+            Self::Whole => false,
+            Self::Factored { checked, .. } => !checked.is_empty(),
+        }
+    }
 }
 
 /// A SYMMETRY's group of permutations of model values: at least one member moves some value, so
@@ -237,6 +251,23 @@ impl Group {
         Ok(Some(owned))
     }
 
+    /// A bit for each factor that moves a model value in `v`, of a group of at most 64
+    pub fn moved_by(&self, v: &CanonValue) -> u64 {
+        let mut moved = 0;
+        self.held(v, &mut |at| moved |= 1 << self.factor[at]);
+        moved
+    }
+
+    /// Declines a state of `values` whose factors may not be taken one after another
+    pub fn judge(&self, values: &[CanonValue]) -> Result<(), DeclineReason> {
+        let factor = |atom: &CanonValue| self.at.get(atom).map(|&i| self.factor[i]);
+        let of = |v: &CanonValue| FactorSupport::of(v, &factor);
+        match FactorSupport::product(values.iter().map(of)).is_separable() {
+            true => Ok(()),
+            false => Err(unsupported(self.group.coupled().to_string())),
+        }
+    }
+
     /// Calls `f` with the position in `atoms` of each model value in `v` that a member moves
     fn held(&self, v: &CanonValue, f: &mut impl FnMut(usize)) {
         match v.node() {
@@ -269,13 +300,19 @@ impl Group {
             return Ok(CanonMode::Whole);
         }
         let vars: Vec<_> = schema.vars.iter().map(|v| self.support(&v.repr)).collect();
-        if !handles && FactorSupport::product(vars.iter().copied()).is_separable() {
+        let checked: Vec<usize> = (0..vars.len())
+            .filter(|&i| !vars[i].is_separable())
+            .collect();
+        // a small group is walked whole for a state its factors may not be taken apart for
+        let judged = !self.group.fits_whole() && self.factors() <= u64::BITS as usize;
+        if !handles && (checked.is_empty() || judged) {
             let mover = |s: &FactorSupport| match *s {
                 FactorSupport::Single(f) => Some(f),
                 FactorSupport::None | FactorSupport::Separable | FactorSupport::Coupled => None,
             };
             Ok(CanonMode::Factored {
                 mover: vars.iter().map(mover).collect(),
+                checked,
             })
         } else if self.group.fits_whole() {
             Ok(CanonMode::Whole)

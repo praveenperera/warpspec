@@ -211,6 +211,7 @@ mod tests {
             (IntervalRoom, 7, "interval_room"),
             (RecursionDepth, 8, "recursion_depth"),
             (UnsupportedBuiltin, 9, "unsupported_builtin"),
+            (CoupledSymmetry, 10, "coupled_symmetry"),
         ] {
             assert_eq!(reason.to_code(), code);
             assert_eq!(reason.as_wire(), name);
@@ -234,7 +235,7 @@ mod tests {
             assert!(!reason.description().is_empty());
         }
         assert_eq!(TrapReason::from_code(0), None);
-        for bad in 10u32..16 {
+        for bad in 11u32..16 {
             assert_eq!(TrapReason::from_code(bad), None);
         }
         assert_eq!(TrapReason::from_wire(""), None);

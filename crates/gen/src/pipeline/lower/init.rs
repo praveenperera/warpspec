@@ -24,6 +24,7 @@ use super::rep::Universes;
 use super::state::Field;
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::core_ir::{InitAction, InitDecision, InitEvent, VerifiedProgram};
+use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
 
 /// Init's states, packed, with how many TLC generates and how the walk ended
@@ -162,6 +163,9 @@ struct Packer<'a> {
     fields: &'a [Field],
     u: &'a Universes,
     sites: &'a [FaultSite],
+    /// The group whose factors are taken apart in every kept state, where the layout does not
+    /// show that they may be
+    judge: Option<&'a Group>,
     out: InitStates,
 }
 
@@ -186,6 +190,9 @@ impl Packer<'_> {
                     .extend(checks.into_iter().map(|e| (InitEffect::Check(at), e)));
                 match decision {
                     InitDecision::Keep => {
+                        if let Some(group) = self.judge {
+                            group.judge(&values)?;
+                        }
                         let words =
                             self.pack(&values)?
                                 .map_err(|why| DeclineReason::LayoutLimit {
@@ -253,6 +260,7 @@ pub(crate) fn states(
     program: &VerifiedProgram,
     fields: &[Field],
     u: &Universes,
+    judge: Option<&Group>,
     state_words: usize,
     control: Polling<'_>,
 ) -> Result<InitStates, ControlledError> {
@@ -260,6 +268,7 @@ pub(crate) fn states(
         fields,
         u,
         sites: &program.program().sites,
+        judge,
         out: InitStates {
             words: Vec::new(),
             generated: 0,

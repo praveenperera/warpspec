@@ -268,6 +268,12 @@ fn prepare_layout(
     })
 }
 
+/// The group each initial state is judged by, none where every state of the layout has a key
+fn judge<'a>(core: &'a VerifiedCore<'_, '_>, mode: Option<&CanonMode>) -> Option<&'a Group> {
+    let symmetry = core.layout().program().symmetry();
+    symmetry.filter(|_| mode.is_some_and(CanonMode::judges))
+}
+
 /// Init's whole evidence for `core`, in TLC's order: the states it generates, kept and pruned,
 /// and whether it ran to its end or stopped with an error after some of them
 pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, LowerError> {
@@ -276,7 +282,8 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
     prepare(core, control)
         .and_then(|p| {
             let words = p.words as usize;
-            init::states(core.verified(), &p.fields, &p.u, words, control)
+            let judge = judge(core, p.symmetry_mode.as_ref());
+            init::states(core.verified(), &p.fields, &p.u, judge, words, control)
         })
         .map_err(ControlledError::unbounded)
 }
@@ -314,7 +321,8 @@ fn build_raw(
         symmetry_mode,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
-    let mut init = init::states(core.verified(), &fields, &u, words as usize, control)?;
+    let judge = judge(core, symmetry_mode.as_ref());
+    let mut init = init::states(core.verified(), &fields, &u, judge, words as usize, control)?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {

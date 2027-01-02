@@ -359,9 +359,10 @@ impl Decline {
                 expr,
                 why,
             },
-            TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
-                DeclineReason::UnsupportedFeature { why }
-            }
+            TrapReason::Unsupported
+            | TrapReason::UnsupportedBuiltin
+            | TrapReason::CoupledSymmetry
+            | TrapReason::SetCharge => DeclineReason::UnsupportedFeature { why },
         };
         Self::path_at(trap, expr, reason)
     }
@@ -441,6 +442,7 @@ pub(super) fn order_sensitive(reason: TrapReason) -> bool {
     match reason {
         TrapReason::Unsupported
         | TrapReason::UnsupportedBuiltin
+        | TrapReason::CoupledSymmetry
         | TrapReason::SetOrder
         | TrapReason::MixedKinds => true,
         TrapReason::Capacity

@@ -12,12 +12,15 @@
 //! Other members run as one loop over a table of where each sends each model value, so the
 //! code does not grow with the group. Where the layout relates no two of the group's factors
 //! ([`Group::canon_mode`]), the loop runs over each factor's members in turn, each from the
-//! least image the last factor left, which is the least image under the whole group. An image is built in the canonical form of its register:
+//! least image the last factor left, which is the least image under the whole group. Where the
+//! layout may relate two and the group is too large to walk whole, each state is judged before
+//! it is kept (`guard`). An image is built in the canonical form of its register:
 //! a mask is remapped, a function is keyed by the images of its keys, a set held as its members
 //! is sorted again, and every slot past a length or count stays zero. A handle's image and
 //! order come from the interned-value arena, so a module without one calls no arena function
 //! and runs on a GPU
 
+mod guard;
 mod packed;
 mod sorted;
 
@@ -251,11 +254,16 @@ pub(super) fn canon(
     mode: &CanonMode,
     words: u64,
 ) -> LR<()> {
+    if let CanonMode::Factored { checked, .. } = mode
+        && mode.judges()
+    {
+        guard::emit(out, l, group, checked, words)?;
+    }
     let moving: Vec<usize> = (0..l.var_reps.len())
         .filter(|&i| holds_model(&l.var_reps[i], l.u))
         .collect();
     // any state of an orbit can key it, but a VIEW is of the least image. No value relates two
-    // factors of a large group here, since `canon_mode` would have stopped
+    // factors of a large group here, as the layout or the guard of the state shows
     let large = group.whole_len().is_none();
     let function = match moving[..] {
         [i] => matches!(l.var_reps[i], Rep::Fun(Keys::Scalar(Kind::Model), _)),
@@ -329,7 +337,7 @@ impl<'a> Walk<'a> {
         }
         let (walked, moving, only) = match mode {
             CanonMode::Whole => (Walked::Whole, moving.to_vec(), vec![None; moving.len()]),
-            CanonMode::Factored { mover } => {
+            CanonMode::Factored { mover, .. } => {
                 let (mut kept, mut only) = (Vec::new(), Vec::new());
                 for &i in moving {
                     let place = mover[i].map(|f| left.iter().position(|&x| x == f));
@@ -427,6 +435,16 @@ impl<'a> Walk<'a> {
 pub(super) fn least(b: &mut BlockBuilder<'_, '_>, s: &StagedLocal) -> BuildResult<StagedLocal> {
     let image = b.call(CANON, vec![StagedArg::local_ref(s)])?;
     b.let_val("canonical", image)
+}
+
+/// Whether the state `t` has a least image [`canon`] finds, for a function emitted after it, or
+/// none where the layout shows that every state does
+pub(super) fn judged(
+    b: &mut BlockBuilder<'_, '_>,
+    mode: &CanonMode,
+    t: &StagedLocal,
+) -> BuildResult<Option<V>> {
+    mode.judges().then(|| guard::separable(b, t)).transpose()
 }
 
 /// A variable some member may move, with its value in the least image so far

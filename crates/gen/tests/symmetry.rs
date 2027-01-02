@@ -631,6 +631,62 @@ Next == /\ Len(q) < 2
     rustc_agrees(&models.iter().collect::<Vec<_>>());
 }
 
+/// A layout may hold a value that relates two factors where no state does: one set of pairs for
+/// pairs of `S1` and for pairs of `S2`. Each state is judged on its own, as the interpreter does
+#[test]
+fn a_state_is_judged_where_its_layout_may_relate_two_factors() {
+    let models = [
+        (
+            "SymOwnSets",
+            r"Next == Cardinality(s) < 2 /\ \E T \in {S1, S2, S3, S4} : \E x, y \in T : s' = s \cup {{x, y}}",
+            (52, 514, 3),
+        ),
+        (
+            "SymOwnPairs",
+            r"Next == Cardinality(s) < 2 /\ \E T \in {S1, S2, S3, S4} : \E x, y \in T : s' = s \cup {<<x, y>>}",
+            (68, 514, 3),
+        ),
+        (
+            "SymOwnFields",
+            r"Next == /\ Cardinality(s) < 2
+        /\ \E T \in {S1, S2, S3, S4} : \E x, y \in T, n \in 1..1 : s' = s \cup {[id |-> x, to |-> <<y, n>>]}",
+            (68, 514, 3),
+        ),
+    ];
+    let set = |(name, next, counts): (&str, &str, _)| {
+        let body = format!("VARIABLE s\nInit == s = {{}}\n{next}");
+        product(name, &[4, 4, 4, 3], &body).compiles(End::Pass, counts)
+    };
+    let mut compiled = Vec::from(models.map(set));
+    let function = r"VARIABLE f
+Init == f = [x \in S |-> {}]
+Next == \E T \in {S1, S4} : \E x, y \in T : /\ f[x] = {}
+                                           /\ Cardinality({z \in S : f[z] # {}}) < 2
+                                           /\ f' = [f EXCEPT ![x] = @ \cup {y}]";
+    compiled
+        .push(product("SymOwnFunction", &[4, 4, 4, 3], function).compiles(End::Pass, (22, 112, 3)));
+    for m in &compiled {
+        m.runs_on_gpus();
+    }
+    rustc_agrees(&compiled.iter().collect::<Vec<_>>());
+}
+
+/// A state that does relate two factors stops a compiled search as it does the interpreter's,
+/// before any state after it is kept
+#[test]
+fn a_state_that_relates_two_factors_stops() {
+    let later = r"VARIABLES s, n
+Init == s = {} /\ n = 0
+Next == /\ n < 3 /\ n' = n + 1
+        /\ \E x \in S1, y \in S2 : s' = IF n < 2 THEN s \cup {<<x, x>>} ELSE s \cup {<<x, y>>}";
+    product("SymCoupledLater", &[5, 5, 3], later).stops(End::Refused, None, None);
+    let first = r"VARIABLE p
+Init == p = {<<m1_1, m2_1>>}
+Next == p' = p";
+    let refused = product("SymCoupledInit", &[5, 5, 3], first);
+    refused.refused(Decline::Feature);
+}
+
 /// 64 swapped pairs make a group of 2^64, whose order no `usize` holds
 #[test]
 fn a_symmetry_past_usize_reports_its_order() {

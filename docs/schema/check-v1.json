@@ -99,7 +99,7 @@
             "deadline", "table_full", "frontier_full", "compact_set_full", "frontier_overflow", "candidate_overflow",
             "intern_order", "opaque_value", "shared_union_in_register", "cache_filled", "detached_eval", "queue_stopped", "runtime_effects_denied", "action_split", "unresolved_check", "permutation",
             "expansion", "budget", "initial_evaluation", "integer_width", "state_arithmetic", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
-            "unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin"]
+            "unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin", "coupled_symmetry"]
         },
         "stage": { "enum": [null, "next", "constraint", "action_constraint", "invariant", "property"] },
         "state": {
@@ -168,7 +168,7 @@
           "description": "Why the interpreter took over, present exactly when outcome is fallback. declined: the compiled pipeline refused the check before any of the model's code ran, which includes a construct it does not compile, a set or value it cannot bound at compile time and an option only the interpreter follows; unsupported: the compiled search refused an operation once its code ran; unsettled: the compiled search could not prove TLC's verdict; encoding: a value left the compiled encoding during the search; limit: compilation passed an automatic size limit or the WARPSPEC_COMPILE_MAX_MS ceiling. Reports from before this field leave it out"
         },
         "fallback_trap": {
-          "enum": ["unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin"],
+          "enum": ["unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin", "coupled_symmetry"],
           "description": "The typed trap that stopped a compiled search when recorded. This matches compile.reason for a trapped attempt"
         },
         "compile_deadline": {

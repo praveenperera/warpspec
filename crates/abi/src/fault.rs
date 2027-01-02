@@ -81,6 +81,8 @@ pub enum TrapReason {
     RecursionDepth = 8,
     /// A builtin without a compiled operand plan.
     UnsupportedBuiltin = 9,
+    /// A state that relates two independent sets of a SYMMETRY too large to take whole.
+    CoupledSymmetry = 10,
 }
 
 impl TrapReason {
@@ -131,6 +133,7 @@ impl TrapReason {
         IntervalRoom => "interval_room",
         RecursionDepth => "recursion_depth",
         UnsupportedBuiltin => "unsupported_builtin",
+        CoupledSymmetry => "coupled_symmetry",
     }
 
     /// Single-owner stop classification shared by host, device, and dispatch.
@@ -140,9 +143,10 @@ impl TrapReason {
             Self::OutsideUniverse | Self::Capacity | Self::IntervalRoom | Self::RecursionDepth => {
                 TrapClass::Encoding
             }
-            Self::Unsupported | Self::UnsupportedBuiltin | Self::MixedKinds => {
-                TrapClass::Unsupported
-            }
+            Self::Unsupported
+            | Self::UnsupportedBuiltin
+            | Self::MixedKinds
+            | Self::CoupledSymmetry => TrapClass::Unsupported,
             Self::SetOrder | Self::SetCharge => TrapClass::Unsettled,
         }
     }
@@ -166,6 +170,10 @@ impl TrapReason {
             Self::Capacity => "value exceeds compiled register or storage capacity",
             Self::IntervalRoom => "integer interval wider than compiled register",
             Self::RecursionDepth => "recursion deeper than compiled limit",
+            Self::CoupledSymmetry => {
+                "a value relates model values of two independent sets of a SYMMETRY whose group is \
+                 too large to take whole"
+            }
         }
     }
 }

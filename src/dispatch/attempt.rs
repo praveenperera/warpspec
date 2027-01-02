@@ -19,6 +19,7 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
+use warpspec_abi::TrapReason;
 use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
@@ -388,8 +389,26 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
             self.output.hint = Some("Increase --slots or use a growing table");
         }
-        let reason = claim_decline(self.engine(), reason, self.output)?;
+        let mut reason = claim_decline(self.engine(), reason, self.output)?;
+        if matches!(
+            reason.kind,
+            FallbackKind::Trapped(TrapReason::CoupledSymmetry, _)
+        ) {
+            reason.why = self.coupled_symmetry().unwrap_or(reason.why);
+        }
         self.decline(reason)
+    }
+
+    /// The refusal of a state that relates two factors of the SYMMETRY, with the group's order,
+    /// which the trap of a compiled search does not hold
+    fn coupled_symmetry(&self) -> Option<String> {
+        let input = self
+            .ready
+            .snapshot()
+            .ok()?
+            .compiler_input(CPU_REQUEST)
+            .ok()?;
+        Some(input.symmetry.coupled().to_string())
     }
 
     fn overflow(
