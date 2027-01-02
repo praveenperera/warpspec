@@ -129,13 +129,15 @@ impl<'p> Machine<'p> {
 
     /// `RandomElement(S)`. TLC draws anew each time it evaluates the call: once for what it
     /// computes at startup, which any draw stands for as TLC seeds at random, and for each
-    /// state during the search, whose draws would make other states than TLC's
+    /// state during the search, whose draws would make other states than TLC's. A set it cannot
+    /// draw from fails whatever it would draw, so the search raises that error
     pub(super) fn random_element(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if self.stage.get() != Stage::Startup {
-            return Err(nondeterministic(BuiltinId::RandomElement));
-        }
         let s = self.eval(&args[0], env, cx)?;
         let mut stream = self.random.enumerable.get();
+        if self.stage.get() != Stage::Startup {
+            self.draw_random(&s, &mut stream)?;
+            return Err(nondeterministic(BuiltinId::RandomElement));
+        }
         if self.prog.seed.is_some() {
             match &s {
                 Value::Set(_)
@@ -167,67 +169,87 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Draws a member of finite set `s` matching TLC's `RandomElement` domain representation:
-    /// `SetOfFcnsValue` lists its domain keys (`Dom::for_random_element`), record and tuple sets
-    /// draw component-wise, and other sets enumerate before drawing uniformly
+    /// Draws a member of finite set `s` as TLC's `RandomElement` does: a function for each key of
+    /// its domain in turn, a record or tuple part by part, and any other set by its index
+    /// in TLC's order. The Java method raises each error, whatever source the set holds
     fn draw_random(&self, s: &Value, stream: &mut EnumerableRandom) -> R<Value> {
+        self.draw_member(s, stream).map_err(|fault| match fault {
+            Fault::Eval(m) | Fault::Sourced(m) => Fault::Method(m),
+            other => other,
+        })
+    }
+
+    fn draw_member(&self, s: &Value, stream: &mut EnumerableRandom) -> R<Value> {
         let budget = self.budget();
-        match s {
-            Value::Set(_) => {
-                let xs = s.members(budget)?;
-                if xs.is_empty() {
-                    return Err(Fault::unsupported("RandomElement of the empty set"));
-                }
-                Ok(xs[stream.index(xs.len())].clone())
+        let listed = |stream: &mut EnumerableRandom| {
+            let xs = s.set_enum(budget)?;
+            let n = nonempty(xs.len() as u64)?;
+            Ok(xs[stream.index(n) as usize].clone())
+        };
+        let Value::Lazy(l) = s else {
+            if !s.is_set() {
+                return Err(Fault::module(format!(
+                    "Applying RandomElement to the following value,\nwhich is not a finite set:\n{s}"
+                )));
             }
-            Value::Lazy(l) => match l.as_ref() {
-                Lazy::Interval(lo, hi) if hi >= lo => {
-                    let n = i32::try_from(i128::from(*hi) - i128::from(*lo) + 1).map_err(|_| {
-                        Fault::unsupported("RandomElement of an oversized interval")
-                    })?;
-                    Ok(Value::Int(lo + stream.index(n as usize) as i64))
+            return listed(stream);
+        };
+        match l.as_ref() {
+            Lazy::Interval(lo, hi) => {
+                // `IntervalValue.randomElement` draws by `size()` without listing the members
+                value::check_interval_size(*lo, *hi, budget)?;
+                let n = match hi >= lo {
+                    true => hi.abs_diff(*lo).saturating_add(1),
+                    false => 0,
+                };
+                let offset = stream.index(nonempty(n)?);
+                Ok(Value::Int(lo.saturating_add_unsigned(offset)))
+            }
+            Lazy::Subset(base) => {
+                let n = value::listing_size(s, budget)?;
+                let base = base.set_enum(budget)?;
+                Ok(value::subset_at(&base, u128::from(stream.index(n))))
+            }
+            Lazy::FunSet(d, c) => {
+                let dom = d.set_enum(budget)?;
+                let mut kv = budget.vec(dom.len())?;
+                for k in dom.iter() {
+                    budget.tick()?;
+                    kv.push((k.clone(), self.draw_member(c, stream)?));
                 }
-                Lazy::Interval(..) => Err(Fault::unsupported("RandomElement of the empty set")),
-                Lazy::FunSet(d, c) => {
-                    let dom = d.members_for_enum(budget)?;
-                    let mut kv = budget.vec(dom.len())?;
-                    for k in dom.iter() {
-                        budget.tick()?;
-                        kv.push((k.clone(), self.draw_random(c, stream)?));
-                    }
-                    fun_sorted(kv, Dom::for_random_element(), budget)
+                fun_sorted(kv, Dom::for_random_element(), budget)
+            }
+            Lazy::RecSet(fs) => {
+                let mut rec = budget.vec(fs.len())?;
+                for (name, set) in fs.iter() {
+                    budget.tick()?;
+                    rec.push((name.clone(), self.draw_member(set, stream)?));
                 }
-                Lazy::RecSet(fs) => {
-                    let mut rec = budget.vec(fs.len())?;
-                    for (name, set) in fs.iter() {
-                        budget.tick()?;
-                        rec.push((name.clone(), self.draw_random(set, stream)?));
-                    }
-                    rec.sort_by(|a, b| a.0.cmp(&b.0));
-                    Ok(Value::Rec(
-                        budget.entries(rec, Order::Sorted)?,
-                        RecordForm::Record,
-                    ))
+                rec.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(Value::Rec(
+                    budget.entries(rec, Order::Sorted)?,
+                    RecordForm::Record,
+                ))
+            }
+            Lazy::Product(ss) => {
+                let mut out = budget.vec(ss.len())?;
+                for set in ss.iter() {
+                    budget.tick()?;
+                    out.push(self.draw_member(set, stream)?);
                 }
-                Lazy::Product(ss) => {
-                    let mut out = budget.vec(ss.len())?;
-                    for set in ss.iter() {
-                        budget.tick()?;
-                        out.push(self.draw_random(set, stream)?);
-                    }
-                    Ok(Value::tuple(budget.items(out)?))
-                }
-                _ => {
-                    let xs = s.members_for_enum(budget)?;
-                    if xs.is_empty() {
-                        return Err(Fault::unsupported("RandomElement of the empty set"));
-                    }
-                    Ok(xs[stream.index(xs.len())].clone())
-                }
-            },
-            _ => Err(Fault::unsupported(format!(
-                "RandomElement of {s}, whose draw order is unknown"
-            ))),
+                Ok(Value::tuple(budget.items(out)?))
+            }
+            _ => listed(stream),
         }
+    }
+}
+
+/// The size `n` of a set to draw from, which TLC fails to draw from when it is empty
+fn nonempty(n: u64) -> R<u64> {
+    match n {
+        0 => Err(Fault::eval(
+            "Attempted to draw a random element of the empty set.",
+        )),
+        n => Ok(n),
     }
 }
