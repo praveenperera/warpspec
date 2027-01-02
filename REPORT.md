@@ -28,6 +28,8 @@ BLOCKED: design ready
 "Expected answer" is the exit code and counts of the brief's table. TLC itself has not been run here yet.
 
 ## Now
+The retry is pushed as `684171a7`. `tests/check.rs` and the repository checks were still running on it then.
+
 | Rows | State |
 | --- | --- |
 | `Ind`, `IndInt`, `Ninety`, 7, 8 | answered by the retry |
@@ -67,7 +69,7 @@ On the first commit, built alone in its own worktree unless marked:
 | `tests/schema.rs` | 26 passed |
 | `tests/compiled_stop.rs` | 1 passed |
 | `tests/dispatch_soundness.rs`, `tests/dfid.rs`, `tests/cold_selection.rs` | 11, 41 and 5 passed, before the last edits to other test files |
-| `tests/tier0.rs` | 41 of 42 passed so far, the last one still running |
+| `tests/tier0.rs` | 42 passed |
 | `tests/check.rs`, `warpspec-gen`, other root suites | running |
 
 ## Not run
