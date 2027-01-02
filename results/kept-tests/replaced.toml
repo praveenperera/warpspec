@@ -766,3 +766,48 @@ test = "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_p
 change = { weakened = "3e7afa299ea6f333cea9a506f8bd6c97e77c2fa489b31ba7d77c8504ff4a3597" }
 protected_by = ["warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"]
 reason = "It compared the exit codes of two backends. It now requires exit 1 from each one it runs, beside the same stop and error kind"
+
+[[replaced]]
+test = "warpspec/progress::a_short_compiled_search_explains_the_restart_before_totals"
+change = "deleted"
+protected_by = ["warpspec/progress::a_compiled_search_explains_the_restart_before_totals"]
+reason = "The same test with the same checks. Its search is no longer short, as Windows could end it before the first progress line"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"
+change = { weakened = "045fd093bd1a3e40db9a86cd1ce6b20f88f0329934ac6a7a8e3203e847d96dad" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It passed over a spec it could not compare without a word. Each skip must now match a recorded reason, a divergence or a broken reference still fails, and at least 200 specs must be compared"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::compile_disk_spec"
+change = { weakened = "500cc17d9cd7990b4a6b9134f80176dd6c5c04acb1d038b31ef76b32159c32a6" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing for a spec the compiler refused. It now returns the refusal, which the test holds against its recorded reason"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::steps::DiskSpec::try_reference"
+change = { weakened = "72500aa9891ef91b7d017046e8e354d7c3b82f1ada9d79fef61e6ce5ef602874" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing when the interpreter stopped. It now returns the reason, and the test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::steps::Probe<'_>::ask"
+change = { weakened = "5af973daa2830ed9c035aaecb8dbc9be87756e705ad7756b3781d8cdbc1368e9" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing when the interpreter stopped. It now returns the reason, and the test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::steps::DiskSpec::try_reference"
+change = { weakened = "72500aa9891ef91b7d017046e8e354d7c3b82f1ada9d79fef61e6ce5ef602874" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "Only steps_regress calls this shared helper. It returned nothing when the interpreter stopped. It now returns the reason, and that test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::steps::Probe<'_>::ask"
+change = { weakened = "5af973daa2830ed9c035aaecb8dbc9be87756e705ad7756b3781d8cdbc1368e9" }
+protected_by = [
+    "warpspec-gen/step_parity_planted_faults::every_planted_fault_is_named",
+    "warpspec-gen/step_parity_planted_faults::every_engine_steps_as_the_interpreter_does",
+]
+reason = "It panicked when the interpreter stopped. It now returns the reason, and the reference both tests are built on panics with it"
