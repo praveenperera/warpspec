@@ -2041,18 +2041,7 @@ fn extra_context_variants_scoping_matrix() {
 #[test]
 fn extra_context_variants_control_view_matrix() {
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[];
-    const EXPECTED_STOPPED: &[&str] = &[
-        "QuantCommaForall_AndReachedError",
-        "QuantCommaForall_DivByZero",
-        "QuantCommaForall_FnApplyOutOfDomain",
-        "QuantCommaForall_HeadEmpty",
-        "QuantCommaForall_SubseteqWrongType",
-        "QuantNested_AndReachedError",
-        "QuantNested_DivByZero",
-        "QuantNested_FnApplyOutOfDomain",
-        "QuantNested_HeadEmpty",
-        "QuantNested_SubseteqWrongType",
-    ];
+    const EXPECTED_STOPPED: &[&str] = &[];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(&Context::EXTRA[9..], EXTRA_CONTEXT_PROBES);
@@ -2310,18 +2299,6 @@ fn bag_queries_in_every_context() {
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::ALL, BAG_QUERY_PROBES);
-        // universal actions over runtime domains stop when an error may depend on enumeration order
-        stats.assert_exact(
-            "bag_queries",
-            &[],
-            &[
-                "QuantCommaForall_BagCardinalityWrongType",
-                "QuantCommaForall_BagInWrongType",
-                "QuantCommaForall_CopiesInWrongType",
-                "QuantNested_BagCardinalityWrongType",
-                "QuantNested_BagInWrongType",
-                "QuantNested_CopiesInWrongType",
-            ],
-        );
+        stats.assert_exact("bag_queries", &[], &[]);
     });
 }
