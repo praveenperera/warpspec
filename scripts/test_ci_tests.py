@@ -1741,6 +1741,44 @@ class TimingWeightedShards(unittest.TestCase):
                 ci.load_timings("check", bad)
         self.assertEqual(err.exception.code, 2)
 
+    def test_every_job_unpacks_the_binaries_build_linux_packed(self):
+        workflows = [(ci.ROOT / ".github/workflows" / name).read_text()
+                     for name in ("ci.yml", "soundness-audit.yml")]
+        unpacks = [shlex.split(line) for text in workflows for line in text.splitlines()
+                   if "tar -I" in line]
+        self.assertEqual(len(unpacks), sum(text.count("uses: actions/download-artifact")
+                                           - text.count("pattern: audit-result-") for text in workflows))
+        suites = {"alias", "check"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root, archive = Path(tmp) / "repo", Path(tmp) / "linux-test-bins.tar.zst"
+            deps = root / "target/ci-test/deps"
+            deps.mkdir(parents=True)
+            lines = []
+            for name, kind, test, path in [
+                    ("warpspec", "bin", False, deps.parent / "warpspec"),
+                    ("warpspec", "bin", True, deps / "warpspec-1"),
+                    *((suite, "test", True, deps / f"{suite}-1") for suite in sorted(suites))]:
+                path.write_text(f"#!/bin/sh\necho {path.name}\n")
+                path.chmod(0o755)
+                lines.append(json.dumps({"reason": "compiler-artifact", "executable": str(path),
+                                         "target": {"name": name, "kind": [kind]},
+                                         "profile": {"test": test}}))
+            with patch.object(ci, "ROOT", root), patch.object(ci, "cli_suites", return_value=suites), \
+                    patch.object(ci, "cargo", return_value="\n".join(lines)), \
+                    patch.object(ci, "head_commit", return_value="a" * 40):
+                ci.build_linux_bins(str(archive))
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), [archive.name, "repo"])
+            for n, argv in enumerate(unpacks):
+                checkout = Path(tmp) / f"checkout{n}"
+                checkout.mkdir()
+                subprocess.run([arg.replace("$RUNNER_TEMP", tmp) for arg in argv], cwd=checkout, check=True)
+                manifest = json.loads((checkout / "prebuilt-manifest.json").read_text())
+                self.assertEqual(manifest["commit_sha"], "a" * 40)
+                self.assertEqual(set(manifest["suites"]), {*suites, ci.UNIT_TESTS})
+                for rel in (manifest["warpspec"], *manifest["suites"].values()):
+                    ran = subprocess.run([checkout / rel], capture_output=True, text=True, check=True)
+                    self.assertEqual(ran.stdout, f"{Path(rel).name}\n")
+
     def test_prebuilt_manifest_bypasses_cargo_build_and_profile_forwards(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

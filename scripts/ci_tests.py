@@ -41,7 +41,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py matrix --soundness-only IDS   only the audit shards with these numbers (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
-  ci_tests.py build-linux-bins DIR          builds warpspec and its Linux test binaries once
+  ci_tests.py build-linux-bins ARCHIVE      builds warpspec and its Linux test binaries once
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-cli              lists what each Windows job runs of warpspec
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
@@ -67,6 +67,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -897,10 +898,13 @@ def head_commit() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
-def build_linux_bins(out_dir: str) -> None:
-    """Compile warpspec and its Linux test binaries once and stage them with a manifest."""
-    import shutil
+# The suites link the same code, so a window that spans several of the 170 MB binaries halves the
+# archive. Unpacking has to allow the same window
+ARCHIVE_WINDOW = "--long=30"
 
+
+def build_linux_bins(archive: str) -> None:
+    """Compile warpspec and its Linux test binaries once and pack them with a manifest."""
     expected = {UNIT_TESTS, *(s for s in cli_suites() if s not in GPU_ONLY_SUITES)}
     output = cargo(
         "test", "--locked", *profile_args(), *warpspec_targets(sorted(expected)),
@@ -923,11 +927,9 @@ def build_linux_bins(out_dir: str) -> None:
                 cli_bin = exe
     if cli_bin is None or suites.keys() != expected:
         fail(f"build-linux-bins built cli={cli_bin} and not {sorted(suites.keys() ^ expected)}")
-    dest = Path(out_dir)
-    dest.mkdir(parents=True, exist_ok=True)
     root_resolved = ROOT.resolve()
 
-    def stage(src: Path) -> str:
+    def stage(src: Path, dest: Path) -> str:
         resolved = src.resolve()
         try:
             rel = resolved.relative_to(root_resolved)
@@ -935,15 +937,23 @@ def build_linux_bins(out_dir: str) -> None:
             rel = Path("target/prebuilt") / src.name
         dst = dest / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(resolved, dst)
+        # a second copy of 5 GB may not fit beside the build on a hosted runner
+        try:
+            dst.hardlink_to(resolved)
+        except OSError:
+            shutil.copy2(resolved, dst)
         return str(rel)
 
-    manifest = {
-        "commit_sha": head_commit(),
-        "warpspec": stage(cli_bin),
-        "suites": {name: stage(exe) for name, exe in sorted(suites.items())},
-    }
-    (dest / "prebuilt-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    with tempfile.TemporaryDirectory(dir=Path(archive).resolve().parent) as tmp:
+        dest = Path(tmp)
+        manifest = {
+            "commit_sha": head_commit(),
+            "warpspec": stage(cli_bin, dest),
+            "suites": {name: stage(exe, dest) for name, exe in sorted(suites.items())},
+        }
+        (dest / "prebuilt-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        subprocess.run(["tar", "-I", f"zstd -q -T0 -3 {ARCHIVE_WINDOW}", "-cf", archive,
+                        "-C", tmp, "prebuilt-manifest.json", "target"], check=True)
 
 
 def prebuilt(suite: str) -> Path | None:
@@ -1831,8 +1841,8 @@ def dispatch(argv: list[str]) -> None:
             kani_matrix(ROOT)
         case ["kani-matrix", "--base", base] if not extra:
             kani_matrix(ROOT, base)
-        case ["build-linux-bins", out_dir] if not extra:
-            build_linux_bins(out_dir)
+        case ["build-linux-bins", archive] if not extra:
+            build_linux_bins(archive)
         case ["run", part]:
             run(part, None, extra, full)
         case ["run", part, shard]:
