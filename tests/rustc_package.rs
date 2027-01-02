@@ -377,7 +377,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     fs::set_permissions(runner.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let damaged = answer(runner.model(), &request);
     assert_eq!(damaged.status.code(), Some(1));
-    assert_eq!(damaged.stdout, answered.stdout);
+    assert_eq!(untimed(&damaged.stdout), untimed(&answered.stdout));
     assert!(runner.run_with(dir.path(), &Default::default()).is_err());
     // the next build of the same request replaces the damaged runner
     let rebuilt = ring_runner(work.path(), dir.path());
