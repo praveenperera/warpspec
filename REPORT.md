@@ -2,7 +2,7 @@ WORKING
 
 # ENABLED inside a parameterized instance
 
-Head so far: `359332a9` on `cloud/enabled-in-instances`, on top of the draft `627d7a0d`.
+Head so far: `e23ed17f` on `cloud/enabled-in-instances`, on top of the draft `627d7a0d`. The final test runs are in progress; the full comparison follows.
 
 ## What changed
 
@@ -13,6 +13,9 @@ Head so far: `359332a9` on `cloud/enabled-in-instances`, on top of the draft `62
 - An `ENABLED` between two actions composed under another `ENABLED` is answered. The parent stopped with "ENABLED outside a state" where v0.4.0 and TLC answer.
 - The JIT binds an operator argument passed through `UNCHANGED`.
 - The draft's captured lazy arguments are bounded (64 per scope). Without the bound, a recursion over two lazy arguments made forced `jit` compile for more than 60 s where the parent declined at once.
+- Found by the random models: a `LET` definition without parameters read inside an instance's `ENABLED` is primed apart where TLC enumerates the `LET` (a guard of `Next`), and not where it evaluates it (an invariant). v0.4.0 and the parent gave silent wrong counts there. Fixed in both engines; 922 directed models match TLC on `auto` and `interp`.
+- Two parent regressions fixed: a `SPECIFICATION` split through nested instances (exit 151 or a false pass), and fairness with an operator argument taken from an implicit instance (exit 255).
+- A third: a violated `Prop == I!T` was reported as `T`; TLC and v0.4.0 say `I!T`.
 
 ## Results so far
 
