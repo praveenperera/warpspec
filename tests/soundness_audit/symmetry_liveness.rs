@@ -840,7 +840,7 @@ fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
 
 /// Representative passing and violated SYMMETRY liveness cases reused across JIT storage and
 /// parallelism modes
-const JIT_MATRIX_CASES: [(&str, &str, End); 6] = [
+const JIT_MATRIX_CASES: [(&str, &str, End); 9] = [
     ("SymLive", "SymLiveLive", End::Holds((9, 17, 6))),
     (
         "SymLive",
@@ -853,6 +853,9 @@ const JIT_MATRIX_CASES: [(&str, &str, End); 6] = [
         "SymMutexWFStarve",
         End::Violated("Starve", (21, 55, 11)),
     ),
+    ("SymMutex", "SymMutexWFFreed", End::Holds((21, 55, 11))),
+    ("SymMutex", "SymMutexSFStarve", End::Holds((21, 55, 11))),
+    ("SymTableau", "SymTableau", End::Violated("Prop", (2, 5, 2))),
     ("SymEdges", "SymEdges", End::Violated("Prop", (2, 5, 2))),
     ("SymTwist", "SymTwist", End::Violated("Prop", (3, 5, 3))),
 ];

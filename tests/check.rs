@@ -12458,12 +12458,13 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
     }
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
-    // the plain search's verdict, TLC's: Live holds, and Settles fails, on a lasso only the
-    // interpreter closes
+    // the plain search's verdict, TLC's: Live holds, and Settles fails
     for (cfg, backend, code, property) in harness::active_rows(
         [
             ("ViewLive", "jit", 0, None),
             ("ViewLive", "rustc", 0, None),
+            ("ViewLiveFail", "jit", 13, Some("Settles")),
+            ("ViewLiveFail", "rustc", 13, Some("Settles")),
             ("ViewLiveFail", "auto", 13, Some("Settles")),
         ],
         |row| row.1,
