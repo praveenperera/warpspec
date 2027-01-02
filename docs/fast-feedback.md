@@ -63,6 +63,28 @@ files are newer than its build, and a checkout makes every file new, so `scripts
 gives each file whose Git object is in the cached record the time its content first came in. A
 changed or unknown file stays new and its crate is compiled. `ci.yml` does not use this cache.
 
+Measured on January 2, 2027, on GitHub's free `ubuntu-24.04` runners: one run for each change, in
+seconds from the start of the run, its queue included.
+
+| Change | First failure | Complete |
+| --- | --- | --- |
+| A script | 21 | 21 |
+| A spec that tests name | 39 | 47 |
+| A test in `tests/alias.rs` | 40 | 42 |
+| A test in `tests/check.rs` | 47 | 48 |
+| An attribute in `tests/alias.rs`, which selects the whole suite | 45 | 52 |
+| A `soundness_audit` module | 63 | 66 |
+| `warpspec-tableau` | 50 | 101 |
+| `warpspec-gen` | 70 | 105 |
+| `warpspec-interp` | 88 | 148 |
+| `xtask` | 78 | 140 |
+| `pr-fast-feedback.yml`, which starts without the caches | 153 | 281 |
+| A README, no fault | | 19 |
+| A test in `tests/alias.rs`, no fault | | 49 |
+| `warpspec-tableau`, no fault | | 116 |
+
+A planted fault caused each failure.
+
 ## What CI skips
 
 ### Two kinds of skip
