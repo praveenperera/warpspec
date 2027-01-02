@@ -7585,6 +7585,23 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
             "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n",
         );
 
+        // the level that fills either buffer is the one that breaks Inv
+        let table_dl = (
+            "MetalPlainTblDl",
+            "---- MODULE MetalPlainTblDl ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES x, y, z\n\
+             Init == x = 0 /\\ y = 0 /\\ z = 0\n\
+             Next ==\n\
+               \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..600 /\\ z' = 0)\n\
+               \\/ (x = 1 /\\ y < 600 /\\ x' = 3 /\\ y' = y /\\ z' \\in 1..600)\n\
+               \\/ (x = 1 /\\ y = 0 /\\ x' = 2 /\\ y' = 0 /\\ z' = 0)\n\
+               \\/ (x \\in {2, 3} /\\ UNCHANGED <<x, y, z>>)\n\
+             Inv == x # 2\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+
         let bounded = |held, spill| {
             let mut opts = compact_options(64, spill);
             (opts.chunk, opts.cands) = (32, held);
@@ -7617,8 +7634,9 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
             (det_dl, &[&small[..], &spilled[..]][..]),
             (det_enc, &[&small[..], &spilled[..]]),
             (sym_dl, &[&small[..], &spilled[..]]),
-            (plain_dl, &[&table[..], &both[..]]),
-            (view_late, &[&table[..], &both[..]]),
+            (table_dl, &[&table[..], &both[..]]),
+            (plain_dl, &[&table[..]]),
+            (view_late, &[&table[..]]),
         ] {
             let spec = dir.path().join(format!("{name}.tla"));
             std::fs::write(&spec, tla).expect("write tla");
@@ -7636,6 +7654,11 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
                 assert_eq!(v["violation"], exact["violation"], "{args:?}: {v}");
                 assert_eq!(v["trace"], exact["trace"], "{args:?}: {v}");
                 assert_eq!(counts(&v), counts(&exact), "{args:?}: {v}");
+            }
+            if name == "FullDl" {
+                // its third level has 4,096 states, and only the one after it breaks Inv
+                let args = [&["check", spec][..], &both].concat();
+                gpu_fills(&args, "frontier_full", "--frontier");
             }
             if cfg.contains("VIEW") {
                 // a compact search under a VIEW is refused on every device
