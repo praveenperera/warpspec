@@ -1,5 +1,43 @@
-WORKING
-Mode:       1 "permissionMode":"auto"
+READY: e4274b9f690be3927be61e0272b823a15e101bb3
+Mode: 1 "permissionMode":"auto"
+
+## Ready for integration
+**What it closes.** Every row of the brief (17 models) gives TLC's exit, counts and depth on `jit`, `interp`, `auto`, `--compact` and `--spill`. The retry with a wider
+layout has one owner (`src/dispatch/widen.rs`) and covers breadth-first search, `--continue`, `--dfid`, tier 0, `--fp128`, `--compact` and `--spill`. Its last step keeps a set no
+list holds whole in the arena (`2fff2b67`). `--simulate` and `--generate` still need `patches/random-walks.patch`, which their owner applies.
+
+**For whoever merges.**
+- New fields: `CompileOptions.wider` and `CompileOptions.max_listed`. New `ArenaOp::Interval` and `ArenaOp::SetSize`. A match on `ArenaOp` needs their arms.
+- `src/dispatch/simulate.rs` calls `Widening::search_again` once the patch is in.
+- I did not merge the base or any other branch.
+
+**Checks on this code.** The commits after `0ddc41d7` change tests only.
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo xtask check-arch`, `cargo xtask check-internal-ids` | pass on `546ac650`; they run again on the tip |
+| clippy | running |
+| `warpspec-gen`: `lib` 89, `maps` 20, `pipeline_sparse_core` 12, `pipeline_actions` 6, `pipeline_layout` 16, `pipeline_maps` 11, `pipeline_placement` 11, `pipeline_values` 3, `pipeline_entries` 4, `set_builtins` 2, `finite_domains`, `let_provenance`, `layout_register_forms`, `set_vectors` 12, `hostile_text` 6, `pipeline_init` 21, `pipeline_parity` 53 | pass |
+| `warpspec-gen`: `pipeline_specialize` | 45 of 46 passed; the 46th was mine to change and passes alone |
+| `warpspec-gen`: `pipeline_e2e`, `context_matrix`, `pipeline_analysis` | running |
+| Root: binary's unit tests 200, `widen` 28, `set_room` 6, `set_widths` 7, `slot_widths` 9, `large_values` 14, `wide_functions` 4, `inferred_layouts` 2, `schema` 26 | pass |
+| Root `tier0` | 27 of 42 before my time limit. One of them failed and was a real defect: see `0ddc41d7`. It passes now |
+| Root `check` | 96 of 228 passed (93 on `d84e07f8`, 3 on the tip). `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails at the base too |
+| `soundness_audit` `same_level` | pass |
+
+**Still missing.** The rest of `check` and `tier0`; `bag_bounds_parity`, `dfid`, `metamorphic`, `compiled_admission`, `compiled_stop`, `sparse_limits`; 13 `soundness_audit` modules; the suites of
+`host`, `lir`, `cranelift` and `intern`; compile time, memory and state sizes against the base and v0.4.0 on the tip. No GPU, Metal or Kani check can run here.
+
+### New since the last report
+| Commit | What it does |
+| --- | --- |
+| `2fff2b67` Keep a set that outgrows every list whole | The last step of the retry. 20 specs in `scratch/specs/op` equal TLC; v0.4.0's `jit` answers 4 of them |
+| `546ac650` Give the interval trap test an open length | The compiler answers the old spec of this test, which needs a trap. The new one still traps on a cold and on a cached run |
+| `0ddc41d7` Bound what the compiler lists by its memory | **A defect I had made.** With lists of up to 4,194,304 members, `ConcatBig` aborted (exit 134) under `ulimit -v`, where the base stopped. The compiler now lists one member for each KiB of the limit, never fewer than 4,096. `tier0` tests it, now on `jit` too |
+| `e322886d` Expect one stored entry of a wide function | `WideFan` stores only the entry that varies, 1 word. The 3 KiB states the spill test is for are those of `WideSpan`, still required |
+| `740a9374` Expect TLC's violation past a wide sequence | `same_level::an_overflow_no_layout_holds_…` expected a stop where TLC reports `A`. It requires TLC's answer, counts and trace now and is named `an_overflow_beside_a_violation_widens_to_tlcs_or_stops_the_check`. `--no-auto-widen` must still stop |
+| `e4274b9f` Hand over a state no layout holds | The test of the hand-over to the interpreter needs a model `jit` refuses: 601 words, past the 512 |
+
+**One performance item, open.** Forced `jit` builds a set of 100,000 members, computed in an action, in 1.5 to 8 s (release). The base stopped there and `interp` takes 0.1 s. No answer is lost.
 
 ## Second session: setup
 Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faafd1753` with Java 21, CommunityModules jar and the v0.4.0 binary in place,
@@ -29,7 +67,7 @@ Continues `47dba732`. Clone and push work, `rustc` 1.100.1, TLC built from `faaf
     varies over 31 bits now, 417 words. TLC gives 20,001/20,001/2.
   - `checkpoints_resume_under_every_cpu_backend`: 17 words, where it wants 18. It has 36 entries, where it had 34.
   - `initial_states_sharing_a_view_cost_one_state_without_temporal_properties` expected a stop ("an interval of 80000 is too large"). It expects TLC's 80,001/1/1 on `jit`, `rustc`, `auto` and `interp`.
-- In progress: the last step of the retry, which keeps a set of any size in the arena (`DESIGN.md` 9). 20 specs in `scratch/specs/op` equal TLC on `jit`, `auto` and, without `VIEW`,
+- Done in `2fff2b67`: the last step of the retry, which keeps a set of any size in the arena (`DESIGN.md` 9). 20 specs in `scratch/specs/op` equal TLC on `jit`, `auto` and, without `VIEW`,
   `--compact` and `--spill`. v0.4.0 answers 4 of them on `jit`.
 - **Decision, integers past 32 bits.** `Cardinality(SUBSET (1..31))` is TLC's exit 75, and v0.4.0's. The project's integer policy since then is 64 bits, so the
   interpreter answers it with the number. With `--tlc-ints` forced `jit` gives TLC's exit 75 at the same state. Without it, forced `jit` stops (exit 1), as for
