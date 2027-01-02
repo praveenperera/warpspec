@@ -40,6 +40,11 @@ keys = [2, 3]
 "specifications/ewd998/EWD998ChanID_shiviz.cfg" = 75
 
 # Processes that leave no evidence. The row fails once one of them does, or another one does not
+#
+# v0.4.0 ran each of these models for 60 s with its default engine and one thread, four models at a
+# time on a busy machine. It answered MCDistributedReplicatedLog. Three runs stopped at once without
+# an answer: EWD998ChanTrace (exit 10, ndJsonDeserialize in an ASSUME), SmokeEWD998_SC (exit 1) and
+# Hanoi (exit 1). The other 21 had no answer after 60 s, which says nothing about a longer run
 [gaps."specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg"]
 build = "timeout"
 jit = "timeout"
