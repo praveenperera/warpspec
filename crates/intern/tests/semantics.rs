@@ -14,6 +14,7 @@ use warpspec_intern::{
     ArenaVal, Decline, DynVal, Handle, InternArena, NameOrder, OpFault, ResourceStop, RtError,
     Snapshot,
 };
+use warpspec_value::canon::Held;
 
 fn h(a: &InternArena, v: DynVal) -> Handle {
     a.intern(&v).unwrap()
@@ -166,9 +167,16 @@ fn values_order_as_tlc_orders_them() {
     assert_eq!(chosen, h(&a, set(ints(&[2]))));
     assert_eq!(a.rt_fmt_tlc(sub), "{{}, {1}, {2}, {1, 2}}");
 
-    // a Boolean, integer or string and a value of another kind are TLC's error whichever is
-    // the receiver
-    for (x, y) in [(int(1), s("a")), (b(true), int(1)), (s("a"), set(vec![]))] {
+    // values of kinds TLC does not compare are its error whichever is the receiver
+    for (x, y) in [
+        (int(1), s("a")),
+        (b(true), int(1)),
+        (s("a"), set(vec![])),
+        (seq(ints(&[1])), rec(vec![("a", int(1))])),
+        (m("a_1"), int(1)),
+        (m("a_1"), m("b_1")),
+        (set(vec![]), seq(vec![])),
+    ] {
         for (p, q) in [(x.clone(), y.clone()), (y, x)] {
             assert!(
                 matches!(
@@ -179,28 +187,13 @@ fn values_order_as_tlc_orders_them() {
             );
         }
     }
-    // other values whose sorts do not join are declined: a sequence and a record, typed model
-    // values of different types or with other values, and a set and a function
-    for (x, y) in [
-        (seq(ints(&[1])), rec(vec![("a", int(1))])),
-        (m("a_1"), int(1)),
-        (m("a_1"), m("b_1")),
-        (set(vec![]), seq(vec![])),
-    ] {
-        assert!(
-            matches!(cmp(x.clone(), y.clone()), Err(RtError::Decline(_))),
-            "{x:?} {y:?}"
-        );
-    }
     assert_eq!(cmp(m("a_1"), m("a_2")), Ok(Ordering::Less));
     // a typed model value and an untyped one compare by when each name was first met
     assert_eq!(cmp(m("a_1"), m("n1")), Ok(Ordering::Greater));
     assert_eq!(cmp(m("a_1"), m("n9")), Ok(Ordering::Less));
-    // and a set of members whose sorts do not join is declined as a whole
-    assert!(matches!(
-        a.intern(&set(vec![int(1), s("a")])),
-        Err(RtError::Decline(_))
-    ));
+    // and a set of members that do not compare is a value until something sorts it
+    let apart = h(&a, set(vec![int(1), s("a")]));
+    assert!(matches!(a.get(apart), ArenaVal::Unsorted(_)));
 }
 
 /// TLC orders strings, model values and record fields by when it first met each name,
@@ -353,7 +346,12 @@ fn equality_follows_tlc() {
         Ok(false)
     );
     // sizes that differ decide before members are compared
-    assert_eq!(eq(set(ints(&[1])), set(vec![s("a"), s("b")])), Ok(false));
+    let listed = Held {
+        unlisted: false,
+        ..Held::ANY
+    };
+    let (one, two) = (set(ints(&[1])), set(vec![s("a"), s("b")]));
+    assert_eq!(a.holding(listed).eq(h(&a, one), h(&a, two)), Ok(false));
     assert_eq!(eq(seq(ints(&[1, 2])), rec(vec![("a", int(1))])), Ok(false));
     // otherwise values TLC cannot compare are an error
     for (x, y) in [
@@ -367,7 +365,7 @@ fn equality_follows_tlc() {
     ] {
         assert!(
             matches!(
-                eq(x.clone(), y.clone()),
+                a.holding(listed).eq(h(&a, x.clone()), h(&a, y.clone())),
                 Err(RtError::Tlc(OpFault::KindClash { .. }))
             ),
             "{x:?} {y:?}"
@@ -454,31 +452,34 @@ fn strings_are_sequences_to_len_tail_subseq_and_concat() {
 #[test]
 fn members_are_found_among_values_that_do_not_all_compare() {
     let a = InternArena::new();
-    // the untyped z sorts before 1 and after a_2 by name, so the set is sorted though a_1
-    // and 1 do not compare
+    // TLC fails to sort this set, as it inserts 1 by comparing it with a_2 first. Until
+    // something sorts it, it is a value that TLC searches in the order written
     let mixed = vec![m("a_1"), m("a_2"), m("z"), int(1), int(2), int(3)];
-    let set_h = h(&a, set(mixed.clone()));
-    for x in &mixed {
-        assert_eq!(a.rt_mem(h(&a, x.clone()), set_h), Ok(true), "{x:?}");
+    let set_h = h(&a, set(mixed));
+    assert_eq!(a.rt_mem(h(&a, m("a_1")), set_h), Ok(true));
+    assert_eq!(a.rt_mem(h(&a, m("a_2")), set_h), Ok(true));
+    assert_eq!(a.rt_mem(h(&a, m("z")), set_h), Ok(true));
+    for x in [int(1), int(4), m("a_3")] {
+        assert!(
+            matches!(
+                a.rt_mem(h(&a, x.clone()), set_h),
+                Err(RtError::Tlc(OpFault::KindClash { .. }))
+            ),
+            "{x:?}"
+        );
     }
     assert!(matches!(
-        a.rt_mem(h(&a, m("a_3")), set_h),
-        Err(RtError::Tlc(OpFault::KindClash { .. }))
+        a.rt_cardinality(set_h),
+        Err(RtError::Tlc(OpFault::Unsorted { .. }))
     ));
-    let f = h(
-        &a,
-        func(
-            mixed
-                .iter()
-                .cloned()
-                .zip(ints(&[10, 20, 30, 40, 50, 60]))
-                .collect(),
-        ),
-    );
-    assert_eq!(a.rt_apply(f, h(&a, m("a_1"))), a.intern_int(10));
-    assert_eq!(a.rt_apply(f, h(&a, int(3))), a.intern_int(60));
-    let sub = h(&a, set(vec![m("a_1"), m("z"), int(2)]));
-    assert_eq!(a.rt_is_subseteq(sub, set_h), Ok(true));
+    // one it sorts past the pair that does not compare, it searches by halves once sorted
+    // and member by member before that, so whether 3 is found depends on which
+    let sorted = h(&a, set(vec![m("a_1"), m("z"), int(1), int(2), int(3)]));
+    assert_eq!(a.rt_cardinality(sorted), Ok(5));
+    assert!(matches!(
+        a.rt_mem(h(&a, int(3)), sorted),
+        Err(RtError::Decline(Decline::Incomparable { .. }))
+    ));
 }
 
 #[test]

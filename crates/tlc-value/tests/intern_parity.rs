@@ -134,7 +134,7 @@ fn every_ordered_pair_agrees_with_the_reference_or_is_declined() {
 }
 
 #[test]
-fn receiver_dependent_pairs_are_declined_in_both_orders() {
+fn receiver_dependent_pairs_answer_where_no_class_changes_the_answer() {
     let order = ["a", "b", "m1"];
     let arena = InternArena::new().with_order(NameOrder::new(order));
     let interner = Interner::with_order(order.iter().map(|s| (*s).to_string()));
@@ -156,18 +156,20 @@ fn receiver_dependent_pairs_are_declined_in_both_orders() {
             (DynVal::Int(2), DynVal::Int(3)),
         ]))
         .unwrap();
-    for (x, y) in [(r, f), (f, r)] {
-        assert!(matches!(arena.rt_eq(x, y), Err(RtError::Decline(_))));
-        assert!(matches!(arena.rt_cmp(x, y), Err(RtError::Decline(_))));
-    }
+    // the arena does not know whether the first is a record or a function on strings, and only
+    // a record fails as the receiver
+    assert!(matches!(arena.rt_eq(r, f), Err(RtError::Decline(_))));
+    assert!(matches!(arena.rt_cmp(r, f), Err(RtError::Decline(_))));
+    assert_eq!(arena.rt_eq(f, r), Ok(false));
+    assert_eq!(arena.rt_cmp(f, r), Ok(Ordering::Greater));
     // the same pair as owned canonical values, admitted from the reference's values
     let tree = Tree::new(NameTable::new([]));
     let rc = rec.to_canon(&interner, &tree, B).unwrap();
     let fc = fcn.to_canon(&interner, &tree, B).unwrap();
-    for (x, y) in [(&rc, &fc), (&fc, &rc)] {
-        assert!(tree.eq(x, y).is_err());
-        assert!(tree.cmp(x, y).is_err());
-    }
+    assert!(matches!(tree.eq(&rc, &fc), Err(CheckError::Decline(_))));
+    assert!(matches!(tree.cmp(&rc, &fc), Err(CheckError::Decline(_))));
+    assert_eq!(tree.eq(&fc, &rc), Ok(false));
+    assert_eq!(tree.cmp(&fc, &rc), Ok(Ordering::Greater));
     // `1 :> 1` is a FcnRcdValue whose canonical form is the tuple <<1>>, which TLC holds and
     // compares apart, so it is not admitted
     let one = Value::fun(vec![(Value::Int(1), Value::Int(1))], Dom::Listed, B).unwrap();

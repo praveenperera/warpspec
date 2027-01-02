@@ -10,8 +10,8 @@ use std::thread;
 
 use values::*;
 use warpspec_intern::{
-    ArenaConfig, ArenaVal, DynVal, Handle, InternArena, NameOrder, Perm, Permuter, ResourceStop,
-    RtError, Snapshot,
+    ArenaConfig, ArenaVal, DynVal, Handle, InternArena, NameOrder, OpFault, Perm, Permuter,
+    ResourceStop, RtError, Snapshot,
 };
 
 /// `v` with model values renamed by `f`
@@ -232,38 +232,42 @@ fn damaged_snapshots_that_stay_well_formed_are_refused() {
 #[test]
 fn sets_whose_neighbours_do_not_compare_survive_a_checkpoint() {
     let a = InternArena::new();
-    let all = a.intern(&set(vec![m("a_1"), m("z"), int(1)])).unwrap();
-    let z = a.intern(&set(vec![m("z")])).unwrap();
-    // a_1 and 1 do not compare, but nothing the runtime makes is refused on import
-    let apart = a.rt_diff(all, z).unwrap();
-    assert_eq!(a.rt_fmt_tlc(apart), "{a_1, 1}");
-    let f = a
-        .rt_func_merge(
-            a.intern(&func(vec![(m("a_1"), int(0))])).unwrap(),
-            a.intern(&func(vec![(m("z"), int(0))])).unwrap(),
-        )
-        .unwrap();
+    // TLC fails to sort the first and sorts the second past the pair that does not compare
+    let apart = a.intern(&set(vec![m("a_1"), int(1)])).unwrap();
+    let past = a.intern(&set(vec![m("a_1"), m("z"), int(1)])).unwrap();
+    assert!(matches!(a.get(apart), ArenaVal::Unsorted(_)));
+    assert!(matches!(a.get(past), ArenaVal::Set(_)));
     let snap = a.export_arena();
     let b = InternArena::import_arena(
         &Snapshot::from_bytes(&snap.to_bytes()).unwrap(),
         NameOrder::default(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(b.rt_fmt_tlc(apart), "{a_1, 1}");
-    assert_eq!(b.decode(f), a.decode(f));
-    assert_eq!(b.rt_mem(b.intern_int(1).unwrap(), apart), Ok(true));
+    for (x, text) in [(apart, "{a_1, 1}"), (past, "{a_1, z, 1}")] {
+        assert_eq!(a.rt_fmt_tlc(x), text);
+        assert_eq!(b.rt_fmt_tlc(x), text);
+        assert_eq!(b.get(x), a.get(x));
+    }
+    let a_1 = b.intern_model_named("a_1").unwrap();
+    assert_eq!(b.rt_mem(a_1, apart), Ok(true));
+    assert!(matches!(
+        b.rt_cardinality(apart),
+        Err(RtError::Tlc(OpFault::Unsorted { .. }))
+    ));
     // a member repeated past a neighbour it does not compare with is still refused
     let one = a.intern_int(1).unwrap();
-    let a_1 = a.intern_model_named("a_1").unwrap();
-    let mut bad = a.export_arena();
-    let shard = bad
-        .vals
-        .iter_mut()
-        .find(|s| s.iter().any(|v| v == a.get(apart)))
-        .unwrap();
-    let at = shard.iter().position(|v| v == a.get(apart)).unwrap();
-    shard[at] = ArenaVal::Set(vec![one, a_1, one].into());
-    assert!(InternArena::import_arena(&bad, NameOrder::default()).is_err());
+    for (held, members) in [
+        (apart, ArenaVal::Unsorted(vec![one, a_1, one].into())),
+        (past, ArenaVal::Set(vec![one, a_1, one].into())),
+    ] {
+        let mut bad = a.export_arena();
+        let shard = (bad.vals.iter_mut())
+            .find(|s| s.iter().any(|v| v == a.get(held)))
+            .unwrap();
+        let at = shard.iter().position(|v| v == a.get(held)).unwrap();
+        shard[at] = members;
+        assert!(InternArena::import_arena(&bad, NameOrder::default()).is_err());
+    }
 }
 
 #[test]

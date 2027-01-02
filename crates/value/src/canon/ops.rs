@@ -1152,7 +1152,7 @@ mod tests {
         ));
         assert!(matches!(
             sub(&s123, &s_str),
-            Err(OpError::Decline(Decline::Incomparable { .. }))
+            Err(OpError::Tlc(OpFault::KindClash { .. }))
         ));
         assert!(matches!(
             sub(&s13, &foreign),
