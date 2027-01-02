@@ -766,6 +766,25 @@
       "<<\"take\", {0, 4}, 4, 3>>"
     ]
   },
+  "PrintInSharedName": {
+    "exit": 0, "counts": [11, 3, 2],
+    "trace": [],
+    "prints": [
+      "<<\"inv\", 0>>",
+      "<<\"every time\", 0>>",
+      "<<\"branches\", 0>>  1",
+      "<<\"inv\", 1>>",
+      "<<\"inv\", 2>>",
+      "<<\"steps\", 0>>",
+      "<<\"after assigned\", 0>>",
+      "<<\"after assigned\", 0>>",
+      "<<\"every time\", 1>>",
+      "<<\"branches\", 1>>  1",
+      "<<\"steps\", 1>>",
+      "<<\"after assigned\", 1>>",
+      "<<\"after assigned\", 1>>"
+    ]
+  },
   "PrintInUniversalAction": {
     "exit": 0, "counts": [4, 4, 4],
     "trace": [],
@@ -985,5 +1004,14 @@
       "msgs = {2}, n = 3"
     ],
     "prints": []
+  },
+  "RegisterInSharedName": {
+    "exit": 0, "counts": [4, 4, 4],
+    "trace": [],
+    "prints": [
+      "<<\"evaluated\", 2, 0>>",
+      "<<\"evaluated\", 4, 1>>",
+      "<<\"evaluated\", 6, 2>>"
+    ]
   }
 }

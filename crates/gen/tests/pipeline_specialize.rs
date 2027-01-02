@@ -2983,7 +2983,7 @@ Next == UNCHANGED <<r, y>>
 fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     use warpspec_gen::pipeline::core_ir::{
         AtomEval, AtomSource, Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect,
-        EffectPhase, EffectSite, End, FaultSite, FaultSiteId, Generated, Judge, LiveProgram,
+        EffectPhase, EffectSite, End, FaultSite, FaultSiteId, Generated, Judge, LiveProgram, Loops,
         SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt, TempId,
     };
     let tree = Tree::new(warpspec_value::canon::NameTable::new(std::iter::empty()));
@@ -3052,7 +3052,48 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         phase: EffectPhase::Successor,
         number,
         again: false,
+        loops: Loops::default(),
     };
+    let print = |site| Stmt::Effect {
+        effect: Effect::PrintT { value: one.clone() },
+        site,
+    };
+    // the first effect again, inside one loop
+    let repeated = |shared| EffectSite {
+        again: true,
+        loops: Loops { around: 1, shared },
+        ..successor(Some(1))
+    };
+    let once = program(
+        vec![print(successor(Some(1))), print(repeated(1))],
+        vec![Sort::Int],
+        keep(x.clone()),
+    );
+    assert_eq!(verify_program(once).err(), None);
+    // a search that takes the second action alone never does the first one's print
+    let mut across = program(
+        vec![print(successor(Some(1)))],
+        vec![Sort::Int],
+        keep(x.clone()),
+    );
+    let mut later = across.next[0].clone();
+    if let Action::Do(stmts, _) = &mut later.body {
+        stmts[0] = Stmt::Let {
+            dst: TempId(1),
+            sort: Sort::Int,
+            def: Def::Expr(CoreExpr::ReadVar(VarId::from_index(0))),
+        };
+        stmts[1] = print(EffectSite {
+            again: true,
+            ..successor(Some(1))
+        });
+    }
+    across.temps.push(Sort::Int);
+    across.next.push(later);
+    assert_eq!(
+        verify_program(across).err(),
+        Some(CoreVerifyError::RepeatedEffect(1))
+    );
     let cases: Vec<(&str, CoreProgram, CoreVerifyError)> = vec![
         // what one arm binds read after the conditional
         (
@@ -3190,6 +3231,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                         phase: EffectPhase::Init,
                         number: None,
                         again: false,
+                        loops: Loops::default(),
                     },
                 }],
                 vec![Sort::Int],
@@ -3241,6 +3283,29 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             ),
             CoreVerifyError::RepeatedEffect(1),
         ),
+        // the iterations of a loop each repeat a print that stood before it
+        (
+            "repeated_effect_told_apart",
+            program(
+                vec![print(successor(Some(1))), print(repeated(0))],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::RepeatedEffect(1),
+        ),
+        // iterations that share a print the runtime does not count
+        (
+            "shared_effect_without_number",
+            program(
+                vec![print(EffectSite {
+                    number: None,
+                    ..repeated(1)
+                })],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::SharedEffect,
+        ),
     ];
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
@@ -3251,6 +3316,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         phase: EffectPhase::State,
         number: None,
         again: false,
+        loops: Loops::default(),
     };
     let register = || warpspec_sema::startup::StartupRegister::Index(1);
     let invariant = |stmts: Vec<Stmt>| {

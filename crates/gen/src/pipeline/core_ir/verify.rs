@@ -106,6 +106,8 @@ pub enum CoreVerifyError {
     },
     /// A walk made again that gives an effect the number of another
     RepeatedEffect(u64),
+    /// An effect without a number that the iterations of a loop share
+    SharedEffect,
     /// A candidate with another number of values than the state has variables, or an
     /// incomplete one that assigns every variable
     Candidate(String),
@@ -683,6 +685,9 @@ impl<'p> Verifier<'p> {
                 expected: r.phase(),
                 found: site.phase,
             });
+        }
+        if site.number.is_none() && site.loops.shared != 0 {
+            return Err(CoreVerifyError::SharedEffect);
         }
         let counted = site.loops.counted();
         if let (true, Some(n)) = (site.again, site.number) {

@@ -180,6 +180,8 @@ impl<'a> Spec<'a> {
         {
             return Some(Next::Fresh { sharing: 0 });
         }
+        // the runtime tells no effect outside Next from an earlier one
+        let counted = self.phase == EffectPhase::Successor;
         if earlier
             .iter()
             .any(|e| !e.comparable(st, self.intermediate.is_some()))
@@ -201,13 +203,12 @@ impl<'a> Spec<'a> {
         }
         if replaced {
             // one an iteration replaced would be missing in the next
-            let alone = now == bound || earlier.iter().all(|e| e.loops <= bound);
+            let alone = now == bound || (counted && earlier.iter().all(|e| e.loops <= bound));
             return alone.then_some(Next::Fresh { sharing });
         }
         let first = earlier.first()?;
         let same = (earlier.iter().zip(&kept))
             .all(|(e, k)| *k == Kept::Yes && e.numbers == first.numbers && e.shared_from(bound));
-        let counted = self.phase == EffectPhase::Successor;
         let numbers = first.numbers.filter(|_| same && counted)?;
         Some(Next::Again { sharing, numbers })
     }
