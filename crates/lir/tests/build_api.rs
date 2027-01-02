@@ -2138,7 +2138,7 @@ fn main() {{
 fn clashing_names_and_evaluation_order_agree_in_every_language() {
     let u64_ty = Ty::Int(Int::U64);
     let state_ty = Ty::Array(Box::new(u64_ty.clone()), 1);
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1).set_check_deadlock(false);
     mb.add_abi_model_consts().unwrap();
     mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
@@ -2351,7 +2351,7 @@ fn clashing_names_and_evaluation_order_agree_in_every_language() {
         emit_rust_with(&m, &RustOptions::default()).is_err()
     }));
 
-    let mut wide = ModuleBuilder::new();
+    let mut wide = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     wide.set_init(1, vec![0], 1);
     let two = Ty::Array(Box::new(Ty::Int(Int::U64)), 2);
     let built = wide

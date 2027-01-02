@@ -173,22 +173,6 @@ impl CpuBfs<'_> {
             };
             summary::<P>("cpu", &totals, secs, self.extra(storage, index, at.distinct))
         };
-<<<<<<< HEAD
-        let reported = |mut out: Value, paused: bool| {
-            if let Some(ck) = &seen.checkpoint {
-                ck.summary(index, seen.elapsed).attach(&mut out, paused);
-            }
-            out
-        };
-||||||| 3e86a7b80
-        let reported = |mut out: Value, paused: bool| {
-            if let Some(ck) = &seen.checkpoint {
-                ck.summary(index).attach(&mut out, paused);
-            }
-            out
-        };
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         match claim.outcome() {
             SearchExit::Bfs(BfsExit::Finished { totals, .. }) => Ok(done(*totals, totals.diameter)),
             exit => match Failure::of::<P>(exit, properties, seen.encoding, self.args.fp128)? {

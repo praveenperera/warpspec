@@ -451,15 +451,9 @@ impl<P: Spec> Recorder<P> {
     /// An empty graph kept within `spill`, or why the model's temporal checks cannot run on
     /// the graph this search records
     pub(crate) fn new(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
+        use warpspec_abi::check_order::TemporalGraph;
         let m = P::meta();
-<<<<<<< HEAD
-        if TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
-||||||| 3e86a7b80
-        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
-=======
         if m.temporal_graph().map_err(|why| crate::HostStop::unsupported(why.to_string()))? != TemporalGraph::Direct {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             return Err(crate::HostStop::unsupported(
                 "temporal PROPERTIES under SYMMETRY, which need the graph of every state rather than of orbits",
             )
@@ -473,15 +467,9 @@ impl<P: Spec> Recorder<P> {
 
     /// An empty full-state graph kept within `spill`, for temporal checks under SYMMETRY
     pub(crate) fn new_full_states(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
+        use warpspec_abi::check_order::TemporalGraph;
         let m = P::meta();
-<<<<<<< HEAD
-        if TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
-||||||| 3e86a7b80
-        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
-=======
         if m.temporal_graph().map_err(|why| crate::HostStop::unsupported(why.to_string()))? != TemporalGraph::FullStates {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             return Err(crate::HostStop::unsupported(
                 "full-state liveness graph requires SYMMETRY without VIEW",
             )
@@ -630,7 +618,8 @@ fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[
         .into());
     }
     let states = |walk: &[Pair]| walk.iter().map(|p| p.state).collect();
-    let path: Vec<P::St> = match follow_views::<P>(graph, states(stem), states(cycle)) {
+    let follow = || follow_views::<P>(graph, states(stem), states(cycle));
+    let path: Vec<P::St> = match if P::meta().runtime.is_some() { crate::rt::rehearse(follow) } else { follow() } {
         Ok(closed) => {
             let back = closed.back.map(|_| closed.path[closed.first].0);
             closed.path.into_iter().map(|(s, _)| s).chain(back).collect()

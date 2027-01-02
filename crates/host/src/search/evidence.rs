@@ -517,9 +517,8 @@ pub(crate) fn followed_lasso<P: Spec>(
         let edge = if state == to {
             Edge::Stutter {}
         } else {
-            let was = crate::rt::mute(crate::rt::Mute::All);
-            let edge = edge_from_state::<P>(&P::load(state), to, i as u64 + 1);
-            crate::rt::mute(was);
+            let find = || edge_from_state::<P>(&P::load(state), None, to, i as u64 + 1);
+            let edge = if P::meta().runtime.is_some() { crate::rt::rehearse(find) } else { find() };
             edge?.ok_or_else(|| eyre!("a temporal counterexample leaves the model"))?
         };
         nodes.push(Node { state: state.clone(), tableau: *tableau, edge });
@@ -832,13 +831,7 @@ mod tests {
         use warpspec_abi::TrapClass;
 
         let model = LaterModel::<MODE>::meta().name;
-<<<<<<< HEAD
-        let storage = Storage { graph: Some(warpspec_abi::wire::graph::GraphDetail::Edges), workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() };
-||||||| 3e86a7b80
-        let storage = Storage { graph: true, workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() };
-=======
-        let storage = Storage { graph: true, workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() }.resolve().unwrap();
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let storage = Storage { graph: Some(warpspec_abi::wire::graph::GraphDetail::Edges), workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() }.resolve().unwrap();
         let request = Request {
             startup: StartupId::fresh(), execution: ExecutionId::fresh(), encoding: Encoding::Scalar,
             model: model.to_owned().try_into().unwrap(), words: std::num::NonZeroU64::MIN,

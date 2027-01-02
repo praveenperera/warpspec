@@ -56,48 +56,6 @@ use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
 impl LiveSpill {
-<<<<<<< HEAD
-    /// The pass of a runner started on its own without `--spill`, within the budget its
-    /// environment gives
-    pub fn auto(dir: Option<std::path::PathBuf>) -> Result<Self> {
-        Ok(Self::within(dir, environment_ram()?))
-    }
-
-    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
-    /// directory when None) once the graph passes `ram` bytes, else three quarters of the
-    /// memory available when the run began, so a graph too large for this machine goes to disk
-    /// rather than to the OOM killer, which may take other processes with it; no budget where
-    /// the system does not report its available memory
-    pub(crate) fn within(dir: Option<std::path::PathBuf>, ram: Option<u64>) -> Self {
-        let ram = ram.unwrap_or_else(|| crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3));
-        Self { dir: dir.unwrap_or_else(default_spill_root), ram }
-    }
-}
-
-/// The variable that gives the liveness pass's memory budget
-pub(crate) const SPILL_RAM_ENV: &str = "WARPSPEC_LIVE_SPILL_RAM";
-
-/// The budget [`SPILL_RAM_ENV`] gives, none where it is unset or blank
-pub(crate) fn environment_ram() -> Result<Option<u64>> {
-    match std::env::var(SPILL_RAM_ENV) {
-        Ok(v) if v.trim().is_empty() => Ok(None),
-        Ok(v) => crate::spill::parse_bytes(&v).map(Some).map_err(|e| eyre!("{SPILL_RAM_ENV}: {e}")),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => bail!("{SPILL_RAM_ENV}: {e}"),
-||||||| 3e86a7b80
-    /// The pass without `--spill`: spilling under `dir` (the warpspec cache's spill
-    /// directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM` bytes, else three
-    /// quarters of the memory available when the run began, so a graph too large for this
-    /// machine goes to disk rather than to the OOM killer, which may take other processes with
-    /// it; no budget where the system does not report its available memory
-    pub fn auto(dir: Option<std::path::PathBuf>) -> Result<Self> {
-        let ram = match std::env::var("WARPSPEC_LIVE_SPILL_RAM") {
-            Ok(v) => crate::spill::parse_bytes(&v).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => crate::memory::available().map_or(u64::MAX, |a| a / 4 * 3),
-            Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
-        };
-        Ok(Self { dir: dir.unwrap_or_else(default_spill_root), ram })
-=======
     /// The pass of a standalone driver without `--spill`: spilling under `dir` (the warpspec
     /// cache's spill directory when None) once the graph passes `$WARPSPEC_LIVE_SPILL_RAM`
     /// bytes, else the budget of a graph that shares memory with no search. `warpspec check`
@@ -109,7 +67,6 @@ pub(crate) fn environment_ram() -> Result<Option<u64>> {
             Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
         };
         Ok(Self { dir: dir.unwrap_or_else(|| crate::storage::spill_dir(None)), ram })
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 }
 
@@ -1534,18 +1491,10 @@ fn search<P: Spec>(
     tot: &mut Totals,
     mem: &Mem,
 ) -> Result<Value> {
-    use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
+    use warpspec_abi::check_order::TemporalGraph;
     let m = P::meta();
-<<<<<<< HEAD
-    if m.live.checks.is_empty() || TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view)
-        .map_err(crate::HostStop::unsupported)? == TemporalGraph::Direct {
-||||||| 3e86a7b80
-    if m.live.checks.is_empty() || TemporalGraph::select(m.symmetry, m.view)
-        .map_err(crate::HostStop::unsupported)? == TemporalGraph::Direct {
-=======
     if m.live.checks.is_empty() || m.temporal_graph()
         .map_err(|why| crate::HostStop::unsupported(why.to_string()))? == TemporalGraph::Direct {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
     }
     // a cycle of orbits can satisfy fairness without a corresponding behavior, so the

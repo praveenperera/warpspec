@@ -171,6 +171,7 @@ fn tableau(live: &'static LiveMeta, check: usize) -> Solution {
         particles: order.iter().map(particle).collect(),
         init_particles: nodes.iter().filter(|n| n.0).count(),
         safety_checks: vec![check],
+        disjuncts: Vec::new(),
     }
 }
 

@@ -75,59 +75,8 @@ fn no_deadlock_runs_on_in_every_search() {
 #[test]
 fn deadlock_outranks_a_full_table_in_the_same_level() {
     // x = 0 has five successors, more than four slots hold. x = 1, after it in the same level,
-<<<<<<< HEAD
     // deadlocks. The search finishes the level it passed the slots in, so it reports that
     // deadlock, as TLC does, and no full table
-    let dir = spill_dir("trace_widedead").to_string_lossy().into_owned();
-    let exact = ["--slots", "4"];
-    let compact = ["--compact", "16", "--slots", "4"];
-    let spill = [&compact[..], &["--spill", &dir, "--spill-ram", "0"]].concat();
-    for (name, sizes) in [("exact", &exact[..]), ("compact", &compact[..]), ("spill", &spill[..])] {
-        for threads in ["1", "4"] {
-            let mode = |sizes: &[&str]| [&["--threads", threads], sizes].concat().into_iter().map(String::from).collect::<Vec<_>>();
-            // with room for them too
-            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
-            for sizes in [sizes, &roomy[..]] {
-                let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
-                assert!(!ok, "{name}");
-                assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
-                let t = trace(&stdout);
-                assert_eq!(t["violation"]["kind"], "deadlock", "{name} on {threads} threads: {t}");
-                assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
-                assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
-            }
-
-            // without the deadlock the full table stops the run, with no answer
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &["--no-deadlock"]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("table full"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert!(t["violation"].is_null() && t["trace"].is_null(), "{name} on {threads} threads: {t}");
-||||||| 3e86a7b80
-    // deadlocks, which the search never gets to, so it has no answer
-    let dir = spill_dir("trace_widedead").to_string_lossy().into_owned();
-    let exact = ["--slots", "4"];
-    let compact = ["--compact", "16", "--slots", "4"];
-    let spill = [&compact[..], &["--spill", &dir, "--spill-ram", "0"]].concat();
-    for (name, sizes) in [("exact", &exact[..]), ("compact", &compact[..]), ("spill", &spill[..])] {
-        for threads in ["1", "4"] {
-            let mode = |sizes: &[&str]| [&["--threads", threads], sizes].concat().into_iter().map(String::from).collect::<Vec<_>>();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("table full"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert!(t["violation"].is_null() && t["trace"].is_null(), "{name} on {threads} threads: {t}");
-
-            // with room for them the deadlock stops it
-            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(&roomy), &[]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
-            assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
-=======
-    // deadlocks, which the search never gets to, so it has no answer
     let dir = fresh("stops", "trace_widedead");
     let storages: [(&str, &[&str]); 3] = [
         ("exact", &[]),
@@ -136,17 +85,19 @@ fn deadlock_outranks_a_full_table_in_the_same_level() {
     ];
     for (name, flags) in storages {
         for workers in [1, 4] {
-            let sized = |slots: &str| Job::new("trace_widedead").workers(workers).flags(flags).flags(&["--slots", slots]).run();
-            let full = sized("4").end();
+            let sized = |slots: &str| Job::new("trace_widedead").workers(workers).flags(flags).flags(&["--slots", slots]);
+            // with room for them too
+            for slots in ["4", "64"] {
+                let (what, trace) = sized(slots).run().safety();
+                assert_eq!(what, "deadlock", "{name} on {workers} threads");
+                assert_eq!(trace, [serde_json::json!({"x": 1})], "{name} on {workers} threads");
+            }
+            // without the deadlock the full table stops the run, with no answer
+            let full = sized("4").no_deadlock().run().end();
             assert!(
                 matches!(&full, End::Stopped(Stop::Capacity { limit: CapacityKind::TableFull, .. })),
                 "{name} on {workers} threads: {full:?}"
             );
-            // with room for them the deadlock stops it
-            let (what, trace) = sized("64").safety();
-            assert_eq!(what, "deadlock", "{name} on {workers} threads");
-            assert_eq!(trace, [serde_json::json!({"x": 1})], "{name} on {workers} threads");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
 }
@@ -256,18 +207,10 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
     assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-<<<<<<< HEAD
     assert_eq!(envelope.as_object().unwrap().len(), 10);
     // no request here asks for the state graph
     assert_eq!(envelope["graph"], Value::Null);
-    assert_eq!(envelope["walk_fault"], Value::Null);
-||||||| 3e86a7b80
-    assert_eq!(envelope.as_object().unwrap().len(), 9);
-    assert_eq!(envelope["walk_fault"], Value::Null);
-=======
-    assert_eq!(envelope.as_object().unwrap().len(), 9);
     assert_eq!(envelope["walk_handoff"], Value::Null);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     assert!(envelope.get("index").is_some());
     assert!(envelope.get("arena").is_some());
     assert!(envelope.get("checkpoint").is_some());

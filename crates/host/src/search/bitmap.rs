@@ -22,22 +22,6 @@ use super::span::Checks;
 use crate::check_order::eval_action_props;
 use crate::generated::{GenSink, Spec};
 
-<<<<<<< HEAD
-/// Whether `storage` keeps a bitmap search in memory, without a spill, as the lock-free fast
-/// path needs
-pub(super) fn in_memory(storage: &Storage) -> bool {
-    storage.spill.is_none()
-}
-
-||||||| 3e86a7b80
-/// Whether `storage` keeps a bitmap search in memory, without a frontier file or a spill, as the
-/// lock-free fast path needs
-pub(super) fn in_memory(storage: &Storage) -> bool {
-    storage.frontier.is_none() && storage.spill.is_none()
-}
-
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 /// Maximum states a worker claims at a time during a wide level
 const MAX_CHUNK: usize = 256;
 /// Level width at or above which low-fanout levels still parallelize

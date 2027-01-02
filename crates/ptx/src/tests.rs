@@ -1819,7 +1819,6 @@ fn membership_guards_declines_on_gpu_target() {
 #[test]
 fn normalized_fn_declines_on_gpu_target() {
     let err = packed::recorded("normalized_fn").expect_err("GPU declines normalized_fn");
-<<<<<<< HEAD
     assert!(
         matches!(
             err,
@@ -1827,17 +1826,6 @@ fn normalized_fn_declines_on_gpu_target() {
         ),
         "expected GPU UnsupportedFeature decline, got {err}"
     );
-||||||| 3e86a7b80
-    assert!(matches!(
-        err,
-        packed::Refusal::Snapshot(warpspec_interp::CompileDecline::OpaqueValue)
-    ));
-=======
-    assert!(matches!(
-        err,
-        packed::Refusal::Snapshot(warpspec_interp::CompileDecline::OpaqueValue(_))
-    ));
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 /// A runtime-varying domain needs CPU interned handles even without EXCEPT

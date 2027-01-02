@@ -15,16 +15,8 @@ use super::frontier::Discovered;
 use super::lineage::Lineage;
 use super::row::{check_ordered_walk, named_check};
 use super::visited::{Admitted, IndexStop, Numbering, Visited};
-<<<<<<< HEAD
-use crate::Storage;
-use crate::check_order::{AtomRaised, Item};
-||||||| 3e86a7b80
-use crate::Storage;
-use crate::check_order::Item;
-=======
 use crate::ResolvedStorage;
-use crate::check_order::Item;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use crate::check_order::{AtomRaised, Item};
 use crate::generated::{BuildOutcome, Spec};
 use crate::init_order::{ClaimRoot, claim_roots};
 use crate::liveness::claim::{Generated, Next, Recorder};
@@ -68,13 +60,7 @@ fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
 }
 
 /// Checks temporal PROPERTIES over the full concrete state graph
-<<<<<<< HEAD
-pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome<P::St>> {
-||||||| 3e86a7b80
-pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
-=======
-pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome> {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+pub(super) fn check<P: Spec>(storage: &ResolvedStorage) -> Result<Outcome<P::St>> {
     let meta = P::meta();
     if meta.runtime.is_some_and(|rt| rt.one_worker) {
         return Err(crate::HostStop::unsupported(

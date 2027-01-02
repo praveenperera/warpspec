@@ -164,13 +164,7 @@ pub(super) fn admit<P: Spec>(
                 }))));
             }
         };
-<<<<<<< HEAD
-        if !walk && fate == Fate::Kept {
-||||||| 3e86a7b80
-        let pending = if !walk && fate == Fate::Kept {
-=======
-        let pending = if walk.is_none() && fate == Fate::Kept {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        if walk.is_none() && fate == Fate::Kept {
             table.start_row(seen.states.len());
             let admitted = match seen.admit(table, mode, state) {
                 Ok(admitted) => admitted,

@@ -509,15 +509,7 @@ pub(super) fn ordered_row<P: Spec>(
         built: 0,
         vector: matches!(visit, Visit::Iteration { .. }).then(ActionVector::default),
         replay: EmissionCounter::default(),
-<<<<<<< HEAD
-        tail: None,
         row: Row { visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
-||||||| 3e86a7b80
-        tail: None,
-        row: Row { log: RowLog::new(), visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
-=======
-        row: Row { log: RowLog::new(), visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     };
     match P::meta().runtime {
         Some(runtime) if expansion.vector.is_some() => crate::rt::expanding(crate::rt::Taking::Later, || {
@@ -635,20 +627,11 @@ impl<P: Spec> Expansion<'_, P> {
         if let Err(why) = walked {
             self.row.stop = Some(RowStop::Damaged(why));
         } else if self.row.stop.is_none() {
-<<<<<<< HEAD
-            self.row.stop = self.tail.map(|(_, stop)| stop);
-            if self.row.stop.is_none() && self.rows.log.emitted == 0 && self.rows.log.intermediates == 0 && self.rows.deadlock {
-||||||| 3e86a7b80
-            self.row.stop = self.tail.map(|(_, stop)| stop);
-            if self.row.stop.is_none() && self.row.log.emitted == 0 && self.row.log.intermediates == 0 && self.rows.deadlock {
-=======
             self.row.stop = self.check_vector().err();
-            if self.row.stop.is_none() && self.row.log.emitted == 0 && self.row.log.intermediates == 0 && self.rows.deadlock {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            if self.row.stop.is_none() && self.rows.log.emitted == 0 && self.rows.log.intermediates == 0 && self.rows.deadlock {
                 self.row.stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
             }
         }
-<<<<<<< HEAD
         if let Some(graph) = &mut self.seen.graph {
             graph.end(self.rows.log.intermediates, match &self.row.stop {
                 None => StepsEnd::Settled,
@@ -666,10 +649,7 @@ impl<P: Spec> Expansion<'_, P> {
                 ) => StepsEnd::Stopped,
             });
         }
-||||||| 3e86a7b80
-=======
         self.row.inserted = (self.seen.states.len() - before) as u64;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         self.row
     }
 
@@ -695,36 +675,8 @@ impl<P: Spec> Expansion<'_, P> {
             }
             return Ok(());
         }
-<<<<<<< HEAD
-        if let Some((failed, stop)) = self.tail.take() {
-            if failed != action {
-                return Err(stop);
-            }
-            if !completes_vector(b.outcome) {
-                return Err(RowStop::Refusal("incomplete depth-first action vector"));
-            }
-            if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
-                *unchecked += u64::from(b.copies);
-            }
-            self.tail = Some((failed, stop));
-            return Ok(());
-||||||| 3e86a7b80
-        if let Some((failed, stop)) = self.tail.take() {
-            if failed != action {
-                return Err(stop);
-            }
-            if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
-                return Err(RowStop::Refusal("incomplete depth-first action vector"));
-            }
-            if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
-                *unchecked += u64::from(b.copies);
-            }
-            self.tail = Some((failed, stop));
-            return Ok(());
-=======
         if self.vector.is_some() {
             return self.generate(action, &b);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
         self.check_build(action, &b)
     }
@@ -739,6 +691,7 @@ impl<P: Spec> Expansion<'_, P> {
         vector.action = action;
         match b.outcome {
             BuildOutcome::Kept | BuildOutcome::Pruned { .. } => {}
+            BuildOutcome::Failed { .. } if completes_vector(b.outcome) => {}
             // a check raised or found a variable unassigned, which TLC reaches unless Next raises
             // on a later successor
             BuildOutcome::Failed { fault, site } if classify_site(site) == SiteRef::Incomplete
@@ -797,30 +750,9 @@ impl<P: Spec> Expansion<'_, P> {
     fn check_build(&mut self, action: u32, b: &OrderedBuild<'_, P::St>) -> Result<(), RowStop> {
         match b.outcome {
             BuildOutcome::Intermediate => unreachable!("counted above"),
-<<<<<<< HEAD
-            BuildOutcome::Failed { fault, site } => {
-                let stop = self.failed(action, &b, fault, site);
-                if let Visit::Iteration { unchecked, .. } = &mut self.row.visit
-                    && matches!(stop, RowStop::Fault(ExpansionFault::Fingerprint { .. }))
-                {
-                    // TLC has the action's whole vector before it fingerprints the first member
-                    *unchecked = u64::from(b.copies - 1);
-                    self.tail = Some((action, stop));
-                    return Ok(());
-                }
-                Err(stop)
-            }
-            BuildOutcome::Fork => Err(self.fork(action, &b)),
-            BuildOutcome::Kept => self.copies(action, &b, Successor::Kept),
-||||||| 3e86a7b80
-            BuildOutcome::Failed { fault, site } => Err(self.failed(action, &b, fault, site)),
-            BuildOutcome::Fork => Err(self.fork(action, &b)),
-            BuildOutcome::Kept => self.copies(action, &b, Successor::Kept),
-=======
             BuildOutcome::Failed { fault, site } => Err(self.failed(action, b, fault, site)),
             BuildOutcome::Fork => Err(self.fork(action, b)),
             BuildOutcome::Kept => self.copies(action, b, Successor::Kept),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             BuildOutcome::Pruned { code } => {
                 let check = match decode_pruned_code(code) {
                     None if code == 0 => Ok(None),

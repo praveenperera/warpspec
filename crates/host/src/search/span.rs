@@ -1066,17 +1066,11 @@ impl<P: Spec> Worker<P> {
                 self.sources.push(*parent);
                 self.steps.push::<P>(parent, parent);
             }
-<<<<<<< HEAD
-            let suspect = shared.checks.orbits && raises::<P>(parent, parent, &mut self.bits);
-            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect };
-||||||| 3e86a7b80
-            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect: false };
-=======
             if shared.lent.is_some() {
                 crate::rt::expand_begin();
             }
-            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect: false };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            let suspect = shared.checks.orbits && raises::<P>(parent, parent, &mut self.bits);
+            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect };
             let n = P::successors(parent, false, &mut sink);
             let (kept, generated) = (sink.kept, sink.generated);
             let suspect = sink.suspect || refused(shared.lent);
@@ -1732,16 +1726,8 @@ mod tests {
             }
         }
         let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
-<<<<<<< HEAD
-        let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
-||||||| 3e86a7b80
-        let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
-=======
         let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes)).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             let settled = spans
@@ -2027,18 +2013,8 @@ mod tests {
                 lineage.push(0, x - 1).unwrap();
             }
         }
-<<<<<<< HEAD
-        let quiet = Quiet::of::<FanSpike>().unwrap();
-        let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
-||||||| 3e86a7b80
-        let quiet = Quiet::of::<FanSpike>().unwrap();
-        let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
-=======
         let mut spans = Spans::<FanSpike>::new(2, &visited, None).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             // Call span() directly with low span_work=301 so initial SpanClaims starts at 2048
@@ -2413,16 +2389,8 @@ mod tests {
             }
         }
         let sizes = Sizes { claims: 1 << 16, successors: 1 << 15, small: 1 << 11 };
-<<<<<<< HEAD
-        let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
-||||||| 3e86a7b80
-        let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
-=======
         let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes)).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans
@@ -2822,18 +2790,8 @@ mod tests {
                 lineage.push(0, x - 1).unwrap();
             }
         }
-<<<<<<< HEAD
-        let quiet = Quiet::of::<WideLowFanout>().unwrap();
-        let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
-||||||| 3e86a7b80
-        let quiet = Quiet::of::<WideLowFanout>().unwrap();
-        let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
-=======
         let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes)).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans

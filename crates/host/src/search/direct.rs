@@ -58,14 +58,10 @@ impl<P: Spec> Direct<P> {
                     }
                     self.row.clear();
                     self.entries.clear();
-<<<<<<< HEAD
-                    let raised = checks.orbits && raises::<P>(parent, parent, &mut self.bits);
-||||||| 3e86a7b80
-=======
                     if lent {
                         crate::rt::expand_begin();
                     }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+                    let raised = checks.orbits && raises::<P>(parent, parent, &mut self.bits);
                     let mut sink = Sink::<P> {
                         visited,
                         parent,

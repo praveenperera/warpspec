@@ -35,16 +35,8 @@ use warpspec_abi::wire::{
     SavedFrontier, SavedLines, SavedVisited, SavedWords, VisitedIndex,
 };
 
-<<<<<<< HEAD
-use crate::Totals;
-use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec, SpecMeta};
-use crate::search::SearchClock;
-||||||| 3e86a7b80
-use crate::Totals;
-use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec, SpecMeta};
-=======
 use crate::generated::{ArenaUnanswered, InternHooks, Spec, SpecMeta};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use crate::search::SearchClock;
 use warpspec_store::spill::{as_bytes, as_bytes_mut};
 
 const MANIFEST: &str = CheckpointManifest::FILE;
@@ -771,16 +763,8 @@ impl Session {
             report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
-<<<<<<< HEAD
             clock: None,
-            committed,
-||||||| 3e86a7b80
-            started: now,
-            committed,
-=======
-            started: now,
             committed: saved.filter(|_| same),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             pause_at,
             saves: 0,
             save_s: 0.0,
@@ -874,30 +858,14 @@ impl Session {
         let manifest = CheckpointManifest {
             seq,
             identity: self.identity.clone(),
-<<<<<<< HEAD
-            totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
-            visited: vec![vis],
-            frontier: fr, intern: arena,
-            milliseconds: ((self.prior_s + self.clock.map_or(Duration::ZERO, |clock| clock.elapsed()).as_secs_f64()) * 1000.0).round() as u64,
-        })?;
-        manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
-||||||| 3e86a7b80
-            totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
-            visited: vec![vis],
-            frontier: fr, intern: arena,
-            milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
-        })?;
-        manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
-=======
             totals: *tot,
             visited,
             lineage,
             frontier,
             lines,
-            milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
+            milliseconds: ((self.prior_s + self.clock.map_or(Duration::ZERO, |clock| clock.elapsed()).as_secs_f64()) * 1000.0).round() as u64,
             intern: arena,
         };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let next = self.dir.join(format!("{MANIFEST}.tmp"));
         {
             let mut f = File::create(&next)?;
@@ -923,22 +891,14 @@ impl Session {
         self.committed.map(|c| c.seq).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
-<<<<<<< HEAD
-    /// The checkpointing report of a search that took `elapsed` and ended with its visited set
-    /// in `index`
-    pub(crate) fn summary(&self, index: VisitedIndex, elapsed: Duration) -> warpspec_abi::wire::CheckpointReport {
-||||||| 3e86a7b80
-    /// The checkpointing report of a search that ended with its visited set in `index`
-    pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
-=======
     /// Records that the search writes registers, which no checkpoint holds ([`REGISTERS`])
     pub(crate) fn loses_registers(&mut self) {
         self.resumable = false;
     }
 
-    /// The checkpointing report of a search that ended with its visited set in `index`
-    pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    /// The checkpointing report of a search that took `elapsed` and ended with its visited set
+    /// in `index`
+    pub(crate) fn summary(&self, index: VisitedIndex, elapsed: Duration) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
             depth: self.committed.map(|c| c.depth), resumable: self.resumable, mode: Some(mode(index).into()),
@@ -1167,22 +1127,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-<<<<<<< HEAD
-        write_manifest(&id);
-        let mut sess = Session::open::<P>(&args, true, false).expect("open checkpoint").expect("active");
-        let loaded = sess.take_resume(SearchClock::start::<P>()).expect("resume");
-        assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 1));
-        drop(sess);
-||||||| 3e86a7b80
-        write_manifest(&id);
-        let mut sess = Session::open::<P>(&args, true, false).expect("open checkpoint").expect("active");
-        let loaded = sess.take_resume().expect("resume");
-        assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 1));
-        drop(sess);
-=======
     const TOTALS: CheckpointTotals =
         CheckpointTotals { init: 1, generated_all: 2, generated_in_model: 2, distinct: 2, depth: 1, widest_level: 1 };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
     /// Writes what [`TOTALS`] counts, with `keys` words of visited keys
     fn write_parts(stage: &mut Stage, keys: usize) -> Result<()> {

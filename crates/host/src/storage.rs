@@ -1,18 +1,8 @@
 //! How much a search may keep, and where: its key representation, capacities, workers and
 //! spill files
 
-<<<<<<< HEAD
-use warpspec_abi::wire::graph::GraphDetail;
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
-use std::path::PathBuf;
-||||||| 3e86a7b80
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
-use std::path::PathBuf;
-=======
 use std::path::{Path, PathBuf};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_store::memory::{Memory, MemorySnapshot};
 use warpspec_store::spill::Config;
 use crate::liveness::LiveSpill;
@@ -74,26 +64,6 @@ pub struct Storage {
     pub slots: Option<std::num::NonZeroU64>,
     /// Maximum workers for independent parent expansions
     pub workers: Option<std::num::NonZeroUsize>,
-<<<<<<< HEAD
-    /// Spill directory and resident index budget in bytes
-    pub spill: Option<(PathBuf, u64)>,
-    /// Log the steps of the search, for a state dump or action coverage
-    pub graph: Option<GraphDetail>,
-    /// Where the liveness pass spills when no spill directory is set, the default cache's
-    /// spill directory when None
-    pub live_dir: Option<PathBuf>,
-    /// The memory the liveness pass may hold without [`Storage::spill`], where its command read
-    /// one. A runner started on its own reads its environment
-    pub live_ram: Option<u64>,
-||||||| 3e86a7b80
-    /// Spill directory and resident index budget in bytes
-    pub spill: Option<(PathBuf, u64)>,
-    /// Return the whole state graph with a finished search, for a state dump or action coverage
-    pub graph: bool,
-    /// Where the liveness pass spills when no spill directory is set, the default cache's
-    /// spill directory when None
-    pub live_dir: Option<PathBuf>,
-=======
     /// The memory the search may take, and the user's spill directory if there is one
     pub memory: Memory,
     /// The bytes `WARPSPEC_LIVE_SPILL_RAM` gives a temporal graph that takes no share of the
@@ -102,9 +72,8 @@ pub struct Storage {
     /// The directory the command caches in, which takes the files of a search with no `--spill`
     /// (see [`spill_dir`]), under `--no-cache` too. None for the one it caches in by default
     pub cache: Option<PathBuf>,
-    /// Return the whole state graph with a finished search, for a state dump or action coverage
-    pub graph: bool,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    /// Log the steps of the search, for a state dump or action coverage
+    pub graph: Option<GraphDetail>,
 }
 
 /// How the parts of one search share its memory
@@ -267,7 +236,7 @@ impl Storage {
         let (stores, graph) = match (&self.memory, capacity) {
             (Memory::Automatic, Capacity::Growing) => {
                 let budget = Budget::automatic(memory);
-                let bitmap = self.frontier.is_none().then(|| usize::try_from(budget.states()).unwrap_or(usize::MAX));
+                let bitmap = Some(usize::try_from(budget.states()).unwrap_or(usize::MAX));
                 return Ok(Placement {
                     stores: stores(budget),
                     graph: graph(self.live_ram.unwrap_or(budget.graph)),
@@ -317,81 +286,9 @@ impl Storage {
                 if let Some(ram) = ram { cmd.arg("--spill-ram").arg(ram.to_string()); }
             }
         }
-<<<<<<< HEAD
-        if let Some(detail) = self.graph { cmd.arg("--graph").arg(detail.name()); }
-        if let Some(d) = &self.live_dir { cmd.arg("--live-spill-dir").arg(d); }
-        if let Some(ram) = self.live_ram { cmd.env(crate::liveness::SPILL_RAM_ENV, ram.to_string()); }
-    }
-
-    fn partition(&self, share: fn(Budget) -> u64) -> Option<Config> {
-        match &self.spill {
-            Some((dir, bytes)) => Some(Config { dir: dir.clone(), ram: share(Budget::explicit(*bytes)) }),
-            None => self.automatic().map(|budget| Config {
-                dir: std::env::temp_dir(), ram: share(budget),
-            }),
-        }
-    }
-
-    pub(crate) fn index_spill(&self) -> Option<Config> { self.partition(|b| b.index) }
-    pub(crate) fn state_spill(&self) -> Option<Config> { self.partition(Budget::states) }
-    pub(crate) fn lineage_spill(&self) -> Option<Config> { self.partition(Budget::lineage) }
-
-    pub(crate) fn live_spill(&self) -> Result<LiveSpill> {
-        self.live_with(crate::liveness::environment_ram)
-    }
-
-    /// The liveness pass's budget, where `environment` gives the one a runner started on its
-    /// own was asked for
-    fn live_with(&self, environment: impl FnOnce() -> Result<Option<u64>>) -> Result<LiveSpill> {
-        if !matches!(self.table, Table::Compact(_)) && let Some((dir, bytes)) = &self.spill {
-            return Ok(LiveSpill { dir: dir.clone(), ram: Budget::explicit(*bytes).graph });
-        }
-        let asked = match self.live_ram {
-            Some(ram) => Some(ram),
-            None => environment()?,
-        };
-        let ram = asked.or_else(|| self.automatic().map(|budget| budget.graph));
-        Ok(LiveSpill::within(self.live_dir.clone(), ram))
-||||||| 3e86a7b80
-        if self.graph { cmd.arg("--graph"); }
-        if let Some(d) = &self.live_dir { cmd.arg("--live-spill-dir").arg(d); }
-    }
-
-    fn partition(&self, share: fn(Budget) -> u64) -> Option<Config> {
-        match &self.spill {
-            Some((dir, bytes)) => Some(Config { dir: dir.clone(), ram: share(Budget::explicit(*bytes)) }),
-            None => self.automatic().map(|budget| Config {
-                dir: std::env::temp_dir(), ram: share(budget),
-            }),
-        }
-    }
-
-    pub(crate) fn index_spill(&self) -> Option<Config> { self.partition(|b| b.index) }
-    pub(crate) fn state_spill(&self) -> Option<Config> { self.partition(Budget::states) }
-    pub(crate) fn lineage_spill(&self) -> Option<Config> { self.partition(Budget::lineage) }
-
-    pub(crate) fn live_spill(&self) -> Result<LiveSpill> {
-        self.live_with(|| std::env::var("WARPSPEC_LIVE_SPILL_RAM"))
-    }
-
-    fn live_with(&self, override_ram: impl FnOnce() -> Result<String, std::env::VarError>) -> Result<LiveSpill> {
-        if !matches!(self.table, Table::Compact(_)) && let Some((dir, bytes)) = &self.spill {
-            return Ok(LiveSpill { dir: dir.clone(), ram: Budget::explicit(*bytes).graph });
-        }
-        let Some(budget) = self.automatic() else {
-            return LiveSpill::auto(self.live_dir.clone());
-        };
-        let ram = match override_ram() {
-            Ok(text) => crate::spill::parse_bytes(&text).map_err(|e| eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}"))?,
-            Err(std::env::VarError::NotPresent) => budget.graph,
-            Err(e) => return Err(eyre!("WARPSPEC_LIVE_SPILL_RAM: {e}")),
-        };
-        Ok(LiveSpill { dir: self.live_dir.clone().unwrap_or_else(crate::liveness::default_spill_root), ram })
-=======
         if let Some(ram) = self.live_ram { cmd.arg("--live-spill-ram").arg(ram.to_string()); }
         if let Some(dir) = &self.cache { cmd.arg("--cache-dir").arg(dir); }
-        if self.graph { cmd.arg("--graph"); }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        if let Some(detail) = self.graph { cmd.arg("--graph").arg(detail.name()); }
     }
 
     pub(crate) fn child(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<ResolvedStorage> {
@@ -427,38 +324,20 @@ impl Storage {
             #[arg(long)]
             cache_dir: Option<PathBuf>,
             #[arg(long)]
-<<<<<<< HEAD
             graph: Option<GraphDetail>,
-            #[arg(long)]
-            live_spill_dir: Option<PathBuf>,
-||||||| 3e86a7b80
-            graph: bool,
-            #[arg(long)]
-            live_spill_dir: Option<PathBuf>,
-=======
-            graph: bool,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
         let args = Args::try_parse_from(args)?;
         let table = if let Some(n) = args.compact { Table::Compact(n) }
             else if args.fp128 { Table::Wide }
             else if args.no_dense_bitmap { Table::Exact }
             else { Table::Automatic };
-<<<<<<< HEAD
-        Self { checkpoint: args.checkpoint, table, slots: args.slots, workers: args.workers,
-            spill: args.spill.zip(args.spill_ram), graph: args.graph, live_dir: args.live_spill_dir, live_ram: None }.resolve()
-||||||| 3e86a7b80
-        Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
-            spill: args.spill.zip(args.spill_ram), graph: args.graph, live_dir: args.live_spill_dir }.resolve()
-=======
         let memory = match (args.spill, args.auto_ram) {
             (Some(dir), _) => Memory::Spill { dir, ram: args.spill_ram },
             (None, Some(ram)) => Memory::AutoRam(ram),
             (None, None) => Memory::Automatic,
         };
-        Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
+        Self { checkpoint: args.checkpoint, table, slots: args.slots, workers: args.workers,
             memory, live_ram: args.live_spill_ram, cache: args.cache_dir, graph: args.graph }.admit()
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 }
 
@@ -555,31 +434,9 @@ mod tests {
             assert_eq!(run.index_spill().unwrap().ram, 768);
             assert_eq!(run.state_spill().unwrap().ram, 256);
             assert_eq!(run.lineage_spill().unwrap().ram, 256);
-<<<<<<< HEAD
-            assert_eq!(bitmap_budget().bitmap_buffers(), 256);
-            let graph = run.live_with(|| Ok(None)).unwrap();
-            assert_eq!((graph.dir, graph.ram), ("live".into(), 768));
-            assert_eq!(run.live_with(|| Ok(Some(0))).unwrap().ram, 0);
-            assert!(run.live_with(|| Err(eyre!("garbage"))).is_err());
-            let asked = Storage { live_ram: Some(7), ..(*run).clone() };
-            assert_eq!(asked.live_with(|| panic!()).unwrap().ram, 7);
-            assert!(Storage::default().index_spill().is_none());
-            assert!(Storage::default().resolve().is_err());
-            drop(run);
-            assert!(active().is_none());
-||||||| 3e86a7b80
-            assert_eq!(bitmap_budget().bitmap_buffers(), 256);
-            let graph = run.live_with(|| Err(std::env::VarError::NotPresent)).unwrap();
-            assert_eq!((graph.dir, graph.ram), ("live".into(), 768));
-            assert_eq!(run.live_with(|| Ok("0".into())).unwrap().ram, 0);
-            assert!(run.live_with(|| Ok("garbage".into())).is_err());
-            assert!(Storage::default().index_spill().is_none());
-            assert!(Storage::default().resolve().is_err());
-            drop(run);
-            assert!(active().is_none());
-=======
             assert_eq!(run.bitmap_buffers(), Some(256));
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            let ram = |asked| resolved(table, None, Memory::Automatic, asked).live_spill().ram;
+            assert_eq!((ram(None), ram(Some(0)), ram(Some(7))), (768, 0, 7));
         }
         assert_eq!(Budget::total(MemorySnapshot::Available(0)), 0);
         assert_eq!(Budget::total(MemorySnapshot::Unknown), 4 << 30);
@@ -604,8 +461,6 @@ mod tests {
             assert_eq!((index.dir, index.ram), ("disk".into(), 16));
             assert_eq!(spilled.bitmap_buffers(), None);
         }
-        let frontier = Storage { frontier: 4.try_into().ok(), ..Default::default() };
-        assert_eq!(frontier.resolve().unwrap().bitmap_buffers(), None);
     }
 
     #[test]
@@ -623,13 +478,7 @@ mod tests {
             for memory in [Memory::Automatic].into_iter().chain(spills.clone()) {
                 let storage = Storage {
                     checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-<<<<<<< HEAD
-                    table, spill, slots: Some(11.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: Some(GraphDetail::States), live_dir: Some("live files".into()), live_ram: None,
-||||||| 3e86a7b80
-                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: true, live_dir: Some("live files".into()),
-=======
-                    table, memory, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), live_ram: Some(5), cache: Some("cache files".into()), graph: true,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+                    table, memory, slots: Some(11.try_into().unwrap()), workers: Some(3.try_into().unwrap()), live_ram: Some(5), cache: Some("cache files".into()), graph: Some(GraphDetail::States),
                 };
                 assert_eq!(round_trip(&storage), storage);
             }

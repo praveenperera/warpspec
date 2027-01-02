@@ -889,13 +889,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-<<<<<<< HEAD
-pub const HOST_VERSION: u64 = 5;
-||||||| 3e86a7b80
-pub const HOST_VERSION: u64 = 4;
-=======
 pub const HOST_VERSION: u64 = 8;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 pub use warpspec_abi::wire::envelope::{WalkFound, WalkHandoff};
 
@@ -1098,15 +1092,9 @@ impl HostExit {
         Ok(Self {
             index: None,
             liveness: None,
-<<<<<<< HEAD
             graph: None,
-            walk_fault: None,
-||||||| 3e86a7b80
-            walk_fault: None,
-=======
             walk_handoff: None,
             behaviors: Vec::new(),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             claim,
             registers,
             seen_states,

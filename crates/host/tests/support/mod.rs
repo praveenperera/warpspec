@@ -255,6 +255,7 @@ impl Ran {
                 )
                 | ExpansionFault::Next { .. }
                 | ExpansionFault::SuccessorUnassigned { .. }
+                | ExpansionFault::Fingerprint { .. }
                 | ExpansionFault::Constraint { .. } => unexpected(),
             },
             BfsExit::SafetyTemporalStop(stop) => End::Property {
@@ -262,7 +263,7 @@ impl Ran {
                 path: stopped_path(&stop.stop, false),
             },
             BfsExit::LassoStop(stop) => End::Lasso(stop.lasso.clone()),
-            BfsExit::Recorded(_)
+            BfsExit::OrbitsRaised(_)
             | BfsExit::ExpansionFailure(_)
             | BfsExit::TemporalNext(_)
             | BfsExit::TemporalNextStop(_)

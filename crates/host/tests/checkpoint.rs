@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use support::{Counts, End, Job, artifact, listing, path};
+use support::{Counts, End, Job, Ran, artifact, listing, path};
 use warpspec_abi::wire::claim::Encoding;
 
 fn fresh(name: &str) -> PathBuf {
@@ -33,116 +33,6 @@ enum Mode {
     Spill,
 }
 
-<<<<<<< HEAD
-fn mode_args(m: Mode, spill: &Path) -> Vec<String> {
-    match m {
-        Mode::Plain => vec![],
-        Mode::Compact => vec!["--compact".into(), "262144".into()],
-        Mode::Spill => ["--compact", "16", "--slots", "64", "--spill", s(spill), "--spill-ram", "0"].map(String::from).to_vec(),
-    }
-}
-
-fn run(model: &str, m: Mode, extra: &[&str], pause_at: Option<u64>) -> Output {
-    let spill = fresh(&format!("spill-{model}-{m:?}"));
-    let margs = mode_args(m, &spill);
-    let mut args = vec!["gen-cpu-bfs", "--model", model, "--threads", "4", "--skip-liveness"];
-    args.extend(margs.iter().map(String::as_str));
-    args.extend_from_slice(extra);
-    host(&args, pause_at)
-}
-
-/// Pauses `model` at `at` under `save`, checking the paused report and the directory, and
-/// returns the directory
-fn pause(model: &str, save: Mode, at: u64, name: &str) -> PathBuf {
-    pause_under(model, save, &[], at, name).0
-}
-
-/// [`pause`] with more `flags`, returning the paused report beside the directory
-fn pause_under(model: &str, save: Mode, flags: &[&str], at: u64, name: &str) -> (PathBuf, Value) {
-    let dir = fresh(name);
-    let o = run(model, save, &[flags, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]].concat(), Some(at));
-    assert_eq!(o.status.code(), Some(3), "{model} {save:?} should pause: {}", stderr(&o));
-    let v = json(&o);
-    assert_eq!(v["status"], "paused");
-    assert_eq!(v["depth"].as_u64(), Some(at), "{model} {save:?}");
-    // every level's end up to the pause saved once, and each save replaced the one before
-    assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(at), "{v}");
-    assert_eq!(v["checkpoint"]["depth"].as_u64(), Some(at));
-    assert_eq!(listing(&dir), [format!("ckpt-{}", at - 1), "lock".into(), "manifest.json".into()], "{model} {save:?}");
-    (dir, v)
-}
-
-/// German's protocol under SYMMETRY, in the counts the CPU gencheck gate holds it to
-const GERMAN: (u64, u64, u64) = (1107, 3281, 19);
-
-#[test]
-fn recovered_runs_keep_tlc_counts_in_every_mode() {
-    let modes = [Mode::Plain, Mode::Compact, Mode::Spill];
-    let whole = run("german_cmp", Mode::Plain, &[], None);
-    assert!(whole.status.success(), "{}", stderr(&whole));
-    assert_eq!(counts(&json(&whole)), GERMAN, "uninterrupted");
-    for save in modes {
-        for resume in modes {
-            let dir = pause("german_cmp", save, 9, &format!("german-{save:?}-{resume:?}"));
-            let o = run("german_cmp", resume, &["--recover", s(&dir)], None);
-            assert!(o.status.success(), "{save:?} -> {resume:?}: {}", stderr(&o));
-            let v = json(&o);
-            assert_eq!(counts(&v), GERMAN, "saved {save:?}, resumed {resume:?}");
-            assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(9));
-            assert!(v.get("status").is_none(), "{v}");
-||||||| 3e86a7b80
-fn mode_args(m: Mode, spill: &Path) -> Vec<String> {
-    match m {
-        Mode::Plain => vec![],
-        Mode::Compact => vec!["--compact".into(), "262144".into()],
-        Mode::Spill => ["--compact", "16", "--slots", "64", "--spill", s(spill), "--spill-ram", "0"].map(String::from).to_vec(),
-    }
-}
-
-fn run(model: &str, m: Mode, extra: &[&str], pause_at: Option<u64>) -> Output {
-    let spill = fresh(&format!("spill-{model}-{m:?}"));
-    let margs = mode_args(m, &spill);
-    let mut args = vec!["gen-cpu-bfs", "--model", model, "--threads", "4", "--skip-liveness"];
-    args.extend(margs.iter().map(String::as_str));
-    args.extend_from_slice(extra);
-    host(&args, pause_at)
-}
-
-/// Pauses `model` at `at` under `save`, checking the paused report and the directory, and
-/// returns the directory
-fn pause(model: &str, save: Mode, at: u64, name: &str) -> PathBuf {
-    let dir = fresh(name);
-    let o = run(model, save, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"], Some(at));
-    assert_eq!(o.status.code(), Some(3), "{model} {save:?} should pause: {}", stderr(&o));
-    let v = json(&o);
-    assert_eq!(v["status"], "paused");
-    assert_eq!(v["depth"].as_u64(), Some(at), "{model} {save:?}");
-    // every level's end up to the pause saved once, and each save replaced the one before
-    assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(at), "{v}");
-    assert_eq!(v["checkpoint"]["depth"].as_u64(), Some(at));
-    assert_eq!(listing(&dir), [format!("ckpt-{}", at - 1), "lock".into(), "manifest.json".into()], "{model} {save:?}");
-    dir
-}
-
-/// German's protocol under SYMMETRY, in the counts the CPU gencheck gate holds it to
-const GERMAN: (u64, u64, u64) = (1107, 3281, 19);
-
-#[test]
-fn recovered_runs_keep_tlc_counts_in_every_mode() {
-    let modes = [Mode::Plain, Mode::Compact, Mode::Spill];
-    let whole = run("german_cmp", Mode::Plain, &[], None);
-    assert!(whole.status.success(), "{}", stderr(&whole));
-    assert_eq!(counts(&json(&whole)), GERMAN, "uninterrupted");
-    for save in modes {
-        for resume in modes {
-            let dir = pause("german_cmp", save, 9, &format!("german-{save:?}-{resume:?}"));
-            let o = run("german_cmp", resume, &["--recover", s(&dir)], None);
-            assert!(o.status.success(), "{save:?} -> {resume:?}: {}", stderr(&o));
-            let v = json(&o);
-            assert_eq!(counts(&v), GERMAN, "saved {save:?}, resumed {resume:?}");
-            assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(9));
-            assert!(v.get("status").is_none(), "{v}");
-=======
 /// A safety search of `model` on four workers in `mode`
 fn job(model: &str, mode: Mode) -> Job {
     let job = Job::new(model).request(|r| r.liveness = false).workers(4);
@@ -153,7 +43,6 @@ fn job(model: &str, mode: Mode) -> Job {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = fresh(&format!("spill-{model}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
             job.flags(&["--compact", "16", "--slots", "64", "--spill", path(&dir), "--spill-ram", "0"])
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
 }
@@ -170,14 +59,19 @@ fn saving(job: Job, dir: &Path, at: u64) -> Job {
 /// Pauses `model` at `at` under `mode`, checking the paused claim and the directory, and
 /// returns the directory
 fn pause(model: &str, mode: Mode, at: u64, name: &str) -> PathBuf {
+    pause_job(job(model, mode), &format!("{model} {mode:?}"), at, name).0
+}
+
+/// [`pause`] of `job`, returning the paused run beside the directory
+fn pause_job(job: Job, what: &str, at: u64, name: &str) -> (PathBuf, Ran) {
     let dir = fresh(name);
-    let ran = saving(job(model, mode), &dir, at).run();
-    assert_eq!(ran.end(), End::Paused, "{model} {mode:?}");
+    let ran = saving(job, &dir, at).run();
+    assert_eq!(ran.end(), End::Paused, "{what}");
     // every level's end up to the pause saved once, and each save replaced the one before
     let report = ran.checkpoint();
-    assert_eq!((report["saves"].as_u64(), report["depth"].as_u64()), (Some(at), Some(at)), "{model} {mode:?}: {report}");
-    assert_eq!(listing(&dir), [format!("ckpt-{}", at - 1), "lock".into(), "manifest.json".into()], "{model} {mode:?}");
-    dir
+    assert_eq!((report["saves"].as_u64(), report["depth"].as_u64()), (Some(at), Some(at)), "{what}: {report}");
+    assert_eq!(listing(&dir), [format!("ckpt-{}", at - 1), "lock".into(), "manifest.json".into()], "{what}");
+    (dir, ran)
 }
 
 /// Pauses `job` at `at`, saving there alone
@@ -230,56 +124,56 @@ fn a_checkpoint_past_the_memory_budget_resumes_in_memory_and_in_files() {
 }
 
 /// The Lamport mutex of `results/tlc/lm-c6-w24.log`
-const LM: (u64, u64, u64) = (724_274, 2_729_079, 61);
+const LM: Counts = (724_274, 2_729_079, 61);
+
+fn lm(flags: &[&str]) -> Job {
+    job("lm_c6", Mode::Plain).flags(flags)
+}
 
 /// Resumes the `LM` checkpoint in `dir` under `flags`, to TLC's counts, in `mode`
 fn resume_lm(flags: &[&str], dir: &Path, mode: &str) {
-    let o = run("lm_c6", Mode::Plain, &[flags, &["--recover", s(dir)]].concat(), None);
-    assert!(o.status.success(), "{flags:?}: {}", stderr(&o));
-    let v = json(&o);
-    assert_eq!(counts(&v), LM, "{flags:?}");
-    assert_eq!(v["checkpoint"]["mode"], mode, "{flags:?}: {v}");
+    let ran = recover(lm(flags), dir).run();
+    assert_eq!(ran.passed(), LM, "{flags:?}");
+    assert_eq!(ran.checkpoint()["mode"], mode, "{flags:?}: {}", ran.checkpoint());
 }
 
 #[test]
 fn an_auto_sized_table_grows_and_resumes_at_the_size_it_holds() {
-    let (dir, v) = pause_under("lm_c6", Mode::Plain, &["--no-dense-bitmap"], 30, "auto-grow");
-    assert_eq!(v["checkpoint"]["mode"], "plain", "{v}");
-    let held = v["distinct"].as_u64().unwrap();
-    assert!(held > 4096 && held < LM.0, "{v}");
+    let (dir, ran) = pause_job(lm(&["--no-dense-bitmap"]), "lm_c6", 30, "auto-grow");
+    assert_eq!(ran.checkpoint()["mode"], "plain", "{ran:?}");
+    let held = ran.counts().0;
+    assert!(held > 4096 && held < LM.0, "{ran:?}");
     resume_lm(&["--no-dense-bitmap"], &dir, "plain");
 }
 
 #[test]
 fn an_auto_sized_table_checkpoints_on_past_its_spill_point() {
-    let sp = fresh("auto-spill-dir");
-    std::fs::create_dir_all(&sp).unwrap();
-    let budget = ["--no-dense-bitmap", "--auto-ram", "2M", "--auto-spill-dir", s(&sp)];
+    let cache = fresh("auto-spill-dir");
+    let budget = ["--no-dense-bitmap", "--auto-ram", "2097152", "--cache-dir", path(&cache)];
     // the search moves to files partway through and goes on saving every level from there, and
     // its checkpoint resumes in files under the same budget and in memory without one
     for (name, extra, mode) in
         [("auto-spill-same", &budget[..], "spill"), ("auto-spill-plain", &[], "plain"), ("auto-spill-fixed", &["--slots", "2097152"], "plain")]
     {
-        let (dir, v) = pause_under("lm_c6", Mode::Plain, &budget, 40, name);
-        assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
-        assert_eq!(v["extra"]["index"]["kind"], "spill", "{v}");
+        let (dir, ran) = pause_job(lm(&budget), "lm_c6", 40, name);
+        assert_eq!(ran.checkpoint()["mode"], "spill", "{ran:?}");
+        assert_eq!(ran.index()["kind"], "spill", "{ran:?}");
         resume_lm(extra, &dir, mode);
     }
     // each run's spill directory goes when it ends
-    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
+    assert_eq!(listing(&cache.join("v1/spill")), [""; 0]);
 }
 
 #[test]
 fn a_full_table_whose_keys_went_into_the_hot_tier_checkpoints_and_resumes() {
-    let sp = fresh("auto-hot-spill-dir");
-    std::fs::create_dir_all(&sp).unwrap();
+    let spill = fresh("auto-hot-spill-dir");
     // the table fills with the budget free, so its keys go into memory and each save flushes
     // them into the saved runs
-    let flags = ["--compact", "16", "--spill", s(&sp), "--spill-ram", "1G"];
-    let (dir, v) = pause_under("lm_c6", Mode::Plain, &flags, 40, "auto-hot");
-    assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
+    let flags = ["--compact", "16", "--spill", path(&spill), "--spill-ram", "1073741824"];
+    let (dir, ran) = pause_job(lm(&flags), "lm_c6", 40, "auto-hot");
+    assert_eq!(ran.checkpoint()["mode"], "spill", "{ran:?}");
     resume_lm(&flags, &dir, "spill");
-    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
+    assert_eq!(listing(&spill), [""; 0]);
 }
 
 #[test]

@@ -666,7 +666,7 @@ fn rewrites() -> Module {
         ir::{ConstVal, Pass, Ty},
     };
     let (u32s, u64s) = (Ty::Int(Int::U32), Ty::Int(Int::U64));
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     m.add_const("K", u32s.clone(), ConstVal::Int(7)).unwrap();
     m.add_bool_const("ON", true).unwrap();
     m.add_const("MASK", u64s.clone(), ConstVal::Int(u64::MAX.into()))

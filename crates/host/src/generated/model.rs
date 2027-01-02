@@ -283,8 +283,8 @@ pub(crate) enum ActionKey {
 impl SpecMeta {
     /// The graph that answers the model's temporal PROPERTIES, if any does
     pub(crate) fn temporal_graph(&self) -> Result<warpspec_abi::check_order::TemporalGraph, warpspec_abi::check_order::MergedTwice> {
-        use warpspec_abi::check_order::{Reductions, TemporalGraph};
-        TemporalGraph::select(Reductions { view: self.view, permutes: self.symmetry })
+        use warpspec_abi::check_order::{CycleSearch, Reductions, TemporalGraph};
+        TemporalGraph::select(CycleSearch::Run, Reductions { view: self.view, permutes: self.symmetry })
     }
 
     pub(crate) fn action_key(&self, slot: u32) -> ActionKey {

@@ -586,7 +586,7 @@ fn cuda_and_msl_host_builds_agree() {
         // a probe leaves the checks on pruned states out, and searches alike in both languages
         let probe = |d| {
             let low = gpu_probe(name, d).unwrap_or_else(|e| panic!("{name} {d:?}: {e}"));
-            assert_eq!(low.meta().pruned, Pruned::Skipped, "{name}");
+            assert_eq!(low.capabilities().pruned, PrunedCoverage::Skipped, "{name}");
             let (tu, flags): (String, &[&str]) = match d {
                 Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
                 Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
