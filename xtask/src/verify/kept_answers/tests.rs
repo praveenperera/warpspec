@@ -919,6 +919,15 @@ fn a_walk_shows_what_the_alias_names() {
     assert_eq!(differs(&walked), []);
     assert_eq!(differs(&plain), [Aspect::Part(Part::Trace)]);
 
+    let deepened = |got: &serde_json::Value| {
+        let [known, got] = [&aliased, got].map(|one| parsed(one.clone()));
+        walks::beside_one(&known, &got, Search::Deepening, Mode::AutoDfid)
+    };
+    assert_eq!(deepened(&plain), []);
+    let mut at_once = plain.clone();
+    at_once["trace"] = serde_json::json!([{"y": "0"}]);
+    assert_eq!(deepened(&at_once), [Aspect::Part(Part::Trace)]);
+
     let walk = |got| {
         let mut record = record();
         let tlc = parsed_tlc(serde_json::json!({"walks": [{

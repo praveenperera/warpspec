@@ -210,7 +210,7 @@ pub(super) fn beside_one(known: &Answer, got: &Answer, search: Search, mode: Mod
         differs.push(Aspect::IllegalTrace);
     }
     if got.replay == Replay::Legal
-        && names_other_values(&known.trace, &got.trace)
+        && names_other_values(search, &known.trace, &got.trace)
         && !differs.contains(&Aspect::Part(Part::Trace))
     {
         differs.push(Aspect::Part(Part::Trace));
@@ -219,8 +219,18 @@ pub(super) fn beside_one(known: &Answer, got: &Answer, search: Search, mode: Mod
 }
 
 /// Whether the states of `got` have none of the names that those of `known` have, as where one shows
-/// the cfg's `ALIAS` and the other the variables. TLC replays variables, so it does not see that
-pub(super) fn names_other_values(known: &[State], got: &[State]) -> bool {
+/// the cfg's `ALIAS` and the other the variables. TLC replays variables, so it does not see that.
+/// A deepening search of TLC shows the `ALIAS` of an initial state only, so the names of a longer
+/// trace are no other search's
+pub(super) fn names_other_values(search: Search, known: &[State], got: &[State]) -> bool {
+    match search {
+        Search::Deepening if got.len() > 1 => return false,
+        Search::Breadth
+        | Search::Continue
+        | Search::Deepening
+        | Search::Simulate
+        | Search::Generate => {}
+    }
     let names = |states: &[State]| -> BTreeSet<Vec<String>> {
         (states.iter())
             .map(|state| state.keys().cloned().collect())

@@ -965,7 +965,7 @@ fn finding(row: &Row, mode: Mode, run: &Run, differences: &Differences) -> Findi
             };
             if let (Some(differs), Tlc::Answered(breadth)) = (&mut differs, &row.tlc.breadth)
                 && got.replay == Replay::Legal
-                && names_other_values(&breadth.trace, &got.trace)
+                && names_other_values(mode.search(), &breadth.trace, &got.trace)
                 && !differs.contains(&Aspect::Part(Part::Trace))
             {
                 differs.push(Aspect::Part(Part::Trace));

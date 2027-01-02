@@ -692,7 +692,7 @@ build that ends so is held to. `null` means that TLC's own runs differ there, so
 | Field | What is checked |
 |---|---|
 | `trace.only` | Eight runs or more showed this trace and no other, so the build must show it |
-| `trace: "replayed"` | TLC showed several traces, or ran too seldom to rule out another. TLC replays the build's: it must start in an initial state, take only steps of the model, stay within the constraints, and have the failure in its last state and in none before. A trace TLC refuses is `WRONG`, and one it could not replay is `BROKEN`. TLC replays the variables, so the names a state shows are compared with the breadth-first trace's, where an `ALIAS` changes them |
+| `trace: "replayed"` | TLC showed several traces, or ran too seldom to rule out another. TLC replays the build's: it must start in an initial state, take only steps of the model, stay within the constraints, and have the failure in its last state and in none before. A trace TLC refuses is `WRONG`, and one it could not replay is `BROKEN`. TLC replays the variables, so the names a state shows are compared with the breadth-first trace's, where an `ALIAS` changes them. Not for a `--dfid` trace of several states, where TLC shows the variables in spite of an `ALIAS`: one that shows the `ALIAS` is not noticed |
 | `trace.unjudged` | TLC cannot replay a trace of its own here, and this says why. The trace is not checked |
 | `states` | The trace's length, for `-dfid` only. With one worker TLC explores everything up to a level before it goes one deeper, so it finds the failure at the least depth that has one |
 | `prints`, `trace_prints`, `registers` | What each run printed and the values of its registers |
