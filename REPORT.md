@@ -33,15 +33,16 @@ with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a vari
 members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
 `pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
 
-Pushed: the retry, rows 11 to 13, the fix above. Committed and waiting for the last root suites: the fixed length (section 5,
-two commits) and `-maxSetSize` (section 6). Not committed: the fixed domains (section 4).
+Pushed up to `2b113a69`: the retry, rows 11 to 13, the fix above, the fixed length (section 5) and `-maxSetSize`
+(section 6). Committed here and in test: one length kept through an update, the bound of a part an update narrows, the
+conversion to a set that never has a member, large literals, functions over more than 64 keys, and constant domains.
 
 | Rows | State on forced `jit` |
 | --- | --- |
 | `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry, pushed |
 | 11, 12, 13 | TLC's counts, pushed |
-| 14, 15 | TLC's counts (82/25/9, 227/137/10), committed |
-| 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, not committed yet |
+| 14, 15 | TLC's counts (82/25/9, 227/137/10), pushed |
+| 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, committed, not pushed yet |
 | 1, 2, 16 | open, see `DESIGN.md` |
 
 Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
@@ -53,8 +54,14 @@ live at once. Storing each part as it is evaluated brings it to 2.1 s.
 **Losses against v0.4.0 that are open now**
 - A function over 4,160 keys (`<<0..64, 1..64>>`): "the contexts of a bound of 4160 is too large". v0.4.0 answers 43/38.
   4,096 keys answer. The compiler lists at most `MAX_UNROLL` members.
-- `((1..3) \ {id}) \cap @` in an update: "comparison of mixed value kinds depends on TLC's Java class order". TLC and v0.4.0
-  answer 55/27/5. Cause not known yet.
+- An intersection whose operand is a set read out of the state, such as `((1..3) \ {id}) \cap @` in an update or `x \cap S`
+  for a bound `x`: "comparison of mixed value kinds depends on TLC's Java class order". TLC and v0.4.0 answer (55/27/5 and
+  142/51/5 on the reduced specs). The stop is raised in `specialize/sets/members.rs` for a set whose lazy form the syntax
+  does not tell (`SetVal::Opaque`, reached by `combine_sets`, `narrow_receiver`, `filter_by_set_val`), and `7e32ce302`
+  stops the same way. `cloud/union-lazy-operands` is rewriting that code, so it is left to that branch.
+- A state of more than 512 words on `rustc`: v0.4.0's `rustc` answered one, `7e32ce302` and this branch refuse it. The
+  `Width` spec that showed this needs 33 words now and answers 3/3/3 on `jit` and `rustc`, where v0.4.0's `jit` refused it
+  at `--int-bits 32`. `PastWidth` (537 words) takes its place in the tests of the limit.
 - `tests/check.rs`, both already so at `7e32ce302` and not caused here: `a_model_value_key_on_an_initial_tuple_is_tlcs_error`
   (v0.4.0 exits 75, this branch stops) and `random_walks_check_several_temporal_properties` (the walks refuse it).
 
@@ -72,8 +79,15 @@ the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,00
 10,000 keys. It needs the sorted list of section 4.
 
 ## Expectations put back
-- `tests/check.rs`: `a_wide_frontier_spills_within_a_byte_budget` uses `WideFan` again in place of a generated spec, and
-  the test that expected `WideTrace` and `WideMax` to stop expects TLC's answers on `jit`, `rustc` and `interp`.
+- `tests/check.rs`: `a_wide_frontier_spills_within_a_byte_budget` runs `WideFan` on `jit` again, plain and spilled, beside the
+  generated spec that took its place. `WideFan` takes 256 words now (v0.4.0: 342), so the generated spec stays for the
+  3 KiB state the test is about.
+- The test that expected `WideTrace` and `WideMax` to stop expects TLC's answers on `jit`, `rustc`, `interp` and the default
+  check, `WideMax` also runs under `--compact` and `--compact --spill`, and `Width` answers on each backend.
+
+## Test fixtures changed
+- `Wide512` and `Wide70` in `tests/check.rs` were 511 and 69 words once a length that never varies took no room. They have a few
+  more entries so they still fill 512 and 70 words. The assertions are as they were.
 
 ## Decisions so far
 - The retry has one owner, `src/dispatch/widen.rs`. A compiled search is denied every effect, so a discarded search
@@ -90,6 +104,9 @@ the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,00
   the layout was inferred, because only the argument's own text was searched for primes and not the definitions it
   calls. Ten small specs (`tests/specs/inferred/Act*`) cover calls, `LET`, `LAMBDA`, `IF`, `Init` and `SYMMETRY`. All ten
   stop on forced `jit` without the fix and give TLC's counts with it.
+- A set that never has a member has no form for one, so converting a set of tuples to it declined the model
+  (`tests/specs/SparseTupleTransientUnion.tla`, 2/1/1 in TLC and v0.4.0, a stop at `7e32ce302`). Only an empty set converts
+  now and any other is a checked stop.
 - Rows 11 and 13: see section 2 of the design. Eleven small specs (`PickSubset*`, `New*`). Ten stop without the fix;
   `PickSubsetView` was answered before too and is kept as a neighbour.
 
@@ -117,10 +134,14 @@ On the first commit, built alone in its own worktree unless marked:
 | `tests/compiled_stop.rs` | 1 passed |
 | `tests/dispatch_soundness.rs`, `tests/dfid.rs`, `tests/cold_selection.rs` | 11, 41 and 5 passed, before the last edits to other test files |
 | `tests/tier0.rs` | 42 passed |
-| `tests/check.rs` | 152 passed, 2 failed (both fail the same way at `7e32ce302`, see the losses); the run was still going |
+| `tests/check.rs` | every test run: 225 passed, 2 failed (both fail the same way at `7e32ce302`, see the losses). Later commits reran only the tests they touch |
 | `warpspec-gen`, 21 suites, on the `-maxSetSize` commit | passed, `pipeline_parity` among them; `io_replay` and `pipeline_init` need a run outside the worktree |
 | `tests/set_room.rs`, `tests/inferred_layouts.rs` on that commit | passed |
 | `warpspec-cranelift` `compile_fail` | 1 failed: this machine's `rustc` words one diagnostic differently from the stored text; the changed file is not involved |
+
+| `2b113a69` (its tree before a change of one fixture) | `schema`, `bag_bounds_parity`, `v050_boundary_parity`, `trap_reasons` passed |
+| State sizes, 937 corpus and regression models, `gen` before and after functions over 64 keys | 1,649 words to 1,642 in all, none wider, two more models compile |
+| A checkpoint saved by a `7e32ce302` build | refused by the new build ("of a different model"); one saved by the new build resumes |
 
 ## Not run
 xtask clippy, `check-arch`, `check-internal-ids`, `soundness_audit` modules, the corpus comparison of compile time and
