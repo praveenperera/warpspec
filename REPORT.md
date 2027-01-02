@@ -1,19 +1,73 @@
 READY: e6b703844677cf2bb57e48227daf5ae5f51bab35
 Mode: 1 "permissionMode":"auto"
 
-# Status now (2027-01-02, continued by a new session)
+# Status (2027-01-02, 16:55Z). Stopped on request, to save usage
 
-**What it closes:** everything given to this branch: outputs never overwrite inputs, `doctor`, `cache status`, cache ownership, the restored v0.4.0 tests, `--gpu-report` for specs with no behavior, `stats.seconds` as the search alone, and the warning for a cache that cannot be used. No product code is in progress. The branch can be merged at this commit.
+Every change the brief and the later messages ask for is committed and pushed. Nothing is half done, and no failure or wrong answer of this branch's own commits is known. The first line is READY and not DONE because two lost answers and the checks under "Left open" remain. I have not merged the base or any other branch.
 
-**New since `a3636831`:** `a25a8d3d` fixes a fault in the run times that a fresh review of the diff found. On a warm run, workers that waited for one compile, and a compile that waited for another, each added the same time. So `build_s` came out too large and `seconds` too small. The time now counts once. The new unit test `compile_time_counts_once_for_workers_that_wait_or_nest` fails on the old code (451 ms counted in 51 ms). `e6b70384` moves one comment.
+**What it closes:** outputs never overwrite inputs, `doctor`, `cache status`, cache ownership, the restored v0.4.0 tests, `--gpu-report` for specs with no behavior, `stats.seconds` as the search alone, and the warning for a cache that cannot be used.
 
-**Checks at `e6b70384` so far, all pass:** `warpspec` unit tests 206, `search_time` 7, `warm_traced_cache` 7, `code_cache` 18, `cold_selection` 5, `cache_warning` 7. Everything else below ran at the commits named there.
+**New since `a3636831`:**
 
-**Running at `e6b70384`, results follow here:** all of `tests/check.rs`, 60 filtered `soundness_audit` tests, `compiled_admission`, `dispatch_soundness`, `dispatch_faults`, `tlc_ints`, the other suites this change reaches, fmt, clippy, `check-arch`, `check-internal-ids` and the `crates/host` tests.
+- `a25a8d3d` fixes a fault in the run times that a fresh review of the diff found. On a warm run, a compile that waited for another compile added the same time again, so `build_s` could come out too large and `seconds` too small. The time now counts once. The new unit test `compile_time_counts_once_for_workers_that_wait_or_nest` fails on the old code (451 ms counted in 51 ms).
+- `e6b70384` only moves a comment back to the function it describes.
 
-**Not a loss of this branch, but open:** `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` (`tests/check.rs`) fail here and on the base commit, and v0.4.0 answered both.
+**For the merge:** `cloud/cranelift-only` will conflict in `src/cache/**`, `src/cache.rs`, `src/dispatch.rs`, `doctor` and their tests.
 
-**For the merge:** `cloud/cranelift-only` will conflict in `src/cache/**`, `src/cache.rs`, `src/dispatch.rs`, `doctor` and their tests. I have not merged the base or any other branch.
+## Left open
+
+### Lost answers
+
+Run again today with TLC `faafd175`, the v0.4.0 release binary and this branch. The base commit stops in the same way, so this branch did not cause them. They are losses, nobody has accepted them, and their tests in `tests/check.rs` stay red.
+
+| Case | TLC | v0.4.0 | This branch | Test |
+|---|---|---|---|---|
+| `specs/regress/RuntimeTupleModelKey` | Exit 75, "Attempted to access tuple at a non integral index: A" on the initial state `k = A, s = <<0>>`; 2 generated, 1 distinct, 1 on queue, depth 1 | Exit 75, `error`, automatic and JIT | Exit 1, `stopped`. Automatic: an error checking an initial state on a value whose source the interpreter does not track. JIT: "an EXCEPT whose key's kind depends on the function's form" | `a_model_value_key_on_an_initial_tuple_is_tlcs_error` |
+| `LiveCounter`, `Fair`, four temporal properties, 200 walks of depth 40, seed 1 | Exit 0, 8001 states, 200 traces | Exit 0, `ok`, with `--simulate` and `--generate`, automatic and JIT | Exit 1, `stopped`: "simulation with multiple temporal properties needs TLC's joint violation report" | `random_walks_check_several_temporal_properties` |
+| the same, `Unfair` | Exit 13, a counterexample, 41 states, 1 trace (`-simulate`) | Exit 13, `violation`, with `--simulate` and `--generate`, automatic and JIT | Exit 1, `stopped`, the same reason | the same |
+
+TLC was run with `-simulate` only, not with `-generate`.
+
+### Other open points
+
+- `symlinked_release_in_stamped_target_dir_is_refused_before_cargo` of v0.4.0 has no replacement. It guards the rustc backend's build directory, and matters only if that backend stays.
+- `a_clean_that_found_no_layout_never_deletes_one_made_after`: the race itself has no test. The table at the end says what protects the behavior.
+- The size limit never counts NVRTC, and counts cargo build directories only under a limit the user sets, as documented. So these can grow without a limit.
+
+### Checks that did not run, or did not finish
+
+- **`tests/check.rs`**, at `e6b70384`: 45 of 227 pass, 1 fails (the first row above), 181 were not run. Earlier, at `a3636831`, 96 passed before a stop. The last whole run was at `4f22e5a1`: 225 pass, and only the two tests above fail. Run it whole.
+- **`soundness_audit`**: 52 of the 60 tests that were left still have to run. The list is below.
+- **Root suites** never run on this branch's second round: `compiled_admission`, `dispatch_soundness`, `dispatch_faults`, `tlc_ints`. At `e6b70384` these were not repeated, but passed at `e845bfc3` or `a3636831`: `runner_wire`, `rustc_package`, `cache_eviction`, `progress`, `tier0` and the others in "Checks of the second round".
+- **`crates/host`**, at `e6b70384`: `forced_spills_keep_tlc_counts` did not finish. Its process was killed by a signal in the second in which I stopped the runs, so its "FAILED" says nothing. It passed at `03ded9ea`, and only a comment in that crate changed since. The test files that come after `spill` did not run either.
+- A release build, to compare run times with v0.4.0 directly.
+- Anything on macOS, Windows, Metal or an NVIDIA GPU, and the release-only checks (`cross_product`, the completion panel, the unfiltered audit).
+
+`soundness_audit` tests still to run, with `cargo test --locked -p warpspec --test soundness_audit -- --exact MODULE::TEST ...`:
+
+- `stop_counts` (8): `a_stopped_search_reports_tlcs_totals_at_the_failure`, `an_init_stop_with_no_state_kept_reports_tlcs_totals`, `an_ordered_search_reports_tlcs_totals_at_the_failure`, `expansion_atom_error_preserves_init_progress_counts`, `repeated_action_preserves_stop_queue_and_depth_in_json_and_tlc_tool`, `safety_stop_selects_tlcs_first_failure_and_counts_in_all_storage_modes`, `tlc_closes_a_stopped_search_with_its_totals_at_the_failure`, `worker_counts_measure_shared_batches_not_requested_threads`
+- `stop_totals` (5): `a_later_invariant_tlc_meets_first_stops_the_run_before_dumps_or_postconditions`, `a_plain_search_stops_with_tlc_s_totals_and_trace`, `a_register_writer_s_stop_is_placed`, `placing_the_stop_again_repeats_no_print`, `plain_bfs_action_property_stops_report_tlc_totals`
+- `tier0_race` (3): `either_side_of_the_race_gives_tlcs_counts`, `tier0_answers_the_race_when_the_generator_refuses_the_spec`, `tier0_reports_a_print_from_the_race_once`
+- `tlcget_keys` (4): `a_key_that_prints_is_evaluated_once`, `an_invalid_key_fails_a_postcondition`, `an_invalid_key_raises_tlcs_error_at_every_site`, `tlcget_config_nonexistent_field_and_postcondition_tlcset`
+- `tlcget_modes` (2): `tlcget_counters_in_assume_match_tlc_under_dfid_and_simulate`, `tlcget_stats_initial_counts_duplicate_init_emissions`
+- `tool_answers` (29): `a_function_on_a_named_set_reports_its_body`, `a_replacement_that_writes_a_file_writes_twice`, `an_error_on_an_initial_state_counts_by_what_raised_it`, `dfid_passes_over_init_twice`, `except_keys_of_another_kind::a_function_on_an_interval`, `except_keys_of_another_kind::a_record`, `except_keys_of_another_kind::a_tuple`, `except_outside_the_domain_changes_nothing`, `infinite_sets::a_function_set`, `infinite_sets::a_listed_set_and_nat`, `infinite_sets::a_member_of_a_set_of_them`, `infinite_sets::a_powerset_and_nat`, `infinite_sets::a_record_and_nat`, `infinite_sets::nat_and_an_interval`, `properties_that_are_no_boolean::a_conjunct`, `properties_that_are_no_boolean::a_conjunct_naming_one`, `properties_that_are_no_boolean::a_definition`, `properties_that_are_no_boolean::a_let`, `properties_that_are_no_boolean::a_sum`, `properties_that_are_no_boolean::an_application`, `properties_that_are_no_boolean::an_if`, `properties_that_are_no_boolean::beside_a_temporal_one`, `sets_of_sequences_compare_by_their_elements`, `simulated_postconditions::a_step_that_fails`, `simulated_postconditions::a_violated_initial_state`, `simulated_postconditions::a_violated_invariant`, `simulated_postconditions::an_alias_leaves_its_states`, `simulated_postconditions::an_initial_state_that_fails`, `simulated_postconditions::an_invariant_that_fails`
+- `warm_cache` (1): `only_the_cached_image_proves_a_warm_check`
+
+## Checks at `e6b70384`
+
+| Check | Result |
+|---|---|
+| `cargo fmt --check` (workspace, `xtask`, `crates/host`) | pass |
+| clippy `-D warnings` (workspace, `xtask`, `crates/host` with `lean` and with `dynamic,lean`) | pass |
+| `check-arch`, `check-internal-ids` | pass |
+| `warpspec` unit tests | 206 pass |
+| `search_time` 7, `warm_traced_cache` 7, `code_cache` 18, `cold_selection` 5, `cache_warning` 7, `schema` 28, `output_safety` 10, `cache_doctor` 16, `gpu_report` 15, `cli_surface` 44 | pass |
+| `crates/host`, `--features dynamic,lean` | every test up to `spill` passes, then see above |
+| `soundness_audit`: `liveness_after_stop` 1, `stop_cause` 6, `stop_counts` 1 | pass |
+
+By hand, with both binaries: 12 `check` runs whose output names the spec, the cfg or a module, directly or through a link. v0.4.0 replaced an input in 6 of them, this branch refuses all 12 and names the option and the file. `gen` with `--manifest` or `OUT` on the spec is refused, a new `Naturals.tla` is refused, and writing an old output again works.
+
+Everything below was written for `a3636831` and earlier.
 
 # State of `cloud/cli-reports` at `a3636831`
 
