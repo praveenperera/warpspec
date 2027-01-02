@@ -15,7 +15,6 @@ use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::value::{Budget, Dom, Items, Value};
 use warpspec_tlc_value::order;
 
-use crate::check::judge::Checks;
 use crate::check::limits::{Room, Slots};
 use crate::check::liveness_step::Unrecorded;
 use crate::check::search::Search;
