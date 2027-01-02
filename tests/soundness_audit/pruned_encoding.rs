@@ -344,7 +344,7 @@ fn an_effect_reads_no_value_past_its_encoding() {
         &body,
         "INVARIANT TypeOK",
         Answer::passed((1, 1, 1)).printing(&["2"]),
-        Some(Decline::Effects),
+        None,
     );
 }
 
@@ -367,7 +367,7 @@ fn an_effects_condition_reads_no_value_past_its_encoding() {
         &set,
         "INVARIANT TypeOK\nINVARIANT Inv",
         Answer::violated("Inv", (2, 2, 2), &trace),
-        Some(Decline::Effects),
+        None,
     );
     let div = format!(
         "VARIABLE s, z, b\n{SEQ_TYPE} /\\ z \\in 0..3\nInit == s = <<0>> /\\ z = 0 /\\ b = TRUE\n\

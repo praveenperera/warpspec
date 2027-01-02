@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use env::Env;
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
-use warpspec_value::canon::Node;
 
 use super::super::analysis;
 use super::super::analysis::{Scoped, SearchPlan};
@@ -17,7 +16,7 @@ use super::super::core_ir::{
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
 use super::sites::Raising;
-use super::{Mode, R, Spec, St, env, static_bool};
+use super::{LeftByInit, Mode, R, Spec, St, env, static_bool};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
 /// different subsets of the slots. Index each result by exactly the inputs
@@ -85,10 +84,9 @@ impl<'a> Spec<'a> {
         };
         let r = self.action_root(init, &None, st).map_err(refused);
         let left = self.regs.take().unwrap_or_default();
-        self.int_registers = left
+        self.init_left = left
             .into_iter()
-            .filter(|(_, v)| matches!(v, Ok(c) if matches!(c.node(), Node::Int(_))))
-            .map(|(k, _)| k)
+            .map(|(key, v)| (key, LeftByInit::of(&v)))
             .collect();
         r
     }

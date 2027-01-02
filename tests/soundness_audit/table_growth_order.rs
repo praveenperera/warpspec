@@ -190,12 +190,9 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             }
             let out = run(&args);
             let v = json(&out);
-            if forced(backend) {
-                let why = if cont {
-                    Decline::Generation("continued checks with properties or runtime effects")
-                } else {
-                    Decline::Effects
-                };
+            if forced(backend) && cont {
+                let why =
+                    Decline::Generation("continued checks with properties or runtime effects");
                 assert_declined(backend, out.status.code(), &v, why);
                 continue;
             }
@@ -229,6 +226,12 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             "--json",
         ]);
         let v = json(&out);
-        assert_declined(backend, out.status.code(), &v, Decline::Effects);
+        assert_eq!(out.status.code(), Some(0), "{backend} compact: {v}");
+        assert_eq!(counts(&v), (5, 5, 3), "{backend} compact: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(tlc_prints),
+            "{backend} compact: {v}"
+        );
     }
 }

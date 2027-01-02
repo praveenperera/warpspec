@@ -76,7 +76,7 @@ impl Sweep<'_> {
                 }
                 Stmt::Fold { body, .. } => self.block(body),
                 Stmt::Let {
-                    def: Def::ReadRegister { .. },
+                    def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
                     ..
                 }
                 | Stmt::Check { .. }

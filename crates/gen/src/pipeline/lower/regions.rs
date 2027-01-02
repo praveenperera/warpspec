@@ -644,7 +644,7 @@ impl Size<'_> {
                 ..
             } => self.expr(e, sort)?,
             Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
                 ..
             }
             | Stmt::Effect { .. } => return None,

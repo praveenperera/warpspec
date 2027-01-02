@@ -5108,7 +5108,7 @@ fn dfid_starts_each_level_before_its_prints() {
     ] {
         for form in [&[][..], &["-tool"]] {
             let args = [&["-config", cfg, "-dfid", depth], form, &["Levels"]].concat();
-            for backend in ["interp", "auto"] {
+            for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
                 let out = tlc_on(backend, work.path(), &args);
                 let text = stdout(&out);
                 assert_eq!(
@@ -5117,16 +5117,6 @@ fn dfid_starts_each_level_before_its_prints() {
                     "{args:?} on {backend}: {text}"
                 );
                 assert_eq!(shown(&text), want, "{args:?} on {backend}: {text}");
-            }
-            for backend in BACKENDS {
-                let out = tlc_on(backend, work.path(), &args);
-                let text = stdout(&out);
-                assert_eq!(out.status.code(), Some(1), "{args:?} on {backend}: {text}");
-                assert!(
-                    text.contains("unsupported effect: the compilation is granted no effects"),
-                    "{args:?} on {backend}: {text}"
-                );
-                assert!(shown(&text).is_empty(), "{args:?} on {backend}: {text}");
             }
         }
     }

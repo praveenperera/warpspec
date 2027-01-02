@@ -1831,18 +1831,7 @@ fn a_key_and_a_body_run_their_effects_once() {
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, next, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, next, defs, b);
-            if forces_compiled(b) {
-                let why = if name == "KeyOnce" {
-                    Decline::Effects
-                } else {
-                    Decline::Generation(
-                        "unsupported feature: TLCSet in an invariant, a PROPERTY or the VIEW",
-                    )
-                };
-                assert_declined(name, code, &v, why);
-            } else {
-                assert_answer(name, code, &v, &Answer::passed(want));
-            }
+            assert_answer(&format!("{name} {b}"), code, &v, &Answer::passed(want));
         }
     }
 }
@@ -2110,16 +2099,12 @@ Inv == v \in {0, 1}",
             ]);
             let v = crate::harness::json(&out);
             let at = format!("{} {backend}", case.name);
-            if forces_compiled(backend) {
-                assert_declined(&at, out.status.code(), &v, Decline::Effects);
-            } else {
-                assert_answer(
-                    &at,
-                    out.status.code(),
-                    &v,
-                    &Answer::passed(case.want).printing(case.prints.unwrap_or_default()),
-                );
-            }
+            assert_answer(
+                &at,
+                out.status.code(),
+                &v,
+                &Answer::passed(case.want).printing(case.prints.unwrap_or_default()),
+            );
         }
     }
 }
@@ -2852,10 +2837,6 @@ Inv == {inv}
             ]);
             let v = json(&out);
             let at = format!("{name} {backend}");
-            if forces_compiled(backend) {
-                assert_declined(&at, out.status.code(), &v, Decline::Effects);
-                continue;
-            }
             match want {
                 Want::Violates(trace) => {
                     assert_eq!(out.status.code(), Some(12), "{at}: {v}");
@@ -3261,10 +3242,6 @@ Inv ==
         for (at, (code, v)) in
             crate::support::check_modes(tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
         {
-            if forces_compiled(b) {
-                assert_declined(&at, code, &v, Decline::Effects);
-                continue;
-            }
             let want = Answer::passed((1, 2, 1)).printing(&["3  3"]);
             assert_answer(&at, code, &v, &want);
         }

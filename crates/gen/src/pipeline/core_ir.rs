@@ -80,8 +80,9 @@ pub enum EffectPhase {
     State,
 }
 
-/// An effect's phase and, for a [`EffectPhase::Successor`] effect outside a run-time loop,
-/// its number: effects are numbered from 1 in walk order across Next's slots
+/// An effect's phase and, for a [`EffectPhase::Successor`] effect, its number: effects are
+/// numbered from 1 in walk order across Next's slots. One inside a run-time loop has one number
+/// for every iteration, which lowering tells apart by their place in the loop
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EffectSite {
     pub phase: EffectPhase,
@@ -105,11 +106,28 @@ pub enum Def {
     /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
     /// `Head`, `Tail`) follows the check that guards it or is total on its operands
     Expr(CoreExpr),
-    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other
+    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other. It
+    /// follows a check of [`Def::RegisterSet`] unless every run sets the register before it
     ReadRegister {
         key: StartupRegister,
         site: EffectSite,
     },
+    /// Whether register `key` is set, read where the walk stands
+    RegisterSet {
+        key: StartupRegister,
+        site: EffectSite,
+    },
+    /// `TLCGet("level")`, which no effect changes during one expansion
+    ReadLevel(LevelOf),
+}
+
+/// The state whose level an expression reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LevelOf {
+    /// The state Next expands
+    Expanded,
+    /// A successor of that state, or an initial state where the search expands none
+    Checked,
 }
 
 /// One ordered statement of a region
@@ -421,7 +439,8 @@ fn init_stmts(
                 p.insert(*dst, value(p, v)?);
             }
             Stmt::Let {
-                def: Def::Expr(_), ..
+                def: Def::Expr(_) | Def::ReadLevel(_),
+                ..
             }
             | Stmt::If { .. }
             | Stmt::Fold { .. }
@@ -429,7 +448,7 @@ fn init_stmts(
                 return Err(dynamic_init());
             }
             Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { .. } | Def::RegisterSet { .. },
                 ..
             } => {
                 return Err(DeclineReason::UnsupportedEffect {
@@ -1124,10 +1143,9 @@ impl CoreBuilder {
         self.lift = mark.lift;
     }
 
-    /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
-    /// effect outside a run-time loop (`looped` false)
-    pub fn effect_site(&mut self, phase: EffectPhase, looped: bool) -> EffectSite {
-        let number = (phase == EffectPhase::Successor && !looped).then(|| {
+    /// The site of an effect of `phase`, numbered when the runtime counts it: a successor effect
+    pub fn effect_site(&mut self, phase: EffectPhase) -> EffectSite {
+        let number = (phase == EffectPhase::Successor).then(|| {
             self.effects += 1;
             self.effects
         });
@@ -1232,6 +1250,28 @@ impl CoreBuilder {
             dst,
             sort: Sort::Int,
             def: Def::ReadRegister { key, site },
+        });
+        CoreVal::Dynamic(dst, Sort::Int)
+    }
+
+    /// Binds whether register `key` is set, never shared with another read
+    pub fn register_set(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+        let dst = self.fresh_temp(Sort::Bool);
+        self.push(Stmt::Let {
+            dst,
+            sort: Sort::Bool,
+            def: Def::RegisterSet { key, site },
+        });
+        CoreVal::Dynamic(dst, Sort::Bool)
+    }
+
+    /// Binds the level of `of`
+    pub fn read_level(&mut self, of: LevelOf) -> CoreVal {
+        let dst = self.fresh_temp(Sort::Int);
+        self.push(Stmt::Let {
+            dst,
+            sort: Sort::Int,
+            def: Def::ReadLevel(of),
         });
         CoreVal::Dynamic(dst, Sort::Int)
     }
@@ -1406,7 +1446,7 @@ fn calls_runtime(stmt: &Stmt) -> bool {
         stmt,
         Stmt::Effect { .. }
             | Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
                 ..
             }
     )
@@ -1630,17 +1670,16 @@ mod tests {
         assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
     }
 
-    /// Successor effects outside loops are numbered from 1 in the order they are written
+    /// Successor effects are numbered from 1 in the order they are written
     #[test]
     fn successor_effects_number_in_walk_order() {
         let mut b = CoreBuilder::new();
-        let first = b.effect_site(EffectPhase::Successor, false);
-        let looped = b.effect_site(EffectPhase::Successor, true);
-        let init = b.effect_site(EffectPhase::Init, false);
-        let second = b.effect_site(EffectPhase::Successor, false);
+        let first = b.effect_site(EffectPhase::Successor);
+        let init = b.effect_site(EffectPhase::Init);
+        let second = b.effect_site(EffectPhase::Successor);
         assert_eq!(
-            (first.number, looped.number, init.number, second.number),
-            (Some(1), None, None, Some(2))
+            (first.number, init.number, second.number),
+            (Some(1), None, Some(2))
         );
     }
 }

@@ -7,8 +7,8 @@
 //! step reads the successor through a primed read; an ENABLED's search ends in witnesses alone
 //! and a successor's walk in none; every fault site exists and belongs to the stage of the
 //! region that raises it; every effect carries the phase of its region, and the successor
-//! effects are numbered 1, 2, ... in walk order with none inside a run-time loop; every
-//! candidate has one value per variable; and every code the ABI packs fits its field
+//! effects are numbered 1, 2, ... in walk order; every candidate has one value per variable;
+//! and every code the ABI packs fits its field
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -27,7 +27,7 @@ use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 use super::{
     Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
     Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
-    Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
+    Judge, LevelOf, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
@@ -93,9 +93,11 @@ pub enum CoreVerifyError {
         expected: EffectPhase,
         found: EffectPhase,
     },
-    /// A print or register write in an invariant or the VIEW, which TLC does on every check of
-    /// a state: neither the runtime's numbered effects nor a trace's recovery replays it
+    /// A call of the checker's runtime in the VIEW, a liveness atom or an ENABLED, which the
+    /// search evaluates as often as it likes
     StateEffect,
+    /// A read of the expanded state's level where the search expands none
+    NoExpandedState,
     /// A successor effect whose number is not the next in walk order, or a number where the
     /// runtime counts none
     EffectNumber {
@@ -231,8 +233,6 @@ struct Verifier<'p> {
     scopes: Vec<HashSet<TempId>>,
     /// The number of the last successor effect met in walk order
     effects: u64,
-    /// How many run-time loops enclose the point
-    loops: u32,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -254,7 +254,6 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
         effects: 0,
-        loops: 0,
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -639,6 +638,18 @@ impl Verifier<'_> {
         Ok(())
     }
 
+    /// Whether a statement of `r` may call the checker's runtime
+    fn calls_runtime(&self, r: Region) -> V {
+        match r {
+            Region::InitBody
+            | Region::InitJudge(_)
+            | Region::NextBody
+            | Region::NextJudge
+            | Region::Invariant => Ok(()),
+            Region::State | Region::Edge | Region::Witness => Err(CoreVerifyError::StateEffect),
+        }
+    }
+
     fn effect_site(&mut self, site: EffectSite, r: Region) -> V {
         if site.phase != r.phase() {
             return Err(CoreVerifyError::WrongPhase {
@@ -646,8 +657,7 @@ impl Verifier<'_> {
                 found: site.phase,
             });
         }
-        let expected =
-            (site.phase == EffectPhase::Successor && self.loops == 0).then_some(self.effects + 1);
+        let expected = (site.phase == EffectPhase::Successor).then_some(self.effects + 1);
         if site.number != expected {
             return Err(CoreVerifyError::EffectNumber {
                 expected,
@@ -691,14 +701,21 @@ impl Verifier<'_> {
                             self.defs.insert(*dst, e.clone());
                         }
                         Def::ReadRegister { site, .. } => {
+                            self.calls_runtime(r)?;
                             self.effect_site(*site, r)?;
-                            if *sort != Sort::Int {
-                                return Err(CoreVerifyError::SortMismatch {
-                                    temp: *dst,
-                                    declared: sort.clone(),
-                                    used: Sort::Int,
-                                });
+                            runtime_sort(*dst, sort, Sort::Int)?;
+                        }
+                        Def::RegisterSet { site, .. } => {
+                            self.calls_runtime(r)?;
+                            self.effect_site(*site, r)?;
+                            runtime_sort(*dst, sort, Sort::Bool)?;
+                        }
+                        Def::ReadLevel(of) => {
+                            self.calls_runtime(r)?;
+                            if *of == LevelOf::Expanded && r.phase() != EffectPhase::Successor {
+                                return Err(CoreVerifyError::NoExpandedState);
                             }
+                            runtime_sort(*dst, sort, Sort::Int)?;
                         }
                     }
                     self.define(*dst, sort)?;
@@ -711,9 +728,7 @@ impl Verifier<'_> {
                     }
                 }
                 Stmt::Effect { effect, site } => {
-                    if matches!(r, Region::State | Region::Edge | Region::Witness) {
-                        return Err(CoreVerifyError::StateEffect);
-                    }
+                    self.calls_runtime(r)?;
                     match effect {
                         super::Effect::Print { label, value } => {
                             self.operand(label)?;
@@ -770,10 +785,8 @@ impl Verifier<'_> {
                                 sort
                             }
                         };
-                        v.loops += 1;
-                        let res = v.block(body, sort, r);
-                        v.loops -= 1;
-                        res.map(|()| sort)
+                        v.block(body, sort, r)?;
+                        Ok(sort)
                     })?;
                     self.define(*acc, sort)?;
                 }
@@ -987,10 +1000,7 @@ impl Verifier<'_> {
                         };
                         self.scoped(|v| {
                             v.plan(plan)?;
-                            v.loops += 1;
-                            let result = v.block(body, want, r);
-                            v.loops -= 1;
-                            result
+                            v.block(body, want, r)
                         })?;
                         true
                     }
@@ -1177,10 +1187,7 @@ impl Verifier<'_> {
                     return Err(CoreVerifyError::FactoredGuard);
                 }
                 v.plan(plan)?;
-                v.loops += 1;
-                let res = v.action(body, r);
-                v.loops -= 1;
-                res
+                v.action(body, r)
             }),
             Action::Generate(Generated::Intermediate) if r == Region::NextBody => Ok(()),
             Action::Generate(Generated::Intermediate) => Err(CoreVerifyError::Candidate(
@@ -1451,4 +1458,15 @@ mod tests {
             Some(CoreVerifyError::FactoredGuard)
         );
     }
+}
+
+fn runtime_sort(temp: TempId, declared: &Sort, used: Sort) -> Result<(), CoreVerifyError> {
+    if *declared == used {
+        return Ok(());
+    }
+    Err(CoreVerifyError::SortMismatch {
+        temp,
+        declared: declared.clone(),
+        used,
+    })
 }

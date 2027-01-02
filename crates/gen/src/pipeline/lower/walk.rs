@@ -144,6 +144,16 @@ enum Walked {
     Interval { lo: StagedLocal, hi: StagedLocal },
 }
 
+/// The iteration a walk is on in one run-time loop
+#[derive(Clone)]
+struct Turn {
+    at: StagedVal,
+    /// The place of the loop's last iteration
+    last: StagedVal,
+    /// What `last` never passes
+    most: u64,
+}
+
 /// The accumulator of a quantifier and the value that lets its loops go on
 #[derive(Clone, Copy)]
 struct Undecided<'a> {
@@ -261,6 +271,8 @@ pub struct Ctx<'m> {
     generated: bool,
     /// What the innermost region of witnesses being walked has found
     found: Option<Witnesses>,
+    /// Where the walk is in each run-time loop around it, the outermost first
+    turns: Vec<Turn>,
     pub(super) temps: HashMap<TempId, Held>,
     /// The function or sequence each unlisted domain is of, which its membership tests read
     /// instead of a list of its keys
@@ -299,6 +311,7 @@ impl<'m> Ctx<'m> {
             states,
             generated: false,
             found: None,
+            turns: Vec::new(),
             temps: HashMap::new(),
             domains: HashMap::new(),
             listed: HashMap::new(),
@@ -406,7 +419,10 @@ impl<'m> Ctx<'m> {
                     self.selected_read(b, f, k, &rep, Some(col))?
                 }
                 Def::Expr(CoreExpr::Except { value, .. }) => self.operand_in(b, value, &rep)?,
-                Def::Expr(_) | Def::ReadRegister { .. } => {
+                Def::Expr(_)
+                | Def::ReadRegister { .. }
+                | Def::RegisterSet { .. }
+                | Def::ReadLevel(_) => {
                     return bug("an unknown projected row");
                 }
             };
@@ -422,7 +438,10 @@ impl<'m> Ctx<'m> {
         let member = match def {
             Def::Expr(CoreExpr::Val(v)) => self.member_of(v),
             Def::Expr(CoreExpr::First(set)) => self.first(b, set)?,
-            Def::Expr(_) | Def::ReadRegister { .. } => None,
+            Def::Expr(_)
+            | Def::ReadRegister { .. }
+            | Def::RegisterSet { .. }
+            | Def::ReadLevel(_) => None,
         };
         if self.l.parts.stays_packed(dst) {
             return Ok(());
@@ -433,7 +452,9 @@ impl<'m> Ctx<'m> {
         let rep = Rep::of(sort, self.u())?;
         let v = match def {
             Def::Expr(e) => self.expr(b, dst, e, &rep)?,
-            Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
+            Def::ReadRegister { key, site } => self.read_register(b, key, site)?,
+            Def::RegisterSet { key, site } => self.register_set(b, key, site)?,
+            Def::ReadLevel(of) => self.read_level(*of)?,
         };
         let local = b.let_val(&format!("v{}", dst.0), v)?;
         if let Def::Expr(CoreExpr::Set(set)) = def
@@ -550,8 +571,15 @@ impl<'m> Ctx<'m> {
                     let n = self.int(count)?;
                     self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
                     carry(|k| {
-                        b.for_range_val("copy", u64v(0), n.cast(Int::U64)?, |b, _| {
-                            k.hold(self.fold_step(b, body, &local, &rep))
+                        let n = n.cast(Int::U64)?;
+                        b.for_range_val("copy", u64v(0), n.clone(), |b, at| {
+                            let mut cx = self.clone();
+                            cx.turns.push(Turn {
+                                at,
+                                last: n.wrapping_sub(u64v(1))?,
+                                most: u64::MAX,
+                            });
+                            k.hold(cx.fold_step(b, body, &local, &rep))
                         })
                     })
                 }

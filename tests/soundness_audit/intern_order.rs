@@ -1024,14 +1024,9 @@ fn a_replaced_definition_computes_its_replacement_at_each_use() {
         let tla = format!("---- MODULE {name} ----\n{head}{f}\n{prints_of}{rest}====\n");
         let cfg = format!("CONSTANT F <- G\nINIT Init\nNEXT Next\n{cfg}CHECK_DEADLOCK FALSE\n");
         check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
-            if !forced_run(at) {
-                Answer::new(0, (distinct, generated, 1))
-                    .prints(printed)
-                    .assert(at, code, v);
-            } else {
-                // startup prints as it computes the definitions, before the search is compiled
-                Decline::Effects.assert_after(at, code, v, &["\"G\"", "\"H\""]);
-            }
+            Answer::new(0, (distinct, generated, 1))
+                .prints(printed)
+                .assert(at, code, v);
         });
     }
 }

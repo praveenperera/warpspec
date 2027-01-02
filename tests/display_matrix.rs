@@ -85,7 +85,6 @@ enum Decline {
     SetOrder,
     ToString,
     PrintSet,
-    Effects,
 }
 
 fn stopped(out: &Output, backend: &str, why: Decline) {
@@ -103,12 +102,7 @@ fn stopped(out: &Output, backend: &str, why: Decline) {
         Decline::PrintSet => (
             "generation",
             "unsupported",
-            "a print of a value holding a set, which TLC prints in its Java form",
-        ),
-        Decline::Effects => (
-            "generation",
-            "unsupported",
-            "the compilation is granted no effects",
+            "a print of a set that TLC may hold, and print, as an interval",
         ),
     };
     let v = harness::json(out);
@@ -438,12 +432,15 @@ fn interval_and_enumeration_matrix() {
                 );
                 for (i, backend) in BACKENDS.into_iter().enumerate() {
                     let out = check(dir, backend, &["--json"]);
-                    if effects && matches!(backend, "jit" | "rustc") {
-                        let why = match step {
-                            Plain => Decline::Effects,
-                            SetChange => Decline::PrintSet,
-                            Advance => Decline::SetOrder,
-                        };
+                    let declines = match step {
+                        Plain => None,
+                        SetChange => Some(Decline::PrintSet),
+                        Advance => Some(Decline::SetOrder),
+                    };
+                    if let Some(why) = declines
+                        && effects
+                        && matches!(backend, "jit" | "rustc")
+                    {
                         stopped(&out, backend, why);
                         continue;
                     }
@@ -835,7 +832,7 @@ fn postcondition_reads_the_witness_record() {
             "E == [i \\in {domain} |-> y]\nInit == x = {tuple} /\\ y = 0\nNext == {EFFECTS} /\\ y' = 1\nInv == y = 0\nShow == [x |-> DOMAIN x, text |-> ToString(DOMAIN x)]\n{POST}"
         );
         compare_control(
-            Some(Decline::Effects),
+            None,
             &body,
             "POSTCONDITION Post",
             12,

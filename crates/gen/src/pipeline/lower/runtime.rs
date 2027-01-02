@@ -147,6 +147,7 @@ pub(in crate::pipeline) fn rt_start(
                     vec![
                         on(),
                         StagedVal::u64(at.number()),
+                        StagedVal::u64(0),
                         StagedVal::i64(*i),
                         StagedVal::i64(*v),
                     ],
@@ -154,7 +155,10 @@ pub(in crate::pipeline) fn rt_start(
                 StartEffect::Print(parts) => {
                     let tok = b.let_val(
                         "tok",
-                        StagedVal::host(HostFn::PrBegin, vec![on(), StagedVal::u64(at.number())])?,
+                        StagedVal::host(
+                            HostFn::PrBegin,
+                            vec![on(), StagedVal::u64(at.number()), StagedVal::u64(0)],
+                        )?,
                     )?;
                     for (k, part) in parts.iter().enumerate() {
                         if k > 0 {

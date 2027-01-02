@@ -111,7 +111,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         }
         let tlc = self.output.tlc.is_some()
             && self.plan.options.depth.is_none()
-            && self.ready.needs_tlc_runtime();
+            && self.ready.transcript_needs_interpreter();
         let snap = match self.ready.snapshot() {
             Ok(s) => s.clone(),
             Err(e) => {
@@ -121,7 +121,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         };
         if tlc {
             return self.decline(Fallback::new(FallbackKind::Routed(Route::TlcRuntime),
-                "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".into()));
+                "TLC's output for temporal properties, host reads and random draws requires the interpreter".into()));
         }
         match snap.compiler_input(CPU_REQUEST) {
             Ok(input) => self.generate(&snap, &input),

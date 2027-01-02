@@ -644,10 +644,6 @@ fn closed_node_memoization_preserves_assume_tlcset_and_print() {
             "--json",
         ]);
         let (code, v) = (out.status.code(), json(&out));
-        if forced(b) {
-            Decline::Effects.assert_after(b, code, &v, &["\"hi\"", "\"hi\""]);
-            continue;
-        }
         let answer = Answer::new(0, (2, 2, 2)).prints(&["\"hi\""; 4]);
         answer.assert(b, code, &v);
     }
@@ -861,7 +857,6 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
         "SPECIFICATION Spec\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let compiled = matches!(backend, "jit" | "rustc");
         for as_json in [true, false] {
             let mut args = vec![
                 "check",
@@ -876,20 +871,6 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
             }
             let out = run(&args);
             let text = String::from_utf8_lossy(&out.stdout);
-            if compiled {
-                if as_json {
-                    assert_unsupported(
-                        out.status.code(),
-                        &json(&out),
-                        "unsupported effect: the compilation is granted no effects",
-                        &[],
-                    );
-                } else {
-                    assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
-                    assert!(!text.contains("\"hello\""), "{backend}: {text}");
-                }
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
             if as_json {
                 assert_eq!(

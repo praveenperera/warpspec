@@ -138,7 +138,7 @@ pub(crate) trait Visit<'a> {
                 self.expr(expr);
             }
             Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
                 ..
             } => {}
             Stmt::Check { cond, .. } => {

@@ -635,13 +635,6 @@ impl<P: Spec> Search<'_, P> {
             *later = later_successors(&self.seen.states, self.table, state, emitted, keep_all && self.rows.listed)?;
         }
         let depth_first = self.rows.mode == CheckMode::Dfid;
-        if depth_first
-            && let ExpansionFault::Next { occurrence, .. } = &failure
-            && let Some(row) = self.history.rows.last()
-            && row.emissions.last().is_some_and(|e| e.occurrence.action == occurrence.action)
-        {
-            return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
-        }
         if !self.rows.listed {
             let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
             let step = match &mut self.live {

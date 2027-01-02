@@ -26,10 +26,11 @@
 //! the number the generator gave it, so one evaluated in a prefix that several of Next's
 //! branches share is done once per state, as TLC does it
 
+mod ahead;
 mod writes;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ use color_eyre::eyre::Result;
 use warpspec_abi::CHECK_EFFECT;
 use warpspec_abi::wire::{PrintedValues as Line, ProposedEffects, ProposedPrints, RowInputs, SearchPrints};
 
+use ahead::{Ahead, Use};
 use writes::RowWrites;
 
 /// TLC's registers and their values
@@ -115,24 +117,27 @@ enum ActionReplay {
     #[default]
     Search,
     Through(u32),
-    Unplaced,
+    /// A depth-first search generates one action's successors: what a later action does waits
+    Generating(u32),
+}
+
+/// What a model names an effect or a read by: its number, and its place among the iterations of
+/// the run-time loops around it. Number 0 happens afresh on each evaluation
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Site {
+    fx: u64,
+    at: u64,
 }
 
 /// An input a numbered site consumed while expanding one state. Unnumbered (0) reads and
 /// draws happen afresh on each evaluation, as an invariant's do, so no expansion saves them
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Observation {
-    Register { fx: u64, key: i64, value: Option<i64> },
-    Draw { fx: u64, bound: NonZeroU32, index: u32 },
+    Register { key: i64, value: Option<i64> },
+    Draw { bound: NonZeroU32, index: u32 },
 }
 
-impl Observation {
-    fn fx(self) -> u64 {
-        match self {
-            Observation::Register { fx, .. } | Observation::Draw { fx, .. } => fx,
-        }
-    }
-}
+type Observations = HashMap<Site, Observation>;
 
 #[derive(Clone, Default)]
 enum Inputs {
@@ -177,6 +182,8 @@ struct Owner {
     /// What the rows of the exit's path started from, once the search stopped on one
     path: Vec<RowInputs>,
     draws: Option<Box<dyn FnMut(NonZeroU32) -> u32>>,
+    /// Held while a depth-first search expands a state
+    ahead: Option<Ahead>,
 }
 
 impl Owner {
@@ -195,12 +202,24 @@ impl Owner {
             writes: RowWrites::default(),
             path: Vec::new(),
             draws: None,
+            ahead: None,
         }
     }
 
-    fn set(&mut self, i: i64, v: i64) {
+    fn set(&mut self, fx: u64, i: i64, v: i64) {
         let before = self.registers.insert(i, v);
         self.writes.wrote(i, before);
+        if let Some(ahead) = &mut self.ahead {
+            ahead.uses(fx == 0, i, Use::Write { before });
+        }
+    }
+
+    fn print(&mut self, fx: u64, line: Line) {
+        let now = match &mut self.ahead {
+            Some(ahead) => ahead.print(fx == 0, line),
+            None => Some(line),
+        };
+        self.lines.extend(now);
     }
 
     fn proposed(self) -> ProposedEffects {
@@ -240,8 +259,8 @@ struct Thread {
     effects: u64,
     level: i64,
     cut: ActionReplay,
-    done: Vec<u64>,
-    reads: Vec<Observation>,
+    done: HashSet<Site>,
+    reads: Observations,
     inputs: Inputs,
     print: Print,
     /// The model's start, as [`record_start`] runs it
@@ -473,6 +492,84 @@ pub(crate) fn start_level(depth: u64) {
     with_owner(|o| o.levels.push((depth, o.lines.len())));
 }
 
+/// Expands a state for a depth-first search, which checks an action's successors only once it has
+/// generated them all ([`generated`], [`checking`])
+pub(crate) fn depth_first<T>(expand: impl FnOnce() -> T) -> T {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            with_owner(|o| {
+                if let Some(mut ahead) = o.ahead.take() {
+                    ahead.drop_last(&mut o.registers);
+                    ahead.drop_waiting(&mut o.registers);
+                }
+            });
+        }
+    }
+    with_owner(|o| o.ahead = Some(Ahead::default()));
+    let _done = Done;
+    expand()
+}
+
+/// `walk` over a state's successors, doing the effects of the action whose last is numbered
+/// `cut` and of those before it, while a later action's wait for its own walk
+pub(crate) fn through_action<T>(cut: u32, walk: impl FnOnce() -> T) -> T {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            thread(|t| t.cut = ActionReplay::Search);
+        }
+    }
+    thread(|t| t.cut = ActionReplay::Generating(cut));
+    let _done = Done;
+    walk()
+}
+
+/// Runs `f` on the checks a depth-first walk ran ahead, with the registers
+fn ahead<T: Default>(f: impl FnOnce(&mut Ahead, &mut RegisterFile) -> T) -> T {
+    thread(|t| match &mut t.authority {
+        Authority::Owner(Owner { ahead: Some(ahead), registers, .. }) => f(ahead, registers),
+        Authority::Owner(_) | Authority::None | Authority::Reader(_) => T::default(),
+    })
+}
+
+/// A depth-first walk built a successor: what its checks did waits for it, or never happened where
+/// the successor is not `mine` to check
+pub(crate) fn generated(mine: bool) {
+    ahead(|ahead, registers| if mine { ahead.built() } else { ahead.drop_last(registers) });
+}
+
+/// Forgets the successors a depth-first search generated, as Next failed before it checked any
+pub(crate) fn forget_generated() {
+    ahead(|ahead, registers| ahead.drop_waiting(registers));
+}
+
+/// Checks the successors a depth-first search generated, each once [`check_next`] says it is next
+pub(crate) fn checking<T>(check: impl FnOnce() -> T) -> T {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            ahead(|ahead, _| ahead.set_checking(false));
+        }
+    }
+    ahead(|ahead, _| ahead.set_checking(true));
+    let _done = Done;
+    check()
+}
+
+/// The depth-first search checks the next successor it generated
+pub(crate) fn check_next() {
+    let lines = ahead(|ahead, _| ahead.check_next());
+    if !lines.is_empty() {
+        with_owner(|o| o.lines.extend(lines));
+    }
+}
+
+/// Whether the walk read or wrote a register in another order than TLC in a way a value may show
+pub(crate) fn collided() -> bool {
+    ahead(|ahead, _| ahead.collided())
+}
+
 /// Puts the registers back to how the search started, to explore its states again in its
 /// order with register writes on ([`Mute::Prints`])
 pub fn replay_from_start() {
@@ -531,41 +628,30 @@ pub fn restore(r: &RegisterFile) {
     with_owner(|o| o.registers.clone_from(r));
 }
 
-/// Effect `fx` at iteration `i` of a runtime loop over interned values, which evaluates the
-/// effect once per iteration: a number of its own for each iteration, which the slots that
-/// share the loop still share. The top bit keeps it apart from the generator's numbers and 0
-pub fn fx_at(fx: u64, i: u64) -> u64 {
-    // splitmix64's finalizer over the pair
-    let mut z = fx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i.wrapping_add(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    (z ^ (z >> 31)) | (1 << 63)
-}
-
 impl Thread {
-    /// Whether effect `fx` happens now: 0 always does, another only the first time while
-    /// expanding one state
-    fn fresh(&mut self, fx: u64) -> bool {
+    /// Whether the effect at `site` happens now: one numbered 0 always does, another only the
+    /// first time while expanding one state
+    fn fresh(&mut self, site: Site) -> bool {
+        let fx = site.fx;
         match self.cut {
-            ActionReplay::Through(0) | ActionReplay::Unplaced => return false,
+            ActionReplay::Through(0) => return false,
             ActionReplay::Through(warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS) if fx != 0 => {}
-            // a loop identity no longer names the action that supplied it
-            ActionReplay::Through(_) if fx & (1 << 63) != 0 => {
-                self.cut = ActionReplay::Unplaced;
-                return false;
-            }
             ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => return false,
-            ActionReplay::Search | ActionReplay::Through(_) => {}
+            ActionReplay::Generating(_) if self.waits(fx) => return false,
+            ActionReplay::Search | ActionReplay::Through(_) | ActionReplay::Generating(_) => {}
         }
-        if fx == 0 { return true; }
-        if self.done.contains(&fx) { return false; }
-        self.done.push(fx);
-        true
+        fx == 0 || self.done.insert(site)
     }
 
-    /// The search effect `fx` belongs to where it happens now, which `happens` tells from a
-    /// replay. None for a repeat, and for a worker that may not
-    fn effect(&mut self, fx: u64, happens: impl FnOnce(Mute) -> bool) -> Option<&mut Owner> {
+    /// Whether `fx` belongs to an action after the one being generated
+    fn waits(&self, fx: u64) -> bool {
+        matches!(self.cut, ActionReplay::Generating(cut)
+            if cut != warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS && fx > u64::from(cut))
+    }
+
+    /// The search the effect at `site` belongs to where it happens now, which `happens` tells from
+    /// a replay. None for a repeat, and for a worker that may not
+    fn effect(&mut self, site: Site, happens: impl FnOnce(Mute) -> bool) -> Option<&mut Owner> {
         match &self.authority {
             Authority::Owner(_) if !happens(self.mute) => return None,
             Authority::Owner(_) => {}
@@ -575,11 +661,13 @@ impl Thread {
             }
             Authority::None => no_authority(),
         }
-        if !self.fresh(fx) {
+        if !self.fresh(site) {
             return None;
         }
-        let Authority::Owner(owner) = &mut self.authority else { unreachable!("matched above") };
-        Some(owner)
+        match &mut self.authority {
+            Authority::Owner(owner) => Some(owner),
+            Authority::None | Authority::Reader(_) => unreachable!("matched above"),
+        }
     }
 
     fn register(&self, i: i64) -> Option<i64> {
@@ -608,12 +696,21 @@ impl Thread {
         written.or_else(|| self.register(i))
     }
 
-    /// Register `i` as read `fx`: read once per state expanded for a read numbered `fx`, which
-    /// the slots that share it see alike, and afresh for 0
-    fn read(&mut self, fx: u64, i: i64) -> Option<i64> {
+    /// Register `i` now, as the search itself reads it
+    fn observe(&mut self, fx: u64, i: i64) -> Option<i64> {
+        if let Authority::Owner(Owner { ahead: Some(ahead), .. }) = &mut self.authority {
+            ahead.uses(fx == 0, i, Use::Read);
+        }
+        self.current(i)
+    }
+
+    /// Register `i` as read at `site`: read once per state expanded, which the slots that share
+    /// the read see alike, and afresh for number 0
+    fn read(&mut self, site: Site, i: i64) -> Option<i64> {
+        let fx = site.fx;
         if fx == 0 {
             return match &self.inputs {
-                Inputs::Live => self.current(i),
+                Inputs::Live => self.observe(fx, i),
                 // a rebuild's registers start empty, so they hold only what it wrote
                 Inputs::Saved(_) => {
                     let own = self.register(i);
@@ -625,15 +722,18 @@ impl Thread {
                 Inputs::Missing => None,
             };
         }
-        let seen = self.reads.iter().find_map(|o| match *o {
-            Observation::Register { fx: n, key, value } if (n, key) == (fx, i) => Some(value),
-            Observation::Register { .. } | Observation::Draw { .. } => None,
-        });
-        if let Some(v) = seen { return v; }
+        if self.waits(fx) {
+            return self.current(i);
+        }
+        if let Some(Observation::Register { key, value }) = self.reads.get(&site)
+            && *key == i
+        {
+            return *value;
+        }
         let v = match &self.inputs {
-            Inputs::Live => self.current(i),
-            Inputs::Saved(saved) => match saved.at(fx) {
-                Some(Observation::Register { key, value, .. }) if key == i => value,
+            Inputs::Live => self.observe(fx, i),
+            Inputs::Saved(saved) => match saved.reads.get(&site) {
+                Some(Observation::Register { key, value }) if *key == i => *value,
                 Some(Observation::Register { .. } | Observation::Draw { .. }) | None => {
                     self.inputs = Inputs::Missing;
                     return None;
@@ -641,19 +741,19 @@ impl Thread {
             },
             Inputs::Missing => return None,
         };
-        self.reads.push(Observation::Register { fx, key: i, value: v });
+        self.reads.insert(site, Observation::Register { key: i, value: v });
         v
     }
 
-    /// The index of a fresh draw numbered `fx` from a set of `bound`
-    fn draw(&mut self, fx: u64, bound: NonZeroU32) -> Option<u32> {
+    /// The index of a fresh draw at `site` from a set of `bound`
+    fn draw(&mut self, site: Site, bound: NonZeroU32) -> Option<u32> {
         if self.recording.is_some() {
             return None;
         }
         if let Authority::Owner(Owner { draws: None, .. }) = &self.authority {
             return None;
         }
-        let owner = self.effect(fx, |mute| mute == Mute::Off)?;
+        let owner = self.effect(site, |mute| mute == Mute::Off)?;
         let index = owner.draws.as_mut()?(bound);
         if index >= bound.get() {
             return None;
@@ -682,11 +782,11 @@ pub fn expand_begin() -> u64 {
     0
 }
 
-/// Inputs consumed by an expansion, in evaluation order, including shared prefixes
+/// Inputs consumed by an expansion, including shared prefixes
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpansionReads {
     level: i64,
-    reads: Vec<Observation>,
+    reads: Observations,
 }
 
 impl ExpansionReads {
@@ -717,11 +817,6 @@ impl ExpansionReads {
             thread(|t| matches!(t.inputs, Inputs::Saved(_))).then_some(result)
         })
     }
-
-    /// What site `fx` consumed in the search; numbered sites consume once per expansion
-    fn at(&self, fx: u64) -> Option<Observation> {
-        self.reads.iter().copied().find(|o| o.fx() == fx)
-    }
 }
 
 /// Install the search worker's element index stream after [`begin`]
@@ -735,20 +830,21 @@ pub fn set_draw_source(source: impl FnMut(NonZeroU32) -> u32 + 'static) {
 /// site that saved none, or one that draws from a set of another size, an empty one included
 pub extern "C" fn draw(fx: u64, bound: u32) -> u32 {
     let bound = NonZeroU32::new(bound);
+    let site = Site { fx, at: 0 };
     thread(|t| {
-        let seen = t.reads.iter().find_map(|o| match *o {
-            Observation::Draw { fx: n, bound: size, index } if fx != 0 && n == fx && Some(size) == bound => Some(index),
-            Observation::Register { .. } | Observation::Draw { .. } => None,
-        });
-        if let Some(index) = seen { return index; }
+        if let Some(Observation::Draw { bound: size, index }) = t.reads.get(&site)
+            && Some(*size) == bound
+        {
+            return *index;
+        }
         let (bound, index) = match &t.inputs {
             // no expansion saves an unnumbered draw, an empty set's included
             Inputs::Saved(_) if fx == 0 => {
                 t.inputs = Inputs::Missing;
                 return u32::MAX;
             }
-            Inputs::Saved(saved) => match (saved.at(fx), bound) {
-                (Some(Observation::Draw { bound: size, index, .. }), Some(bound)) if size == bound => (bound, index),
+            Inputs::Saved(saved) => match (saved.reads.get(&site).copied(), bound) {
+                (Some(Observation::Draw { bound: size, index }), Some(bound)) if size == bound => (bound, index),
                 // the search met the same empty set here and drew nothing
                 (None, None) => return u32::MAX,
                 (Some(Observation::Register { .. } | Observation::Draw { .. }) | None, Some(_) | None) => {
@@ -758,27 +854,27 @@ pub extern "C" fn draw(fx: u64, bound: u32) -> u32 {
             },
             Inputs::Live => {
                 let Some(bound) = bound else { return u32::MAX };
-                let Some(index) = t.draw(fx, bound) else { return u32::MAX };
+                let Some(index) = t.draw(site, bound) else { return u32::MAX };
                 (bound, index)
             }
             Inputs::Missing => return u32::MAX,
         };
         if fx != 0 {
-            t.reads.push(Observation::Draw { fx, bound, index });
+            t.reads.insert(site, Observation::Draw { bound, index });
         }
         index
     })
 }
 
-/// Whether register `i` is set, as read `fx`
-pub fn reg_has(fx: u64, i: i64) -> bool {
-    thread(|t| t.read(fx, i)).is_some()
+/// Whether register `i` is set, as read `fx` at place `at` in the loops around it
+pub fn reg_has(fx: u64, at: u64, i: i64) -> bool {
+    thread(|t| t.read(Site { fx, at }, i)).is_some()
 }
 
-/// Register `i` as read `fx`, 0 when it is not set, which the model checks first with
-/// [`reg_has`]
-pub fn reg_get(fx: u64, i: i64) -> i64 {
-    thread(|t| t.read(fx, i)).unwrap_or(0)
+/// Register `i` as read `fx` at place `at`, 0 when it is not set, which the model checks first
+/// with [`reg_has`]
+pub fn reg_get(fx: u64, at: u64, i: i64) -> i64 {
+    thread(|t| t.read(Site { fx, at }, i)).unwrap_or(0)
 }
 
 fn collect_start(start: impl FnOnce()) -> Vec<(u64, Effect)> {
@@ -847,13 +943,13 @@ pub fn start_rest() {
 }
 
 /// `TLCSet(i, v)` where `on`
-pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
+pub fn reg_set(on: bool, fx: u64, at: u64, i: i64, v: i64) -> u64 {
     if on {
         thread(|t| {
             if let Some(kept) = &mut t.recording {
                 kept.push((fx, Effect::Set(i, v)));
-            } else if let Some(owner) = t.effect(fx, |mute| mute != Mute::All) {
-                owner.set(i, v);
+            } else if let Some(owner) = t.effect(Site { fx, at }, |mute| mute != Mute::All) {
+                owner.set(fx, i, v);
                 if t.mute == Mute::Off {
                     t.committed();
                 }
@@ -864,12 +960,12 @@ pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
 }
 
 /// Starts a print, which happens where `on`
-pub fn pr_begin(on: bool, fx: u64) -> u64 {
+pub fn pr_begin(on: bool, fx: u64, at: u64) -> u64 {
     thread(|t| {
         // the model's start keeps every print it reaches, muted or not, as the search does
         // them later
         let keeps = on && t.recording.is_some();
-        let prints = on && !keeps && t.effect(fx, |mute| mute == Mute::Off).is_some();
+        let prints = on && !keeps && t.effect(Site { fx, at }, |mute| mute == Mute::Off).is_some();
         if prints {
             t.committed();
         }
@@ -926,7 +1022,7 @@ pub fn pr_end(_tok: u64, _on: bool) -> u64 {
         let line = std::mem::take(&mut t.print.parts);
         match (&mut t.recording, &mut t.authority) {
             (Some(kept), _) => kept.push((t.print.fx, Effect::Print(line))),
-            (None, Authority::Owner(owner)) => owner.lines.push(line),
+            (None, Authority::Owner(owner)) => owner.print(t.print.fx, line),
             (None, Authority::None | Authority::Reader(_)) => unreachable!("only an owner's print is on"),
         }
     });
@@ -989,7 +1085,7 @@ impl RecoveryEffects {
         let _restore = Restore(previous, mute(Mute::Off));
         expand_begin();
         at_level(level, run);
-        !matches!(thread(|t| t.cut), ActionReplay::Unplaced)
+        true
     }
 }
 
@@ -1025,10 +1121,10 @@ pub(crate) fn capture_recovery<T>(run: impl FnOnce() -> Option<T>) -> Option<(T,
 #[derive(Clone, Copy)]
 pub struct Hooks {
     pub level: extern "C" fn() -> i64,
-    pub reg_has: extern "C" fn(u64, i64) -> bool,
-    pub reg_get: extern "C" fn(u64, i64) -> i64,
-    pub reg_set: extern "C" fn(bool, u64, i64, i64) -> u64,
-    pub pr_begin: extern "C" fn(bool, u64) -> u64,
+    pub reg_has: extern "C" fn(u64, u64, i64) -> bool,
+    pub reg_get: extern "C" fn(u64, u64, i64) -> i64,
+    pub reg_set: extern "C" fn(bool, u64, u64, i64, i64) -> u64,
+    pub pr_begin: extern "C" fn(bool, u64, u64) -> u64,
     pub pr_text: extern "C" fn(u64, bool, u64, u32) -> u64,
     pub pr_int: extern "C" fn(u64, bool, i64) -> u64,
     pub pr_next: extern "C" fn(u64, bool) -> u64,
@@ -1040,17 +1136,17 @@ mod c {
     pub extern "C" fn level() -> i64 {
         super::level()
     }
-    pub extern "C" fn reg_has(fx: u64, i: i64) -> bool {
-        super::reg_has(fx, i)
+    pub extern "C" fn reg_has(fx: u64, at: u64, i: i64) -> bool {
+        super::reg_has(fx, at, i)
     }
-    pub extern "C" fn reg_get(fx: u64, i: i64) -> i64 {
-        super::reg_get(fx, i)
+    pub extern "C" fn reg_get(fx: u64, at: u64, i: i64) -> i64 {
+        super::reg_get(fx, at, i)
     }
-    pub extern "C" fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
-        super::reg_set(on, fx, i, v)
+    pub extern "C" fn reg_set(on: bool, fx: u64, at: u64, i: i64, v: i64) -> u64 {
+        super::reg_set(on, fx, at, i, v)
     }
-    pub extern "C" fn pr_begin(on: bool, fx: u64) -> u64 {
-        super::pr_begin(on, fx)
+    pub extern "C" fn pr_begin(on: bool, fx: u64, at: u64) -> u64 {
+        super::pr_begin(on, fx, at)
     }
     pub extern "C" fn pr_text(t: u64, on: bool, w: u64, n: u32) -> u64 {
         super::pr_text(t, on, w, n)
@@ -1098,7 +1194,7 @@ mod tests {
     use super::*;
 
     fn print(fx: u64, v: i64) {
-        let token = pr_begin(true, fx);
+        let token = pr_begin(true, fx, 0);
         let token = pr_int(token, true, v);
         pr_end(token, true);
     }
@@ -1127,6 +1223,107 @@ mod tests {
         });
     }
 
+    /// One action's two successors, each pruned or kept by a CONSTRAINT that prints `10 + n`, between
+    /// Next's prints `1`, `2` and `3`
+    fn two_successors() {
+        expand_begin();
+        through_action(3, || {
+            for n in 1..=2 {
+                print(n, n as i64);
+                print(0, 10 + n as i64);
+                generated(true);
+            }
+            print(3, 3);
+            // a later action's print waits for its own walk
+            print(4, 4);
+        });
+    }
+
+    #[test]
+    fn a_depth_first_action_is_checked_once_all_of_it_is_generated() {
+        let _runtime = runtime_alone();
+        depth_first(|| {
+            two_successors();
+            checking(|| {
+                for n in 1..=2 {
+                    check_next();
+                    print(0, 20 + n);
+                }
+            });
+            assert!(!collided());
+        });
+        assert_eq!(finish().unwrap().prints, initial(lines(&["1", "2", "3", "11", "21", "12", "22"])));
+    }
+
+    #[test]
+    fn successors_never_checked_leave_no_effect_of_their_checks() {
+        let _runtime = runtime_alone();
+        depth_first(|| {
+            expand_begin();
+            reg_set(true, 1, 0, 1, 5);
+            // another action's successor, which its own walk checks
+            reg_set(true, 0, 0, 2, 7);
+            print(0, 9);
+            generated(false);
+            reg_set(true, 0, 0, 2, 8);
+            reg_set(true, 0, 0, 3, 8);
+            generated(true);
+            forget_generated();
+            assert!(!collided());
+        });
+        let made = finish().unwrap();
+        assert_eq!(made.registers, [(1, 5)]);
+        assert_eq!(made.prints, initial(Vec::new()));
+    }
+
+    #[test]
+    fn a_register_shared_out_of_tlc_s_order_is_seen() {
+        let shared = |next: fn(), check: fn(), last: fn()| {
+            let _runtime = runtime_alone();
+            depth_first(|| {
+                expand_begin();
+                next();
+                check();
+                generated(true);
+                last();
+                collided()
+            })
+        };
+        let nothing = || {};
+        let next_writes = || { reg_set(true, 1, 0, 1, 5); };
+        let next_reads = || { reg_get(2, 0, 1); };
+        let check_writes = || { reg_set(true, 0, 0, 1, 6); };
+        let check_reads = || { reg_get(0, 0, 1); };
+        assert!(!shared(next_writes, check_reads, nothing));
+        assert!(!shared(next_writes, check_writes, nothing));
+        assert!(!shared(nothing, check_reads, next_reads));
+        assert!(shared(nothing, check_reads, next_writes));
+        assert!(shared(nothing, check_writes, next_reads));
+        assert!(shared(nothing, check_writes, next_writes));
+        // the first successor's invariant, which TLC evaluates before the second's CONSTRAINT
+        let invariant = |check: fn()| {
+            checking(|| {
+                check_next();
+                check();
+            });
+        };
+        let _runtime = runtime_alone();
+        depth_first(|| {
+            generated(true);
+            reg_get(0, 0, 1);
+            generated(true);
+            invariant(|| { reg_get(0, 0, 1); });
+            assert!(!collided());
+        });
+        depth_first(|| {
+            generated(true);
+            reg_get(0, 0, 1);
+            generated(true);
+            invariant(|| { reg_set(true, 0, 0, 1, 2); });
+            assert!(collided());
+        });
+    }
+
     #[test]
     fn no_runtime_operation_reaches_the_world_or_another_run() {
         let file = include_str!("rt.rs").replace("\r\n", "\n");
@@ -1146,47 +1343,47 @@ mod tests {
     fn checks_read_each_slot_once_and_replay_without_effects() {
         let _runtime = runtime_alone();
         set_level(3);
-        reg_set(true, 0, 1, 4);
+        reg_set(true, 0, 0, 1, 4);
         let mut draws = [2, 9, 6].into_iter();
         set_draw_source(move |_| draws.next().unwrap_or(u32::MAX));
         let run = || {
             expand_begin();
-            let before = reg_get(1, 1);
+            let before = reg_get(1, 0, 1);
             let first = draw(2, 10);
-            reg_set(true, 3, 1, 5);
-            let token = pr_begin(true, 4);
+            reg_set(true, 3, 0, 1, 5);
+            let token = pr_begin(true, 4, 0);
             let token = pr_int(token, true, before);
             let token = pr_next(token, true);
-            let token = pr_int(token, true, reg_get(5, 1));
+            let token = pr_int(token, true, reg_get(5, 0, 1));
             pr_end(token, true);
-            assert_eq!(reg_get(1, 1), before);
+            assert_eq!(reg_get(1, 0, 1), before);
             assert_eq!(draw(2, 10), first);
             // an unnumbered read sees this expansion's write, afresh each time
-            (before, first, reg_get(0, 1))
+            (before, first, reg_get(0, 0, 1))
         };
         let result = run();
         let saved = ExpansionReads::current();
-        reg_set(true, 0, 1, 77);
+        reg_set(true, 0, 0, 1, 77);
         let n = effects();
         assert_eq!(saved.replay(run), Some(result));
         // a site that reads another register, draws from a set of another size (an empty
         // one included), consumes another kind of input or saved none diverges
-        assert_eq!(saved.replay(|| reg_get(1, 2)), None);
+        assert_eq!(saved.replay(|| reg_get(1, 0, 2)), None);
         assert_eq!(saved.replay(|| draw(2, 11)), None);
         assert_eq!(saved.replay(|| draw(2, 0)), None);
         assert_eq!(saved.replay(|| draw(1, 10)), None);
-        assert_eq!(saved.replay(|| reg_get(2, 1)), None);
+        assert_eq!(saved.replay(|| reg_get(2, 0, 1)), None);
         assert_eq!(saved.replay(|| draw(7, 0)), Some(u32::MAX));
         // no unnumbered draw is saved, so a rebuild cannot make one
         assert_eq!(saved.replay(|| draw(0, 10)), None);
         // each numbered site sees what it saw, whichever slots the rebuild walks first
-        assert_eq!(saved.replay(|| (reg_get(5, 1), draw(2, 10), reg_get(1, 1))), Some((5, 2, 4)));
+        assert_eq!(saved.replay(|| (reg_get(5, 0, 1), draw(2, 10), reg_get(1, 0, 1))), Some((5, 2, 4)));
         // a rebuild inside a recovery's action cut still does every write of the expansion
         let cut = thread(|t| std::mem::replace(&mut t.cut, ActionReplay::Through(0)));
         assert_eq!(saved.replay(run), Some(result));
         thread(|t| t.cut = cut);
         assert_eq!(effects(), n);
-        assert_eq!(reg_get(0, 1), 77);
+        assert_eq!(reg_get(0, 0, 1), 77);
         assert_eq!(draw(0, 10), 9);
         assert_eq!(result, (4, 2, 5));
         assert_eq!(finish().unwrap(), ProposedEffects {
@@ -1202,26 +1399,24 @@ mod tests {
     fn unnumbered_reads_between_slots_are_not_saved() {
         let _runtime = runtime_alone();
         set_level(2);
-        reg_set(true, 0, 1, 4);
+        reg_set(true, 0, 0, 1, 4);
         // slot 1, an invariant checked inline, then slot 2, as `successors` runs them
         let search = |inline: bool| {
             expand_begin();
-            let a = reg_get(1, 1);
-            let checked = inline.then(|| reg_get(0, 1));
-            let b = reg_get(2, 1);
+            let a = reg_get(1, 0, 1);
+            let checked = inline.then(|| reg_get(0, 0, 1));
+            let b = reg_get(2, 0, 1);
             (a, checked, b)
         };
         assert_eq!(search(true), (4, Some(4), 4));
         let saved = ExpansionReads::current();
-        assert_eq!(saved.reads, [
-            Observation::Register { fx: 1, key: 1, value: Some(4) },
-            Observation::Register { fx: 2, key: 1, value: Some(4) },
-        ]);
+        let seen = Observation::Register { key: 1, value: Some(4) };
+        assert_eq!(saved.reads, [1, 2].map(|fx| (Site { fx, at: 0 }, seen)).into());
         // a pruned successor's walk that skips the inline check reads what the search did
         search(false);
         assert_eq!(ExpansionReads::current(), saved);
         // a kept state's build walks slot 2 alone
-        assert_eq!(saved.replay(|| reg_get(2, 1)), Some(4));
+        assert_eq!(saved.replay(|| reg_get(2, 0, 1)), Some(4));
         assert_eq!(saved.replay(|| search(false)), Some((4, None, 4)));
         // the inline check read the live registers, which no rebuild sees
         assert_eq!(saved.replay(|| search(true)), None);
@@ -1229,37 +1424,62 @@ mod tests {
         expand_begin();
         set_draw_source(|_| 1);
         for _ in 0..1000 {
-            assert_eq!(reg_get(0, 1), 4);
+            assert_eq!(reg_get(0, 0, 1), 4);
             assert_eq!(draw(0, 10), 1);
         }
         assert!(ExpansionReads::current().reads.is_empty());
     }
 
     #[test]
+    fn each_iteration_of_a_loop_does_its_effect_and_reads_once() {
+        let _runtime = runtime_alone();
+        reg_set(true, 0, 0, 1, 0);
+        expand_begin();
+        // a walk runs the loop again to build each of its successors
+        let walk = || [0, 1, 2].map(|at| {
+            let n = reg_get(1, at, 1);
+            reg_set(true, 2, at, 1, n + 1);
+            n
+        });
+        assert_eq!([walk(), walk()], [[0, 1, 2]; 2]);
+        assert_eq!(snapshot(), RegisterFile::from([(1, 3)]));
+        let saved = ExpansionReads::current();
+        assert_eq!(saved.replay(walk), Some([0, 1, 2]));
+        assert_eq!(saved.replay(|| reg_get(1, 3, 1)), None);
+        // an action's recovery does its own iterations and no later action's
+        let effects = RecoveryEffects { seeds: 0, init_reads: false, through: &[2, 5] };
+        assert!(effects.recover_action(0, 1, || {
+            walk();
+            reg_set(true, 4, 1, 1, 9);
+        }));
+        assert_eq!(snapshot(), RegisterFile::from([(1, 6)]));
+    }
+
+    #[test]
     fn rebuilds_read_only_saved_inputs_and_their_own_writes() {
         let _runtime = runtime_alone();
-        reg_set(true, 0, 1, 4);
+        reg_set(true, 0, 0, 1, 4);
         expand_begin();
-        assert_eq!(reg_get(1, 1), 4);
+        assert_eq!(reg_get(1, 0, 1), 4);
         let saved = ExpansionReads::current();
         // a later state writes the register live after the expansion was saved
-        reg_set(true, 0, 1, 77);
-        assert_eq!(saved.replay(|| reg_get(1, 1)), Some(4));
-        for unnumbered in [|| reg_get(0, 1), || i64::from(reg_has(0, 1))] {
+        reg_set(true, 0, 0, 1, 77);
+        assert_eq!(saved.replay(|| reg_get(1, 0, 1)), Some(4));
+        for unnumbered in [|| reg_get(0, 0, 1), || i64::from(reg_has(0, 0, 1))] {
             assert_eq!(saved.replay(unnumbered), None);
         }
         // the search drew nothing unnumbered from an empty set either
         assert_eq!(saved.replay(|| draw(0, 0)), None);
         // what the rebuild wrote itself it reads back, and the live register stays
-        assert_eq!(saved.replay(|| { reg_set(true, 0, 1, 5); reg_get(0, 1) }), Some(5));
-        assert_eq!(reg_get(0, 1), 77);
+        assert_eq!(saved.replay(|| { reg_set(true, 0, 0, 1, 5); reg_get(0, 0, 1) }), Some(5));
+        assert_eq!(reg_get(0, 0, 1), 77);
     }
 
     #[test]
     fn a_rehearsal_leaves_the_search_as_it_was() {
         let _runtime = runtime_alone();
         fn start() {
-            reg_set(true, 1, 3, 9);
+            reg_set(true, 1, 0, 3, 9);
             print(2, 7);
         }
         record_start(start);
@@ -1302,9 +1522,9 @@ mod tests {
         let _runtime = runtime_alone();
         // startup sets register 2, then Init sets register 1 as it generates each state
         fn start() {
-            reg_set(true, 1, 2, 7);
-            reg_set(true, 2, 1, 1);
-            reg_set(true, 3, 1, 2);
+            reg_set(true, 1, 0, 2, 7);
+            reg_set(true, 2, 0, 1, 1);
+            reg_set(true, 3, 0, 1, 2);
         }
         set_init_in_order(true);
         record_start(start);
@@ -1318,22 +1538,22 @@ mod tests {
             replay_from_init();
             let before = snapshot();
             start_through(EffectCut::through(2));
-            let first = (snapshot(), reg_get(0, 1));
+            let first = (snapshot(), reg_get(0, 0, 1));
             start_rest();
-            (before, first, reg_get(0, 1))
+            (before, first, reg_get(0, 0, 1))
         });
         // the first initial state's checks read Init's first write, the levels after its last
         assert_eq!(seen, (RegisterFile::new(), (RegisterFile::from([(1, 1), (2, 7)]), 1), 2));
         // the search's registers and Init's effects yet to do are as the search left them
         assert_eq!(snapshot(), after_init);
         assert!(with_owner(|o| o.pending.is_empty()));
-        reg_set(true, 0, 1, 99);
+        reg_set(true, 0, 0, 1, 99);
         rehearse(|| {
             replay_from_init();
             start_rest();
             started();
         });
-        assert_eq!(reg_get(0, 1), 99);
+        assert_eq!(reg_get(0, 0, 1), 99);
         replay_from_start();
         assert_eq!(snapshot(), after_init);
     }
@@ -1341,34 +1561,34 @@ mod tests {
     #[test]
     fn a_thread_reads_only_what_the_search_lends_it_and_makes_no_effect() {
         let _runtime = runtime_alone();
-        reg_set(true, 0, 1, 4);
+        reg_set(true, 0, 0, 1, 4);
         print(0, 1);
         let readings = Readings::at(6);
         let evaluate = || {
             expand_begin();
-            let read = (level(), reg_get(0, 1), reg_has(0, 2));
+            let read = (level(), reg_get(0, 0, 1), reg_has(0, 0, 2));
             let reads_alone = refused();
-            reg_set(false, 0, 1, 5);
+            reg_set(false, 0, 0, 1, 5);
             let unreached = refused();
-            reg_set(true, 0, 1, 5);
+            reg_set(true, 0, 0, 1, 5);
             let wrote = refused();
             print(0, 2);
             let printed = refused();
             let drew = (draw(0, 3), refused());
-            (read, [reads_alone, unreached, wrote, printed], drew, reg_get(0, 1))
+            (read, [reads_alone, unreached, wrote, printed], drew, reg_get(0, 0, 1))
         };
         let want = ((6, 4, false), [false, false, true, true], (u32::MAX, true), 4);
         // on a worker, and on the search's own thread as it does its share
         let on_worker = std::thread::scope(|scope| scope.spawn(|| readings.lend(evaluate)).join().unwrap());
         assert_eq!(on_worker, want);
         assert_eq!(readings.lend(evaluate), want);
-        assert_eq!((reg_get(0, 1), level(), refused()), (4, 0, false));
+        assert_eq!((reg_get(0, 0, 1), level(), refused()), (4, 0, false));
         assert_eq!(finish().unwrap().prints, initial(lines(&["1"])));
     }
 
     #[test]
     fn a_thread_no_search_gave_authority_evaluates_nothing() {
-        for run in [|| { reg_get(0, 1); }, || { reg_set(true, 0, 1, 2); }, || print(0, 1), || { snapshot(); }] {
+        for run in [|| { reg_get(0, 0, 1); }, || { reg_set(true, 0, 0, 1, 2); }, || print(0, 1), || { snapshot(); }] {
             assert!(std::thread::spawn(run).join().is_err());
         }
         let ended = std::thread::spawn(|| {
@@ -1389,14 +1609,14 @@ mod tests {
                     begin();
                     set_level(depth);
                     expand_begin();
-                    reg_set(true, 1, 3, depth as i64);
-                    let token = pr_begin(true, 2);
+                    reg_set(true, 1, 0, 3, depth as i64);
+                    let token = pr_begin(true, 2, 0);
                     let token = pr_int(token, true, level());
                     barrier.wait();
                     pr_end(token, true);
                     // the same numbered effect happens once per expansion
                     print(2, 99);
-                    assert_eq!(reg_get(4, 3), depth as i64);
+                    assert_eq!(reg_get(4, 0, 3), depth as i64);
                     finish().unwrap()
                 })
             });
@@ -1437,7 +1657,7 @@ mod tests {
     #[test]
     fn a_shared_effect_happens_once_per_expansion() {
         let _runtime = runtime_alone();
-        let fresh = |fx| thread(|t| t.fresh(fx));
+        let fresh = |fx| thread(|t| t.fresh(Site { fx, at: 0 }));
         expand_begin();
         assert!(fresh(7));
         assert!(!fresh(7));

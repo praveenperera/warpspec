@@ -398,13 +398,14 @@ impl Intrinsic {
 pub enum HostFn {
     /// `level() -> i64`: the TLC level of the state being expanded
     Level,
-    /// `reg_has(fx: u64, i: i64) -> bool`: whether register `i` is set, read once per expansion for a nonzero `fx`
+    /// `reg_has(fx: u64, at: u64, i: i64) -> bool`: whether register `i` is set, read once per
+    /// expansion for a nonzero `fx` and its place `at` in the loops around it
     RegHas,
-    /// `reg_get(fx: u64, i: i64) -> i64`
+    /// `reg_get(fx: u64, at: u64, i: i64) -> i64`
     RegGet,
-    /// `reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64`
+    /// `reg_set(on: bool, fx: u64, at: u64, i: i64, v: i64) -> u64`
     RegSet,
-    /// `pr_begin(on: bool, fx: u64) -> u64`: starts a print, returning its token
+    /// `pr_begin(on: bool, fx: u64, at: u64) -> u64`: starts a print, returning its token
     PrBegin,
     /// `pr_text(tok: u64, on: bool, word: u64, n: u32) -> u64`: the first `n` bytes of `word`,
     /// little-endian

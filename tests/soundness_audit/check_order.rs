@@ -7,8 +7,8 @@
 
 use serde_json::json;
 
-use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
-use crate::support::{Expect, Run, Tlc, assert_every_run, assert_report, for_each_fixture_run};
+use crate::gen_error_class::{Answer, assert_every_run_answers};
+use crate::support::{Expect, Tlc, assert_every_run};
 
 #[test]
 fn the_constraint_runs_on_a_repeated_initial_state() {
@@ -16,8 +16,7 @@ fn the_constraint_runs_on_a_repeated_initial_state() {
     let step = [json!({ "x": 0 }), json!({ "x": 1 })];
     let want = Tlc::Violated("Safe", &step);
     let answer = Answer::new(12, (2, 3, 2)).trace(&["x = 0", "x = 1"]);
-    let why = Decline::Effects;
-    assert_every_run_declined("DupInitSwallow", &[], why, want, &answer);
+    assert_every_run_answers("DupInitSwallow", &[], want, &answer);
 }
 
 #[test]
@@ -28,8 +27,7 @@ fn next_tests_its_later_branches_once_every_variable_is_assigned() {
     let climb = [json!({ "x": 0 }), json!({ "x": 1 }), json!({ "x": 2 })];
     let want = Tlc::Violated("Inv", &climb);
     let answer = Answer::new(12, (3, 3, 3)).trace(&["x = 0", "x = 1", "x = 2"]);
-    let why = Decline::Effects;
-    assert_every_run_declined("AfterAssigned", &[], why, want, &answer);
+    assert_every_run_answers("AfterAssigned", &[], want, &answer);
 }
 
 #[test]
@@ -59,25 +57,5 @@ fn a_step_reads_the_level_of_the_state_it_leaves() {
     let climb = [json!({ "x": 0 }), json!({ "x": 1 }), json!({ "x": 2 })];
     let want = Tlc::Violated("Safe", &climb);
     let answer = Answer::new(12, (2, 3, 2)).trace(&["x = 0", "x = 1", "x = 2"]);
-    let why = crate::evaluation_order::Decline::Generation(r#"the named TLC register "level""#);
-    let module = "ActionConstraintLevel";
-    for_each_fixture_run(module, &[], |run, code, v| {
-        let at = format!("{module} {run:?}");
-        match run {
-            Run::Interp | Run::AutoCold | Run::AutoWarm => {
-                answer.assert(&at, code, &v);
-                assert_report(&at, code, v, &want);
-            }
-            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
-                crate::evaluation_order::assert_declined(&at, code, &v, why);
-            }
-        }
-    });
-    let dir = tempfile::tempdir().unwrap();
-    for mode in &crate::support::modes(dir.path(), module)[1..] {
-        let mut args = vec!["--cpu-backend".into(), "rustc".into()];
-        args.extend_from_slice(mode);
-        let (code, v) = crate::support::check_fixture_with(module, &args);
-        crate::evaluation_order::assert_declined(module, code, &v, why);
-    }
+    assert_every_run_answers("ActionConstraintLevel", &[], want, &answer);
 }

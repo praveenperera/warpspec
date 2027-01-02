@@ -61,20 +61,7 @@ fn tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression() {
         }
         for backend in ["jit", "rustc"] {
             let (code, v) = check_fixture(module, backend);
-            match *module {
-                "LetAssume" => {
-                    assert_report(module, code, v, want);
-                }
-                "LetTrace" | "LetGlobal" => crate::evaluation_order::assert_declined(
-                    module,
-                    code,
-                    &v,
-                    crate::evaluation_order::Decline::Generation(
-                        "TLCSet in an invariant, a PROPERTY or the VIEW",
-                    ),
-                ),
-                _ => Decline::Effects.assert(module, code, &v),
-            }
+            assert_report(module, code, v, want);
         }
     }
 }
@@ -92,21 +79,14 @@ fn an_invariants_let_prints_once_per_evaluation() {
 fn action_let_rereads_tlcget_across_tlcset_while_expression_let_caches() {
     let one = steps(1);
     let violated = Tlc::Violated("Inv", &one);
-    assert_every_run_declined(
+    assert_every_run_answers(
         "LetGetAfterSet",
         &[],
-        Decline::Effects,
         violated,
         &Answer::new(12, (2, 2, 2)).trace(&["x = 0", "x = 1"]),
     );
     assert_promoted("LetGetAfterSet", &violated);
     let passed = Tlc::Passed((1, 2, 1));
-    assert_every_run_declined(
-        "LetExprGetCached",
-        &[],
-        Decline::Effects,
-        passed,
-        &Answer::new(0, (1, 2, 1)),
-    );
+    assert_every_run_answers("LetExprGetCached", &[], passed, &Answer::new(0, (1, 2, 1)));
     assert_promoted("LetExprGetCached", &passed);
 }

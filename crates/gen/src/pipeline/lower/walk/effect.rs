@@ -5,7 +5,8 @@
 //! ([`EffectSite`]), the same in every walk of its slot: the runtime does a numbered print or
 //! write once per state expanded, and reads a numbered register once, so `build` and `fault`
 //! replaying the walk `successors` made repeat nothing, and a trace replayed to rebuild a step
-//! does what TLC did there. An invariant's effects and reads happen afresh on each check (number 0)
+//! does what TLC did there. One inside run-time loops is known by its number and its place in
+//! them ([`super::Turn`]), as its number names every iteration. An invariant's effects and reads happen afresh on each check (number 0)
 //!
 //! A print passes TLC's one-line form of each value: text known at compile time as bytes, and
 //! the parts known only at run time (a Boolean, an integer, a set's members) piece by piece in
@@ -16,11 +17,11 @@
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_lir::ir::HostFn;
 use warpspec_sema::startup::StartupRegister;
-use warpspec_value::canon::{Reader, to_tlc_string};
+use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
 use super::{Ctx, Delivery, Lowering, Role, u64v};
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite};
+use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, LevelOf};
 use crate::pipeline::lower::mask::{self, Bits};
 use crate::pipeline::lower::rep::Rep;
 use crate::pipeline::lower::stop::{LR, bug, carry};
@@ -67,6 +68,69 @@ impl Printer {
     }
 }
 
+/// How TLC prints the function whose present keys a mask holds: one on `1..n` as a sequence,
+/// one on names as a record, and any other key by key
+struct Shown {
+    sequence: StagedLocal,
+    record: StagedLocal,
+}
+
+impl Shown {
+    fn of(
+        b: &mut BlockBuilder<'_, '_>,
+        held: &StagedLocal,
+        keys: &[CanonValue],
+    ) -> BuildResult<Self> {
+        let int = |k: &CanonValue| match k.node() {
+            Node::Int(i) => Some(i),
+            Node::Bool(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        };
+        let mut sequence = held.get().eq(u64v(0))?;
+        if let Some(start) = keys.iter().position(|k| int(k) == Some(1)) {
+            let run = (keys[start..].iter().zip(1..))
+                .take_while(|(k, i)| int(k) == Some(*i))
+                .count();
+            for n in 1..=run {
+                let prefix = (u64::MAX >> (64 - n)) << start;
+                sequence = sequence.or(held.get().eq(u64v(prefix))?)?;
+            }
+        }
+        let names = (keys.iter().enumerate())
+            .filter(|(_, k)| name_of(k).is_some())
+            .fold(0, |mask, (j, _)| mask | 1 << j);
+        let record = held.get().bit_and(u64v(!names))?.eq(u64v(0))?;
+        let sequence = b.let_val("sequence", sequence)?;
+        let record = b.let_val("record", record.and(sequence.get().logical_not()?)?)?;
+        Ok(Self { sequence, record })
+    }
+}
+
+fn bit(mask: StagedVal, j: usize) -> BuildResult<StagedVal> {
+    mask.shift_right(u64v(j as u64))?
+        .bit_and(u64v(1))?
+        .ne(u64v(0))
+}
+
+/// The text of a string TLC writes as a record field
+fn name_of(key: &CanonValue) -> Option<String> {
+    match key.node() {
+        Node::Str(s) => Some(Reader.str_text(s).to_owned()).filter(|s| is_name(s)),
+        Node::Int(_)
+        | Node::Bool(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => None,
+    }
+}
+
 impl Lowering<'_> {
     /// The register `key` names as the runtime holds it
     fn register(&self, key: &StartupRegister) -> LR<i64> {
@@ -78,20 +142,19 @@ impl Lowering<'_> {
 }
 
 impl Ctx<'_> {
-    /// The number the runtime knows the print, register write or register read at `site` by: its
-    /// own where a slot walk does it, and 0 in an invariant, which the runtime does each time the
-    /// search checks it
-    fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
+    /// What the runtime knows the print, register write or register read at `site` by: its number
+    /// and its place in the loops around it where a slot walk does it, and zeros in an invariant,
+    /// which the runtime does each time the search checks it
+    fn effect_name(&self, b: &mut BlockBuilder<'_, '_>, site: &EffectSite) -> LR<[StagedVal; 2]> {
         let in_slot = matches!(
             self.role,
             Role::Slot(Delivery::Search(_) | Delivery::Build(_))
         );
         match (site.phase, site.number) {
-            (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
-            (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => Ok(u64v(0)),
-            (EffectPhase::Successor, None) => self.l.no_effect(
-                "a print or register access inside a loop over a set known only at run time",
-            ),
+            (EffectPhase::Successor, Some(n)) if in_slot => Ok([u64v(n), self.turn(b)?]),
+            (EffectPhase::State, None) if matches!(self.role, Role::Check(_)) => {
+                Ok([u64v(0), u64v(0)])
+            }
             (
                 EffectPhase::Successor
                 | EffectPhase::Init
@@ -104,6 +167,31 @@ impl Ctx<'_> {
         }
     }
 
+    /// The place of this iteration among all those of the loops around it, 0 outside a loop.
+    /// Stops the walk where a word cannot number them
+    fn turn(&self, b: &mut BlockBuilder<'_, '_>) -> LR<StagedVal> {
+        let Some((outer, inner)) = self.turns.split_first() else {
+            return Ok(u64v(0));
+        };
+        let (mut at, mut most) = (outer.at.clone(), u128::from(outer.most));
+        for turn in inner {
+            let last = turn.last.clone();
+            let size = last.clone().wrapping_add(u64v(1))?;
+            most = most * (u128::from(turn.most) + 1) + u128::from(turn.most);
+            if most > u128::from(u64::MAX) {
+                most = u128::from(u64::MAX);
+                let max = || u64v(u64::MAX);
+                let divisor = StagedVal::select(last.clone().eq(max())?, max(), size.clone())?;
+                let room = max().wrapping_sub(last)?.div_trunc(divisor)?;
+                let before = b.let_val("turns", at)?;
+                self.guard_fail(b, before.get().le(room)?, None)?;
+                at = before.get();
+            }
+            at = at.wrapping_mul(size)?.wrapping_add(turn.at.clone())?;
+        }
+        Ok(at)
+    }
+
     /// Lowers effect `e` where TLC evaluates it
     pub(super) fn effect(
         &mut self,
@@ -111,56 +199,64 @@ impl Ctx<'_> {
         e: &Effect,
         site: &EffectSite,
     ) -> LR<()> {
-        let fx = self.effect_number(site)?;
+        let name = self.effect_name(b, site)?;
         match e {
             Effect::WriteRegister { key, value } => {
                 let i = self.l.register(key)?;
                 let v = self.operand(value, &Rep::Int)?;
+                let [fx, at] = name;
                 Ok(b.host_stmt(
                     HostFn::RegSet,
-                    vec![StagedVal::bool(true), fx, StagedVal::i64(i), v],
+                    vec![StagedVal::bool(true), fx, at, StagedVal::i64(i), v],
                 )?)
             }
-            Effect::Print { value, label } => self.print(b, fx, &[label, value]),
-            Effect::PrintT { value } => self.print(b, fx, &[value]),
+            Effect::Print { value, label } => self.print(b, name, &[label, value]),
+            Effect::PrintT { value } => self.print(b, name, &[value]),
         }
     }
 
-    /// An invariant can run before Init's first write. Test presence at the read itself
-    /// so a short-circuited branch never faults
     pub(super) fn read_register(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         key: &StartupRegister,
         site: &EffectSite,
-        rep: &Rep,
     ) -> LR<StagedVal> {
-        if *rep != Rep::Int {
-            return self
-                .l
-                .no_effect("a register read of another form than an integer");
+        let [fx, at] = self.effect_name(b, site)?;
+        let i = StagedVal::i64(self.l.register(key)?);
+        Ok(StagedVal::host(HostFn::RegGet, vec![fx, at, i])?)
+    }
+
+    pub(super) fn register_set(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        key: &StartupRegister,
+        site: &EffectSite,
+    ) -> LR<StagedVal> {
+        let [fx, at] = self.effect_name(b, site)?;
+        let i = StagedVal::i64(self.l.register(key)?);
+        Ok(StagedVal::host(HostFn::RegHas, vec![fx, at, i])?)
+    }
+
+    /// The runtime holds the level of the state the search expands, 0 while it checks the
+    /// initial states
+    pub(super) fn read_level(&self, of: LevelOf) -> LR<StagedVal> {
+        let expanded = StagedVal::host(HostFn::Level, vec![])?;
+        match of {
+            LevelOf::Expanded => Ok(expanded),
+            LevelOf::Checked => Ok(expanded.wrapping_add(StagedVal::i64(1))?),
         }
-        let fx = self.effect_number(site)?;
-        let i = self.l.register(key)?;
-        if let Role::Check(code) = self.role {
-            let set = StagedVal::host(HostFn::RegHas, vec![fx.clone(), StagedVal::i64(i)])?;
-            b.guard(set, |b| {
-                b.ret(StagedVal::u32(
-                    warpspec_abi::FaultCause::EvalError.check_code(code),
-                ))
-            })?;
-        }
-        Ok(StagedVal::host(
-            HostFn::RegGet,
-            vec![fx, StagedVal::i64(i)],
-        )?)
     }
 
     /// A print of `vals`, `Print`'s two or `PrintT`'s one
-    fn print(&self, b: &mut BlockBuilder<'_, '_>, fx: StagedVal, vals: &[&CoreVal]) -> LR<()> {
+    fn print(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        [fx, at]: [StagedVal; 2],
+        vals: &[&CoreVal],
+    ) -> LR<()> {
         let tok = b.let_val(
             "tok",
-            StagedVal::host(HostFn::PrBegin, vec![StagedVal::bool(true), fx])?,
+            StagedVal::host(HostFn::PrBegin, vec![StagedVal::bool(true), fx, at])?,
         )?;
         let mut out = Printer {
             tok,
@@ -274,11 +370,7 @@ impl Ctx<'_> {
                 let first = b.let_val("first", StagedVal::bool(true))?;
                 for (j, c) in u.values(*k).iter().enumerate() {
                     let text = to_tlc_string(&Reader, c);
-                    let member = x
-                        .clone()
-                        .shift_right(u64v(j as u64))?
-                        .bit_and(u64v(1))?
-                        .ne(u64v(0))?;
+                    let member = bit(x.clone(), j)?;
                     let (tok, first) = (out.tok.clone(), first.clone());
                     b.if_then(member, |b| {
                         let sep = tok.clone();
@@ -394,10 +486,71 @@ impl Ctx<'_> {
                 out.text.push_str(">>");
                 Ok(())
             }
-            // a function on 1..n prints as a sequence and one on names as a record, which
-            // the key mask alone does not tell apart
+            Rep::Fun(k, r) => {
+                out.flush(b)?;
+                let keys = u.keys(*k);
+                let held = b.let_val("held", x.clone().field(0)?)?;
+                let cells = b.share("cells", x.field(1)?)?;
+                let shown = Shown::of(b, &held, keys)?;
+                b.if_else(
+                    shown.sequence.get(),
+                    |b| Printer::once(b, &out.tok, "<<"),
+                    |b| {
+                        b.if_else(
+                            shown.record.get(),
+                            |b| Printer::once(b, &out.tok, "["),
+                            |b| Printer::once(b, &out.tok, "("),
+                        )
+                    },
+                )?;
+                let first = b.let_val("first", StagedVal::bool(true))?;
+                for (j, key) in keys.iter().enumerate() {
+                    let present = bit(held.get(), j)?;
+                    let cell = cells.clone().index(u64v(j as u64))?;
+                    let text = to_tlc_string(&Reader, key);
+                    let name = name_of(key);
+                    let (tok, first, shown) = (&out.tok, &first, &shown);
+                    carry(|stop| {
+                        b.if_then(present, |b| {
+                            let comma = shown.sequence.get().or(shown.record.get())?;
+                            b.if_then(first.get().logical_not()?, |b| {
+                                b.if_else(
+                                    comma,
+                                    |b| Printer::once(b, tok, ", "),
+                                    |b| Printer::once(b, tok, " @@ "),
+                                )
+                            })?;
+                            b.assign_local(first, StagedVal::bool(false))?;
+                            b.if_then(shown.sequence.get().logical_not()?, |b| match &name {
+                                Some(name) => b.if_else(
+                                    shown.record.get(),
+                                    |b| Printer::once(b, tok, &format!("{name} |-> ")),
+                                    |b| Printer::once(b, tok, &format!("{text} :> ")),
+                                ),
+                                None => Printer::once(b, tok, &format!("{text} :> ")),
+                            })?;
+                            let mut p = Printer {
+                                tok: tok.clone(),
+                                text: String::new(),
+                            };
+                            stop.hold(self.print_rep(b, &mut p, cell, r))?;
+                            p.flush(b)
+                        })
+                    })?;
+                }
+                Ok(b.if_else(
+                    shown.sequence.get(),
+                    |b| Printer::once(b, &out.tok, ">>"),
+                    |b| {
+                        b.if_else(
+                            shown.record.get(),
+                            |b| Printer::once(b, &out.tok, "]"),
+                            |b| Printer::once(b, &out.tok, ")"),
+                        )
+                    },
+                )?)
+            }
             Rep::Handle => self.l.no_effect("a print of an arena value"),
-            Rep::Fun(..) => self.l.no_effect("a print of a function"),
         }
     }
 }

@@ -95,7 +95,9 @@ impl Visit<'_> for Bounds<'_> {
                 Stmt::Let { dst, sort, def } => {
                     let value = match def {
                         Def::Expr(expr) => self.evaluate(expr, sort),
-                        Def::ReadRegister { .. } => ValInfo::Unknown,
+                        Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_) => {
+                            ValInfo::Unknown
+                        }
                     };
                     (*dst, sort, value)
                 }

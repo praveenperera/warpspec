@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use crate::evaluation_order::{
     Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined, forces_compiled,
 };
-use crate::gen_error_class::transcript;
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, tlc, write_spec};
 
@@ -111,43 +110,11 @@ fn lambda_functions_fail_only_where_tlc_forces_them() {
     ]);
 }
 
-#[derive(Clone, Copy)]
-enum Decline {
-    Registers,
-    PrintedText,
-}
-
-fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
-    let (kind, reason, message) = match why {
-        Decline::Registers => (
-            "generation",
-            "unsupported",
-            "unsupported effect: the compilation is granted no effects",
-        ),
-        Decline::PrintedText => (
-            "runner",
-            "unsettled",
-            "result depends on TLC's Java set enumeration order",
-        ),
-    };
-    assert_eq!(code, Some(1), "{at}: {v}");
-    assert_eq!(v["result"], "stopped", "{at}: {v}");
-    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-    assert_eq!(v["error"]["reason"], reason, "{at}: {v}");
-    assert_eq!(v["error"]["message"], message, "{at}: {v}");
-    for answer in ["stats", "violation", "trace", "lasso_trace"] {
-        assert!(v[answer].is_null(), "{at}: {v}");
-    }
-    assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
-}
-
 struct PickedCase {
     name: &'static str,
     body: &'static str,
     want: (u64, u64, u64),
     prints: &'static [&'static str],
-    /// Why the forced compiled backends decline it
-    declined: Decline,
 }
 
 const TUPLE_REGISTER: PickedCase = PickedCase {
@@ -160,7 +127,6 @@ Next == x < 1 /\ x' = <<x, [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE
 Inv == x <= 1",
     want: (2, 2, 2),
     prints: &[],
-    declined: Decline::Registers,
 };
 
 crate::support::case_tests! {
@@ -178,7 +144,6 @@ Next == x < 1 /\ x' = [a |-> x, b |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN B
 Inv == x <= 1"#,
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     multi_var_register_domain => PickedCase {
         name: "MultiVarRegisterDomain",
@@ -190,7 +155,6 @@ Next == x < 1 /\ x' = <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {})
 Inv == x \in {0, 11}",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     nested_picked_register_domain => PickedCase {
         name: "NestedPickedRegisterDomain",
@@ -202,7 +166,6 @@ Next == x < 1 /\ x' = <<x, [r |-> [t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLE
 Inv == x <= 1"#,
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     trailing_element_before_body => PickedCase {
         name: "TrailingElementBeforeBody",
@@ -214,7 +177,6 @@ Next == x < 1 /\ x' = <<[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELSE {}
 Inv == x \in {0, 10}",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     multi_var_picked_domain => PickedCase {
         name: "MultiVarPickedDomain",
@@ -226,7 +188,6 @@ Next == x < 1 /\ DOMAIN <<x, [a \in (IF TLCSet(0, TLCGet(0) + 1) THEN {1} ELSE {
 Inv == x \in {0, 11}",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     if_picked_register_domain => PickedCase {
         name: "IfPickedRegisterDomain",
@@ -238,7 +199,6 @@ Next == x < 1 /\ x' = <<x, IF TLCSet(0, TLCGet(0) + 1) THEN [t \in (IF TLCSet(0,
 Inv == x \in {0, 11}",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     except_picked_register_domain => PickedCase {
         name: "ExceptPickedRegisterDomain",
@@ -250,7 +210,6 @@ Next == x < 1 /\ x' = <<x, [[t \in (IF TLCSet(0, TLCGet(0) + 1) THEN BOOLEAN ELS
 Inv == x <= 1",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     confirm_except_at_rewrap => PickedCase {
         name: "ConfirmExceptAtRewrap",
@@ -265,7 +224,6 @@ Next == x = 0 /\ x' =
 Inv == x <= 1",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     except_at_case_rewrap => PickedCase {
         name: "ExceptAtCaseRewrap",
@@ -280,7 +238,6 @@ Next == x = 0 /\ x' =
 Inv == x <= 1",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     except_at_materialized => PickedCase {
         name: "ExceptAtMaterialized",
@@ -295,7 +252,6 @@ Next == x = 0 /\ x' =
 Inv == x <= 1",
         want: (2, 2, 2),
         prints: &[],
-        declined: Decline::Registers,
     },
     tuple_print_domain => PickedCase {
         name: "TuplePrintDomain",
@@ -306,7 +262,6 @@ Next == x < 1 /\ x' = <<x, [t \in Print(<<"domain", x>>, BOOLEAN) |-> x + 1]>>[2
 Inv == x <= 1"#,
         want: (2, 2, 2),
         prints: &[r#"<<"domain", 0>>  {FALSE, TRUE}"#],
-        declined: Decline::PrintedText,
     },
     record_print_domain => PickedCase {
         name: "RecordPrintDomain",
@@ -317,7 +272,6 @@ Next == x < 1 /\ x' = [a |-> x, b |-> [t \in Print(<<"domain", x>>, BOOLEAN) |->
 Inv == x <= 1"#,
         want: (2, 2, 2),
         prints: &[r#"<<"domain", 0>>  {FALSE, TRUE}"#],
-        declined: Decline::PrintedText,
     },
 }
 
@@ -345,10 +299,6 @@ fn check_picked(case: PickedCase) {
         ]);
         let v = json(&out);
         let at = format!("{} {backend}", case.name);
-        if forces_compiled(backend) {
-            assert_declined(&at, out.status.code(), &v, case.declined);
-            continue;
-        }
         let want = Answer::passed(case.want).printing(case.prints);
         assert_answer(&at, out.status.code(), &v, &want);
     }
@@ -386,19 +336,13 @@ Inv == x = 0";
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(backend, out.status.code(), &v, Decline::Registers);
-        } else {
-            assert_answer(
-                backend,
-                out.status.code(),
-                &v,
-                &Answer::violated("Inv", (2, 2, 2), &[json!({"x":"0"}), json!({"x":"1"})]),
-            );
-        }
-        let Some((code, text)) = transcript(dir.path(), backend, &["TupleRegisterTrace"]) else {
-            continue;
-        };
+        assert_answer(
+            backend,
+            out.status.code(),
+            &v,
+            &Answer::violated("Inv", (2, 2, 2), &[json!({"x":"0"}), json!({"x":"1"})]),
+        );
+        let (code, text) = tlc(dir.path(), backend, &["TupleRegisterTrace"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
             text.contains("Error: Invariant Inv is violated.")
@@ -419,10 +363,7 @@ Inv == x = 0";
         );
     }
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let Some((code, text)) = transcript(dir.path(), backend, &["-tool", TUPLE_REGISTER.name])
-        else {
-            continue;
-        };
+        let (code, text) = tlc(dir.path(), backend, &["-tool", TUPLE_REGISTER.name]);
         assert_eq!(code, Some(0), "{backend}: {text}");
         assert!(
             text.contains("2 states generated, 2 distinct states found"),

@@ -822,19 +822,8 @@ fn reading_the_level_keeps_the_first_failing_liveness_atom() {
             }
             let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, cfg, b, extra);
             let at = format!("NextLevel {b} {extra:?}");
-            // spill requires a compiled search even under automatic selection
-            if forces_compiled(b) || !extra.is_empty() {
-                let message = if forces_compiled(b) {
-                    r#"unsupported effect: the named TLC register "level""#
-                } else {
-                    r#"compact tables, spill budgets and fixed frontiers require a compiled CPU search. Compilation stopped because unsupported effect: the named TLC register "level""#
-                };
-                assert_declined(&at, code, &v, Decline::Generation(message));
-                assert_eq!(v["error"]["message"], message, "{at}: {v}");
-            } else {
-                assert_atom_error(&at, code, &v, "StateGoal: state predicate 0", (2, 2, 1));
-                assert_eq!(closing(&v)["depth"], 2, "{at}: {v}");
-            }
+            assert_atom_error(&at, code, &v, "StateGoal: state predicate 0", (2, 2, 1));
+            assert_eq!(closing(&v)["depth"], 2, "{at}: {v}");
         }
     }
 }

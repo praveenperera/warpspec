@@ -98,12 +98,6 @@ fn x_trace(xs: &[&str]) -> Vec<Value> {
     xs.iter().map(|x| value!({"x": x})).collect()
 }
 
-/// Asserts `backend` declined for `why` before it printed anything
-fn assert_declined_silently(at: &str, code: Option<i32>, v: &Value, why: Decline) {
-    assert_declined(at, code, v, why);
-    assert!(prints(v).is_empty(), "{at}: {v}");
-}
-
 #[test]
 fn the_first_failing_initial_state_in_inits_order_wins() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -225,16 +219,12 @@ fn init_prints_once_and_a_refusal_prints_nothing() {
                 let out = run(&[&base[..], mode].concat());
                 let v = json(&out);
                 let at = format!("{backend} {mode:?}");
-                if forces_compiled(backend) || !mode.is_empty() {
-                    assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                } else {
-                    assert_answer(
-                        &at,
-                        out.status.code(),
-                        &v,
-                        &Answer::passed((1, 2, 1)).printing(want),
-                    );
-                }
+                assert_answer(
+                    &at,
+                    out.status.code(),
+                    &v,
+                    &Answer::passed((1, 2, 1)).printing(want),
+                );
             }
         }
     }
@@ -242,8 +232,6 @@ fn init_prints_once_and_a_refusal_prints_nothing() {
 
 #[test]
 fn each_successor_prints_in_order_or_compilation_stops_before_init() {
-    use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
-
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintRoom", PRINT_ROOM_TLA, PRINT_ROOM_CFG);
     let want = print_room_tlc();
@@ -274,17 +262,12 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("{backend} checkpoint={with_ck}");
-            if forces_compiled(backend) || with_ck {
-                assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
-            } else {
-                assert_answer(&at, out.status.code(), &v, &answer);
-                assert_eq!(crate::harness::closing(&v)["queue"], 15, "{at}: {v}");
-            }
+            assert_answer(&at, out.status.code(), &v, &answer);
+            assert_eq!(crate::harness::closing(&v)["queue"], 15, "{at}: {v}");
         }
     }
 
-    // the generator reports its typed lowering error on stderr and emits no model
+    // the generator emits the model its search runs
     let model = dir.path().join("model.rs");
     let lir = dir.path().join("model.lir");
     let generated = gen_cmd()
@@ -295,18 +278,11 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
         .arg(&lir)
         .output()
         .expect("run the generator");
-    let refusal = LowerError::Declined(DeclineReason::UnsupportedEffect {
-        op: None,
-        why: "the compilation is granted no effects".into(),
-    });
-    assert_eq!(generated.status.code(), Some(1), "{generated:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&generated.stderr).trim(),
-        format!("error: {refusal:?}")
-    );
-    assert!(generated.stdout.is_empty(), "{generated:?}");
-    for artifact in [model, lir, dir.path().join("model.json")] {
-        assert!(!artifact.try_exists().unwrap(), "{}", artifact.display());
+    assert_eq!(generated.status.code(), Some(0), "{generated:?}");
+    let source = std::fs::read_to_string(&model).expect("the generated model");
+    assert!(source.contains("rt::pr_begin("), "{source}");
+    for artifact in [lir, dir.path().join("model.json")] {
+        assert!(artifact.try_exists().unwrap(), "{}", artifact.display());
     }
 }
 
@@ -369,10 +345,6 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
                 let out = run(&[&base[..], mode].concat());
                 let v = json(&out);
                 let at = format!("{name} on {backend} {label}");
-                if forces_compiled(backend) {
-                    assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                    continue;
-                }
                 assert_answer(&at, out.status.code(), &v, &want);
             }
         }
@@ -397,7 +369,6 @@ fn compact_prints_each_invariant_check_once() {
             "LevelPrint",
             "---- MODULE LevelPrint ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ x' = x + 1 /\\ y' = TLCGet(\"level\")' * 10 + TLCGet(\"level\")\nInv == PrintT(<<x, y>>)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            Decline::Effects,
             Answer::passed((4, 4, 4)).printing(&[
                 "<<0, 0>>",
                 "<<1, 21>>",
@@ -409,11 +380,10 @@ fn compact_prints_each_invariant_check_once() {
             "Stop",
             "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == \\/ x = 0 /\\ x' \\in 1..8 /\\ y' = 0\n        \\/ x \\in 1..8 /\\ y = 0 /\\ x' = x /\\ y' \\in 1..20\n        \\/ x = 8 /\\ y = 0 /\\ PrintT(\"later\") /\\ UNCHANGED <<x, y>>\nInv == (x = 8 /\\ y = 20) => (PrintT(\"invariant stopping\") /\\ FALSE)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            Decline::Effects,
             Answer::violated("Inv", (169, 169, 3), &stop).printing(&["\"invariant stopping\""]),
         ),
     ];
-    for (name, tla, cfg, why, want) in cases {
+    for (name, tla, cfg, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
         for backend in ["jit", "rustc"] {
             let out = run(&[
@@ -430,7 +400,7 @@ fn compact_prints_each_invariant_check_once() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_declined_silently(&format!("{name} {backend}"), out.status.code(), &v, why);
+            assert_answer(&format!("{name} {backend}"), out.status.code(), &v, &want);
         }
         default_check(name, &tla, &cfg, &want);
     }
@@ -459,7 +429,6 @@ fn the_spill_tier_refuses_a_model_that_prints() {
             "---- MODULE Rerun ----\nEXTENDS Integers, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ PrintT(<<\"from\", x, y>>) /\\ x' = x + 1 /\\ \\E k \\in 1..20 : y' = y * 20 + k\n====\n".to_string(),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n".to_string(),
             Answer::passed((8421, 8421, 4)).printing(&rerun),
-            Decline::Effects,
         ),
         (
             "LaterInv",
@@ -467,17 +436,15 @@ fn the_spill_tier_refuses_a_model_that_prints() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n".to_string(),
             // the search prints the line once and each of the two recovery walks again
             Answer::violated("Inv", (3, 3, 3), &violated).printing(&[r#"<<"later", 0>>"#; 3]),
-            Decline::Effects,
         ),
         (
             "SymPrint",
             SYM_PRINT_TLA.to_string(),
             SYM_PRINT_CFG.to_string(),
             sym_print_tlc(),
-            Decline::Effects,
         ),
     ];
-    for (name, tla, cfg, want, why) in specs {
+    for (name, tla, cfg, want) in specs {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, &cfg);
         for backend in ["jit", "rustc"] {
             let _ = std::fs::remove_dir_all(&spill);
@@ -503,7 +470,7 @@ fn the_spill_tier_refuses_a_model_that_prints() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_declined_silently(&format!("{name} {backend}"), out.status.code(), &v, why);
+            assert_answer(&format!("{name} {backend}"), out.status.code(), &v, &want);
         }
         default_check(name, &tla, &cfg, &want);
     }
@@ -541,7 +508,7 @@ fn a_symmetric_copy_stops_no_compact_print() {
             "--json",
         ]);
         let v = json(&out);
-        assert_declined_silently(backend, out.status.code(), &v, Decline::Effects);
+        assert_answer(backend, out.status.code(), &v, &sym_print_tlc());
     }
     default_check("SymPrint", &tla, &cfg, &sym_print_tlc());
 }
@@ -561,6 +528,8 @@ fn a_failing_waiting_state_stops_the_prints() {
     );
     let tlc: Vec<String> = (0..=130).map(|i| i.to_string()).collect();
     let tlc: Vec<&str> = tlc.iter().map(String::as_str).collect();
+    let trace = x_trace(&["0", "130"]);
+    let want = Answer::violated("Inv", (131, 131, 2), &trace).printing(&tlc);
     for backend in ["jit", "rustc"] {
         let out = run(&[
             "check",
@@ -578,9 +547,7 @@ fn a_failing_waiting_state_stops_the_prints() {
         ]);
         let v = json(&out);
         let at = format!("Budget {backend}");
-        assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
+        assert_answer(&at, out.status.code(), &v, &want);
     }
-    let trace = x_trace(&["0", "130"]);
-    let want = Answer::violated("Inv", (131, 131, 2), &trace).printing(&tlc);
     default_check("Budget", &budget_tla, &budget_cfg, &want);
 }

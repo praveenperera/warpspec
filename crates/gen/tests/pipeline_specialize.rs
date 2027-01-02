@@ -369,8 +369,8 @@ impl Sink for Collect {
 struct TestRt {
     starting: bool,
     regs: BTreeMap<i64, i64>,
-    done: Vec<u64>,
-    reads: Vec<(u64, Option<i64>)>,
+    done: Vec<(u64, u64)>,
+    reads: Vec<((u64, u64), Option<i64>)>,
     on: bool,
     parts: Vec<String>,
     cur: Vec<u8>,
@@ -378,26 +378,26 @@ struct TestRt {
 }
 
 impl TestRt {
-    fn fresh(&mut self, fx: u64) -> bool {
+    fn fresh(&mut self, fx: u64, at: u64) -> bool {
         if self.starting || fx == 0 {
             return true;
         }
-        if self.done.contains(&fx) {
+        if self.done.contains(&(fx, at)) {
             return false;
         }
-        self.done.push(fx);
+        self.done.push((fx, at));
         true
     }
 
-    fn read(&mut self, fx: u64, i: i64) -> Option<i64> {
+    fn read(&mut self, fx: u64, at: u64, i: i64) -> Option<i64> {
         let now = self.regs.get(&i).copied();
         if fx == 0 {
             return now;
         }
-        if let Some(&(_, v)) = self.reads.iter().find(|(f, _)| *f == fx) {
+        if let Some(&(_, v)) = self.reads.iter().find(|(f, _)| *f == (fx, at)) {
             return v;
         }
-        self.reads.push((fx, now));
+        self.reads.push(((fx, at), now));
         now
     }
 
@@ -405,18 +405,18 @@ impl TestRt {
         let a = |i: usize| args[i].bits().expect("a scalar argument") as u64;
         match f {
             HostFn::Level => return Value::int(Int::I64, 0),
-            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1) as i64).is_some()),
+            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1), a(2) as i64).is_some()),
             HostFn::RegGet => {
-                let v = self.read(a(0), a(1) as i64).unwrap_or(0);
+                let v = self.read(a(0), a(1), a(2) as i64).unwrap_or(0);
                 return Value::int(Int::I64, v.into());
             }
             HostFn::RegSet => {
-                if a(0) != 0 && self.fresh(a(1)) {
-                    self.regs.insert(a(2) as i64, a(3) as i64);
+                if a(0) != 0 && self.fresh(a(1), a(2)) {
+                    self.regs.insert(a(3) as i64, a(4) as i64);
                 }
             }
             HostFn::PrBegin => {
-                self.on = a(0) != 0 && self.fresh(a(1));
+                self.on = a(0) != 0 && self.fresh(a(1), a(2));
                 self.parts.clear();
                 self.cur.clear();
             }
@@ -477,10 +477,10 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
         };
     }
     entry!(level, Level, i64,);
-    entry!(has, RegHas, u8, x: u64, i: i64);
-    entry!(get, RegGet, i64, x: u64, i: i64);
-    entry!(set, RegSet, u64, on: u8, x: u64, i: i64, v: i64);
-    entry!(begin, PrBegin, u64, on: u8, x: u64);
+    entry!(has, RegHas, u8, x: u64, at: u64, i: i64);
+    entry!(get, RegGet, i64, x: u64, at: u64, i: i64);
+    entry!(set, RegSet, u64, on: u8, x: u64, at: u64, i: i64, v: i64);
+    entry!(begin, PrBegin, u64, on: u8, x: u64, at: u64);
     entry!(text, PrText, u64, t: u64, on: u8, w: u64, n: u32);
     entry!(int, PrInt, u64, t: u64, on: u8, v: i64);
     entry!(next, PrNext, u64, t: u64, on: u8);

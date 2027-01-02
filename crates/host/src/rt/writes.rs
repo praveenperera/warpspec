@@ -50,6 +50,8 @@ impl RowWrites {
     }
 
     fn end_row(&mut self, registers: &RegisterFile) {
+        // one whose write the search took back may be unset again
+        self.now.retain(|(key, _)| registers.contains_key(key));
         if !self.now.is_empty() {
             push_uleb(&mut self.bytes, self.row - self.entered);
             push_uleb(&mut self.bytes, self.now.len() as u64);

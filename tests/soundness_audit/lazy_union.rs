@@ -616,7 +616,7 @@ fn a_union_operand_is_evaluated_once() {
     verify(
         &tla,
         &cfg,
-        Some(Decline::Effects),
+        None,
         Answer::violated_initially("Inv", &[json!({"x":"<<0, 0>>"})]),
     );
     let (tla, cfg) = write_spec(
@@ -625,12 +625,7 @@ fn a_union_operand_is_evaluated_once() {
         &module("InitUnionReplayGuard", "\n        /\\ x = <<0,0>>", ""),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Effects),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 /// `R(0)` is a call whose body is a set written out, which TLC builds, so OPCODE_cup puts it
@@ -1213,7 +1208,7 @@ fn a_universal_instance_runs_before_a_filter_tests_its_next_candidate() {
             &tla.replace("MODULE ForallFilter ", &format!("MODULE {name} ")),
             cfg_src,
         );
-        verify(&tla, &cfg, Some(Decline::Effects), want);
+        verify(&tla, &cfg, None, want);
     }
 }
 
@@ -1438,7 +1433,7 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         } else {
             Answer::violated_initially("Inv", &walked[1..])
         };
-        verify(&tla, &cfg, Some(Decline::Effects), want);
+        verify(&tla, &cfg, None, want);
     }
 
     // `{t \in {<<2,0>>, <<1,0>>} : ...}` normalizes the built set first in TLC (`OPCODE_sso`),
@@ -1453,12 +1448,7 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Effects),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 
     // TLC lists `{p : p \in S}` in order before the cap enumerates it, so `<<1,0>>` is tested
     // before `<<2,0>>` sets the register
@@ -1472,12 +1462,7 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Effects),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 /// TLC constructs `SetCapValue` (when neither operand is `Reducible`) and `SetDiffValue` (when
@@ -1806,7 +1791,7 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
                 "ForkFingerprintTouch" => Answer::passed((4, 4, 2)).printing(&listed),
                 _ => Answer::passed((3, 3, 2)).printing(&listed),
             };
-            verify(&tla, &cfg, Some(Decline::Effects), want);
+            verify(&tla, &cfg, None, want);
         }
     }
 
@@ -1832,7 +1817,7 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
         verify(
             &tla,
             &cfg,
-            Some(Decline::Effects),
+            None,
             Answer::passed((3, 3, 2)).printing(&["<<2, 0>>", "<<1, 0>>", "<<2, 0>>"]),
         );
     }

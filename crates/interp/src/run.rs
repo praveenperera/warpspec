@@ -756,11 +756,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             && (!self.prog.prop_parts.is_empty() || self.needs_tlc_runtime())
     }
 
-    /// Whether TLC's message stream needs the original runtime during search
-    ///
-    /// A compiled claim has no temporal transcript or ordered effects. Composition
-    /// itself only needs the JVM property included in the startup projection.
+    /// Whether the search touches anything of TLC's runtime, prints and registers included
     pub fn needs_tlc_runtime(&self) -> bool {
+        self.transcript_needs_interpreter() || reach::observes_runtime(&self.m)
+    }
+
+    /// Whether TLC's message stream holds events that no compiled claim carries
+    ///
+    /// A claim carries the prints of its search and where each belongs. It has no temporal
+    /// transcript, draws or host reads. Composition itself only needs the JVM property
+    /// included in the startup projection.
+    pub fn transcript_needs_interpreter(&self) -> bool {
         // the wire path has neither a TLC draw transcript nor initial and action property events
         if let Some(walk) = &self.phase.walk
             && (walk.options.refuse_draws
@@ -774,7 +780,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         {
             return true;
         }
-        reach::observes_runtime(&self.m)
+        reach::observes_host(&self.m)
     }
 
     /// Bind a detached projection only if this machine ran its startup

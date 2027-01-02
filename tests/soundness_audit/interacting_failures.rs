@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, transcript};
+use crate::gen_error_class::Answer;
 use crate::harness::{AUTO_COLD, json as parse, refusal_kind, run};
 use crate::support::{Run, arg, check_every_run, tlc, write_spec};
 
@@ -665,12 +665,7 @@ fn the_alias_replays_the_startup_draw() {
         let at = format!("{run:?}: {v}");
         match run {
             // the search prints, so these stop after only the startup print
-            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
-                let drawn = v["prints"][0].as_str().unwrap_or_default().to_string();
-                assert!(drawn.starts_with("<<\"POST\", "), "{at}");
-                Decline::Effects.assert_after(&at, code, &v, &[&drawn]);
-            }
-            Run::Interp | Run::AutoCold | Run::AutoWarm => {
+            _ => {
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
                 let states = trace(&v).expect(&at);
@@ -1362,10 +1357,6 @@ fn a_full_table_keeps_the_startup_prints() {
         check_every_run(STARTUP_PRINT, cfg, &[], &["--threads", "1", "--slots", "3"])
     {
         let at = format!("{run:?}: {v}");
-        if compiled(run) {
-            Decline::Effects.assert_after(&at, code, &v, &["\"start\""]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{at}");
         assert_eq!(v["error"]["kind"], "capacity", "{at}");
         let steps = json!([
@@ -1657,7 +1648,8 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
     let lazy_dir = tempfile::tempdir().expect("temp dir");
     write_spec(lazy_dir.path(), "M", lazy_print_spec, lazy_print_cfg);
     for backend in ["interp", "jit", "rustc", AUTO_COLD] {
-        if let Some((code, text)) = transcript(lazy_dir.path(), backend, &["M"]) {
+        {
+            let (code, text) = tlc(lazy_dir.path(), backend, &["M"]);
             let at = format!("Lazy PrintT before overflow plain {backend}: {text}");
             assert_eq!(code, Some(75), "{at}");
             assert!(!text.contains("Overflow when computing"), "{at}");

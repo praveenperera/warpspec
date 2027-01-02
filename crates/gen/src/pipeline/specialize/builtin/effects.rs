@@ -9,13 +9,45 @@ use super::super::entries::{Evaluated, RawEntries};
 use super::super::env::{Bound, Env};
 use super::super::lexical::StateRead;
 use super::super::{
-    Fails, Halt, Mode, R, Raising, Spec, St, sorts, static_bool, static_int, static_str,
-    unsupported,
+    Fails, Halt, LeftByInit, Mode, R, Raising, Spec, St, sorts, static_bool, static_int,
+    static_str, unsupported,
 };
-use super::holds_set;
+
 use crate::pipeline::admission::Decline;
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, Sort};
+use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, LevelOf, Sort};
 use crate::pipeline::types::{DeclineReason, EffectGrant, FaultSite, TrapReason};
+
+#[derive(Clone, Copy)]
+enum RegisterOp {
+    Get,
+    Set,
+}
+
+impl RegisterOp {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Get => "TLCGet",
+            Self::Set => "TLCSet",
+        }
+    }
+
+    /// What TLC raises for a register below 0
+    fn negative_key(self) -> FaultCause {
+        match self {
+            Self::Get => FaultCause::EvalError,
+            Self::Set => FaultCause::ModuleError,
+        }
+    }
+}
+
+/// Declines a call of the checker's runtime in an expression the search evaluates as often as
+/// it likes
+fn outside_the_search() -> Halt {
+    Halt::from(DeclineReason::UnsupportedEffect {
+        op: None,
+        why: "an effect in the VIEW, a PROPERTY or an ENABLED".into(),
+    })
+}
 
 impl<'a> Spec<'a> {
     /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
@@ -75,17 +107,21 @@ impl<'a> Spec<'a> {
         Ok(converted)
     }
 
-    /// Declines printing a value holding a set: TLC prints a set in the form its Java value
-    /// has (`1..2`, a union not yet normalized), which canonical values do not keep
-    pub(super) fn printable(&self, v: &CoreVal) -> R<()> {
-        if holds_set(&sorts::of(v)) {
-            return Err(Halt::from(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: None,
-                why: "a print of a value holding a set, which TLC prints in its Java form".into(),
-            }));
+    /// Declines printing a set of integers TLC may hold as an interval, which it prints as
+    /// `1..2`. It prints any other set as its members in order, as a canonical value does
+    pub(super) fn printable(
+        &self,
+        v: &CoreVal,
+        (e, env, st): (&'a Expr, &Env<'a>, &St<'a>),
+    ) -> R<()> {
+        if !may_hold_interval(&sorts::of(v)) || self.form_scope(st).enumerated(self.input, e, env) {
+            return Ok(());
         }
-        Ok(())
+        Err(Halt::from(DeclineReason::IdentitySensitive {
+            op: None,
+            expr: None,
+            why: "a print of a set that TLC may hold, and print, as an interval".into(),
+        }))
     }
 
     pub(in crate::pipeline::specialize) fn require_effects(&self) -> R<()> {
@@ -106,14 +142,14 @@ impl<'a> Spec<'a> {
     pub(super) fn effect(&mut self, effect: Effect, mode: Mode) -> R<()> {
         self.require_effects()?;
         self.effect_gate(mode)?;
-        let site = self.b.effect_site(self.phase, self.loops > 0);
+        let site = self.b.effect_site(self.phase);
         self.b.effect(effect, site);
         Ok(())
     }
 
     /// Declines an effect where the runtime cannot run it as TLC does: in an atom the search
-    /// evaluates as often as it likes, inside a run-time loop of Init or Next, whose effects the
-    /// runtime does not number, or in an entry of a function TLC may leave unbuilt
+    /// evaluates as often as it likes, inside a run-time loop of Init, whose effects have no place
+    /// in Init's order, or in an entry of a function TLC may leave unbuilt
     fn effect_gate(&self, mode: Mode) -> R<()> {
         let why = match self.phase {
             _ if self.raising == Raising::Entry => {
@@ -132,12 +168,10 @@ impl<'a> Spec<'a> {
                     | Mode::WitnessPrime
             ) =>
             {
-                "an effect in the VIEW, a PROPERTY or an ENABLED"
+                return Err(outside_the_search());
             }
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor
-                if self.loops > 0 =>
-            {
-                "an effect inside a loop over a set known only at run time"
+            EffectPhase::Init | EffectPhase::InitCheck if self.loops > 0 => {
+                "an effect of Init inside a loop over a set known only at run time"
             }
             EffectPhase::Init
             | EffectPhase::InitCheck
@@ -155,13 +189,10 @@ impl<'a> Spec<'a> {
         if static_bool(&ok) == Some(true) {
             return Ok(self.bool(true));
         }
-        self.printable(msg)?;
+        // the interpreter evaluates a failed Assert again and says its message as TLC does
         let text = match msg {
             CoreVal::Static(c) => static_str(c).unwrap_or_else(|| to_tlc_string(&Reader, c)),
-            // the message TLC prints is the value, which no check label can hold
-            CoreVal::Dynamic(..) => {
-                return unsupported("an Assert whose message is known only at run time");
-            }
+            CoreVal::Dynamic(..) => "an Assert whose message is known only at run time".into(),
         };
         // TLC.Assert accepts only Boolean TRUE. A value of another kind raises
         // the same assertion with the same message as FALSE
@@ -179,13 +210,21 @@ impl<'a> Spec<'a> {
     }
 
     /// The register a TLCGet or TLCSet key names
-    pub(super) fn register(&mut self, key: &CoreVal) -> R<StartupRegister> {
+    fn register(
+        &mut self,
+        operator: RegisterOp,
+        key: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<StartupRegister> {
         let CoreVal::Static(k) = key else {
             return unsupported("a register key known only at run time");
         };
         match (static_int(key), static_str(k)) {
-            // TLC raises on a negative register, which no statement here models
-            (Some(i), _) if i < 0 => unsupported("a negative TLC register"),
+            (Some(i), _) if i < 0 => self.fail(
+                operator.negative_key(),
+                format!("{} of the negative register {i}", operator.name()),
+                id,
+            ),
             (Some(i), _) => Ok(StartupRegister::Index(i64::from(i))),
             // a named register has no compiled slot; under a dynamic guard (such as a short-
             // circuited invariant or a _POSSIBLE tracker after a raising constraint) it traps
@@ -202,7 +241,13 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn tlc_get(&mut self, key: CoreVal, mode: Mode, id: Option<ExprId>) -> R<CoreVal> {
-        let reg = self.register(&key)?;
+        if let CoreVal::Static(k) = &key
+            && static_str(k).as_deref() == Some("level")
+        {
+            return self.tlc_level(mode);
+        }
+        let reg = self.register(RegisterOp::Get, &key, id)?;
+        let unset = || format!("TLCGet({reg:?}) is not set");
         if let Some(regs) = &self.regs {
             self.init_reads = true;
             // Init runs in TLC's order, so the registers it reads are those startup and the
@@ -210,74 +255,89 @@ impl<'a> Spec<'a> {
             return match regs.get(&reg) {
                 Some(Ok(v)) => Ok(CoreVal::Static(v.clone())),
                 Some(Err(err)) => Err(super::super::admission(format!("register {reg:?}"), err)),
-                None => self.fail(
-                    FaultCause::EvalError,
-                    format!("TLCGet({reg:?}) is not set"),
-                    id,
-                ),
+                None => self.fail(FaultCause::EvalError, unset(), id),
             };
         }
-        // a register Init leaves unset or holding no integer is declined rather than read: TLC
-        // would raise on the first or give a value whose sort the walk cannot know. When no
-        // reachable expression writes any register and startup left it unset, TLC always raises
-        // EvalError if the read is reached
-        if !self.int_registers.contains(&reg) {
-            if !self.facts.effects.reached().writes_registers
-                && !self
-                    .input
-                    .startup
-                    .registers
-                    .iter()
-                    .any(|(key, _)| key == &reg)
-            {
-                return self.fail(
-                    FaultCause::EvalError,
-                    format!("TLCGet({reg:?}) is not set"),
-                    id,
-                );
-            }
+        let left = self.init_left.get(&reg).copied();
+        if left == Some(LeftByInit::Other) {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: format!("TLCGet of register {reg:?}, which Init leaves without an integer"),
             }));
         }
-        if self.effects == EffectGrant::Denied {
-            let why = match self.input.request.target().is_gpu() {
-                true => "a GPU target performs no print, register or random effect",
-                false => "the compilation is granted no effects",
-            };
-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: why.into(),
-            }));
+        if left.is_none() && !self.facts.effects.reached().writes_registers {
+            return self.fail(FaultCause::EvalError, unset(), id);
         }
+        self.require_effects()?;
         self.read_gate(&reg, mode)?;
-        let site = self.b.effect_site(self.phase, self.loops > 0);
+        // an invariant can run on an initial state before a later one's Init sets the register
+        let set_before = match self.phase {
+            EffectPhase::State => self
+                .input
+                .startup
+                .registers
+                .iter()
+                .any(|(key, _)| key == &reg),
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => left.is_some(),
+        };
+        if !set_before {
+            let site = self.b.effect_site(self.phase);
+            let set = self.b.register_set(reg.clone(), site);
+            self.check(set, FaultCause::EvalError, unset(), id)?;
+        }
+        let site = self.b.effect_site(self.phase);
         Ok(self.b.read_register(reg, site))
     }
 
-    /// Declines a register read where the runtime cannot read as TLC does: inside a loop of
-    /// Init or Next over a set known only at run time, whose reads the runtime does not
-    /// number. A check of a state reads the registers afresh each time, as TLC does, so its
-    /// read needs no number; the lowering declines one in the VIEW
+    /// `TLCGet("level")`, primed for the successor's
+    fn tlc_level(&mut self, mode: Mode) -> R<CoreVal> {
+        let of = match mode {
+            Mode::Next | Mode::Step => LevelOf::Expanded,
+            Mode::Primed | Mode::Candidate | Mode::State => LevelOf::Checked,
+            // TLC gives an initial state no level until it is made
+            Mode::Init => return self.int(0),
+            Mode::View
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post
+            | Mode::Witness
+            | Mode::WitnessPrime => return Err(outside_the_search()),
+        };
+        if self.regs.is_some() {
+            return match of {
+                LevelOf::Checked => self.int(1),
+                LevelOf::Expanded => unsupported("the level of a step where Init takes none"),
+            };
+        }
+        self.require_effects()?;
+        Ok(self.b.read_level(of))
+    }
+
+    /// Declines a register read where the runtime cannot read as TLC does. A check of a state
+    /// reads the registers afresh each time, as TLC does, so its read needs no number
     fn read_gate(&self, reg: &StartupRegister, mode: Mode) -> R<()> {
+        self.effect_gate(mode)?;
         match self.phase {
             EffectPhase::State => {
                 // startup can leave a value which the integer runtime cannot represent, even
-                // when Init overwrites it before Next. A missing register is guarded in LIR
-                if self.input.startup.registers.iter().any(|(key, value)| {
-                    key == reg && !matches!(value, Ok(v) if matches!(v.node(), warpspec_value::canon::Node::Int(_)))
-                }) {
+                // when Init overwrites it before Next
+                if self
+                    .input
+                    .startup
+                    .registers
+                    .iter()
+                    .any(|(key, value)| key == reg && LeftByInit::of(value) == LeftByInit::Other)
+                {
                     return Err(Halt::from(DeclineReason::UnsupportedEffect {
                         op: None,
-                        why: format!("an invariant reads register {reg:?}, which holds a non-integer at startup"),
+                        why: format!(
+                            "an invariant reads register {reg:?}, which holds a non-integer at startup"
+                        ),
                     }));
                 }
                 Ok(())
             }
-            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => {
-                self.effect_gate(mode)
-            }
+            EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => Ok(()),
         }
     }
 
@@ -286,9 +346,9 @@ impl<'a> Spec<'a> {
         key: CoreVal,
         value: CoreVal,
         st: &St,
-        _id: Option<ExprId>,
+        id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let reg = self.register(&key)?;
+        let reg = self.register(RegisterOp::Set, &key, id)?;
         match (&self.regs, &value) {
             (Some(_), CoreVal::Static(v)) => {
                 self.effect(
@@ -318,5 +378,21 @@ impl<'a> Spec<'a> {
             (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, st.mode)?,
         }
         Ok(self.bool(true))
+    }
+}
+
+/// Whether a value of sort `s` may hold a set of integers
+fn may_hold_interval(s: &Sort) -> bool {
+    match s {
+        Sort::Dynamic => true,
+        Sort::Set(e) => matches!(**e, Sort::Int) || may_hold_interval(e),
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => false,
+        Sort::Seq(e) => may_hold_interval(e),
+        Sort::Tuple(xs) => xs.iter().any(may_hold_interval),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(may_hold_interval)),
+        Sort::Record(fs) => fs.values().any(may_hold_interval),
+        Sort::Function { dom, range } => {
+            matches!(**dom, Sort::Set(_)) && may_hold_interval(dom) || may_hold_interval(range)
+        }
     }
 }

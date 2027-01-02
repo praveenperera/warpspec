@@ -483,18 +483,19 @@ fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
 #[test]
 fn a_model_that_writes_registers_is_never_searched_out_of_order() {
     // one state's 1,024 successors, and a level's last state's 4,096: a compiled search moves
-    // them to a table or a spill tier that checks them later than Next made them, where the
-    // registers have changed, so it is granted no effects and declines the model
+    // them to a table or a spill tier, and must still check each where TLC does, before the
+    // next one changes the registers
     for (spec, want) in [
         ("tests/specs/RegisterFan.tla", (1_025, 2_049, 2)),
         ("tests/specs/LevelEndFan.tla", (4_099, 8_196, 3)),
     ] {
-        declined_then_answered(
-            spec,
-            ("generation", "the compilation is granted no effects"),
-            0,
-            want,
-        );
+        for backend in ["jit", "rustc", "auto"] {
+            let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{spec} {backend}: {v}");
+            assert_eq!(counts(&v), want, "{spec} {backend}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{spec} {backend}: {v}");
+        }
     }
 }
 

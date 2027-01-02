@@ -274,8 +274,8 @@ impl<'a> Spec<'a> {
             B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
             B::Print => {
                 // TLC prints both arguments and returns the second
-                self.printable(&vals[0])?;
-                self.printable(&vals[1])?;
+                self.printable(&vals[0], (&args[0], env, st))?;
+                self.printable(&vals[1], (&args[1], env, st))?;
                 self.effect(
                     Effect::Print {
                         label: arg(0),
@@ -286,7 +286,7 @@ impl<'a> Spec<'a> {
                 Ok(arg(1))
             }
             B::PrintT => {
-                self.printable(&vals[0])?;
+                self.printable(&vals[0], (&args[0], env, st))?;
                 self.effect(Effect::PrintT { value: arg(0) }, st.mode)?;
                 Ok(self.bool(true))
             }

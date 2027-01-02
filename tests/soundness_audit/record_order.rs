@@ -190,7 +190,7 @@ fn a_view_keeps_a_record_in_a_set_literal_normalized() {
             totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
             trace: None,
         },
-        Some((Decline::Transcript, 1)),
+        Some((Decline::ToString, 1)),
     );
 }
 
@@ -230,7 +230,7 @@ fn a_kept_lazy_set_holds_its_record_normalized() {
                 ),
                 trace: None,
             },
-            Some((Decline::Transcript, 1)),
+            Some((Decline::ToString, 1)),
         );
     }
 }
@@ -258,7 +258,7 @@ fn a_view_keeps_a_lazy_functions_records_normalized() {
             totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
             trace: None,
         },
-        Some((Decline::Transcript, 1)),
+        Some((Decline::ToString, 1)),
     );
 }
 
@@ -281,7 +281,7 @@ fn a_kept_state_holds_its_records_normalized() {
             totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
             trace: None,
         },
-        Some((Decline::Transcript, 1)),
+        Some((Decline::ToString, 1)),
     );
 }
 
@@ -390,7 +390,7 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
             totals,
             trace: None,
         },
-        Some((Decline::Transcript, 2)),
+        Some((Decline::ToString, 2)),
     );
     for (name, f, last, first, second) in [
         (
@@ -428,7 +428,7 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
                 totals,
                 trace: None,
             },
-            Some((Decline::Transcript, 2)),
+            Some((Decline::ToString, 2)),
         );
     }
 }
@@ -458,7 +458,7 @@ fn a_state_memo_result_keeps_the_order_a_comparison_left() {
             totals: Some("3 states generated, 2 distinct states found, 0 states left on queue."),
             trace: None,
         },
-        Some((Decline::Transcript, 2)),
+        Some((Decline::ToString, 2)),
     );
 }
 

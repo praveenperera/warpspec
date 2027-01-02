@@ -7,5 +7,5 @@ pub const RT_ONE_WORKER: bool = true;
 pub const RT_PRINTS: bool = false;
 
 pub fn rt_start() {
-    warpspec_host::rt::reg_set(true, 0, 3, -8);
+    warpspec_host::rt::reg_set(true, 0, 0, 3, -8);
 }

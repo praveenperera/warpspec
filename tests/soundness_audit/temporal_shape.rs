@@ -373,11 +373,6 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        if forces_compiled(backend) {
-            let (code, v) = crate::support::check(&tla_p, &cfg_p, backend, &[]);
-            assert_declined("SafetyTemporalPrintOnce", code, &v, Decline::Effects);
-            continue;
-        }
         let out = run(&[
             "check",
             arg(&tla_p),

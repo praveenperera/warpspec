@@ -54,7 +54,7 @@ mod value;
 mod varying;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use outcome::{admission, decline, too_large, unsupported};
@@ -350,8 +350,7 @@ pub(crate) struct Spec<'a> {
     order: OperandOrder,
     /// TLC leaves constructors in the target of a function application lazy
     target: FunctionTarget,
-    /// How many run-time loops enclose the current point, inside which an effect has no
-    /// number
+    /// How many run-time loops enclose the current point
     loops: u32,
     /// Operator calls unfolded around the current point
     depth: u32,
@@ -363,12 +362,29 @@ pub(crate) struct Spec<'a> {
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
-    /// The registers that hold an integer once Init is done, which Next may read at run time:
-    /// Next writes only integers, so a read of one of these is an integer
-    int_registers: BTreeSet<StartupRegister>,
+    /// What Init and startup left in each register they set. The search writes only integers, so
+    /// a register they left unset holds one once it is set
+    init_left: BTreeMap<StartupRegister, LeftByInit>,
     /// Whether Init read a register, which a run replaying Init would have to read from the
     /// registers startup left
     init_reads: bool,
+}
+
+/// What a register holds when the search starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftByInit {
+    Integer,
+    /// A value the runtime's registers cannot hold
+    Other,
+}
+
+impl LeftByInit {
+    fn of(value: &RegisterValue) -> Self {
+        match value {
+            Ok(v) if matches!(v.node(), Node::Int(_)) => Self::Integer,
+            Ok(_) | Err(_) => Self::Other,
+        }
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -438,7 +454,7 @@ impl<'a> Spec<'a> {
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,
-            int_registers: BTreeSet::new(),
+            init_left: BTreeMap::new(),
             init_reads: false,
         };
         for v in &layout.schema.vars {

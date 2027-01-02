@@ -147,10 +147,6 @@ fn dfid_prints_all_of_init_before_the_constraint() {
         ] {
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitPrintDfid", tla, cfg, b, mode);
-            if forced(b) {
-                assert_declined(&at, code, &v, Decline::Effects);
-                continue;
-            }
             let answer = Answer::initial(12, &["x = 0"]).prints(prints);
             answer.assert(&at, code, &v);
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
@@ -216,13 +212,8 @@ fn an_initial_violation_stops_before_later_prints() {
             }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitEarlyPrint", &tla, cfg, b, mode);
-            if forced(b) || mode.contains(&"--compact") {
-                let why = if mode.contains(&"--simulate") {
-                    EFFECT_WALK
-                } else {
-                    Decline::Effects
-                };
-                assert_declined(&at, code, &v, why);
+            if forced(b) && mode.contains(&"--simulate") {
+                assert_declined(&at, code, &v, EFFECT_WALK);
                 continue;
             }
             assert_eq!(code, Some(12), "{at}: {v}");

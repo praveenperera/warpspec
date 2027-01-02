@@ -32,10 +32,8 @@ pub(crate) const EVERY_BACKEND: [&str; 4] = ["jit", "rustc", AUTO_COLD, "interp"
 /// internals, or from the order it explores states in, which the interpreter alone follows
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Decline {
-    /// It prints, sets a register or writes a file as the search runs
-    Effects,
-    /// TLC's output reports events of the search, such as prints, registers or temporal checks,
-    /// which `warpspec tlc` takes from the interpreter alone
+    /// TLC's output reports events of the search, such as temporal checks or random draws, which
+    /// `warpspec tlc` takes from the interpreter alone
     Transcript,
     /// It calls TLCSet where the search evaluates no action
     RegisterOutsideWalk,
@@ -52,9 +50,8 @@ impl Decline {
     /// What the refusal says
     fn message(self) -> String {
         match self {
-            Self::Effects => "the compilation is granted no effects".to_string(),
             Self::Transcript => {
-                "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".to_string()
+                "TLC's output for temporal properties, host reads and random draws requires the interpreter".to_string()
             }
             Self::RegisterOutsideWalk => {
                 "TLCSet in an invariant, a PROPERTY or the VIEW".to_string()
@@ -281,6 +278,36 @@ pub(crate) fn assert_verdict_declined(
     assert_answers(what, tla, cfg, others, answer);
 }
 
+/// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want`, and the whole
+/// `answer`, on every backend and storage mode
+pub(crate) fn assert_verdict_answers(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    want: Verdict,
+    answer: &Answer<'_>,
+) {
+    assert_verdict(what, tla, cfg, others, want);
+    for backend in EVERY_BACKEND {
+        for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
+            answer.assert(&format!("{what} on {at}"), code, &v);
+        }
+    }
+}
+
+/// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
+/// whole `answer`, on every backend under exact, `--compact` and `--spill` storage
+pub(crate) fn assert_every_run_answers(
+    module: &str,
+    extra: &[&str],
+    want: Tlc,
+    answer: &Answer<'_>,
+) {
+    for_each_storage(module, extra, |at, _, code, v| answer.assert(at, code, v));
+    assert_every_run(module, extra, &Expect::everywhere(want));
+}
+
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
 /// whole `answer`, on the interpreter and the default backend, and that each compiled search
 /// asked for by name declines it for `why` under exact, `--compact` and `--spill` storage
@@ -295,6 +322,24 @@ pub(crate) fn assert_every_run_declined(
         tier0: want,
         ..Expect::everywhere(Tlc::Refused)
     };
+    for_each_storage(module, extra, |at, backend, code, v| {
+        if forced(backend) {
+            why.assert(at, code, v);
+        } else {
+            answer.assert(at, code, v);
+        }
+    });
+    assert_every_run(module, extra, &expect);
+}
+
+/// Checks the fixture `module` with the extra flags `extra` on every backend, with exact storage
+/// on all and `--compact` and `--spill` where a compiled search is asked for by name, giving
+/// `inspect` the run's label, backend, exit code and report
+fn for_each_storage(
+    module: &str,
+    extra: &[&str],
+    mut inspect: impl FnMut(&str, &str, Option<i32>, &Value),
+) {
     let dir = tempfile::tempdir().expect("a temp dir");
     for backend in EVERY_BACKEND {
         let spill = dir.path().join(format!("spill-{backend}"));
@@ -314,14 +359,9 @@ pub(crate) fn assert_every_run_declined(
                 .collect();
             let (code, v) = check_fixture_with(module, &args);
             let at = format!("{module} {extra:?} on {backend} {storage:?}");
-            if forced(backend) {
-                why.assert(&at, code, &v);
-            } else {
-                answer.assert(&at, code, &v);
-            }
+            inspect(&at, backend, code, &v);
         }
     }
-    assert_every_run(module, extra, &expect);
 }
 
 fn xs(v: &Value) -> Vec<i64> {

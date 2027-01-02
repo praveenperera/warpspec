@@ -74,7 +74,6 @@ impl Decline {
                 ))
             }
             Decline::UnnamedJavaMethod => one(": a Java method without a proven operand plan"),
-            Decline::Effects => one("the compilation is granted no effects"),
         }
     }
 }
@@ -304,6 +303,15 @@ pub fn assert_verdict_declined(what: &str, tla: &str, cfg: &str, why: Decline, w
     }
 }
 
+/// Asserts `tla` with `cfg` gives TLC's whole `want` on every backend and storage mode
+pub fn assert_every_mode(what: &str, tla: &str, cfg: &str, want: Answer) {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            assert_answer(&format!("{what} on {mode}"), code, &v, &want);
+        }
+    }
+}
+
 /// Checks `tla` with `cfg` as [`check_all_modes`] does, asserting TLC's `want` on the default
 /// backend, while the forced compiled backends decline for `why` in every storage mode.
 /// Returns the default backend's report
@@ -412,17 +420,13 @@ fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
             assert_eq!(v["stats"]["depth"], 1);
             assert!(v["trace"].is_null());
         };
-        breadth_first_past(&tla, cfg, &[], writes.then_some(Decline::Effects), passed);
+        breadth_first_past(&tla, cfg, &[], None, passed);
         let dir = tempfile::tempdir().unwrap();
         let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
         for backend in ["jit", "rustc"] {
             for flags in modes(dir.path(), backend).into_iter().skip(1) {
                 let (code, v) = check(&p, &f, backend, &flags);
-                if writes {
-                    assert_declined(backend, code, &v, Decline::Effects);
-                } else {
-                    passed(&v, code);
-                }
+                passed(&v, code);
             }
         }
     }

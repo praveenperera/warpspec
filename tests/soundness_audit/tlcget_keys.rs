@@ -159,10 +159,6 @@ fn a_key_that_prints_is_evaluated_once() {
     );
     for backend in EVERY_BACKEND {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        if forced(backend) {
-            crate::gen_error_class::Decline::Effects.assert(backend, code, &v);
-            continue;
-        }
         let answer = Answer::new(0, (1, 2, 1)).prints(&["<<\"c\", 1>>  \"-Dnope\""]);
         answer.assert(backend, code, &v);
     }

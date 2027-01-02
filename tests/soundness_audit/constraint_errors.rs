@@ -91,10 +91,6 @@ fn a_constraint_error_preserves_pre_error_prints() {
             ]);
             let v = json(&out);
             let at = format!("{name} on {b}");
-            if forced(b) {
-                Decline::Effects.assert(&at, out.status.code(), &v);
-                continue;
-            }
             want.assert(&at, out.status.code(), &v);
             assert_eq!(v["error"]["kind"], "init_evaluation", "{name} on {b}: {v}");
         }
@@ -270,9 +266,6 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     ("LateCut", "continue") if forced(b) => Some(Decline::Generation(
                         "continued checks with properties or runtime effects require the interpreter",
                     )),
-                    ("LateCut", _) if forced(b) || mode.contains(&"--compact") => {
-                        Some(Decline::Effects)
-                    }
                     _ => None,
                 };
                 if let Some(why) = decline {

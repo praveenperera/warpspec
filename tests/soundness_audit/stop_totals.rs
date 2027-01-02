@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, transcript};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, tlc, write_spec};
 
@@ -214,9 +214,7 @@ fn placing_the_stop_again_repeats_no_print() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
     for b in BACKENDS {
-        let Some((code, text)) = transcript(d, b, &["MidLevelPrint"]) else {
-            continue;
-        };
+        let (code, text) = tlc(d, b, &["MidLevelPrint"]);
         assert_eq!(code, Some(12), "{b}: {text}");
         let expands: Vec<&str> = text
             .lines()
@@ -244,10 +242,7 @@ fn a_register_writer_s_stop_is_placed() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(d, "MidLevelSet", (MID_LEVEL_SET, cfg), b, &[]);
-        let Some((tlc_code, text)) = transcript(d, b, &["MidLevelSet"]) else {
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        };
+        let (tlc_code, text) = tlc(d, b, &["MidLevelSet"]);
         assert_eq!(tlc_code, Some(12), "{b}: {text}");
         assert!(
             text.contains("7 states generated, 5 distinct states found, 2 states left on queue."),

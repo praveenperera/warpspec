@@ -207,10 +207,10 @@ typedef struct {
    before it returned */
 typedef struct {
     int64_t (*level)(void);
-    bool (*reg_has)(uint64_t fx, int64_t i);
-    int64_t (*reg_get)(uint64_t fx, int64_t i);
-    uint64_t (*reg_set)(bool on, uint64_t fx, int64_t i, int64_t v);
-    uint64_t (*pr_begin)(bool on, uint64_t fx);
+    bool (*reg_has)(uint64_t fx, uint64_t at, int64_t i);
+    int64_t (*reg_get)(uint64_t fx, uint64_t at, int64_t i);
+    uint64_t (*reg_set)(bool on, uint64_t fx, uint64_t at, int64_t i, int64_t v);
+    uint64_t (*pr_begin)(bool on, uint64_t fx, uint64_t at);
     uint64_t (*pr_text)(uint64_t tok, bool on, uint64_t word, uint32_t n);
     uint64_t (*pr_int)(uint64_t tok, bool on, int64_t v);
     uint64_t (*pr_next)(uint64_t tok, bool on);

@@ -508,12 +508,12 @@ unsafe extern "C" fn dirty_error_init(
     _emit: EmitState,
     _user: *mut c_void,
 ) -> u32 {
-    rt::reg_set(true, 1, 7, 42);
+    rt::reg_set(true, 1, 0, 7, 42);
     1
 }
 
 unsafe extern "C" fn dirty_emit_init(_ctx: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
-    rt::reg_set(true, 1, 9, 99);
+    rt::reg_set(true, 1, 0, 9, 99);
     let state = [0u64];
     // SAFETY: `emit` is the host's init callback for 1-word states
     unsafe { emit(user, state.as_ptr()) };

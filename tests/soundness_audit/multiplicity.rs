@@ -692,13 +692,6 @@ fn default_successor_overflow_keeps_the_module_exit_and_trace() {
                 "--json",
             ]);
             let v = json(&out);
-            if cfg == "Level" && forced(backend) {
-                // Level picks its branch by TLCGet("level"), which no compiled search reads
-                let why =
-                    Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
-                assert_declined(&format!("{backend} {cfg}"), out.status.code(), &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
             assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
             assert_eq!(v["error"]["computing"], computing, "{v}");

@@ -1076,7 +1076,7 @@ Inv == x < 5",
             &[0, 1, 2, 3, 4, 5][..],
             (6, 6, 6),
             None,
-            "unsupported effect: the compilation is granted no effects",
+            None,
         ),
         (
             r#"P(l) == l = TRUE /\ ((x' = x) \cdot (l /\ x' = 1))
@@ -1086,7 +1086,7 @@ Inv == x < 1"#,
             &[0, 1][..],
             (2, 3, 2),
             Some((2, 2, 2)),
-            EFFECTFUL_COMPOSITION,
+            Some(EFFECTFUL_COMPOSITION),
         ),
     ] {
         let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n");
@@ -1100,12 +1100,12 @@ Inv == x < 1"#,
             for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
                 let (code, v) = crate::support::check(&spec, &conf, b, &extra);
                 let at = format!("{body} {b} {args:?}");
-                if forced(b) {
-                    let why = if args == simulation {
-                        INTERPRETED_WALK
-                    } else {
-                        decline
-                    };
+                let declined = if args == simulation {
+                    Some(INTERPRETED_WALK)
+                } else {
+                    decline
+                };
+                if let Some(why) = declined.filter(|_| forced(b)) {
                     audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 } else if args == simulation {
                     assert_eq!(code, Some(12), "{at}: {v}");
@@ -1921,9 +1921,7 @@ fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
 /// TLC computes a definition without parameters once at startup unless it reads the checker's
 /// state, as `TLCGet` does: then at each use. A declared constant named `Trace`, without
 /// TLCExt, is the cfg's value and no such operator. TLC 2026.11.28 prints once for the
-/// constant and once per distinct state for `TLCGet`. The constant prints once at startup, so
-/// every storage mode checks it, while the compiled searches fix no order for the level's reads
-/// and decline the `TLCGet` model
+/// constant and once per distinct state for `TLCGet`, in every storage mode
 #[test]
 fn a_constant_named_like_a_state_reading_operator_stays_constant() {
     let head = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES x\n";
@@ -1943,19 +1941,9 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
             );
         }
         for (at, (code, v)) in check_modes(&level, cfg, &[], b) {
-            let at = format!("level {at}");
-            if forced(b) {
-                audit::assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Stop::Generation(r#"unsupported effect: the named TLC register "level""#),
-                );
-                continue;
-            }
             Answer::new(0, (3, 6, 1))
                 .prints(&["<<\"D\", 1>>", "<<\"D\", 1>>", "<<\"D\", 1>>"])
-                .assert(&at, code, &v);
+                .assert(&format!("level {at}"), code, &v);
         }
     }
 }

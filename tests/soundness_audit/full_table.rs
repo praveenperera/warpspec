@@ -265,11 +265,7 @@ fn full_stops_halts_level_cleanly_under_symmetry_view_and_runtime() {
 
         let (code, v) = check_threads(&rt_spec, &rt_conf, b, "1", &["--slots", "64"]);
         let at = format!("RuntimeTblDl {b}");
-        if forced(b) {
-            assert_declined(&at, code, &v, Decline::Effects);
-        } else {
-            assert_table_full(&at, code, &v, INTERP_FULL);
-        }
+        assert_table_full(&at, code, &v, INTERP_FULL);
     }
 }
 

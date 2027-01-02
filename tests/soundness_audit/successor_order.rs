@@ -322,28 +322,24 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
         for backend in EVERY_BACKEND {
             let at = format!("{cfg} {backend} exact");
             let (code, v) = check("ForallRegister", cfg, backend);
-            if forced(backend) {
-                Decline::Effects.assert(&at, code, &v);
-            } else {
-                // StepBefore prints its members in the search and in each of the two walks that
-                // rebuild the trace
-                let prints = match cfg {
-                    "ForallRegisterBefore" => ["1", "3", "2"].repeat(3),
-                    _ => Vec::new(),
-                };
-                let answer = Answer::new(12, (2, 2, 2))
-                    .prints(&prints)
-                    .trace(&["n = 3, x = 0", "n = 3, x = 1"]);
-                answer.assert(&at, code, &v);
-                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            }
+            // StepBefore prints its members in the search and in each of the two walks that
+            // rebuild the trace
+            let prints = match cfg {
+                "ForallRegisterBefore" => ["1", "3", "2"].repeat(3),
+                _ => Vec::new(),
+            };
+            let answer = Answer::new(12, (2, 2, 2))
+                .prints(&prints)
+                .trace(&["n = 3, x = 0", "n = 3, x = 1"]);
+            answer.assert(&at, code, &v);
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             if backend == "interp" {
                 continue;
             }
             for &mode in refused_modes {
                 let at = format!("{cfg} {backend} {mode:?}");
                 let (code, v) = check_with("ForallRegister", cfg, backend, mode);
-                Decline::Effects.assert(&at, code, &v);
+                answer.assert(&at, code, &v);
             }
         }
     }
@@ -672,10 +668,6 @@ Inv == x = 0
         );
         for backend in EVERY_BACKEND {
             let (code, v) = crate::support::check(&p, &f, backend, &[]);
-            if forced(backend) {
-                Decline::Effects.assert(&format!("{next} on {backend}"), code, &v);
-                continue;
-            }
             let mut prints = if later { vec!["\"hold\""; 3] } else { vec![] };
             prints.extend(["1", "3", "2"].repeat(3));
             let answer = Answer::new(12, (5, if later { 8 } else { 5 }, 5))
@@ -695,10 +687,6 @@ Inv == x = 0
     }
     for backend in EVERY_BACKEND {
         let (code, v) = check("InternForallWalk", "InternForallWalk", backend);
-        if forced(backend) {
-            Decline::Effects.assert(backend, code, &v);
-            continue;
-        }
         let answer = Answer::new(12, (5, 5, 5)).trace(&walk);
         answer.assert(backend, code, &v);
         assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");

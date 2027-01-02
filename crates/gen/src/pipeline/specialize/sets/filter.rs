@@ -509,7 +509,7 @@ pub(super) fn stmts_pure(stmts: &[Stmt]) -> bool {
             ..
         } => expr_pure(expr),
         Stmt::Let {
-            def: Def::ReadRegister { .. },
+            def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
             ..
         }
         | Stmt::Check { .. }

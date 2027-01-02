@@ -13,7 +13,7 @@ use serde_json::json;
 use std::process::Command;
 
 use crate::evaluation_order::{
-    Answer, Decline, assert_answer, assert_declined, assert_verdict_declined, forces_compiled,
+    Answer, Decline, assert_answer, assert_declined, assert_every_mode, forces_compiled,
 };
 use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, json, run, stdout};
@@ -301,7 +301,7 @@ fn a_filter_preserves_the_evaluation_order_of_its_base() {
             stepping("{x \\in seen : PrintT(x) /\\ x > now} \\cup {now}", ""),
             cfg(true, ""),
             Answer::passed((4, 4, 4)).printing(&["0", "1"]),
-            Some(Decline::Effects),
+            None,
         ),
         (
             "Fails",
@@ -345,11 +345,10 @@ fn a_filter_preserves_the_evaluation_order_of_its_base() {
             &["99"][..],
         ),
     ] {
-        assert_verdict_declined(
+        assert_every_mode(
             name,
             &tla,
             &cfg(true, ""),
-            Decline::Effects,
             Answer::passed((1, 1, 1)).printing(prints),
         );
     }
@@ -471,11 +470,10 @@ fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
          TypeOK == n \\in 0..2 /\\ \\A q \\in t : q[1] \\in 0..3 /\\ q[2] \\in 0..3",
     );
     let cfg = cfg(false, "");
-    assert_verdict_declined(
+    assert_every_mode(
         "FoldedArm",
         &tla,
         &cfg,
-        Decline::Effects,
         Answer::passed((2, 2, 2)).printing(&["<<2, 1>>", "<<1, 1>>"]),
     );
 }

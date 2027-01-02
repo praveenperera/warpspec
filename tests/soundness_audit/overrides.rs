@@ -203,7 +203,7 @@ Inv == /\ x = <<1, 1, 1, 1, 1>>
 
 #[test]
 fn random_wrapper_materializes_only_the_requested_entries() {
-    use crate::gen_error_class::transcript;
+    use crate::support::tlc;
     use crate::support::{BACKENDS, write_spec};
     let spec = r#"---- MODULE M ----
 EXTENDS Naturals, Randomization, TLC, Sequences
@@ -218,9 +218,7 @@ Inv == x = <<5, 1>>
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let dir = tempfile::tempdir().unwrap();
         write_spec(dir.path(), "M", spec, &cfg);
-        let Some((code, out)) = transcript(dir.path(), backend, &["M"]) else {
-            continue;
-        };
+        let (code, out) = tlc(dir.path(), backend, &["M"]);
         assert_eq!(code, Some(0), "{backend}: {out}");
         assert!(
             out.contains("2 states generated, 1 distinct"),
@@ -242,7 +240,7 @@ Inv == x = <<5, 1>>
 
 #[test]
 fn sequence_callback_and_source_body_each_evaluate_the_argument_once() {
-    use crate::gen_error_class::transcript;
+    use crate::support::tlc;
     use crate::support::{BACKENDS, write_spec};
     let spec = r#"---- MODULE M ----
 EXTENDS SequencesExt, TLC
@@ -255,9 +253,7 @@ Inv == x = <<1>>
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let dir = tempfile::tempdir().unwrap();
         write_spec(dir.path(), "M", spec, CFG);
-        let Some((code, out)) = transcript(dir.path(), backend, &["M"]) else {
-            continue;
-        };
+        let (code, out) = tlc(dir.path(), backend, &["M"]);
         assert_eq!(code, Some(0), "{backend}: {out}");
         assert!(
             out.contains("2 states generated, 1 distinct"),
@@ -986,23 +982,12 @@ fn a_use_bound_to_tlcget_is_read_at_tlcgets_level() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nCONSTANT Foo <- TLCGet\n";
-    let register = r#"unsupported effect: the named TLC register "level""#;
-    for (init, next, want, why) in [
-        ("Foo(\"level\") = 1", "x' = x", Answer::Ok(0, 0), NO_LAYOUT),
-        (
-            "x = 0 /\\ Foo(\"level\") = 1",
-            "x' = x",
-            Answer::Ok(0, 0),
-            register,
-        ),
-        (
-            "x = 0",
-            "Foo(\"level\") = 1 /\\ x' = x",
-            Answer::Ok(1, 2),
-            register,
-        ),
+    let unlaid = Answer::ForcedDecline(NO_LAYOUT, &Answer::Ok(0, 0));
+    for (init, next, want) in [
+        ("Foo(\"level\") = 1", "x' = x", unlaid),
+        ("x = 0 /\\ Foo(\"level\") = 1", "x' = x", Answer::Ok(0, 0)),
+        ("x = 0", "Foo(\"level\") = 1 /\\ x' = x", Answer::Ok(1, 2)),
     ] {
-        let want = Answer::ForcedDecline(why, &want);
         assert_tlc_or_stop(init, &tla(init, next), cfg, &[], want);
     }
 }

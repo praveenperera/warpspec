@@ -46,13 +46,6 @@ enum Want<'a> {
     },
 }
 
-/// A compiled search may not run a model whose steps print or set a register
-const NO_EFFECTS: Want<'_> = Want::Refused {
-    kind: "generation",
-    reason: "unsupported",
-    message: "the compilation is granted no effects",
-};
-
 impl Want<'_> {
     fn assert(self, at: &str, code: Option<i32>, v: &Value) {
         let at = format!("{at}: {self:?}: {v}");
@@ -395,6 +388,10 @@ fn a_walked_filter_tests_each_member_after_the_action_on_the_one_before() {
         json!({"x": "<<2, 0>>", "y": "1"}),
     ];
     let own = r"x' \in {t \in {1, 2, 3} \X {0} : TLCGet(1) < 2 /\ TLCSet(1, TLCGet(1) + 1)}";
+    let own_register = Want::Passed {
+        counts: (3, 3, 2),
+        prints: &[],
+    };
     for (name, next, inv, want, compiled) in [
         (
             "violated",
@@ -417,16 +414,7 @@ fn a_walked_filter_tests_each_member_after_the_action_on_the_one_before() {
             },
             order,
         ),
-        (
-            "own register",
-            own,
-            "TRUE",
-            Want::Passed {
-                counts: (3, 3, 2),
-                prints: &[],
-            },
-            NO_EFFECTS,
-        ),
+        ("own register", own, "TRUE", own_register, own_register),
     ] {
         check(name, (&filtered(next, inv), CFG), &[], &[], want, compiled);
     }
@@ -469,7 +457,7 @@ fn a_listed_filter_tests_every_member_at_once_and_a_discarded_one_none() {
         ),
     ] {
         let tla = filtered(next, "x # <<2, 0>>");
-        check(name, (&tla, CFG), &[], &[], want, NO_EFFECTS);
+        check_all(name, (&tla, CFG), &[], want);
     }
 }
 
@@ -613,7 +601,7 @@ Prop == <>((1 \div x) = 0)
         ),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\nPROPERTY Prop\n{invariant}");
-        check(name, (tla, &cfg), &[], &[], want, NO_EFFECTS);
+        check_all(name, (tla, &cfg), &[], want);
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = |file: &str| dir.path().join(file).to_str().unwrap().to_owned();

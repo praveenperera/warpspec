@@ -1,5 +1,6 @@
 //! Which definitions an evaluation can use, and whether the values kept for them can still change
 
+use warpspec_sema::builtin::CompilerEffect;
 use warpspec_sema::evaluation::Startup;
 use warpspec_sema::hir::{
     self, BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDef, LetDefinitions, LocalSlot, OpDef,
@@ -111,6 +112,20 @@ pub(crate) fn observes_runtime(m: &Machine<'_>) -> bool {
         searched_exprs(m),
         |e| matches!(e.kind, ExprKind::Builtin(b, _) if b.impure()),
     )
+}
+
+/// Whether a search reads the host, draws or calls an unknown builtin. Unlike a print or a
+/// register, no compiled search proposes these to the check
+pub(crate) fn observes_host(m: &Machine<'_>) -> bool {
+    roots_reach(m.prog.hir.ops.defs(), searched_exprs(m), |e| {
+        matches!(e.kind, ExprKind::Builtin(b, _) if match b.facts().compiler() {
+            CompilerEffect::Draw | CompilerEffect::Unknown => true,
+            CompilerEffect::Pure
+            | CompilerEffect::ReadRegister
+            | CompilerEffect::WriteRegister
+            | CompilerEffect::Print => false,
+        })
+    })
 }
 
 /// References visible from the environment outside an expression. A LET definition

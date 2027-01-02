@@ -209,7 +209,7 @@ impl DispatchPlan<'_> {
             return Some(Route::Stateless);
         }
         // the TLC protocol needs the run's own events, not just a compiled verdict
-        (streams && self.options.streams_from_interpreter && ready.needs_tlc_runtime())
+        (streams && self.options.streams_from_interpreter && ready.transcript_needs_interpreter())
             .then_some(Route::TlcRuntime)
     }
 }

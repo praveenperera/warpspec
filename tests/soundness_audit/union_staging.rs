@@ -164,7 +164,7 @@ fn a_union_prints_its_operands_once_in_order() {
     assert_prints(what, &tla, NO_INV_CFG, Verdict::Ok(2, 3), &printed);
     let answer = Answer::new(0, (2, 3, 2)).prints(&printed);
     assert_answers(what, &tla, NO_INV_CFG, &[], &answer);
-    assert_verdict_declined(
+    assert_verdict_answers(
         "cup_order",
         &spec(
             "x' = 1 - x",
@@ -172,7 +172,6 @@ fn a_union_prints_its_operands_once_in_order() {
         ),
         INV_CFG,
         &[],
-        Decline::Effects,
         Verdict::Ok(2, 3),
         &Answer::new(0, (2, 3, 2)).prints(&[
             "<<\"left-\", 0>>",
@@ -181,7 +180,7 @@ fn a_union_prints_its_operands_once_in_order() {
             "<<\"right-\", 1>>",
         ]),
     );
-    assert_verdict_declined(
+    assert_verdict_answers(
         "a_arm_print",
         &spec(
             "x' = 1 - x",
@@ -189,11 +188,10 @@ fn a_union_prints_its_operands_once_in_order() {
         ),
         INV_CFG,
         &[],
-        Decline::Effects,
         Verdict::Ok(2, 3),
         &Answer::new(0, (2, 3, 2)).prints(&["<<\"left\", 0>>", "<<\"left\", 1>>"]),
     );
-    assert_verdict_declined(
+    assert_verdict_answers(
         "split_left_print_right",
         &spec(
             "x' = 1 - x",
@@ -201,7 +199,6 @@ fn a_union_prints_its_operands_once_in_order() {
         ),
         INV_CFG,
         &[],
-        Decline::Effects,
         Verdict::Ok(2, 3),
         &Answer::new(0, (2, 3, 2)).prints(&["<<\"r\", 0>>", "<<\"r\", 1>>"]),
     );
