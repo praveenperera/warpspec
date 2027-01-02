@@ -197,6 +197,39 @@ fn sequence_errors_are_not_encoding_overflows() {
 }
 
 #[test]
+fn a_sequence_from_a_listed_set_is_cut_and_grown() {
+    // `log \in Logs`, a listed set of tuples that is not every sequence over its elements
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let v = check("ListedSeqOps", backend, &[], 0);
+        assert_eq!(counts(&v), (1802, 3213, 13), "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_listed_sequence_cut_past_its_end_exits_as_tlc_does() {
+    // SubSeq(log, 1, cut) with cut above Len(log) is an error of the Sequences module
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let v = check("ListedSubSeqError", backend, &[], 255);
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "cut"), [0, 1], "{backend}: {v}");
+    }
+}
+
+#[test]
+fn listed_subseq_edge_cases_match_tlc() {
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        // m > k past the end is << >>, and a SubSeq that is never reached does not stop
+        let v = check("ListedSubSeqEdgeCases", backend, &[], 0);
+        assert_eq!(counts(&v), (10, 44, 4), "{backend}: {v}");
+
+        // a reached SubSeq whose every cut is past the end
+        let v = check("ListedSubSeqAlwaysError", backend, &[], 255);
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(lengths(&v, "log"), [0], "{backend}: {v}");
+    }
+}
+
+#[test]
 fn full_carriers_do_not_prune_a_violation() {
     for backend in [AUTO_COLD, "interp"] {
         let v = check("CutFirst", backend, &[], 12);
