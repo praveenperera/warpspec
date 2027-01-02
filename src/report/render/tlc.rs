@@ -315,6 +315,9 @@ impl Stream {
             Interruption::MissingState => {
                 self.emit(1000, 1, "TLC could not recover the next state.")
             }
+            Interruption::MissingInitialState => {
+                self.emit(1000, 1, "TLC could not recover the initial state.")
+            }
         }
     }
 
@@ -792,6 +795,7 @@ impl Tlc<'_> {
                 s.emit(2217, 4, format_args!("{}: \n{}", row.number, row.variables))
             }
             Item::Row(row) => s.row(row),
+            Item::Unprinted(_) => {}
             Item::Ending(ending) => {
                 s.ending(ending);
                 if matches!(ending, TraceEnding::Stutters { warn: true, .. }) && self.0.warn {

@@ -101,6 +101,30 @@ fn compact_and_spill_storage_print_as_tlc_does() {
     ]);
 }
 
+/// Each initial state counts itself in a register and holds the count, so Init gives other states
+/// when TLC runs it again to recover the trace: TLC 2026.12.01 exits 12 with 9 generated and 9
+/// distinct and raises a NullPointerException before it prints a state. The search's own path is
+/// the counterexample
+#[test]
+fn a_trace_init_does_not_give_again_is_the_search_s_own() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "InitCounts",
+        "---- MODULE InitCounts ----\nEXTENDS Integers, TLC\nVARIABLE s\nASSUME TLCSet(1, 0)\n\
+         Init == \\E n \\in 1..3 : TLCSet(1, TLCGet(1) + 1) /\\ s = n * 10 + TLCGet(1)\n\
+         Next == s' = s + 1 /\\ s < 36\nSmall == s < 35\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Small\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+        Answer::new(12, (9, 9, 3))
+            .trace(&["s = 33", "s = 34", "s = 35"])
+            .assert(backend, code, &v);
+        assert_eq!(v["trace_rebuild"], "no_initial_state", "{backend}: {v}");
+    }
+}
+
 /// A chain of states whose every step prints and adds to a register
 const CHAIN: &str = r#"---- MODULE Chain ----
 EXTENDS Naturals, TLC

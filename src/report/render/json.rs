@@ -187,13 +187,16 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
     out
 }
 
-/// What TLC met as it rebuilt `trace`'s last step, by its name in `trace_rebuild`; none where
-/// it rebuilt the step, or prints another in its place and goes on
+/// What TLC met as it recovered `trace`'s initial state or rebuilt its last step, by its name in
+/// `trace_rebuild`; none where it gave the state again, or prints another in its place and goes on
 pub(in crate::report) fn rebuild_error(trace: &Trace) -> Option<&'static str> {
     let outcome = trace.recovery.as_ref()?.decided.outcome();
     let TraceRecoveryOutcome::FailedLikeTlc(failure) = outcome else {
         return None;
     };
+    if failure.kind() == RecoveryFailureKind::NoMatchingInitialState {
+        return Some("no_initial_state");
+    }
     if failure.phase() != RecoveryPhase::FinalActionRebuild {
         return None;
     }
