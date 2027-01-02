@@ -33,7 +33,7 @@ fn answers(case: Case) {
         view => (format!("View == {view}\n"), "VIEW View\n"),
     };
     let tla = format!(
-        "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets\nCONSTANT m\nVARIABLES x, y\nInit == {init}\nNext == {next}\nInv == {inv}\n{defined}====\n"
+        "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES x, y\nInit == {init}\nNext == {next}\nInv == {inv}\n{defined}====\n"
     );
     let cfg = format!(
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\nCHECK_DEADLOCK FALSE\n{named}"
@@ -89,6 +89,18 @@ crate::support::case_tests! {
     within_a_set => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: "Cardinality(UNION {{{<<x>>}}, {{[a |-> x]}}, {{{x}}}}) = 3", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     member_of_it => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: r"<<x>> \in UNION {{<<x>>}, {[a |-> x]}, {{x}}}", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     after_two_states => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 5 /\ y' = y", inv: r"x < 2 \/ Cardinality(UNION {{<<x>>}, {[a |-> x]}, {{x}}}) = 3", view: "", exit: 76, counts: (3, 3, 3), trace: &["x = 0, y = 0", "x = 1, y = 0", "x = 2, y = 0"] },
+}
+
+crate::support::case_tests! {
+    /// `[a |-> x, b |-> 0]` fails to compare itself with the shorter `<<x>>`, which TLC asks it
+    /// to do only where it sorts the two in that order
+    a_record_after_a_shorter_tuple_fails_a_sort, answers;
+    counted => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "Cardinality({<<x>>, [a |-> x, b |-> 0]}) = 2", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    counted_record_first => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: "Cardinality({[a |-> x], <<x, 0>>}) = 2", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    searched => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"<<x>> \in {<<x>>, [a |-> x, b |-> 0]}", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    keys_of_an_applied_function => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"[k \in {<<x>>, [a |-> x, b |-> 0]} |-> 5][<<x>>] = 5", view: "", exit: 0, counts: (4, 5, 4), trace: &[] },
+    keys_of_a_listed_function => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 4 /\ y' = y", inv: r"TLCEval([k \in {<<x>>, [a |-> x, b |-> 0]} |-> 5])[<<x>>] = 5", view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
+    stored => Case { init: r"x = 0 /\ y = {}", next: r"x' = (x + 1) % 4 /\ y' = {<<x>>, [a |-> x, b |-> 0]}", inv: "TRUE", view: "", exit: 75, counts: (1, 2, 1), trace: &["x = 0, y = {}"] },
 }
 
 crate::support::case_tests! {
