@@ -14,10 +14,8 @@ enum Compiled {
     UnknownForm,
     /// No bound proves the listing fits TLC's limit
     UnknownSize,
-    /// No bound known to Init proves the listing fits TLC's limit
-    UnknownInitSize,
 }
-use Compiled::{Counts, UnknownForm, UnknownInitSize, UnknownSize};
+use Compiled::{Counts, UnknownForm, UnknownSize};
 
 /// A set of the parameter `m`, with (distinct, generated) over `m` of 2 and 3 for the union of
 /// the set with itself, that union where `m` is 2 and the set alone where it is 3, and the
@@ -201,7 +199,7 @@ fn init_draws_each_member_as_often_as_tlc() {
             let answer = match compiled {
                 Counts => Answer::Compiles(End::Pass, counts),
                 UnknownForm => Answer::Declines(End::Pass, counts, Decline::Identity),
-                UnknownSize | UnknownInitSize => Answer::Declines(End::Pass, counts, Decline::Set),
+                UnknownSize => Answer::Declines(End::Pass, counts, Decline::Set),
             };
             (case, answer)
         }),
@@ -216,7 +214,7 @@ fn next_draws_each_member_as_often_as_tlc() {
             let next = format!(r"y = 0 /\ y' = 1 /\ n' = n /\ x' \in ({set})");
             let counts = (distinct + 2, generated + 2, 2);
             let answer = match compiled {
-                Counts | UnknownInitSize => Answer::Compiles(End::Pass, counts),
+                Counts => Answer::Compiles(End::Pass, counts),
                 UnknownForm => Answer::Stops(End::Pass, counts, Some(TrapReason::SetOrder)),
                 UnknownSize => Answer::Stops(End::Pass, counts, Some(TrapReason::SetCharge)),
             };
