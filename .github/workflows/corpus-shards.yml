@@ -1,5 +1,8 @@
-# The candidate's half of the release record's corpus comparison, on free runners. It runs only
-# on request, on the frozen release commit.
+# The candidate's half of the release record's corpus comparison, on free runners. It runs on the
+# frozen release commit before that is on the default branch, so a push starts it. Push the commit
+# itself, unchanged, to a branch named after the Rust version of the machine that joins the parts:
+#
+#   git push origin "$sha:refs/heads/corpus-shards/1.101.0"
 #
 #   1. build: one release binary and its build record, which every shard runs
 #   2. shard: one shard of the Examples models under all four configurations. A shard keeps the
@@ -14,16 +17,8 @@ permissions:
   contents: read
 
 on:
-  workflow_dispatch:
-    inputs:
-      shards:
-        description: Number of parallel shards
-        default: "8"
-        required: true
-      toolchain:
-        description: The Rust version on the machine that joins the parts
-        default: stable
-        required: true
+  push:
+    branches: ["corpus-shards/*"]
 
 concurrency:
   group: corpus-shards-${{ github.ref }}
@@ -39,7 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
+      toolchain: ${{ steps.version.outputs.toolchain }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -47,18 +42,17 @@ jobs:
           # the previous release is the last tag
           fetch-depth: 0
 
-      - name: List the shards
-        id: plan
-        env:
-          SHARDS: ${{ inputs.shards }}
+      - name: Read the Rust version from the branch name
+        id: version
         run: |
-          [[ "$SHARDS" =~ ^[1-9][0-9]?$ ]] || { echo "invalid shard count: $SHARDS"; exit 1; }
-          echo "matrix=$(jq -cn --argjson n "$SHARDS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+          toolchain=${GITHUB_REF_NAME#corpus-shards/}
+          [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "no Rust version: $toolchain"; exit 1; }
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: ${{ inputs.toolchain }}
+          toolchain: ${{ steps.version.outputs.toolchain }}
 
       - name: Build the candidate and its build record
         run: |
@@ -86,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        index: ${{ fromJSON(needs.build.outputs.matrix) }}
+        index: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -96,7 +90,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: ${{ inputs.toolchain }}
+          toolchain: ${{ needs.build.outputs.toolchain }}
 
       - name: Fetch the Examples
         run: cargo fetch-corpus
@@ -113,7 +107,7 @@ jobs:
 
       - name: Run the shard
         env:
-          STEP: corpus-candidate-${{ matrix.index }}-of-${{ inputs.shards }}
+          STEP: corpus-candidate-${{ matrix.index }}-of-${{ strategy.job-total }}
         run: |
           chmod +x "$RUNNER_TEMP/xtask"
           "$RUNNER_TEMP/xtask" --root . release-evidence "$RUNNER_TEMP/corpus" --run "$STEP"

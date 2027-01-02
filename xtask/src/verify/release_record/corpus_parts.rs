@@ -884,7 +884,9 @@ fn join(root: &Path, head: &CommitSha, dir: &Path, work: &Path) -> Result<Eviden
     })
 }
 
-/// Takes the candidate's parts and binary from a successful workflow run on this commit
+/// Takes the parts and binaries of a successful workflow run. The candidate's must come from this
+/// commit's own workflow. Any run may make the previous release's, which no commit here changes:
+/// joining checks their binary, models and settings
 fn import(root: &Path, head: &CommitSha, dir: &Path, work: &Path, id: NonZeroU64) -> Result<()> {
     #[derive(Deserialize)]
     struct Actual {
@@ -900,48 +902,70 @@ fn import(root: &Path, head: &CommitSha, dir: &Path, work: &Path, id: NonZeroU64
             .arg(format!("repos/{{owner}}/{{repo}}/actions/runs/{id}")),
     )?)?;
     ensure!(
-        actual.id == id
-            && actual.name == WORKFLOW
-            && actual.head_sha == *head
-            && actual.conclusion == Some(Conclusion::Success),
-        "workflow run {id} is not a successful {WORKFLOW} run on {}",
-        head.as_str()
+        actual.id == id && actual.conclusion == Some(Conclusion::Success),
+        "workflow run {id} did not succeed"
     );
+    let allow = |side| {
+        ensure!(
+            side == Side::Baseline || (actual.name == WORKFLOW && actual.head_sha == *head),
+            "workflow run {id} is not a {WORKFLOW} run on {}",
+            head.as_str()
+        );
+        Ok(())
+    };
     let download = work.join("download");
     util::run_checked(
         Command::new("gh")
             .current_dir(root)
-            .args(["run", "download", &id.to_string(), "-p", "corpus-*", "-D"])
+            .args(["run", "download", &id.to_string(), "-D"])
             .arg(&download)
             .stdout(Stdio::null()),
     )?;
-    let binary = Binary::path(Path::new(""), Side::Candidate);
-    let record = binary.with_extension("json");
-    let mut parts = 0;
+    let mut sides = BTreeSet::new();
     for artifact in fs::read_dir(download)? {
         for file in fs::read_dir(artifact?.path())? {
             let file = file?;
-            let name = file.file_name();
-            if Path::new(&name) != binary && Path::new(&name) != record {
-                let bytes = fs::read(file.path())?;
-                let (identity, _) =
-                    parse_part(&bytes).wrap_err_with(|| name.display().to_string())?;
-                let expected = identity.plan.file(&shard_prefix(Side::Candidate));
+            let name = file.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("corpus-") {
+                continue;
+            }
+            let bytes = fs::read(file.path())?;
+            let binary_of = Side::BOTH.into_iter().find(|side| {
+                let binary = Binary::path(Path::new(""), *side);
+                Path::new(&name) == binary || Path::new(&name) == binary.with_extension("json")
+            });
+            if let Some(side) = binary_of {
+                allow(side)?;
+            } else {
+                let (identity, _) = parse_part(&bytes).wrap_err_with(|| name.clone())?;
+                let side = match identity.runs {
+                    Runs::Baseline => Side::Baseline,
+                    Runs::Candidate => Side::Candidate,
+                    Runs::BaselineAgain { .. } => {
+                        bail!("{name}: second tries count only on the machine that joins")
+                    }
+                };
                 ensure!(
-                    identity.runs == Runs::Candidate && Path::new(&name) == Path::new(&expected),
-                    "{} holds another corpus part",
-                    name.display()
+                    name == identity.plan.file(&shard_prefix(side)),
+                    "{name} holds another corpus part"
                 );
+                allow(side)?;
                 keep_receipt(root, &bytes)?;
-                parts += 1;
+                sides.insert(side);
             }
             let to = dir.join(&name);
-            ensure!(!to.exists(), "choose a fresh path for {}", name.display());
-            fs::copy(file.path(), to)?;
+            if to.exists() {
+                // each job of a run may bring the same binary
+                ensure!(fs::read(&to)? == bytes, "{name} differs from the one here");
+            } else {
+                fs::write(to, bytes)?;
+            }
         }
     }
-    ensure!(parts > 0, "workflow run {id} has no corpus part");
-    Binary::open(dir, Side::Candidate, head)?;
+    ensure!(!sides.is_empty(), "workflow run {id} has no corpus part");
+    for side in sides {
+        Binary::open(dir, side, &release_commit(root, head, side)?)?;
+    }
     Ok(())
 }
 

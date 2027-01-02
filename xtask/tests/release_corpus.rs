@@ -120,8 +120,10 @@ case "$*" in
         echo '{"id":13,"name":"FuzzTLA stock matrix","run_attempt":'"${RUN_ATTEMPT:-1}"',"head_sha":"'"$CANDIDATE"'","status":"completed","conclusion":"success"}' ;;
     'run download 13 '*) cp "$ROOT/matrix.json" "$7/summary.json" ;;
     'api repos/{owner}/{repo}/actions/runs/14')
-        echo '{"id":14,"name":"Corpus shards","head_sha":"'"${RUN_SHA:-$CANDIDATE}"'","conclusion":"success"}' ;;
-    'run download 14 -p corpus-* -D '*) mkdir "$7"; cp -R "$ROOT/artifacts/." "$7" ;;
+        echo '{"id":14,"name":"Corpus shards","head_sha":"'"${RUN_SHA:-$CANDIDATE}"'","conclusion":"'"${CONCLUSION:-success}"'"}' ;;
+    'api repos/{owner}/{repo}/actions/runs/15')
+        echo '{"id":15,"name":"Other checks","head_sha":"'"$CANDIDATE"'","conclusion":"success"}' ;;
+    'run download 14 -D '*|'run download 15 -D '*) mkdir "$5"; cp -R "$ROOT/run-$3/." "$5" ;;
     *) echo "unexpected gh $*" >&2; exit 1 ;;
 esac"#,
     );
@@ -1026,44 +1028,79 @@ fn no_part_runs_a_binary_without_its_own_build_record() {
 }
 
 #[test]
-fn candidate_parts_from_github_need_a_successful_run_on_the_commit() {
+fn a_github_run_gives_only_the_parts_it_can_vouch_for() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     setup(&root);
     let names = capture_parts(&root);
-    for name in names.iter().filter(|name| name.contains("candidate")) {
-        let to = root.join("artifacts").join(name.trim_end_matches(".jsonl"));
-        fs::create_dir_all(&to).unwrap();
-        fs::rename(root.join("inputs").join(name), to.join(name)).unwrap();
+    let inputs = root.join("inputs");
+    for (run, side) in [("run-14", "candidate"), ("run-15", "baseline")] {
+        // one artifact for each part, and its own copy of the binary in each
+        for name in names.iter().filter(|name| name.contains(side)) {
+            let to = root.join(run).join(name.trim_end_matches(".jsonl"));
+            fs::create_dir_all(&to).unwrap();
+            fs::rename(inputs.join(name), to.join(name)).unwrap();
+            fs::write(to.join("log.txt"), "not a part").unwrap();
+            for binary in [
+                format!("corpus-binary-{side}"),
+                format!("corpus-binary-{side}.json"),
+            ] {
+                fs::copy(inputs.join(&binary), to.join(&binary)).unwrap();
+            }
+            let binary = to.join(format!("corpus-binary-{side}"));
+            fs::set_permissions(binary, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::remove_file(inputs.join(format!("corpus-binary-{side}"))).unwrap();
+        fs::remove_file(inputs.join(format!("corpus-binary-{side}.json"))).unwrap();
     }
-    let to = root.join("artifacts/corpus-binary-candidate");
-    fs::create_dir_all(&to).unwrap();
-    for name in ["corpus-binary-candidate", "corpus-binary-candidate.json"] {
-        fs::rename(root.join("inputs").join(name), to.join(name)).unwrap();
-    }
-    fs::set_permissions(
-        to.join("corpus-binary-candidate"),
-        fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
     // the runner's machine is not this one and left no receipt here
     fs::remove_dir_all(root.join("common/warpspec/corpus")).unwrap();
-    fs::create_dir(root.join("common/warpspec/corpus")).unwrap();
-    for name in names.iter().filter(|name| name.contains("baseline")) {
-        let text = fs::read_to_string(root.join("inputs").join(name)).unwrap();
-        plant(&root, name, &text);
-    }
 
-    let args = ["--run", "corpus-import-14"];
-    let out = run_with(&root, &args, &[("RUN_SHA", &"a".repeat(40))]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("workflow run 14 is not a successful Corpus shards run"),
-        "{out:?}"
+    let refused = |id: u32, envs: &[(&str, &str)], reason: &str| {
+        let out = run_with(&root, &["--run", &format!("corpus-import-{id}")], envs);
+        assert_eq!(out.status.code(), Some(1), "{reason}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+    };
+    refused(
+        14,
+        &[("RUN_SHA", &"a".repeat(40))],
+        "workflow run 14 is not a Corpus shards run on",
     );
-    assert!(!root.join("inputs/corpus-binary-candidate").exists());
+    refused(
+        14,
+        &[("CONCLUSION", "failure")],
+        "workflow run 14 did not succeed",
+    );
+    assert!(!inputs.join("corpus-binary-candidate").exists());
+
+    // another workflow cannot vouch for the candidate, only for the release nothing here changes
+    let moved = root.join("run-14/corpus-candidate-1-of-3");
+    let foreign = root.join("run-15/candidate");
+    fs::rename(&moved, &foreign).unwrap();
+    refused(15, &[], "workflow run 15 is not a Corpus shards run on");
+    fs::rename(foreign, moved).unwrap();
+
+    let first = fs::read(root.join("run-15/corpus-baseline-1-of-2").join(&names[0])).unwrap();
+    let mut again: Value =
+        serde_json::from_slice(first.split(|&byte| byte == b'\n').next().unwrap()).unwrap();
+    again["runs"] = json!({"baseline_again": {"first_sha256": "b".repeat(64)}});
+    let extra = root.join("run-15/again");
+    fs::create_dir(&extra).unwrap();
+    fs::write(
+        extra.join("corpus-baseline-again-1-of-2.jsonl"),
+        format!("{again}\n"),
+    )
+    .unwrap();
+    refused(15, &[], "second tries count only on the machine that joins");
+    fs::remove_dir_all(extra).unwrap();
 
     succeed(&root, "corpus-import-14");
+    succeed(&root, "corpus-import-15");
     succeed(&root, "corpus-join");
+
+    // jobs that built different binaries do not make one half
+    let other = root.join("run-15/corpus-baseline-2-of-2/corpus-binary-baseline");
+    fs::write(other, "another build").unwrap();
+    refused(15, &[], "corpus-binary-baseline differs from the one here");
 }

@@ -778,7 +778,7 @@ The comparison can also run in parts that `--run corpus-join` turns into the sam
 | `corpus-binary-SIDE` | `corpus-binary-SIDE` and its `.json` build record | Builds the `baseline` (previous release) or `candidate` from its commit's `git archive`. The record holds the commit, cargo command, toolchain, platform and SHA-256. No part runs a binary without a matching record |
 | `corpus-SIDE-K-of-N` | `corpus-SIDE-K-of-N.jsonl` | Runs shard K on that binary, one run at a time. The first line holds everything that could change a run, and each later line one raw report, written when its run ends. The same command resumes an interrupted part |
 | `corpus-baseline-again-K-of-N` | `corpus-baseline-again-K-of-N.jsonl` | Tries the timeouts of a finished baseline part once more |
-| `corpus-import-RUN_ID` | the candidate's parts and binary | Takes them from a successful `Corpus shards` workflow run on the candidate commit |
+| `corpus-import-RUN_ID` | a GitHub run's parts and binaries | Takes them from a successful run's artifacts. The candidate's must come from the `Corpus shards` workflow on the candidate commit. Any run may make the baseline's, which that commit does not change |
 | `corpus-join` | `corpus.json` | Reads the reports and compares them as `--run corpus` does |
 
 The shards follow from the model inventory, N and the run times in `results/corpus-costs.tsv`,

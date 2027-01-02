@@ -123,6 +123,10 @@ done
 A part writes each run when it ends. Repeat an interrupted command to continue it. Each run may
 hold 9 GiB, so start another part beside it only if the machine has that much free as well.
 
+These parts may also be made in any GitHub Actions run of this repository, with the Rust version
+of the machine that will assemble the record. Upload each part with its binary and build record,
+and take them with `--run corpus-import-RUN_ID` before the artifacts expire.
+
 The half can be used now. On the machine that will assemble the record, try its timeouts once
 more, so that a slow moment cannot hide an answer the candidate lost:
 
@@ -132,15 +136,25 @@ for k in $(seq 12); do
 done
 ```
 
-After the freeze, run the candidate's half on GitHub, take its parts and join them:
+After the freeze, run the candidate's half on GitHub. A push starts it, so the release commit need
+not be on the default branch. Push the commit itself, to a branch named after the local Rust
+version:
 
 ```bash
-gh workflow run corpus-shards.yml --ref "$ref" -f toolchain="$(rustc --version | cut -d' ' -f2)"
-cargo xtask release-evidence "$inputs" --run "corpus-import-$run_id"
-cargo xtask release-evidence "$inputs" --run corpus-join
+branch="corpus-shards/$(rustc --version | cut -d' ' -f2)"
+git push origin "$sha:refs/heads/$branch"
+gh run list --workflow corpus-shards.yml --commit "$sha"
 ```
 
-`$ref` must be a branch at the release commit. To run the shards locally instead, use
+When the run has passed, take its parts on the release commit, join them and delete the branch:
+
+```bash
+cargo xtask release-evidence "$inputs" --run "corpus-import-$run_id"
+cargo xtask release-evidence "$inputs" --run corpus-join
+git push origin --delete "$branch"
+```
+
+The collector refuses a run on any other commit. To run the shards locally instead, use
 `corpus-binary-candidate` and `corpus-candidate-K-of-N`. Joining saves the same `corpus.json`.
 It makes the second tries that are still missing and could matter, and tries a candidate timeout
 once more if the previous release answered.

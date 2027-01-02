@@ -25,7 +25,7 @@ mod corpus;
     \x20 --run corpus-binary-SIDE     build a release and its build record\n\
     \x20 --run corpus-SIDE-K-of-N     run one shard of the models on it, or resume it\n\
     \x20 --run corpus-baseline-again-K-of-N   try that shard's timeouts once more\n\
-    \x20 --run corpus-import-RUN_ID   take the candidate's parts from a GitHub run\n\
+    \x20 --run corpus-import-RUN_ID   take the parts of a GitHub run\n\
     \x20 --run corpus-join            compare the parts and save corpus.json\n\
     To assemble: cargo xtask release-evidence INPUTS --reuse-corpus INPUTS/corpus.json\n\
     Keep the capture unchanged. Its checksum is saved in the shared Git directory.\n\
