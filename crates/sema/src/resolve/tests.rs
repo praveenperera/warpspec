@@ -5,8 +5,8 @@ use std::sync::Arc;
 use warpspec_syntax::lower::{Ast, Def, Name, children, parse_module};
 
 use super::{
-    AppliedParameters, DefScope, FreshScopes, Globals, Occurrence, ReferenceError, References,
-    Resolver, SiteBinding, Target,
+    AppliedParameters, Branched, DefScope, FreshScopes, Globals, Occurrence, ReferenceError,
+    References, Resolver, SiteBinding, Target,
 };
 use crate::binding::Meaning;
 use crate::hir::{ConstId, ExprKind, Literal, LocalSlot, NameTable, OpId, VarId};
@@ -445,7 +445,12 @@ Uses == N /\\ ENABLED (x' = N)
     bind_all(&original.body, &mut refs, "N", value);
     refs.require_bound("N");
     let scope = DefScope::Inside(Rc::new(BTreeSet::from(["x".to_string()])));
-    let mut fresh = FreshScopes::new(HashMap::new(), Vec::new(), HashMap::new());
+    let mut fresh = FreshScopes::new(
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
+        Branched::default(),
+    );
     let enabled = |a: &Ast| -> Ast {
         let Ast::And(xs) = a else {
             panic!("Uses is a conjunction: {a:?}");
@@ -522,7 +527,12 @@ Uses == N /\\ ENABLED (x' = N)
         })
     );
     // and one ENABLED placed in two scopes primes apart nowhere
-    let mut fresh = FreshScopes::new(HashMap::new(), Vec::new(), HashMap::new());
+    let mut fresh = FreshScopes::new(
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
+        Branched::default(),
+    );
     fresh.place(&enabled(&original.body), &DefScope::Outside);
     fresh.place(&enabled(&copy.body), &scope);
     assert_eq!(

@@ -1,47 +1,21 @@
 //! The definitions of a LET and the frame they share
 
 use super::java::java_def_body;
-use super::{DefScope, Frame, LocalEntry, Resolver, mk, unqualified};
+use super::{LocalEntry, Resolver, mk, unqualified};
 use crate::hir::{BuiltinId, Expr, ExprKind, JavaNative, LetDef, LetGroup};
 use crate::overrides::StartupLiteral;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use warpspec_syntax::lower::{Ast, Def, InstanceRole, children};
-
-fn ast_may_prime_apart(a: &Ast, resolver: &Resolver<'_>, peers: &HashSet<&str>) -> bool {
-    match a {
-        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) => true,
-        Ast::Ident(n) | Ast::Apply(n, _) => {
-            if peers.contains(n.as_str()) {
-                return true;
-            }
-            if let Some(&id) = resolver.g.ops.get(n.as_str())
-                && !matches!(resolver.g.fresh.ops.get(id.index()), Some(DefScope::Outside) | None)
-            {
-                return true;
-            }
-            children(a)
-                .into_iter()
-                .any(|c| ast_may_prime_apart(c, resolver, peers))
-        }
-        _ => children(a)
-            .into_iter()
-            .any(|c| ast_may_prime_apart(c, resolver, peers)),
-    }
-}
+use warpspec_syntax::lower::{Ast, Def, InstanceRole};
 
 impl<'a> Resolver<'a> {
     pub(super) fn let_in(&mut self, defs: &[Arc<Def>], body: &Ast) -> Expr {
         let mut names: Vec<(String, LocalEntry)> = Vec::with_capacity(defs.len());
         let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
-        let fresh = self.fresh.clone();
-        let peers: HashSet<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let wrapped = d.is_wrapped();
-            let may_prime_apart =
-                !arities.is_empty() && ast_may_prime_apart(&d.body, self, &peers);
+            let branched = self.g.fresh.branched(d);
             let (entry, override_body) = match &d.origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
@@ -100,8 +74,7 @@ impl<'a> Resolver<'a> {
                             LocalEntry::LetDef {
                                 arities,
                                 wrapped,
-                                fresh: fresh.clone(),
-                                may_prime_apart: false,
+                                branched,
                             },
                             Some(body),
                         ),
@@ -109,8 +82,7 @@ impl<'a> Resolver<'a> {
                             LocalEntry::LetDef {
                                 arities,
                                 wrapped,
-                                fresh: fresh.clone(),
-                                may_prime_apart,
+                                branched,
                             },
                             None,
                         ),
@@ -120,8 +92,7 @@ impl<'a> Resolver<'a> {
                     LocalEntry::LetDef {
                         arities,
                         wrapped,
-                        fresh: fresh.clone(),
-                        may_prime_apart,
+                        branched,
                     },
                     None,
                 ),
@@ -129,30 +100,18 @@ impl<'a> Resolver<'a> {
             names.push((d.name.clone(), entry));
             overrides.push(override_body);
         }
-        self.frames.push(Frame { names });
+        self.push(names);
         let group: Vec<LetDef> = defs
             .iter()
             .zip(overrides)
             .map(|(d, override_body)| {
-                let let_private = matches!(
-                    d.instance,
-                    InstanceRole::Substitution
-                        | InstanceRole::LetPrivate
-                        | InstanceRole::LetPrivateSubstituted
-                        | InstanceRole::LetPrivateLevelOnly
-                );
+                let let_private = is_private(d.instance);
                 let level_only = matches!(
                     d.instance,
                     InstanceRole::LetLevelOnly | InstanceRole::LetPrivateLevelOnly
                 );
-                let hir_instance = match d.instance {
-                    InstanceRole::LetPrivate
-                    | InstanceRole::LetLevelOnly
-                    | InstanceRole::LetPrivateLevelOnly => InstanceRole::Plain,
-                    InstanceRole::LetPrivateSubstituted => InstanceRole::SubstitutedCopy,
-                    other => other,
-                };
-                let params: Vec<u32> = d.op_arity.iter().map(|&a| a as u32).collect();
+                let hir_instance = hir_role(d.instance);
+                let params = self.g.fresh.arities(d);
                 let had_override = override_body.is_some();
                 let (mut body, def_replaced) = if level_only {
                     (Expr::bool(false), false)
@@ -187,11 +146,69 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         let body = self.b(body);
-        self.frames.pop();
         let mut group = LetGroup { defs: group };
+        self.branched_copies(defs, &mut group);
+        self.frames.pop();
         for d in &mut group.defs {
             d.memo = d.memo_with(|_| false);
         }
         mk(ExprKind::Let(Box::new(group), body))
+    }
+    /// Adds to the group of `defs` the copies of its operators an ENABLED inside their scope
+    /// applies, each read as that ENABLED reads it ([`Resolver::operator_slot`])
+    fn branched_copies(&mut self, defs: &[Arc<Def>], group: &mut LetGroup) {
+        let (fresh, branch) = (self.fresh.clone(), self.branch);
+        let mut done = 0;
+        while let Some(copy) = self
+            .frames
+            .last()
+            .and_then(|f| f.branched.get(done))
+            .cloned()
+        {
+            done += 1;
+            let d = &defs[copy.of as usize];
+            self.fresh = copy.fresh;
+            self.enter_branch();
+            let prev = self.hit_replace.replace(false);
+            let mut body = self.body(d);
+            let uses_cfg_replace = self.hit_replace.get();
+            self.hit_replace.set(prev || uses_cfg_replace);
+            body.let_private = is_private(d.instance);
+            let of = &group.defs[copy.of as usize];
+            group.defs.push(LetDef {
+                name: of.name.clone(),
+                literal_body: of.literal_body,
+                params: of.params.clone(),
+                body,
+                memo: false,
+                uses_cfg_replace,
+                recursive: of.recursive,
+                instance: of.instance,
+            });
+        }
+        self.fresh = fresh;
+        self.branch = branch;
+    }
+}
+
+/// Whether only the expansion of a LET INSTANCE names a definition of this role
+fn is_private(role: InstanceRole) -> bool {
+    matches!(
+        role,
+        InstanceRole::Substitution
+            | InstanceRole::LetPrivate
+            | InstanceRole::LetPrivateSubstituted
+            | InstanceRole::LetPrivateLevelOnly
+    )
+}
+
+/// The role a LET definition of this role keeps once resolved
+fn hir_role(role: InstanceRole) -> InstanceRole {
+    match role {
+        InstanceRole::LetPrivate
+        | InstanceRole::LetLevelOnly
+        | InstanceRole::LetPrivateLevelOnly => InstanceRole::Plain,
+        InstanceRole::LetPrivateSubstituted => InstanceRole::SubstitutedCopy,
+        other => other,
     }
 }

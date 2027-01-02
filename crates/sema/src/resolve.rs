@@ -13,7 +13,7 @@ mod let_in;
 mod reads;
 mod references;
 
-pub use fresh::{DefScope, FreshScopes, Scope};
+pub use fresh::{Branched, DefScope, FreshScopes, Scope};
 pub use java::{is_java_override_name, java_def_body};
 pub use reads::{read_once, written_operands};
 pub use references::{
@@ -87,13 +87,11 @@ enum LocalEntry {
     /// An operator parameter
     OpParam,
     /// A LET definition with its parameter arities, whether TLC wraps its body in a
-    /// `SubstInNode`, the fresh scope active where the LET opened, and whether a
-    /// parameterized body may prime or reach an instance operator
+    /// `SubstInNode`, and the parameters it takes twice ([`Branched`])
     LetDef {
         arities: Rc<[u32]>,
         wrapped: bool,
-        fresh: Option<Scope>,
-        may_prime_apart: bool,
+        branched: Rc<[u32]>,
     },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
     /// [`Globals::natives`]
@@ -107,6 +105,17 @@ enum LocalEntry {
     LetRefused(Arc<str>),
 }
 
+impl LocalEntry {
+    /// Whether an occurrence names an operator, which an application gives its arguments
+    fn is_operator(&self) -> bool {
+        match self {
+            LocalEntry::OpParam => true,
+            LocalEntry::LetDef { arities, .. } => !arities.is_empty(),
+            LocalEntry::Val | LocalEntry::LetNative { .. } | LocalEntry::LetRefused(_) => false,
+        }
+    }
+}
+
 /// An operator parameter can itself be applied without known operand arities.
 enum Argument {
     Known(u32),
@@ -116,6 +125,23 @@ enum Argument {
 /// One frame of names
 struct Frame {
     names: Vec<(String, LocalEntry)>,
+    /// The ENABLED around the binder ([`Resolver::branch`])
+    branch: u32,
+    /// The variables that ENABLED primes apart
+    fresh: Option<Scope>,
+    /// The operators among the names an ENABLED inside the frame reads apart from the code
+    /// around it, each in a slot of its own past the names
+    branched: Vec<BranchedName>,
+}
+
+/// An operator bound in a [`Frame`], as an ENABLED inside the frame reads it
+#[derive(Clone)]
+struct BranchedName {
+    /// Its place among the frame's names
+    of: u32,
+    /// The variables that ENABLED primes apart, which the body of a LET definition is resolved
+    /// again with; an argument is resolved where it is written ([`Resolver::home`])
+    fresh: Option<Scope>,
 }
 
 /// Resolves definitions and top-level expressions against one [`Globals`]
@@ -125,6 +151,13 @@ pub struct Resolver<'a> {
     /// Inside an ENABLED, WF or SF an instance states: the variables it primes apart, which
     /// the code being resolved reads as such
     fresh: Option<Scope>,
+    /// The variables an ENABLED stated in the definition being resolved primes apart
+    home: Option<Scope>,
+    /// The innermost ENABLED, WF or SF around the code being resolved, numbered apart from
+    /// every other, or 0 outside all of them
+    branch: u32,
+    /// The last number [`Resolver::branch`] took
+    branches: u32,
     /// Whether resolution followed any cfg `CONSTANT X <- Y` operator replacement
     hit_replace: Cell<bool>,
     /// The first reference refused in the definition or expression being resolved, which
@@ -156,15 +189,24 @@ impl<'a> Resolver<'a> {
             g,
             frames: Vec::new(),
             fresh: None,
+            home: None,
+            branch: 0,
+            branches: 0,
             hit_replace: Cell::new(false),
             refused: None,
         }
     }
 
-    /// A resolver of the code an ENABLED priming `fresh` apart reaches
-    pub fn primed_apart(g: &'a Globals<'a>, fresh: Scope) -> Self {
+    /// A resolver of the definition of global operator `id`, as an ENABLED that primes `fresh`
+    /// apart reaches it, or as code outside every such ENABLED does
+    pub fn of(g: &'a Globals<'a>, id: OpId, fresh: Option<Scope>) -> Self {
+        let home = match g.fresh.ops.get(id.index()) {
+            Some(DefScope::Inside(f)) => Some(f.clone()),
+            Some(DefScope::Outside | DefScope::Ambiguous) | None => None,
+        };
         Resolver {
-            fresh: Some(fresh),
+            fresh,
+            home,
             ..Self::new(g)
         }
     }
@@ -231,18 +273,27 @@ impl<'a> Resolver<'a> {
         if d.params.is_empty() {
             return self.expr(&d.body);
         }
-        self.with_frame(
-            d.params
-                .iter()
-                .zip(&d.op_arity)
-                .map(|(p, &a)| (p.clone(), param_entry(a)))
-                .collect(),
-            |c| c.expr(&d.body),
-        )
+        let params = d
+            .params
+            .iter()
+            .zip(&d.op_arity)
+            .map(|(p, &a)| (p.clone(), param_entry(a)))
+            .collect();
+        let branched = self.g.fresh.branched(d);
+        self.with_frame(params, |c| {
+            if let Some(f) = c.frames.last_mut() {
+                let names = branched.iter().map(|&of| BranchedName { of, fresh: None });
+                f.branched = names.collect();
+            }
+            c.expr(&d.body)
+        })
     }
 
-    /// A top-level expression, in no frame; a reference the binding pass refused refuses it
+    /// A top-level expression, in no frame; a reference the binding pass refused refuses it.
+    /// It can hold the text of any definition a SPECIFICATION applies, so an ENABLED in it may
+    /// prime apart the variables of every instance
     pub fn top(&mut self, a: &Ast) -> Result<Expr, ReferenceError> {
+        self.home = self.g.fresh.every_scope();
         let e = self.expr(a);
         self.settled(e)
     }
@@ -273,10 +324,73 @@ impl<'a> Resolver<'a> {
         names: Vec<(String, LocalEntry)>,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        self.frames.push(Frame { names });
+        self.push(names);
         let r = f(self);
         self.frames.pop();
         r
+    }
+
+    fn push(&mut self, names: Vec<(String, LocalEntry)>) {
+        self.frames.push(Frame {
+            names,
+            branch: self.branch,
+            fresh: self.fresh.clone(),
+            branched: Vec::new(),
+        });
+    }
+
+    /// Makes the code resolved next that of an ENABLED of its own
+    fn enter_branch(&mut self) {
+        self.branches += 1;
+        self.branch = self.branches;
+    }
+
+    /// The slot the operator `name`, which `slot` binds as `entry`, is read from here. TLC
+    /// evaluates an operator argument and a LET operator with parameters where they are used,
+    /// so an ENABLED between the binder and the use primes their variables apart: the
+    /// argument comes in a parameter of its own ([`Branched`]), and the LET operator is
+    /// copied beside itself
+    fn operator_slot(
+        &mut self,
+        name: &str,
+        slot: LocalSlot,
+        entry: &LocalEntry,
+    ) -> Result<LocalSlot, Expr> {
+        let at = self.frames.len() - 1 - slot.depth as usize;
+        let (outer, rest) = self.frames.split_at_mut(at);
+        let frame = &mut rest[0];
+        if frame.branch == self.branch || self.g.fresh.slots.is_empty() {
+            return Ok(slot);
+        }
+        let past = |k: usize| LocalSlot {
+            depth: slot.depth,
+            idx: (frame.names.len() + k) as u32,
+        };
+        if let Some(k) = frame.branched.iter().position(|b| b.of == slot.idx) {
+            return Ok(past(k));
+        }
+        match entry {
+            LocalEntry::LetDef { arities, .. } if !arities.is_empty() => {
+                // it reads the same where nothing around it is read apart
+                if frame.fresh == self.fresh && outer.iter().all(|f| f.branched.is_empty()) {
+                    return Ok(slot);
+                }
+                let copy = past(frame.branched.len());
+                frame.branched.push(BranchedName {
+                    of: slot.idx,
+                    fresh: self.fresh.clone(),
+                });
+                Ok(copy)
+            }
+            LocalEntry::OpParam => Err(unsupported(format!(
+                "the operator parameter {name}, read under an ENABLED where the loader did not \
+                 look for it"
+            ))),
+            LocalEntry::Val
+            | LocalEntry::LetDef { .. }
+            | LocalEntry::LetNative { .. }
+            | LocalEntry::LetRefused(_) => Ok(slot),
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<(LocalSlot, LocalEntry)> {
@@ -375,27 +489,26 @@ impl<'a> Resolver<'a> {
             }
             e
         };
-        // a parameterized instance's own parameter (named with `!/`, which no TLA+ binder can
-        // shadow) can stand for an inner instance's substituted variable
-        if name.contains("!/")
-            && self.fresh.as_ref().is_some_and(|f| f.contains(name))
+        let local = self.lookup(name);
+        // a parameter an instance takes, which no source can name or shadow, stands for a
+        // variable of an instance inside it
+        if (local.is_none() || name.contains("!/"))
             && let Some(fresh) = self.fresh_var(name, |r| {
                 r.ident_read(name, written, origin, synthetic_args, read)
             })
         {
             return fresh;
         }
-        if let Some((slot, e)) = self.lookup(name) {
+        if let Some((slot, e)) = local {
             return match e {
                 LocalEntry::LetNative { refusal, .. } => mk(ExprKind::Unsupported(refusal)),
                 LocalEntry::LetRefused(refusal) => mark_var(mk(ExprKind::Unsupported(refusal))),
                 // an operator named without arguments is an OpArgNode, never an OpApplNode
-                LocalEntry::OpParam => {
-                    Expr::with_reference(ExprKind::Local(slot), Reference::direct())
-                }
-                LocalEntry::LetDef { arities, .. } if !arities.is_empty() => {
-                    Expr::with_reference(ExprKind::Local(slot), Reference::direct())
-                }
+                entry if entry.is_operator() => match self.operator_slot(name, slot, &entry) {
+                    Ok(slot) => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
+                    Err(refused) => refused,
+                },
+                LocalEntry::OpParam => unreachable!("an operator"),
                 LocalEntry::Val => mark_var(Expr::with_reference(
                     ExprKind::Local(slot),
                     Reference::direct(),
@@ -408,13 +521,6 @@ impl<'a> Resolver<'a> {
                     },
                 )),
             };
-        }
-        if self.fresh.as_ref().is_some_and(|f| f.contains(name))
-            && let Some(fresh) = self.fresh_var(name, |r| {
-                r.ident_read(name, written, origin, synthetic_args, read)
-            })
-        {
-            return fresh;
         }
         let found = match read(self.g.references) {
             Ok(Occurrence::Variable(i)) => return mk(ExprKind::Var(i)),
@@ -488,13 +594,8 @@ impl<'a> Resolver<'a> {
         let binds: Vec<Bind> = bs.iter().map(|b| self.bound(b)).collect();
         let n = self.frames.len();
         for b in bs {
-            self.frames.push(Frame {
-                names: b
-                    .names
-                    .iter()
-                    .map(|x| (x.clone(), LocalEntry::Val))
-                    .collect(),
-            });
+            let names = b.names.iter().map(|x| (x.clone(), LocalEntry::Val));
+            self.push(names.collect());
         }
         let r = body(self);
         self.frames.truncate(n);
@@ -513,25 +614,22 @@ impl<'a> Resolver<'a> {
     /// read as the ENABLED reads them, where a step of the behavior, whose states are no
     /// witness, reads each variable as its substitution
     fn primes_apart(&mut self, a: &Ast) -> Expr {
-        let scope = self.g.fresh.scope_at(a);
-        match scope {
-            None | Some(DefScope::Outside) => {
-                let was = self.fresh.take();
-                let e = self.plain(a);
-                self.fresh = was;
-                e
+        let scope = match self.g.fresh.scope_at(a) {
+            None | Some(DefScope::Outside) => None,
+            Some(DefScope::Inside(s)) => Some(s.clone()),
+            Some(DefScope::Ambiguous) => {
+                return unsupported(
+                    "an ENABLED, WF or SF stated alike inside different instances, which one \
+                     namespace cannot tell apart",
+                );
             }
-            Some(DefScope::Ambiguous) => unsupported(
-                "an ENABLED, WF or SF stated alike inside different instances, which one \
-                 namespace cannot tell apart",
-            ),
-            Some(DefScope::Inside(s)) => {
-                let was = self.fresh.replace(s.clone());
-                let e = self.plain(a);
-                self.fresh = was;
-                e
-            }
-        }
+        };
+        let (fresh, branch) = (std::mem::replace(&mut self.fresh, scope), self.branch);
+        self.enter_branch();
+        let e = self.plain(a);
+        self.fresh = fresh;
+        self.branch = branch;
+        e
     }
 
     fn plain(&mut self, a: &Ast) -> Expr {

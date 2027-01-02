@@ -171,10 +171,7 @@ impl<'a> Indexed<'a> {
                     ) {
                         Some(body) => body,
                         None => {
-                            let mut c = match apart {
-                                Some(f) => Resolver::primed_apart(globals, f),
-                                None => Resolver::new(globals),
-                            };
+                            let mut c = Resolver::of(globals, OpId::from_index(id), apart);
                             let e = c.def(d).map_err(refused_reference)?;
                             if !use_java_g {
                                 uses_cfg_replace |= c.used_replace();
@@ -192,12 +189,13 @@ impl<'a> Indexed<'a> {
                             &mut locations,
                         );
                     }
-                    let read_once = warpspec_sema::resolve::read_once(&body, params);
+                    let params = fresh_scopes.arities(d);
+                    let read_once = warpspec_sema::resolve::read_once(&body, &params);
                     let recursive = d.in_recursive;
                     let library = loader.library_def(OpId::from_index(id));
                     Ok(OpDef {
                         name: d.name.clone(),
-                        params: params.clone(),
+                        params,
                         literal_body: warpspec_sema::overrides::StartupLiteral::of(&d.body)
                             .is_some(),
                         written_operands: warpspec_sema::resolve::written_operands(d),

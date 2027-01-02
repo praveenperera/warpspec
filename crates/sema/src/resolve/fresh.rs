@@ -3,7 +3,8 @@
 use crate::hir::OpId;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use warpspec_syntax::lower::{Ast, SiteId};
+use std::sync::Arc;
+use warpspec_syntax::lower::{Ast, Def, SiteId};
 
 /// The variables an ENABLED stated in an instantiated module's definition primes as its own:
 /// the substituted variables of the instances that enclose the statement, each named by its
@@ -52,6 +53,57 @@ pub struct FreshScopes {
     /// `f` of those `h`'s scope holds: `h`'s copy that reads them as its own, or `h` itself
     /// where none of the operators it reaches reads one
     pub special: HashMap<(OpId, BTreeSet<String>), OpId>,
+    /// The operator parameters each definition reads under an ENABLED it states
+    pub(super) branched: Branched,
+}
+
+/// The operator parameters read under an ENABLED, by the definition that takes them
+///
+/// TLC evaluates the body of an operator argument, or of a LET operator with parameters, in the
+/// context of its use. Where an ENABLED stands between the two, it primes apart every variable
+/// an instance substitutes in the module the body is written in. So each parameter listed here
+/// is followed, past the ones its definition writes, by one that takes the argument as such an
+/// ENABLED reads it
+#[derive(Debug, Default)]
+pub struct Branched {
+    /// The positions of a global or LET definition's parameters, by the definition's address,
+    /// which the loader keeps alive while it resolves
+    params: HashMap<usize, Rc<[u32]>>,
+    /// Those of each global operator, by its id's index
+    ops: Vec<Rc<[u32]>>,
+}
+
+impl Branched {
+    /// Lists the parameter at `position` of `d`, and tells whether it was not listed
+    pub fn insert(&mut self, d: &Def, position: u32) -> bool {
+        let listed = self.of(d);
+        if listed.contains(&position) {
+            return false;
+        }
+        let all: BTreeSet<u32> = listed.iter().copied().chain([position]).collect();
+        self.params.insert(address(d), all.into_iter().collect());
+        true
+    }
+
+    /// Numbers the lists of the global operators, whose definitions are `defs`
+    pub fn number(&mut self, defs: &[Arc<Def>]) {
+        self.ops = defs.iter().map(|d| self.of(d)).collect();
+    }
+
+    /// The positions listed for global operator `id`, in order
+    pub(super) fn of_op(&self, id: OpId) -> &[u32] {
+        self.ops.get(id.index()).map_or(&[], |v| v)
+    }
+
+    /// The positions listed for `d`, in order
+    pub fn of(&self, d: &Def) -> Rc<[u32]> {
+        let none = || Rc::from([]);
+        self.params.get(&address(d)).cloned().unwrap_or_else(none)
+    }
+}
+
+fn address(d: &Def) -> usize {
+    std::ptr::from_ref(d).addr()
 }
 
 impl FreshScopes {
@@ -61,13 +113,37 @@ impl FreshScopes {
         slots: HashMap<String, u32>,
         ops: Vec<DefScope>,
         special: HashMap<(OpId, BTreeSet<String>), OpId>,
+        branched: Branched,
     ) -> Self {
         FreshScopes {
             slots,
             ops,
             at: HashMap::new(),
             special,
+            branched,
         }
+    }
+
+    /// The variables of every instance, each of which only the instance's own definitions name;
+    /// none where one is substituted implicitly, whose name its module's text shares
+    pub(super) fn every_scope(&self) -> Option<Scope> {
+        let own = |n: &String| n.contains('!');
+        (!self.slots.is_empty() && self.slots.keys().all(own))
+            .then(|| Rc::new(self.slots.keys().cloned().collect()))
+    }
+
+    /// The parameters of `d` read under an ENABLED it states (see [`Branched`])
+    pub fn branched(&self, d: &Def) -> Rc<[u32]> {
+        self.branched.of(d)
+    }
+
+    /// The arities of the parameters `d` takes here: those it writes, then one for each listed
+    /// in [`Branched`]
+    pub fn arities(&self, d: &Def) -> Vec<u32> {
+        let written = d.op_arity.iter().map(|&a| a as u32);
+        let again = self.branched(d);
+        let again = again.iter().map(|&i| d.op_arity[i as usize] as u32);
+        written.chain(again).collect()
     }
 
     /// Places the ENABLED, WF or SF `a` in a definition stated in `scope`; one node two

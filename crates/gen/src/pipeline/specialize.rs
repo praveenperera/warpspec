@@ -674,9 +674,7 @@ impl<'a> Spec<'a> {
                                 }
                                 let inner_env = self.captured(inner, origin)?;
                                 bound.push(env::Bound::Lazy(env::LazyArgument::new(
-                                    expr,
-                                    &inner_env,
-                                    self.loops,
+                                    expr, &inner_env, self.loops,
                                 )));
                             }
                         }

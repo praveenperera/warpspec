@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use warpspec_sema::hir::OpId;
-use warpspec_sema::resolve::{DefScope, FreshScopes, Scope};
+use warpspec_sema::resolve::{Branched, DefScope, FreshScopes, Scope};
 use warpspec_syntax::lower::{self, Ast, Def, Module};
 
 use super::Loader;
@@ -97,7 +97,9 @@ pub(super) fn record_apart(
                     d.params.get(pos).cloned()
                 } else if here.iter().any(|h| {
                     h.constants.contains(v)
-                        || h.defs.iter().any(|hd| hd.name == *v && hd.params.is_empty())
+                        || h.defs
+                            .iter()
+                            .any(|hd| hd.name == *v && hd.params.is_empty())
                 }) {
                     Some(v.clone())
                 } else {
@@ -165,13 +167,12 @@ impl Loader<'_> {
             .enumerate()
             .map(|(k, n)| (n.clone(), first + k as u32))
             .collect();
-        let mut at = Vec::new();
-        let mut roots: Vec<(&Ast, Scope)> = Vec::new();
-        for (d, scope) in self.defs.iter().zip(&self.scopes) {
-            if *scope != DefScope::Outside {
-                stated_apart(&d.body, scope, &mut at, &mut roots);
-            }
-        }
+        let Stated {
+            at,
+            roots,
+            branched,
+            ..
+        } = Stated::by(self, !slots.is_empty());
         let mut reach = ApartReach {
             loader: self,
             pairs: Vec::new(),
@@ -181,9 +182,7 @@ impl Loader<'_> {
             todo: Vec::new(),
         };
         for (a, f) in &roots {
-            for c in lower::children(a) {
-                reach.visit(c, f, None);
-            }
+            reach.visit(a, f, None);
         }
         while let Some(j) = reach.todo.pop() {
             let (h, f) = reach.pairs[j].clone();
@@ -214,7 +213,7 @@ impl Loader<'_> {
             };
             special.insert((*h, (**f).clone()), id);
         }
-        let mut scopes = FreshScopes::new(slots, self.scopes.clone(), special);
+        let mut scopes = FreshScopes::new(slots, self.scopes.clone(), special, branched);
         for (a, scope) in &at {
             scopes.place(a, scope);
         }
@@ -222,22 +221,166 @@ impl Loader<'_> {
     }
 }
 
-/// Lists each ENABLED, WF and SF in `a`, a body stated in `scope`, with the scope, and those
-/// inside an instance with the variables they prime apart
-fn stated_apart<'b>(
-    a: &'b Ast,
-    scope: &DefScope,
-    at: &mut Vec<(&'b Ast, DefScope)>,
-    roots: &mut Vec<(&'b Ast, Scope)>,
-) {
-    if FreshScopes::primes_apart(a) {
-        at.push((a, scope.clone()));
-        if let DefScope::Inside(f) = scope {
-            roots.push((a, f.clone()));
+/// What the definitions state under an ENABLED, WF or SF, as TLC reads it: the statement's own
+/// operands, and the operator arguments and LET operators used there, which TLC evaluates where
+/// they are used rather than where they are written ([`Branched`])
+struct Stated<'l, 'a> {
+    loader: &'l Loader<'a>,
+    /// Each ENABLED, WF and SF stated inside an instance, with its scope
+    at: Vec<(&'l Ast, DefScope)>,
+    /// The code an ENABLED reads, with the variables it primes apart there
+    roots: Vec<(&'l Ast, Scope)>,
+    branched: Branched,
+    /// Whether the pass over the definitions listed another parameter in `branched`
+    grew: bool,
+    /// The scope of the definition being walked
+    scope: &'l DefScope,
+    /// The names bound around the code being walked, outermost first
+    names: Vec<(&'l str, Lexical<'l>)>,
+    /// The LET operators of the definition being walked an ENABLED has been seen to use
+    used: HashSet<*const Def>,
+}
+
+/// What a name bound in a definition stands for
+#[derive(Clone, Copy)]
+enum Lexical<'l> {
+    /// A bound variable or a value parameter
+    Value,
+    /// The operator parameter at this position of the definition
+    Parameter(&'l Def, u32),
+    /// A LET definition, with how many names are bound around its body
+    Let(&'l Def, usize),
+}
+
+impl<'l, 'a> Stated<'l, 'a> {
+    /// What every definition `loader` holds states, or nothing where no ENABLED primes a
+    /// variable apart
+    fn by(loader: &'l Loader<'a>, any: bool) -> Self {
+        let mut s = Stated {
+            loader,
+            at: Vec::new(),
+            roots: Vec::new(),
+            branched: Branched::default(),
+            grew: any,
+            scope: &DefScope::Outside,
+            names: Vec::new(),
+            used: HashSet::new(),
+        };
+        // a definition passes its own parameter on to one read under an ENABLED elsewhere
+        while std::mem::take(&mut s.grew) {
+            s.at.clear();
+            s.roots.clear();
+            for (d, scope) in loader.defs.iter().zip(&loader.scopes) {
+                s.scope = scope;
+                s.used.clear();
+                s.definition(d, false);
+            }
         }
+        s.branched.number(&loader.defs);
+        s
     }
-    for c in lower::children(a) {
-        stated_apart(c, scope, at, roots);
+
+    /// Walks the body of `d` inside its parameters; `under` tells whether an ENABLED uses it
+    fn definition(&mut self, d: &'l Def, under: bool) {
+        let around = self.names.len();
+        for (i, (p, &arity)) in d.params.iter().zip(&d.op_arity).enumerate() {
+            let bound = match arity {
+                0 => Lexical::Value,
+                _ => Lexical::Parameter(d, i as u32),
+            };
+            self.names.push((p, bound));
+        }
+        self.walk(&d.body, under);
+        self.names.truncate(around);
+    }
+
+    /// Records that an ENABLED reads `a`, and walks it as such code
+    fn read(&mut self, a: &'l Ast) {
+        if let DefScope::Inside(f) = self.scope {
+            self.roots.push((a, f.clone()));
+        }
+        self.walk(a, true);
+    }
+
+    /// Walks `a`, where `under` tells whether an ENABLED of the definition is around it
+    fn walk(&mut self, a: &'l Ast, under: bool) {
+        let around = self.names.len();
+        match a {
+            Ast::Temporal(..) if FreshScopes::primes_apart(a) => {
+                if *self.scope != DefScope::Outside {
+                    self.at.push((a, self.scope.clone()));
+                }
+                for c in lower::children(a) {
+                    self.read(c);
+                }
+                return;
+            }
+            Ast::Ident(n) => self.used(n, &[], under),
+            Ast::Apply(n, args) => self.used(n, args, under),
+            Ast::Let(defs, body) => {
+                let within = around + defs.len();
+                for d in defs {
+                    self.names.push((&d.name, Lexical::Let(d, within)));
+                }
+                for d in defs {
+                    self.definition(d, under);
+                }
+                self.walk(body, under);
+                self.names.truncate(around);
+                return;
+            }
+            Ast::Lambda(ps, _) => self.values(ps),
+            Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => {
+                bs.iter().for_each(|b| self.values(&b.names));
+            }
+            Ast::Choose(b, _) | Ast::SetFilter(b, _) => self.values(&b.names),
+            _ => {}
+        }
+        for c in lower::children(a) {
+            self.walk(c, under);
+        }
+        self.names.truncate(around);
+    }
+
+    fn values(&mut self, names: &'l [String]) {
+        self.names
+            .extend(names.iter().map(|n| (n.as_str(), Lexical::Value)));
+    }
+
+    /// The name `n` with the arguments `args`, which the caller walks where they are written
+    fn used(&mut self, n: &lower::Name, args: &'l [Ast], under: bool) {
+        let bound = self.names.iter().rev().find(|(b, _)| *b == n.as_str());
+        let operator = match bound.map(|&(_, bound)| bound) {
+            Some(Lexical::Value) => return,
+            Some(Lexical::Parameter(d, i)) => {
+                if under {
+                    self.grew |= self.branched.insert(d, i);
+                }
+                return;
+            }
+            Some(Lexical::Let(d, within)) => {
+                // a LET definition with no parameters keeps the context of the LET
+                if under && !d.params.is_empty() && self.used.insert(std::ptr::from_ref(d)) {
+                    let inner = self.names.split_off(within);
+                    if let DefScope::Inside(f) = self.scope {
+                        self.roots.push((&d.body, f.clone()));
+                    }
+                    self.definition(d, true);
+                    self.names.extend(inner);
+                }
+                d
+            }
+            // a refused occurrence stops loading where its definition is compiled
+            None => match self.loader.resolve_op(n) {
+                Ok(Some(id)) => &self.loader.defs[id.index()],
+                Ok(None) | Err(_) => return,
+            },
+        };
+        for &i in self.branched.of(operator).iter() {
+            if let Some(a) = args.get(i as usize) {
+                self.read(a);
+            }
+        }
     }
 }
 

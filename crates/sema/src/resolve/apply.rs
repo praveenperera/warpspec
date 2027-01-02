@@ -49,7 +49,10 @@ impl<'a> Resolver<'a> {
                 {
                     self.expr(a)
                 }
-                _ => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
+                entry => match self.operator_slot(n, slot, &entry) {
+                    Ok(slot) => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
+                    Err(refused) => refused,
+                },
             };
         }
         let found = match self.found(n) {
@@ -131,6 +134,30 @@ impl<'a> Resolver<'a> {
         })))
     }
 
+    /// The arguments `args` for parameters of the arities `arities`, then again those at the
+    /// positions `branched`, as an ENABLED in the operator reads them
+    /// ([`Branched`](super::Branched))
+    fn operands(&mut self, args: &[Ast], arities: &[u32], branched: &[u32]) -> Vec<Expr> {
+        let arity = |i: usize| arities.get(i).copied().unwrap_or(0);
+        let mut operands: Vec<Expr> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| self.arg(a, arity(i)))
+            .collect();
+        for &i in branched {
+            let Some(a) = args.get(i as usize) else {
+                continue;
+            };
+            let (fresh, branch) = (self.fresh.clone(), self.branch);
+            self.fresh = self.home.clone();
+            self.enter_branch();
+            operands.push(self.arg(a, arity(i as usize)));
+            self.fresh = fresh;
+            self.branch = branch;
+        }
+        operands
+    }
+
     pub(super) fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
         let literal_body = StartupLiteral::of(body).is_some();
         let body = self.with_frame(
@@ -189,7 +216,7 @@ impl<'a> Resolver<'a> {
             if self.passes_undefined(name, &e) {
                 return mark_var(undefined(name));
             }
-            match e {
+            match e.clone() {
                 LocalEntry::LetNative {
                     bi,
                     arities,
@@ -206,23 +233,13 @@ impl<'a> Resolver<'a> {
                 LocalEntry::LetDef {
                     arities,
                     wrapped,
-                    fresh,
-                    may_prime_apart,
+                    branched,
                 } => {
-                    if !arities.is_empty()
-                        && self.fresh.is_some()
-                        && fresh != self.fresh
-                        && may_prime_apart
-                    {
-                        return mark_var(unsupported(format!(
-                            "local operator {name} defined outside an instance's ENABLED and applied inside it"
-                        )));
-                    }
-                    let args = args
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
-                        .collect();
+                    let slot = match self.operator_slot(name, slot, &e) {
+                        Ok(slot) => slot,
+                        Err(refused) => return refused,
+                    };
+                    let args = self.operands(args, &arities, &branched);
                     let reference = Reference {
                         entry: entry_for(wrapped, false, name.origin()),
                         synthetic_args: name.synthetic_args(),
@@ -233,14 +250,10 @@ impl<'a> Resolver<'a> {
                     ));
                 }
                 _ => {
-                    if matches!(e, LocalEntry::OpParam)
-                        && self.fresh.is_some()
-                        && !name.contains("!/")
-                    {
-                        return mark_var(unsupported(format!(
-                            "operator parameter {name} applied inside an instance's ENABLED"
-                        )));
-                    }
+                    let slot = match self.operator_slot(name, slot, &e) {
+                        Ok(slot) => slot,
+                        Err(refused) => return refused,
+                    };
                     let args = args
                         .iter()
                         .map(|a| self.argument(a, Argument::Infer))
@@ -352,11 +365,7 @@ impl<'a> Resolver<'a> {
                     args.len()
                 )));
             }
-            let args = args
-                .iter()
-                .zip(arities)
-                .map(|(a, &k)| self.arg(a, k))
-                .collect();
+            let args = self.operands(args, arities, self.g.fresh.branched.of_op(id));
             let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
             let reference = Reference {
                 entry: entry_for(self.op_wrapped(id), rebound, name.origin()),
