@@ -211,9 +211,8 @@ fn pure_assume_only_tlc_subcommand_hits_warm_cache() {
         &[],
     );
     assert_eq!(out2.status.code(), Some(0));
-    assert_eq!(
+    assert!(
         fs::metadata(&entries[0]).unwrap().modified().unwrap() > old_mtime,
-        true,
         "warpspec tlc second run must hit warm cache"
     );
 }
