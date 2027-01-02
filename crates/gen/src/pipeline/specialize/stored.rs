@@ -47,6 +47,9 @@ pub(crate) struct Stored<'a> {
 pub(crate) struct Registers {
     /// Every integer some set may hold, where the stored forms list them
     pub set_integers: Option<BTreeSet<i32>>,
+    /// For each compound sort some set has members of, the members the stored forms list. A
+    /// set computed on the way may hold one no state variable does
+    pub set_members: Vec<(Sort, Vec<CanonValue>)>,
     /// The most elements a `\o` of the program gives, among those the stored forms bound by no
     /// more than the sequences built at run time have room for
     pub joined: u32,
@@ -70,6 +73,7 @@ impl Stored<'_> {
     pub fn registers(&mut self, temps: &[Sort]) -> Registers {
         Registers {
             set_integers: self.set_integers(temps),
+            set_members: self.set_members(temps),
             joined: self.joined,
         }
     }
@@ -121,6 +125,76 @@ impl Stored<'_> {
                 self.integers(*range, out, seen)
             }
             Shape::Dynamic => None,
+        }
+    }
+
+    /// The compound members the sets in the temporaries `temps` may hold, by their sort, each
+    /// shape that lists more than a set of bits has room for left out
+    fn set_members(&self, temps: &[Sort]) -> Vec<(Sort, Vec<CanonValue>)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (t, sort) in (0..).zip(temps) {
+            if let Some(shape) = self.held.get(&TempId(t)) {
+                self.compounds(sort, *shape, &mut out, &mut seen);
+            }
+        }
+        out.into_iter()
+            .map(|(sort, members): (Sort, HashSet<_>)| (sort, members.into_iter().collect()))
+            .collect()
+    }
+
+    fn compounds<'s>(
+        &self,
+        sort: &'s Sort,
+        shape: ProvenShape,
+        out: &mut Vec<(Sort, HashSet<CanonValue>)>,
+        seen: &mut HashSet<(&'s Sort, ProvenShape)>,
+    ) {
+        if !seen.insert((sort, shape)) {
+            return;
+        }
+        match (sort, self.shapes.get(shape)) {
+            (Sort::Set(of), Shape::Set { elem, .. }) => {
+                if !is_scalar(of)
+                    && let Some(members) = self.shapes.list(*elem, MAX_SET_BITS)
+                {
+                    let at = out.iter().position(|(s, _)| s == &**of).unwrap_or_else(|| {
+                        out.push(((**of).clone(), HashSet::new()));
+                        out.len() - 1
+                    });
+                    out[at].1.extend(members);
+                }
+                self.compounds(of, *elem, out, seen);
+            }
+            (Sort::Seq(of), Shape::Seq { elem, .. })
+            | (
+                Sort::Function { range: of, .. },
+                Shape::Fun { range: elem, .. }
+                | Shape::Map { range: elem, .. }
+                | Shape::Seq { elem, .. },
+            ) => self.compounds(of, *elem, out, seen),
+            (Sort::Tuple(of), Shape::Tuple(xs)) => {
+                (of.iter().zip(xs.iter())).for_each(|(s, x)| self.compounds(s, *x, out, seen));
+            }
+            (Sort::Seq(of) | Sort::Function { range: of, .. }, Shape::Tuple(xs)) => {
+                xs.iter().for_each(|x| self.compounds(of, *x, out, seen));
+            }
+            (Sort::Record(fields), Shape::Records(rows)) => {
+                for (name, x) in rows.iter().flat_map(|row| row.0.iter()) {
+                    if let Some(s) = fields.get(&**name) {
+                        self.compounds(s, *x, out, seen);
+                    }
+                }
+            }
+            (Sort::Variants(forms), Shape::Records(rows)) => {
+                for (name, x) in rows.iter().flat_map(|row| row.0.iter()) {
+                    for s in forms.iter().filter_map(|form| form.get(&**name)) {
+                        self.compounds(s, *x, out, seen);
+                    }
+                }
+            }
+            // a listed value is a constant, whose sets lowering reads from the program itself
+            _ => {}
         }
     }
 

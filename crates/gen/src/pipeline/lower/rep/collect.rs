@@ -1,6 +1,6 @@
 //! The walk that lists every value a run can meet at each sort, before any form is chosen
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
@@ -434,14 +434,7 @@ impl Universes {
         u.build_seq_packs(program, &stored, &static_sorts, symmetry);
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
-        u.list_sets(
-            &stored,
-            constants,
-            &set_members,
-            registers.set_integers.as_ref(),
-            bounds,
-            tree,
-        )?;
+        u.list_sets(&stored, constants, &set_members, registers, bounds, tree)?;
         Ok(u)
     }
 
@@ -452,7 +445,7 @@ impl Universes {
         layout: &StoredLayout<'_>,
         constants: Vec<CanonValue>,
         held: &[(Sort, CanonValue)],
-        integers: Option<&BTreeSet<i32>>,
+        registers: &Registers,
         bounds: Vec<(Sort, ValInfo)>,
         tree: &Tree,
     ) -> Result<(), DeclineReason> {
@@ -480,7 +473,7 @@ impl Universes {
                 SetForm::Word | SetForm::Integers | SetForm::Unstored | SetForm::Members => {}
             }
         }
-        if let Some(ints) = integers {
+        if let Some(ints) = &registers.set_integers {
             match layout.set_form(&Sort::Int, atoms) {
                 SetForm::Integers | SetForm::Unstored => {
                     let ints = ints.iter().map(|i| tree.int(*i));
@@ -529,8 +522,12 @@ impl Universes {
                         ),
                 ),
             }
+            let values = match domain {
+                Domain::Known => covering(&sort, values, &registers.set_members, tree),
+                Domain::Inferred => canonical(values, tree),
+            };
             // An inferred product can contain incomparable values that never occur together.
-            let values = match (domain, canonical(values, tree)) {
+            let values = match (domain, values) {
                 (Domain::Inferred, Err(DeclineReason::IdentitySensitive { .. })) => continue,
                 (_, result) => result?,
             };
@@ -545,6 +542,30 @@ impl Universes {
         }
         Ok(())
     }
+}
+
+/// The members `stored` some state variable's sets hold, with those a set computed on the way
+/// may hold besides where a set of bits has room for both. A member left out stops the run that
+/// computes it
+fn covering(
+    sort: &Sort,
+    stored: Vec<CanonValue>,
+    computed: &[(Sort, Vec<CanonValue>)],
+    tree: &Tree,
+) -> Result<Vec<CanonValue>, DeclineReason> {
+    let stored = canonical(stored, tree)?;
+    let listed: HashSet<&CanonValue> = stored.iter().collect();
+    let besides: Vec<CanonValue> = (computed.iter())
+        .filter(|(s, _)| s == sort)
+        .flat_map(|(_, members)| members)
+        .filter(|v| !listed.contains(v) && sorts::join(sort, &sorts::of_value(v)) == *sort)
+        .cloned()
+        .collect();
+    if stored.len() + besides.len() > MAX_SET_BITS {
+        return Ok(stored);
+    }
+    // values that no two sets of a run hold together may have no order
+    Ok(canonical([&stored[..], &besides].concat(), tree).unwrap_or(stored))
 }
 
 /// The integers among `xs`, in order

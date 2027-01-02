@@ -12705,7 +12705,8 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         i32,
         (u64, u64, u64),
     );
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
+        ("ChooseOrderVar", &[], "ok", 0, (216, 494, 6)),
         ("TraceRich", &[], "violation", 12, (131, 167, 6)),
         ("TraceValues", &[], "violation", 12, (70, 71, 2)),
         ("TraceDeadlock", &[], "deadlock", 11, (7, 8, 4)),
@@ -12761,13 +12762,6 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
             assert_eq!(v, rustc, "{name} {flags:?}: {backend} and rustc disagree");
         }
     }
-    // a CHOOSE whose value no compiled layout holds is the interpreter's, with TLC's counts
-    declined_then_answered(
-        "specs/regress/ChooseOrderVar.tla",
-        ("encoding_overflow", "a value left the"),
-        0,
-        (216, 494, 6),
-    );
     let v = json(&run(&[
         "check",
         "specs/regress/TraceRich.tla",

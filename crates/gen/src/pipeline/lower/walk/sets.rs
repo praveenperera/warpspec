@@ -155,13 +155,21 @@ impl<'m> Ctx<'m> {
             (Rep::Variants(rows), _) => rows.iter().find(|row| row.same_fields(rep)),
             _ => Some(listed),
         };
-        if let Some(target) = target
-            && rep != target
-            && let Ok(coerced) = self.coerce(&mut Conversion::Pure, x.clone(), rep, sort, target)
-        {
+        let Some(target) = target else {
+            return self.place_value(b, rep, x, set);
+        };
+        if let Ok(coerced) = self.coerce(&mut Conversion::Pure, x.clone(), rep, sort, target) {
             return self.place_value(b, target, coerced, set);
         }
-        self.place_value(b, rep, x, set)
+        // a part that is a set takes statements to convert, as `{<<1, 2>>}` into a set of sets
+        // of sequences
+        match (rep, target) {
+            (Rep::Set(_) | Rep::Mask(_) | Rep::Members(..), _) => {
+                let coerced = self.coerce(&mut Conversion::Block(b), x, rep, sort, target)?;
+                self.place_value(b, target, coerced, set)
+            }
+            _ => self.place_value(b, rep, x, set),
+        }
     }
 
     /// [`Self::place_form`] for a record of any of the forms `rows`. A universe that holds no
