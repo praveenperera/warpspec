@@ -148,6 +148,12 @@ impl<K: FpKey> Hashed<K> {
         Some(self.ids.as_ref().map(|ids| ids[slot].load(Ordering::Relaxed)))
     }
 
+    /// The number beside the slot a probe for `key` starts at
+    #[inline(always)]
+    fn first_id(&self, key: K) -> Option<&AtomicU64> {
+        self.ids.as_ref()?.get(self.keys.first_slot(key))
+    }
+
     /// Adds an absent `key` to a table with room for it, as any worker may
     #[inline(always)]
     fn add(&self, key: K, id: u64) -> usize {
@@ -159,6 +165,25 @@ impl<K: FpKey> Hashed<K> {
             ids[slot].store(id, Ordering::Relaxed);
         }
         slot
+    }
+
+    /// The number of `key`, or None once it is added as `id`, in a table with room for it that
+    /// no other thread uses
+    #[inline(always)]
+    fn find_or_add(&mut self, key: K, id: u64) -> Option<Option<u64>> {
+        let (slot, known) = match self.keys.insert(key) {
+            Inserted::Added(slot) => (slot, false),
+            Inserted::Present(slot) => (slot, true),
+            Inserted::Full => unreachable!("checker error: a table with room is full"),
+        };
+        if known {
+            return Some(self.ids.as_ref().map(|ids| ids[slot].load(Ordering::Relaxed)));
+        }
+        if let Some(ids) = &self.ids {
+            ids[slot].store(id, Ordering::Relaxed);
+        }
+        self.len += 1;
+        None
     }
 
     /// The slots it needs to hold `more` keys more, None where it has them
@@ -417,6 +442,15 @@ impl Visited {
         };
         if let Some(word) = word {
             fetch(word);
+        }
+        let number = match &self.store {
+            Store::Narrow(table) => table.first_id(key.lo),
+            Store::Wide(table) => table.first_id(key),
+            Store::Bitmap { numbers, .. } => numbers.as_ref().and_then(|table| table.first_id(key.lo)),
+            Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => None,
+        };
+        if let Some(number) = number {
+            fetch(number);
         }
     }
 
@@ -941,6 +975,18 @@ impl Visited {
     }
 
     fn admit_key(&mut self, id: u64, key: Fp128) -> Result<Admitted, IndexStop> {
+        // one probe does for a table that neither grows nor moves for the key
+        let ram = self.spill.as_ref().map_or(u64::MAX, |cfg| cfg.ram);
+        let entered = match &mut self.store {
+            Store::Narrow(table) if table.room() > 0 && table.peak(1) < ram => Some(table.find_or_add(key.lo, id)),
+            Store::Wide(table) if table.room() > 0 && table.peak(1) < ram => Some(table.find_or_add(key, id)),
+            Store::Narrow(_) | Store::Wide(_) | Store::Bitmap { .. } | Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => None,
+        };
+        match entered {
+            Some(Some(discovery)) => return Ok(Admitted::Repeat(discovery)),
+            Some(None) => return self.limit(id).map_or(Ok(Admitted::New), Err),
+            None => {}
+        }
         let mut known = None;
         self.look(&[key], &mut FindScratch::default(), |_, found| known = found)?;
         if let Some(discovery) = known {

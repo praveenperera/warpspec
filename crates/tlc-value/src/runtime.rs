@@ -107,6 +107,37 @@ enum CopyMode {
     Graph,
 }
 
+impl RuntimeClass {
+    /// The class as TLC's errors name it
+    pub fn java_name(self) -> &'static str {
+        use RuntimeClass as C;
+        match self {
+            C::Bool => "tlc2.value.impl.BoolValue",
+            C::Int => "tlc2.value.impl.IntValue",
+            C::String => "tlc2.value.impl.StringValue",
+            C::Model => "tlc2.value.impl.ModelValue",
+            C::Tuple => "tlc2.value.impl.TupleValue",
+            C::Record => "tlc2.value.impl.RecordValue",
+            C::FcnRcd => "tlc2.value.impl.FcnRcdValue",
+            C::FcnLambda => "tlc2.value.impl.FcnLambdaValue",
+            C::SetEnum => "tlc2.value.impl.SetEnumValue",
+            C::Interval => "tlc2.value.impl.IntervalValue",
+            C::Nat | C::Integers | C::Strings | C::Sequences | C::Any => {
+                "tlc2.value.impl.UserValue"
+            }
+            C::Subset => "tlc2.value.impl.SubsetValue",
+            C::SetOfFcns => "tlc2.value.impl.SetOfFcnsValue",
+            C::SetOfRecords => "tlc2.value.impl.SetOfRcdsValue",
+            C::SetOfTuples => "tlc2.value.impl.SetOfTuplesValue",
+            C::SetCup => "tlc2.value.impl.SetCupValue",
+            C::SetCap => "tlc2.value.impl.SetCapValue",
+            C::SetDiff => "tlc2.value.impl.SetDiffValue",
+            C::Union => "tlc2.value.impl.UnionValue",
+            C::SetPred => "tlc2.value.impl.SetPredValue",
+        }
+    }
+}
+
 impl Value {
     /// Class of the original TLC object even when a listing is cached
     pub fn runtime_class(&self) -> RuntimeClass {

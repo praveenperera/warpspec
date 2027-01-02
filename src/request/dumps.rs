@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use warpspec_host::GraphReader;
 use warpspec_interp::{CommandCheck, DumpFormat, TraceDump, TraceFormat};
 
 use super::module_path;
@@ -59,15 +58,6 @@ impl Dumps {
             }) => Some("--dump-dot"),
             Some(_) => Some("--dump-states"),
             None => self.coverage.then_some("--coverage"),
-        }
-    }
-
-    /// What reads the whole state graph of the search
-    pub fn graph_reader(&self) -> Option<GraphReader> {
-        match (self.coverage, &self.state) {
-            (true, _) => Some(GraphReader::Coverage),
-            (false, Some(_)) => Some(GraphReader::Dump),
-            (false, None) => None,
         }
     }
 

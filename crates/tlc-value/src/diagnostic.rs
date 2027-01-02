@@ -1,5 +1,5 @@
 //! TLC Java override diagnostics and argument printing precedence
-use crate::{Budget, RuntimeClass, Value, formats::ppr};
+use crate::{Budget, Value, formats::ppr};
 use warpspec_value::Fault;
 
 #[derive(Clone, Copy)]
@@ -104,40 +104,13 @@ impl Method {
         }
     }
 
-    fn class(v: &Value) -> String {
-        use RuntimeClass as C;
-        let from = match v.runtime_class() {
-            C::Bool => "BoolValue",
-            C::Int => "IntValue",
-            C::String => "StringValue",
-            C::Model => "ModelValue",
-            C::Tuple => "TupleValue",
-            C::Record => "RecordValue",
-            C::FcnRcd => "FcnRcdValue",
-            C::FcnLambda => "FcnLambdaValue",
-            C::SetEnum => "SetEnumValue",
-            C::Interval => "IntervalValue",
-            C::Nat | C::Integers | C::Strings | C::Sequences | C::Any => "UserValue",
-            C::Subset => "SubsetValue",
-            C::SetOfFcns => "SetOfFcnsValue",
-            C::SetOfRecords => "SetOfRcdsValue",
-            C::SetOfTuples => "SetOfTuplesValue",
-            C::SetCup => "SetCupValue",
-            C::SetCap => "SetCapValue",
-            C::SetDiff => "SetDiffValue",
-            C::Union => "UnionValue",
-            C::SetPred => "SetPredValue",
-        };
-        format!("tlc2.value.impl.{from}")
-    }
-
     pub(crate) fn parameter_cast(self, v: &Value, to: &str) -> Fault {
-        let from = Self::class(v);
+        let from = v.runtime_class().java_name();
         self.core(&format!("Cannot cast {from} to tlc2.value.impl.{to}"))
     }
 
     pub(crate) fn cast(self, v: &Value) -> Fault {
-        let from = Self::class(v);
+        let from = v.runtime_class().java_name();
         let to = "tlc2.value.impl.IntValue";
         self.core(&format!("class {from} cannot be cast to class {to} ({from} and {to} are in unnamed module of loader 'app')"))
     }

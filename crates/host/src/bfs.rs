@@ -375,7 +375,7 @@ impl Failure {
             SearchExit::Startup(_) | SearchExit::Continue(_) | SearchExit::Dfid(_) | SearchExit::Simulate(_) => bail!("checker error: another search's answer"),
         };
         Ok(match exit {
-            BfsExit::Finished { .. } | BfsExit::Recorded(_) | BfsExit::Paused(_) => bail!("checker error: a search that did not fail"),
+            BfsExit::Finished { .. } | BfsExit::Paused(_) => bail!("checker error: a search that did not fail"),
             BfsExit::InitFailure(init) => match &init.failure {
                 InitFault::Check(InitialCheck::Property { .. } | InitialCheck::Atom { .. }) => Self::Property(PropertyFailure::Other),
                 InitFault::Check(InitialCheck::Constraint { .. } | InitialCheck::View { .. } | InitialCheck::Invariant { .. })

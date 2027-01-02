@@ -25,6 +25,7 @@ use crate::check::failure::Failure;
 use crate::check::judge::{Checks, InModel};
 use crate::check::limits::Limits;
 use crate::check::recovery::CompletedDisplay;
+use crate::check::recovery::lasso::{Recovered, regenerate};
 use crate::check::recovery::render::Head;
 use crate::check::recovery::view::ViewReplay;
 use crate::check::report::Trace;
@@ -35,6 +36,7 @@ use crate::check::symmetry::Permutations;
 use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
 use crate::check::witness::SearchTotals;
 use crate::check::witness::{Evidence, Live};
+use crate::regenerated::OrbitWalk;
 
 /// Who makes TLC's liveness step where the search records no graph for it
 pub(super) enum Unrecorded<'p> {
@@ -130,6 +132,9 @@ pub(super) fn unreduced_liveness<'p>(
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
     let found = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)?;
+    if let Some(found) = &found {
+        regenerate(m, init, found.states.recovered(), None).map_err(stop)?;
+    }
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
@@ -211,6 +216,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             walked = WalkReplay::safety(m, g, &rp, path);
             &mut walked
         } else {
+            let trace = Recovered {
+                states: &states,
+                back: None,
+            };
+            self.regenerate(trace)?;
             &mut Unreplayed
         };
         let counts = self.stop_counts();
@@ -238,11 +248,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// TLC's liveness step on expanded state `from`, whose Next `finished` unless a failure
     /// stopped it, with the search to run Next again where the step revisits a state
     pub(super) fn liveness_step(&mut self, from: u32, finished: bool) -> R<Expansion> {
+        if finished {
+            self.orbit_step(false)?;
+        }
         let Some(mut g) = self.live.take() else {
             return Ok(Expansion::Complete);
         };
         let level = self.nodes[from as usize].level;
-        let result = g.expanded_schedule(self.m, from, level, finished, &mut Revisit::new(self));
+        let m = self.m;
+        let orbits = g.orbits();
+        let mut step = || g.expanded_schedule(m, from, level, finished, &mut Revisit::new(self));
+        let result = match orbits {
+            true => m.output.regenerated.of_orbits(OrbitWalk::Recorded, step),
+            false => step(),
+        };
         if finished
             && g.orbits()
             && let Ok(Expansion::SafetyHit { property, .. }) = &result
@@ -288,9 +307,32 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if self.exec.temporal.observable() {
             return Err(undecided_step(&why));
         }
+        self.m.output.regenerated.recorded_gave_up();
         let plan = Box::new(g.plan);
         self.unrecorded = Some(Unrecorded::Symmetry { plan, why });
         Ok(())
+    }
+
+    /// Counts what TLC's liveness step generates again on the state just expanded under a
+    /// SYMMETRY, or enters the initial states where `root`, for the coverage of a run whose graph
+    /// of orbits gives up. Each orbit is read here by the state that stands for it
+    pub(super) fn orbit_step(&mut self, root: bool) -> R<()> {
+        let Some(graph) = &mut self.graph else {
+            return Ok(());
+        };
+        let plan = match (&self.live, &self.unrecorded) {
+            (Some(g), _) if g.orbits() => &g.plan,
+            (None, Some(Unrecorded::Symmetry { plan, .. })) => plan,
+            (Some(_), _) | (None, Some(Unrecorded::Claimed(_)) | None) => return Ok(()),
+        };
+        let Some(newest) = self.nodes.as_slice().last() else {
+            return Ok(());
+        };
+        let states = self.nodes.as_slice().iter().map(|node| &*node.state);
+        let m = self.m;
+        m.output.regenerated.of_orbits(OrbitWalk::Numbered, || {
+            graph.walked(m, plan, states, newest.level, root)
+        })
     }
 
     /// The error the claimed search met in TLC's liveness step on `from`, whose expansion the
@@ -472,7 +514,19 @@ impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
         let result = crate::action::action_states(m, s, &mut self.buf, action, &mut sink);
         m.enter_stage(crate::eval::Stage::Search);
         result.map_err(|f| revisit_error("Next", f.fault))?;
+        if self.search.graph.is_some()
+            && let Some(planned) = m.actions.get().and_then(|a| a.get(action))
+        {
+            let n = out.len() as u64;
+            m.output.regenerated.successors(&planned.act.name, n);
+        }
         Ok(out)
+    }
+
+    fn repeated(&mut self, state: u32) {
+        if let Some(graph) = &self.search.graph {
+            graph.again(self.search.m, state);
+        }
     }
 
     fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>> {

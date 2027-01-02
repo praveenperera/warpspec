@@ -69,14 +69,20 @@ pub(crate) fn unlisted(prog: &Program, l: &Lazy) -> bool {
 
 /// `v` as TLC prints a state's value, where a set it fails to list is the expression it is
 fn shown_value(prog: &Program, v: &Value) -> String {
+    let mut out = String::new();
+    push_value(&mut out, prog, v);
+    out
+}
+
+fn push_value(out: &mut String, prog: &Program, v: &Value) {
     let part = |v: &Value| shown_value(prog, v);
     let Value::Lazy(l) = v else {
-        return v.to_string();
+        return v.write_tla(out);
     };
     if !unlisted(prog, l) {
-        return v.to_string();
+        return v.write_tla(out);
     }
-    match &**l {
+    let shown = match &**l {
         Lazy::Product(sets) => {
             let sets: Vec<_> = sets.iter().map(part).collect();
             format!("({})", sets.join(r" \X "))
@@ -89,8 +95,9 @@ fn shown_value(prog: &Program, v: &Value) -> String {
                 .collect();
             format!("[{}]", fields.join(", "))
         }
-        _ => v.to_string(),
-    }
+        _ => return v.write_tla(out),
+    };
+    out.push_str(&shown);
 }
 
 /// State variables in declaration order, including any unassigned variables
@@ -185,6 +192,62 @@ pub(crate) fn show_record(
     })
 }
 
+/// The value TLC prints for `v`, where its text is known: `v` itself, or the one `converted`
+/// then holds
+fn printable<'v>(
+    prog: &Program,
+    b: Budget<'_>,
+    v: &'v Value,
+    converted: &'v mut Option<Value>,
+) -> R<&'v Value> {
+    let v = if v.has_opaque_lazy() {
+        let listed = converted.insert(v.graph_copy(b).map_err(|f| {
+            Fault::unsupported(format!(
+                "printing a stored function whose conversion fails: {f}"
+            ))
+        })?);
+        if listed.has_opaque_lazy() {
+            return Err(Fault::unsupported(
+                "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+            ));
+        }
+        listed
+    } else {
+        v
+    };
+    if prog.replay_trace {
+        crate::value::check_replay_text(v)?;
+    }
+    Ok(v)
+}
+
+/// Starts the line of a state's field `name`, the `first` and the `last` of them
+fn push_line(text: &mut String, first: bool, last: bool, name: &str) {
+    if !first {
+        text.push('\n');
+    }
+    if !first || !last {
+        text.push_str("/\\ ");
+    }
+    text.push_str(name);
+    text.push_str(" = ");
+}
+
+/// Writes the text [`show_state`] gives a complete state, for a dump, which needs no JSON of it
+pub(crate) fn push_state(
+    text: &mut String,
+    prog: &Program,
+    b: Budget<'_>,
+    state: &[Value],
+) -> R<()> {
+    check_width(prog, state.len())?;
+    for (i, (name, v)) in prog.hir.vars.iter().zip(state).enumerate() {
+        push_line(text, i == 0, i + 1 == state.len(), name);
+        push_value(text, prog, printable(prog, b, v, &mut None)?);
+    }
+    Ok(())
+}
+
 fn render<'a, 'v>(
     prog: &Program,
     b: Budget<'_>,
@@ -198,20 +261,8 @@ fn render<'a, 'v>(
     while let Some((name, value)) = fields.next() {
         let (shown, json) = match value {
             Some(v) => {
-                let graph = v.graph_copy(b).map_err(|f| {
-                    Fault::unsupported(format!(
-                        "printing a stored function whose conversion fails: {f}"
-                    ))
-                })?;
-                let v = &graph;
-                if v.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                if prog.replay_trace {
-                    crate::value::check_replay_text(v)?;
-                }
+                let mut converted = None;
+                let v = printable(prog, b, v, &mut converted)?;
                 (shown_value(prog, v), v.to_json())
             }
             None => ("null".into(), Json::Null),
@@ -222,14 +273,7 @@ fn render<'a, 'v>(
             })?;
             text.push_str(&line);
         } else {
-            if !vars.is_empty() {
-                text.push('\n');
-            }
-            if !vars.is_empty() || fields.peek().is_some() {
-                text.push_str("/\\ ");
-            }
-            text.push_str(name);
-            text.push_str(" = ");
+            push_line(&mut text, vars.is_empty(), fields.peek().is_none(), name);
             text.push_str(&shown);
         }
         vars.insert(name.to_owned(), json);

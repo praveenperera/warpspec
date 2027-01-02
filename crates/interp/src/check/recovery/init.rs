@@ -300,6 +300,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let batch = self.deepens();
         let prior_level = level.len() as u64;
         let m = self.m;
+        if let Some(g) = &mut self.graph {
+            g.init_stopped(self.stats.generated);
+        }
         let mut pass = SecondPass::new(batch, m.output.prints.len());
         m.start_diagnostic(DiagnosticPass::Init);
         let res = self.run_second_pass(&mut pass, &cause, level)?;
@@ -382,13 +385,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if pass.batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(Stage::Init);
-            let built = enumerate_init(
-                m,
-                init,
-                &mut next,
-                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
-                None,
-            );
+            let mut collect = |vars: &[Option<Value>], act: &_| {
+                m.output.regenerated.initial();
+                all.collect(m, vars, act)
+            };
+            let mut sink = Sink::Batch(&mut collect);
+            let built = m
+                .output
+                .regenerated
+                .of_init(true, || enumerate_init(m, init, &mut next, &mut sink, None));
             m.enter_stage(Stage::Search);
             if let Err(f) = built {
                 return Ok(Err(f));
@@ -408,7 +413,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 |t: Succ<'_>, _: &Act, _: &Known| self.second_pass_state(pass, cause, t, level);
             let mut sink = Sink::new(&mut emit);
             m.enter_stage(Stage::Init);
-            let out = enumerate_init(m, init, &mut next, &mut sink, None);
+            let out = m
+                .output
+                .regenerated
+                .of_init(true, || enumerate_init(m, init, &mut next, &mut sink, None));
             m.enter_stage(Stage::Search);
             Ok(out)
         }
@@ -422,6 +430,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: Succ<'_>,
         level: &mut BudgetedVec<u32>,
     ) -> R<bool> {
+        if !pass.batch {
+            self.m.output.regenerated.initial();
+        }
         if let Some(n) = &mut pass.past {
             if pass.batch {
                 return Ok(false);
@@ -512,6 +523,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             if let Admitted::New(id) = admitted {
                 level.push_within_capacity(id);
+                if let Some(g) = &mut self.graph {
+                    let state = &self.nodes[id as usize].state;
+                    g.initial(self.m, state, pass.generated, level.len() as u64)?;
+                }
                 if let Some((atom, error)) = self.liveness_init(id)? {
                     let message = CheckError::raised(error.fault().clone())?;
                     let raised =

@@ -29,6 +29,9 @@ pub(crate) trait Regenerate<'p> {
         s: &[Value],
         level: u64,
     ) -> R<Vec<(List<Value>, Label)>>;
+    /// Takes the successors of kept state `state` from its own expansion, which met each of
+    /// them, in place of every [`Self::next_states`] on it
+    fn repeated(&mut self, state: u32);
     /// The kept state successor `t` of `s`, at depth `level`, is, where the CONSTRAINT and the
     /// ACTION_CONSTRAINT keep it (`isInModel`, `isInActions`, then its fingerprint)
     fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>>;
@@ -44,6 +47,7 @@ impl<'p> Regenerate<'p> for NoRevisits {
     fn next_states(&mut self, _: usize, _: &[Value], _: u64) -> R<Vec<(List<Value>, Label)>> {
         Err(no_revisit())
     }
+    fn repeated(&mut self, _: u32) {}
     fn kept(&mut self, _: &[Value], _: &List<Value>, _: u64) -> R<Option<u32>> {
         Err(no_revisit())
     }
@@ -194,6 +198,9 @@ impl<'p> Expand for Revisits<'_, 'p> {
             && self.kept.exact(from)
         {
             self.m.budget().tick()?;
+            if action == 0 {
+                self.regen.repeated(from);
+            }
             // every action's successors at the first, as none is checked again between them
             let successors = (action == 0).then(|| self.kept.successors(from));
             return Ok(successors

@@ -180,7 +180,7 @@ pub(crate) struct Recorder<'p> {
 }
 
 /// What TLC's tableau graph holds for a pair, which the search's memory admits
-const PAIR_BYTES: u64 = 64;
+pub(super) const PAIR_BYTES: u64 = 64;
 
 impl<'p> Recorder<'p> {
     /// The recorder of `plan`'s graph of `nodes`, for a check that runs as `exec`

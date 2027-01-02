@@ -72,9 +72,7 @@ impl Value {
         };
         match self {
             Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
-            Value::Int(i) => {
-                let _ = write!(out, "{i}");
-            }
+            Value::Int(i) => out.push_str(itoa::Buffer::new().format(*i)),
             Value::Str(s) => {
                 let _ = write_str_lit(out, s.as_str());
             }

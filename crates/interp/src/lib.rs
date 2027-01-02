@@ -57,6 +57,7 @@ mod load;
 mod memory;
 mod par;
 mod reach;
+mod regenerated;
 mod render;
 mod run;
 mod simulate;
@@ -79,11 +80,11 @@ pub use capability::{
     Capability, CapturedInputs, Live, LiveEffects, NoEffects, Recorded, RunGrant,
 };
 pub use check::{
-    Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
-    InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit,
-    NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
-    PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace,
-    Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    Cancel, CheckError, CheckMessages, DumpedSets, GraphWritten, InitCount, InitDiagnostic,
+    InitReported, InitStep, InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso,
+    Limits, MemoryLimit, NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER,
+    PossibleRegisters, PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner,
+    RecoveredTrace, Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -106,10 +107,10 @@ pub use load::{
 };
 pub use render::ShownState;
 pub use run::{
-    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind, Phase,
-    Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
-    RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof,
-    VerifiedSearchExit, startup, startup_walk,
+    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind,
+    NodeLabels, Phase, Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity,
+    RunRegisters, RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport,
+    UnusedProof, VerifiedSearchExit, startup, startup_walk,
 };
 pub use simulate::{SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
 pub use snapshot::{

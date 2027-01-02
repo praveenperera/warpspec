@@ -164,6 +164,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         kind: Some(kind),
                     };
                 }
+                m.output
+                    .regenerated
+                    .successors(&actions[index].act.name, states.len() as u64);
                 if matches!(counts, ReplayCounts::AddVectors) {
                     self.stats.credit(states.len() as u64)?;
                 }
@@ -268,6 +271,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
+            let found = label.name.clone();
             let repeated = match self.evidence.standing(self.m.budget(), succ_seq, &t)? {
                 RowStanding::New => false,
                 RowStanding::CheckedRepeat => true,
@@ -288,6 +292,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     )?,
                     Admitted::Seen(_)
                 );
+            if !seen {
+                self.m.output.regenerated.found(&found);
+            }
             if let Some(norm) = norm {
                 t = norm;
             }

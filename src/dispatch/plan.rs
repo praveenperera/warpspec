@@ -7,6 +7,7 @@ use super::Route;
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::types::GenerationLimit;
 use warpspec_interp::{self as interp, LiveEffects, ReadyRun, Stop};
 
@@ -171,8 +172,6 @@ pub(super) struct Plan {
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
     pub(super) graph: Option<&'static str>,
-    /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
-    draws_graph: bool,
     /// Whether an effect-free run of the interpreter beside this check can answer in its place
     pub(super) probes: bool,
     /// Whether a CPU engine may answer
@@ -250,14 +249,6 @@ impl Plan {
     ) -> Result<DispatchPlan<'_>, String> {
         if self.refuses_view(ready.has_view()) {
             return Err(warpspec_lir::meta::ViewMode::Compact.why().into());
-        }
-        if self.draws_graph && ready.has_alias() {
-            return Err(
-                "a DOT state graph under the cfg's ALIAS is not supported: TLC labels each node \
-                 with the ALIAS's value, evaluating it once more for each state, and this graph \
-                 holds the variables"
-                    .into(),
-            );
         }
         let interpreter = self.interpreter().and_then(|may| {
             if self.spills_graph(ready.has_liveness()) {
@@ -413,7 +404,10 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,
-            graph: r.dumps.graph_reader(),
+            graph: graph.map(|_| {
+                let dump = r.dumps.state.as_ref();
+                dump.map_or(GraphDetail::Counts, |d| d.format.detail())
+            }),
             live_dir: None,
         },
         memory,
@@ -426,11 +420,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         live_spill_ram: r.storage.live_spill_ram,
         cpu_only,
         graph,
-        draws_graph: r
-            .dumps
-            .state
-            .as_ref()
-            .is_some_and(|d| matches!(d.format, interp::DumpFormat::Dot { .. })),
         probes: Unprobed::of(&r.asked()).is_none(),
         admits_cpu: match r.backend {
             Backend::Automatic { .. } | Backend::Cpu(_) => true,

@@ -53,7 +53,10 @@ pub(crate) use symmetry::{
     Permutations, check_view_symmetry_order, min_orbit, permutations, too_large,
 };
 pub(crate) use verdict::CheckRaised;
-pub(crate) use witness::claim::{BoundEvidence, Lookups, MatchedClaim, SeenInput, WireReplay};
+pub(crate) use witness::claim::{
+    BoundEvidence, GraphEvidence, Lookups, MatchedClaim, SeenInput, WireReplay,
+};
+pub use witness::claim::{DumpedSets, GraphWritten};
 pub(crate) use witness::cursor::Cursor;
 pub(crate) use witness::mismatch;
 pub(crate) use witness::words::{StateWords, replay_matches};

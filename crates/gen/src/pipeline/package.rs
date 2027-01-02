@@ -243,12 +243,24 @@ impl PackedModel for CompiledPackage {
         self.plan.schema.state_words
     }
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
-        self.layout()
-            .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
-            .into_iter()
-            .map(|(_, v)| canon(v, tree))
-            .collect()
+        canon_state(self.layout(), state, &|id| self.resolve_handle(id), tree)
     }
+}
+
+/// The variables of a packed `state` as canonical values of the projection's `tree`, where
+/// `handle` reads the arena of the run that stored it
+pub fn canon_state(
+    layout: &Layout,
+    state: &[u64],
+    handle: &dyn Fn(u32) -> Option<Val>,
+    tree: &Tree,
+) -> Result<Vec<CanonValue>, String> {
+    let mut vars = Vec::with_capacity(layout.variables().len());
+    layout.try_read_with(state, Some(handle), |_, value| {
+        vars.push(canon(value, tree)?);
+        Ok(())
+    })?;
+    Ok(vars)
 }
 
 /// A value of the compiled layout as a canonical value of the projection's `tree`

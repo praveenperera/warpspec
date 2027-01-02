@@ -287,13 +287,14 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
             ]),
             (8, 18),
         ),
-        // the first state that fails ends the graph, the counts and the totals
+        // the first state that fails ends the graph and the totals. TLC then counts Init and the
+        // steps to it again, twice
         (
             "Two",
             12,
             json!([
-                ["Init", 2, 2],
-                ["Add", 2, 2],
+                ["Init", 4, 4],
+                ["Add", 2, 6],
                 ["Swap", 0, 0],
                 ["Never", 0, 0]
             ]),
@@ -309,7 +310,7 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                     check(&dir).args(["--cpu-backend", cpu, "--coverage", flag, "out"]),
                     code,
                 );
-                let expected = if cpu == "auto" { "interp" } else { cpu };
+                let expected = if cpu == "auto" { "jit" } else { cpu };
                 assert_eq!(r["cpu_backend"], expected, "{r}");
                 let row = |a: &Value| json!([a["action"], a["distinct"], a["generated"]]);
                 let got: Vec<_> = r["coverage"].as_array().unwrap().iter().map(row).collect();
@@ -320,13 +321,10 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
                 );
                 let pruned = r["coverage_constraint_pruned"].as_u64().unwrap();
                 assert_eq!(pruned, if code == 0 { 2 } else { 0 }, "{cpu}: {r}");
-                let sum = |k: &str| {
-                    let rows = r["coverage"].as_array().unwrap().iter();
-                    rows.map(|a| a[k].as_u64().unwrap()).sum::<u64>()
-                };
                 let totals = harness::closing(&r);
-                assert_eq!(totals["distinct"], sum("distinct"), "{cpu}: {r}");
-                assert_eq!(totals["generated"], sum("generated"), "{cpu}: {r}");
+                let totals = json!([totals["distinct"], totals["generated"]]);
+                let counted = if code == 0 { [8, 22] } else { [4, 4] };
+                assert_eq!(totals, json!(counted), "{cpu}: {r}");
                 let holds = if key == "dump_dot" {
                     json!({"path":"out","nodes":graph.0,"edges":graph.1})
                 } else {
@@ -348,6 +346,86 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
         assert!(states.starts_with("State 1:\n/\\ x = 0\n/\\ y = 0\n\nState 2:\n"));
         assert!(states.contains(&format!("\nState {}:\n", graph.0)));
         assert!(!states.contains(&format!("\nState {}:\n", graph.0 + 1)));
+    }
+}
+
+/// A dump shows a set TLC prints by its definition so wherever the interpreter may run, which
+/// for `SUBSET S` is a large one. A set that is none of those leaves the check on the JIT
+#[test]
+fn a_dump_keeps_the_notation_of_a_described_set() {
+    for (set, backend, shown, listed) in [
+        ("0..x", "interp", "s = 0..1", "s = {0, 1}"),
+        ("SUBSET {x}", "interp", "s = {{}, {1}}", "s = {{}, {1}}"),
+        (
+            "SUBSET (0..11)",
+            "interp",
+            "s = SUBSET (0..11)",
+            "s = {{}, {0}, {1}, {2}",
+        ),
+        ("{x, x + 2}", "jit", "s = {1, 3}", "s = {1, 3}"),
+    ] {
+        let dir = model();
+        let module = format!(
+            "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = {{}}\n\
+             Next == x < 3 /\\ x' = x + 1 /\\ s' = {set}\n====\n"
+        );
+        fs::write(dir.path().join("Ring.tla"), module).unwrap();
+        for flag in ["--dump-states", "--dump-dot"] {
+            let written = |cpu: &str, ran: &str| {
+                let args = ["--no-deadlock", "--cpu-backend", cpu, flag, "out"];
+                let r = run(check(&dir).args(args), 0);
+                assert_eq!(r["cpu_backend"], ran, "{set} {cpu}: {r}");
+                assert_eq!(r["stats"]["distinct"], 4, "{set} {cpu}: {r}");
+                fs::read_to_string(dir.path().join("out")).unwrap()
+            };
+            let interp = written("interp", "interp");
+            assert!(interp.contains(shown), "{set}: {interp}");
+            assert_eq!(written("auto", backend), interp, "{set}");
+            let jit = written("jit", "jit");
+            assert!(jit.contains(listed), "{set}: {jit}");
+        }
+        // coverage writes no state, so no notation is lost
+        let r = run(
+            check(&dir).args(["--no-deadlock", "--cpu", "--coverage"]),
+            0,
+        );
+        assert_eq!(r["cpu_backend"], "jit", "{set}: {r}");
+    }
+}
+
+/// A row past the one a check ends at is never built where the model keeps an arena: the
+/// successors of `{0, 1, 2}` here include one the JIT declines, and TLC stops before them
+#[test]
+fn a_row_past_the_violation_costs_an_arena_model_no_answer() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        "---- MODULE Ring ----
+EXTENDS Integers, FiniteSets
+VARIABLE f
+Init == f \\in {[i \\in 0..n |-> 0] : n \\in 0..3}
+Same == f' = [k \\in DOMAIN f \\cup {4} |-> 0]
+Mixed == Cardinality(DOMAIN f) >= 3 /\\ f' = [k \\in DOMAIN f \\cup {\"a\"} |-> 0]
+Next == Same \\/ Mixed
+Inv == DOMAIN f # {0, 1, 4}
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        for graph in [&["--coverage"][..], &["--dump-dot", "out"]] {
+            let args = ["--cpu-backend", "jit", "--threads", threads];
+            let r = run(check(&dir).args(args).args(graph), 12);
+            assert_eq!(r["violation"]["property"], "Inv", "{threads}: {r}");
+            let totals = harness::closing(&r);
+            assert_eq!(totals["generated"], 6, "{threads}: {r}");
+            assert_eq!(totals["distinct"], 6, "{threads}: {r}");
+        }
     }
 }
 
@@ -1189,8 +1267,9 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
 fn a_cfg_that_reads_only_once_keeps_its_refusals() {
     use std::{io::Write, process::Stdio};
     let dir = model();
-    let spec = "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
-                Next == x' = (x + 1) % 3\nShown == [y |-> x]\nSeen == x\n====\n";
+    let spec = "---- MODULE Ring ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+                Next == x' = (x + 1) % 3\nShown == [y |-> TLCGet(\"distinct\")]\nSeen == x\n\
+                ====\n";
     fs::write(dir.path().join("Ring.tla"), spec).unwrap();
     let base = "INIT Init\nNEXT Next\n";
     let piped = |cfg: &str, args: &[&str], code| {
@@ -1205,12 +1284,12 @@ fn a_cfg_that_reads_only_once_keeps_its_refusals() {
         assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let dot = ["--dump-dot", "graph.dot"];
+    let dot = ["--cpu-backend", "jit", "--dump-dot", "graph.dot"];
     let cases = [
         (
             "ALIAS Shown\n",
             &dot[..],
-            "a DOT state graph under the cfg's ALIAS is not supported",
+            "the cfg's ALIAS labels each node of a DOT state graph",
         ),
         (
             "VIEW Seen\n",

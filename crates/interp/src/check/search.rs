@@ -6,6 +6,7 @@ use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::UnderSymmetry;
 
+use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
 use crate::finalize::LassoStates;
@@ -239,8 +240,14 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     };
     let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
+    let follows = live.as_ref().map_or(LiveSteps::None, |g| g.plan.steps());
+    // a graph of orbits may give up, and its effects let it where they are not observable
+    let numbered = live
+        .as_ref()
+        .filter(|g| g.orbits() && !exec.temporal.observable())
+        .map(|g| &g.plan);
     let graph = match evidence.feeds_graph().map_err(stop)? {
-        true => crate::diag::Graph::new(m).map_err(stop)?,
+        true => crate::diag::Graph::new(m, follows, numbered).map_err(stop)?,
         false => None,
     };
     // what TLC computes once at startup is done; what follows it computes for each state
@@ -301,6 +308,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let (mut verdict, trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
+            s.regenerate(states.recovered()).map_err(stop)?;
             let stats = s.stats.finish(start.elapsed().as_secs_f64());
             return Ok(Some((
                 (verdict, stats, None, under_symmetry, None, None),
@@ -337,7 +345,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         ));
     }
     let (cov_report, dump_report) = match s.graph.take() {
-        Some(graph) => graph.finish(prog, &s.stats).map_err(stop)?,
+        Some(graph) => graph.finish(prog, s.stats.generated).map_err(stop)?,
         None => (None, None),
     };
     // the temporal properties are checked once the search found every state, and nothing
@@ -361,6 +369,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
+            if !found.replays() {
+                s.regenerate(found.states.recovered()).map_err(stop)?;
+            }
             let finalized = found
                 .print(m, g, &rp, finalizers, s.stop_counts())
                 .map_err(stop)?;

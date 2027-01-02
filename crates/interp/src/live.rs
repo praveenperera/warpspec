@@ -17,6 +17,7 @@ mod ahead;
 mod formula;
 mod graph;
 mod labels;
+mod numbered;
 mod order;
 mod product;
 
@@ -41,6 +42,7 @@ use warpspec_tableau::Tf;
 
 pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Nodes, Recorder, settled};
+pub(crate) use numbered::{NumberedWalk, Regenerated, RowEnd};
 
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met
@@ -77,6 +79,11 @@ pub(crate) struct Violation {
 }
 
 impl Violation {
+    /// Whether [`Self::print`] runs Init and Next again as TLC's recovery does
+    pub(crate) fn replays(&self) -> bool {
+        self.walk.is_some()
+    }
+
     /// TLC's liveness printer over the lasso: its recovery through `replay` where the graph
     /// `g` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
     /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`

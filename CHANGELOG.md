@@ -12,11 +12,13 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
 - Checkpoints saved by earlier versions are refused. Start those checks again.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
-- `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
+- `--dump-dot` under an `ALIAS` labels each state with the value of the `ALIAS`, as TLC does. It wrote the variables. The `ALIAS` is evaluated for each state, so its prints and register writes count. A forced `jit` or `rustc` stops with exit 1 if the `ALIAS` reads more than the state and its level.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
 
 ### Compiler and backends
 
+- Automatic selection runs `--coverage`, `--dump-dot` and `--dump-states` on the JIT. A compiled search logs its steps in a byte or a few each. A dump with a set TLC may write by its definition, such as `1..3`, still comes from the interpreter.
+- `--coverage` counts what TLC counts after the search: the states it generates again when it checks temporal properties, rebuilds a counterexample or replays an error. Init's row gives every state `Init` gave and, as `generated`, those with the candidates it rejected. With a temporal property, `--dump-states` writes each expanded state again after its successors, as TLC does.
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.

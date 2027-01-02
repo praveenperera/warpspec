@@ -127,6 +127,11 @@ impl WithModel for ClaimSearch<'_> {
         };
         let index = seen.index;
         let liveness = seen.liveness.take();
+        // the interpreter repeats Init to confirm a failure there, and records it itself
+        let graph = match claim.outcome() {
+            SearchExit::Bfs(BfsExit::InitFailure(_)) => None,
+            _ => seen.graph.take().map(warpspec_abi::wire::graph::GraphWriter::finish),
+        };
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {
             SeenStates::NotTracked {}
         } else if request.seen_states {
@@ -137,6 +142,7 @@ impl WithModel for ClaimSearch<'_> {
         Ok(HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)
-            .with_liveness(liveness))
+            .with_liveness(liveness)
+            .with_graph(graph))
     }
 }

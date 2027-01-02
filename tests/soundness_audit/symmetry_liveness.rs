@@ -546,104 +546,65 @@ Perms == Permutations(P)
     }
 }
 
-/// Requesting listed history (`--dump-states`, `--dump-dot`, `--coverage`) on a SYMMETRY
-/// temporal check succeeds on plain `auto` via the interpreter and refuses cleanly as
-/// unsupported on forced JIT or `auto --spill` (never failing with an invalid search claim)
+/// `--dump-states`, `--dump-dot` and `--coverage` leave the full-state lasso and the reduced
+/// counts of a SYMMETRY temporal check alone, and every engine writes the same files
 #[test]
-fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
+fn graph_options_keep_the_answer_of_symmetry_liveness() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = repo().join("specs/regress/SymEdges.tla");
     let cfg = repo().join("specs/regress/SymEdges.cfg");
     let (reference, _) = check("SymEdges", "SymEdges", "interp");
     let want = End::Violated("Prop", (2, 5, 2));
 
-    let dump_states = dir.path().join("states.dump");
-    let dump_dot = dir.path().join("graph.dot");
+    let file = dir.path().join("graph");
     let spill_dir = dir.path().join("spill");
-    let flags: [(&str, Vec<&str>); 3] = [
-        ("dump-states", vec!["--dump-states", arg(&dump_states)]),
-        ("dump-dot", vec!["--dump-dot", arg(&dump_dot)]),
-        ("coverage", vec!["--coverage"]),
-    ];
-
-    for (label, extra) in &flags {
-        // plain auto answers through the interpreter with the full-state lasso and reduced counts
-        let mut auto_args = vec![
-            "check",
-            arg(&tla),
-            arg(&cfg),
-            "--cpu",
-            "--threads",
-            "1",
-            "--cpu-backend",
-            "auto",
-            "--json",
-        ];
-        auto_args.extend(extra.iter().copied());
-        let out = run(&auto_args);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(13), "auto {label}: {v}");
-        assert_eq!(v["result"], "violation", "auto {label}: {v}");
-        assert_eq!(v["violation"]["property"], "Prop", "auto {label}: {v}");
-        assert_eq!(counts(&v), want.parts().1, "auto {label}: {v}");
-        let lasso: Vec<(Value, Value)> = ["stem", "cycle"]
-            .iter()
-            .flat_map(|k| v["lasso_trace"][k].as_array().cloned().unwrap_or_default())
-            .map(|s| (s["vars"].clone(), s["action"].clone()))
-            .collect();
-        assert_eq!(lasso, reference.lasso, "auto {label}: {v}");
-        assert_eq!(
-            v["lasso_trace"]["back_to"]["action"], reference.back_to,
-            "auto {label}: {v}"
-        );
-
-        // forced JIT and auto --spill refuse cleanly as unsupported
-        for (mode, prefix) in [
-            ("jit", vec!["--cpu-backend", "jit"]),
-            (
-                "auto-spill",
-                vec![
-                    "--cpu-backend",
-                    "auto",
-                    "--spill",
-                    arg(&spill_dir),
-                    "--spill-ram",
-                    "1M",
-                ],
-            ),
+    let spill = ["--spill", arg(&spill_dir), "--spill-ram", "1M"];
+    for flags in [
+        &["--dump-states", arg(&file)][..],
+        &["--dump-dot", arg(&file)],
+        &["--coverage"],
+    ] {
+        let mut first = None;
+        for (engine, ran, extra) in [
+            ("interp", "interp", &[][..]),
+            ("jit", "jit", &[]),
+            ("auto", "jit", &[]),
+            ("auto", "jit", &spill),
         ] {
-            let mut args = vec![
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--threads",
-                "1",
-                "--json",
-            ];
-            args.extend(prefix);
-            args.extend(extra.iter().copied());
+            let at = format!("{engine} {flags:?} {extra:?}");
+            let mut args = vec!["check", arg(&tla), arg(&cfg), "--cpu", "--threads", "1"];
+            args.extend(["--json", "--cpu-backend", engine]);
+            args.extend(flags.iter().chain(extra));
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{mode} {label}: {v}");
-            assert_eq!(v["result"], "stopped", "{mode} {label}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{mode} {label}: {v}");
-            assert!(
-                v["stats"].is_null() && v["lasso_trace"].is_null(),
-                "{mode} {label}: {v}"
+            assert_eq!(out.status.code(), Some(13), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["cpu_backend"], ran, "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Prop", "{at}: {v}");
+            assert_eq!(counts(&v), want.parts().1, "{at}: {v}");
+            let lasso: Vec<(Value, Value)> = ["stem", "cycle"]
+                .iter()
+                .flat_map(|k| v["lasso_trace"][k].as_array().cloned().unwrap_or_default())
+                .map(|s| (s["vars"].clone(), s["action"].clone()))
+                .collect();
+            assert_eq!(lasso, reference.lasso, "{at}: {v}");
+            assert_eq!(
+                v["lasso_trace"]["back_to"]["action"], reference.back_to,
+                "{at}: {v}"
             );
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            let written = (std::fs::read(&file).ok(), v["coverage"].clone());
             assert!(
-                !msg.contains("invalid search claim"),
-                "{mode} {label}: unexpected claim failure: {v}"
+                *first.get_or_insert_with(|| written.clone()) == written,
+                "{at}: {v}"
             );
         }
+        let _ = std::fs::remove_file(&file);
     }
 }
 
 /// A temporal check that passes over every state still writes the dump of the search by orbits,
-/// whose 9 states TLC dumps. A compiled `--coverage` stops: TLC also counts the successors its
-/// liveness step generates again
+/// whose 9 states TLC (2026.12.27, `-workers 1`) dumps, and its `--coverage` counts the successors
+/// TLC's liveness step generates again
 #[test]
 fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -670,10 +631,29 @@ fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
             std::fs::remove_file(path).expect("to remove the dump");
         }
     }
-    let (_, v) = check_with("SymLive", "SymLiveLive", "jit", "1", &["--coverage"]);
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    assert!(v["stats"].is_null(), "{v}");
+    for (backend, storage) in (BACKENDS.into_iter().chain(["interp"]).map(|b| (b, &[][..])))
+        .chain([("jit", &spilling[..]), ("auto", &spilling[..])])
+    {
+        let extra = [&["--coverage"], storage].concat();
+        let (r, v) = check_with("SymLive", "SymLiveLive", backend, "1", &extra);
+        let at = format!("{backend} {extra:?}: {v}");
+        assert_eq!(r.end, Some(End::Holds((9, 17, 6)).parts()), "{at}");
+        let rows = v["coverage"].as_array().expect("coverage rows").iter();
+        let rows: Vec<_> = rows
+            .map(|row| {
+                let count = |field: &str| row[field].as_u64().expect("a count");
+                let action = row["action"].as_str().expect("a name");
+                (action, count("distinct"), count("generated"))
+            })
+            .collect();
+        let want = [
+            ("Init", 2, 2),
+            ("Go", 5, 10),
+            ("Done", 2, 6),
+            ("Pass", 1, 7),
+        ];
+        assert_eq!(rows, want, "{at}");
+    }
 }
 
 /// Representative passing and violated SYMMETRY liveness cases reused across JIT storage and
