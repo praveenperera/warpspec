@@ -590,6 +590,8 @@ impl<'a> Spec<'a> {
                     s.func_set_of([d, set], id, st, listing)
                 })
             }
+            // the trial took its fault sites back with it
+            (Err(Halt::Fails(_)), _, _) => self.whole_func_set([d, r], id, st, listing),
             (whole, _, _) => whole,
         }
     }

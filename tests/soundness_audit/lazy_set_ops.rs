@@ -468,3 +468,198 @@ fn listing_or_domain_of_lazy_non_set_matches_tlc_errors() {
         );
     }
 }
+
+/// Checks `inv` and, from the second state on, `guard`, where the configuration binds the model
+/// value `V` to itself: `V` is no set, and TLC only says so where it lists or tests it
+fn check_model_value(name: &str, inv: &str, guard: &str, want: Answer) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!(
+        r"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets, Sequences, TLC
+CONSTANTS a, b, V
+VARIABLE x
+S == {{a, b}}
+W == {{1, a}}
+Init == x = 0
+Next == x < 2 /\ x' = x + 1 /\ (x = 0 \/ {guard})
+Inv == {inv}
+====
+"
+    );
+    let cfg = "CONSTANTS a = a\nb = b\nV = V\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_answer(&format!("{name} {backend}: {inv}"), code, &v, &want);
+    }
+}
+
+fn steps(n: u32) -> Vec<serde_json::Value> {
+    (0..n)
+        .map(|x| serde_json::json!({"x": x.to_string()}))
+        .collect()
+}
+
+/// Whole models a compiled search stopped on where TLC reports its evaluation error, the first
+/// on every engine. TLC lists or tests the operand that is no set in each but the last, whose
+/// product is no function and holds no model value at all
+#[test]
+fn a_model_value_listed_or_tested_as_a_set_is_tlcs_error() {
+    let first = steps(1);
+    for (name, inv, guard) in [
+        (
+            "ComparedFilters",
+            r"[{e \in V : e = a} -> {e \in {} : e \in S}] = (V \ {<<e>> : e \in {a,1}})",
+            r"(CHOOSE e \in S : TRUE) # {}",
+        ),
+        (
+            "FunctionsInFilter",
+            r"[(W \X {}) -> BOOLEAN] \subseteq {e \in {e \in V : e \in S} : TRUE}",
+            r"(1..3) = ((IF x = 0 THEN (1..3) ELSE {}) \cup DOMAIN [e \in {a,1} |-> 1])",
+        ),
+        (
+            "ChosenFromDomain",
+            r"(CHOOSE e \in DOMAIN [e \in V |-> 1] : TRUE) # b",
+            r"V \subseteq (UNION {{<<e>> : e \in {}}, (SUBSET W)})",
+        ),
+        (
+            "PowersetMinusFilter",
+            r"x \notin ((SUBSET {a,b}) \ {e \in V : e \in S})",
+            r"TLCEval({e \in {a,1} : e # 1}) # {}",
+        ),
+        (
+            "ProductOfDomain",
+            r"Cardinality((DOMAIN [e \in S |-> 1] \X (V \X W))) < 9",
+            r"IsFiniteSet(V)",
+        ),
+        ("EmptyProduct", r"{} = (V \X {})", "TRUE"),
+        (
+            "ProductOrFilter",
+            r"(IF x = 0 THEN (S \X V) ELSE {e \in {} : e # 1}) = {e \in W : e # 1}",
+            "TRUE",
+        ),
+        (
+            "ProductOfEmptyDomain",
+            r"(DOMAIN [e \in {} |-> 1] \X (W \ S)) \subseteq {<<e>> : e \in ({1,2} \X {})}",
+            r"({<<e>> : e \in {}} \ DOMAIN [e \in W |-> 1]) \subseteq ({1,2} \cup (V \cap {a,b}))",
+        ),
+    ] {
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &first);
+        check_model_value(name, inv, guard, want);
+    }
+}
+
+/// A walk that fails on whichever member it reaches first fails in every order, so TLC's error
+/// does not depend on how it holds the set. The order of sets of different sizes, and that of a
+/// set's members once it is sorted, are TLC's own
+#[test]
+fn a_set_walk_that_fails_in_every_order_is_tlcs_error() {
+    let first = steps(1);
+    for (name, inv) in [
+        (
+            "PowersetInUnion",
+            r"x \in UNION {{e \in {1,2} : e # 1}, SUBSET {a,1}}",
+        ),
+        ("MixedInUnion", r"{} \notin UNION {{a,1}, S}"),
+        (
+            "UnionCapPowerset",
+            r"2 \in ((UNION {(1..3), {a,b}}) \cap (SUBSET {a,1}))",
+        ),
+        (
+            "ChosenSubset",
+            r"(IF x = 0 THEN S \X {a,1} ELSE {a,b} \ {a,1}) \subseteq DOMAIN [e \in V |-> 1]",
+        ),
+        (
+            "SetsInFunctions",
+            r"(SUBSET W) \subseteq {e \in [S -> {1}] : e \in S}",
+        ),
+        (
+            "ListedMixedUnion",
+            r"(UNION {UNION {(1..3), {1,2}}, SUBSET (1..3)}) = {a,1}",
+        ),
+        (
+            "UnionMinusProduct",
+            r"((UNION {(1..3), {1,2}}) \ ({} \X W)) \subseteq {a,1}",
+        ),
+        (
+            "UnionOfModelValue",
+            r"({1} \X UNION {{1}, V}) = ({2} \X {3})",
+        ),
+        ("FiniteCup", r"IsFiniteSet(V \cup {1})"),
+        ("FiniteCap", r"IsFiniteSet((1..3) \cap V)"),
+        ("InfiniteCap", r"IsFiniteSet(Nat \cap Nat)"),
+    ] {
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &first);
+        check_model_value(name, inv, "TRUE", want);
+    }
+}
+
+/// The neighbors of those that TLC answers: a walk that ends at the member it looks for, a set
+/// only compared with a model value, and a lazy set asked whether it is finite, which it asks of
+/// its operands and lists nothing
+#[test]
+fn a_set_walk_that_ends_before_a_failing_member_is_answered() {
+    for (name, inv) in [
+        ("IntegerInUnion", r"x + 1 \in UNION {SUBSET {a,1}, {1,2,3}}"),
+        ("FirstOutside", r#"~({a,1} \subseteq {"s"})"#),
+        (
+            "FunctionsOutside",
+            r"~([(1..3) -> BOOLEAN] \subseteq UNION {[{a,1} -> {1}], {<<e>> : e \in {}}})",
+        ),
+        (
+            "ChosenFunction",
+            r"(CHOOSE e \in [{1,2} -> UNION {(1..3), {1,2}}] : TRUE) # <<1, a>>",
+        ),
+        (
+            "FiniteUnion",
+            r"IsFiniteSet([{1,2} -> BOOLEAN] \cup UNION {(1..3), {1,2}})",
+        ),
+        ("InfiniteCup", r"~IsFiniteSet(Nat \cup V)"),
+        (
+            "ComparedModelValue",
+            r"TLCEval(IF x = 0 THEN [W -> {1}] ELSE DOMAIN [e \in V |-> 1]) # {}",
+        ),
+        (
+            "ChosenFunctionSet",
+            r"Cardinality([(IF x = 0 THEN 1..3 ELSE S) -> (IF x = 0 THEN W ELSE 1..3)]) < 10",
+        ),
+    ] {
+        check_model_value(name, inv, "TRUE", Answer::passed((3, 3, 3)));
+    }
+}
+
+/// TLC compares the sizes of two sets it lists before their members, so sets of different sizes
+/// are unequal whatever kinds they hold. Sets of one size fail on the first members they do not
+/// share, and two powersets are compared by what they are powersets of
+#[test]
+fn sets_of_different_sizes_are_unequal_whatever_they_hold() {
+    for (name, inv) in [
+        (
+            "ChosenSizes",
+            r"(IF x = 0 THEN {1,2} ELSE {a}) # SUBSET {a,1}",
+        ),
+        ("FixedSizes", r"{1,2} # {{}, {a}, {1}}"),
+        (
+            "UnionSizes",
+            r"(UNION {SUBSET {a,1}, SUBSET S}) # (IF x = 0 THEN W ELSE {1,2})",
+        ),
+        (
+            "FunctionSizes",
+            r"(SUBSET [1..2 -> BOOLEAN]) # {<<e>> : e \in {a,1}}",
+        ),
+    ] {
+        check_model_value(name, inv, "TRUE", Answer::passed((3, 3, 3)));
+    }
+    let first = steps(1);
+    for (name, inv) in [
+        ("EqualSizes", r"(IF x = 0 THEN {1,2} ELSE {a}) # {{}, {1}}"),
+        (
+            "ListedNonSet",
+            r"(IF x = 0 THEN 1..3 ELSE W) = UNION {V \ V, {1,2} \cup V}",
+        ),
+        ("PowersetBases", r"(SUBSET {1}) # SUBSET {{}}"),
+    ] {
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &first);
+        check_model_value(name, inv, "TRUE", want);
+    }
+}

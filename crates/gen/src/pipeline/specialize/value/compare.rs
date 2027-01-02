@@ -229,8 +229,8 @@ impl<'a> Spec<'a> {
                     return Ok(self.bool(false));
                 }
             }
-            let x_is_set = matches!(&x, CoreVal::Static(c) if members(c).is_some())
-                || matches!(sorts::of(&x), Sort::Set(_));
+            let x_shape = self.shape(&x);
+            let x_is_set = self.holds_sets(x_shape) == Some(true);
             if is_always_set(b) && !x_is_set && disjoint_value_class(&sorts::of(&x)).is_some() {
                 self.value_by(b, env, st, Demand::Evaluated)?;
                 return self.fail(
@@ -248,7 +248,42 @@ impl<'a> Spec<'a> {
             };
             (x, self.value_by(b, env, st, b_demand)?)
         };
+        // TLC lists both sets, unless it holds them in one lazy form, and compares their sizes
+        // before any member
+        if !same_kind && let Some(same_size) = self.same_size([&x, &y], id)? {
+            return self.short(true, same_size, |s| {
+                s.equal_values([a, b], [x, y], env, st, id)
+            });
+        }
         self.equal_values([a, b], [x, y], env, st, id)
+    }
+
+    /// Whether two sets have as many members, where comparing those may fail
+    fn same_size(&mut self, sets: [&CoreVal; 2], id: Option<ExprId>) -> R<Option<CoreVal>> {
+        let fixed = sets.iter().all(|v| matches!(v, CoreVal::Static(_)));
+        let [a, b] = sets.map(sorts::of);
+        if !fixed && (!self.has_arena() || comparable(&a, &b, self.types)) {
+            return Ok(None);
+        }
+        for set in sets {
+            let shape = self.shape(set);
+            if self.holds_sets(shape) != Some(true) {
+                return Ok(None);
+            }
+        }
+        let [x, y] = sets;
+        let (x, y) = (self.set_size(x, id)?, self.set_size(y, id)?);
+        self.eq(x, y, id).map(Some)
+    }
+
+    fn set_size(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match set {
+            CoreVal::Static(c) => match members(c) {
+                Some(xs) => self.int(xs.len()),
+                None => unsupported("the size of a value that is no set"),
+            },
+            CoreVal::Dynamic(..) => self.cardinality(set.clone(), id),
+        }
     }
 
     /// Whether evaluating `e` in `st` could raise a fault other than `EvalError`
