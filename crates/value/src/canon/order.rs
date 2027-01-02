@@ -432,6 +432,56 @@ pub(crate) fn every_two<S: Store + ?Sized>(s: &S, xs: &[S::Child]) -> Sorting<S:
     }
 }
 
+/// Whether no two values of `f` are equal, as `Functions!IsInjective` finds out
+///
+/// It compares each value of a tuple or a function on an interval with those after it, in the
+/// order of the keys, up to the first two that are equal. So it does the values of a record or a
+/// listed function, in an order that a value does not tell, except that it first sorts those of
+/// a listed function on `1..n`
+pub(crate) fn injective<'s, S: Store + ?Sized>(s: &'s S, f: Fcn<'s, S>) -> Result<bool, Stuck> {
+    let domain = f.domain(s);
+    let mut answers = kinds(s, domain).map(|kind| match kind.on_interval() {
+        true => differ_in_key_order(s, f),
+        false => differ_in_any_order(s, f, domain == GraphDomain::Sequence),
+    });
+    let first = answers.next().unwrap_or(Ok(true));
+    match answers.all(|other| other == first) {
+        true => first,
+        false => Err(Stuck::Unfixed),
+    }
+}
+
+fn differ_in_key_order<'s, S: Store + ?Sized>(s: &'s S, f: Fcn<'s, S>) -> Result<bool, Stuck> {
+    for i in 0..f.len() {
+        for j in i + 1..f.len() {
+            match compare(s, f.val(s, i), f.val(s, j)) {
+                Compared::Less | Compared::Greater => {}
+                Compared::Equal => return Ok(false),
+                Compared::Fails => return Err(Stuck::Fails),
+                Compared::Unfixed => return Err(Stuck::Unfixed),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// [`injective`] where the order of the values is not known, and TLC may have `sorted` them
+fn differ_in_any_order<'s, S: Store + ?Sized>(
+    s: &'s S,
+    f: Fcn<'s, S>,
+    sorted: bool,
+) -> Result<bool, Stuck> {
+    let values: Vec<S::Child> = (0..f.len()).map(|i| f.val_child(i).clone()).collect();
+    let differ = listed(s, &values).len() == values.len();
+    match every_two(s, &values) {
+        Sorting::Sorted(_) => Ok(differ),
+        // a sort compares no two values that are equal before it fails on neighbours
+        Sorting::Fails if sorted && never_sorts(s, &values) => Err(Stuck::Fails),
+        Sorting::Fails if !sorted && differ => Err(Stuck::Fails),
+        Sorting::Fails | Sorting::Unfixed => Err(Stuck::Unfixed),
+    }
+}
+
 /// Why a search ends without an answer
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stuck {

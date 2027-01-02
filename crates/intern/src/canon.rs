@@ -435,6 +435,11 @@ impl Holding<'_> {
         ops::is_subseteq(&self.told(), self.one(a)?, self.one(b)?)
     }
 
+    /// `IsInjective(f)`
+    pub fn is_injective(&self, f: Handle) -> Rt<bool> {
+        ops::is_injective(&self.told(), self.one(f)?)
+    }
+
     /// `UNION s`
     pub fn big_union(&self, s: Handle) -> Rt<Handle> {
         ops::big_union(&self.told(), self.one(s)?)

@@ -699,6 +699,7 @@ impl Spec<'_> {
             ArenaOp::Eq { .. }
             | ArenaOp::In
             | ArenaOp::SubsetEq
+            | ArenaOp::IsInjective
             | ArenaOp::IsEmptySet
             | ArenaOp::InNatSeq
             | ArenaOp::ProductArity(_)

@@ -5,7 +5,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
-use super::super::env::{Bound, Env};
+use super::super::env::{Bound, Callable, Env, lookup};
 use super::super::value::mixed;
 use super::super::varying::varies;
 use super::super::{
@@ -202,6 +202,38 @@ impl<'a> Spec<'a> {
         (!settled).then_some([&**c, &**yes, &**no])
     }
 
+    /// The members `s` lists and the scope they are written in, where TLC evaluates that
+    /// enumeration for this use of `s` alone: as written, through an argument read nowhere
+    /// else, or through a definition it evaluates at each use
+    fn listed_afresh(&mut self, s: &'a Expr, env: &Env<'a>) -> R<Option<(&'a [Expr], Env<'a>)>> {
+        self.charge(1)?;
+        match &s.kind {
+            ExprKind::SetEnum(items) => Ok(Some((items, env.clone()))),
+            ExprKind::Label(x) => self.listed_afresh(x, env),
+            ExprKind::Local(slot) => match lookup(env, *slot) {
+                Some((Bound::Lazy(arg), _)) if arg.once => self.listed_afresh(arg.expr, &arg.env),
+                Some((Bound::Let(def), Some(at)))
+                    if def.params.is_empty() && !def.recursive && at.evaluates_per_use() =>
+                {
+                    self.no_let_effects(def)?;
+                    self.listed_afresh(&def.body, &Some(at))
+                }
+                Some(_) | None => Ok(None),
+            },
+            ExprKind::Call(op, args)
+                if !self.facts.effects.op(*op).any()
+                    && let def = &self.input.program.ops[*op]
+                    && !def.rec_fn
+                    && !def.recursive
+                    && (!args.is_empty() || (!def.constant && !def.startup_reads_state)) =>
+            {
+                let (body, at) = self.call_frame(&Callable::Global(*op), args, env)?;
+                self.listed_afresh(body, &at)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// [`Self::member_of`] for the value `xv` of `x`
     fn value_member_of(
         &mut self,
@@ -222,21 +254,20 @@ impl<'a> Spec<'a> {
         let set = s;
         let form = self.inspected(s, env, st);
         let x_kind = self.func_kind(st, x, env);
-        // a fresh enumeration has not been normalized. TLC evaluates all
-        // elements, then tests them left to right until the first hit
-        if let ExprKind::SetEnum(items) = &s.kind
+        // TLC lists an enumeration in order only once something needs that order. It evaluates
+        // all of a fresh one, then tests each member against the value until the first hit
+        if let Some((items, at)) = self.listed_afresh(s, env)?
             && items.len() <= MAX_UNROLL
-            && !super::super::value::contains_model(&sorts::of(&xv))
             && !self.may_be_unlisted(st, x, env, &xv)
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(self.comparison_value(item, env, st)?);
+                values.push(self.comparison_value(item, &at, st)?);
             }
             let mut found = self.bool(false);
             for item in values {
                 found = self.short(false, found, |sp| {
-                    sp.holding([x, s], env, st, |sp| sp.compare_value(xv.clone(), item, id))
+                    sp.holding([x, s], env, st, |sp| sp.compare_value(item, xv.clone(), id))
                 })?;
             }
             return Ok(found);

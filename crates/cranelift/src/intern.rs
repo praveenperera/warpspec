@@ -207,6 +207,7 @@ tramps! {
     Inter => inter |a, x, y, z, w| pack_h(a.inter(x as u32, y as u32, z as u32));
     Diff => diff [memo] |a, x, y, z, w| pack_h(a.diff(x as u32, y as u32, z as u32));
     Subseteq => subseteq |a, x, y, z, w| pack_b(a.subseteq(x as u32, y as u32, z as u32));
+    IsInjective => is_injective |a, x, y, z, w| pack_b(a.is_injective(x as u32, y as u32));
     Card => card |a, x, y, z, w| pack_i(a.card(x as u32));
     BigUnion => big_union |a, x, y, z, w| pack_h(a.big_union(x as u32, y as u32));
     Powerset => powerset |a, x, y, z, w| pack_h(a.powerset(x as u32));

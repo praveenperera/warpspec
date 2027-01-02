@@ -15,7 +15,10 @@ use std::cmp::Ordering;
 
 use super::checked::CheckError;
 pub use super::checked::FunctionParts;
-use super::order::{Fcn, Key, Sorting, cmp_key, cmp_proven, every_two, key_of, member, top};
+use super::order::{
+    Compared, Fcn, Key, Sorting, Stuck, cmp_key, cmp_proven, compare, every_two, injective, key_of,
+    member, top,
+};
 use super::{
     Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpErrorClass, OpFault,
     Read, SortId, Store, to_tlc_string,
@@ -901,6 +904,42 @@ pub fn except<'s, S: Build + ?Sized, E: OpErr>(
             Ok(Function::ordered(s, out, key_sort(s, f, g)?)?.build()?)
         }
     }
+}
+
+/// `Functions!IsInjective(f)`. A set of records TLC has not listed answers by its fields, which
+/// its members do not tell
+pub fn is_injective<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
+    s: &'s S,
+    f: S::Ref<'s>,
+) -> Result<bool, E> {
+    if s.held().unlisted && matches!(s.node(f), Node::Set(_)) {
+        return Err(
+            Decline::Identity("IsInjective of a set TLC may not have listed".into()).into(),
+        );
+    }
+    let graph = fcn_as(s, f, "IsInjective", OpErrorClass::Module)?;
+    injective(s, graph).map_err(|stuck| match stuck {
+        Stuck::Fails => {
+            let values = || (0..graph.len()).map(|i| graph.val(s, i));
+            let (a, b) = values()
+                .enumerate()
+                .flat_map(|(i, x)| values().skip(i + 1).map(move |y| (x, y)))
+                .find(|(x, y)| compare(s, *x, *y) == Compared::Fails)
+                .map_or((f, f), |pair| pair);
+            OpFault::KindClash {
+                op: "check equality of",
+                a: to_tlc_string(s, a),
+                b: to_tlc_string(s, b),
+            }
+            .into()
+        }
+        Stuck::Unfixed => Decline::Identity(format!(
+            "IsInjective of {}, where TLC may compare two values that fail before or after two \
+             that are equal",
+            to_tlc_string(s, f)
+        ))
+        .into(),
+    })
 }
 
 /// `f @@ g`: on `DOMAIN f \cup DOMAIN g`, `f`'s value where `f` is defined and `g`'s elsewhere;

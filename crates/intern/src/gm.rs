@@ -391,6 +391,12 @@ pub fn subseteq(a: &InternArena, x: u32, y: u32, held: u32) -> (bool, bool) {
     })
 }
 
+pub fn is_injective(a: &InternArena, f: u32, held: u32) -> (bool, bool) {
+    on(a, [f], false, |[f]| {
+        a.holding(Held::from_bits(held)).is_injective(f)
+    })
+}
+
 pub fn card(a: &InternArena, s: u32) -> (i64, bool) {
     on(a, [s], 0, |[s]| a.rt_cardinality(s).map(|n| n as i64))
 }

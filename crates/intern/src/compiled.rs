@@ -185,6 +185,10 @@ impl CompiledArena {
         gm::subseteq(self.get(), x, y, held)
     }
 
+    pub fn is_injective(&self, f: u32, held: u32) -> (bool, bool) {
+        gm::is_injective(self.get(), f, held)
+    }
+
     pub fn card(&self, s: u32) -> (i64, bool) {
         tlc_int(gm::card(self.get(), s))
     }

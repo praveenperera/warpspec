@@ -91,6 +91,7 @@ impl Ctx<'_> {
             ArenaOp::IsABag => ArenaFn::IsABag,
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
+            ArenaOp::IsInjective => ArenaFn::IsInjective,
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,
             ArenaOp::Combine(SetOp::Intersect) => ArenaFn::Inter,
             ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,

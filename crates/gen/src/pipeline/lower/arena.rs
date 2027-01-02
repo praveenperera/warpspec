@@ -245,6 +245,7 @@ impl Sink for ArenaSink {
             ArenaFn::Inter => pair_u32(a.inter(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
             ArenaFn::Diff => pair_u32(a.diff(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
             ArenaFn::Subseteq => pair_bool(a.subseteq(u32_arg(0)?, u32_arg(1)?, u32_arg(2)?)),
+            ArenaFn::IsInjective => pair_bool(a.is_injective(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Card => pair_i64(a.card(u32_arg(0)?)),
             ArenaFn::BigUnion => pair_u32(a.big_union(u32_arg(0)?, u32_arg(1)?)),
             ArenaFn::Powerset => pair_u32(a.powerset(u32_arg(0)?)),

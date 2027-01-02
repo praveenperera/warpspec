@@ -108,14 +108,15 @@ impl<'a> Spec<'a> {
         Ok(Comparison::Value(value))
     }
 
+    /// Whether `item` equals `x`, TLC asking `item`
     pub(in crate::pipeline::specialize) fn compare_value(
         &mut self,
-        x: CoreVal,
         item: Comparison,
+        x: CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         match item {
-            Comparison::Value(y) => self.eq(x, y, id),
+            Comparison::Value(y) => self.eq(y, x, id),
             Comparison::ModuleSet
                 if sorts::of(&x) == Sort::Model
                     && model_member(&x, self.types.typed()) == Some(false) =>
@@ -195,7 +196,7 @@ impl<'a> Spec<'a> {
         if module_set(b) && !module_set(a) {
             let x = self.value(a, env, st)?;
             let item = self.comparison_value(b, env, st)?;
-            return self.compare_value(x, item, id);
+            return self.compare_value(item, x, id);
         }
         if let Some(equal) = self.equal_by_parts([a, b], env, st, id)? {
             return Ok(equal);

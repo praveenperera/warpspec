@@ -11280,9 +11280,9 @@ Next == S!Sort /\ S!Absent /\ UNCHANGED x",
                 "--json",
             ]);
             let v = json(&out);
-            // a compiled graph can lose the order Java uses for IsInjective, or the member TLC
-            // compares first
-            if matches!(backend, "jit" | "rustc") && out.status.code() == Some(1) {
+            // a compiled graph loses the order TLC compares the values of a function in
+            if matches!(backend, "jit" | "rustc") && name != "SubMembers" {
+                assert_eq!(out.status.code(), Some(1), "{name} {backend}: {v}");
                 assert_eq!(v["result"], "stopped");
                 assert_eq!(v["error"]["reason"], "unsupported");
                 assert!(v["stats"].is_null() && v["trace"].is_null());

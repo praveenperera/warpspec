@@ -529,6 +529,8 @@ pub enum ArenaFn {
     Diff,
     /// `subseteq(x: u32, y: u32, held: u32) -> (bool, bool)`
     Subseteq,
+    /// `Functions!IsInjective`
+    IsInjective,
     /// `card(s: u32) -> (i64, bool)`
     Card,
     BigUnion,
@@ -593,7 +595,7 @@ impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 44] = [
+    pub const ALL: [ArenaFn; 45] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -605,6 +607,7 @@ impl ArenaFn {
         ArenaFn::Inter,
         ArenaFn::Diff,
         ArenaFn::Subseteq,
+        ArenaFn::IsInjective,
         ArenaFn::Card,
         ArenaFn::BigUnion,
         ArenaFn::Powerset,
@@ -655,6 +658,7 @@ impl ArenaFn {
             ArenaFn::Inter => "inter",
             ArenaFn::Diff => "diff",
             ArenaFn::Subseteq => "subseteq",
+            ArenaFn::IsInjective => "is_injective",
             ArenaFn::Card => "card",
             ArenaFn::BigUnion => "big_union",
             ArenaFn::Powerset => "powerset",
@@ -702,6 +706,7 @@ impl ArenaFn {
                 | ArenaFn::Inter
                 | ArenaFn::Diff
                 | ArenaFn::Subseteq
+                | ArenaFn::IsInjective
                 | ArenaFn::BigUnion
                 | ArenaFn::Apply
                 | ArenaFn::Except
@@ -735,7 +740,7 @@ impl ArenaFn {
             ArenaFn::Int => (vec![i], ok(h)),
             ArenaFn::Interval => (vec![i.clone(), i], ok(h)),
             ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len => (vec![h], ok(i)),
-            ArenaFn::GetBool | ArenaFn::IsABag => (vec![h], ok(b)),
+            ArenaFn::GetBool | ArenaFn::IsABag | ArenaFn::IsInjective => (vec![h], ok(b)),
             ArenaFn::Eq | ArenaFn::Mem | ArenaFn::Subseteq => (vec![h.clone(), h], ok(b)),
             ArenaFn::MemLazy | ArenaFn::SubseteqLazy => (vec![h.clone(), h], ok(b)),
             ArenaFn::Union

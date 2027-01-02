@@ -244,6 +244,8 @@ pub enum ArenaOp {
     /// Membership of the first operand in the second
     In,
     SubsetEq,
+    /// `Functions!IsInjective`
+    IsInjective,
     Combine(SetOp),
     Flatten,
     Power,
@@ -286,9 +288,11 @@ impl ArenaOp {
             Self::Eq { .. } | Self::In | Self::SubsetEq | Self::IsEmptySet => {
                 (&[ANY, ANY], Sort::Bool)
             }
-            Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
-                (&[ANY], Sort::Bool)
-            }
+            Self::IsABag
+            | Self::IsInjective
+            | Self::InNatSeq
+            | Self::ProductArity(_)
+            | Self::RecordKey => (&[ANY], Sort::Bool),
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
@@ -327,7 +331,8 @@ impl ArenaOp {
             | Self::RecordKey
             | Self::Apply
             | Self::Except => FaultCause::EvalError,
-            Self::InNatSeq
+            Self::IsInjective
+            | Self::InNatSeq
             | Self::Card
             | Self::ModuleDomain
             | Self::Len

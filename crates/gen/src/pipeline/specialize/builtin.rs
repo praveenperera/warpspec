@@ -91,7 +91,8 @@ impl<'a> Spec<'a> {
             return self.function_domain(operand, env, st, id);
         }
         if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
-            return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
+            let held = self.held(st, operand, env);
+            return self.value_by(operand, env, st, Demand::Injectivity(e.id(), held));
         }
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
