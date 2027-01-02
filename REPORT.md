@@ -27,12 +27,33 @@ WORKING
 
 "Expected answer" is the exit code and counts of the brief's table. TLC itself has not been run here yet.
 
+## Now
+The retry is written and answers `Ind`, `IndInt` and `Ninety` with TLC's counts in BFS, `--continue`, `--dfid`,
+`--fp128`, `--compact` and `--spill`, on forced `jit` and on the default check. It is being proved before it is pushed.
+
 ## Decisions so far
-- The retry gets one owner, `src/dispatch/widen.rs`. Compiled searches are denied every effect, so a discarded
-  search has printed and written nothing; startup runs once and is kept.
-- Only what the layout left open is widened, and only for the variable whose store overflowed when the
-  generated code names it.
-- `--checkpoint` and `--recover` keep the stop v0.4.0 had.
+- The retry has one owner, `src/dispatch/widen.rs`. A compiled search is denied every effect, so a discarded search
+  has printed and written nothing. Startup runs once and is kept.
+- The layout says which sizes it guessed (`Guesses`). A store that overflows names its variable, and only that
+  variable's guesses grow. Where nothing is named (a value an invariant or an intermediate sequence computes), every
+  guess grows at once, then each alone.
+- The wider model is compiled before the stopped search is dropped, so a check no wider layout holds still ends in
+  the same typed stop.
+- `--checkpoint` and `--recover` keep the stop v0.4.0 had: saved states have the first layout.
+- The default check widens on the JIT before it turns to the interpreter, as v0.4.0 did
+  (`tests/tier0.rs` of v0.4.0 asserts it).
+- `LockHS` (row 12): an action handed to an operator as an argument, `NoStutter(l1(self))`, lost its assignments when
+  the layout was inferred, because only the argument's own text was searched for primes and not the definitions it
+  calls. The smallest case is `No(A) == s = 0 /\ A /\ s' = s` with `Next == \E i \in 1..2 : No(Act(i))`. The fix is
+  written, not tested, and will be its own commit.
+
+## Checks so far, on uncommitted work
+| Check | Result |
+| --- | --- |
+| `warpspec` unit tests | 198 passed |
+| `tests/dispatch_soundness.rs` | 11 passed |
+| `tests/schema.rs` | 25 passed, 1 failed: my new case used a spec that no longer overflows; replaced, not rerun |
+| other suites | running |
 
 ## Not run
-No tests, clippy, format or architecture checks yet: nothing has changed.
+Clippy, architecture and internal-ID checks, `warpspec-gen` tests, `soundness_audit` modules.
