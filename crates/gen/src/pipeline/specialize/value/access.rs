@@ -13,7 +13,7 @@ use super::super::{
     Halt, R, Spec, St, decline, members, model_member, sorts, static_int, static_str, unsupported,
 };
 use super::branch::selection;
-use super::compare::{comparable, mixed};
+use super::compare::{comparable, disjoint_value_class, mixed};
 use super::{Demand, Made};
 use crate::pipeline::analysis::{Application, GraphKeys, OperatorCall, application};
 use crate::pipeline::core_ir::{
@@ -666,6 +666,24 @@ impl<'a> Spec<'a> {
                 let positive = self.compare(CoreBinOp::Ge, k.clone(), self.int(1)?, id)?;
                 let within = self.compare(CoreBinOp::Le, k.clone(), len, id)?;
                 return Ok(self.connect(true, positive, within));
+            }
+            Sort::Dynamic if disjoint_value_class(&ks).is_some() && self.has_arena() => {
+                // a name is found among the keys of a record and of a function on strings
+                // alike, a key of a third kind only in a function TLC lists, and each fails on
+                // every function with other keys. Only the empty function takes it in one form
+                // and fails in another
+                let dom = self.domain(f.clone(), id)?;
+                let empty = self.is_empty_set(&dom, id)?;
+                return self.cond(
+                    empty,
+                    |_| {
+                        mixed(
+                            id,
+                            "an EXCEPT key that the empty function's form decides".into(),
+                        )
+                    },
+                    |s| s.on_arena_or_trap(ArenaOp::In, [k.clone(), dom.clone()], id),
+                );
             }
             Sort::Function { .. } => false,
             Sort::Seq(_) | Sort::Tuple(_) => ks == Sort::Int,
