@@ -1297,7 +1297,7 @@ Next == x < 5 /\ PrintT(<<"next", x>>) /\ x' = x + 1
 
 /// TLC prints `"start"` and then each step (exit 0; 6 distinct). A table of three slots
 /// stops each run that searches once it is full, with the startup print and the steps
-/// before it
+/// before it. Under `--compact` the limit holds for one level, so that run ends as TLC's
 #[test]
 fn a_full_table_keeps_the_startup_prints() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
@@ -1305,15 +1305,23 @@ fn a_full_table_keeps_the_startup_prints() {
         check_every_run(STARTUP_PRINT, cfg, &[], &["--threads", "1", "--slots", "3"])
     {
         let at = format!("{run:?}: {v}");
-        assert_eq!(code, Some(1), "{at}");
-        assert_eq!(v["error"]["kind"], "capacity", "{at}");
-        let steps = json!([
+        let lines = [
             "\"start\"",
             "<<\"next\", 0>>",
             "<<\"next\", 1>>",
-            "<<\"next\", 2>>"
-        ]);
-        assert_eq!(v["prints"], steps, "{at}");
+            "<<\"next\", 2>>",
+            "<<\"next\", 3>>",
+            "<<\"next\", 4>>",
+        ];
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(totals(&at, &v), [6, 6, 0], "{at}");
+            assert_eq!(v["prints"], json!(lines), "{at}");
+            continue;
+        }
+        assert_eq!(code, Some(1), "{at}");
+        assert_eq!(v["error"]["kind"], "capacity", "{at}");
+        assert_eq!(v["prints"], json!(lines[..4]), "{at}");
         assert!(v["violation"].is_null() && v["trace"].is_null(), "{at}");
     }
 }

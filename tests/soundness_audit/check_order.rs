@@ -44,13 +44,9 @@ fn a_view_reads_the_level_of_the_successor_it_fingerprints() {
 
 #[test]
 fn a_step_reads_the_level_of_the_state_it_leaves() {
-    // `[][x' = TLCGet("level")]_x` fails on 0 -> 2, taken at level 1 (TLC: exit 13), which
-    // the generator refuses
+    // `[][x' = TLCGet("level")]_x` fails on 0 -> 2, taken at level 1 (TLC: exit 13)
     let jump = [json!({ "x": 0 }), json!({ "x": 2 })];
-    let want = Expect {
-        tier0: Tlc::ActionViolated("Safe", &jump),
-        ..Expect::everywhere(Tlc::Refused)
-    };
+    let want = Expect::everywhere(Tlc::ActionViolated("Safe", &jump));
     assert_every_run("ActionLevelMiss", &[], &want);
     // `ACTION_CONSTRAINT TLCGet("level") = 1` keeps 0 -> 1, and x = 2, which it prunes,
     // still fails its invariant (TLC: exit 12)

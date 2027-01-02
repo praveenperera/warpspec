@@ -304,31 +304,21 @@ fn an_error_checked_on_its_own_reads_no_value_past_its_encoding() {
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
     check_every_mode(dir.path(), "MissingVar", &tla, cfg, |at, code, v| {
-        if forced_run(at) {
-            assert_declined(
-                at,
-                code,
-                v,
-                Decline::Runner("missing unassigned successor evidence"),
-            );
-            assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
-        } else {
-            let trace = [
-                json!({"s":"<<0>>", "w":"0", "z":"0"}),
-                json!({"s":"<<2>>", "w":"null", "z":"1"}),
-            ];
-            assert_answer(
-                at,
-                code,
-                v,
-                &Answer::error(75, "incomplete_successor", (1, 2, 1), &trace),
-            );
-            assert_eq!(
-                v["trace"][1]["vars"],
-                json!({"s":[2], "w":null, "z":1}),
-                "{at}: {v}"
-            );
-        }
+        let trace = [
+            json!({"s":"<<0>>", "w":"0", "z":"0"}),
+            json!({"s":"<<2>>", "w":"null", "z":"1"}),
+        ];
+        assert_answer(
+            at,
+            code,
+            v,
+            &Answer::error(75, "incomplete_successor", (1, 2, 1), &trace),
+        );
+        assert_eq!(
+            v["trace"][1]["vars"],
+            json!({"s":[2], "w":null, "z":1}),
+            "{at}: {v}"
+        );
     });
 }
 

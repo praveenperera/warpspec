@@ -666,10 +666,6 @@ Second == x # 1
                 "--json",
             ]);
             let v = json(&out);
-            if matches!(b, "jit" | "rustc") {
-                refused(&v, out.status.code());
-                continue;
-            }
             assert_eq!(out.status.code(), Some(c.exit), "{} {b}: {v}", c.name);
             assert_eq!(
                 if c.exit == 75 {

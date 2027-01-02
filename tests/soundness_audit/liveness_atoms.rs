@@ -71,9 +71,6 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{property} {b} {extra:?}: {v}");
-                if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
@@ -544,10 +541,6 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                let composed = name == "CdotMaskedError";
-                if left_to_interpreter(&at, (b, extra), composed, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
@@ -1689,8 +1682,8 @@ P == [][IF n = 0 THEN Q ELSE ~Q]_n
             ]);
             let v = json(&out);
             let at = format!("{} {b}: {v}", c.name);
-            let composed = c.name.contains("Cdot");
-            if left_to_interpreter(&at, (b, &[]), composed, out.status.code(), &v) {
+            let deferred = c.name == "StepCdotLetGuard";
+            if left_to_interpreter(&at, (b, &[]), deferred, out.status.code(), &v) {
                 continue;
             }
             assert_eq!(out.status.code(), Some(c.exit), "{at}");

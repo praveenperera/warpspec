@@ -687,13 +687,10 @@ fn a_java_method_of_another_arity_fails_where_it_is_applied() {
         ),
     ] {
         let entry = format!("+ <- [Z] {by}");
-        let applied = Answer::ForcedDecline(
-            NO_LAYOUT,
-            &Answer::Error {
-                exit: 75,
-                trace: &[],
-            },
-        );
+        let applied = Answer::Error {
+            exit: 75,
+            trace: &[],
+        };
         let message = java_arity_error(method, detail);
         let shown = Shown {
             prints: &["\"a\"", "\"b\"", "\"a\"", "\"b\""],
@@ -741,13 +738,10 @@ fn string_replaces_an_operator_as_a_java_method() {
         prints: &["\"arg\"", "\"arg\""],
         message: Some(&message),
     };
-    let error = Answer::ForcedDecline(
-        NO_LAYOUT,
-        &Answer::Error {
-            exit: 75,
-            trace: &[],
-        },
-    );
+    let error = Answer::Error {
+        exit: 75,
+        trace: &[],
+    };
     for scope in ["", "[M] "] {
         let entry = format!("F <- {scope}STRING");
         let valued = spec("F == 1", "0", "\"a\" \\in F");

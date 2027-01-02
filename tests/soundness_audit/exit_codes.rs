@@ -282,10 +282,7 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     // DFID needs a complete initial vector
     let interpreter_only = match mode {
         Mode::Bfs | Mode::Compact | Mode::Spill | Mode::Simulate => false,
-        Mode::Dfid => matches!(
-            case.site,
-            Site::Constraint | Site::ActionConstraint | Site::InitConstraint { .. }
-        ),
+        Mode::Dfid => matches!(case.site, Site::InitConstraint { .. }),
     };
     if left_to_interpreter(
         &what,

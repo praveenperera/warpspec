@@ -1367,7 +1367,7 @@ crate::support::case_tests! {
     bag_of_all => ("BagOfAll(Identity, 1)", 255, Decline::JavaMethod("Bags!BagOfAll")),
     model_value => ("TLCModelValue(1)", 255, Decline::JavaMethod("TLCExt!TLCModelValue")),
     to_trace => ("ToTrace(1)", 255, Decline::JavaMethod("TLCExt!ToTrace")),
-    register_key => ("TLCSet(TRUE, 0)", 255, Decline::Generation("a register key that is neither an integer nor a string")),
+    register_key => ("TLCSet(TRUE, 0)", 255),
     sample_set => ("RandomSubset(1, Nat)", 255, Decline::JavaMethod("Randomization!RandomSubset")),
     sample_size => ("RandomSubset(-1, {})", 75, Decline::JavaMethod("Randomization!RandomSubset")),
     sample_subsets => ("RandomSetOfSubsets(1, 0, 0)", 255, Decline::JavaMethod("Randomization!RandomSetOfSubsets")),
