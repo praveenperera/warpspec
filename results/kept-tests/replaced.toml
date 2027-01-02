@@ -2965,3 +2965,392 @@ test = "warpspec/check::two_frontier_states_with_a_shared_view_pass_as_tlc_or_ke
 change = "deleted"
 protected_by = ["warpspec/check::two_frontier_states_with_a_shared_view_match_tlc"]
 reason = "The same spec is checked on the same engines; each run must now give TLC's pass and counts, where the old test also accepted a violation"
+
+[[replaced]]
+test = "warpspec/soundness_audit::bag_dispatch::bare_instances_keep_their_java_owner"
+change = { weakened = "feeeba63e8201b8f180b6ef959d2471597713988bef9efd04214f7a0d4462897" }
+protected_by = ["warpspec/soundness_audit::bag_dispatch::bare_instances_keep_their_java_owner"]
+reason = "The same test still requires the same answers of the interpreter, the default engine and the JIT in every storage mode"
+
+[[replaced]]
+test = "warpspec/soundness_audit::bag_dispatch::local_bitwise_infix_is_not_a_java_override"
+change = { weakened = "fcbb2ce046cb8356dc88c08ef4f20a296fe9d5c7b34c87b8693b043c39622a2c" }
+protected_by = [
+    "warpspec/soundness_audit::bag_dispatch::local_bitwise_infix_is_not_a_java_override",
+]
+reason = "The same test requires the same answers, and now also of the interpreter"
+
+[[replaced]]
+test = "warpspec/soundness_audit::constraint_errors::a_constraint_error_on_the_first_initial_state_stops_init"
+change = { weakened = "be8568539397b94246761a366a42c920c78156e8c554e3d7f9574e83eff4297a" }
+protected_by = [
+    "warpspec/soundness_audit::constraint_errors::a_constraint_error_on_the_first_initial_state_stops_init",
+]
+reason = "The same test requires exit 75, the same counts and TLC's exact message on every engine"
+
+[[replaced]]
+test = "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::next_module",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::next_core",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::next_assert",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::constraint_module",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::constraint_core",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::constraint_assert",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::action_constraint_module",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::action_constraint_core",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::action_property_module",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::action_property_core",
+    "warpspec/soundness_audit::exit_codes::successor_errors_exit_alike_in_every_storage_mode::action_property_assert",
+]
+reason = "Each raiser is now its own case, checked with the same exit code in every storage mode on every engine"
+
+[[replaced]]
+test = "warpspec/soundness_audit::function_sets::a_function_set_with_an_empty_side_is_known_without_listing"
+change = { weakened = "10b7578906d97998a866c489d4679784ff192809385ee155fce1f94e0ba57920" }
+protected_by = [
+    "warpspec/soundness_audit::function_sets::a_function_set_with_an_empty_side_is_known_without_listing",
+]
+reason = "The same test requires the same answers on every engine"
+
+[[replaced]]
+test = "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::cmp_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::cmp_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::assign_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::assign_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::domain_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::domain_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::in_set_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::in_set_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::rec_field_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::rec_field_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::op_call_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::op_call_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::card_div",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc::card_assert",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc_direct_application",
+    "warpspec/soundness_audit::gen_error_class::eager_func_cons_body_errors_exit_75_like_tlc_with_integer_checks",
+    "warpspec/soundness_audit::gen_error_class::lazy_domains_keep_module_errors_when_comparison_forces_the_body",
+]
+reason = "Every model of the old loop is now a case with the same exit 75, and the two models refused before are answered or checked apart"
+
+[[replaced]]
+test = "warpspec/soundness_audit::gen_error_class::except_bag_updates_keep_eager_domain_and_lazy_except_update_still_refuses"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::gen_error_class::except_bag_updates_keep_eager_domain",
+    "warpspec/soundness_audit::gen_error_class::lazy_after_except_preserves_the_error_in_the_second_update",
+    "warpspec/soundness_audit::gen_error_class::keep_lazy_preserves_the_product_domain",
+]
+reason = "The test was split in three: the eager updates keep their answers, and the lazy update refused before now gives TLC's error"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_effects::a_printing_state_predicate_in_a_property_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::init_effects::a_printing_state_predicate_replays_on_the_lasso",
+]
+reason = "The renamed test requires the same ten prints and then TLC's prints while it replays the counterexample; the JIT still refuses the model"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_effects::init_effects_with_failing_initial_tableau_atom_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::init_effects::init_effects_with_a_failing_initial_tableau_atom_print_both_passes",
+]
+reason = "The model was refused by every engine; the renamed test requires TLC's exit 255 and both passes of prints, and the JIT still refuses it"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_order::init_branch_and_view_errors_after_pruned_states_keep_generated_count"
+change = { weakened = "3bd1ca3d32a8476c488a833f18925554cbd454d9e8a074808804e91806d1e9f3" }
+protected_by = [
+    "warpspec/soundness_audit::init_order::init_branch_and_view_errors_after_pruned_states_keep_generated_count",
+]
+reason = "The same test requires the same exits and generated counts, and now checks the mixed-value view on two more engines"
+
+[[replaced]]
+test = "warpspec/soundness_audit::init_order::symmetry_liveness_traces_initial_property_violation"
+change = { weakened = "f097c0156d67d7d6f26181574b4b3bcf1cc3019c21adb143e3a901db6c22b5b8" }
+protected_by = [
+    "warpspec/soundness_audit::init_order::symmetry_liveness_traces_initial_property_violation",
+]
+reason = "The same test requires the same exit, violated property and trace on every engine"
+
+[[replaced]]
+test = "warpspec/soundness_audit::intern_order::a_record_held_either_way_stops_the_check"
+change = { weakened = "c4af0ec1ef92f3e76e0768db7481e22341d9a5691f09da37eba3110b08844899" }
+protected_by = ["warpspec/soundness_audit::intern_order::a_record_held_either_way_stops_the_check"]
+reason = "The same test requires the same stops and the same answers of the neighboring models"
+
+[[replaced]]
+test = "warpspec/soundness_audit::java_folds::a_java_select_stops_at_the_first_match"
+change = { weakened = "258608e046f9d42762869e5967bf11e6cbaf956e4f9c99f691558b780fae1627" }
+protected_by = ["warpspec/soundness_audit::java_folds::a_java_select_stops_at_the_first_match"]
+reason = "Every case and expected result is still there; the test only gained cases and its helper no longer passes `--no-cache`"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::a_use_before_the_fingerprint_of_a_store_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::lazy_apply::a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain",
+]
+reason = "The renamed test keeps all five models; three must still stop, and the two EXCEPT models now give TLC's error on the interpreter"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_fingerprint::a_lazy_set_under_a_view_is_one_warpspec_cannot_pack"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::lazy_fingerprint::a_view_does_not_fingerprint_a_lazy_set",
+]
+reason = "The v0.4.0 test required only a stop from the rustc backend; the same model now must pass as in TLC on the interpreter and by default"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_union::a_shared_or_ambiguous_unbuilt_union_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::lazy_union::shared_unions_observe_when_their_members_are_listed",
+    "warpspec/soundness_audit::lazy_union::unshared_unions_preserve_operand_order_and_multiplicity",
+]
+reason = "Two tests now hold all its models: the same answers by default, the same stops, and two models the compiled search now answers"
+
+[[replaced]]
+test = "warpspec/soundness_audit::let_instance_java::unimplemented_graph_java_overrides_refuse_cleanly"
+change = { weakened = "08d3aed8477dcd8d4fc7974538720809faf188c67fe83c881151c3ba9f2cbdd8" }
+protected_by = [
+    "warpspec/soundness_audit::let_instance_java::unimplemented_graph_java_overrides_refuse_cleanly",
+    "warpspec/soundness_audit::let_instance_java::let_instance_undirected_graphs_dispatches_are_connected_in",
+]
+reason = "Both `SimplePath` refusals are still required; the third model, `AreConnectedIn`, no longer stops and must now pass as in TLC"
+
+[[replaced]]
+test = "warpspec/soundness_audit::membership::record_set_membership_follows_tlc_field_order"
+change = { weakened = "ca6d9ff969de01ed7da0ff469981743c9e212b69cbec057dc9578df85332343d" }
+protected_by = [
+    "warpspec/soundness_audit::membership::record_set_membership_follows_tlc_field_order",
+    "warpspec/soundness_audit::membership::initial_membership_preserves_the_failing_state_and_counts",
+]
+reason = "Both tests check record set membership in TLC's field order on every engine and storage mode, with exit code, counts and trace"
+
+[[replaced]]
+test = "warpspec/soundness_audit::membership_kinds::a_cfg_set_tlc_cannot_sort_is_refused_on_every_run"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_kinds::a_cfg_set_tlc_cannot_sort_ends_every_run_at_startup",
+]
+reason = "The newer test requires TLC's startup error for a configured set it cannot sort, where the old one accepted only a refusal"
+
+[[replaced]]
+test = "warpspec/soundness_audit::print_order::a_pruned_initial_state_with_invariant_effects_is_refused"
+change = { weakened = "78395b67754fd2a991a93d76ac11abb9464cf94ba34fab9221c6d26dd3d53271" }
+protected_by = [
+    "warpspec/soundness_audit::print_order::a_pruned_initial_state_with_invariant_effects_is_refused",
+]
+reason = "The same test still requires the JIT to refuse these models and the default check to give TLC's prints, counts and exit codes"
+
+[[replaced]]
+test = "warpspec/soundness_audit::pruned_encoding::an_error_checked_on_its_own_reads_no_value_past_its_encoding"
+change = { weakened = "7199d794b671b060fdf5265232ac8f576ae6ed6d3a750c60f08c8287c5003cae" }
+protected_by = [
+    "warpspec/soundness_audit::pruned_encoding::an_error_checked_on_its_own_reads_no_value_past_its_encoding",
+]
+reason = "The same test now requires TLC's error where the JIT had to stop, and still requires a stop for the one model it cannot encode"
+
+[[replaced]]
+test = "warpspec/soundness_audit::replay_raise::dfid_exits_with_the_first_check_its_replay_fails"
+change = { weakened = "3859691faace5355d87b2366b24acf01d0ef673d24330cacc7cc4d97f55e3779" }
+protected_by = [
+    "warpspec/soundness_audit::replay_raise::dfid_exits_with_the_first_check_its_replay_fails",
+]
+reason = "The same test requires the same exit codes and traces, and now also TLC's error on two models every engine refused before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::replay_raise::dfid_splits_next_as_tlc_does"
+change = { weakened = "862ae113f13f723ed51c0eb4f53490b18512d7bceeab057c493fb1a8656e4ecb" }
+protected_by = ["warpspec/soundness_audit::replay_raise::dfid_splits_next_as_tlc_does"]
+reason = "The same test keeps both answered models and now requires TLC's answer where every engine had to stop"
+
+[[replaced]]
+test = "warpspec/soundness_audit::runtime_class_sets::a_filter_whose_form_decides_the_answer_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::runtime_class_sets::a_filter_preserves_the_evaluation_order_of_its_base",
+    "warpspec/soundness_audit::runtime_class_sets::a_view_keeps_the_unfingerprinted_set_for_the_next_step",
+]
+reason = "Two tests hold all eight models and require TLC's answer from the default check where the old test accepted refusals"
+
+[[replaced]]
+test = "warpspec/soundness_audit::runtime_class_sets::a_guarded_union_past_max_set_size_is_never_passed"
+change = { weakened = "a0dc2f31726728846a01bc8f3b684a87540c374daeeb5db079063bdb1e71a89f" }
+protected_by = [
+    "warpspec/soundness_audit::runtime_class_sets::a_guarded_union_past_max_set_size_is_never_passed",
+]
+reason = "The same test requires TLC's set size error on every engine, the JIT included, which stopped before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::runtime_class_sets::an_interned_union_past_max_set_size_is_never_passed"
+change = { weakened = "e739e24f2b34ad74166b0993936dc3bcf1dab1637e956d7db46a05576f81569c" }
+protected_by = [
+    "warpspec/soundness_audit::runtime_class_sets::an_interned_union_past_max_set_size_is_never_passed",
+]
+reason = "The same test requires the same TLC error from the interpreter and default check and a stop from the JIT"
+
+[[replaced]]
+test = "warpspec/soundness_audit::same_level::the_default_backend_reaches_tlcs_violation_past_the_overflow"
+change = { weakened = "896c035ee68e828c6e9130a255ac65b3ddb49cb61898015f4fd64ee51939c066" }
+protected_by = [
+    "warpspec/soundness_audit::same_level::the_default_backend_reaches_tlcs_violation_past_the_overflow",
+]
+reason = "The same test requires the same violation and trace in cold, promoted and cached runs, with counts added"
+
+[[replaced]]
+test = "warpspec/soundness_audit::shadowing::a_local_definition_stays_in_its_module"
+change = { weakened = "f6a8f55c710a3f76d12283d642f38d01a6b0ae7e642d580149eb764d1fd7bb81" }
+protected_by = ["warpspec/soundness_audit::shadowing::a_local_definition_stays_in_its_module"]
+reason = "The same test requires the violation on every engine, where the interpreter refused the model before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::startup::a_substitution_of_an_overridden_definition_is_refused"
+change = { weakened = "e1b2a8ae4079f4a8a91f2a66c7bcc31a265066d3e6249b624bde50919bd1992e" }
+protected_by = [
+    "warpspec/soundness_audit::startup::a_substitution_of_an_overridden_definition_is_refused",
+]
+reason = "The same test requires TLC's violation where every engine had to refuse, and still requires the refusal of the third model"
+
+[[replaced]]
+test = "warpspec/soundness_audit::strict_text::to_string_of_a_large_described_set_is_written_as_tlc_writes_it_or_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::strict_text::to_string_of_a_large_described_set_is_written_as_tlc_writes_it",
+]
+reason = "The renamed test makes the same checks on the text of a large described set, and now requires TLC's text where a stop was accepted"
+
+[[replaced]]
+test = "warpspec/soundness_audit::surrogates::every_backend_refuses_a_lone_surrogate"
+change = { weakened = "d4436bb252d8a3dae686cc4cbe45ad6034347c2e4ff220f4793d0509874f0984" }
+protected_by = ["warpspec/soundness_audit::surrogates::every_backend_refuses_a_lone_surrogate"]
+reason = "The test still requires every engine to refuse a lone surrogate with the same message; only the helper's spelling changed"
+
+[[replaced]]
+test = "warpspec/soundness_audit::symmetry_sets::a_symmetry_member_that_is_not_a_permutation_is_refused"
+change = { weakened = "481b43397803ec63042e04c02f691a68fbfbc2628f30aea7cab640cd369c3487" }
+protected_by = [
+    "warpspec/soundness_audit::symmetry_sets::a_symmetry_member_that_is_not_a_permutation_is_refused",
+]
+reason = "The test still requires every engine to refuse a symmetry set with a member that is no permutation, for the same specs"
+
+[[replaced]]
+test = "warpspec/soundness_audit::tableau_constants::a_part_tlc_wraps_as_an_action_or_a_false_assumption_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::tableau_constants::folding_temporal_guards_preserves_errors_and_stuttering",
+]
+reason = "All fourteen formulas the old test wanted refused are in the new test's table, each with TLC's own exit code or still refused"
+
+[[replaced]]
+test = "warpspec/soundness_audit::tier0_race::tier0_answers_the_race_when_the_generator_refuses_the_spec"
+change = { weakened = "24fc98ac39b3104e0dc49784637426ac0dbc77e7a8dac22994537b9f44fe8056" }
+protected_by = [
+    "warpspec/soundness_audit::tier0_race::tier0_answers_the_race_when_the_generator_refuses_the_spec",
+    "warpspec/tier0::a_compiled_check_the_generator_refuses_falls_back",
+]
+reason = "The race is checked with another spec the compiler refuses, and the old spec, which now compiles, still must give the same counts in the second test"
+
+[[replaced]]
+test = "warpspec/soundness_audit::value_fingerprints::a_fingerprint_warpspec_cannot_compute_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::value_fingerprints::a_model_value_is_refused_and_nat_fails_the_assumption",
+]
+reason = "The new test runs the same two specs: the model value is still refused and the infinite set now fails as in TLC"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::a_successor_its_view_stands_for_raises_no_other_atoms_error"
+change = { weakened = "aef6625241c3888dd770f56cb9900fc00fce34ea52d94f64ef392e669b4b2ea0" }
+protected_by = [
+    "warpspec/soundness_audit::view_liveness::a_successor_its_view_stands_for_raises_no_other_atoms_error",
+]
+reason = "Three specs that hide part of the state from a liveness check are refused by design, since which state stands for a view decides the answer"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::a_tableau_node_reached_late_at_another_state_of_its_view_is_refused"
+change = { weakened = "e1067915b8578a257018f22dfdc846ed4d8144e04e23eaee1e5fe0cda948289f" }
+protected_by = [
+    "warpspec/soundness_audit::view_liveness::a_tableau_node_reached_late_at_another_state_of_its_view_is_refused",
+]
+reason = "The test still requires the refusal in the same modes, and now also that the report holds no part of an answer"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::a_view_lasso_whose_replay_through_pruned_states_can_fail_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::view_liveness::a_view_lasso_must_replay_every_selected_step_even_when_pruned",
+]
+reason = "The new test runs the same four specs in the same modes: one is still refused and the others give TLC's violation"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::deep_aliased_view_cycles_are_refused_and_replayable_single_component_matches_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::view_liveness::deep_aliased_views_replay_the_selected_concrete_cycle",
+]
+reason = "The new test runs the same specs in the same modes; the refusals became TLC's violation and the single-component case is unchanged"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::liveness_under_a_view_with_a_constraint_checks_on_tier_0"
+change = { weakened = "ae1169e5704bb7b9fce0f8e99962153566f75a15f4aab7eda28ba5fcefcc77eb" }
+protected_by = [
+    "warpspec/soundness_audit::view_liveness::liveness_under_a_view_with_a_constraint_checks_on_tier_0",
+]
+reason = "The same spec must still pass with the same counts on the interpreter and the default engine"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_symmetry_cmp::view_with_symmetry_invariants_constraints_level_and_liveness"
+change = { weakened = "3f9cea01f2b37ccaab6716bc77303c652dad1a2436b2ce2ea8d823d3320032c1" }
+protected_by = [
+    "warpspec/soundness_audit::view_symmetry_cmp::view_with_symmetry_invariants_constraints_level_and_liveness",
+]
+reason = "Only the runs of a removed option that trusted the reduced graph are gone; every other answer and count is still required"
+
+[[replaced]]
+test = "warpspec/soundness_audit::replay_raise::assert_dfid"
+change = { weakened = "c835f903e6193d8397c6abe5725b7a26fde821023f95ed6bfd4bccdca9e58be1" }
+protected_by = [
+    "warpspec/soundness_audit::replay_raise::dfid_exits_with_the_first_check_its_replay_fails",
+    "warpspec/soundness_audit::replay_raise::dfid_replay_forces_a_later_actions_lazy_function",
+]
+reason = "Every depth-first case that had an answer must still give it on the default engine and the JIT; two refused cases now give TLC's error"
+
+[[replaced]]
+test = "warpspec/soundness_audit::shadowing::assert_refused"
+change = { weakened = "5192aa9f44f9dfdb9e3547323b6f72542c273866f0bb6502566d3dbf7c30ece1" }
+protected_by = [
+    "warpspec/soundness_audit::shadowing::modified_local_standard_modules_are_refused",
+    "warpspec/soundness_audit::shadowing::local_proof_modules_with_assumptions_or_standard_operators_are_refused",
+    "warpspec/soundness_audit::shadowing::comment_only_local_copies_check_as_the_built_in_modules",
+]
+reason = "The helper still requires a changed local copy of a standard module to be refused with its name and reason; only the message's wording moved"
+
+[[replaced]]
+test = "warpspec/soundness_audit::speculative::command"
+change = { weakened = "882a1911901f4b1fa402436b6091b0e3599702a52a134216f899df77d90e7b8f" }
+protected_by = [
+    "warpspec/soundness_audit::speculative::constant_prints_and_writes_happen_once",
+    "warpspec/soundness_audit::speculative::a_false_assume_keeps_one_print_and_one_write",
+    "warpspec/soundness_audit::speculative::an_init_error_after_the_assumes_keeps_their_print_and_write",
+]
+reason = "Only the slow start of a removed experimental GPU backend is gone from the helper; its callers still check that prints and writes happen once"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_symmetry_cmp::check_matrix"
+change = { weakened = "312412850e718a64449d91ada0d150fd4f3a1895a12472633aa78bd70f7a64c8" }
+protected_by = [
+    "warpspec/soundness_audit::view_symmetry_cmp::symmetry_incomparable_types_never_exit_zero",
+    "warpspec/soundness_audit::view_symmetry_cmp::symmetry_diff_len_functions_and_tuples_match_tlc",
+    "warpspec/soundness_audit::view_symmetry_cmp::view_with_symmetry_symmetric_and_asymmetric",
+    "warpspec/soundness_audit::view_symmetry_cmp::view_with_symmetry_invariants_constraints_level_and_liveness",
+]
+reason = "Every case the shared helper held to an answer still has it; only cases that were refused changed, to answers or a clearer refusal"
