@@ -125,13 +125,13 @@ impl<'a> Spec<'a> {
             for &(i, xs, stride) in &axes[1..] {
                 let n = (start / stride) % xs.len();
                 digits[i] = n * stride;
-                st.primed[i] = Some(Binding::Stored.bind(CoreVal::Static(xs[n].clone())));
+                st.primed[i] = Some(Binding::Stored.bind(CoreVal::Static(xs[n].clone()), 0));
             }
             let mut accepted = Vec::new();
             'member: for (n, member) in members.iter().enumerate() {
                 self.control.tick()?;
                 digits[last] = n;
-                st.primed[last] = Some(Binding::Stored.bind(CoreVal::Static(member.clone())));
+                st.primed[last] = Some(Binding::Stored.bind(CoreVal::Static(member.clone()), 0));
                 for test in &mut checks {
                     if !test.holds(self, &st, &digits)? {
                         continue 'member;

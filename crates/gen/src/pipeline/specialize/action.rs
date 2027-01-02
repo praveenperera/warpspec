@@ -921,7 +921,7 @@ impl<'a> Spec<'a> {
                 *slot = match &self.intermediate {
                     Some(mid) => mid.primed[i].clone(),
                     None => Some(
-                        Binding::Stored.bind(self.bind(CoreExpr::ReadVar(v), self.var_sort(v))),
+                        Binding::Stored.bind(self.bind(CoreExpr::ReadVar(v), self.var_sort(v)), 0),
                     ),
                 };
             }
@@ -1819,7 +1819,7 @@ impl<'a> Spec<'a> {
             primed: state
                 .iter()
                 .cloned()
-                .map(|v| Some(Binding::Stored.bind(v)))
+                .map(|v| Some(Binding::Stored.bind(v, 0)))
                 .collect(),
         };
         let entries = self.entries;
