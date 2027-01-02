@@ -1,15 +1,15 @@
 READY: 3bdb87528e771d71fbaccb67abb0faa55b790613
-Mode: 1 "permissionMode":"auto"
+Mode: 2 "permissionMode":"auto"
 
 # ENABLED inside a parameterized instance
 
-**Ready to merge.** The code, tests, fuzz cases and documentation are finished and pushed. The audit and root suites are still running on it (see Checks).
+**Ready to merge, not done.** The code, tests, fuzz cases and documentation are finished and pushed. Work stopped here on request, to save usage, so some checks did not run on the final code. Every open row and every missing check is under "Left open".
 
 **It closes:** `ENABLED`, `WF`, `SF`, `[A]_v` and `<<A>>_v` inside a parameterized instance, by the same rule and owner as the plain instance; the lost v0.4.0 test with its 22 models; three defects found by random models, one of them a wrong pass on every engine; and, new since the last READY, two forms forced `jit` had stopped answering since v0.4.0: an `ENABLED` in `Init`, a constraint or under a prime, and a composition that draws from a computed set.
 
-**No open wrong answer is known.** No lost answer on `auto` comes from this branch.
+**No open wrong answer is known.** Every lost answer on `auto` is in the parent too.
 
-**Still missing:** the audit modules and root suites listed as not run yet. Two `auto` stops against v0.4.0 and some forced-`jit` stops, nearly all over `PrintT`, come from the parent and are not fixed here (see Losses).
+**Still missing:** see "Left open": 19 rows where v0.4.0 answers and this branch stops, all shared with the parent, 4 of them on `auto`; the `ENABLED` of an `INSTANCE` in a `LET`, which v0.4.0 refuses too; and the checks that did not run.
 
 **When merging:** this branch touches `crates/sema/src/resolve/let_in.rs`, `crates/interp/src/load/**` and `crates/gen/src/pipeline/{analysis,specialize}*`, as the brief expected. `ExprKind::Temporal` of a `WF` or `SF` may now hold four operands; read it through `Expr::fair`, never by position.
 
@@ -149,39 +149,82 @@ Second session, 15 sets of random models, 1,304 that SANY accepts, on this branc
 
 The first session compared 1,348 other models by exit code and counts alone: 1,348 equal on `auto` and `interp`, 1,136 on forced `jit`, 212 stops.
 
-## Losses against v0.4.0, for the owner to approve by name
+## Left open
 
-The parent `7e32ce3` already has every one of these stops (exit 1, no answer). They are forced `--cpu-backend jit` stops, which `auto` and `interp` answer, except the two marked as stopping on `auto`. Those two have nothing to do with `ENABLED`; the root suites showed them.
+No wrong answer of this branch is known. None of the rows below is accepted: each waits for a fix or for the owner's decision by name. Every row was run on `3bdb875` and on v0.4.0. "Stops" is exit 1 with no answer. Counts are generated/distinct.
 
-- **`PrintT` in an action**, with or without an operator argument: "the compilation is granted no effects". It belongs to the branch that changes the compiler's effects.
-- **An `ENABLED` of a composition `A \cdot B` outside an instance**: "composition outside a successor walk". The compiler does not know how TLC holds the values such a search assigns to the state between the two actions, so compiling it could give a wrong answer. I left the refusal in place.
-- **An `EXCEPT` at a model-value key of a tuple `Init` builds** (`specs/regress/RuntimeTupleModelKey.tla`): `auto` stops too. v0.4.0 gave TLC's exit 75. The parent fails `a_model_value_key_on_an_initial_tuple_is_tlcs_error` in `tests/check.rs` the same way.
-- **Several temporal properties under `--simulate` or `--generate`** (`specs/regress/LiveCounter.tla`): `auto` stops too, where v0.4.0 answered. The parent fails `random_walks_check_several_temporal_properties` the same way.
-- **A non-boolean invariant**, such as `T == []c` with `c` an integer: v0.4.0's JIT gave TLC's error.
-- **`PrintT` in a `LET` definition of an action, or in an `ENABLED` of an action or a constraint**: "the LET definition n has effects", or "unsupported construct in compiled model". The same cause as `PrintT` in an action. These are the last 2 of the 20 random models v0.4.0's JIT answered and this branch's did not.
-- **A set map over a variable that starts empty**, such as `s' = {e + x : e \in s}` with `s = {}` in `Init`: "unsupported construct in compiled model". No instance or `ENABLED` is needed, and the parent does the same. Found today, not fixed here.
+### Lost answers: v0.4.0 answers as TLC does and this branch stops
 
-## Checks on this commit
+The parent `7e32ce3` stops on every one of them too. Rows marked with a path under `/opt/refs` exist only in the VM; the text describes the form.
 
-Passed. They ran on `30d96a2`; the one commit after it changes only a test, which passes:
+| Form | TLC | v0.4.0 | This branch |
+|---|---|---|---|
+| `specs/regress/RuntimeTupleModelKey.tla`: `EXCEPT` at a model-value key of a tuple `Init` builds | 75 | 75 (`auto`, `jit`) | **`auto`**, `interp` and `jit` stop |
+| `specs/regress/LiveCounter.tla`, `SPECIFICATION Fair`, four `PROPERTIES`, `--simulate` and `--generate` | 0, 8001 states | 0 (`auto`, `jit`) | **`auto`** and `jit` stop: "simulation with multiple temporal properties" |
+| The same with `SPECIFICATION Unfair` | 13, 41 states | 13, 41 states (`auto`, `jit`) | **`auto`** and `jit` stop |
+| A counterexample under `VIEW` where an earlier successor fingerprints alike (`y1/0050`) | 12, 86/19, depth 5 | 12, TLC's trace (default engine; counts not compared) | **`auto`**, `interp` and `jit` stop |
+| `PrintT` in an action: `Next == x < 2 /\ PrintT(x) /\ x' = x + 1` | 0, 3/3 | 0, 3/3 (`jit`) | `jit` stops: "the compilation is granted no effects". `auto` answers |
+| `PrintT` in a `LET` action under an `ENABLED` in `Next` (`fz304/0082`) | 11, 3/3 | 11 (`jit`) | `jit` stops: "unsupported construct in compiled model". `auto` answers |
+| `PrintT` in a `LET` definition of an action (`fz305/0027`) | 0, 2/2 | 0, 2/2 (`jit`) | `jit` stops: "the LET definition n has effects". `auto` answers |
+| `ENABLED` of a composition: `ENABLED ((x' = x + 1) \cdot (x' = x + 1))` | 0, 3/3 | 0, 3/3 (`jit`) | `jit` stops: "composition outside a successor walk". `auto` answers |
+| A non-boolean invariant: `T == []c` with `c == 1` | 75, 1/1 | 75 (`jit`) | `jit` stops: "an invariant that evaluates to a non-boolean value". `auto` answers |
+| A set map over a variable that starts empty: `s' = {e + x : e \in s}`, `s = {}` in `Init` | 0, 4/4 | 0, 4/4 (`jit`) | `jit` stops: "unsupported construct in compiled model". `auto` answers |
+| The same form, `g1/0024` | 0, 7/7 | 0, 7/7 (`jit`) | `jit` stops, `auto` answers |
+| The same form, `g1/0112` | 0, 11/6 | 0, 11/6 (`jit`) | `jit` stops, `auto` answers |
+| The same form, `g2/0047` | 0, 13/7 | 0, 13/7 (`jit`) | `jit` stops, `auto` answers |
+| The same form, `g2/0130` | 0, 11/6 | 0, 11/6 (`jit`) | `jit` stops, `auto` answers |
+| A composition whose set size has no known bound, `h1/0003` | 0, 14/7 | 0, 14/7 (`jit`) | `jit` stops: "set size may exceed TLC's -maxSetSize limit". `auto` answers |
+| The same, `h3/0066` | 0, 4/4 | 0, 4/4 (`jit`) | `jit` stops: "no bound proves a set build stays within TLC's limit". `auto` answers |
+| The same, `h3/0089` | 0, 4/4 | 0, 4/4 (`jit`) | `jit` stops, `auto` answers |
+| The same, `h3/0090` | 0, 4/4 | 0, 4/4 (`jit`) | `jit` stops, `auto` answers |
+| The same, `h3/0158` | 11, 4/4 | 11 (`jit`) | `jit` stops, `auto` answers |
 
-- `cargo fmt --all -- --check` in the root and in `xtask`; clippy with `-D warnings` for the workspace and for `xtask`; `cargo xtask check-arch`; `cargo xtask check-internal-ids`.
-- Every `--lib` and integration test of `warpspec-sema`, `warpspec-tableau` and `warpspec-interp`, on `9865108`, whose code in those three crates is the same. `warpspec-gen` is running again on the final code; so far 244 passed and 0 failed.
-- `soundness_audit` with the runner at shipping settings, on `9865108`: `parameterized_enabled` 21 of 21 and `level_bounds` 10 of 10.
-- `soundness_audit`, one module at a time, with the generated rustc runner built unoptimized (`opt-level = 0`, no LTO, 16 units; same generated code and assertions): `parameterized_enabled` 21, `composition` 6.
-- Root suites, the same way: `action_plan_parity` 3, `alias` 15, `applied_actions` 4.
-- `xtask`: the template tests, and `every_template_checks_fixed_inputs_without_sampling_until_agreement` with a UTF-8 locale.
+The effects rows belong to the branch that changes the compiler's effects. For the `ENABLED` of a composition, the compiler does not know how TLC holds the values such a search assigns to the state between the two actions, so compiling it could give a wrong answer.
 
-Failed: `level_bounds` (1 failed, 9 passed). The `level_bounds` failure is `a_let_definition_counts_toward_the_bound_of_a_specification_conjunct`: it still expected forced `jit` to refuse an `ENABLED` in `Init`. `jit` now gives the counts TLC gives, so `3bdb875` removes the refusal and holds `jit` to the same counts as the other engines. The test passes alone on that commit; its module has not been run again as a whole.
+### TLC answers; v0.4.0 and this branch both stop
 
+| Form | TLC | v0.4.0 | This branch |
+|---|---|---|---|
+| `ENABLED`, `WF` or `SF` of an `INSTANCE` written in a `LET`, parameterized: `LET P(k) == INSTANCE D WITH c <- k, d <- k IN P(x)!CanGo` | 0, 3/3 | stops | stops on every engine |
+| The same with a plain instance: `LET I == INSTANCE D WITH c <- x, d <- x IN I!CanGo` | 0, 3/3 | stops | stops on every engine |
+| An `ENABLED` in a composition after the first action assigned the instance's own variable: `ENABLED (Step \cdot (CanGo /\ c' = 2 /\ d' = d))` | 12. I think this is the soundness bug `docs/tlc-compatibility.md` records for `ENABLED (Step \cdot Step)`, since a witness exists; I did not confirm it for this form | stops | stops on every engine |
+| Fairness over an action that prints, `fz204/0096` | 13, 3/3 | stops | `auto` and `interp` stop: the result depends on the order TLC's fingerprints give |
+| The same, `fz205/0073` | 255, 2/2 | stops | the same stop |
+| The same, `fz302/0065` | 255, 2/2 | stops | the same stop |
+| The same, `fz303/0099` | 13, 4/4 | stops | the same stop |
+| 13 models with `VIEW` and `SYMMETRY` together (set `y1`) | answers | stops | `auto` stops: the documented refusal for a `VIEW` that can tell which image TLC picks |
 
-**Not run yet:** audit modules `action_split`, `argument_order`, `assigned`, `bag_dispatch`, `config_props`, `continue_invariants`, `evaluation_order`, `filtered_init`, `fresh_constants`, `gen_error_class`, `hostile_text`, `instance_enabled`, `instance_refs`, `interp_recursion_ops`, `invariant_order`, `isfiniteset_order`, `lasso_recovery`, `lazy_apply`, `lazy_filter_errors`, `lazy_set_ops`, `let_effects`, `let_instance_params`, `liveness_atoms`, `liveness_schedule`, `local_instance`, `membership`, `membership_eval`, `membership_kinds`, `multiplicity`, `operator_scope`, `possible_dump`, `primed_split`, `property_instances`, `property_setup`, `pruned_invariant`, `quantifier_bounds`, `record_order`, `runtime_effects`, `seq_emptiness`, `skipped_liveness`, `sorted_domains`, `startup`, `startup_checks`, `startup_effects`, `startup_errors`, `startup_scope`, `stored_sets`, `successor_order`, `symmetry_storage`, `tableau_constants`, `temporal_shape`, `tier0_values`, `trace_validation`, `unfiltered_guard`, `value_order`, `warm_cache`.
+Forced `jit` also stops on 91 of the 1,304 random models, and on 67 of the later sets, where v0.4.0's `jit` stops too and TLC answers. `auto` answers all of those except the rows above.
 
-Failures shared with the parent `7e32ce3`, from the first session: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` in `tests/check.rs`, `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and `release_without_a_working_binary_is_refused` in `tests/upgrade.rs`.
+### Checks that did not run, or did not finish, on `3bdb875`
 
-`startup_scope::interval_difference_at_endpoints_matches_exact_set` did not finish in 20 minutes in a debug build in the first session, on any commit; the parent takes as long on a smaller version.
+- Audit modules stopped or still running when this was written: `operator_scope` (6 of 9 tests passed, 0 failed).
+- `warpspec-gen` integration tests not run on the final code: `pipeline_e2e (started)`, `pipeline_entries`, `pipeline_init`, `pipeline_layout`, `pipeline_liveness`, `pipeline_maps`, `pipeline_parity`, `pipeline_placement`, `pipeline_sparse_core`, `pipeline_specialize`, `pipeline_values`, `set_builtins`, `set_vectors`, `stack_budget`, `step_parity_planted_faults`, `symmetry`. All of them passed on `9865108`.
+- Audit modules not run on the final code, which passed on `9865108`: `argument_order`, `assigned`, `bag_dispatch`, `config_props`, `continue_invariants`, `evaluation_order`, `filtered_init`, `fresh_constants`, `gen_error_class`, `hostile_text`, `instance_refs`, `interp_recursion_ops`, `invariant_order`, `isfiniteset_order`, `lasso_recovery`, `lazy_apply`, `lazy_filter_errors`, `lazy_set_ops`, `let_effects`, `liveness_schedule`, `primed_split`, `quantifier_bounds`, `seq_emptiness`.
+- Audit modules not run on `9865108` or later: `action_split`, `constraint_errors`, `effect_order`, `emitted_stop`, `enabled_overflow`, `exit_codes`, `first_failure`, `init_check_order`, `init_effects`, `init_order`, `invariant_replay`, `jvm_properties`, `lazy_sets`, `lazy_union`, `let_instance_params`, `liveness_atoms`, `local_instance`, `membership`, `membership_eval`, `membership_kinds`, `multiplicity`, `possible_dump`, `property_setup`, `pruned_encoding`, `pruned_invariant`, `record_order`, `replay_raise`, `runtime_effects`, `shadowing`, `skipped_liveness`, `sorted_domains`, `startup_checks`, `startup_effects`, `startup_errors`, `stop_counts`, `stored_sets`, `successor_order`, `symmetry_liveness`, `symmetry_storage`, `tableau_constants`, `tier0_values`, `trace_validation`, `unfiltered_guard`, `value_order`, `view`, `view_liveness`, `warm_cache`.
+- Root suites not run on `9865108` or later: `bitwise_jit`, `cache_doctor`, `cache_eviction`, `check`, `claim_decode_and_view_replay`, `cli_surface`, `code_cache`, `codegen_budget`, `cold_selection`, `compiled_admission`, `compiled_stop`, `compiler_growth`, `composite_lazy_eq_parity`, `conform`, `corpus_gap`, `cross_product`, `cuda_package`, `device_capabilities`, `device_capacity_mock`, `device_emission`, `device_result`, `device_walks`, `dfid`, `dispatch_faults`, `dispatch_soundness`, `display_matrix`, `duplicate_init`, `effect_grants`, `emission_order`, `eval_errors`, `everystate_cli_parity`, `finalize_fixtures`, `fixture_startup`, `forced_backends`, `fp128`, `function_domain_error_parity`, `fv_parallel_interp_liveness`, `fv_speculation_adoption`, `gen_outputs`, `generate_mode`, `gpu_report`, `handles`, `init_constraint`, `instance`, `integer_policy`, `invariant_startup`, `lazy_product_read_ahead`, `live_spill`, `main`, `metal_package`, `metamorphic`, `native_package`, `nested_temporal`, `parallel_cdot_count_parity`, `parallel_search`, `parity_modes_and_determinism`, `pcal`, `perf_interp_scaling`, `perf_packed_queues_cli`, `perf_temp_set_masks_cli`, `pre_freeze_soundness`, `print_order`, `progress`, `protocol_models`, `pruned_init`, `pruned_sim_and_rep_join`, `rereadable_inputs`, `runner_wire`, `rustc_package`, `sany`, `schema`, `seq_errors`, `shape_union_soundness`, `single_binary`, `sparse_limits`, `symmetry`, `symmetry_generated`, `syntax_pcal_lowering`, `tier0`, `tier0_io`, `tier0_liveness`, `tlc`, `tlc_ints`, `tool_frames`, `trap_reasons`, `upgrade`, `v050_boundary_parity`, `varying_maps`, `view_identity`, `warm_traced_cache`, `widen` (`main` is the unit tests in `src`). The first session ran the root suites on `6b7e5088`, with the failures listed below.
+- `tier0::a_sequence_doubled_past_the_memory_it_may_hold_stops_with_a_report` failed in my opt-level-1 build. It was not run with the default dev profile, which I think it needs.
+- `xtask` suites other than the template tests; `xtask fuzz diff` after the last three commits.
+- The random models under `--compact` and `--spill` after the last three commits, apart from 500 compositions under `--compact 32`.
+- `startup_scope::interval_difference_at_endpoints_matches_exact_set` does not finish in 20 minutes in a debug build, on the parent either.
+- Audit modules `select-audit` does not name, the unfiltered `soundness_audit`, GPU backends, and the checks under "Before a release" in `AGENTS.md`.
+- Root tests that fail on the parent `7e32ce3` too: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` in `tests/check.rs` (the first rows above), `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`, and `release_without_a_working_binary_is_refused` in `tests/upgrade.rs`.
 
-Not run: the unfiltered `soundness_audit`, audit modules `select-audit` does not name, GPU backends, and the checks under "Before a release" in `AGENTS.md`.
+## Checks
+
+On `3bdb875`, or on `30d96a2`, whose product code is the same (the one commit after it changes one test):
+
+- `cargo fmt --all -- --check` in the root and in `xtask`; clippy with `-D warnings` for the workspace and for `xtask`; `cargo xtask check-arch`; `cargo xtask check-internal-ids`: all clean.
+- `warpspec-gen`, unit and integration tests: 326 passed, 0 failed, 4 ignored in 26 test binaries; the suite is not complete, see Left open.
+- `soundness_audit`, one module at a time, with the generated rustc runner built unoptimized (same generated code and assertions): `composition` 6, `instance_enabled` 7, `parameterized_enabled` 21, `property_instances` 4, `startup` 52, `temporal_shape` 22.
+- Root suites, the same way: `action_plan_parity` 3, `alias` 15, `applied_actions` 4, `applied_values` 5, `backend_contract` 19, `bag_bounds_parity` 12, `baseline_wide_quant_lowering` 7.
+- `level_bounds`: 9 of 10 passed on `30d96a2`. The tenth still expected forced `jit` to refuse an `ENABLED` in `Init`; `jit` now gives TLC's counts, and `3bdb875` holds it to them. That test passes alone on `3bdb875`; the module was not run again as a whole.
+
+On `9865108`, before the last three commits, which change only `warpspec-gen`, tests and one document:
+
+- Every `--lib` and integration test of `warpspec-sema`, `warpspec-tableau` and `warpspec-interp`.
+- `soundness_audit` with the runner at shipping settings: `parameterized_enabled` 21 of 21, `level_bounds` 10 of 10.
+- The `xtask` template tests, and `every_template_checks_fixed_inputs_without_sampling_until_agreement` with a UTF-8 locale.
 
 ## What `results/release-inventory.json` needs
 
