@@ -105,13 +105,10 @@ impl<'a> Spec<'a> {
         let CoreVal::Static(set) = set else {
             return false;
         };
-        let (Some(kind), Some(xs)) = (sorts::kind(&sorts::of(x)), members(set)) else {
+        let (Some(kind), Some(xs)) = (sorts::kind_of(x), members(set)) else {
             return false;
         };
-        let mut kinds = xs
-            .iter()
-            .filter_map(|m| sorts::kind(&sorts::of_value(m)))
-            .peekable();
+        let mut kinds = xs.iter().filter_map(|m| sorts::kind_of_value(m)).peekable();
         kinds.peek().is_some() && kinds.all(|k| k != kind)
     }
 
@@ -495,7 +492,8 @@ impl<'a> Spec<'a> {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
                 },
-                Sort::Symbol | Sort::Dynamic => {
+                // a mixed set or function has no sort of its own
+                Sort::Symbol | Sort::Dynamic if sorts::kind_of(&x).is_none() => {
                     unsupported("a STRING membership of a value of varying shape")
                 }
                 Sort::Bottom
@@ -506,7 +504,9 @@ impl<'a> Spec<'a> {
                 | Sort::Tuple(_)
                 | Sort::Variants(_)
                 | Sort::Record(_)
-                | Sort::Function { .. } => self.fail(
+                | Sort::Function { .. }
+                | Sort::Symbol
+                | Sort::Dynamic => self.fail(
                     FaultCause::ModuleError,
                     format!(
                         "Attempted to check if a value of sort {:?} is in STRING",
@@ -1026,7 +1026,8 @@ impl<'a> Spec<'a> {
                 Some(false) => Ok(None),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Symbol | Sort::Dynamic => {
+            // a mixed set or function has no sort of its own
+            Sort::Symbol | Sort::Dynamic if sorts::kind_of(x).is_none() => {
                 unsupported("an integer membership of a value of varying shape")
             }
             Sort::Bottom
@@ -1037,7 +1038,9 @@ impl<'a> Spec<'a> {
             | Sort::Tuple(_)
             | Sort::Variants(_)
             | Sort::Record(_)
-            | Sort::Function { .. } => self.fail(
+            | Sort::Function { .. }
+            | Sort::Symbol
+            | Sort::Dynamic => self.fail(
                 cause,
                 format!(
                     "Attempted to check if a value of sort {:?} is in a set of integers",

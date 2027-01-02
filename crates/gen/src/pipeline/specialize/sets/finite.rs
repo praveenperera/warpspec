@@ -177,7 +177,7 @@ impl<'a> Spec<'a> {
         let set = match &v {
             CoreVal::Static(c) => Some(members(c).is_some()),
             CoreVal::Dynamic(_, Sort::Set(_)) => Some(true),
-            CoreVal::Dynamic(_, sort) => (sorts::kind(sort).is_some()).then_some(false),
+            CoreVal::Dynamic(..) => (sorts::kind_of(&v).is_some()).then_some(false),
         };
         Ok(match set {
             Some(true) if class.reduces() == Some(true) => Finite::Yes,

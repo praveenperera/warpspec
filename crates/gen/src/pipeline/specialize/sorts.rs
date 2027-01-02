@@ -312,6 +312,27 @@ pub enum Kind {
     Function,
 }
 
+/// The kind `v` is of as far as it tells, also where no sort covers the members of a set or
+/// function of values of several kinds
+pub fn kind_of(v: &CoreVal) -> Option<Kind> {
+    match v {
+        CoreVal::Static(v) => kind_of_value(v),
+        CoreVal::Dynamic(_, sort) => kind(sort),
+    }
+}
+
+/// The kind `v` is of, none for a model value
+pub fn kind_of_value(v: &CanonValue) -> Option<Kind> {
+    match v.node() {
+        Node::Bool(_) => Some(Kind::Bool),
+        Node::Int(_) => Some(Kind::Int),
+        Node::Str(_) => Some(Kind::Str),
+        Node::Set(_) => Some(Kind::Set),
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Some(Kind::Function),
+        Node::Model(_) => None,
+    }
+}
+
 /// The kind every value of sort `s` is of, none for a model value, which compares with others,
 /// or where the sort does not tell
 pub fn kind(s: &Sort) -> Option<Kind> {

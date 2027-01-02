@@ -4,6 +4,7 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
 
+use super::super::sorts::Kind;
 use super::super::value::{comparable, mixed};
 use super::super::{
     Halt, MAX_UNROLL, R, Spec, St, model_member, sorts, static_int, too_large, unsupported,
@@ -293,24 +294,21 @@ impl<'a> Spec<'a> {
     /// Whether `x` is a value TLC tests against a set of functions: a function, or a model
     /// value an untyped model compares as no member; TLC's error for any other value
     pub(super) fn function_like(&mut self, x: &CoreVal, id: Option<ExprId>) -> R<bool> {
-        match sorts::of(x) {
-            Sort::Seq(_)
-            | Sort::Tuple(_)
-            | Sort::Variants(_)
-            | Sort::Record(_)
-            | Sort::Function { .. } => Ok(true),
-            Sort::Model => match model_member(x, self.types.typed()) {
+        match (sorts::kind_of(x), sorts::of(x)) {
+            (Some(Kind::Function), _) => Ok(true),
+            (Some(Kind::Bool | Kind::Int | Kind::Str | Kind::Set), _) | (None, Sort::Bottom) => {
+                self.fail(
+                    FaultCause::EvalError,
+                    "Attempted to check if a value that is no function is in a set of functions"
+                        .into(),
+                    id,
+                )
+            }
+            (None, Sort::Model) => match model_member(x, self.types.typed()) {
                 Some(false) => Ok(false),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Symbol | Sort::Dynamic => {
-                unsupported("a set-of-functions membership of a value of varying shape")
-            }
-            Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_) => self.fail(
-                FaultCause::EvalError,
-                "Attempted to check if a value that is no function is in a set of functions".into(),
-                id,
-            ),
+            (None, _) => unsupported("a set-of-functions membership of a value of varying shape"),
         }
     }
 }
