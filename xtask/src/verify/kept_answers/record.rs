@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::answer::{Answer, Aspect, By, Limit, Run, Verdict};
+use super::gpu::{FalseYes, GpuBackend, GpuGave, GpuRecord};
 use super::options::{self, List, Lists};
 use crate::verify::expected::{BugSource, TlcBug, documented_bug};
 use crate::verify::release_record::Sha256Digest;
@@ -309,6 +310,9 @@ pub enum Scope {
     Full,
     /// The same, where only a documented difference from TLC is accepted
     Release,
+    /// No search, only whether the GPU this machine's build is for takes each case, which every
+    /// other scope asks too
+    Gpu,
 }
 
 impl Scope {
@@ -316,6 +320,7 @@ impl Scope {
         match self {
             Self::Engines => &[Mode::Interp, Mode::AutoCold, Mode::AutoUnprobed, Mode::Jit],
             Self::Full | Self::Release => Mode::ALL,
+            Self::Gpu => &[],
         }
     }
 
@@ -548,6 +553,144 @@ pub(super) struct Record {
     pub panel: Panel,
     pub rows: BTreeMap<CaseId, Row>,
     pub options: BTreeMap<CaseId, options::Row>,
+    /// Cases that are only asked whether a GPU takes them
+    pub gpu_only: Vec<GpuOnly>,
+    /// Models no GPU is asked about
+    pub not_asked: Vec<NotAsked>,
+    pub gpu: GpuRecord,
+    pub false_yes: Vec<FalseYes>,
+}
+
+/// What evidence of each case and option list is tied to
+pub(super) type Digests = BTreeMap<CaseId, Sha256Digest>;
+
+/// A case without a row, and the files its model loads now. They have no recorded digest: a
+/// change makes `baseline` ask the release again
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct GpuOnly {
+    pub case: Case,
+    pub baseline: AskBaseline,
+    pub inputs: BTreeMap<String, Sha256Digest>,
+}
+
+/// When the baseline is asked about a case
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AskBaseline {
+    EachTime,
+    /// It needs minutes, so only when its answers are captured
+    Once,
+}
+
+/// `gpu-cases.toml`
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GpuCases {
+    /// The cases with no search to judge
+    #[serde(rename = "case")]
+    cases: Vec<Case>,
+    #[serde(default)]
+    slow: Vec<Slow>,
+    #[serde(default)]
+    pub not_asked: Vec<NotAsked>,
+    #[serde(default)]
+    false_yes: Vec<FalseYes>,
+}
+
+/// A case the baseline needs minutes to answer, and a build does not
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slow {
+    case: Case,
+    reason: String,
+}
+
+/// A model that takes too long to ask about in every check
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NotAsked {
+    pub cfg: PathBuf,
+    /// What the baseline said when it was asked once, so that what may be lost here is known
+    pub baseline: Once,
+    pub reason: String,
+}
+
+/// What the baseline said of a model that was asked about once
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum_macros::Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum Once {
+    Eligible,
+    Stopped,
+    NoAnswer,
+}
+
+impl GpuCases {
+    pub fn cases(&self) -> impl Iterator<Item = &Case> {
+        self.cases
+            .iter()
+            .chain(self.slow.iter().map(|slow| &slow.case))
+    }
+
+    pub fn load(root: &Path, panel: &Panel) -> Result<Self> {
+        let path = root.join(DIR).join("gpu-cases.toml");
+        let text =
+            fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+        Self::parse(&text, panel).wrap_err_with(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn parse(text: &str, panel: &Panel) -> Result<Self> {
+        let listed: Self = toml::from_str(text)?;
+        let mut ids = BTreeSet::new();
+        let mut cfgs = BTreeSet::new();
+        for case in panel.cases().iter().chain(listed.cases()) {
+            ensure!(ids.insert(&case.id), "case {} is listed twice", case.id);
+            cfgs.insert(case.cfg_path());
+        }
+        for Slow { case, reason } in &listed.slow {
+            ensure!(!reason.trim().is_empty(), "{}: no reason", case.id);
+        }
+        for NotAsked { cfg, reason, .. } in &listed.not_asked {
+            let cfg = cfg.clone();
+            ensure!(!reason.trim().is_empty(), "{}: no reason", cfg.display());
+            let name = cfg.display().to_string();
+            ensure!(cfgs.insert(cfg), "{name} is asked about, or listed twice");
+        }
+        Ok(listed)
+    }
+
+    /// Fails on a cfg of `corpus/examples` that is listed nowhere, or listed and gone
+    fn ensure_every_example(&self, root: &Path, panel: &Panel) -> Result<()> {
+        let examples = Path::new("corpus/examples/specifications");
+        let listed: BTreeSet<_> = (panel.cases().iter().chain(self.cases()))
+            .map(Case::cfg_path)
+            .chain(self.not_asked.iter().map(|model| model.cfg.clone()))
+            .filter(|cfg| cfg.starts_with(examples))
+            .collect();
+        let mut found = BTreeSet::new();
+        let mut open = vec![root.join(examples)];
+        while let Some(dir) = open.pop() {
+            let entries =
+                fs::read_dir(&dir).wrap_err_with(|| format!("reading {}", dir.display()))?;
+            for entry in entries {
+                let path = entry?.path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if path.extension().is_some_and(|e| e == "cfg") {
+                    found.insert(path.strip_prefix(root)?.to_path_buf());
+                }
+            }
+        }
+        let apart = found.symmetric_difference(&listed).next();
+        ensure!(
+            apart.is_none(),
+            "{} is in corpus/examples or in the lists, and not in both",
+            apart
+                .map(|cfg| cfg.display().to_string())
+                .unwrap_or_default()
+        );
+        Ok(())
+    }
 }
 
 impl Panel {
@@ -574,6 +717,7 @@ impl Record {
     pub fn only(mut self, wanted: impl Fn(&CaseId) -> bool) -> Self {
         self.rows.retain(|id, _| wanted(id));
         self.options.retain(|id, _| wanted(id));
+        self.gpu_only.retain(|only| wanted(&only.case.id));
         self
     }
 
@@ -592,14 +736,36 @@ impl Record {
     pub fn load(root: &Path) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
+        let gpu = GpuCases::load(root, &panel)?;
+        gpu.ensure_every_example(root, &panel)?;
         let record = Self {
-            panel,
             rows: read_rows(&root.join(DIR).join("cases"), |row: &Row| &row.case.id)?,
             options: read_rows(&root.join(DIR).join("options"), |row: &options::Row| {
                 &row.list.id
             })?,
+            gpu_only: (gpu
+                .cases
+                .into_iter()
+                .map(|case| (case, AskBaseline::EachTime)))
+            .chain((gpu.slow.into_iter()).map(|slow| (slow.case, AskBaseline::Once)))
+            .map(|(case, baseline)| {
+                let inputs = inputs(root, &case)?.digests();
+                Ok(GpuOnly {
+                    case,
+                    baseline,
+                    inputs,
+                })
+            })
+            .collect::<Result<_>>()?,
+            not_asked: gpu.not_asked,
+            false_yes: gpu.false_yes,
+            panel,
+            gpu: GpuRecord::load(root)?,
         };
         record.check(&lists)?;
+        let cases = record.gpu_cases().map(|case| &case.id);
+        record.gpu.check(&record.panel.baseline, cases)?;
+        record.gpu.check_false_yes(&record.false_yes)?;
         for row in record.rows.values() {
             let now = inputs(root, &row.case)?;
             ensure!(
@@ -665,16 +831,39 @@ impl Record {
         Ok(())
     }
 
-    /// The digest of each row, which ties evidence to it
-    pub fn digests(&self) -> Result<BTreeMap<CaseId, Sha256Digest>> {
+    /// Every case that has an answer in `gpu.json`
+    pub fn gpu_cases(&self) -> impl Iterator<Item = &Case> {
+        let gpu_only = self.gpu_only.iter().map(|only| &only.case);
+        self.rows.values().map(|row| &row.case).chain(gpu_only)
+    }
+
+    /// Whether the baseline needs minutes to say what a GPU makes of the case
+    pub fn is_slow(&self, case: &CaseId) -> bool {
+        (self.gpu_only.iter())
+            .any(|only| only.case.id == *case && only.baseline == AskBaseline::Once)
+    }
+
+    /// What the baseline gave on `backend` after it took the case, where that was no right answer
+    pub fn false_yes(&self, case: &CaseId, backend: GpuBackend) -> Option<GpuGave> {
+        (self.false_yes.iter())
+            .find(|entry| entry.case == *case && entry.on.contains(&backend))
+            .map(|entry| entry.gave)
+    }
+
+    /// The digest of each row, and of each case without one, which ties evidence to it
+    pub fn digests(&self) -> Result<Digests> {
         fn of<T: Serialize>(rows: &BTreeMap<CaseId, T>) -> Result<Vec<(CaseId, Sha256Digest)>> {
             let digest =
                 |(id, row): (&CaseId, &T)| Ok((id.clone(), sha256(&serde_json::to_vec(row)?)));
             rows.iter().map(digest).collect()
         }
+        let gpu_only = (self.gpu_only.iter())
+            .map(|only| (only.case.id.clone(), only))
+            .collect();
         Ok(of(&self.rows)?
             .into_iter()
             .chain(of(&self.options)?)
+            .chain(of(&gpu_only)?)
             .collect())
     }
 
@@ -682,7 +871,14 @@ impl Record {
     pub fn digest(&self) -> Result<Sha256Digest> {
         let rows: Vec<_> = self.rows.values().collect();
         let options: Vec<_> = self.options.values().collect();
-        Ok(sha256(&serde_json::to_vec(&(rows, options))?))
+        let gpu = self.gpu.text()?;
+        Ok(sha256(&serde_json::to_vec(&(
+            rows,
+            options,
+            &self.gpu_only,
+            gpu,
+            &self.false_yes,
+        ))?))
     }
 }
 
@@ -829,9 +1025,14 @@ impl Inputs {
 }
 
 impl Case {
+    /// The configuration, relative to the repository
+    pub fn cfg_path(&self) -> PathBuf {
+        self.spec.with_file_name(format!("{}.cfg", self.cfg))
+    }
+
     /// The documented soundness bug that makes TLC's answer to this search wrong
     pub fn tlc_bug(&self, search: Search) -> Option<TlcBug> {
-        let cfg = self.spec.with_file_name(format!("{}.cfg", self.cfg));
+        let cfg = self.cfg_path();
         let bug = documented_bug(BugSource::RegressManifest, cfg.to_str()?)
             .or_else(|| documented_bug(BugSource::IntegrationTest, &self.cfg))?;
         let walks = matches!(search, Search::Simulate | Search::Generate);

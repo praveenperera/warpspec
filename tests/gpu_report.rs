@@ -1,4 +1,4 @@
-//! `warpspec check --gpu-report`: whether this build's GPU backend can check a spec, every
+//! `warpspec check --gpu-report`: whether a GPU backend can check a spec, every
 //! blocker with its place, and this machine's GPU, on a machine with none. The JSON form is
 //! checked against its published contract, docs/schema/gpu-report-v1.json, closed as
 //! tests/schema.rs closes check-v1.json, so a field added without the schema fails here
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use harness::{json, repo, stdout, warpspec};
 
-/// The GPU backend this build reports on, as the text names it
+/// The GPU backend this build reports on unless asked for one, as the text names it
 const BACKEND: &str = if cfg!(all(feature = "metal", target_os = "macos")) {
     "Metal"
 } else {
@@ -127,6 +127,108 @@ fn an_eligible_spec_is_eligible_on_a_machine_without_a_gpu() {
         }]),
         "{v}"
     );
+}
+
+/// Every system gives the same report of a GPU, whichever one it has. The answers below are the
+/// ones a Mac must give for its own GPU too, and a forced check there must stop for the same
+/// reason or only for want of a device, so another system's Metal report stands for a Mac's
+#[test]
+fn every_system_gives_the_report_of_either_gpu() {
+    type Blockers = &'static [(&'static str, Option<&'static str>)];
+    let cases: [(&str, &str, Blockers); 3] = [
+        (
+            "tests/specs/ContinueGrid.tla",
+            "tests/specs/ContinueGrid.cfg",
+            &[],
+        ),
+        (
+            "tests/specs/GpuReportBlocked.tla",
+            "tests/specs/GpuReportBlocked.cfg",
+            &[
+                ("interned_handle", Some("q")),
+                ("cpu_only_builtin", Some("PrintT")),
+            ],
+        ),
+        (
+            "specs/regress/ViewEvalError.tla",
+            "specs/regress/ViewEvalErrorInit.cfg",
+            &[("unsupported_construct", None)],
+        ),
+    ];
+    for (spec, cfg, expected) in cases {
+        for (value, title) in [("cuda", "CUDA"), ("metal", "Metal")] {
+            let ask = format!("--gpu-report={value}");
+            let run = |args: &[&str]| {
+                warpspec(&[&["check", spec, cfg, &ask], args].concat())
+                    .env("WARPSPEC_NO_GPU", "1")
+                    .output()
+                    .expect("run warpspec")
+            };
+            let v = json(&run(&["--json"]));
+            assert_eq!(v["backend"], value, "{spec}: {v}");
+            assert_eq!(v["eligible"], expected.is_empty(), "{spec} {value}: {v}");
+            let found: Vec<(&str, Option<&str>)> = v["blockers"]
+                .as_array()
+                .expect("blockers")
+                .iter()
+                .map(|b| {
+                    (
+                        b["kind"].as_str().expect("kind"),
+                        b["subject"]["name"].as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(found, expected, "{spec} {value}: {v}");
+            let text = stdout(&run(&[]));
+            let first = text.lines().next().expect("a report");
+            let answer = if expected.is_empty() { "yes" } else { "no" };
+            assert!(
+                first.starts_with(&format!("GPU eligible: {answer} ({title})")),
+                "{spec}: {text}"
+            );
+            if title != BACKEND {
+                continue;
+            }
+            assert_eq!(report_json(spec, &[cfg]), v, "{spec}");
+            let check = warpspec(&["check", spec, cfg, "--gpu", "--json"])
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .expect("run warpspec");
+            let check = json(&check);
+            assert_eq!(check["result"], "stopped", "{spec}: {check}");
+            match expected.first() {
+                None => assert_eq!(check["error"]["kind"], "gpu_unavailable", "{spec}: {check}"),
+                Some((kind, _)) => assert_eq!(
+                    check["gpu_ineligible"]["blockers"][0]["kind"], *kind,
+                    "{spec}: {check}"
+                ),
+            }
+        }
+    }
+}
+
+/// The GPU is part of the flag, so a spec after a bare `--gpu-report` stays the spec, and
+/// `WARPSPEC_CUDA_BACKEND` picks among CUDA's compilers without turning a Metal report into one
+#[test]
+fn the_report_takes_its_gpu_after_an_equals_sign() {
+    let run = |args: &[&str]| {
+        warpspec(args)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+            .output()
+            .expect("run warpspec")
+    };
+    let v = json(&run(&["check", "--gpu-report", ELIGIBLE, "--json"]));
+    assert_eq!(v["eligible"], true, "{v}");
+    assert_eq!(v["backend"], "cuda", "{v}");
+    let v = json(&run(&["check", "--gpu-report=metal", ELIGIBLE, "--json"]));
+    assert_eq!(v["eligible"], true, "{v}");
+    assert_eq!(v["backend"], "metal", "{v}");
+
+    let out = run(&["check", ELIGIBLE, "--gpu-report=vulkan"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("[possible values: cuda, metal]"), "{err}");
 }
 
 /// A spec two pre-lowering checks refuse lists both, each with its place, not just the first
@@ -387,7 +489,7 @@ fn flags_for_running_a_check_are_refused_beside_the_report() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains(&format!(
-                "the argument '--gpu-report' cannot be used with '{flag}'"
+                "the argument '--gpu-report[=<GPU>]' cannot be used with '{flag}'"
             )),
             "{flag}: {err}"
         );

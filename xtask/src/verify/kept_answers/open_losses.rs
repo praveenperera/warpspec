@@ -8,9 +8,10 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
+use super::gpu::{GpuBackend, Was};
 use super::judge::{Failure, Loss};
 use super::record::{CaseId, DIR, Mode, Record, Scope, Tlc};
 
@@ -20,12 +21,32 @@ pub(super) enum Cell {
     Case(CaseId, Mode),
     /// A command line, which has one mode of its own
     Options(CaseId),
+    /// Whether a GPU takes a case, which is no answer
+    Gpu(CaseId, GpuBackend),
+}
+
+/// A name in `modes`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Place {
+    Mode(Mode),
+    Gpu(GpuBackend),
 }
 
 impl Cell {
-    pub fn case(&self) -> &CaseId {
+    fn of(case: CaseId, place: Place) -> Self {
+        match place {
+            Place::Mode(mode) => Self::Case(case, mode),
+            Place::Gpu(backend) => Self::Gpu(case, backend),
+        }
+    }
+
+    /// The name of its entry, and its name there. An option list has none
+    pub fn place(&self) -> (&CaseId, Option<Place>) {
         match self {
-            Self::Case(case, _) | Self::Options(case) => case,
+            Self::Case(case, mode) => (case, Some(Place::Mode(*mode))),
+            Self::Options(list) => (list, None),
+            Self::Gpu(case, backend) => (case, Some(Place::Gpu(*backend))),
         }
     }
 }
@@ -35,6 +56,7 @@ impl fmt::Display for Cell {
         match self {
             Self::Case(case, mode) => write!(f, "{case} {mode}"),
             Self::Options(list) => write!(f, "{list}"),
+            Self::Gpu(case, backend) => write!(f, "{case} {backend}"),
         }
     }
 }
@@ -50,6 +72,10 @@ pub(super) enum Gives {
     Interpreter(String),
     /// The right answer without these files
     NoFiles(Vec<String>),
+    /// No GPU takes the model, and the first blocker is of this kind
+    Refused(String),
+    /// Startup answers the check with this result, so no model is compiled for a GPU
+    Settled(String),
 }
 
 impl fmt::Display for Gives {
@@ -58,6 +84,8 @@ impl fmt::Display for Gives {
             Self::Stop(kind) => write!(f, "stop {kind}"),
             Self::Interpreter(kind) => write!(f, "interpreter {kind}"),
             Self::NoFiles(files) => write!(f, "without {}", files.join(", ")),
+            Self::Refused(kind) => write!(f, "refused {kind}"),
+            Self::Settled(result) => write!(f, "settled {result}"),
         }
     }
 }
@@ -73,6 +101,8 @@ impl TryFrom<String> for Gives {
 
     fn try_from(text: String) -> Result<Self, String> {
         match text.split_once(' ') {
+            Some(("settled", result)) => Ok(Self::Settled(result.to_owned())),
+            Some(("refused", kind)) => Ok(Self::Refused(kind.to_owned())),
             Some(("stop", kind)) => Ok(Self::Stop(kind.to_owned())),
             Some(("interpreter", kind)) => Ok(Self::Interpreter(kind.to_owned())),
             Some(("without", files)) => Ok(Self::NoFiles(
@@ -112,52 +142,82 @@ impl Loss {
 }
 
 impl Failure {
-    fn loss(&self) -> Option<(Cell, &Loss)> {
+    /// The cell it is about, and what the list can say of it
+    fn loss(&self) -> Option<(Cell, Option<(Gives, &str)>)> {
         match self {
-            Self::Mode { case, mode, why } => Some((Cell::Case(case.clone(), *mode), why)),
-            Self::Options { list, why } => Some((Cell::Options(list.clone()), why)),
+            Self::Mode { case, mode, why } => Some((Cell::Case(case.clone(), *mode), why.open())),
+            Self::Options { list, why } => Some((Cell::Options(list.clone()), why.open())),
+            Self::Gpu { case, backend, now } => {
+                Some((Cell::Gpu(case.clone(), *backend), now.open()))
+            }
             Self::StaleCommit { .. }
             | Self::OtherRow(_)
             | Self::MissingCase(_)
             | Self::MissingMode { .. }
+            | Self::NotAsked { .. }
             | Self::UnknownCase(_)
+            | Self::FalseYes { .. }
             | Self::StaleDifference { .. }
             | Self::Undocumented { .. }
             | Self::OpenLossGone(_)
             | Self::OpenLossChanged { .. }
-            | Self::OpenLosses(_) => None,
+            | Self::OpenLosses(_)
+            | Self::MetalUnknown(_) => None,
         }
     }
 }
 
-/// The answer that is lost, as the record has it
+/// What is lost, as the record has it
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Kept {
-    tlc: String,
-    tlc_revision: String,
-    /// The release that gave it
-    given_by: String,
+pub(super) enum Kept {
+    Answer {
+        tlc: String,
+        tlc_revision: String,
+        /// The release that gave it
+        given_by: String,
+    },
+    /// This release's GPU search took the case
+    Taken { given_by: String },
 }
 
 impl Kept {
-    fn of(record: &Record, cell: &Cell) -> Option<Self> {
+    pub fn of(record: &Record, cell: &Cell) -> Option<Self> {
         let release = |version: &str| format!("v{version}");
         match cell {
             Cell::Case(case, mode) => {
                 let row = record.rows.get(case)?;
                 let has = row.modes(Scope::Full).any(|has| has == *mode);
-                has.then(|| Self {
+                has.then(|| Self::Answer {
                     tlc: row.tlc.get(mode.search()).to_string(),
                     tlc_revision: row.tlc_revision.clone(),
                     given_by: release(&row.baseline),
                 })
             }
-            Cell::Options(list) => record.options.get(list).map(|row| Self {
+            Cell::Options(list) => record.options.get(list).map(|row| Self::Answer {
                 tlc: (row.tlc.as_ref())
                     .map_or_else(|| "no such options".to_owned(), Tlc::to_string),
                 tlc_revision: row.tlc_revision.clone(),
                 given_by: release(&row.baseline),
             }),
+            Cell::Gpu(case, backend) => match record.gpu.was(case, *backend)? {
+                Was::Eligible => Some(Self::Taken {
+                    given_by: release(&record.gpu.source.version),
+                }),
+                Was::Refused | Was::Stopped => None,
+            },
+        }
+    }
+}
+
+impl fmt::Display for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answer {
+                tlc,
+                tlc_revision,
+                given_by,
+            } => write!(f, "{tlc}, {tlc_revision}, {given_by}"),
+            Self::Taken { given_by } => write!(f, "taken by the GPU search of {given_by}"),
         }
     }
 }
@@ -220,9 +280,12 @@ struct Written {
     case: CaseId,
     /// None for an option list
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    modes: BTreeSet<Mode>,
-    tlc: String,
-    tlc_revision: String,
+    modes: BTreeSet<Place>,
+    /// None where a GPU took the case, as that says nothing of an answer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tlc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tlc_revision: Option<String>,
     given_by: String,
     gives: Gives,
     owner: Owner,
@@ -230,10 +293,11 @@ struct Written {
 }
 
 const HEADER: &str = "\
-# The answers of the previous release that are lost today. `cargo xtask verify kept-answers
-# open-losses` writes this file from the evidence of `check`, and `closes` the owner: the branch whose
-# own build gives the answer back. It may only shrink: a pull request adds no entry, and an entry
-# whose answer is back must go. A release accepts none
+# The answers of the previous release that are lost today, and the cases its GPU search took that
+# no GPU takes now. `cargo xtask verify kept-answers open-losses` writes this file from the evidence
+# of `check`, and `closes` the owner: the branch whose own build gives the answer back. It may only
+# shrink: a pull request adds no entry, and an entry whose answer is back must go. A release accepts
+# none
 ";
 
 fn path(root: &Path) -> PathBuf {
@@ -272,12 +336,19 @@ impl OpenLosses {
                 !reason.trim().is_empty(),
                 "{case}: an open loss without a reason"
             );
-            let lost = Lost {
-                kept: Kept {
+            let kept = match (tlc, tlc_revision) {
+                (Some(tlc), Some(tlc_revision)) => Kept::Answer {
                     tlc,
                     tlc_revision,
                     given_by,
                 },
+                (None, None) => Kept::Taken { given_by },
+                (Some(_), None) | (None, Some(_)) => {
+                    bail!("{case}: TLC's answer and its revision go together")
+                }
+            };
+            let lost = Lost {
+                kept,
                 gives,
                 owner,
                 reason,
@@ -287,7 +358,7 @@ impl OpenLosses {
             } else {
                 modes
                     .into_iter()
-                    .map(|mode| Cell::Case(case.clone(), mode))
+                    .map(|place| Cell::of(case.clone(), place))
                     .collect()
             };
             for cell in named {
@@ -300,28 +371,28 @@ impl OpenLosses {
 
     /// The file, with one entry for the modes that lose an answer in the same way
     pub fn text(&self) -> Result<String> {
-        let mut groups: BTreeMap<(&CaseId, &Lost), BTreeSet<Mode>> = BTreeMap::new();
+        let mut groups: BTreeMap<(&CaseId, &Lost), BTreeSet<Place>> = BTreeMap::new();
         for (cell, lost) in &self.0 {
-            let (case, mode) = match cell {
-                Cell::Case(case, mode) => (case, Some(*mode)),
-                Cell::Options(list) => (list, None),
-            };
-            groups.entry((case, lost)).or_default().extend(mode);
+            let (case, place) = cell.place();
+            groups.entry((case, lost)).or_default().extend(place);
         }
         let entries = groups
             .into_iter()
             .map(|((case, lost), modes)| {
                 let Lost {
-                    kept:
-                        Kept {
-                            tlc,
-                            tlc_revision,
-                            given_by,
-                        },
+                    kept,
                     gives,
                     owner,
                     reason,
                 } = lost.clone();
+                let (tlc, tlc_revision, given_by) = match kept {
+                    Kept::Answer {
+                        tlc,
+                        tlc_revision,
+                        given_by,
+                    } => (Some(tlc), Some(tlc_revision), given_by),
+                    Kept::Taken { given_by } => (None, None, given_by),
+                };
                 Written {
                     case: case.clone(),
                     modes,
@@ -354,10 +425,7 @@ impl OpenLosses {
                 .ok_or_else(|| eyre!("open-losses.toml: the record has no {cell}"))?;
             ensure!(
                 kept == lost.kept,
-                "open-losses.toml: {cell} names another answer than the record's ({}, {}, {})",
-                kept.tlc,
-                kept.tlc_revision,
-                kept.given_by
+                "open-losses.toml: {cell} names another answer than the record's ({kept})"
             );
         }
         Ok(())
@@ -404,7 +472,7 @@ impl OpenLosses {
             let Some(Lost { gives: was, .. }) = left.remove(&cell) else {
                 return true;
             };
-            match loss.open() {
+            match loss {
                 Some((now, _)) if now == *was => {
                     listed += 1;
                     false
@@ -423,17 +491,19 @@ impl OpenLosses {
     }
 
     /// The list for the losses among `failures`, with the owners `before` has, and the failures no
-    /// list may have
+    /// list may have. The entries of `before` stay as they are for the cells not among the `judged`
     pub fn of(
         failures: Vec<Failure>,
         record: &Record,
         before: &Self,
+        judged: impl Fn(&Cell) -> bool,
     ) -> Result<(Self, Vec<Failure>)> {
-        let mut cells = BTreeMap::new();
+        let mut cells = before.0.clone();
+        cells.retain(|cell, _| !judged(cell));
         let mut others = Vec::new();
         for failure in failures {
             let Some((cell, (gives, why))) =
-                (failure.loss()).and_then(|(cell, loss)| Some((cell, loss.open()?)))
+                (failure.loss()).and_then(|(cell, loss)| Some((cell, loss?)))
             else {
                 others.push(failure);
                 continue;

@@ -263,7 +263,7 @@ When a check finds a failure, the dump, the coverage and the totals stop at the 
 
 ### Can it run on the GPU?
 
-`warpspec check Spec.tla --gpu-report` says whether the spec can be checked on this build's GPU backend (Metal on macOS, CUDA elsewhere), without checking it:
+`warpspec check Spec.tla --gpu-report` says whether the GPU compiler accepts the spec, without checking it:
 
 ```text
 $ warpspec check tests/specs/GpuReportBlocked.tla --gpu-report
@@ -276,9 +276,11 @@ device: none usable: no NVIDIA GPU found (the CUDA driver sees none)
   to use a GPU here: check that CUDA_VISIBLE_DEVICES leaves a GPU visible and `nvidia-smi` lists it
 ```
 
-The report separates model eligibility from device availability. For example, a CI runner without a GPU can still check that a model is eligible. The report lists known blockers from settings, the configuration and the spec, with source locations and suggested changes where available.
+The report is for the GPU that a check on this system uses: Metal on macOS, CUDA elsewhere. `--gpu-report=cuda` and `--gpu-report=metal` ask for one of them on any system, and need the `=`. The first line names the GPU the report is for, as does `backend` under `--json`. A Linux machine therefore gives the answer a Mac would.
 
-The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or a `--threads` value that gives more than one thread, is a blocker of its own. `--threads auto` is a blocker too on a machine with more than one core. Leave `--threads` out to allow the GPU. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
+`GPU eligible` says what the compiler accepts, not that a GPU is present or that a check on it gives an answer. The `device` line says whether this machine has such a GPU. A CI runner without a GPU can therefore still check that a model is eligible. The report lists known blockers from settings, the configuration and the spec, with source locations and suggested changes where available.
+
+The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or a `--threads` value that gives more than one thread, is a blocker of its own. `--threads auto` is a blocker too on a machine with more than one core. Leave `--threads` out to allow the GPU. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise. `--gpu-report=metal` ignores that variable.
 
 Some blockers appear only after others are fixed, because the model cannot be prepared for the GPU until then. The report stops where a check would start compiling kernels. A model that the GPU compiler refuses, or a search that outgrows the GPU's memory, is therefore reported as eligible, and a check of it goes to the CPU with that reason.
 
@@ -338,7 +340,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--no-auto-widen` | Limit the compiled layout to the selected capacities. If a proven bound exceeds an explicit `--int-bits`, `--seq-words` or `--set-cap` limit, the check stops with `encoding_overflow`. If it exceeds a default capacity, automatic selection uses the interpreter. A forced compiled run or a run that needs compiled storage such as `--compact` or `--spill` stops with `encoding_overflow`. The layout stays fixed during search. |
 | `--max-code-mb MB`, `--max-temps N` | Stop before search if the generated Rust exceeds MB MiB or the compiler needs more than N temporaries. By default there is no code size limit. Above 4,000,000 temporaries, automatic selection uses the interpreter instead. An explicit limit of 0 removes that limit. The separate compiler expansion limit of 250,000 units always applies. If it is exceeded, automatic selection uses the interpreter. A forced compiled backend stops with exit 1 and no answer. |
 | `--tlc-ints` | Use TLC’s signed 32-bit range for literals, arithmetic and open integer bounds. Cannot be combined with `--int-bits`. `warpspec tlc` always uses this mode. |
-| `--gpu-report` | Report [GPU eligibility and device availability](#can-it-run-on-the-gpu) without searching. A completed report exits 0 even if the model is ineligible. |
+| `--gpu-report[=cuda\|metal]` | Report [GPU eligibility and device availability](#can-it-run-on-the-gpu) without searching. A completed report exits 0 even if the model is ineligible. |
 | `--json` | Print one JSON object on stdout ([schema](schema/check-v1.json)) |
 | `--quiet`, `-q` | Print no notes and no live progress on stderr |
 | `--build-only` | Compile for the CPU without searching. See [building without a search](#building-without-a-search). |
