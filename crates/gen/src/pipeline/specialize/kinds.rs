@@ -159,18 +159,17 @@ impl<'a> Spec<'a> {
     /// Declines a test of `x` against `set`, unless TLC answers it alike from the members of the
     /// set and from the parts it built the set from. Every part of `x` has to be of the kind of
     /// the members' at that place, so no comparison fails in either form, and no function in `x`
-    /// may be an empty one that fails where the equal member does not, as `empties_convert`
-    /// tells
+    /// may be an empty one that fails where the equal member does not, as `empties_alike` tells
     pub(super) fn either_form(
         &mut self,
         x: &CoreVal,
-        empties_convert: bool,
+        empties_alike: bool,
         set: &CoreVal,
         id: Option<ExprId>,
     ) -> R<()> {
         let (xs, member) = (sorts::of(x), sorts::elem(&sorts::of(set)));
         let clash = self.types.clash() && (contains_model(&xs) || contains_model(&member));
-        if clash || !alike(&xs, &member) || !empties_convert {
+        if clash || !alike(&xs, &member) || !empties_alike {
             return mixed(
                 id,
                 "membership in a set whose lazy TLC form the syntax does not tell".into(),

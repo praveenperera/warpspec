@@ -95,6 +95,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
+        let unfiltered = self.asked == Asked::Unfiltered;
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::EvalError(_)
@@ -120,11 +121,16 @@ impl<'a, 'v> Forms<'a, 'v> {
                         | Asked::Listable
                         | Asked::Keyed
                         | Asked::Tuples
+                        | Asked::Unfiltered
                 ),
                 ConstantForm::Unknown => {
                     matches!(
                         self.asked,
-                        Asked::Computed | Asked::Listable | Asked::Keyed | Asked::Tuples
+                        Asked::Computed
+                            | Asked::Listable
+                            | Asked::Keyed
+                            | Asked::Tuples
+                            | Asked::Unfiltered
                     )
                 }
             },
@@ -139,7 +145,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
                 Origin::Constant(props) => match self.asked {
                     Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
-                    Asked::Computed | Asked::Listable | Asked::Keyed => true,
+                    Asked::Computed | Asked::Listable | Asked::Keyed | Asked::Unfiltered => true,
                     // a captured scalar cannot contain a lambda
                     Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
                     Asked::Tuples => false,
@@ -195,19 +201,21 @@ impl<'a, 'v> Forms<'a, 'v> {
                 // each of a part's repeats is walked with every member of the others
                 Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
                 Asked::Unique => all(xs),
-                _ => (built || tuples || non_interval) && all(xs),
+                _ => (built || tuples || non_interval || unfiltered) && all(xs),
             },
             ExprKind::RecordSet(fs) => match self.asked {
                 Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
                 Asked::Unique => fs.iter().all(|(_, x)| of(x)),
-                _ => (built || tuples || non_interval) && fs.iter().all(|(_, x)| of(x)),
+                _ => {
+                    (built || tuples || non_interval || unfiltered) && fs.iter().all(|(_, x)| of(x))
+                }
             },
             ExprKind::FuncSet(d, r) => match self.asked {
                 Asked::Tuples => self.no_sequence(d) && of(r),
                 Asked::NonInterval => {
                     self.class(d, frames, next) == SetClass::Enumerated && of(d) && of(r)
                 }
-                Asked::Built => of(d) && of(r),
+                Asked::Built | Asked::Unfiltered => of(d) && of(r),
                 Asked::Unique
                 | Asked::FewRepeats
                 | Asked::EmptyReduced
@@ -245,7 +253,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 };
                 let keys = match self.asked {
                     // DOMAIN gives an unbuilt function's bound, and a built one's distinct keys
-                    Asked::Unique => binds.iter().all(|b| of(&b.set)),
+                    Asked::Unique | Asked::Unfiltered => binds.iter().all(|b| of(&b.set)),
                     Asked::FewRepeats => match binds.as_slice() {
                         [b] => of(&b.set),
                         _ => (binds.iter())
@@ -323,7 +331,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Union => {
                     if listed || enum_sets {
                         self.class(e, frames, next) == SetClass::Enumerated && all(args)
-                    } else if non_interval {
+                    } else if non_interval || unfiltered {
                         all(args)
                     } else {
                         (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
@@ -334,7 +342,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                         (non_interval || self.class(e, frames, next) == SetClass::Enumerated)
                             && self.settled_parts(e, frames, next)
                     } else {
-                        (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
+                        (built
+                            || tuples
+                            || unfiltered
+                            || self.class_of_operands(args, frames, next))
+                            && all(args)
                     }
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
@@ -345,7 +357,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
                             && of(&args[0])
-                    } else if built || listed || non_interval {
+                    } else if built || listed || non_interval || unfiltered {
                         of(&args[0])
                     } else {
                         !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
@@ -365,12 +377,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                     | Asked::Built
                     | Asked::Listed
                     | Asked::EnumSets
-                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
+                    | Asked::NonInterval
+                    | Asked::Unfiltered => self.settled_parts(&args[0], frames, next),
                 },
                 // the definition's own body gives a bag operation's result
                 B::BagMethod(_) if built => all(&args[..args.len() - 1]),
                 B::BagMethod(_) => args.last().is_some_and(of),
-                B::Nat | B::IntSet | B::Strings | B::Real | B::ToString | B::JavaTime if built => {
+                B::Nat | B::IntSet | B::Strings | B::Real | B::ToString | B::JavaTime
+                    if built || unfiltered =>
+                {
                     true
                 }
                 B::Permutations | B::TlcEval if built => all(args),
@@ -384,6 +399,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     (built
                         || tuples
                         || non_interval
+                        || unfiltered
                         || self.enumerates_sets(&args[0], frames, next))
                         && of(&args[0])
                 }
@@ -393,7 +409,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
                 B::Subset if counted || self.asked == Asked::EmptyReduced => of(&args[0]),
                 B::Subset | B::Seq | B::SelectSeq => {
-                    (built || tuples || non_interval) && of(&args[0])
+                    (built || tuples || non_interval || unfiltered) && of(&args[0])
                 }
                 _ => false,
             },
@@ -471,7 +487,7 @@ impl<'a> Forms<'a, '_> {
                 let keys = match self.asked {
                     Asked::EmptyReduced => false,
                     // each function in it is built on the distinct members of the domain
-                    Asked::Unique | Asked::FewRepeats => of(d),
+                    Asked::Unique | Asked::FewRepeats | Asked::Unfiltered => of(d),
                     Asked::Computed | Asked::Listable | Asked::EnumSets => true,
                     Asked::Keyed | Asked::Built => of(d),
                     Asked::Graph | Asked::WholeKey => return true,

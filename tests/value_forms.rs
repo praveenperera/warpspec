@@ -114,6 +114,7 @@ fn listed_and_built_sets_are_tested_as_tlc_tests_them() {
         ("specs/regress/MapExceptKey", "Holds", (0, (2, 4, 1))),
         ("specs/regress/EmptyExcept", "", (0, (3, 3, 3))),
         ("specs/regress/SubstScope", "", (0, (18, 76, 5))),
+        ("tests/specs/tier0/StandardReplace", "", (0, (13, 22, 3))),
         ("tests/specs/tlc/LazyTupCupFiltMem", "", (11, (2, 2, 2))),
     ] {
         every_engine(&format!("{spec}.tla"), &format!("{spec}{cfg}.cfg"), want);
@@ -649,6 +650,110 @@ R == [p |-> 1]",
             inv: "n > 0",
             cfg: "",
             want: (0, (4, 6, 2)),
+        },
+    ]);
+}
+
+/// TLC keeps a filter over a union of lazy sets unlisted, unless the union has no set at all, and then
+/// no member is in either
+#[test]
+fn a_filter_over_a_union_of_lazy_sets_is_tested_by_parts() {
+    models(&[
+        Model {
+            name: "OverUnion",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"s' \in {t \in Sh(1..3) : Len(t) <= n}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (16, 114, 2)),
+        },
+        Model {
+            name: "OverUnionState",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"s \in {t \in Sh(1..3) : Len(t) < 2}",
+            inv: r"s \in {t \in Sh(1..3) : Len(t) < 3}",
+            cfg: "",
+            want: (0, (28, 198, 3)),
+        },
+        Model {
+            name: "PredicateFails",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"s \in {t \in Sh(1..3) : t[1] = 1}",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "PredicateAfterUnion",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"<<5>> \in {t \in Sh(1..3) : t[2] = 1}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (14, 100, 2)),
+        },
+        Model {
+            name: "InTuple",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"<<s, n>> \in {t \in Sh(1..3) : Len(t) < 2} \X {1}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (21, 149, 3)),
+        },
+        Model {
+            name: "InPower",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"{s} \in SUBSET {t \in Sh(1..3) : Len(t) < 2}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (28, 198, 3)),
+        },
+        Model {
+            name: "OfListed",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"s \in {t \in UNION {{<<k>>, <<>>} : k \in 1..2} : Len(t) < 2}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (28, 198, 3)),
+        },
+        Model {
+            name: "Twice",
+            defs: r"Sh(S) == UNION {[1..k -> S] : k \in 0..2}
+None(S) == UNION {[1..k -> S] : k \in {} \cap S}
+R == [p |-> 1]",
+            init: "s = <<>>",
+            next: r"\E f \in Sh(1..2) : s' = f",
+            test: r"s \in {t \in {x \in Sh(1..3) : Len(x) < 2} : Len(t) > 0}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (28, 198, 3)),
         },
     ]);
 }

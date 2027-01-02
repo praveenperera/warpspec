@@ -178,6 +178,16 @@ impl<'v> FormScope<'v> {
         Forms::new(input, self, None, Asked::NonInterval).settled(e, frames, DEPTH)
     }
 
+    /// Whether TLC tests a member of the value of `e`, in any set of it, by no predicate
+    pub(crate) fn unfiltered<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::Unfiltered).settled(e, frames, DEPTH)
+    }
+
     pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(
         self,
         input: &'a CompilerInput<'a>,

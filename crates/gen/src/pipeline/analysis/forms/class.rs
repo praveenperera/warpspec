@@ -493,6 +493,46 @@ impl<'a, 'v> Forms<'a, 'v> {
         })
     }
 
+    /// Whether TLC keeps the set `e` lazy wherever it has a member. `UNION {S(x) : x \in T}` of
+    /// lazy sets is the empty enumeration where `T` is empty, and no member is in either form
+    pub(super) fn lazy_unless_empty<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        let lazy = |x: &'a Expr, at: &F| self.class(x, at, next).reduces() == Some(false);
+        if lazy(e, frames) {
+            return true;
+        }
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self
+                .through_alias(e, body, frames, |s| s.lazy_unless_empty(body, &inner, next));
+        }
+        let sets = match &e.kind {
+            ExprKind::SetFilter(b, _) => return self.lazy_unless_empty(&b.set, frames, next),
+            ExprKind::Builtin(BuiltinId::BigUnion, args) => match args.as_slice() {
+                [sets] => sets,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let (mut sets, mut at) = (sets, frames.clone());
+        for _ in 0..next {
+            if let ExprKind::SetMap(body, binds) = &sets.kind {
+                return lazy(body, &bound(&at, binds));
+            }
+            let Some((body, inner)) = self.follow(sets, &at) else {
+                return false;
+            };
+            (sets, at) = (body, inner);
+        }
+        false
+    }
+
     /// Whether `arg` is a finite enumeration (`SetMap` or `SetEnum`) whose members are finite
     /// function sets or Cartesian products over reducible operands (no filters, powersets, or
     /// record sets whose empty-function conversion depends on domain form)

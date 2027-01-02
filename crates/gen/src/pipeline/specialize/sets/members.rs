@@ -365,12 +365,9 @@ impl<'a> Spec<'a> {
                 }
                 self.contains(x, set.clone(), id)
             }
-            SetVal::Either {
-                set,
-                empties_convert,
-            } => {
-                let converts = *empties_convert || one_empty(&sorts::of(&x), x_kind);
-                self.either_form(&x, converts, set, id)?;
+            SetVal::Either { set, empties_alike } => {
+                let alike = *empties_alike || one_empty(&sorts::of(&x), x_kind);
+                self.either_form(&x, alike, set, id)?;
                 self.order_free(false, id, |s| s.contains(x, set.clone(), id))
             }
             SetVal::Doubtful(set) => {

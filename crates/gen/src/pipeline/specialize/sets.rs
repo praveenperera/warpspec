@@ -181,8 +181,10 @@ pub(super) enum SetVal<'a> {
     /// tests both answer alike
     Either {
         set: CoreVal,
-        /// Whether TLC converts each empty function in the member tested to the empty record
-        empties_convert: bool,
+        /// Whether an empty function in the member tested meets no error that the equal member
+        /// does not. An equality with a record fails on one over an interval alone, but without
+        /// a predicate no test meets a record
+        empties_alike: bool,
     },
     /// A set TLC may test in another order, or compute where this tests it by its parts
     Doubtful(Box<SetVal<'a>>),
@@ -237,9 +239,9 @@ impl<'a> SetVal<'a> {
                 env,
                 from: tested.from.clone(),
             },
-            Self::Either { set, .. } => Self::Either {
+            Self::Either { set, empties_alike } => Self::Either {
                 set,
-                empties_convert: tested.empties_convert,
+                empties_alike: empties_alike || tested.empties_convert,
             },
             Self::Doubtful(s) => Self::Doubtful(whole(s)),
             Self::Sourced(s) => Self::Sourced(whole(s)),
@@ -732,7 +734,7 @@ impl<'a> Spec<'a> {
                     }
                     return Ok(SetVal::Either {
                         set: val,
-                        empties_convert: false,
+                        empties_alike: self.form_scope(st).unfiltered(self.input, expr, &env),
                     });
                 }
                 let val = self.value(expr, &env, st)?;

@@ -324,6 +324,9 @@ enum Asked {
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
+    /// TLC holds no set in it by a predicate it has yet to test, so a test of a member
+    /// evaluates nothing the spec says of that member
+    Unfiltered,
 }
 
 /// What the assignments of the search say of each variable, or of a single witness value
@@ -343,6 +346,7 @@ pub(crate) struct VarForms<T = Holders> {
     records: T,
     enum_sets: T,
     non_interval: T,
+    unfiltered: T,
 }
 
 impl<T> VarForms<T> {
@@ -362,6 +366,7 @@ impl<T> VarForms<T> {
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
+            unfiltered: f(Asked::Unfiltered),
         }
     }
 
@@ -381,6 +386,7 @@ impl<T> VarForms<T> {
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
+            Asked::Unfiltered => &self.unfiltered,
         }
     }
 }
@@ -926,7 +932,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 .map(sourced)
                 .unwrap_or_else(|| value(e, frames.clone())),
             ExprKind::SetFilter(b, p)
-                if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>
+                if !b.tuple && self.lazy_unless_empty(&b.set, frames, next) =>
             {
                 // TLC copies a filter it keeps lazy without a source, and the set under it holds
                 // its own
