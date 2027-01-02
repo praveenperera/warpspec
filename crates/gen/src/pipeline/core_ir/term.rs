@@ -224,7 +224,11 @@ pub enum CoreExpr {
 /// An operation the run's arena computes as TLC does on whole canonical values of any kinds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArenaOp {
-    Eq,
+    /// Equality. Where an operand is `reflexive`, two equal handles are equal values. Without
+    /// that a value may fail to equal itself, as one holding a set TLC cannot sort does
+    Eq {
+        reflexive: bool,
+    },
     /// Test the graph directly when the receiver or its counts vary in kind
     IsABag,
     /// Membership of a whole history in Seq(Nat)
@@ -275,7 +279,9 @@ impl ArenaOp {
     pub fn sorts(self) -> (&'static [Sort], Sort) {
         const ANY: Sort = Sort::Dynamic;
         match self {
-            Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
+            Self::Eq { .. } | Self::In | Self::SubsetEq | Self::IsEmptySet => {
+                (&[ANY, ANY], Sort::Bool)
+            }
             Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
                 (&[ANY], Sort::Bool)
             }
@@ -301,7 +307,7 @@ impl ArenaOp {
     /// The TLC fault cause owned by this operator when it fails at run time
     pub const fn fault_cause(self) -> FaultCause {
         match self {
-            Self::Eq
+            Self::Eq { .. }
             | Self::IsABag
             | Self::In
             | Self::SubsetEq

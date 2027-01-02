@@ -57,7 +57,7 @@ fn write_node<'s, S: Read + ?Sized>(s: &'s S, v: Node<'s, S>, out: &mut impl Wri
         Node::Int(i) => write!(out, "{i}"),
         Node::Str(x) => write_str_lit(out, s.str_text(x)),
         Node::Model(m) => out.write_str(s.model_name(m)),
-        Node::Set(xs) => {
+        Node::Set(xs) | Node::Unsorted(xs) => {
             out.write_char('{')?;
             write_list(s, xs, out)?;
             out.write_char('}')

@@ -181,6 +181,30 @@ impl FcnKind {
         }
     }
 
+    /// Whether the class holds a domain `1..n` or `a..b` by its bounds, so that comparing it with
+    /// a listed domain of the same size takes only integers
+    #[inline]
+    pub const fn on_interval(self) -> bool {
+        match self {
+            Self::Tuple | Self::IntervalFcn => true,
+            Self::Record | Self::DomainFcn => false,
+        }
+    }
+
+    /// Whether `equals` and `compareTo` of this class fail on a function of class `arg` with
+    /// this domain before they compare sizes. `RecordValue` converts the argument with
+    /// `toRcd()`; the others take any function, by `toTuple()` or `toFcnRcd()`
+    #[inline]
+    pub const fn refuses_function(self, arg: FcnKind, domain: GraphDomain) -> bool {
+        match self {
+            Self::Record => {
+                !arg.converts_to_record()
+                    || !matches!(domain, GraphDomain::Empty | GraphDomain::Fields)
+            }
+            Self::Tuple | Self::IntervalFcn | Self::DomainFcn => false,
+        }
+    }
+
     /// Whether `toRcd()` succeeds on a function of this class whose keys are all strings, which
     /// those of an empty function are
     #[inline]
@@ -262,6 +286,40 @@ impl GraphDomain {
             Self::Fields => Top::Str,
         };
         crate::clash(keys, key) == Some(crate::Clash::Error)
+    }
+}
+
+/// Which classes hold the functions of one model, where a canonical value leaves more than one
+///
+/// Each field starts at whatever TLC allows, and a caller that proves a model never builds a
+/// class takes it away
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Held {
+    /// Whether a function on strings may be a `RecordValue`
+    pub records: bool,
+    /// Whether a function on strings may be an `FcnRcdValue`, as `[x \in S |-> e]` builds
+    pub functions_on_strings: bool,
+    /// Whether a function may be an `FcnRcdValue` on an interval, the empty one included
+    pub functions_on_intervals: bool,
+}
+
+impl Held {
+    /// Every class
+    pub const ANY: Held = Held {
+        records: true,
+        functions_on_strings: true,
+        functions_on_intervals: true,
+    };
+
+    /// Whether a function with this domain may be of class `kind`
+    #[inline]
+    pub const fn admits(self, kind: FcnKind, domain: GraphDomain) -> bool {
+        match (kind, domain) {
+            (FcnKind::Record, _) => self.records || !self.functions_on_strings,
+            (FcnKind::DomainFcn, GraphDomain::Fields) => self.functions_on_strings,
+            (FcnKind::IntervalFcn, _) => self.functions_on_intervals,
+            (FcnKind::Tuple | FcnKind::DomainFcn, _) => true,
+        }
     }
 }
 

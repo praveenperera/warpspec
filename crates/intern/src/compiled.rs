@@ -359,7 +359,7 @@ impl CompiledArena {
             ArenaVal::Int(i) => v.int(i64::from(*i)),
             ArenaVal::Str(s) => v.string(gm::str_of(a, *s)),
             ArenaVal::Model(m) => v.model_value(gm::model_name(a, *m)),
-            ArenaVal::Set(xs) => self.visit_all(Kind::Set, xs, v)?,
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => self.visit_all(Kind::Set, xs, v)?,
             ArenaVal::Seq(xs) => self.visit_all(Kind::Seq, xs, v)?,
             ArenaVal::Record(fs) => {
                 let record = a.prints_as_record(fs);
@@ -487,7 +487,7 @@ macro_rules! arena_reader {
                 ArenaVal::Int(i) => $val::Int(i64::from(*i)),
                 ArenaVal::Str(s) => $val::Str(($text)(gm::str_of(a, *s))),
                 ArenaVal::Model(m) => $val::Model(($text)(gm::model_name(a, *m))),
-                ArenaVal::Set(xs) => $val::Set(each(xs)?),
+                ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => $val::Set(each(xs)?),
                 ArenaVal::Seq(xs) => $val::Seq(each(xs)?),
                 ArenaVal::Record(fs) if !a.prints_as_record(fs) => $val::Fun(
                     fs.iter().map(|(n,x)| Ok(($val::Str(($text)(gm::str_of(a,*n))), $name(a,x.raw())?))).collect::<Rt<_>>()?

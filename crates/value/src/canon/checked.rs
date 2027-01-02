@@ -11,7 +11,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use super::order::cmp_proven;
+use super::order::{Sorting, cmp_proven, every_two, listed, sort};
 use super::{Build, Decline, Node, OpFault, Read, ResourceStop, SortId, Store, to_tlc_string};
 
 /// The token a store's `store_*` constructors take, which only this module makes, so a
@@ -27,27 +27,26 @@ fn owned<'s, S: Store + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Result<(), Decline> 
     }
 }
 
-/// The join of the sorts of `xs`, declining as `what` when two do not join
-fn join_parts<'s, S: Store + ?Sized>(
+/// The one sort the values of `xs` have, or none where they have no such sort and TLC's
+/// comparison of every two of them has to be looked at
+fn one_sort<'s, S: Store + ?Sized>(
     s: &'s S,
-    xs: impl Iterator<Item = S::Ref<'s>> + Clone,
-    what: &'static str,
-) -> Result<SortId, Decline> {
-    let mut acc = SortId::NEVER;
-    for x in xs.clone() {
+    xs: impl Iterator<Item = S::Ref<'s>>,
+) -> Result<Option<SortId>, Decline> {
+    let mut acc = Some(SortId::NEVER);
+    for x in xs {
         owned(s, x)?;
-        acc = match s.sorts().join(acc, s.sort(x)) {
-            Some(j) => j,
-            None => {
-                let parts: Vec<String> = xs.map(|x| to_tlc_string(s, x)).collect();
-                return Err(Decline::Mixed {
-                    what,
-                    value: format!("{{{}}}", parts.join(", ")),
-                });
-            }
-        };
+        acc = acc.and_then(|acc| s.sorts().join(acc, s.sort(x)));
     }
     Ok(acc)
+}
+
+fn mixed<S: Store + ?Sized>(s: &S, xs: &[S::Child], what: &'static str) -> Decline {
+    let parts: Vec<String> = xs.iter().map(|x| to_tlc_string(s, s.child(x))).collect();
+    Decline::Mixed {
+        what,
+        value: format!("{{{}}}", parts.join(", ")),
+    }
 }
 
 /// Declines `xs` unless each is strictly before the next in TLC's order, which, with every
@@ -71,7 +70,8 @@ fn strictly_ordered<'s, S: Store + ?Sized>(
     Ok(())
 }
 
-/// The members of a set: strictly in TLC's order, unique, and of one sort
+/// The members of a set: unique and strictly in TLC's order, or as written where TLC fails to
+/// sort them
 pub struct CheckedSet<'s, S: Store + ?Sized> {
     store: &'s S,
     members: Vec<S::Child>,
@@ -79,47 +79,88 @@ pub struct CheckedSet<'s, S: Store + ?Sized> {
 }
 
 impl<'s, S: Store + ?Sized> CheckedSet<'s, S> {
-    /// The set of `members`, in any order and with any repeats, sorted in TLC's order and
-    /// deduplicated; declined when two members are not comparable
-    pub fn new(store: &'s S, mut members: Vec<S::Child>) -> Result<Self, Decline> {
-        let elem = join_parts(store, members.iter().map(|x| store.child(x)), "the set")?;
-        // every pair is comparable, so the order is total
-        members.sort_by(|a, b| cmp_proven(store, store.child(a), store.child(b)));
-        members.dedup_by(|a, b| store.identical(store.child(a), store.child(b)));
-        Ok(CheckedSet {
-            store,
-            members,
-            sort: store.sorts().set(elem),
-        })
+    /// The set of `members`, in the order TLC lists them and with any repeats. TLC may never
+    /// sort it, so one it fails to sort is a value too ([`Node::Unsorted`])
+    pub fn new(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
+        Self::made(store, members, sort)
+    }
+
+    /// The set of `members` TLC lists in an order that is not known: declined where TLC's sort
+    /// of them depends on it
+    pub(crate) fn in_any_order(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
+        let set = Self::made(store, members, every_two)?;
+        match set.is_sorted() {
+            true => Ok(set),
+            false => Err(mixed(store, &set.members, "the set")),
+        }
+    }
+
+    fn made(
+        store: &'s S,
+        members: Vec<S::Child>,
+        sort: impl FnOnce(&S, &[S::Child]) -> Sorting<S::Child>,
+    ) -> Result<Self, Decline> {
+        if let Some(elem) = one_sort(store, members.iter().map(|x| store.child(x)))? {
+            return Ok(Self::with_elem(store, listed(store, &members), elem));
+        }
+        match sort(store, &members) {
+            Sorting::Sorted(members) => Ok(Self::with_elem(store, members, SortId::MIXED)),
+            Sorting::Fails => Ok(CheckedSet {
+                store,
+                members,
+                sort: SortId::UNSORTED_SET,
+            }),
+            Sorting::Unfixed => Err(mixed(store, &members, "the set")),
+        }
     }
 
     /// The set of `members` as a store lists them, which must be strictly in TLC's order:
     /// declined otherwise, as when a snapshot is restored
     pub fn sorted(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
-        let elem = join_parts(store, members.iter().map(|x| store.child(x)), "the set")?;
+        for x in &members {
+            owned(store, store.child(x))?;
+        }
         strictly_ordered(store, members.iter().map(|x| store.child(x)), "member")?;
-        Ok(CheckedSet {
-            store,
-            members,
-            sort: store.sorts().set(elem),
-        })
+        Self::part(store, members)
     }
 
-    /// A set an operator here made from members of checked collections, kept in their order,
-    /// such as a filter or a merge of two sets: its sort is still computed from its members
-    pub(crate) fn ordered(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
-        let elem = join_parts(store, members.iter().map(|x| store.child(x)), "the set")?;
+    /// The set of `members` as a store holds one TLC fails to sort: declined otherwise, as when
+    /// a snapshot is restored
+    pub fn unsorted(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
+        let set = Self::new(store, members)?;
+        match set.is_sorted() {
+            true => Err(Decline::Layout("a set TLC sorts is held unsorted".into())),
+            false => Ok(set),
+        }
+    }
+
+    /// Members of sets that TLC sorted, distinct and in TLC's order
+    pub(crate) fn part(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
+        let elem = one_sort(store, members.iter().map(|x| store.child(x)))?;
+        Ok(Self::with_elem(
+            store,
+            members,
+            elem.unwrap_or(SortId::MIXED),
+        ))
+    }
+
+    fn with_elem(store: &'s S, members: Vec<S::Child>, elem: SortId) -> Self {
         debug_assert!(
             strictly_ordered(store, members.iter().map(|x| store.child(x)), "member").is_ok()
         );
-        Ok(CheckedSet {
+        CheckedSet {
             store,
             members,
             sort: store.sorts().set(elem),
-        })
+        }
     }
 
-    /// The members, in TLC's order
+    /// Whether TLC sorts the set
+    pub fn is_sorted(&self) -> bool {
+        self.sort != SortId::UNSORTED_SET
+    }
+
+    /// The members, in TLC's order where TLC sorts them
     pub fn members(&self) -> &[S::Child] {
         &self.members
     }
@@ -133,7 +174,10 @@ impl<'s, S: Store + ?Sized> CheckedSet<'s, S> {
 impl<S: Build + ?Sized> CheckedSet<'_, S> {
     /// The set, stored in the store it was checked against
     pub fn build(self) -> Result<S::Child, ResourceStop> {
-        self.store.store_set(&self.members, self.sort, Sealed(()))
+        match self.is_sorted() {
+            true => self.store.store_set(&self.members, self.sort, Sealed(())),
+            false => self.store.store_unsorted(&self.members, Sealed(())),
+        }
     }
 }
 
@@ -192,6 +236,12 @@ pub struct CheckedFields<'s, S: Store + ?Sized> {
 pub enum CheckError {
     Tlc(OpFault),
     Decline(Decline),
+}
+
+impl From<OpFault> for CheckError {
+    fn from(f: OpFault) -> Self {
+        CheckError::Tlc(f)
+    }
 }
 
 impl From<Decline> for CheckError {
@@ -304,12 +354,11 @@ impl<'s, S: Store + ?Sized> CheckedGraph<'s, S> {
     /// The function of `graph` as a store lists it, keys strictly in TLC's order: declined
     /// otherwise, or when it is a sequence or record in the form of a graph
     pub fn sorted(store: &'s S, graph: Vec<(S::Child, S::Child)>) -> Result<Self, Decline> {
-        let key = join_parts(
-            store,
-            graph.iter().map(|(k, _)| store.child(k)),
-            "the domain",
-        )?;
+        for (k, _) in &graph {
+            owned(store, store.child(k))?;
+        }
         strictly_ordered(store, graph.iter().map(|(k, _)| store.child(k)), "key")?;
+        let key = key_sort(store, &graph)?;
         match Shape::of(store, &graph) {
             Shape::Fun => CheckedGraph::with_key(store, graph, key),
             Shape::Seq | Shape::Rec => Err(Decline::Layout(
@@ -381,18 +430,26 @@ impl Shape {
     }
 }
 
-/// Orders payloads by their keys only after proving all keys comparable
-fn sort_keys<S: Store + ?Sized, V>(
-    store: &S,
-    graph: &mut [(S::Child, V)],
-) -> Result<SortId, Decline> {
-    let key = join_parts(
-        store,
-        graph.iter().map(|(k, _)| store.child(k)),
-        "the domain",
-    )?;
+/// Puts payloads in the order of their keys
+fn sort_keys<S: Store + ?Sized, V>(store: &S, graph: &mut [(S::Child, V)]) -> Result<(), Decline> {
+    for (k, _) in graph.iter() {
+        owned(store, store.child(k))?;
+    }
     graph.sort_by(|a, b| cmp_proven(store, store.child(&a.0), store.child(&b.0)));
-    Ok(key)
+    Ok(())
+}
+
+/// The sort the distinct keys of `graph` have together. Declined when TLC may fail to sort
+/// them: it holds such a function as built, and may look a key up in it unsorted
+fn key_sort<S: Store + ?Sized, V>(store: &S, graph: &[(S::Child, V)]) -> Result<SortId, Decline> {
+    if let Some(sort) = one_sort(store, graph.iter().map(|(k, _)| store.child(k)))? {
+        return Ok(sort);
+    }
+    let keys: Vec<_> = graph.iter().map(|(k, _)| k.clone()).collect();
+    match every_two(store, &keys) {
+        Sorting::Sorted(_) => Ok(SortId::MIXED),
+        Sorting::Fails | Sorting::Unfixed => Err(mixed(store, &keys, "the domain")),
+    }
 }
 
 /// A function with known keys whose results need not be canonical values yet
@@ -416,6 +473,7 @@ impl<K, N: Clone, V> FunctionParts<K, N, V> {
     ) -> Result<Self, Decline> {
         sort_keys(store, &mut graph)?;
         strictly_ordered(store, graph.iter().map(|(k, _)| store.child(k)), "key")?;
+        key_sort(store, &graph)?;
         Ok(Self::ordered(store, graph))
     }
 
@@ -449,7 +507,7 @@ impl<'s, S: Store + ?Sized> Function<'s, S> {
     /// given twice with one value counts once; with two it is TLC's error. Declined when two
     /// keys are not comparable
     pub fn new(store: &'s S, mut graph: Vec<(S::Child, S::Child)>) -> Result<Self, CheckError> {
-        let key = sort_keys(store, &mut graph)?;
+        sort_keys(store, &mut graph)?;
         let mut out: Vec<(S::Child, S::Child)> = Vec::with_capacity(graph.len());
         for (k, v) in graph {
             match out.last() {
@@ -463,6 +521,7 @@ impl<'s, S: Store + ?Sized> Function<'s, S> {
                 _ => out.push((k, v)),
             }
         }
+        let key = key_sort(store, &out)?;
         Function::ordered(store, out, key).map_err(CheckError::Decline)
     }
 

@@ -232,7 +232,7 @@ fn constant_u64(v: &CanonValue) -> LR<u64> {
     let finish_u64 = |tag: u64, h: u64| mix_u64(tag ^ if h == 0 { 1 } else { h });
     let pair_u64 = |key: u64, value: u64| mix_u64(key ^ value.rotate_left(32));
     match v.node() {
-        Node::Set(xs) | Node::Seq(xs) => {
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
             let tag = if matches!(v.node(), Node::Set(_)) {
                 SET
             } else {

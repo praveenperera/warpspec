@@ -40,7 +40,7 @@ impl ConstProps {
                 listed: true,
                 non_interval: true,
             },
-            Node::Set(xs) => Self {
+            Node::Set(xs) | Node::Unsorted(xs) => Self {
                 enum_sets: false,
                 listed: false,
                 non_interval: xs.iter().all(|x| Self::of_value(x).non_interval),

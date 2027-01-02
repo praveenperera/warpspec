@@ -169,7 +169,7 @@ impl Payload for Node {
     fn payload_bytes(&self) -> usize {
         match &self.val {
             ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => 0,
-            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => size_of_val(&**xs),
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) | ArenaVal::Seq(xs) => size_of_val(&**xs),
             ArenaVal::Record(fs) => size_of_val(&**fs),
             ArenaVal::Func(kv) => size_of_val(&**kv),
         }
@@ -271,6 +271,7 @@ pub(crate) mod tag {
     pub(crate) const SEQ: u64 = 6;
     pub(crate) const RECORD: u64 = 7;
     pub(crate) const FUNC: u64 = 8;
+    pub(crate) const UNSORTED: u64 = 9;
 }
 
 fn full(table: &'static str) -> impl Fn(Full) -> ResourceStop {
@@ -628,11 +629,11 @@ impl InternArena {
                 h.add(self.models.get(m.0).hash);
                 h.finish()
             }
-            Key::Set(xs) | Key::Seq(xs) => {
-                let mut h = Hasher::new(if matches!(key, Key::Set(_)) {
-                    tag::SET
-                } else {
-                    tag::SEQ
+            Key::Set(xs) | Key::Unsorted(xs) | Key::Seq(xs) => {
+                let mut h = Hasher::new(match key {
+                    Key::Set(_) => tag::SET,
+                    Key::Unsorted(_) => tag::UNSORTED,
+                    _ => tag::SEQ,
                 });
                 h.add(xs.len() as u64);
                 for &x in xs {
@@ -803,7 +804,9 @@ impl InternArena {
             ArenaVal::Int(i) => DynVal::Int(*i),
             ArenaVal::Str(s) => DynVal::Str(self.str(*s).into()),
             ArenaVal::Model(m) => DynVal::Model(self.model_name(*m).into()),
-            ArenaVal::Set(xs) => DynVal::Set(xs.iter().map(|&x| self.decode(x)).collect()),
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => {
+                DynVal::Set(xs.iter().map(|&x| self.decode(x)).collect())
+            }
             ArenaVal::Seq(xs) => DynVal::Seq(xs.iter().map(|&x| self.decode(x)).collect()),
             ArenaVal::Record(fs) => DynVal::Record(
                 fs.iter()

@@ -93,7 +93,7 @@ impl Kind {
             Node::Int(_) => Some(Kind::Int),
             Node::Str(_) => Some(Kind::Str),
             Node::Model(_) => Some(Kind::Model),
-            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
+            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
         }
     }
 }
@@ -335,6 +335,7 @@ fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, Declin
             | Node::Int(_)
             | Node::Str(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -698,7 +699,12 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
                 })
                 .collect()
         }
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Unsorted(_) => None,
     }
 }
 

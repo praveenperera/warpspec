@@ -45,6 +45,7 @@ pub(in crate::pipeline) fn runtime_plan(
         | Node::Str(_)
         | Node::Model(_)
         | Node::Set(_)
+        | Node::Unsorted(_)
         | Node::Seq(_)
         | Node::Rec(_)
         | Node::Fun(_) => None,

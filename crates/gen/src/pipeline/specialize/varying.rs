@@ -41,7 +41,9 @@ pub(super) fn model_values<'t>(
         match v.node() {
             Node::Model(_) => out.push(v.clone()),
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => {}
-            Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| models(x, out)),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+                xs.iter().for_each(|x| models(x, out))
+            }
             Node::Rec(fs) => fs.iter().for_each(|(_, x)| models(x, out)),
             Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
                 models(k, out);

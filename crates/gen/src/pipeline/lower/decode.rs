@@ -108,7 +108,7 @@ fn constant(v: &CanonValue) -> Val {
         Node::Bool(b) => Val::Bool(b),
         Node::Str(_) => Val::Str(atom_text(v)),
         Node::Model(_) => Val::Model(atom_text(v)),
-        Node::Set(xs) => Val::Set(xs.iter().map(constant).collect()),
+        Node::Set(xs) | Node::Unsorted(xs) => Val::Set(xs.iter().map(constant).collect()),
         Node::Seq(xs) => Val::Seq(xs.iter().map(constant).collect()),
         Node::Rec([]) => Val::Seq(Vec::new()),
         Node::Rec(fs) if fs.iter().all(|(n, _)| is_name(n.as_str())) => Val::Rec(
@@ -462,7 +462,9 @@ fn constant_names(v: &CanonValue, out: &mut Strings) -> LR<()> {
     match v.node() {
         Node::Bool(_) | Node::Int(_) => Ok(()),
         Node::Str(_) | Node::Model(_) => out.add(atom_text(v)),
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().try_for_each(|x| constant_names(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().try_for_each(|x| constant_names(x, out))
+        }
         Node::Rec(fs) => fs.iter().try_for_each(|(n, x)| {
             out.add(n.as_str().to_owned())?;
             constant_names(x, out)

@@ -38,7 +38,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
         let shape = match v.node() {
             Node::Bool(_) | Node::Str(_) | Node::Model(_) => Shape::Atoms([v.clone()].into()),
             Node::Int(i) => Shape::Int(Span::new(i.into(), i.into())),
-            Node::Set(xs) => {
+            Node::Set(xs) | Node::Unsorted(xs) => {
                 let elem = self.join_values(xs);
                 Shape::Set {
                     elem,

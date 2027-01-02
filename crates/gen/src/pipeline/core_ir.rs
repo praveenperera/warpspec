@@ -564,6 +564,7 @@ fn walk_init(
                     | Node::Int(_)
                     | Node::Str(_)
                     | Node::Model(_)
+                    | Node::Unsorted(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
                     | Node::Fun(_) => return Err(dynamic_init().into()),

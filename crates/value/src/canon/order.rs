@@ -12,8 +12,10 @@
 
 use std::cmp::Ordering;
 
-use super::fmt::node_string;
-use super::{CheckError, Decline, Node, OpFault, Read, SortId, Store};
+use super::ops::held_members;
+use super::{CheckError, Decline, Node, OpFault, Read, Store, to_tlc_string};
+use crate::kind::{Clash, Top, clash};
+use crate::operation::{DomainOrder, FcnKind, GraphDomain, Keys, LookupStrategy};
 
 /// A function's graph viewed without building it: a sequence keys `1..n`, a record its field
 /// names
@@ -74,6 +76,24 @@ impl<'s, S: Read + ?Sized> Fcn<'s, S> {
         self.len() == 0
     }
 
+    /// The domain, as far as it tells which of TLC's classes may hold the function
+    pub fn domain(self, s: &'s S) -> GraphDomain {
+        let int = |i: usize| match self.key(s, i).node(s) {
+            Node::Int(k) => Some(i64::from(k)),
+            _ => None,
+        };
+        match self {
+            _ if self.is_empty() => GraphDomain::Empty,
+            Fcn::Seq(_) => GraphDomain::Sequence,
+            Fcn::Rec(_) => GraphDomain::Fields,
+            // the keys are in order, so integers fill the domain when both ends are ones
+            Fcn::Fun(kv) => match (int(0), int(kv.len() - 1)) {
+                (Some(lo), Some(hi)) if hi - lo == kv.len() as i64 - 1 => GraphDomain::Integers,
+                _ => GraphDomain::Listed,
+            },
+        }
+    }
+
     /// The `i`th key in TLC's order
     pub fn key(self, s: &'s S, i: usize) -> Key<'s, S> {
         match self {
@@ -109,157 +129,497 @@ impl<'s, S: Read + ?Sized> Key<'s, S> {
     }
 }
 
-/// Two values of one store whose sorts join: TLC compares them without error, and with one
-/// answer whichever is the receiver. The proof is the joined sort, which only [`Self::new`]
-/// computes
-pub struct ComparablePair<'s, S: Store + ?Sized> {
-    store: &'s S,
-    a: S::Ref<'s>,
-    b: S::Ref<'s>,
-    joined: SortId,
+/// What TLC makes of comparing two values, the first the receiver
+///
+/// Only [`Compared::Unfixed`] gives a caller leave to refuse. The others are TLC's answer
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[must_use]
+pub enum Compared {
+    /// The values differ, and the first is before the second
+    Less,
+    /// The values are equal
+    Equal,
+    /// The values differ, and the first is after the second
+    Greater,
+    /// TLC raises an error
+    Fails,
+    /// TLC's answer depends on which of its classes holds a value, which a canonical value
+    /// does not tell
+    Unfixed,
 }
 
-impl<'s, S: Store + ?Sized> ComparablePair<'s, S> {
-    /// The pair `a`, `b`; when their sorts do not join, TLC's error naming `op` if their
-    /// kinds clash, and a decline otherwise
-    pub fn new(
-        store: &'s S,
+impl From<Ordering> for Compared {
+    fn from(o: Ordering) -> Self {
+        match o {
+            Ordering::Less => Compared::Less,
+            Ordering::Equal => Compared::Equal,
+            Ordering::Greater => Compared::Greater,
+        }
+    }
+}
+
+impl Compared {
+    /// TLC's answer, or the error or refusal of `op` on the values the closures name
+    fn answer<'s, S: Store + ?Sized>(
+        self,
+        s: &'s S,
         op: &'static str,
         a: S::Ref<'s>,
         b: S::Ref<'s>,
-    ) -> Result<Self, CheckError> {
-        if !store.owns(a) || !store.owns(b) {
-            return Err(Decline::Layout("a part of another store".into()).into());
+    ) -> Result<Ordering, CheckError> {
+        let named = || (to_tlc_string(s, a), to_tlc_string(s, b));
+        match self {
+            Compared::Less => Ok(Ordering::Less),
+            Compared::Equal => Ok(Ordering::Equal),
+            Compared::Greater => Ok(Ordering::Greater),
+            Compared::Fails => {
+                let (a, b) = named();
+                Err(CheckError::Tlc(OpFault::KindClash { op, a, b }))
+            }
+            Compared::Unfixed => {
+                let (a, b) = named();
+                Err(CheckError::Decline(Decline::Incomparable { op, a, b }))
+            }
         }
-        let (sa, sb) = (store.sort(a), store.sort(b));
-        match store.sorts().join(sa, sb) {
-            Some(joined) => Ok(ComparablePair {
-                store,
-                a,
-                b,
-                joined,
-            }),
-            None => Err(unjoined(store, op, a, b)),
-        }
-    }
-
-    /// TLC's order on the pair (`compareTo`)
-    pub fn cmp(&self) -> Ordering {
-        cmp_proven(self.store, self.a, self.b)
-    }
-
-    /// TLC's equality on the pair (`equals`): canonical forms are unique, so equal values are
-    /// one value
-    pub fn eq(&self) -> bool {
-        self.store.identical(self.a, self.b)
-    }
-
-    /// The sort both operands have
-    pub fn sort(&self) -> SortId {
-        self.joined
     }
 }
 
-/// Why two values whose sorts do not join have no comparison: TLC's error when their kinds
-/// clash (at top level or at the first differing position of two same-class collections of
-/// equal size), so TLC fails whichever is the receiver, and a decline otherwise
-fn unjoined<'s, S: Store + ?Sized>(
-    store: &'s S,
-    op: &'static str,
-    a: S::Ref<'s>,
-    b: S::Ref<'s>,
-) -> CheckError {
-    let clashes = structural_clash(store, a, b);
-    let (a, b) = (
-        node_string(store, store.node(a)),
-        node_string(store, store.node(b)),
-    );
-    if clashes {
-        CheckError::Tlc(OpFault::KindClash { op, a, b })
-    } else {
-        CheckError::Decline(Decline::Incomparable { op, a, b })
+/// TLC's comparison of `a`, the receiver, with `b`: its `compareTo` and its `equals`, which
+/// visit the same parts in the same order and fail on the same pairs. Both sort the two sets
+/// they compare before anything else, so a set that has no order fails
+///
+/// The one owner of the rule. Values whose sorts join ([`super::sort`]) compare without an
+/// error, and equality is identity of their canonical forms. Any other pair is walked as TLC
+/// walks it: kinds first, then sizes, then part by part to the first that differs
+pub fn compare<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> Compared {
+    if s.same(a, b) && !s.sort(a).holds_unsorted() {
+        return Compared::Equal;
+    }
+    if s.sorts().compatible(s.sort(a), s.sort(b)) {
+        return cmp_proven(s, a, b).into();
+    }
+    compare_nodes(s, s.node(a), s.node(b))
+}
+
+/// The kind of a value, as TLC tells kinds apart
+pub(crate) fn top<'s, S: Read + ?Sized>(s: &'s S, v: Node<'s, S>) -> Top {
+    match v {
+        Node::Bool(_) => Top::Bool,
+        Node::Int(_) => Top::Int,
+        Node::Str(_) => Top::Str,
+        Node::Model(m) => Top::Model(s.model_type(m)),
+        Node::Set(_) | Node::Unsorted(_) => Top::Set,
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Top::Fcn,
     }
 }
 
-/// Whether both TLC's `compareTo` and `equals` fail on `(a, b)` in either receiver order:
-/// at top level via [`super::Sorts::clash`], or at the first non-identical element, key, or
-/// value of two same-class collections of equal length (matching `SetEnumValue`, `TupleValue`,
-/// `RecordValue`, and listed `FcnRcdValue` walk order)
-fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> bool {
-    if store.sorts().clash(store.sort(a), store.sort(b)) {
-        return true;
+fn compare_nodes<'s, S: Store + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>) -> Compared {
+    match clash(top(s, a), top(s, b)) {
+        Some(Clash::Error) => return Compared::Fails,
+        // an untyped model value is before every value of another kind
+        Some(Clash::Unequal) => return cmp_nodes(s, a, b).into(),
+        None => {}
     }
-    let child_clash = |x: &S::Child, y: &S::Child| -> Option<bool> {
-        let (rx, ry) = (store.child(x), store.child(y));
-        if store.identical(rx, ry) {
-            None
-        } else {
-            Some(structural_clash(store, rx, ry))
-        }
-    };
-    match (store.node(a), store.node(b)) {
-        (Node::Set(xs), Node::Set(ys)) | (Node::Seq(xs), Node::Seq(ys)) if xs.len() == ys.len() => {
-            for (x, y) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(x, y) {
-                    return hit;
-                }
-            }
-            false
-        }
-        (Node::Rec(xs), Node::Rec(ys))
-            if xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((kx, _), (ky, _))| store.str_cmp(kx, ky).is_eq()) =>
-        {
-            for ((_, vx), (_, vy)) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(vx, vy) {
-                    return hit;
-                }
-            }
-            false
-        }
-        (Node::Fun(xs), Node::Fun(ys)) if xs.len() == ys.len() => {
-            for ((kx, _), (ky, _)) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(kx, ky) {
-                    return hit;
-                }
-            }
-            for ((_, vx), (_, vy)) in xs.iter().zip(ys) {
-                if let Some(hit) = child_clash(vx, vy) {
-                    return hit;
-                }
-            }
-            false
-        }
-        _ => false,
+    if matches!(a, Node::Unsorted(_)) || matches!(b, Node::Unsorted(_)) {
+        return Compared::Fails;
+    }
+    if let (Node::Set(xs), Node::Set(ys)) = (a, b) {
+        return parts(xs.len(), ys.len(), |i| {
+            compare(s, s.child(&xs[i]), s.child(&ys[i]))
+        });
+    }
+    match (Fcn::of(a), Fcn::of(b)) {
+        (Some(f), Some(g)) => compare_fcns(s, f, g),
+        _ => cmp_nodes(s, a, b).into(),
     }
 }
 
-/// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`; TLC's
-/// error where their kinds clash and declined where the pair is otherwise not proven
-/// comparable
+/// Two collections by size, then part by part to the first two that are not equal
+fn parts(n: usize, m: usize, part: impl Fn(usize) -> Compared) -> Compared {
+    match n.cmp(&m) {
+        Ordering::Equal => (0..n)
+            .map(part)
+            .find(|c| *c != Compared::Equal)
+            .unwrap_or(Compared::Equal),
+        other => other.into(),
+    }
+}
+
+/// Two functions, over every pair of classes TLC may hold them in
+fn compare_fcns<'s, S: Store + ?Sized>(s: &'s S, f: Fcn<'s, S>, g: Fcn<'s, S>) -> Compared {
+    let (fd, gd) = (f.domain(s), g.domain(s));
+    let graphs = compare_graphs(s, (f, fd), (g, gd));
+    let mut refused = kinds(s, fd)
+        .flat_map(|receiver| kinds(s, gd).map(move |arg| receiver.refuses_function(arg, gd)));
+    let any = refused.clone().any(|r| r);
+    match () {
+        _ if refused.all(|r| r) => Compared::Fails,
+        // one class of the receiver fails, which is TLC's answer only where the others do too
+        _ if any && graphs != Compared::Fails => Compared::Unfixed,
+        _ => graphs,
+    }
+}
+
+/// The classes TLC may hold a function with this domain in, by what the store knows
+fn kinds<S: Store + ?Sized>(s: &S, domain: GraphDomain) -> impl Iterator<Item = FcnKind> + Clone {
+    let held = s.held();
+    domain
+        .kinds()
+        .iter()
+        .copied()
+        .filter(move |kind| held.admits(*kind, domain))
+}
+
+/// Two functions by size, then key by key, then value by value
+fn compare_graphs<'s, S: Store + ?Sized>(
+    s: &'s S,
+    (f, fd): (Fcn<'s, S>, GraphDomain),
+    (g, gd): (Fcn<'s, S>, GraphDomain),
+) -> Compared {
+    let keys = parts(f.len(), g.len(), |i| {
+        match (f.key(s, i), g.key(s, i)) {
+            (Key::Val(x), Key::Val(y)) if s.same(x, y) => Compared::Equal,
+            (x, y) => {
+                let (x, y) = (x.node(s), y.node(s));
+                match compare_nodes(s, x, y) {
+                    // TLC takes only an integer against a function on an interval, so even an
+                    // untyped model value fails there
+                    differs @ (Compared::Less | Compared::Greater) => {
+                        let on = match (top(s, x), top(s, y)) {
+                            (Top::Int, Top::Int) => return differs,
+                            (Top::Int, _) => fd,
+                            (_, Top::Int) => gd,
+                            _ => return differs,
+                        };
+                        let (mut interval, mut listed) = (false, false);
+                        for kind in kinds(s, on) {
+                            match kind.on_interval() {
+                                true => interval = true,
+                                false => listed = true,
+                            }
+                        }
+                        match (interval, listed) {
+                            (false, _) => differs,
+                            (true, false) => Compared::Fails,
+                            (true, true) => Compared::Unfixed,
+                        }
+                    }
+                    other => other,
+                }
+            }
+        }
+    });
+    match keys {
+        Compared::Equal => parts(f.len(), g.len(), |i| compare(s, f.val(s, i), g.val(s, i))),
+        other => other,
+    }
+}
+
+fn owned<'s, S: Store + ?Sized>(s: &'s S, xs: &[S::Ref<'s>]) -> Result<(), Decline> {
+    match xs.iter().all(|x| s.owns(*x)) {
+        true => Ok(()),
+        false => Err(Decline::Layout("a part of another store".into())),
+    }
+}
+
+/// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`, or the
+/// error TLC raises. Declined only where the answer depends on how TLC holds a value
 pub fn cmp<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<Ordering, CheckError> {
-    Ok(ComparablePair::new(s, "compare", a, b)?.cmp())
+    owned(s, &[a, b])?;
+    compare(s, a, b).answer(s, "compare", a, b)
 }
 
-/// TLC's equality (`=`) on `a` and `b`: TLC's error where their kinds clash, such as
-/// `1 = "a"`, and declined where the pair is otherwise not proven comparable, such as a record
-/// and a tuple, which TLC fails on only as the record's comparison
+/// TLC's equality (`=`) on `a` and `b`, or the error TLC raises, such as for `1 = "a"`.
+/// Declined only where the answer depends on how TLC holds a value
 pub fn eq<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<bool, CheckError> {
-    if s.same(a, b) && s.owns(a) {
-        return Ok(true);
+    owned(s, &[a, b])?;
+    Ok(compare(s, a, b)
+        .answer(s, "check equality of", a, b)?
+        .is_eq())
+}
+
+/// What TLC makes of putting values into a set
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Sorting<T> {
+    /// The values once each, in TLC's order
+    Sorted(Vec<T>),
+    /// TLC raises an error
+    Fails,
+    /// The values do not tell
+    Unfixed,
+}
+
+/// `ValueVec.sort` on values in the order TLC holds them: a binary insertion sort in which
+/// the value inserted is the receiver, and one equal to a value already there is dropped
+pub(crate) fn sort<S: Store + ?Sized>(s: &S, held: &[S::Child]) -> Sorting<S::Child> {
+    let mut out: Vec<S::Child> = Vec::with_capacity(held.len());
+    for x in held {
+        let place = in_halves(out.len(), |i| compare(s, s.child(x), s.child(&out[i])));
+        match place {
+            Ok(Place::Equal(_)) => {}
+            Ok(Place::Before(i)) => out.insert(i, x.clone()),
+            Err(Stuck::Fails) => return Sorting::Fails,
+            Err(Stuck::Unfixed) if never_sorts(s, held) => return Sorting::Fails,
+            Err(Stuck::Unfixed) => return Sorting::Unfixed,
+        }
     }
-    Ok(ComparablePair::new(s, "check equality of", a, b)?.eq())
+    Sorting::Sorted(out)
+}
+
+/// Whether TLC fails to sort `xs` whatever order it holds them in
+///
+/// The order here agrees with every comparison TLC answers, so a sort that finishes leaves the
+/// values in it. `ValueVec.sort` inserts each value between two it compared it with, so every
+/// two neighbours of a finished sort were compared with each other. A pair of neighbours that
+/// fails whichever is the receiver therefore fails every sort
+fn never_sorts<S: Store + ?Sized>(s: &S, xs: &[S::Child]) -> bool {
+    let xs = listed(s, xs);
+    xs.iter().zip(xs.iter().skip(1)).any(|(x, y)| {
+        let (x, y) = (s.child(x), s.child(y));
+        compare(s, x, y) == Compared::Fails && compare(s, y, x) == Compared::Fails
+    })
+}
+
+/// The values of `xs` once each, in this module's order
+pub(crate) fn listed<S: Store + ?Sized>(s: &S, xs: &[S::Child]) -> Vec<S::Child> {
+    let mut xs = xs.to_vec();
+    xs.sort_by(|a, b| cmp_proven(s, s.child(a), s.child(b)));
+    xs.dedup_by(|a, b| s.identical(s.child(a), s.child(b)));
+    xs
+}
+
+/// What TLC makes of comparing each of `xs` with every one before it, in an order that is not
+/// known. An error that either receiver of a pair meets is met in every order
+pub(crate) fn every_two<S: Store + ?Sized>(s: &S, xs: &[S::Child]) -> Sorting<S::Child> {
+    let xs = listed(s, xs);
+    let mut unfixed = false;
+    for (i, x) in xs.iter().enumerate() {
+        for y in &xs[..i] {
+            let (x, y) = (s.child(x), s.child(y));
+            if s.sorts().compatible(s.sort(x), s.sort(y)) {
+                continue;
+            }
+            match (compare(s, x, y), compare(s, y, x)) {
+                (Compared::Fails, Compared::Fails) => return Sorting::Fails,
+                (Compared::Fails | Compared::Unfixed, _)
+                | (_, Compared::Fails | Compared::Unfixed) => unfixed = true,
+                _ => {}
+            }
+        }
+    }
+    match unfixed {
+        true => Sorting::Unfixed,
+        false => Sorting::Sorted(xs),
+    }
+}
+
+/// Why a search ends without an answer
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// TLC raises an error
+    Fails,
+    /// The values do not tell
+    Unfixed,
+}
+
+/// Where a value is among sorted ones, or would be
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Equal(usize),
+    Before(usize),
+}
+
+/// A search in halves, `low` and `high` as `ValueVec` keeps them
+fn in_halves(n: usize, part: impl Fn(usize) -> Compared) -> Result<Place, Stuck> {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match part(mid) {
+            Compared::Less => hi = mid,
+            Compared::Greater => lo = mid + 1,
+            Compared::Equal => return Ok(Place::Equal(mid)),
+            Compared::Fails => return Err(Stuck::Fails),
+            Compared::Unfixed => return Err(Stuck::Unfixed),
+        }
+    }
+    Ok(Place::Before(lo))
+}
+
+/// What TLC's search for a value finds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Found {
+    At(usize),
+    Absent,
+    Fails,
+    Unfixed,
+}
+
+impl Found {
+    /// The answer of two searches of which TLC makes one
+    fn either(self, other: Found) -> Found {
+        if self == other { self } else { Found::Unfixed }
+    }
+
+    /// The position found, or the error or refusal of `op` on the probe and its collection
+    fn answer<'s, S: Store + ?Sized>(
+        self,
+        s: &'s S,
+        op: &'static str,
+        x: S::Ref<'s>,
+        of: S::Ref<'s>,
+    ) -> Result<Option<usize>, CheckError> {
+        let compared = match self {
+            Found::At(i) => return Ok(Some(i)),
+            Found::Absent => return Ok(None),
+            Found::Fails => Compared::Fails,
+            Found::Unfixed => Compared::Unfixed,
+        };
+        compared.answer(s, op, x, of).map(|_| None)
+    }
+}
+
+/// A search from the first of `n` values, in an order that is not known
+fn in_some_order(n: usize, part: impl Fn(usize) -> Compared) -> Found {
+    let (mut at, mut failed, mut unfixed) = (None, false, false);
+    for i in 0..n {
+        match part(i) {
+            Compared::Equal => at = Some(i),
+            Compared::Less | Compared::Greater => {}
+            Compared::Fails => failed = true,
+            Compared::Unfixed => unfixed = true,
+        }
+    }
+    match at {
+        // the search ends at the value it finds, which a failing one may come before
+        Some(i) if !failed && !unfixed => Found::At(i),
+        None if failed => Found::Fails,
+        None if !unfixed => Found::Absent,
+        Some(_) | None => Found::Unfixed,
+    }
+}
+
+impl From<Result<Place, Stuck>> for Found {
+    fn from(place: Result<Place, Stuck>) -> Self {
+        match place {
+            Ok(Place::Equal(i)) => Found::At(i),
+            Ok(Place::Before(_)) => Found::Absent,
+            Err(Stuck::Fails) => Found::Fails,
+            Err(Stuck::Unfixed) => Found::Unfixed,
+        }
+    }
+}
+
+/// A search from the first of `n` values to the one found
+fn from_the_start(n: usize, part: impl Fn(usize) -> Compared) -> Found {
+    for i in 0..n {
+        match part(i) {
+            Compared::Equal => return Found::At(i),
+            Compared::Less | Compared::Greater => {}
+            Compared::Fails => return Found::Fails,
+            Compared::Unfixed => return Found::Unfixed,
+        }
+    }
+    Found::Absent
+}
+
+/// Whether `x` is a member of the set enumeration `set`
+///
+/// TLC searches a sorted one in halves with `x` as the receiver, and one still as written from
+/// its start with each member as the receiver. Which of the two it holds for a set it can sort
+/// is the set's history, so they have to agree
+pub(crate) fn member<'s, S: Store + ?Sized>(
+    s: &'s S,
+    x: S::Ref<'s>,
+    set: S::Ref<'s>,
+) -> Result<bool, CheckError> {
+    owned(s, &[x, set])?;
+    let xs = held_members(s, set, "\\in")?;
+    let at = |i: usize| s.child(&xs[i]);
+    let elem = s
+        .sorts()
+        .elem(s.sort(set))
+        .expect("a set's sort is a set sort");
+    let found = if s.sorts().compatible(s.sort(x), elem) {
+        in_halves(xs.len(), |i| cmp_proven(s, x, at(i)).into()).into()
+    } else if let Node::Unsorted(_) = s.node(set) {
+        from_the_start(xs.len(), |i| compare(s, at(i), x))
+    } else {
+        Found::from(in_halves(xs.len(), |i| compare(s, x, at(i))))
+            .either(in_some_order(xs.len(), |i| compare(s, at(i), x)))
+    };
+    let found = found.answer(s, "test membership of", x, set)?;
+    Ok(found.is_some())
+}
+
+/// The position of `x` among the keys of `f`, a function that is neither a sequence nor a
+/// record and has the graph `kv`. TLC makes each key the receiver, and searches a long sorted
+/// domain in halves
+pub(crate) fn key_of<'s, S: Store + ?Sized>(
+    s: &'s S,
+    op: &'static str,
+    x: S::Ref<'s>,
+    f: S::Ref<'s>,
+    kv: &'s [(S::Child, S::Child)],
+) -> Result<Option<usize>, CheckError> {
+    owned(s, &[x, f])?;
+    let at = |i: usize| s.child(&kv[i].0);
+    let keys = s
+        .sorts()
+        .fun_key(s.sort(f))
+        .expect("a graph's sort is a function sort");
+    let found = if s.sorts().compatible(s.sort(x), keys) {
+        in_halves(kv.len(), |i| cmp_proven(s, x, at(i)).into()).into()
+    } else {
+        let linear = in_some_order(kv.len(), |i| compare(s, at(i), x));
+        match LookupStrategy::of(kv.len(), DomainOrder::Normalized) {
+            LookupStrategy::Linear => linear,
+            LookupStrategy::Binary => {
+                linear.either(keys_in_halves(kv.len(), |i| compare(s, at(i), x)))
+            }
+        }
+    };
+    found.answer(s, op, x, f)
+}
+
+/// `Arrays.binarySearch` over sorted keys, each the receiver
+fn keys_in_halves(n: usize, part: impl Fn(usize) -> Compared) -> Found {
+    struct Receivers<F>(F);
+    impl<F: Fn(usize) -> Compared> Keys for Receivers<F> {
+        type Error = Found;
+
+        fn visit(&mut self) -> Result<(), Found> {
+            Ok(())
+        }
+
+        fn equals(&mut self, i: usize) -> Result<bool, Found> {
+            self.compare(i).map(Ordering::is_eq)
+        }
+
+        fn compare(&mut self, i: usize) -> Result<Ordering, Found> {
+            match (self.0)(i) {
+                Compared::Less => Ok(Ordering::Less),
+                Compared::Equal => Ok(Ordering::Equal),
+                Compared::Greater => Ok(Ordering::Greater),
+                Compared::Fails => Err(Found::Fails),
+                Compared::Unfixed => Err(Found::Unfixed),
+            }
+        }
+    }
+    match LookupStrategy::Binary.find(n, &mut Receivers(part)) {
+        Ok(Some(i)) => Found::At(i),
+        Ok(None) => Found::Absent,
+        Err(found) => found,
+    }
 }
 
 /// The order of kinds this module falls back to on a pair no proof reaches, so the order stays
@@ -271,7 +631,7 @@ fn kind_rank<S: Read + ?Sized>(v: &Node<'_, S>) -> u8 {
         Node::Bool(_) => 1,
         Node::Int(_) => 2,
         Node::Str(_) => 3,
-        Node::Set(_) => 4,
+        Node::Set(_) | Node::Unsorted(_) => 4,
         Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => 5,
     }
 }
@@ -291,13 +651,15 @@ fn cmp_nodes<'s, S: Read + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>) -> 
         (N::Bool(x), N::Bool(y)) => x.cmp(&y),
         (N::Int(x), N::Int(y)) => x.cmp(&y),
         (N::Str(x), N::Str(y)) => s.str_cmp(x, y),
-        (N::Set(xs), N::Set(ys)) => xs.len().cmp(&ys.len()).then_with(|| {
-            xs.iter()
-                .zip(ys)
-                .map(|(x, y)| cmp_proven(s, s.child(x), s.child(y)))
-                .find(|o| o.is_ne())
-                .unwrap_or(Ordering::Equal)
-        }),
+        (N::Set(xs) | N::Unsorted(xs), N::Set(ys) | N::Unsorted(ys)) => {
+            xs.len().cmp(&ys.len()).then_with(|| {
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| cmp_proven(s, s.child(x), s.child(y)))
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal)
+            })
+        }
         _ => match (Fcn::of(a), Fcn::of(b)) {
             (Some(f), Some(g)) => cmp_fcn(s, f, g),
             _ => kind_rank(&a).cmp(&kind_rank(&b)),
@@ -354,7 +716,9 @@ pub(crate) fn identical_nodes<'s, S: Read + ?Sized>(
         (Node::Int(x), Node::Int(y)) => x == y,
         (Node::Str(x), Node::Str(y)) => x == y,
         (Node::Model(x), Node::Model(y)) => x == y,
-        (Node::Set(xs), Node::Set(ys)) | (Node::Seq(xs), Node::Seq(ys)) => all(xs, ys),
+        (Node::Set(xs), Node::Set(ys))
+        | (Node::Unsorted(xs), Node::Unsorted(ys))
+        | (Node::Seq(xs), Node::Seq(ys)) => all(xs, ys),
         (Node::Rec(xs), Node::Rec(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -370,81 +734,5 @@ pub(crate) fn identical_nodes<'s, S: Read + ?Sized>(
                 })
         }
         _ => false,
-    }
-}
-
-pub(crate) enum Collection<T> {
-    Set(T),
-    Graph(T),
-}
-
-/// A value proven comparable with every member of a checked collection, whose members join
-/// to the collection's sort: the probe of a membership test or a function lookup
-pub(crate) struct Probe<'s, S: Store + ?Sized> {
-    store: &'s S,
-    x: S::Ref<'s>,
-}
-
-impl<'s, S: Store + ?Sized> Probe<'s, S> {
-    /// `x` as a probe of a collection `of` whose members or keys join to `members`; when `x`
-    /// is not comparable with them, TLC's error naming `op` and `of` only if their top-level
-    /// kinds clash (`Sorts::clash`), since TLC compares `x` with a member whatever form it
-    /// holds `of` in, and a decline otherwise
-    pub(crate) fn check(
-        store: &'s S,
-        op: &'static str,
-        x: S::Ref<'s>,
-        collection: Collection<S::Ref<'s>>,
-    ) -> Result<Self, CheckError> {
-        let of = match collection {
-            Collection::Set(v) | Collection::Graph(v) => v,
-        };
-        if !store.owns(x) || !store.owns(of) {
-            return Err(Decline::Layout("a part of another store".into()).into());
-        }
-        let sort = store.sort(of);
-        let members = match collection {
-            Collection::Set(_) => store
-                .sorts()
-                .elem(sort)
-                .expect("a set's sort is a set sort"),
-            Collection::Graph(_) => store
-                .sorts()
-                .fun_key(sort)
-                .expect("a graph's sort is a function sort"),
-        };
-        let sx = store.sort(x);
-        if store.sorts().join(sx, members).is_some() {
-            return Ok(Probe { store, x });
-        }
-        let clashes = store.sorts().clash(sx, members);
-        let (a, b) = (
-            node_string(store, store.node(x)),
-            node_string(store, store.node(of)),
-        );
-        if clashes {
-            Err(CheckError::Tlc(OpFault::KindClash { op, a, b }))
-        } else {
-            Err(CheckError::Decline(Decline::Incomparable { op, a, b }))
-        }
-    }
-
-    /// Where the probe is, `Ok`, or would go, `Err`, among `n` members strictly in TLC's
-    /// order. Every comparison is proven, so the search meets no pair TLC fails on
-    pub(crate) fn search(
-        &self,
-        n: usize,
-        key: impl Fn(usize) -> S::Ref<'s>,
-    ) -> Result<usize, usize> {
-        let (mut lo, mut hi) = (0, n);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match cmp_proven(self.store, key(mid), self.x) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Ok(mid),
-            }
-        }
-        Err(lo)
     }
 }

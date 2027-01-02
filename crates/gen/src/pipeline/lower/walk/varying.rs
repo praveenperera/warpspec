@@ -70,7 +70,8 @@ impl Ctx<'_> {
             Ok(ArenaFn::MemLazy)
         };
         let f = match op {
-            ArenaOp::Eq => {
+            ArenaOp::Eq { reflexive: false } => ArenaFn::Eq,
+            ArenaOp::Eq { reflexive: true } => {
                 let x = b.share("left_handle", xs[0].clone())?;
                 let y = b.share("right_handle", xs[1].clone())?;
                 let equal = b.let_val("equal", same_handle(&x, &y)?)?;

@@ -876,7 +876,12 @@ mod tests {
                 })
                 .collect(),
             Node::Fun(kv) => kv.to_vec(),
-            Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => {
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Unsorted(_) => {
                 return None;
             }
         })

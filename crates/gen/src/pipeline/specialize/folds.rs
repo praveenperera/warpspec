@@ -180,7 +180,7 @@ fn is_scalar(v: &CoreVal) -> bool {
     match v {
         CoreVal::Static(v) => match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,
-            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
+            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
         },
         CoreVal::Dynamic(_, sort) => match sort {
             Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Symbol => true,

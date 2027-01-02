@@ -45,12 +45,13 @@ pub use checked::{
 pub use fault::{AdmissionError, Decline, OpError, OpErrorClass, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
 pub use name::{MadeStrings, Name, NameTable, TableId};
-pub use order::{ComparablePair, Fcn, Key, cmp, eq};
+pub use order::{Compared, Fcn, Key, cmp, compare, eq};
 pub use ranked::{Lockstep, Pair, RankError, RankedFields, WalkEnd};
 pub use sort::{FcnClass, FcnSort, Sort, SortId, Sorts};
 pub use tree::{CanonValue, Reader, Tree};
 
 pub use crate::error::ResourceStop;
+pub use crate::operation::Held;
 
 /// Reads canonical values: their parts, names and printing, without their sorts
 pub trait Read {
@@ -140,6 +141,11 @@ pub trait Store: Read {
 
     /// Whether `s` is a string or field name of this store, which ranks it
     fn owns_str(&self, s: &Self::Str) -> bool;
+
+    /// Which classes TLC may hold the store's functions in
+    fn held(&self) -> Held {
+        Held::ANY
+    }
 }
 
 /// A [`Store`] that can hold new values, which TLC's operators build
@@ -167,6 +173,14 @@ pub trait Build: Store {
         &self,
         members: &[Self::Child],
         sort: SortId,
+        _: Sealed,
+    ) -> Result<Self::Child, ResourceStop>;
+
+    /// Stores the set a [`CheckedSet`] found TLC cannot sort: `members` as written, of
+    /// [`SortId::UNSORTED_SET`]. It is never the value [`Build::store_set`] stores
+    fn store_unsorted(
+        &self,
+        members: &[Self::Child],
         _: Sealed,
     ) -> Result<Self::Child, ResourceStop>;
 
@@ -205,6 +219,11 @@ pub enum Node<'s, S: Read + ?Sized + 's> {
     Model(&'s S::Model),
     /// Members sorted in TLC's order, without duplicates
     Set(&'s [S::Child]),
+    /// A set enumeration TLC fails to sort, such as `{1, "a"}`, with its members as written.
+    /// TLC holds it so until something sorts it. So every operation that lists, counts,
+    /// compares, prints or stores it fails, and only a test of membership, or an operation that
+    /// passes it on, answers
+    Unsorted(&'s [S::Child]),
     /// A sequence or tuple: the function on `1..n`, the empty one included
     Seq(&'s [S::Child]),
     /// A function on a nonempty set of strings, sorted by field name in TLC's order
@@ -229,7 +248,7 @@ impl<S: Read + ?Sized> Node<'_, S> {
             Node::Int(_) => "an integer",
             Node::Str(_) => "a string",
             Node::Model(_) => "a model value",
-            Node::Set(_) => "a set",
+            Node::Set(_) | Node::Unsorted(_) => "a set",
             Node::Seq(_) => "a sequence",
             Node::Rec(_) => "a record",
             Node::Fun(_) => "a function",

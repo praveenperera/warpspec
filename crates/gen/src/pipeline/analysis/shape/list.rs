@@ -207,6 +207,7 @@ pub(super) fn cmp_canon(a: &CanonValue, b: &CanonValue) -> Ordering {
             Node::Seq(_) => 5,
             Node::Rec(_) => 6,
             Node::Fun(_) => 7,
+            Node::Unsorted(_) => 8,
         }
     };
     let cmp_slice = |xs: &[CanonValue], ys: &[CanonValue]| -> Ordering {
@@ -224,7 +225,9 @@ pub(super) fn cmp_canon(a: &CanonValue, b: &CanonValue) -> Ordering {
         (Node::Str(x), Node::Str(y)) | (Node::Model(x), Node::Model(y)) => {
             x.as_str().cmp(y.as_str())
         }
-        (Node::Set(x), Node::Set(y)) | (Node::Seq(x), Node::Seq(y)) => cmp_slice(x, y),
+        (Node::Set(x), Node::Set(y))
+        | (Node::Unsorted(x), Node::Unsorted(y))
+        | (Node::Seq(x), Node::Seq(y)) => cmp_slice(x, y),
         (Node::Rec(x), Node::Rec(y)) => {
             for ((nx, vx), (ny, vy)) in x.iter().zip(y.iter()) {
                 let ord = nx.as_str().cmp(ny.as_str()).then_with(|| cmp_canon(vx, vy));

@@ -556,6 +556,7 @@ pub fn ints(xs: &[CanonValue]) -> Vec<i64> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -595,7 +596,9 @@ fn compound_domains(sort: &Sort, out: &mut Vec<Sort>) {
 fn function_keys(v: &CanonValue, out: &mut Vec<CanonValue>) {
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| function_keys(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| function_keys(x, out))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| function_keys(x, out)),
         Node::Fun(kv) => {
             for (k, x) in kv {
@@ -612,7 +615,9 @@ pub(super) fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
     out.push(v);
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| nested(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| nested(x, out))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(_, x)| nested(x, out)),
         Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
             nested(k, out);
@@ -676,7 +681,7 @@ pub(super) fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &
             }
         }
         // a value of another shape than its sort is held whole, and its parts in their own forms
-        (_, Node::Set(xs) | Node::Seq(xs)) => {
+        (_, Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs)) => {
             (xs.iter()).for_each(|x| held_parts(&sorts::of_value(x), x, f));
         }
         (_, Node::Rec(fs)) => {
@@ -733,7 +738,9 @@ pub(super) fn scalars(
 ) {
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => out.push(v.clone()),
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| scalars(x, out, fields)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().for_each(|x| scalars(x, out, fields))
+        }
         Node::Rec(fs) => fs.iter().for_each(|(key, x)| {
             fields.insert(key.as_str().to_owned());
             scalars(x, out, fields)

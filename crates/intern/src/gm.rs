@@ -516,7 +516,7 @@ impl Lazy {
             },
             // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
             Lazy::Subset(s) => match value {
-                ArenaVal::Set(xs) => all(s, xs),
+                ArenaVal::Set(_) => all(s, a.set_members(x, "\\in")?),
                 _ => Err(OpFault::TypeMismatch {
                     class: OpErrorClass::Core,
                     op: "\\in",
@@ -849,7 +849,7 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> Rt<bool> {
         ArenaVal::Func(kv) => kv.iter().try_fold(true, |ok, &(k, v)| {
             Ok::<_, RtError>(ok && !a.node(k).has_model && aligned(a, v, perms)?)
         })?,
-        ArenaVal::Set(_) => false,
+        ArenaVal::Set(_) | ArenaVal::Unsorted(_) => false,
         ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) => true,
     })
 }

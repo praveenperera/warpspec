@@ -1477,11 +1477,43 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// The candidate `state`, which every constraint lets through. TLC sorts the sets in it
+    /// before it looks the state up, and stops at one it cannot sort
+    fn kept(&mut self, state: &[CoreVal]) -> R<Judge> {
+        let unsorted: Vec<_> = (state.iter().cloned())
+            .filter(|v| !self.always_sorted(v))
+            .collect();
+        if unsorted.is_empty() {
+            return Ok(Judge::Keep);
+        }
+        if self.phase == EffectPhase::InitCheck {
+            return unsupported("an initial state that may hold a set TLC cannot sort");
+        }
+        let before = std::mem::replace(&mut self.stage, FaultStage::Constraint);
+        self.open();
+        let sorts = unsorted
+            .into_iter()
+            .try_for_each(|v| self.whole_eq([v.clone(), v], None).map(drop));
+        let r = match sorts {
+            Ok(()) => Ok(()),
+            Err(h) => Err(self.closed(h)),
+        };
+        self.stage = before;
+        let stmts = self.close();
+        Ok(judge_prefix(
+            stmts,
+            match r {
+                Ok(()) => Judge::Keep,
+                Err(f) => f.map(Fails::judge)?,
+            },
+        ))
+    }
+
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
     fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
-            return Ok(Judge::Keep);
+            return self.kept(state);
         };
         let st = St {
             mode: *mode,

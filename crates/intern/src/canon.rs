@@ -27,6 +27,7 @@ where
         ArenaVal::Str(s) => Node::Str(s),
         ArenaVal::Model(m) => Node::Model(m),
         ArenaVal::Set(xs) => Node::Set(xs),
+        ArenaVal::Unsorted(xs) => Node::Unsorted(xs),
         ArenaVal::Seq(xs) => Node::Seq(xs),
         ArenaVal::Record(fs) => Node::Rec(fs),
         ArenaVal::Func(kv) => Node::Fun(kv),
@@ -91,7 +92,7 @@ impl Store for InternArena {
     }
 
     fn sort(&self, v: Handle) -> SortId {
-        self.node(v).sort
+        InternArena::node(self, v).sort
     }
 
     fn owns(&self, v: Handle) -> bool {
@@ -136,6 +137,10 @@ impl Build for InternArena {
 
     fn store_set(&self, xs: &[Handle], sort: SortId, _: Sealed) -> Result<Handle, ResourceStop> {
         self.store_key(Key::Set(xs), sort)
+    }
+
+    fn store_unsorted(&self, xs: &[Handle], _: Sealed) -> Result<Handle, ResourceStop> {
+        self.store_key(Key::Unsorted(xs), SortId::UNSORTED_SET)
     }
 
     fn store_seq(&self, xs: &[Handle], sort: SortId, _: Sealed) -> Result<Handle, ResourceStop> {

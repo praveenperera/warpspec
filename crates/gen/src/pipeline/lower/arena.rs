@@ -50,7 +50,9 @@ impl Seed {
             Node::Str(s) => SeedOp::Str(Reader.str_text(s).into()),
             Node::Model(m) => SeedOp::Model(Reader.model_name(m).into()),
             Node::Seq(xs) => SeedOp::Seq(xs.iter().map(|x| self.value(x)).collect::<Rt<_>>()?),
-            Node::Set(xs) => SeedOp::Set(xs.iter().map(|x| self.value(x)).collect::<Rt<_>>()?),
+            Node::Set(xs) | Node::Unsorted(xs) => {
+                SeedOp::Set(xs.iter().map(|x| self.value(x)).collect::<Rt<_>>()?)
+            }
             Node::Rec(fs) => SeedOp::Rec(
                 fs.iter()
                     .map(|(n, x)| {

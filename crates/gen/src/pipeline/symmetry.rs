@@ -140,7 +140,9 @@ impl Group {
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => false,
             Node::Model(_) => self.at.contains_key(v),
-            Node::Set(xs) | Node::Seq(xs) => xs.iter().any(|x| self.touches(x)),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+                xs.iter().any(|x| self.touches(x))
+            }
             Node::Rec(fs) => fs.iter().any(|(_, x)| self.touches(x)),
             Node::Fun(kv) => kv.iter().any(|(k, x)| self.touches(k) || self.touches(x)),
         }
@@ -159,7 +161,7 @@ impl Group {
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => Ok(v.clone()),
             Node::Model(_) => Ok(self.atom(k, v)),
-            Node::Set(xs) => tree.set(all(xs)?).map_err(unbuilt),
+            Node::Set(xs) | Node::Unsorted(xs) => tree.set(all(xs)?).map_err(unbuilt),
             Node::Seq(xs) => tree.seq(all(xs)?).map_err(unbuilt),
             Node::Rec(fs) => {
                 let fields = fs

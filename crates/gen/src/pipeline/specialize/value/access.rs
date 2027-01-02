@@ -102,6 +102,7 @@ impl<'a> Spec<'a> {
             | Node::Int(_)
             | Node::Str(_)
             | Node::Model(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -410,6 +411,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => return self.fail(FaultCause::ModuleError, error.into(), id),
             },

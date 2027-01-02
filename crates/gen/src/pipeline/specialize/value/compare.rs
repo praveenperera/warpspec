@@ -325,7 +325,7 @@ impl<'a> Spec<'a> {
                     && !comparable(&sorts::of(&a), &sorts::of(&b), self.types)
                     && !self.same_register(&a, &b)
                 {
-                    return self.on_arena(ArenaOp::Eq, [a, b], id);
+                    return self.whole_eq([a, b], id);
                 }
             }
             Compared::Unknown => {
@@ -352,7 +352,7 @@ impl<'a> Spec<'a> {
                         );
                     }
                     if !self.same_register(&a, &b) {
-                        return self.on_arena(ArenaOp::Eq, [a, b], id);
+                        return self.whole_eq([a, b], id);
                     }
                 }
             }
@@ -388,6 +388,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => return self.eq(a, b, id),
             },
@@ -574,6 +575,7 @@ impl<'a> Spec<'a> {
                 | Node::Str(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => self.fail(
