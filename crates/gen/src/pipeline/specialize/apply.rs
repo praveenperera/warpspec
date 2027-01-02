@@ -23,7 +23,7 @@ use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept, kept_domai
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
-enum TupleUse {
+pub(super) enum TupleUse {
     SingleFormal,
     /// The formals take the first parts of a longer key
     FirstParts,
@@ -31,6 +31,8 @@ enum TupleUse {
     WholeKey,
     /// The formals or the graph read the key, as the function is built or not
     Unsettled,
+    /// An update TLC keeps for a function it has not built
+    Clause,
     Binding(TupleWidth),
 }
 
@@ -55,6 +57,15 @@ impl<'a> Constructor<'a> {
             || matches!(&expr.kind, ExprKind::Local(slot)
             if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
                 if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))))
+    }
+
+    /// This where a tuple, record or name holds the function for more than one use
+    pub(super) fn shared(self) -> Self {
+        Self {
+            anew: false,
+            kept: None,
+            ..self
+        }
     }
 
     /// A lowered LET function calls its own private helper with the checked key.
@@ -190,6 +201,27 @@ impl<'a> Spec<'a> {
         None
     }
 
+    /// The domain of each bound of `c`, none where a name shares the set of the one before it
+    pub(super) fn bound_domains(
+        &mut self,
+        c: &Constructor<'a>,
+        target: FunctionTarget,
+        st: &St,
+    ) -> R<Vec<Option<SetVal<'a>>>> {
+        let mut domains = Vec::with_capacity(c.binds.len());
+        for b in c.binds {
+            if b.shares_set && !domains.is_empty() {
+                domains.push(None);
+                continue;
+            }
+            domains.push(Some(match self.kept_domains.get(&b.set.id()) {
+                Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
+                None => self.with_target(target, |s| s.set_val(&b.set, &c.env, st))?,
+            }));
+        }
+        Ok(domains)
+    }
+
     /// The entry of `c` at `args`, written in `env`: TLC's domains first, then the key, then
     /// its test against them
     pub(super) fn entry(
@@ -201,19 +233,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
-        let mut domains = Vec::with_capacity(c.binds.len());
-        for b in c.binds {
-            // names bound over one set share the bound
-            if !b.shares_set || domains.is_empty() {
-                let domain = match self.kept_domains.get(&b.set.id()) {
-                    Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
-                    None => self.with_target(target, |s| s.set_val(&b.set, &c.env, st))?,
-                };
-                domains.push(Some(domain));
-            } else {
-                domains.push(None);
-            }
-        }
+        let mut domains = self.bound_domains(&c, target, st)?;
         let key = self.key(args, env, st, id)?;
         let key = if let [arg] = args
             && (c.recursive || (c.anew && target == FunctionTarget::KeepLazy))
@@ -315,7 +335,7 @@ impl<'a> Spec<'a> {
 
     /// Only a member that converts to a tuple of the wrong width produces
     /// Java null. Nonmembers and failed tuple conversions raise ordinary errors.
-    fn check_tuple_width(
+    pub(super) fn check_tuple_width(
         &mut self,
         key: &CoreVal,
         width: usize,
@@ -346,6 +366,9 @@ impl<'a> Spec<'a> {
             TupleUse::Unsettled => Some(
                 "a key longer than the bounds of a function that another operation may have built",
             ),
+            TupleUse::Clause => {
+                Some("an EXCEPT at a tuple of another width than the function's bounds")
+            }
             TupleUse::Binding(TupleWidth::Unsettled) => {
                 Some("a tuple of names bound to more parts, which TLC reads or refuses by its form")
             }
@@ -355,8 +378,13 @@ impl<'a> Spec<'a> {
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => None,
         };
         if let Some(why) = extra {
-            let fits = self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?;
-            if static_bool(&fits) == Some(false) && matches!(usage, TupleUse::Unsettled) {
+            let fits = match usage {
+                TupleUse::Clause => self.eq(len.clone(), want.clone(), id)?,
+                _ => self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?,
+            };
+            if static_bool(&fits) == Some(false)
+                && matches!(usage, TupleUse::Unsettled | TupleUse::Clause)
+            {
                 return unsupported(DeclineRule::LazyValue, why);
             }
             self.trap_unless(
@@ -373,6 +401,7 @@ impl<'a> Spec<'a> {
             TupleUse::SingleFormal
             | TupleUse::WholeKey
             | TupleUse::Unsettled
+            | TupleUse::Clause
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::Unsettled) => {
                 self.eq(len, want, id)?
             }
@@ -387,6 +416,7 @@ impl<'a> Spec<'a> {
             TupleUse::Binding(_)
             | TupleUse::FirstParts
             | TupleUse::WholeKey
+            | TupleUse::Clause
             | TupleUse::Unsettled => self.check(valid, FaultCause::EvalError, wrong.into(), id),
         }
     }

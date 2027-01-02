@@ -2,32 +2,43 @@
 
 use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, PathEl};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, Literal, Name, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
+use super::super::apply::{Constructor, TupleUse};
 use super::super::env::{Bound, Env, Source};
 use super::super::sets::SetVal;
+use super::super::sites::Raising;
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys, Held};
-use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
+use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort, stmts_need_runtime};
 
 /// What the first key of an EXCEPT is tested against
 enum Receiver<'a> {
-    /// The domain of a function TLC still holds unbuilt
-    Unbuilt(SetVal<'a>),
+    /// The bounds of a function TLC still holds unbuilt
+    Unbuilt(Constructor<'a>),
     /// The keys of the graph of a function startup kept and an earlier operation built
     Built,
+    /// The bounds or the keys, as an operation that read the whole function came first or not
+    Either(Constructor<'a>),
     /// What the form of the function gives
     Value,
 }
 
-enum UpdateBase {
+/// The part of a tuple or record an EXCEPT copies
+enum Part<'a> {
+    Field(&'a Name),
+    At(usize),
+}
+
+enum UpdateBase<'c, 'a> {
     InDomain(CoreVal),
-    Graph(CoreVal),
+    /// Built or not, with the constructor where the syntax names one
+    Open(CoreVal, Option<&'c Constructor<'a>>),
     Listed(CoreVal),
 }
 
@@ -83,46 +94,26 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let kind = self.func_kind(st, f, env);
-        let receiver = if kind.is_built()
-            || kind == FuncKind::LazyListed
-            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-                || self.form_scope(st).takes_whole_key(self.input, f, env))
-                && self.constructor(f, env).is_none())
-        {
+        let receiver = if kind.is_built() || kind == FuncKind::LazyListed {
             Receiver::Value
-        } else {
-            let Some(c) = self.constructor(f, env) else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a possibly unconverted lazy function",
-                );
-            };
-            let [b] = c.binds else {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT on a multi-bound lazy function",
-                );
-            };
-            if self.facts.effects.at(b.set.id()).any() {
+        } else if let Some(c) = self.updated_constructor(f, env, st) {
+            if c.binds
+                .iter()
+                .any(|b| self.facts.effects.at(b.set.id()).any())
+            {
                 self.require_effects()?;
                 return unsupported(
                     DeclineRule::EffectPlacement,
                     "repeating an effectful lazy domain for EXCEPT",
                 );
             }
-            if b.tuple {
-                return unsupported(
-                    DeclineRule::LazyValue,
-                    "EXCEPT without a fresh, repeatable lazy function domain",
-                );
-            }
             match self.held(&c, id) {
                 Held::Built => Receiver::Built,
-                Held::Either if !c.fresh_at(f, env) => Receiver::Value,
-                Held::Unbuilt | Held::Either => {
-                    Receiver::Unbuilt(self.set_val(&b.set, &c.env, st)?)
-                }
+                Held::Either if !c.fresh_at(f, env) => Receiver::Either(c),
+                Held::Unbuilt | Held::Either => Receiver::Unbuilt(c),
             }
+        } else {
+            Receiver::Value
         };
         let mut fv = self.value(f, env, st)?;
         let mut prior_keys = Vec::new();
@@ -135,9 +126,13 @@ impl<'a> Spec<'a> {
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?.value,
                 });
             }
-            if let Receiver::Unbuilt(domain) = &receiver
-                && let Some(key) = keys.first()
-            {
+            let Some(key) = keys.first() else {
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "an EXCEPT with an empty path",
+                );
+            };
+            if let Receiver::Unbuilt(c) = &receiver {
                 if ups.len() > 1 {
                     let sort = sorts::of(key);
                     if prior_keys
@@ -151,28 +146,137 @@ impl<'a> Spec<'a> {
                     }
                     prior_keys.push(sort);
                 }
-                let inside = self.member(key.clone(), domain, FuncKind::Unknown, st, id)?;
+                let inside = self.in_bounds(c, key, st, id)?;
                 fv = self.cond(
                     inside,
                     |s| s.except_at(UpdateBase::InDomain(fv.clone()), update, &keys, env, st, id),
                     |_| Ok(fv.clone()),
                 )?;
-            } else {
-                let base = match receiver {
-                    Receiver::Built => UpdateBase::Listed(fv),
-                    Receiver::Unbuilt(_) | Receiver::Value => UpdateBase::Graph(fv),
-                };
-                fv = self.except_at(base, update, &keys, env, st, id)?;
+                continue;
             }
+            let base = match &receiver {
+                Receiver::Built => UpdateBase::Listed(fv),
+                // no key of the graph equals this one, so only the test of the bounds can fail
+                Receiver::Either(c) if self.foreign_model(key, &sorts::domain(&sorts::of(&fv))) => {
+                    self.unsettled(|s| s.in_bounds(c, key, st, id))?;
+                    continue;
+                }
+                Receiver::Either(c) => UpdateBase::Open(fv, Some(c)),
+                Receiver::Unbuilt(_) | Receiver::Value => UpdateBase::Open(fv, None),
+            };
+            fv = self.except_at(base, update, &keys, env, st, id)?;
         }
         Ok(fv)
+    }
+
+    /// The constructor of the function an EXCEPT copies, also where it is a part of a tuple or
+    /// record the syntax tells
+    fn updated_constructor(
+        &mut self,
+        f: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Option<Constructor<'a>> {
+        if let Some(c) = self.constructor(f, env) {
+            return Some(c);
+        }
+        let (whole, part) = match &f.kind {
+            ExprKind::Label(x) => return self.updated_constructor(x, env, st),
+            ExprKind::Field(whole, name) => (whole, Part::Field(name)),
+            ExprKind::App(whole, args) => match args.as_slice() {
+                [
+                    Expr {
+                        kind: ExprKind::Lit(Literal::Int(i)),
+                        ..
+                    },
+                ] => (whole, Part::At(usize::try_from(*i).ok()?.checked_sub(1)?)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (whole, inner) = self.unwrap_set_tracked(st, whole, env)?;
+        let value = match (&whole.kind, part) {
+            (ExprKind::Record(fields), Part::Field(name)) => {
+                fields.iter().find(|(n, _)| n == name).map(|(_, x)| x)
+            }
+            (ExprKind::Tuple(xs), Part::At(i)) => xs.get(i),
+            _ => None,
+        }?;
+        self.constructor(value, &inner).map(Constructor::shared)
+    }
+
+    /// Whether TLC finds `key` within the bounds of the unbuilt function of `c`, which is what
+    /// keeps a clause of an EXCEPT
+    fn in_bounds(
+        &mut self,
+        c: &Constructor<'a>,
+        key: &CoreVal,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let domains = self.bound_domains(c, self.target, st)?;
+        if let [b] = c.binds {
+            let domain = domains.into_iter().flatten().next();
+            let domain = domain.expect("one bound has one domain");
+            return self.in_bound(b, key.clone(), &domain, st, id);
+        }
+        self.check_tuple_width(key, c.binds.len(), TupleUse::Clause, id)?;
+        let mut inside = self.bool(true);
+        let mut last = None;
+        for (i, (b, domain)) in c.binds.iter().zip(domains).enumerate() {
+            last = domain.or(last);
+            let domain = last.as_ref().expect("the first bound has a domain");
+            inside = self.short(true, inside, |s| {
+                let at = s.int(i + 1)?;
+                let part = s.apply(key.clone(), at, id)?;
+                s.in_bound(b, part, domain, st, id)
+            })?;
+        }
+        Ok(inside)
+    }
+
+    /// Whether the bound `b` over `domain` takes `x`. TLC drops a clause at a tuple of more or
+    /// fewer parts than a tuple of names has
+    fn in_bound(
+        &mut self,
+        b: &Bind,
+        x: CoreVal,
+        domain: &SetVal<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let inside = self.member(x.clone(), domain, FuncKind::Unknown, st, id)?;
+        if !b.tuple {
+            return Ok(inside);
+        }
+        self.short(true, inside, |s| {
+            s.check_tuple_width(&x, b.n as usize, TupleUse::Clause, id)?;
+            Ok(s.bool(true))
+        })
+    }
+
+    /// Runs `f`, a test TLC makes only of a function it has not built, where the syntax does not
+    /// tell whether it has. An error in the test stops the run
+    fn unsettled<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.open();
+        let r = self.raising(Raising::Unsettled, f);
+        let stmts = self.close();
+        let v = r?;
+        if stmts_need_runtime(&stmts) {
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a runtime test of the key of a possibly unconverted lazy function",
+            );
+        }
+        stmts.into_iter().for_each(|s| self.b.push(s));
+        Ok(v)
     }
 
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
     /// domain TLC evaluates no new value and keeps the function as it is
     fn except_at(
         &mut self,
-        base: UpdateBase,
+        base: UpdateBase<'_, 'a>,
         clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
         env: &Env<'a>,
@@ -189,12 +293,12 @@ impl<'a> Spec<'a> {
         let (f, graph) = match base {
             UpdateBase::InDomain(f) => (f, None),
             UpdateBase::Listed(f) => (f, Some(GraphKeys::Listed)),
-            UpdateBase::Graph(f) => {
+            UpdateBase::Open(f, c) => {
                 let depth = clause.path.len() - keys.len();
                 let kind = self.func_kind_at(st, clause, env, depth);
                 let Some(kind) = kind
                     .graph_keys()
-                    .or_else(|| self.agreed_keys(kind, &f, k))
+                    .or_else(|| self.agreed_keys(kind, &f, k, c))
                     .or_else(|| {
                         (depth == 0
                             && self.exact_tuple_key(&f, k)
@@ -272,7 +376,7 @@ impl<'a> Spec<'a> {
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(UpdateBase::Graph(at), clause, rest, env, st, id)?
+                s.except_at(UpdateBase::Open(at, None), clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };

@@ -251,7 +251,9 @@ impl<'a> Spec<'a> {
     ) -> R<(CoreVal, CoreVal)> {
         let sets = self.bind_sets(c.binds, &c.env, st, id)?;
         let y = self.value(b, env, st)?;
-        if !sorts::of(&y).is_function() {
+        let ys = sorts::of(&y);
+        let untyped = ys == Sort::Model && model_member(&y, self.types.typed()) == Some(false);
+        if !ys.is_function() && !untyped {
             return unsupported(
                 DeclineRule::LazyValue,
                 "a lazy function compared to a possible non-function",
@@ -631,24 +633,49 @@ impl<'a> Spec<'a> {
     }
 
     /// The key test of a function TLC may hold as a lambda or a graph, where no test of `k`
-    /// against its domain can raise, so both answer alike
+    /// against its domain can raise, so both answer alike. Only a function of one bound reads
+    /// a tuple key whole in both forms, which the constructor `c` tells
     pub(super) fn agreed_keys(
         &self,
         kind: FuncKind,
         f: &CoreVal,
         k: &CoreVal,
+        c: Option<&Lambda<'a>>,
     ) -> Option<GraphKeys> {
         if kind == FuncKind::LazyListed {
             return Some(GraphKeys::Listed);
         }
-        let ks = sorts::of(k);
-        let Sort::Function { dom, .. } = sorts::of(f) else {
-            return None;
+        let dom = match sorts::of(f) {
+            f @ (Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }) => sorts::domain(&f),
+            _ => return None,
         };
-        (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
-            && matches!(ks, Sort::Set(_) | Sort::Model | Sort::Bool)
-            && self.keyed_alike(k, &dom))
-        .then_some(GraphKeys::Mixed)
+        let takes = |b: &Bind, x: &Sort| {
+            !b.tuple || matches!(x, Sort::Tuple(xs) if xs.len() == b.n as usize)
+        };
+        let whole = match (sorts::of(k), &dom, c.map(|c| c.binds)) {
+            (key, _, Some([b])) => takes(b, &key),
+            (Sort::Tuple(xs), Sort::Tuple(_), Some(binds)) => {
+                xs.len() == binds.len() && binds.iter().zip(&xs).all(|(b, x)| takes(b, x))
+            }
+            (Sort::Seq(_) | Sort::Tuple(_), _, _) | (_, Sort::Seq(_) | Sort::Tuple(_), _) => false,
+            _ => true,
+        };
+        (whole && self.keyed_alike(k, &dom)).then_some(GraphKeys::Mixed)
+    }
+
+    /// Whether `k` is an untyped model value, which TLC finds unequal to every key of sort
+    /// `dom`
+    pub(super) fn foreign_model(&self, k: &CoreVal, dom: &Sort) -> bool {
+        sorts::of(k) == Sort::Model
+            && model_member(k, self.types.typed()) == Some(false)
+            && !matches!(
+                dom,
+                Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom
+            )
     }
 
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone
