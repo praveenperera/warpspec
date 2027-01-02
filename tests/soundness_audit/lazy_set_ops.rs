@@ -1068,6 +1068,7 @@ fn asking_whether_a_set_is_finite_sorts_nothing() {
             ("AskedBeforeEmpty", r"IsFiniteSet(V \X {})"),
             ("Functions", r"IsFiniteSet([1..2 -> V])"),
             ("FilterSorts", r"IsFiniteSet({e \in {1, {}} : TRUE})"),
+            ("UnionOfOne", r"IsFiniteSet(UNION {{1, {}}})"),
         ],
     );
 }

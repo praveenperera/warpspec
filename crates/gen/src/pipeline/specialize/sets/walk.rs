@@ -324,7 +324,12 @@ impl<'a> Spec<'a> {
                         continue;
                     }
                     if eager == Some(true) {
-                        match s.joins(&x, &all[..before]) {
+                        // a UNION tests a member against those of its own set before it too
+                        let tested = match op {
+                            BuiltinId::BigUnion => all.len(),
+                            _ => before,
+                        };
+                        match s.joins(&x, &all[..tested]) {
                             Joins::Compared => {}
                             Joins::Clashes(y) => sorts.push((Sorts::Made, vec![y, x.clone()])),
                             Joins::Untold => return Ok(None),
