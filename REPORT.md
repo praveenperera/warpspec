@@ -3,7 +3,7 @@ Mode: 1 "permissionMode":"auto"
 
 # Removal of the production rustc CPU backend
 
-**A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` could not be installed yet (no candidate). Now: step 1 below is edited (`tests/generate_mode.rs`), its test run is next, then steps 2 to 7.
+**A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` and the corpus (`cargo fetch-corpus`, Examples at `286420be1`) are now installed, so tests the last session could not run can run here. Step 1 is fixed in `6b13db2` (test run going on), step 5 is done in `c3d611e`. Running: the 3 root suites, then the 56 audit modules, each by its own filter, and clippy of the workspace. At `c3d611e` passed so far: `warm_traced_cache` 7, `widen` 8, `cargo fmt` twice, clippy of `xtask`, `check-arch`, `check-internal-ids`.
 
 Written for a session that has the brief and none of my memory. The product work is finished. What is left is one small test fix, the rest of the audit modules, and the final checks. Nothing is running and nothing is uncommitted. `cloud/cranelift-only` is at the commit above, and it builds.
 
