@@ -11,7 +11,7 @@ use super::super::rep::{Kind, Rep, SetRep, Universes};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::coerce::Conversion;
-use super::{Ctx, row_sort, u64v};
+use super::{At, Ctx, Room, row_sort, u64v};
 use crate::pipeline::core_ir::{Block, Collect, CoreBinOp, CoreVal, IterPlan, SetOp, SetSource};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
@@ -71,7 +71,11 @@ impl<'m> Ctx<'m> {
         })?;
         carry(|held| {
             b.if_then(unique.get(), |b| {
-                held.hold(self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None))?;
+                held.hold(self.guard_fail(
+                    b,
+                    n.clone().lt(u64v(u64::from(*cap)))?,
+                    At::Room(Room::Members(*cap)),
+                ))?;
                 let j = b.let_val("move_to", n.clone())?;
                 b.while_loop(j.get().gt(pos.get())?, |b| {
                     let prev = j.get().wrapping_sub(u64v(1))?;
@@ -226,7 +230,7 @@ impl<'m> Ctx<'m> {
         (found, at): (Option<StagedVal>, StagedVal),
     ) -> LR<()> {
         if let Some(found) = found {
-            self.guard_fail(b, found, None)?;
+            self.guard_fail(b, found, At::Room(Room::Forms))?;
         }
         Ok(mask::add(b, rep, out, &at)?)
     }
@@ -434,7 +438,7 @@ impl<'m> Ctx<'m> {
                     return bug("an operation on sets held whole outside the arena");
                 }
             }
-            return self.arena(b, ArenaFn::SetOfVec, vec![out.get()], None);
+            return self.arena(b, ArenaFn::SetOfVec, vec![out.get()], At::Room(Room::Forms));
         }
         let elem = self.elem_rep(rep)?;
         if let SetSource::Combine(op, x, y) = source
@@ -442,15 +446,15 @@ impl<'m> Ctx<'m> {
         {
             let (left, left_in) = self.set_bits(b, x, rep)?;
             if let (Some(inside), SetOp::Union | SetOp::Difference) = (&left_in, op) {
-                self.guard_fail(b, inside.clone(), None)?;
+                self.guard_fail(b, inside.clone(), At::Room(Room::Forms))?;
             }
             let (right, right_in) = self.set_bits(b, y, rep)?;
             if let (Some(inside), SetOp::Union) = (&right_in, op) {
-                self.guard_fail(b, inside.clone(), None)?;
+                self.guard_fail(b, inside.clone(), At::Room(Room::Forms))?;
             }
             if let (Some(a), Some(c), SetOp::Intersect) = (left_in, right_in, op) {
                 let inside = a.or(c)?;
-                self.guard_fail(b, inside, None)?;
+                self.guard_fail(b, inside, At::Room(Room::Forms))?;
             }
             let (Some(left), Some(right)) = (Bits::of(rep, &left, u)?, Bits::of(rep, &right, u)?)
             else {
@@ -531,7 +535,11 @@ impl<'m> Ctx<'m> {
                 let listed = b.let_val("listed", StagedVal::fill(r.zero(u)?, cap))?;
                 let n = b.let_val("n", u64v(0))?;
                 self.each_value(b, e, &base.get(), &|b, x| {
-                    self.guard_fail(b, n.get().lt(u64v(cap))?, None)?;
+                    self.guard_fail(
+                        b,
+                        n.get().lt(u64v(cap))?,
+                        At::Room(Room::Members(POWER_ROOM)),
+                    )?;
                     b.assign(listed.place().index(n.get())?, x)?;
                     Ok(b.assign_local(&n, n.get().wrapping_add(u64v(1))?)?)
                 })?;

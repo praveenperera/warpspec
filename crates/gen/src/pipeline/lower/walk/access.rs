@@ -13,7 +13,7 @@ use super::super::parts::Part;
 use super::super::rep::{Keys, Kind, Rep, ints};
 use super::super::state::Field;
 use super::super::stop::{LR, bug, carry};
-use super::{Ctx, u64v};
+use super::{At, Ctx, Room, u64v};
 use crate::pipeline::core_ir::{Block, CoreVal, End, Stmt, TempId};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
@@ -485,7 +485,7 @@ impl<'m> Ctx<'m> {
     /// the domain or the length before every such read, and that check always fails here, so
     /// this dead branch stops the walk rather than give a zero for a part that does not exist
     pub(super) fn no_part(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep) -> LR<StagedVal> {
-        self.fail(b, None)?;
+        self.fail(b, At::Room(Room::Forms))?;
         Ok(rep.zero(self.u())?)
     }
 
@@ -599,7 +599,7 @@ impl<'m> Ctx<'m> {
                         b.if_then(inside, |b| {
                             if !pack.elem.always_fits() {
                                 let ok = pack.elem.fits(&v)?;
-                                held.hold(self.guard_fail(b, ok, None))?;
+                                held.hold(self.guard_fail(b, ok, At::Room(Room::Forms)))?;
                             }
                             let code = pack.elem.encode(&v)?;
                             let updated = pack.set_raw(b, &s.get(), idx, code)?;
@@ -687,17 +687,18 @@ impl Ctx<'_> {
         let Rep::Seq(e, spec) = rep else {
             return self.l.no("Append in another form");
         };
+        let elements = At::Room(Room::Elements(spec.cap));
         let sv = self.operand_in(b, x, rep)?;
         if let Some(id) = spec.pack {
             let yv = self.operand_in(b, y, e)?;
             return self
                 .u()
                 .seq_pack(id)
-                .append(b, &sv, &yv, &|b, ok| self.guard_fail(b, ok, None));
+                .append(b, &sv, &yv, &|b, ok| self.guard_fail(b, ok, elements));
         }
         let s = b.let_val("app", sv)?;
         let n = b.share("len", s.get().field(0)?)?;
-        self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, None)?;
+        self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, elements)?;
         if spec.cap > 0 {
             let yv = self.operand_in(b, y, e)?;
             b.assign(s.place().field(1)?.index(n.clone())?, yv)?;
@@ -718,20 +719,21 @@ impl Ctx<'_> {
         let Rep::Seq(_, spec) = rep else {
             return self.l.no("\\o in another form");
         };
+        let elements = At::Room(Room::Elements(spec.cap));
         let lv = self.operand_in(b, x, rep)?;
         let rv = self.operand_in(b, y, rep)?;
         if let Some(id) = spec.pack {
             return self
                 .u()
                 .seq_pack(id)
-                .concat(b, &lv, &rv, &|b, ok| self.guard_fail(b, ok, None));
+                .concat(b, &lv, &rv, &|b, ok| self.guard_fail(b, ok, elements));
         }
         let out = b.let_val("cat", lv)?;
         let right = b.let_val("cat_r", rv)?;
         let m = b.share("len", out.get().field(0)?)?;
         let n = b.share("more", right.get().field(0)?)?;
         let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
-        self.guard_fail(b, total.clone().le(u64v(u64::from(spec.cap)))?, None)?;
+        self.guard_fail(b, total.clone().le(u64v(u64::from(spec.cap)))?, elements)?;
         if spec.cap > 0 {
             b.for_range_val("i", u64v(0), n, |b, i| {
                 let v = right.get().field(1)?.index(i.clone())?;

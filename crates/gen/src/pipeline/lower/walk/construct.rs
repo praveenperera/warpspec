@@ -7,7 +7,7 @@ use super::super::mask::Bits;
 
 use super::super::rep::Rep;
 use super::super::stop::{LR, bug};
-use super::{Ctx, u64v};
+use super::{At, Ctx, Room, u64v};
 use crate::pipeline::core_ir::CoreVal;
 
 impl Ctx<'_> {
@@ -70,9 +70,9 @@ impl Ctx<'_> {
                     .map(|v| self.operand_in(b, v, e))
                     .collect::<LR<_>>()?;
                 match spec.pack {
-                    Some(id) => u
-                        .seq_pack(id)
-                        .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
+                    Some(id) => u.seq_pack(id).pack_elems(b, &parts, &|b, ok| {
+                        self.guard_fail(b, ok, At::Room(Room::Forms))
+                    }),
                     None => Ok(Rep::seq(e, spec.cap, parts, u)?),
                 }
             }

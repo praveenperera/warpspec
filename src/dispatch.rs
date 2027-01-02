@@ -26,10 +26,9 @@ use crate::{
         storage::Storage,
     },
     tlc::tool::UserOutput,
-    trap::LocatedTrap,
+    trap::Places,
 };
 use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
-use warpspec_abi::TrapReason;
 use warpspec_abi::wire::claim::{
     ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop, TrapStage,
 };
@@ -456,13 +455,18 @@ impl ExecModel {
         }
     }
 
-    /// The trap of `reason` a run of this model stopped at in `stage`
-    fn trap(&self, reason: TrapReason, stage: Option<TrapStage>) -> LocatedTrap {
-        let places = match self {
-            Self::Compiled(p) => p.lir().map_or(&[][..], |m| &m.meta.trap_places),
-            Self::Cached(c) => &c.trap_places,
-        };
-        LocatedTrap::of(places, reason, stage)
+    /// What this model says of the places a run of it can have stopped at
+    fn places(&self) -> Places<'_> {
+        match self {
+            Self::Compiled(p) => p.lir().map_or_else(Places::default, |m| Places {
+                traps: &m.meta.trap_places,
+                sites: &m.meta.sites,
+            }),
+            Self::Cached(c) => Places {
+                traps: &c.trap_places,
+                sites: &c.sites,
+            },
+        }
     }
 
     fn uses_intern(&self) -> bool {

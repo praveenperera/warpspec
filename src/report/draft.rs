@@ -6,7 +6,8 @@ use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-    Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
+    Answerer, EncodingCause, Halt, Output, SearchEvidence, Started, TraceDisplay,
+    answer::AnswerKind, totals,
 };
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
@@ -169,9 +170,13 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
             out["error"]["invariant"] = Value::Null;
             out["error"]["cause"] = json!({"kind":kind,"at":name,"detail":limit.to_string()});
         }
-        StopCause::RunnerEncoding(reason) => {
+        StopCause::RunnerEncoding(cause) => {
             out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = trap_cause(*reason);
+            out["error"]["cause"] = match cause {
+                EncodingCause::Unnamed => Value::Null,
+                EncodingCause::Trap(reason) => trap_cause(Some(*reason)),
+                EncodingCause::Misfit(misfit) => json!(misfit),
+            };
         }
         StopCause::Checks(checks) => {
             let prints = checks.prints.entries().iter();
@@ -385,10 +390,10 @@ mod tests {
         assert_eq!(stopped["cpu_backend"], "jit");
         assert!(stopped["cache"].is_null(), "{stopped}");
 
-        output.start(Path::Fallback(Fallback {
-            kind: FallbackKind::Unsupported,
-            why: "the JIT runner stopped".into(),
-        }));
+        output.start(Path::Fallback(Fallback::new(
+            FallbackKind::Unsupported,
+            "the JIT runner stopped".into(),
+        )));
         let answered = answered(&output);
         assert_eq!(answered["cpu_backend"], "interp");
         assert!(answered["cache"].is_null(), "{answered}");
@@ -534,10 +539,10 @@ mod tests {
         );
 
         output.compile_deadline(CompileDeadline::Fallback);
-        output.start(Path::Fallback(Fallback {
-            kind: FallbackKind::Limit,
-            why: "compilation exceeded the automatic time ceiling".into(),
-        }));
+        output.start(Path::Fallback(Fallback::new(
+            FallbackKind::Limit,
+            "compilation exceeded the automatic time ceiling".into(),
+        )));
         let fallback = super::answered(
             &output,
             &AnswerKind::Passed,
@@ -632,10 +637,7 @@ mod tests {
                 json: true,
                 ..Default::default()
             };
-            output.start(Path::Fallback(Fallback {
-                kind,
-                why: "why".into(),
-            }));
+            output.start(Path::Fallback(Fallback::new(kind, "why".into())));
             let tier0 = &super::answered(
                 &output,
                 &AnswerKind::Passed,

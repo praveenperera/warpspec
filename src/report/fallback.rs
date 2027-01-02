@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use warpspec_abi::{TrapClass, TrapReason, wire::claim::TrapStage};
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_interp::CompileDecline;
+use warpspec_lir::ir::Misfit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +148,8 @@ impl FallbackKind {
 pub(crate) struct Fallback {
     pub(crate) kind: FallbackKind,
     pub(crate) why: String,
+    /// The value that did not fit, where an encoding stop names it
+    pub(crate) misfit: Option<Misfit>,
 }
 
 impl Fallback {
@@ -155,7 +158,20 @@ impl Fallback {
     }
 
     pub(crate) fn new(kind: FallbackKind, why: String) -> Self {
-        Self { kind, why }
+        Self {
+            kind,
+            why,
+            misfit: None,
+        }
+    }
+
+    /// The fallback of a run that stopped at `stage` on a value that did not fit, `misfit`
+    /// where the run named it
+    pub(crate) fn misfit(stage: Option<TrapStage>, why: String, misfit: Option<Misfit>) -> Self {
+        Self {
+            misfit,
+            ..Self::new(FallbackKind::Encoding(stage), why)
+        }
     }
 
     pub(super) fn describe(&self, tier0: &mut Value) {

@@ -47,7 +47,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 15 carries typed `TrapReason` bits in compiled fault codes
 /// 16 optionally stores compiled trace walks alongside a verdict model image
 /// 17 reloads the sink length after a full chunk is forwarded
-pub const FORMAT: u32 = 17;
+/// 20 records where each trap can stop a run and which values may not fit
+pub const FORMAT: u32 = 20;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

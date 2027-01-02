@@ -1145,7 +1145,8 @@ impl InitStop {
     }
 }
 
-/// A Core fault site, indexed in source order even when optimization removes a check
+/// A check that can stop a run: Core's own in source order, kept even when optimization removes
+/// one, then the lowering's, each of a value that may not fit
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultSite {
     /// Original index in the program's site table
@@ -1157,6 +1158,9 @@ pub struct FaultSite {
     pub label: String,
     /// Source expression identity, when the check has one
     pub expr: Option<std::num::NonZeroU64>,
+    /// The value that may not fit, which an encoding limit has and no other check does
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub misfit: Option<Misfit>,
 }
 
 /// Where the model stops a run with one trap's fault code
@@ -1228,6 +1232,83 @@ impl TrapPlaces {
 
     pub fn place(&self) -> &TrapPlace {
         &self.place
+    }
+}
+
+/// The number of a [`FaultSite`], its place in [`Meta::sites`] from 1, which a failed build
+/// leaves in the successor's first word and a claim carries as `SiteRef::Table`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteNumber(std::num::NonZeroU32);
+
+impl SiteNumber {
+    /// The number of the site at `index`, none past what an id holds
+    pub fn at(index: usize) -> Option<Self> {
+        let number = u32::try_from(index).ok()?.checked_add(1)?;
+        std::num::NonZeroU32::new(number).map(Self)
+    }
+
+    /// The number `site` gives, none where it is no number of a table
+    pub fn of(site: warpspec_abi::SiteRef) -> Option<Self> {
+        let warpspec_abi::SiteRef::Table(number) = site else {
+            return None;
+        };
+        let number = u32::try_from(number).ok()?;
+        std::num::NonZeroU32::new(number).map(Self)
+    }
+
+    /// The site's place in the table
+    pub fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+
+    pub fn site(self) -> warpspec_abi::SiteRef {
+        warpspec_abi::SiteRef::Table(self.0.get().into())
+    }
+}
+
+impl Meta {
+    /// The value the build that left `site` could not fit, none where it names no such value
+    pub fn misfit(&self, site: warpspec_abi::SiteRef) -> Option<&Misfit> {
+        self.sites
+            .get(SiteNumber::of(site)?.index())?
+            .misfit
+            .as_ref()
+    }
+}
+
+/// A value a step of Next makes that its place in the state or a register cannot hold
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Misfit {
+    pub kind: MisfitKind,
+    /// The state variable the value was for, or the operator that made it
+    pub at: String,
+    /// What fits there, such as `at most 92 elements`
+    pub detail: String,
+}
+
+/// What about a value did not fit
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MisfitKind {
+    /// An integer outside the range
+    Int,
+    /// A sequence longer than there is room for
+    SeqLen,
+    /// A set with more members than there is room for
+    SetCap,
+    /// A value the form has no code for
+    Value,
+}
+
+impl std::fmt::Display for Misfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            MisfitKind::Int => "an integer",
+            MisfitKind::SeqLen => "a sequence",
+            MisfitKind::SetCap => "a set",
+            MisfitKind::Value => "a value",
+        };
+        write!(f, "{what} in {} ({})", self.at, self.detail)
     }
 }
 

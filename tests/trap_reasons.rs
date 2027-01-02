@@ -210,6 +210,111 @@ fn a_stop_names_its_check_only_where_the_model_has_no_other_for_it() {
     }
 }
 
+#[test]
+fn a_value_that_does_not_fit_is_named_with_its_limit() {
+    let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("cache");
+    let (tla, cfg) = write_case(
+        &dir,
+        "Misfit",
+        "EXTENDS Integers, Sequences\n\
+         VARIABLES q, r\n\
+         Init == q = <<>> /\\ r = <<>>\n\
+         Next == q' = q /\\ r' = Append(r, 2)",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    // the second run reads the names from the cached image
+    for run in ["cold", "cached"] {
+        let out = run_check_cached(&tla, &cfg, "jit", &cache, &[]);
+        assert_eq!(out.status.code(), Some(1), "{run}: {out:?}");
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{run}: {v}");
+        let cause = &v["error"]["cause"];
+        assert_eq!(cause["kind"], "seq_len", "{run}: {v}");
+        assert_eq!(cause["at"], "r", "{run}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        let named = format!(": a sequence in r ({})", cause["detail"].as_str().unwrap());
+        assert!(msg.contains(&named), "{run}: {msg}");
+    }
+}
+
+/// Every kind of value that can outgrow its room, with the cause a stop gives
+#[test]
+fn each_value_that_outgrows_its_room_is_named() {
+    let dir = TempDir::new().unwrap();
+    for (name, body, kind, at) in [
+        (
+            "SeqAppend",
+            "VARIABLE q\nInit == q = <<>>\nNext == q' = Append(q, Len(q))",
+            "seq_len",
+            "Append",
+        ),
+        (
+            "SeqAppendTwo",
+            "VARIABLES q, r\n\
+             Init == q = <<>> /\\ r = <<>>\n\
+             Next == (q' = Append(q, 1) /\\ r' = r) \\/ (r' = Append(r, 2) /\\ q' = q)",
+            "seq_len",
+            "q",
+        ),
+        (
+            "SeqConcat",
+            "VARIABLE q\nInit == q = <<1>>\nNext == q' = q \\o q",
+            "seq_len",
+            "\\o",
+        ),
+        (
+            "SeqInRec",
+            "VARIABLE r\n\
+             Init == r = [log |-> <<>>, n |-> 0]\n\
+             Next == r' = [r EXCEPT !.log = Append(@, 3)]",
+            "seq_len",
+            "r",
+        ),
+        (
+            "SeqFun",
+            "VARIABLE f\n\
+             Init == f = [i \\in 1..2 |-> <<>>]\n\
+             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i] = Append(@, i)]",
+            "seq_len",
+            "Append",
+        ),
+        (
+            "SetGrow",
+            "VARIABLES s, n\n\
+             Init == s = {} /\\ n = 0\n\
+             Next == n' = n + 1 /\\ s' = s \\cup {n * 1000}",
+            "value",
+            "s",
+        ),
+        (
+            "SeqBig",
+            "VARIABLES q, n\n\
+             Init == q = <<>> /\\ n = 1\n\
+             Next == n' = (n * 7) % 1000003 /\\ q' = Append(q, n)",
+            "int",
+            "n",
+        ),
+    ] {
+        let (tla, cfg) = write_case(
+            &dir,
+            name,
+            &format!("EXTENDS Integers, Sequences\n{body}"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let out = run_check(&tla, &cfg, "jit", &["--seq-words", "1", "--no-auto-widen"]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{name}: {v}");
+        let cause = &v["error"]["cause"];
+        assert_eq!(cause["kind"], kind, "{name}: {v}");
+        assert_eq!(cause["at"], at, "{name}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        let limit = format!(" {at} ({})", cause["detail"].as_str().unwrap());
+        assert!(msg.contains(&limit), "{name}: {msg}");
+    }
+}
+
 fn run_check_cached(
     tla: &str,
     cfg: &str,

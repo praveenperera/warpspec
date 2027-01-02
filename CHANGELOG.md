@@ -10,7 +10,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
-- Checkpoints saved by earlier versions are refused. Start those checks again.
+- Checkpoints saved by 0.4.0 and earlier are refused. Finish the run with the release that saved it, or start the check again.
+- The runner built from `crates/host` no longer has `gen-gpu-bfs`, `gpu-bfs`, `lm-gpu-bfs`, `fp-bench` or `pcie-bench`, and its `gen-cpu-bfs` refuses `--inline`. Use `warpspec check --gpu` to run the GPU search.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
@@ -26,7 +27,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
 - These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
 - An action can test `ENABLED`, as in `Next == ENABLED A /\ B`, and a set of strings can be compared with a set that may also hold model values.
-- When a compiled check is refused or stops, the message says more of why. It names the definition that holds a lazy function and the code that reads it whole, and the places in the model that could have stopped the search.
+- When a compiled check is refused or stops, the message says more of why. It names the definition that holds a lazy function and the code that reads it whole, and the places in the model that could have stopped the search. A forced compiled check that stops on a value too large for the state encoding names the variable or operator and the limit, as 0.4.0 did.
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.
 - `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.

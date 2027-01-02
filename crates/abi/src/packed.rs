@@ -597,6 +597,23 @@ pub enum SiteRef {
     None,
 }
 
+impl SiteRef {
+    /// The word that names this site, which [`classify_site`] reads back
+    #[inline]
+    pub const fn word(self) -> u64 {
+        match self {
+            Self::EvalError => 0,
+            Self::Table(id) => id,
+            Self::Generated => GENERATED_SITE,
+            Self::Composed => COMPOSED_SITE,
+            Self::Incomplete => INCOMPLETE_SITE,
+            Self::Fork => FORK_SITE,
+            Self::Truncated => TRUNCATED_SITE,
+            Self::None => NO_SITE,
+        }
+    }
+}
+
 #[inline]
 pub const fn classify_site(site: u64) -> SiteRef {
     match site {

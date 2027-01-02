@@ -6,7 +6,7 @@ use warpspec_value::canon::CanonValue;
 
 use super::super::rep::{Keys, Kind, Rep};
 use super::super::stop::{LR, bug, carry};
-use super::{Ctx, u64v};
+use super::{At, Ctx, Room, u64v};
 use crate::pipeline::core_ir::CoreVal;
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
@@ -130,8 +130,9 @@ impl<'m> Ctx<'m> {
                     self.tuple_parts(mode, val, sort, rs.iter().map(|r| (r, e.as_ref())))?;
                 match (spec.pack, mode) {
                     (Some(id), Conversion::Block(b)) => {
-                        u.seq_pack(id)
-                            .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None))
+                        u.seq_pack(id).pack_elems(b, &parts, &|b, ok| {
+                            self.guard_fail(b, ok, At::Room(Room::Forms))
+                        })
                     }
                     (Some(id), Conversion::Pure) => Ok(u.seq_pack(id).pack_elems_pure(&parts)?),
                     (None, _) => Ok(Rep::seq(e, spec.cap, parts, u)?),
@@ -189,11 +190,11 @@ impl<'m> Ctx<'m> {
         let u = self.u();
         match (from, rep) {
             (_, Rep::Handle) => self.interned(b, from, val),
-            (Rep::Handle, _) => self.typed(b, val, rep, None),
+            (Rep::Handle, _) => self.typed(b, val, rep, At::Room(Room::Forms)),
             (Rep::Set(_) | Rep::Mask(_), Rep::Mask(target)) => {
                 let (bits, inside) = self.remap(b, val, from, *target)?;
                 if let Some(inside) = inside {
-                    self.guard_fail(b, inside, None)?;
+                    self.guard_fail(b, inside, At::Room(Room::Forms))?;
                 }
                 Ok(bits)
             }
@@ -237,7 +238,11 @@ impl<'m> Ctx<'m> {
                 let src = b.share("set_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
                 if *fcap > *tcap {
-                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                    self.guard_fail(
+                        b,
+                        len.clone().le(u64v(u64::from(*tcap)))?,
+                        At::Room(Room::Members(*tcap)),
+                    )?;
                 }
                 let esort = if let Sort::Set(e) = sort {
                     e.as_ref()
@@ -262,10 +267,14 @@ impl<'m> Ctx<'m> {
                     None => b.share("len", src.clone().field(0)?)?,
                 };
                 if fspec.cap > tspec.cap {
-                    self.guard_fail(b, len.clone().le(u64v(u64::from(tspec.cap)))?, None)?;
+                    self.guard_fail(
+                        b,
+                        len.clone().le(u64v(u64::from(tspec.cap)))?,
+                        At::Room(Room::Elements(tspec.cap)),
+                    )?;
                 }
                 if fspec.cap == 0 || tspec.cap == 0 {
-                    self.guard_fail(b, len.eq(u64v(0))?, None)?;
+                    self.guard_fail(b, len.eq(u64v(0))?, At::Room(Room::Elements(0)))?;
                     return Ok(rep.zero(u)?);
                 }
                 let esort = if let Sort::Seq(e) = sort {
@@ -285,7 +294,7 @@ impl<'m> Ctx<'m> {
                             let item = held.hold(self.coerce_in(b, item, fe, esort, te))?;
                             if !tpack.elem.always_fits() {
                                 let ok = tpack.elem.fits(&item)?;
-                                held.hold(self.guard_fail(b, ok, None))?;
+                                held.hold(self.guard_fail(b, ok, At::Room(Room::Forms)))?;
                             }
                             let code = tpack.elem.encode(&item)?;
                             let updated = tpack.push_raw(b, &out.get(), &i, code)?;
@@ -313,7 +322,7 @@ impl<'m> Ctx<'m> {
                     Some(fid) => u.seq_pack(fid).len(&src)?,
                     None => src.clone().field(0)?,
                 };
-                self.guard_fail(b, len.eq(u64v(ts.len() as u64))?, None)?;
+                self.guard_fail(b, len.eq(u64v(ts.len() as u64))?, At::Room(Room::Forms))?;
                 let esort = if let Sort::Seq(e) = sort {
                     e.as_ref()
                 } else {
@@ -338,7 +347,9 @@ impl<'m> Ctx<'m> {
                     let tag = StagedVal::u32(super::super::rep::index(i)?);
                     let active = src.clone().field(0)?.eq(tag)?;
                     if !targets.iter().any(|target| target.same_fields(row)) {
-                        carry(|held| b.if_then(active, |b| held.hold(self.fail(b, None))))?;
+                        carry(|held| {
+                            b.if_then(active, |b| held.hold(self.fail(b, At::Room(Room::Forms))))
+                        })?;
                         continue;
                     }
                     let value = src.clone().field(super::super::rep::index(i + 1)?)?;
