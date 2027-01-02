@@ -1,0 +1,259 @@
+//! Operators on a value whose kind is known only while the check runs. An operator that needs a
+//! Boolean, a set, a sequence, a record or a function once refused to compile where the static
+//! sort was not exactly the one it expected, so a forced compiled search, and every `--compact`
+//! or `--spill` one, stopped without an answer. Each answer here is TLC's (tla2tools.jar,
+//! `-workers 1`): its exit, totals and trace
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::evaluation_order::{Answer, assert_answer};
+use crate::gen_error_class::check_every_mode;
+use crate::harness::AUTO_COLD;
+use crate::support::{check, check_modes, write_spec};
+
+/// A module's body and the lines of its cfg past INIT, NEXT and CHECK_DEADLOCK
+struct Case {
+    body: &'static str,
+    cfg: &'static str,
+    want: Want,
+}
+
+/// How TLC ends, with its distinct states, generated states and depth
+enum Want {
+    Passes((u64, u64, u64)),
+    /// Exit 12 for the invariant, each state of the trace by what TLC prints for its variables
+    Violates(&'static str, (u64, u64, u64), &'static [&'static str]),
+    /// An error evaluating the invariant
+    Fails(i32, &'static str, (u64, u64, u64), &'static [&'static str]),
+    /// An error computing the initial states or a successor, by the report's kind
+    Stops(i32, &'static str, (u64, u64, u64), &'static [&'static str]),
+}
+
+/// Requires TLC's whole answer on the interpreter, the default backend and the JIT under every
+/// storage
+fn agrees(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        for backend in ["interp", AUTO_COLD] {
+            let (spec, conf) = write_spec(dir, "M", tla, cfg);
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_case(backend, code, &v);
+        }
+        for (at, (code, v)) in check_modes(tla, cfg, &[], "jit") {
+            assert_case(&format!("jit {at}"), code, &v);
+        }
+    });
+}
+
+/// Requires it of both compiled backends too, which takes a compile by `rustc` for each storage
+fn agrees_everywhere(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        check_every_mode(dir, "M", tla, cfg, assert_case);
+    });
+}
+
+type Assert<'a> = &'a mut dyn FnMut(&str, Option<i32>, &Value);
+
+fn agrees_on(case: Case, run: impl FnOnce(&Path, &str, &str, Assert<'_>)) {
+    let states = |trace: &[&str]| -> Vec<Value> {
+        (trace.iter())
+            .map(|s| serde_json::from_str(s).expect("a state"))
+            .collect()
+    };
+    let (trace, want);
+    let want = match case.want {
+        Want::Passes(totals) => Answer::passed(totals),
+        Want::Violates(name, totals, steps) => {
+            trace = states(steps);
+            want = Answer::violated(name, totals, &trace);
+            want
+        }
+        Want::Fails(exit, name, totals, steps) => {
+            trace = states(steps);
+            want = Answer::invariant_error(exit, name, totals, &trace);
+            want
+        }
+        Want::Stops(exit, kind, totals, steps) => {
+            trace = states(steps);
+            want = Answer::error(exit, kind, totals, &trace);
+            want
+        }
+    };
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\n{}\n====\n",
+        case.body
+    );
+    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{}\n", case.cfg);
+    let dir = tempfile::tempdir().expect("temp dir");
+    run(dir.path(), &tla, &cfg, &mut |at, code, v| {
+        assert_answer(at, code, v, &want);
+    });
+}
+
+crate::support::case_tests! {
+    /// TLC tests the value an invariant gave, and fails on one that is no Boolean
+    an_invariant_that_is_no_boolean, agrees;
+    one_arm => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == IF x = 2 THEN 5 ELSE TRUE"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    always => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == x + 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(75, "Inv", (1, 1, 1), &[r#"{"x":"0"}"#]),
+    },
+    a_set => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == IF x = 1 THEN {} ELSE x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    later_invariant => Case {
+        body: r#"VARIABLE x
+Init == x = TRUE
+Next == x' = FALSE \/ x' = 3
+A == TRUE
+Inv == x = x /\ A
+B == x"#,
+        cfg: "INVARIANTS A Inv B",
+        want: Want::Violates("B", (2, 2, 2), &[r#"{"x":"TRUE"}"#, r#"{"x":"FALSE"}"#]),
+    },
+    state_part => Case {
+        body: r#"VARIABLE x
+Init == x = <<TRUE>>
+Next == x' \in {<<3>>, <<TRUE, 1>>}
+Inv == x[1]"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 2, 2), &[r#"{"x":"<<TRUE>>"}"#, r#"{"x":"<<3>>"}"#]),
+    },
+    first_conjunct => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == (IF x = 1 THEN 7 ELSE TRUE) /\ (x < 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    symmetry => Case {
+        body: r#"CONSTANT P
+VARIABLE x
+Init == x \in [P -> {0}]
+Next == \E p \in P: x' = [x EXCEPT ![p] = 1]
+S == Permutations(P)
+Inv == IF \A p \in P : x[p] = 1 THEN x ELSE TRUE"#,
+        cfg: "CONSTANT P = {a, b}\nSYMMETRY S\nINVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 5, 3), &[r#"{"x":"(a :> 0 @@ b :> 0)"}"#, r#"{"x":"(a :> 1 @@ b :> 0)"}"#, r#"{"x":"(a :> 1 @@ b :> 1)"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC asks that a bound is a set before it evaluates the next one. The loop over the
+    /// members once raised the error without saying it was TLC's
+    a_bound_that_is_no_set, agrees;
+    exists_order => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == \E i \in (IF x = 1 THEN x ELSE {1}), j \in (IF x = 1 THEN <<1>>[2] ELSE {1}) : x' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    exists_reordered => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == \E j \in (IF x = 1 THEN <<1>>[2] ELSE {1}), i \in (IF x = 1 THEN x ELSE {1}) : x' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    assigned_in => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x' \in (IF x = 1 THEN <<1>> ELSE {1}) \/ x' = 7"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    state_part => Case {
+        body: r#"VARIABLE x
+Init == x = <<0, {1}>>
+Next == \E i \in x[2] : x' = IF i = 2 THEN <<1, 1>> ELSE <<1, {2}>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 3), &[r#"{"x":"<<0, {1}>>"}"#, r#"{"x":"<<1, {2}>>"}"#, r#"{"x":"<<1, 1>>"}"#]),
+    },
+    past_an_empty_bound => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == \A i \in {}, j \in (IF x = 1 THEN 1 ELSE {1}) : i = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    filter => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == {i \in (IF x = 2 THEN "a" ELSE {1}) : i = 1} = {1}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    map => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == {i + 1 : i \in (IF x = 2 THEN [a |-> 1] ELSE {1})} = {2}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    choose => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == (CHOOSE i \in (IF x = 2 THEN x ELSE {1}) : TRUE) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    constructor => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == [i \in (IF x = 2 THEN x ELSE {1}) |-> 0] = <<0>>"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    function_set_domain => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == Cardinality([(IF x = 1 THEN 1 ELSE {1}) -> {1}]) = 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+    function_set_range => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == [1..1 -> (IF x = 1 THEN 1 ELSE {1})] = {<<1>>}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// One case of each rule on the `rustc` runner too
+    both_compiled_backends, agrees_everywhere;
+    bound_that_is_no_set => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == \E i \in (IF x = 1 THEN x ELSE {1}), j \in (IF x = 1 THEN <<1>>[2] ELSE {1}) : x' = i"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#]),
+    },
+}
