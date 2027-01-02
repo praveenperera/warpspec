@@ -69,6 +69,23 @@ pub(crate) struct Cuda {
     pub install: nvrtc::Policy,
 }
 
+impl Cuda {
+    /// The GPU of a command line that names `device`, allows an NVRTC download when it is
+    /// `granted` and `talks` to a person, with what the environment adds
+    pub(crate) fn read(
+        device: Option<u16>,
+        granted: bool,
+        talks: bool,
+        env: &impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            compiler: cuda_backend(env)?,
+            device,
+            install: nvrtc::Policy::of(granted || installs_nvrtc(env)?, talks),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UsageError {
     dfid: bool,
@@ -752,15 +769,9 @@ impl Check {
             json,
             dfid: self.dfid.is_some(),
         };
-        let cuda = || -> Result<Cuda, UsageError> {
-            Ok(Cuda {
-                compiler: cuda_backend(&env).map_err(err)?,
-                device: self.gpu_device,
-                install: nvrtc::Policy::of(
-                    self.install_nvrtc || installs_nvrtc(&env).map_err(err)?,
-                    !self.json && !self.quiet,
-                ),
-            })
+        let cuda = || {
+            let talks = !self.json && !self.quiet;
+            Cuda::read(self.gpu_device, self.install_nvrtc, talks, &env).map_err(err)
         };
         let backend = if self.gpu {
             Backend::Gpu { cuda: cuda()? }

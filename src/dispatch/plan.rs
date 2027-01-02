@@ -437,8 +437,14 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             Backend::Gpu { .. } => false,
         },
         streams_from_interpreter: !matches!(r.mode, Mode::Continue)
-            && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
-                || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+            && (matches!(
+                r.backend,
+                Backend::Cpu(Cpu::Auto | Cpu::Interp)
+                    | Backend::Automatic {
+                        cpu: Cpu::Auto | Cpu::Interp,
+                        ..
+                    }
+            ) || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
     })
 }
 

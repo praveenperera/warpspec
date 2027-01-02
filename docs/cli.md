@@ -412,7 +412,7 @@ The manifest gives the intermediate code format, `skip_liveness`, and each file'
 
 ## `warpspec tlc`
 
-Use TLC's command line, signed 32-bit arithmetic and exit codes. This command runs on the CPU and defaults to breadth-first search. Give the module name with or without `.tla`. The default configuration is the adjacent `.cfg` file. For a relative `-config` name, warpspec looks in the working directory first and then beside the spec.
+Use TLC's command line, signed 32-bit arithmetic and exit codes. It defaults to breadth-first search. As in `check`, a GPU runs the search or `-simulate` if it can, unless you name an engine with `--cpu-backend`. `-dfid`, `-continue`, `-generate`, `-dump`, `-coverage` and `-simulate` with `file=PREFIX` run on the CPU. So do all checks with `WARPSPEC_NO_GPU=1`. Give the module name with or without `.tla`. The default configuration is the adjacent `.cfg` file. For a relative `-config` name, warpspec looks in the working directory first and then beside the spec.
 
 ```bash
 warpspec tlc -workers auto -config MC.cfg MySpec.tla

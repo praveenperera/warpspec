@@ -3,7 +3,7 @@ use crate::{
     dispatch::tier0::RacePolicy,
     java::ModulePath,
     request::{
-        self, Asked, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage,
+        self, Asked, Backend, Cuda, Depth, Effects, Features, Mode, Output, Request, Seed, Storage,
         Table, Walk,
         dumps::{Dumps, StateDump},
     },
@@ -601,6 +601,12 @@ fn parse(
     let env = |key: &str| std::env::var_os(key);
     let cpu_choice = request::CpuChoice::of_tlc(cpu);
     let cpu = request::cpu_backend(cpu, &env).map_err(ArgError::Tlc)?;
+    // what only the CPU writes or orders as TLC does, so no GPU is looked for
+    let on_cpu = match &mode {
+        Mode::Dfid(_) => true,
+        Mode::Walk(walk) => walk.generate || walk.file.is_some(),
+        Mode::Bfs | Mode::Continue => dumps.state.is_some() || dumps.coverage,
+    };
     let storage = Storage {
         table: Table::Growing,
         spill: None,
@@ -610,7 +616,12 @@ fn parse(
     let compile = request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?;
     let (backend, race_policy) = RacePolicy::resolve(
         &Asked {
-            backend: Backend::Cpu(cpu),
+            backend: if on_cpu {
+                Backend::Cpu(cpu)
+            } else {
+                let cuda = Cuda::read(None, false, !tool, &env).map_err(ArgError::Tlc)?;
+                Backend::Automatic { cpu, cuda }
+            },
             mode: &mode,
             storage: &storage,
             compile: &compile,
@@ -964,6 +975,34 @@ pub(crate) mod tests {
                 NonZeroU64::new(4_000_000).unwrap()
             ))
         );
+    }
+
+    /// A GPU may take what it can answer as TLC does, which leaves out the depth-first search,
+    /// the files of every state or behavior, the coverage counts and `-generate`
+    #[test]
+    fn a_gpu_may_take_the_plain_search_and_walks() {
+        let gpu_may = |args: &[&str]| match request(args).backend {
+            Backend::Automatic { .. } => true,
+            Backend::Cpu(_) => false,
+            Backend::Gpu { .. } => panic!("{args:?} requires a GPU"),
+        };
+        for args in [
+            &["S"][..],
+            &["-workers", "4", "S"],
+            &["-simulate", "S"],
+            &["-simulate", "num=3", "S"],
+        ] {
+            assert!(gpu_may(args), "{args:?}");
+        }
+        for args in [
+            &["-dfid", "3", "S"][..],
+            &["-dump", "states", "S"],
+            &["-coverage", "1", "S"],
+            &["-generate", "S"],
+            &["-simulate", "num=3,file=walk", "S"],
+        ] {
+            assert!(!gpu_may(args), "{args:?}");
+        }
     }
 
     #[test]
