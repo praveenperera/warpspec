@@ -737,15 +737,24 @@ pub fn apply<'s, S: Build + ?Sized, E: OpErr>(
     f: S::Ref<'s>,
     x: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    let g = fcn(s, f, "function application")?;
-    match find::<S, E>(s, f, g, x, "function application")? {
-        Some(i) => Ok(g.val_child(i).clone()),
-        None => Err(OpFault::NotInDomain {
+    applied::<S, E>(s, f, x)?.ok_or_else(|| {
+        OpFault::NotInDomain {
             arg: to_tlc_string(s, x),
             func: to_tlc_string(s, f),
         }
-        .into()),
-    }
+        .into()
+    })
+}
+
+/// `f[x]`, or none outside `DOMAIN f`, for a caller that needs no message naming both
+pub fn applied<'s, S: Build + ?Sized, E: OpErr>(
+    s: &'s S,
+    f: S::Ref<'s>,
+    x: S::Ref<'s>,
+) -> Result<Option<S::Child>, E> {
+    let g = fcn(s, f, "function application")?;
+    let at = find::<S, E>(s, f, g, x, "function application")?;
+    Ok(at.map(|i| g.val_child(i).clone()))
 }
 
 /// `r.name`, which TLC evaluates as `r["name"]`, so it also applies a function whose domain

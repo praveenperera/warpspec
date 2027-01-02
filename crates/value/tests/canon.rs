@@ -332,6 +332,16 @@ fn an_untyped_model_value_never_erases_a_constraint() {
         ops::apply::<_, OpError>(&t, &f, &v.int(3)),
         Err(OpError::Decline(Decline::Incomparable { .. }))
     ));
+    // the same without TLC's message
+    assert_eq!(
+        ops::applied::<_, OpError>(&t, &f, &v.model("a_1")),
+        Ok(Some(v.int(1)))
+    );
+    assert_eq!(ops::applied::<_, OpError>(&t, &f, &v.model("n")), Ok(None));
+    assert!(matches!(
+        ops::applied::<_, OpError>(&t, &f, &v.int(3)),
+        Err(OpError::Decline(Decline::Incomparable { .. }))
+    ));
 }
 
 #[test]

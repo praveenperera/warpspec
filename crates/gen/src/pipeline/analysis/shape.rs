@@ -315,10 +315,9 @@ impl<'t, C: Claim> Shapes<'t, C> {
     /// The values of the functions of `f` at `key`
     pub fn apply(&mut self, f: ShapeId<C>, key: ShapeId<C>) -> ShapeId<C> {
         if let (Some(g), Some(k)) = (self.known(f), self.known(key)) {
-            let at = canon::apply::<_, OpError>(self.tree, g, k);
-            return match at {
-                Ok(v) => self.value(v),
-                Err(_) => Self::BOTTOM,
+            return match canon::applied::<_, OpError>(self.tree, g, k) {
+                Ok(Some(v)) => self.value(v),
+                Ok(None) | Err(_) => Self::BOTTOM,
             };
         }
         let f = self.open(f);
@@ -364,7 +363,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
                     match (v.node(), &keys) {
                         (Node::Seq(_) | Node::Rec(_) | Node::Fun(_), Some(ks)) => {
                             for k in ks {
-                                if let Ok(x) = canon::apply::<_, OpError>(self.tree, v, k) {
+                                if let Ok(Some(x)) = canon::applied::<_, OpError>(self.tree, v, k) {
                                     out.push(x);
                                 }
                             }
