@@ -276,11 +276,6 @@ Later == LET S == []<>(x = 1) IN x # 1\nAny(a) == a\nCan(a) == ENABLED a\n";
                     let why = "TLC cannot handle this conjunct of the spec";
                     assert!(message.contains(why), "{at}");
                 }
-                // the JIT evaluates no ENABLED in an initial predicate
-                Some(_) if backend == "jit" && init.contains("x'") => {
-                    assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                }
                 Some(answer) => {
                     assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
                     assert_eq!(crate::harness::counts(&v), answer, "{at}");
