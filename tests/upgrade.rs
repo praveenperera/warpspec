@@ -440,6 +440,31 @@ fn verified_release_replaces_the_binary() {
     );
 }
 
+/// An older release's separate generator program beside the binary is not the upgrade's to touch
+#[cfg(unix)]
+#[test]
+fn an_upgrade_leaves_an_old_generator_program_alone() {
+    let server = Server::start();
+    let t = tmp();
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    server.latest("v99.0.0");
+    publish(&server, t.path(), "v99.0.0");
+    let generator = bin.join("tla-gpu-gen");
+    std::fs::write(&generator, "legacy generator").unwrap();
+
+    let out = upgrade(&server, &exe, t.path(), &["--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(&exe).unwrap(),
+        fake_binary("99.0.0")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&generator).unwrap(),
+        "legacy generator"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn already_latest_downloads_nothing() {

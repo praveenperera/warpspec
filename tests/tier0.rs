@@ -309,6 +309,11 @@ fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
     assert_eq!(outcome(&v), "promoted", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(counts(&v), (64, 193, 7));
+    assert_eq!(v["tier0"]["reason"], "more than 5 distinct states", "{v}");
+    assert!(
+        v["tier0"]["seconds"].as_f64().is_some_and(|s| s > 0.0),
+        "{v}"
+    );
 }
 
 #[test]

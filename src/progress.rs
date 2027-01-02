@@ -718,6 +718,25 @@ mod tests {
     }
 
     #[test]
+    fn the_interval_variable_overrides_both_delays() {
+        let default = Cadence {
+            first: Duration::from_secs(3),
+            every: Duration::from_secs(60),
+        };
+        for ignored in [None, Some("nope"), Some("0")] {
+            assert_eq!(Cadence::with_override(default, ignored), default);
+        }
+        let half = Duration::from_millis(500);
+        assert_eq!(
+            Cadence::with_override(default, Some("0.5")),
+            Cadence {
+                first: half,
+                every: half
+            }
+        );
+    }
+
+    #[test]
     fn human_lines_name_the_counts_and_the_rate() {
         let tick = Tick {
             notice: None,

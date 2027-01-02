@@ -110,6 +110,30 @@ fn continued_search_reports_shortest_traces() {
     }
 }
 
+/// A failure whose trace is longer than `--trace-limit` keeps its place and counts, and the
+/// report says why it shows no trace
+#[test]
+fn a_continued_failure_says_why_its_trace_is_left_out() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+        let args = ["--continue", "--trace-limit", "1", "--cpu-backend", backend];
+        let r = run(check(&dir).args(args), 12);
+        assert_eq!(r["stats"]["generated"], 4, "{r}");
+        assert_eq!(r["violations"][0]["name"], "Inv", "{r}");
+        assert_eq!(r["violations"][0]["depth"], 3, "{r}");
+        assert!(r["violations"][0]["trace"].is_null(), "{r}");
+        assert_eq!(
+            r["violations"][0]["trace_error"],
+            "trace exceeds --trace-limit"
+        );
+    }
+}
+
 #[test]
 fn continued_next_error_reuses_the_admitted_trace() {
     let dir = model();

@@ -916,6 +916,26 @@ mod tests {
     }
 
     #[test]
+    fn cache_limits_are_byte_counts_or_unlimited() {
+        for (text, bytes) in [
+            ("0", 0),
+            ("128M", 128 << 20),
+            ("2GiB", 2 << 30),
+            ("1_024K", 1 << 20),
+        ] {
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Bytes(bytes)), "{text}");
+        }
+        for text in ["unlimited", "UNLIMITED"] {
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Unlimited), "{text}");
+        }
+        for text in ["", "-1", "5Q", "lots", "99999999999T"] {
+            let error =
+                format!("{text:?} is not a byte count (such as 128M, 2G, 0) or `unlimited`");
+            assert_eq!(parse_limit(text), Err(error));
+        }
+    }
+
+    #[test]
     fn only_an_automatic_temporary_limit_permits_fallback() {
         use std::num::NonZeroU64;
         use warpspec_gen::pipeline::types::GenerationLimit;

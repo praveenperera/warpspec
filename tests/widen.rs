@@ -146,6 +146,33 @@ fn intermediate_sequences_and_pruned_successors_keep_every_element() {
     }
 }
 
+/// The bound on another sequence still sizes it where no flag asks for more room
+#[test]
+fn cap_room_keeps_the_bounds_after_the_cap_it_widens() {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
+        // TLC: Safe fails on Grow's pruned successor, s with 26 elements, while t's Len <= 30
+        // still sizes t for Init's 27 elements
+        let v = check("CapRoomDropsBound", backend, &[], 12);
+        assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), [25, 26], "{backend}: {v}");
+    }
+}
+
+/// A successor past the usual width and one that breaks Inv share a level, on one thread or many
+#[test]
+fn a_violation_beside_a_wide_successor_is_reported_on_any_thread_count() {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
+        for threads in ["1", "8"] {
+            let v = check("WidenSameLevel", backend, &["--threads", threads], 12);
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "{backend}, {threads}: {v}"
+            );
+            assert_eq!(trace_of(&v, "x"), [0, 1], "{backend}, {threads}: {v}");
+        }
+    }
+}
+
 /// Infinite domains and identity-sensitive values require the interpreter
 #[test]
 fn wide_and_mixed_values_keep_tlc_counts() {

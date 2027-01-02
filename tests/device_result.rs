@@ -1757,6 +1757,133 @@ fn a_raising_constraint_names_its_check() {
     ));
 }
 
+/// An ACTION_CONSTRAINT that raises, reached with no state constraint before it, names itself
+#[test]
+fn a_raising_action_constraint_names_its_check() {
+    let m = meta(vec![1], true);
+    let dev = || Device {
+        stream: None,
+        next: |_| {
+            vec![build(
+                2,
+                0,
+                Candidate::BeforeInsertion {
+                    check: BeforeInsertion::ActionConstraint(0),
+                    state: vec![7],
+                    site: warpspec_abi::GENERATED_SITE,
+                    raised: RaisedKind::Module,
+                },
+            )]
+        },
+        inv: no_inv,
+    };
+    let moves: warpspec_abi::wire::NonEmpty = "Moves".to_owned().try_into().unwrap();
+    let names = ConstraintNames {
+        state: Vec::new(),
+        action: vec![moves.clone()],
+    };
+    let admitted = DeviceRequest::new(
+        Backend::Metal,
+        claim_request(true),
+        &m,
+        names,
+        NonZeroU64::new(10).unwrap(),
+    )
+    .unwrap();
+    let search = level_search(&m, &dev(), None);
+    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let exit = settle(&admitted, Ok(search), &mut tracer).unwrap();
+    assert_eq!(
+        exit.claim().outcome(),
+        &SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+            history: History {
+                roots: vec![new(1)],
+                rows: vec![row(0, vec![at(2, 0, 7, Admission::BeforeInsertion)])],
+            },
+            failure: ExpansionFault::Check(SuccessorCheck::ActionConstraint {
+                which: Check {
+                    index: 0,
+                    name: moves,
+                },
+                fault: Fault {
+                    site: warpspec_abi::GENERATED_SITE,
+                    raised: RaisedKind::Module,
+                },
+            }),
+            step: None,
+        }))
+    );
+    // with no names, the same failure cannot be reported
+    let search = level_search(&m, &dev(), None);
+    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    assert!(matches!(
+        settle(&request(&m), Ok(search), &mut tracer),
+        Err(DeviceStop::Evidence(Evidence::UnnamedActionConstraint(0)))
+    ));
+}
+
+/// A code for an invariant the model does not have is damage on a kept and a pruned successor,
+/// never a violation, and a deadlock bit beside it is no deadlock
+#[test]
+fn an_invariant_code_outside_the_model_is_no_verdict() {
+    for next in [(|_| vec![kept(0, 1, 99)]) as Next, |_| {
+        vec![pruned(0, 1, 99)]
+    }] {
+        let m = meta(vec![0], true);
+        let dev = || Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        let stop = run(&m, dev(), None).expect_err("an unknown invariant settled");
+        assert!(
+            matches!(
+                stop,
+                DeviceStop::Evidence(Evidence::UnknownInvariant(98) | Evidence::Code(99))
+            ),
+            "{stop:?}"
+        );
+        let mut beside = level_search(&m, &dev(), None);
+        beside.stop = Some(Stop::new(ERR_INVARIANT | ERR_DEADLOCK, 99));
+        let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+        let stop = settle(&request(&m), Ok(beside), &mut tracer)
+            .expect_err("an unknown invariant beside a deadlock settled");
+        assert!(stop.decline_blocker().is_none(), "{stop:?}");
+    }
+    // an invariant bit whose code names none, on a search where every invariant holds
+    for err in [ERR_INVARIANT, ERR_INVARIANT | ERR_DEADLOCK] {
+        let m = meta(vec![0], true);
+        let dev = || Device {
+            stream: None,
+            next: counter,
+            inv: no_inv,
+        };
+        let mut search = level_search(&m, &dev(), None);
+        search.stop = Some(Stop::new(err, 0));
+        let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+        let stop = settle(&request(&m), Ok(search), &mut tracer)
+            .expect_err("an invariant failure without a code settled");
+        assert!(stop.decline_blocker().is_none(), "{stop:?}");
+    }
+}
+
+/// The GPU and the CPU engines say the same of a VIEW that fails on an initial state
+#[test]
+fn the_gpu_and_the_drivers_name_the_init_view_error_alike() {
+    assert_eq!(
+        lir_meta::INIT_VIEW_ERROR,
+        warpspec_host::generated::INIT_VIEW_ERROR
+    );
+}
+
+#[test]
+fn the_lowering_and_the_drivers_agree_on_the_widest_state() {
+    assert_eq!(
+        warpspec_lir::cpu::MAX_WORDS,
+        warpspec_host::model_abi::MAX_WORDS
+    );
+}
+
 #[test]
 fn a_fully_pruned_init_passes_with_depth_one() {
     let mut m = meta(Vec::new(), true);

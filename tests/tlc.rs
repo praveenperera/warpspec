@@ -6456,6 +6456,22 @@ state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
 <<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, \
 <<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>}]\n\n====";
 
+const DUMPS_CYCLE_TLA: &str = "---- MODULE t ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t\
+[action |-> {<<<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
+[name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>>>, \
+<<<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>>>, \
+<<<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>, [name |-> \"Back\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 72, module |-> \"Dumps\"]], \
+<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>>>, \
+<<<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>>>, \
+<<<<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>, [name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>>>, \
+<<<<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>, [name |-> \"Back\", location |-> [beginLine |-> 8, beginColumn |-> 9, endLine |-> 8, endColumn |-> 72, module |-> \"Dumps\"]], \
+<<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>>>}, \
+state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, <<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, <<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>, <<4, [a |-> 0, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7>>]>>, <<5, [a |-> 1, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0>>]>>, <<6, [a |-> 2, r |-> [k |-> \"q\"], s |-> {0, 1}, w |-> <<7, 0, 1>>]>>}]\n\n====";
+
 #[test]
 fn dumps_states_traces_and_coverage_as_tlc_does() {
     let spec = repo().join(DIR).join("Dumps");
@@ -6719,6 +6735,67 @@ fn more_dump_runs(repo: &Path) -> [Vec<String>; 5] {
         ]
         .concat(),
     ]
+}
+
+/// A trace dump holds values TLC's printed text makes ambiguous, a step called with values whose
+/// text holds commas, a cycle that stutters on the state a step reached, and a whole cycle as
+/// TLA+ text. Every expected text is TLC faafd17's, which writes a state's variables by name
+#[test]
+fn values_calls_and_cycles_dump_as_tlc_does() {
+    let dumped = |name: &str, exit: i32, args: &[&str]| -> (Value, String) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let spec = repo().join(DIR).join(name);
+        let args = [
+            args,
+            &["-dumpTrace", "json", "t.json", "-dumpTrace", "tla", "t.tla"],
+            &[spec.to_str().expect("a UTF-8 path")],
+        ]
+        .concat();
+        let out = tlc_in(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(exit), "{name}: {}", stdout(&out));
+        let read = |file| std::fs::read_to_string(dir.path().join(file)).expect("the dump");
+        let json = serde_json::from_str(&read("t.json")).expect("json");
+        (json, read("t.tla"))
+    };
+
+    let (values, _) = dumped("DumpValues", 12, &[]);
+    assert_eq!(
+        values["counterexample"]["state"][0][1]["v"],
+        serde_json::json!({
+            "neg": -3, "quote": "x\"y", "mv": "M", "set": [], "seq": [],
+            "nested": [[], [1, 2, 3]], "pair": {"p": 1, "q": [true, "a"]},
+            "ints": {"1": 1, "3": 3}, "tuples": {"<<1, 2>>": -1},
+            "mixed": {"a": 1, "b": 2}, "models": {"M": 2}, "named": ["M", "4B"],
+        }),
+        "{values}"
+    );
+
+    let (calls, _) = dumped("DumpCalls", 12, &[]);
+    let sent = &calls["counterexample"]["action"][0][1];
+    assert_eq!(sent["name"], "Send", "{calls}");
+    assert_eq!(sent["parameters"], serde_json::json!(["p", "t", "r", "f"]));
+    assert_eq!(
+        sent["context"],
+        serde_json::json!({
+            "p": "p1", "t": [0, "a,b"], "r": {"k": [1, 2]}, "f": {"1": 2, "3": 4},
+        }),
+        "{calls}"
+    );
+
+    let (stutter, _) = dumped("DumpStutter", 13, &[]);
+    let actions = stutter["counterexample"]["action"]
+        .as_array()
+        .expect("actions");
+    assert_eq!(actions.len(), 2, "{stutter}");
+    let [from, step, to] = &actions[1].as_array().expect("a step")[..] else {
+        panic!("{stutter}");
+    };
+    assert_eq!((&from[0], &to[0]), (&2.into(), &2.into()), "{stutter}");
+    assert_eq!(step["name"], "Step", "{stutter}");
+    assert_eq!(step["context"], serde_json::json!({"i": 1}), "{stutter}");
+
+    let (_, cycle) = dumped("Dumps", 13, &["-config", "DumpsLiveness.cfg"]);
+    assert_eq!(cycle, DUMPS_CYCLE_TLA);
 }
 
 #[test]

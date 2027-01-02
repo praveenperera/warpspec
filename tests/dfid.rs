@@ -523,6 +523,12 @@ fn dfid_refuses_what_it_cannot_run() {
     };
     usage(&["--dfid", "0"], "2 or more");
     usage(&["--dfid", "3", "--compact", "1024"], "--compact");
+    let (out, v) = dfid(&["tests/specs/Jugs.tla", "--gpu"], 3);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["mode"], "dfid", "{v}");
+    assert_eq!(v["error"]["message"], "--dfid requires a CPU search");
+    assert_eq!(v["error"]["reason"], "unsupported");
+    assert!(v["stats"].is_null(), "{v}");
     usage(&["--dfid=3", "--compact", "1024"], "--compact");
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");
     usage(&["--dfid", "3", "--trace-limit", "100"], "--trace-limit");
