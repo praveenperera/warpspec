@@ -161,9 +161,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .property_naming()
             .map_err(|r| Fault::unsupported(r.to_string()))?;
         // the trace is the search's own path, so Init and Next run again along it whatever
-        // order the graph evaluated its atoms in; a graph of views recovers its concrete
-        // states without repeating what they print
-        let replayed = !g.view();
+        // order the graph evaluated its atoms in; a graph of views or orbits recovers its
+        // concrete states without repeating what they print
+        let replayed = !g.merges();
         if !replayed {
             self.exec
                 .unwalked_recovery()
@@ -179,6 +179,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     None
                 } else if let Some(labels) = claimed {
                     labels.get(pos - 1).cloned()
+                } else if g.orbits() {
+                    node.action.clone()
                 } else {
                     g.edge_between(path[pos - 1], sid)
                         .and_then(|e| g.labels.get(e).cloned())
@@ -245,7 +247,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let result = g.expanded_schedule(self.m, from, level, finished, &mut Revisit::new(self));
         if finished
             && g.orbits()
-            && let Ok(Expansion::SafetyHit { property, .. }) = &result
+            && let Ok(Expansion::SafetyHit { property, trace }) = &result
+            && (self.exec.property_naming().is_err() || !self.ends_badly(&g, property, trace))
         {
             let why = format!("a finite counterexample to {property} through orbits");
             self.leave_undecided(g, why)?;
@@ -330,12 +333,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 match met {
                     Expansion::Complete => SecondError::None,
-                    Expansion::SafetyHit { property, trace }
-                        if self.ends_badly(&property, &trace)? =>
-                    {
-                        SecondError::Violation(property)
+                    Expansion::SafetyHit { property, trace } => {
+                        self.exec
+                            .second_report()
+                            .map_err(|r| Fault::unsupported(r.to_string()))?;
+                        let g = self.live.as_ref();
+                        match g.is_none_or(|g| self.ends_badly(g, &property, &trace)) {
+                            true => SecondError::Violation(property),
+                            false => SecondError::None,
+                        }
                     }
-                    Expansion::SafetyHit { .. } => SecondError::None,
                     Expansion::AtomFault { fault, .. } => SecondError::Atom(fault),
                 }
             }
@@ -370,17 +377,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// Whether the finite counterexample to `property` that TLC's liveness step met along the
     /// kept states `path` is a behavior that violates it. A step through orbits that did not
     /// find the state kept for its orbit may belong to none
-    fn ends_badly(&self, property: &str, path: &[u32]) -> R<bool> {
-        let Some(g) = self.live.as_ref().filter(|g| g.orbits()) else {
-            return Ok(true);
-        };
+    fn ends_badly(&self, g: &Recorder<'p>, property: &str, path: &[u32]) -> bool {
+        if !g.orbits() {
+            return true;
+        }
         let found = |w: &[u32]| w[0] == w[1] || self.nodes[w[1] as usize].parent == Some(w[0]);
         if !path.windows(2).all(found) {
-            return Ok(false);
+            return false;
         }
-        self.exec
-            .second_report()
-            .map_err(|r| Fault::unsupported(r.to_string()))?;
         let _effects = self.m.defer(self.exec.verification());
         let states: Vec<&[Value]> = (path.iter())
             .map(|&id| &*self.nodes[id as usize].state)
@@ -388,10 +392,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let named = |checks: &[usize]| {
             (checks.first()).is_some_and(|&first| g.plan.checks[first].property == property)
         };
-        Ok((g.plan.schedule.solutions.iter())
+        (g.plan.schedule.solutions.iter())
             .filter(|s| named(&s.safety_checks))
             .flat_map(|s| &s.safety_checks)
-            .any(|&check| g.plan.ends_badly(self.m, check, &states)))
+            .any(|&check| g.plan.ends_badly(self.m, check, &states))
     }
 }
 

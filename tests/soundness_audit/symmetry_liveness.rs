@@ -529,6 +529,39 @@ fn a_violation_through_orbits_after_a_stop_is_named_only_where_it_is_a_behavior(
     }
 }
 
+/// A finite counterexample TLC's liveness step meets through the kept states ends its search
+/// with exit 12, its trace and the counts so far (2026.11.28, `-workers 1 -fp 0`), ahead of the
+/// deadlock every path here ends in. A compiled search makes no graph of orbits before it stops,
+/// so it declines, and so does every engine for `Other`, whose trace of kept states satisfies
+/// the PROPERTY TLC names
+#[test]
+fn a_violation_through_orbits_ends_the_search_where_it_is_a_behavior() {
+    let spec = ["n < 4", "FALSE", "TRUE", "TRUE"];
+    for (name, live, want) in [
+        ("AloneFirst", "[][](n # 0)", Some(((2, 3, 2), 1))),
+        ("AloneNever", "[][](n # 2)", Some(((4, 7, 4), 3))),
+        ("AloneLater", "[](n = 0 => [](n # 3))", Some(((5, 9, 5), 4))),
+        ("AloneMerged", "[][](n = 2 => x = b)", Some(((4, 7, 4), 3))),
+        ("AloneOther", "[][](n = 2 => x = a)", None),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (tla, cfg) = write_spec(dir.path(), name, &two_values(name, spec, live), TWO_VALUES);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = support::check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} ({backend}): {v}");
+            let Some((reached, steps)) = want.filter(|_| !matches!(backend, "jit" | "rustc"))
+            else {
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                continue;
+            };
+            assert_eq!((code, counts(&v)), (Some(12), reached), "{at}");
+            assert_eq!(v["violation"]["property"], "Live", "{at}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(steps), "{at}");
+        }
+    }
+}
+
 /// Init steps to three states of one orbit, and a stop comes as the search steps from the one it
 /// kept. TLC (2026.11.28, `-workers 1 -fp 0`) expands the other two only for a step to them after
 /// that, which none of these models makes, so an error they would raise as well never comes first
