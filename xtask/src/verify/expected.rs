@@ -97,7 +97,7 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             IntegrationTest,
             ViewLiveness,
         ),
-        ("MCDistributedReplicatedLog", IntegrationTest, ViewLiveness),
+        ("CappedLogs", IntegrationTest, ViewLiveness),
         (
             "specs/regress/SymEdges.cfg",
             RegressManifest,

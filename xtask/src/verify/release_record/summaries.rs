@@ -16,8 +16,6 @@ use crate::verify::tlc_suite::{
 
 #[path = "collect.rs"]
 pub(crate) mod collect;
-#[path = "refusals.rs"]
-mod refusals;
 const BASELINE: &str = include_str!("../../../../results/tlc-suite/baseline.tsv");
 const MODELS: &str = include_str!("../../../../results/examples-models.tsv");
 const EXAMPLES: &str = include_str!("../../../../results/examples-revision.txt");
@@ -924,7 +922,7 @@ impl CorpusRuns {
                 invalid(format!("{label} unknown corpus model {name}"));
                 continue;
             };
-            match judge_pair(name, config, pair, result.success()) {
+            match judge_pair(config, pair, result.success()) {
                 Ok(ok) => verified += u64::from(ok),
                 Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
             }
@@ -1003,16 +1001,14 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
     Ok(oracles)
 }
 
-/// One pair of `model`'s runs in `config`, against TLC's success where the oracle records one:
+/// One pair of a model's runs in `config`, against TLC's success where the oracle records one:
 /// whether the candidate is verified evidence, or why the pair fails. A candidate that
 /// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
 /// stop may replace a wrong answer. Without an oracle a candidate may only repeat the
-/// baseline's answer, replace a refuted counterexample with a confirmed one or a narrow
-/// refusal, or give a reviewed refusal ([`refusals::accepts`]) in place of an unsound answer.
-/// None of these changes count as evidence. With or without an oracle, prints that differ from
+/// baseline's answer, or replace a refuted counterexample with a confirmed one or a narrow
+/// refusal. Neither change counts as evidence. With or without an oracle, prints that differ from
 /// the baseline's pass only when TLC's own run printed exactly the candidate's
 pub(super) fn judge_pair(
-    model: &str,
     config: CorpusConfig,
     pair: &Pair,
     oracle: Option<&Totals>,
@@ -1051,7 +1047,6 @@ pub(super) fn judge_pair(
             (Some(b), None) if b.refuted() && matches!(pair.candidate, Outcome::Stopped { .. }) => {
                 Ok(false)
             }
-            (Some(_), None) if refusals::accepts(model, config, pair) => Ok(false),
             (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(false),
             (Some(b), _) if !same(b) => Err("changed an answer no oracle can judge".into()),
             _ => Ok(false),

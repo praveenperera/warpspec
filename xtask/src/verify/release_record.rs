@@ -2378,7 +2378,7 @@ mod tests {
                 serde_json::from_value(v["summaries"]["corpus"]["jit"]["rows"][cfg].clone())
                     .unwrap();
             assert_eq!(
-                judge_pair(cfg, CorpusConfig::Jit, &pair, rows[cfg].success()),
+                judge_pair(CorpusConfig::Jit, &pair, rows[cfg].success()),
                 Ok(false)
             );
         }
@@ -2461,7 +2461,7 @@ mod tests {
         let stop = json!({"stopped":{"stop":"capacity","backend":null,"exit_code":1}});
         let pair = serde_json::from_value(json!({"baseline":refuted,"candidate":stop})).unwrap();
         assert_eq!(
-            summaries::judge_pair(cfg, summaries::CorpusConfig::CpuJit, &pair, None),
+            summaries::judge_pair(summaries::CorpusConfig::CpuJit, &pair, None),
             Ok(false)
         );
         assert!(one_invalid(&run(confirmed.clone(), stop)));
@@ -2487,7 +2487,7 @@ mod tests {
         let judge = |baseline: &Value, candidate: &Value| {
             let pair: Pair =
                 serde_json::from_value(json!({"baseline":baseline,"candidate":candidate})).unwrap();
-            judge_pair(unjudged_model(), CorpusConfig::Jit, &pair, None)
+            judge_pair(CorpusConfig::Jit, &pair, None)
         };
         let violation = |backend| {
             json!({"answer":{
@@ -2561,7 +2561,7 @@ mod tests {
             let pair: Pair =
                 serde_json::from_value(json!({"baseline": baseline, "candidate": candidate}))
                     .unwrap();
-            judge_pair(PAXOS, CorpusConfig::Jit, &pair, Some(&tlc))
+            judge_pair(CorpusConfig::Jit, &pair, Some(&tlc))
         };
         let mut wrong = right.clone();
         wrong["answer"]["totals"]["counts"]["depth"] = json!(29);
