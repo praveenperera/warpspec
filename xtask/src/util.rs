@@ -169,7 +169,16 @@ fn spawn(cmd: &mut Command) -> Result<Child> {
 /// Runs `cmd` with stdout and stderr captured apart, killing it (and, with a limit, every
 /// process it started) after `limit`
 pub fn capture(cmd: &mut Command, limit: Option<Duration>) -> Result<Waited<Captured>> {
-    let (waited, stdout, stderr) = capture_parts(cmd, limit)?;
+    capture_started(cmd, limit, |_| {})
+}
+
+/// As `capture`, telling `started` the child's process ID
+pub(crate) fn capture_started(
+    cmd: &mut Command,
+    limit: Option<Duration>,
+    started: impl FnOnce(u32),
+) -> Result<Waited<Captured>> {
+    let (waited, stdout, stderr) = capture_parts_started(cmd, limit, started)?;
     Ok(match waited {
         Waited::Done(status) => Waited::Done(Captured {
             status,
@@ -185,6 +194,14 @@ pub(crate) fn capture_parts(
     cmd: &mut Command,
     limit: Option<Duration>,
 ) -> Result<(Waited<ExitStatus>, String, String)> {
+    capture_parts_started(cmd, limit, |_| {})
+}
+
+fn capture_parts_started(
+    cmd: &mut Command,
+    limit: Option<Duration>,
+    started: impl FnOnce(u32),
+) -> Result<(Waited<ExitStatus>, String, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -194,6 +211,7 @@ pub(crate) fn capture_parts(
     }
 
     let mut child = spawn(cmd)?;
+    started(child.id());
     let (done, finished) = mpsc::channel();
     let out = reader(child.stdout.take(), &done);
     let err = reader(child.stderr.take(), &done);
