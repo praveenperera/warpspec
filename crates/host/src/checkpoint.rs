@@ -1001,6 +1001,16 @@ mod tests {
             let quoted = format!("\"{name}\": ");
             keep.lines().find(|l| l.trim_start().starts_with(&quoted)).unwrap_or_else(|| panic!("{name}")).to_owned() + "\n"
         };
+        // a line cut from the end of an object leaves a comma before the brace
+        let closed = |text: String| {
+            let mut lines: Vec<&str> = text.lines().collect();
+            for i in 1..lines.len() {
+                if lines[i].trim_start().starts_with('}') {
+                    lines[i - 1] = lines[i - 1].trim_end_matches(',');
+                }
+            }
+            lines.join("\n")
+        };
         let mut edits = vec![
             (keep.replacen("\"identity\": {", "\"identity\": { \"extra\": 1,", 1), "unknown field `extra`"),
             (keep.replacen("\"totals\": {", "\"totals\": { \"extra\": 1,", 1), "unknown field `extra`"),
@@ -1009,9 +1019,7 @@ mod tests {
         ];
         for name in ["artifact", "model", "state_words", "deadlock", "fingerprint_bits", "byte_order", "init", "generated_all"] {
             let line = line(name);
-            // the last field of an object has no comma after it
-            let without = keep.replacen(&line, "", 1).replace(",\n  }", "\n  }").replace(",\n}", "\n}");
-            edits.push((without, "missing field"));
+            edits.push((closed(keep.replacen(&line, "", 1)), "missing field"));
             let again = format!("{},\n{line}", line.trim_end().trim_end_matches(','));
             edits.push((keep.replacen(&line, &again, 1), "duplicate field"));
         }
