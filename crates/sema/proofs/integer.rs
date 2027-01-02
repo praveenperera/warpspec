@@ -70,6 +70,7 @@ fn add_subtract_and_negate() {
 }
 
 #[kani::proof]
+#[kani::solver(kissat)]
 fn multiply() {
     let p = policy();
     let x: i64 = kani::any();
