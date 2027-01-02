@@ -17,6 +17,21 @@ impl<'a> Infer<'a, '_> {
         self.step(e, cx).map(|cx| cx.next)
     }
 
+    /// The next state after `left` and then `right` from the state it leads to
+    fn composed(&mut self, left: &'a Expr, right: &'a Expr, cx: Cx) -> Option<ShapeId> {
+        // copyWith starts assigned slots at the corresponding source values.
+        // The right operand reads the left result but writes the original slots.
+        let mut seed = self.parts(cx.next);
+        for (slot, source) in seed.iter_mut().zip(self.parts(cx.now)) {
+            if *slot != Shapes::BOTTOM {
+                *slot = source;
+            }
+        }
+        let next = self.state(seed);
+        let now = self.act(left, Cx { next, ..cx })?;
+        self.act(right, Cx { now, ..cx })
+    }
+
     /// Where the conjuncts after the action `e` are read
     pub(super) fn step(&mut self, e: &'a Expr, cx: Cx) -> Option<Cx> {
         if self.halted.is_some() {
@@ -25,17 +40,16 @@ impl<'a> Infer<'a, '_> {
         let next = |next: ShapeId| Cx { next, ..cx };
         match &e.kind {
             ExprKind::Compose(left, right) => {
-                // copyWith starts assigned slots at the corresponding source values.
-                // The right operand reads the left result but writes the original slots.
-                let mut seed = self.parts(cx.next);
-                for (slot, source) in seed.iter_mut().zip(self.parts(cx.now)) {
-                    if *slot != Shapes::BOTTOM {
-                        *slot = source;
-                    }
-                }
-                let seed = self.state(seed);
-                let now = self.act(left, next(seed))?;
-                self.act(right, Cx { now, ..cx }).map(next)
+                let walked = self.composed(left, right, cx);
+                // with every variable assigned, TLC tests the composition and assigns nothing
+                let assigned = (self.parts(cx.next).iter()).all(|slot| *slot != Shapes::BOTTOM);
+                self.either(
+                    walked
+                        .into_iter()
+                        .chain(assigned.then_some(cx.next))
+                        .collect(),
+                )
+                .map(next)
             }
             ExprKind::And(xs) => {
                 let mut at = cx;
