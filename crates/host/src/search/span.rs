@@ -1435,7 +1435,8 @@ mod tests {
         // which fits the initial table (and 0 new states from limit == 0) but would spill
         // (peak 192 KiB >= 128 KiB) if the ~4000 speculative candidates from rows 2..=64 triggered
         // reserve before `limit` was applied. Using a regular file path as the spill directory
-        // ensures any spill attempt fails immediately with an I/O error
+        // ensures any spill attempt fails immediately with an I/O error. `resolve` would refuse
+        // that path before the search
         let sentinel = std::env::temp_dir().join(format!("warpspec-no-spill-{}", std::process::id()));
         std::fs::write(&sentinel, b"not-a-dir").unwrap();
         let storage = Storage {
@@ -1443,7 +1444,7 @@ mod tests {
             workers: NonZeroUsize::new(2),
             memory: Memory::Spill { dir: sentinel.clone(), ram: Some(256 * 1024) },
             ..Default::default()
-        }.resolve().unwrap();
+        }.resolve_with(warpspec_store::memory::MemorySnapshot::capture()).unwrap();
         let request = Request {
             startup: StartupId::fresh(),
             execution: ExecutionId::fresh(),
