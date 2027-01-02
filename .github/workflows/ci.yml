@@ -646,9 +646,10 @@ jobs:
           fi
           python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules" "$SHARD"
 
+  # builds for itself and ends late, so it does not wait for quick-gate
   host:
     if: needs.test-plan.outputs.run_host == 'true'
-    needs: [preflight, choose-runner, test-plan, quick-gate]
+    needs: [preflight, choose-runner, test-plan]
     name: host (${{ matrix.part }})
     strategy:
       fail-fast: false
