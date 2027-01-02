@@ -116,7 +116,8 @@ impl<'a> Spec<'a> {
                 let label = format!("A non-boolean expression was used as {what}");
                 Ok(self.of_kind(v, Sort::Bool, (FaultCause::EvalError, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
+            CoreVal::Dynamic(_, Sort::Bottom) => self.no_value(what, id),
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported(format!("{what} whose shape varies across states"))
             }
             CoreVal::Dynamic(

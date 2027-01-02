@@ -593,7 +593,8 @@ impl<'a> Spec<'a> {
                 let label = "A value that is no integer was used as an integer".to_owned();
                 Ok(self.of_kind(v, Sort::Int, (cause, label), id))
             }
-            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom) => {
+            CoreVal::Dynamic(_, Sort::Bottom) => self.no_value("an arithmetic operand", id),
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("an arithmetic operand whose shape varies across states")
             }
             CoreVal::Dynamic(
