@@ -21,6 +21,75 @@ use super::report::{contains_failed_filter, filter_failure};
 use super::size::{lazy_len, tlc_is_empty};
 use super::{Dom, RecordForm, Value};
 
+/// Which elements of the left interval to retain in [`narrow_interval_pair`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntervalNarrow {
+    /// Keep elements inside the right interval (`\cap`)
+    Inside,
+    /// Keep elements outside the right interval (`\`)
+    Outside,
+}
+
+/// The sorted elements of `(a..b) \cap (c..d)` or `(a..b) \ (c..d)`, computed from interval
+/// endpoints in O(1) before materializing only the retained elements under `budget`
+pub fn narrow_interval_pair(
+    (a, b): (i64, i64),
+    (c, d): (i64, i64),
+    mode: IntervalNarrow,
+    check_bound: bool,
+    budget: Budget<'_>,
+) -> R<Vec<Value>> {
+    let mut ranges: [(i64, i64); 2] = [(0, -1); 2];
+    let mut len = 0usize;
+    if a <= b {
+        match mode {
+            IntervalNarrow::Inside => {
+                if c <= d {
+                    let lo = a.max(c);
+                    let hi = b.min(d);
+                    if lo <= hi {
+                        ranges[0] = (lo, hi);
+                        len = 1;
+                    }
+                }
+            }
+            IntervalNarrow::Outside => {
+                if c > d || d < a || c > b {
+                    ranges[0] = (a, b);
+                    len = 1;
+                } else {
+                    if c > a {
+                        ranges[len] = (a, c - 1);
+                        len += 1;
+                    }
+                    if d < b {
+                        ranges[len] = (d + 1, b);
+                        len += 1;
+                    }
+                }
+            }
+        }
+    }
+    let total: u128 = ranges[..len]
+        .iter()
+        .map(|&(lo, hi)| u128::from(hi.abs_diff(lo)) + 1)
+        .sum();
+    if check_bound && total > 0 {
+        budget.check_set_size(total.min(u64::MAX as u128) as u64)?;
+    }
+    let mut kept = Vec::new();
+    for &(lo, hi) in &ranges[..len] {
+        for x in lo..=hi {
+            budget.tick()?;
+            budget.push(&mut kept, Value::Int(x))?;
+            if check_bound {
+                budget.check_set_size(kept.len() as u64)?;
+            }
+        }
+    }
+    Ok(kept)
+}
+
 impl Value {
     /// The members of a set, listed under `budget` as `toSetEnum` does: it enforces TLC's
     /// `ValueVec` set bound and leaves a fault to whichever operation called it
@@ -345,6 +414,18 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 "listing {a} \\cap {b}, which contains a lazy filtered set whose predicate fails"
             )));
         }
+        if let (Value::Lazy(lhs), Value::Lazy(rhs)) = (a, b)
+            && let (Lazy::Interval(a_lo, a_hi), Lazy::Interval(b_lo, b_hi)) = (&**lhs, &**rhs)
+        {
+            let out = narrow_interval_pair(
+                (*a_lo, *a_hi),
+                (*b_lo, *b_hi),
+                IntervalNarrow::Inside,
+                check_bound,
+                budget,
+            )?;
+            return Ok(Value::set_sorted(budget.items(out)?));
+        }
         let (small, other) = if tlc_enumerable(a) || !tlc_enumerable(b) {
             (a, b)
         } else {
@@ -385,6 +466,18 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
             return Err(Fault::maybe_eval(format!(
                 "listing {a} \\ {b}, which contains a lazy filtered set whose predicate fails"
             )));
+        }
+        if let (Value::Lazy(lhs), Value::Lazy(rhs)) = (a, b)
+            && let (Lazy::Interval(a_lo, a_hi), Lazy::Interval(b_lo, b_hi)) = (&**lhs, &**rhs)
+        {
+            let out = narrow_interval_pair(
+                (*a_lo, *a_hi),
+                (*b_lo, *b_hi),
+                IntervalNarrow::Outside,
+                check_bound,
+                budget,
+            )?;
+            return Ok(Value::set_sorted(budget.items(out)?));
         }
         let ms = walk(a, budget)?;
         let mut out = Vec::new();
@@ -828,6 +921,95 @@ mod tests {
             (64_981 + triples, &[0, 1, 2, 3]),
         ] {
             assert_eq!(subset_at(&base, i), ints(xs), "subset {i}");
+        }
+    }
+
+    #[test]
+    fn narrow_interval_pair_handles_extreme_endpoints_and_bounds() {
+        let b = Budget::outside_eval(warpspec_sema::IntegerPolicy::Math);
+        let lo = i64::from(i32::MIN);
+        let hi = i64::from(i32::MAX);
+        assert_eq!(
+            narrow_interval_pair((lo, hi), (lo + 1, hi - 1), IntervalNarrow::Outside, true, b)
+                .unwrap(),
+            vec![Value::Int(lo), Value::Int(hi)]
+        );
+        assert_eq!(
+            narrow_interval_pair(
+                (i64::MIN, i64::MAX),
+                (i64::MIN + 1, i64::MAX - 1),
+                IntervalNarrow::Outside,
+                true,
+                b,
+            )
+            .unwrap(),
+            vec![Value::Int(i64::MIN), Value::Int(i64::MAX)]
+        );
+        assert!(
+            narrow_interval_pair(
+                (lo, lo + 1_000_005),
+                (lo, lo + 1_000_005),
+                IntervalNarrow::Outside,
+                true,
+                b,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            narrow_interval_pair((1, 5), (3, 7), IntervalNarrow::Inside, true, b).unwrap(),
+            vec![Value::Int(3), Value::Int(4), Value::Int(5)]
+        );
+        assert_eq!(
+            narrow_interval_pair((1, 5), (3, 7), IntervalNarrow::Outside, true, b).unwrap(),
+            vec![Value::Int(1), Value::Int(2)]
+        );
+        assert_eq!(
+            narrow_interval_pair((1, 5), (10, 2), IntervalNarrow::Outside, true, b).unwrap(),
+            vec![
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(3),
+                Value::Int(4),
+                Value::Int(5)
+            ]
+        );
+        assert!(
+            narrow_interval_pair((5, 1), (1, 5), IntervalNarrow::Outside, true, b)
+                .unwrap()
+                .is_empty()
+        );
+        let mut tight = b;
+        tight.max_set_size = 10;
+        assert!(
+            narrow_interval_pair((0, 100), (50, 60), IntervalNarrow::Outside, true, tight).is_err()
+        );
+        // matches naive enumeration for all small endpoint pairs
+        let expected = |a: i64, b_end: i64, c: i64, d: i64, mode: IntervalNarrow| -> Vec<Value> {
+            (a..=b_end)
+                .filter(|&x| {
+                    let inside = c <= d && c <= x && x <= d;
+                    matches!(mode, IntervalNarrow::Inside) == inside
+                })
+                .map(Value::Int)
+                .collect()
+        };
+        for a in -3..=3 {
+            for b_end in -3..=3 {
+                for c in -3..=3 {
+                    for d in -3..=3 {
+                        for mode in [IntervalNarrow::Inside, IntervalNarrow::Outside] {
+                            let got =
+                                narrow_interval_pair((a, b_end), (c, d), mode, false, b).unwrap();
+                            assert_eq!(
+                                got,
+                                expected(a, b_end, c, d, mode),
+                                "({a}..{b_end}) {mode:?} ({c}..{d})"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

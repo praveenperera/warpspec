@@ -283,6 +283,31 @@ impl<'p> Machine<'p> {
     ) -> R<Narrowed> {
         let what = keeps.operation();
         let budget = self.budget();
+        if let (Value::Lazy(lhs), Value::Lazy(rhs)) = (walked, other)
+            && let (Lazy::Interval(a, b), Lazy::Interval(c, d)) = (&**lhs, &**rhs)
+        {
+            let mode = match keeps {
+                Keeps::Inside => warpspec_tlc_value::IntervalNarrow::Inside,
+                Keeps::Outside => warpspec_tlc_value::IntervalNarrow::Outside,
+            };
+            let kept = warpspec_tlc_value::narrow_interval_pair(
+                (*a, *b),
+                (*c, *d),
+                mode,
+                reducible,
+                budget,
+            )?;
+            let count = if a <= b {
+                u128::from(b.abs_diff(*a)) + 1
+            } else {
+                0
+            };
+            return Ok(Narrowed {
+                walked: Members::Interval(*a, count),
+                kept,
+                written: false,
+            });
+        }
         let unsorted = value::unsorted_enum(walked);
         let members = match unsorted {
             Some(xs) => Members::Walk(xs.clone()),

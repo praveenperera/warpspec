@@ -64,8 +64,10 @@ pub use classify::{
 };
 pub use closure::{FilterFailure, LazyEval, LazyFilterId, LazyFunId};
 pub use compare::{cmp, eq, model_type, same};
+pub use convert::{
+    IntervalNarrow, fun_sorted, materialize, narrow_interval_pair, subset_at, to_set_enum,
+};
 pub(crate) use convert::{Listing, fun_in_order};
-pub use convert::{fun_sorted, materialize, subset_at, to_set_enum};
 pub(crate) use graph::IntervalCheck;
 pub(crate) use identity::interval_len;
 pub use items::Items;
