@@ -285,12 +285,45 @@ jobs:
         with:
           toolchain: stable
 
+      # the caches of the jobs whose commands run again
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.last.outputs.found == 'true'
+        if: contains(steps.last.outputs.caches, '"build-linux-ci-test"')
         with:
           workspaces: |
             . -> target
           shared-key: build-linux-ci-test
+          save-if: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(steps.last.outputs.caches, '"test-crates-ci-test"')
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: test-crates-ci-test
+          save-if: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(steps.last.outputs.caches, '"test-xtask-ci-test"')
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: test-xtask-ci-test
+          save-if: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(steps.last.outputs.caches, '"host-suites"')
+        with:
+          workspaces: crates/host -> target
+          shared-key: host-suites
+          save-if: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(steps.last.outputs.caches, '"host-unit"')
+        with:
+          workspaces: crates/host -> target
+          shared-key: host-unit
           save-if: false
 
       - name: Fetch the corpus and libraries the tests parse

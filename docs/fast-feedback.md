@@ -220,7 +220,10 @@ python3 scripts/ci_timings.py RUN windows-cli 1 'windows \(cli .*'
 
 On a pull request, `failed-last` first runs the Linux tests that failed in the
 last failing run of the same branch. It waits for no other build, so a failure
-that remains shows early. The planned jobs still run every test they hold.
+that remains shows early. The planned jobs still run every test they hold. Each
+test runs with the command, settings and cache of the job that holds it, and the
+job fails unless exactly the named tests ran. A test that the sources no longer
+hold is left out with a notice, and so is one whose job has passed since.
 
 A failed shard emits a GitHub annotation and job summary while other shards
 continue. Reproduce on the reported platform at the same commit. Retry only

@@ -1564,6 +1564,85 @@ def run_platform(system: str, part: str, shard: str | None) -> None:
                 attempt(*test, *command.selection, *(["--", *arguments] if arguments else []))
 
 
+def library_command(part: str) -> list[str]:
+    """The cargo arguments of a job that tests library crates, for all their targets"""
+    if part == "crates":
+        elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
+        select = ["--workspace", *(arg for crate in elsewhere for arg in ("--exclude", crate))]
+    else:
+        select = [arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)]
+        if part == "crates-lir":
+            select += ["--features", "warpspec-lir/runner"]
+    return ["test", "--locked", "--no-fail-fast", *profile_args(), *select]
+
+
+XTASK_COMMAND = ("test", "--locked", "--no-fail-fast", "--manifest-path", "xtask/Cargo.toml")
+
+
+def separate_cache(suite: str) -> dict[str, str]:
+    """The test cache of a suite in CLI_JOBS, which no other suite may share"""
+    root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
+    return {"WARPSPEC_TEST_CACHE_DIR": str(root.resolve() / suite)}
+
+
+@dataclass(frozen=True)
+class JobCommand:
+    """How a Linux job of ci.yml tests one target, and the shared key of the cache it builds from"""
+    cache: str
+    cargo: tuple[str, ...]
+    env: dict[str, str]
+    libtest: tuple[str, ...] = ()
+
+    def exactly(self, names: Iterable[str]) -> tuple[str, ...]:
+        """The command for these tests alone"""
+        env = ("env", *(f"{name}={value}" for name, value in sorted(self.env.items()))) if self.env else ()
+        return (*env, "cargo", *self.cargo, "--", "--exact", *names, *self.libtest)
+
+
+def unit_flag(target: Target) -> str:
+    """Cargo's flag for a package's unit tests: those of warpspec are in its command"""
+    return "--bins" if target.package == CLI else "--lib"
+
+
+def host_command(target: Target, workflow: str) -> JobCommand:
+    """The command of the host job that runs `target`, cut down to it, with its step's settings"""
+    wanted = ("--test", target.suite) if target.suite else ("--lib",)
+    for step in re.split(r"^      - ", workflow_jobs(workflow)["host"], flags=re.M):
+        for line in re.findall(r"^ +cargo (test .+)$", step, re.M):
+            words = shlex.split(re.split(r" (?:\d?>|\|)", line)[0])
+            targets = [words[i:i + 2] if word == "--test" else [word]
+                       for i, word in enumerate(words) if word in {"--test", "--lib"}]
+            if "--no-run" in words or list(wanted) not in targets:
+                continue
+            kept = [word for i, word in enumerate(words)
+                    if word not in {"--test", "--lib"} and words[i - 1] != "--test"]
+            settings = re.search(r"^        env:\n((?:          \w+: .+\n)+)", step, re.M)
+            env = dict(re.findall(r"^ +(\w+): (.+)$", settings[1], re.M)) if settings else {}
+            env = {name: value.replace("${{ github.workspace }}", str(ROOT)) for name, value in env.items()}
+            part = re.search(r"matrix\.part == '(\w+)'", step)
+            if part is None or any("${{" in value for value in env.values()):
+                fail(f"cannot read the host job's step for {line}")
+            return JobCommand(f"host-{part[1]}", (*kept, *wanted), env)
+    fail(f"no step of the host job runs {' '.join(wanted)}")
+
+
+def job_command(target: Target) -> JobCommand:
+    """How the job that holds `target` tests it on Linux, which decides the features of every crate"""
+    if target.package == HOST:
+        return host_command(target, (ROOT / ".github/workflows/ci.yml").read_text())
+    which = ("--test", target.suite) if target.suite else (unit_flag(target),)
+    if target.package == XTASK:
+        return JobCommand("test-xtask-ci-test", (*XTASK_COMMAND, *which), {})
+    if target.package != CLI:
+        part = next((part for part, crates in CRATE_JOBS.items() if target.package in crates), "crates")
+        return JobCommand("test-crates-ci-test", (*library_command(part), *which), {})
+    threads = 1 if target.suite in SERIAL_CLI else SHARD_THREADS.get(target.suite)
+    return JobCommand(
+        "build-linux-ci-test", ("test", "--locked", "--no-fail-fast", *profile_args(), "-p", CLI, *which),
+        separate_cache(target.suite) if target.suite in SEPARATE_CLI else {},
+        (f"--test-threads={threads}",) if threads else ())
+
+
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     validate_groups()
     if part in RUSTC_SHARDS or part in {f"{system}-rustc" for system in PLATFORM_RUSTC}:
@@ -1583,27 +1662,20 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
         fail(f"{part} is not sharded")
     tail = ["--", *extra] if extra else []
     if part == "crates":
-        elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
         with every_command() as attempt:
-            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-                                      *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail])
+            build_then_test(attempt, [*library_command(part), *tail])
     elif part in CRATE_JOBS:
-        cargo("test", "--locked", "--no-fail-fast", *profile_args(),
-              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
-              *(["--features", "warpspec-lir/runner"] if part == "crates-lir" else []), *tail)
+        cargo(*library_command(part), *tail)
     elif part in CLI_JOBS:
         cli_suites()
-        root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
         with every_command() as attempt:
             for suite in CLI_JOBS[part]:
-                env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
-                run_suites(attempt, [suite], extra, env=env)
+                run_suites(attempt, [suite], extra, env={**os.environ, **separate_cache(suite)})
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
         with every_command() as attempt:
-            build_then_test(attempt, ["test", "--locked", "--no-fail-fast", "--manifest-path",
-                                      "xtask/Cargo.toml", "--lib", "--bins", *tests, *tail])
+            build_then_test(attempt, [*XTASK_COMMAND, "--lib", "--bins", *tests, *tail])
             attempt("run", "--locked", "--manifest-path", "xtask/Cargo.toml", "--", "gen", "models",
                     "--check")
     else:
