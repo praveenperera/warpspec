@@ -77,17 +77,20 @@ impl Raising {
     }
 
     /// Whether a value already evaluated on a dominating path under `self` satisfies a later
-    /// use under `needed`. Only an evaluation that already raised real faults can satisfy a
-    /// different mode, and only where the later use would stop without an answer
+    /// use under `needed`. An evaluation that came to its end raised nothing, so it does not
+    /// matter how TLC reports an error at either point, as long as `self` reports a real one:
+    /// a use that reports a real error has to follow one that would have
     pub(super) fn satisfies(self, needed: Self) -> bool {
         self == needed
             || match self {
-                Self::Own
-                | Self::Liveness
-                | Self::Demoted
-                | Self::Sourced
-                | Self::Fingerprint
-                | Self::FingerprintDemoted => {
+                Self::Own | Self::Demoted | Self::Sourced => match needed {
+                    Self::Own | Self::Demoted | Self::Sourced | Self::Entry | Self::Unordered => {
+                        true
+                    }
+                    // these read the state another way
+                    Self::Liveness | Self::Fingerprint | Self::FingerprintDemoted => false,
+                },
+                Self::Liveness | Self::Fingerprint | Self::FingerprintDemoted => {
                     matches!(needed, Self::Entry | Self::Unordered)
                 }
                 Self::Entry | Self::Unordered => false,
@@ -163,6 +166,18 @@ impl<'a> Spec<'a> {
         };
         let admission = Admission::when(ok, known, (), trap, |trap| self.path_trap(trap));
         self.admitted(admission)
+    }
+
+    /// Whether the code written since the site `first` raises no error, and stops at most
+    pub(super) fn only_stops(&self, first: usize) -> bool {
+        let mut sites = self.b.sites()[first..].iter();
+        sites.all(|site| matches!(site.cause, SiteCause::Trap { .. }))
+    }
+
+    /// Whether it stops at most at an integer past its range
+    pub(super) fn only_overflows(&self, first: usize) -> bool {
+        let mut sites = self.b.sites()[first..].iter();
+        self.only_stops(first) && sites.all(|site| self.overflows.contains(&site.id))
     }
 
     /// Runs `f` with its errors reported as `raising` says

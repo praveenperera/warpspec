@@ -14,7 +14,6 @@ mod meet;
 mod packed;
 mod sequence;
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use capacity::Rooms;
@@ -23,38 +22,27 @@ use sequence::SeqSpec;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
 use warpspec_lir::ir::{ConstVal, Int, Ty};
-use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
+use warpspec_value::canon::{CanonValue, Node};
 
 use super::compare::Compared;
-use super::mask::{Universe, UniverseId, words};
-use crate::pipeline::core_ir::Sort;
-use crate::pipeline::schema::{AtomCounts, WORD_MEMBERS};
+use super::mask::{self, Present, Universe, UniverseId, words};
+use crate::pipeline::analysis::MAX_SET_BITS;
+use crate::pipeline::core_ir::{SLOTS, Sort};
+use crate::pipeline::schema::AtomCounts;
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::{DeclineReason, DeclineRule};
 
 pub(super) use crate::pipeline::core_ir::visit::Seen;
+pub(super) use collect::contiguous;
 pub use collect::{ints, tested_sets};
 pub use flow::visit_program;
 pub(super) use meet::meet_rep;
 pub(super) use packed::bit_mask;
 pub use packed::{PackLayout, PackedElem, SeqPack};
 
-/// The most keys a represented function may have, or atoms a one-word set: one mask word
-pub const MAX_UNIVERSE: usize = WORD_MEMBERS;
-
 /// Index into [`Universes::packed_seqs`] naming one bit-packed sequence layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PackId(pub(super) u32);
-
-fn check_universe(len: usize) -> Result<(), DeclineReason> {
-    if len <= MAX_UNIVERSE {
-        Ok(())
-    } else {
-        Err(DeclineRule::FunctionDomainLimit.with_detail(format!(
-            "a function over more than {MAX_UNIVERSE} values of one kind"
-        )))
-    }
-}
 
 /// The kind of a scalar a set or function domain holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,7 +81,7 @@ impl Kind {
             Node::Int(_) => Some(Kind::Int),
             Node::Str(_) => Some(Kind::Str),
             Node::Model(_) => Some(Kind::Model),
-            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
+            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => None,
         }
     }
 }
@@ -117,15 +105,6 @@ struct Compounds {
     keys: Vec<CanonValue>,
 }
 
-/// Whether a register may hold a function on tuples, records, sets or functions
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompoundKeys {
-    /// By their place among the ones the model gives some function
-    Indexed,
-    /// On a GPU, where no test runs a search over them
-    Refused,
-}
-
 /// The values of each scalar kind the model names, in TLC's order, and the longest sequence
 /// a register holds
 pub struct Universes {
@@ -142,6 +121,13 @@ pub struct Universes {
     compounds: Vec<Compounds>,
     /// The universes sets are held as bits over, each after those its members' forms name
     listed: Vec<Universe>,
+    /// The tables that find a key among those of more than [`SLOTS`], named after the universes
+    /// of sets
+    key_tables: Vec<(Keys, Universe)>,
+    /// The numbers a loop over the slots of a long sequence, set or function reads for each
+    slot_tables: std::cell::RefCell<Vec<Vec<u64>>>,
+    /// The sets of more members than a register holds that a loop walks or a test searches
+    tables: Vec<Universe>,
     /// The longest sequence whose `DOMAIN` the model takes
     domain_seq_cap: u32,
     /// The forms compared by functions of their own
@@ -151,13 +137,66 @@ pub struct Universes {
 impl Universes {
     /// The universe `id` names
     pub fn universe(&self, id: UniverseId) -> &Universe {
-        &self.listed[id.0 as usize]
+        if let Some(at) = id.0.checked_sub(mask::TABLES) {
+            return &self.tables[at as usize];
+        }
+        let at = id.0 as usize;
+        match at.checked_sub(self.listed.len()) {
+            None => &self.listed[at],
+            Some(at) => &self.key_tables[at].1,
+        }
+    }
+
+    /// The universe whose tables find a key among `k`, none where the keys are few or their form
+    /// is already a place among them
+    pub(super) fn key_table(&self, k: Keys) -> Option<UniverseId> {
+        let at = self.key_tables.iter().position(|(keys, _)| *keys == k)?;
+        u32::try_from(self.listed.len() + at).ok().map(UniverseId)
+    }
+
+    /// Makes the tables of every function sort with more keys than a lookup compares in turn
+    fn index_keys(&mut self) -> BuildResult<()> {
+        let compound = (0..self.compounds.len()).map(Keys::Compound);
+        for k in compound.chain([Keys::Scalar(Kind::Int)]) {
+            let keys = self.keys(k).to_vec();
+            if keys.len() <= SLOTS || matches!(k, Keys::Scalar(_)) && contiguous(&ints(&keys)) {
+                continue;
+            }
+            let sort = match k {
+                Keys::Scalar(_) => Sort::Int,
+                Keys::Compound(i) => self.compounds[i].sort.clone(),
+            };
+            // a sort without a form is declined where the walk meets it
+            let Ok(rep) = Rep::of(&sort, self) else {
+                continue;
+            };
+            let id = UniverseId(index(self.listed.len() + self.key_tables.len())?);
+            let table = Universe::new(id, sort, rep, keys, self)?;
+            self.key_tables.extend(table.map(|table| (k, table)));
+        }
+        Ok(())
+    }
+
+    /// The table of the known set `set`, none for one a register holds
+    pub(super) fn table(&self, set: &CanonValue) -> Option<UniverseId> {
+        let Node::Set(xs) = set.node() else {
+            return None;
+        };
+        if xs.len() <= MAX_SET_BITS {
+            return None;
+        }
+        let i = self.tables.iter().position(|t| t.values() == xs)?;
+        Some(UniverseId(mask::TABLES + u32::try_from(i).ok()?))
     }
 
     /// Adds the tables of every listed universe to the module that reads them, and the handles
     /// of every atom and key where the module has an arena
     pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
-        self.listed.iter().try_for_each(|u| u.declare(out))?;
+        (self.listed.iter().chain(&self.tables)).try_for_each(|u| u.declare(out))?;
+        (self.key_tables.iter()).try_for_each(|(_, u)| u.declare(out))?;
+        for (i, values) in self.slot_tables.borrow().iter().enumerate() {
+            out.add_u64_table(format!("slot_table_{i}"), values)?;
+        }
         let Some(seed) = &self.seed else {
             return Ok(());
         };
@@ -176,6 +215,17 @@ impl Universes {
             out.add_const(name, ty, ConstVal::Array(handles))?;
         }
         Ok(())
+    }
+
+    /// The name of the table of `values`, one for each slot of a layout
+    pub(super) fn slot_table(&self, values: Vec<u64>) -> String {
+        let mut tables = self.slot_tables.borrow_mut();
+        let at = tables.iter().position(|table| *table == values);
+        let id = at.unwrap_or_else(|| {
+            tables.push(values);
+            tables.len() - 1
+        });
+        format!("slot_table_{id}")
     }
 
     /// Whether this lowering has an arena and emits handle tables
@@ -269,6 +319,11 @@ impl Universes {
         }
     }
 
+    /// How a function register over `k` tells which of those keys it has
+    pub(super) fn present(&self, k: Keys) -> Present {
+        Present::of(self.keys(k).len())
+    }
+
     /// The position of `v` among the keys of `k`, none for a value no function over them has
     /// in its domain
     pub fn key_index(&self, k: Keys, v: &CanonValue) -> Option<usize> {
@@ -294,63 +349,6 @@ impl Universes {
         let k = Kind::of_value(v)?;
         self.values(k).iter().position(|x| x == v)
     }
-}
-
-/// `xs` merge sorted in TLC's order, declined at the first pair it cannot compare. The order is
-/// partial until then, which the standard sorts may panic on
-fn ordered(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, CheckError> {
-    if xs.len() <= 1 {
-        return Ok(xs);
-    }
-    let right = ordered(xs.split_off(xs.len() / 2), tree)?;
-    let left = ordered(xs, tree)?;
-    let mut out = Vec::with_capacity(left.len() + right.len());
-    let (mut left, mut right) = (left.into_iter().peekable(), right.into_iter().peekable());
-    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-        let next = match tree.cmp(a, b)? {
-            Ordering::Less | Ordering::Equal => left.next(),
-            Ordering::Greater => right.next(),
-        };
-        out.extend(next);
-    }
-    out.extend(left.chain(right));
-    Ok(out)
-}
-
-/// Distinct values of one sort in TLC's order, strictly increasing so a position names one
-/// value and a mask walk meets each member once; values TLC cannot order decline
-fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, DeclineReason> {
-    let unordered = || DeclineReason::IdentitySensitive {
-        op: None,
-        expr: None,
-        why: "values TLC cannot order against each other".into(),
-    };
-    // TLC orders model values of two types through no third value, so an untyped one between
-    // them would leave the sort without a total order
-    let types: std::collections::BTreeSet<char> = xs
-        .iter()
-        .filter_map(|v| match v.node() {
-            Node::Model(m) => m.model_type(),
-            Node::Bool(_)
-            | Node::Int(_)
-            | Node::Str(_)
-            | Node::Set(_)
-            | Node::Seq(_)
-            | Node::Rec(_)
-            | Node::Fun(_) => None,
-        })
-        .collect();
-    if types.len() > 1 {
-        return Err(unordered());
-    }
-    let mut xs = ordered(xs, tree).map_err(|_| unordered())?;
-    xs.dedup();
-    for w in xs.windows(2) {
-        if tree.cmp(&w[0], &w[1]).map_err(|_| unordered())? != Ordering::Less {
-            return Err(unordered());
-        }
-    }
-    Ok(xs)
 }
 
 /// A register field or universe index must fit the LIR operand
@@ -380,6 +378,9 @@ pub enum Rep {
     /// The mask of the keys present over their universe and the value at each, zero where the
     /// key is absent
     Fun(Keys, Box<Rep>),
+    /// The count of the keys present and the pair of each with its value, in TLC's order, with a
+    /// zero suffix
+    Graph(Keys, Box<Rep>, u32),
     /// A sequence of at most `spec.cap` elements, either bit-packed or an unpacked array
     /// with zero-padded trailing slots so plain equality is the value's
     Seq(Box<Rep>, SeqSpec),
@@ -425,8 +426,20 @@ impl Rep {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => None,
         }
+    }
+
+    /// The forms of the key and the value in an entry of a listed function
+    pub(super) fn entry(pair: &Rep) -> Option<(&Rep, &Rep)> {
+        let Rep::Tuple(xs) = pair else {
+            return None;
+        };
+        let [key, value] = xs.as_slice() else {
+            return None;
+        };
+        Some((key, value))
     }
 
     /// The representation of sort `sort`, or why it has none
@@ -517,7 +530,6 @@ impl Rep {
                     DeclineRule::UnsupportedFunctionDomainSort
                         .with_detail(format!("a function on values of sort {dom:?}"))
                 })?;
-                check_universe(u.keys(k).len())?;
                 match k {
                     Keys::Scalar(_) => {}
                     // a key met at run time is compared with each of them in its own form
@@ -525,15 +537,16 @@ impl Rep {
                         Self::shape(dom, u, 1, width)?;
                     }
                 }
-                Rep::Fun(
-                    k,
-                    Box::new(Self::part(
-                        range,
-                        u,
-                        copies.saturating_mul(u.keys(k).len() as u64),
-                        width,
-                    )?),
-                )
+                let n = u.keys(k).len();
+                let cap = u.rooms.fun_cap(sort, n);
+                if n > SLOTS && Self::lists_keys(dom, range, u, (n, cap))? {
+                    let count = copies.saturating_mul(u64::from(cap));
+                    let key = Self::shape(dom, u, count, width)?;
+                    let value = Self::part(range, u, count, width)?;
+                    return Ok(Rep::Graph(k, Box::new(Rep::Tuple(vec![key, value])), cap));
+                }
+                let copies = copies.saturating_mul(n as u64);
+                Rep::Fun(k, Box::new(Self::part(range, u, copies, width)?))
             }
             Sort::Seq(e) => {
                 let spec = u.seq_spec_of(sort);
@@ -549,6 +562,21 @@ impl Rep {
                     .with_detail(format!("a value of sort {other:?}")));
             }
         })
+    }
+
+    /// Whether a function from `dom` to `range` takes less room as a list of the `cap` keys it
+    /// has at most than with a slot for each of the `n` it may have
+    fn lists_keys(
+        dom: &Sort,
+        range: &Sort,
+        u: &Universes,
+        (n, cap): (usize, u32),
+    ) -> Result<bool, DeclineReason> {
+        let key = Self::of(dom, u)?.width(u) as u64;
+        let value = Self::part(range, u, 1, &mut NodeBudget::default())?.width(u) as u64;
+        let listed = u64::from(cap).saturating_mul(key + value);
+        let slots = (n as u64).saturating_mul(value) + words(n) as u64;
+        Ok(1 + listed < slots)
     }
 
     /// The LIR type of the representation
@@ -570,10 +598,10 @@ impl Rep {
             ),
             Rep::Record(fs) => Ty::Tuple(fs.iter().map(|(_, x)| x.ty(u)).collect()),
             Rep::Fun(k, r) => Ty::Tuple(vec![
-                Ty::Int(Int::U64),
+                u.present(*k).ty(),
                 Ty::Array(Box::new(r.ty(u)), (u.keys(*k).len() as u64).max(1)),
             ]),
-            Rep::Members(e, cap) => Ty::Tuple(vec![
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(e.ty(u)), u64::from(*cap).max(1)),
             ]),
@@ -590,7 +618,7 @@ impl Rep {
     /// Whether a test of a function of this form for a key needs no list of its keys
     pub(super) fn tests_keys(&self) -> bool {
         match self {
-            Rep::Fun(Keys::Scalar(_), _) | Rep::Seq(..) | Rep::Variants(_) => true,
+            Rep::Fun(Keys::Scalar(_), _) | Rep::Graph(..) | Rep::Seq(..) | Rep::Variants(_) => true,
             Rep::Fun(Keys::Compound(_), _)
             | Rep::Handle
             | Rep::Bool
@@ -628,10 +656,10 @@ impl Rep {
                     .collect::<BuildResult<_>>()?,
             ),
             Rep::Fun(k, r) => StagedVal::tuple(vec![
-                StagedVal::u64(0),
+                u.present(*k).only(std::iter::empty())?,
                 StagedVal::fill(r.zero(u)?, (u.keys(*k).len() as u64).max(1)),
             ]),
-            Rep::Members(e, cap) => StagedVal::tuple(vec![
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
                 StagedVal::fill(e.zero(u)?, u64::from(*cap).max(1)),
             ]),
@@ -701,7 +729,12 @@ pub fn graph(v: &CanonValue, u: &Universes) -> Option<Vec<(CanonValue, CanonValu
                 })
                 .collect()
         }
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_) => None,
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Set(_)
+        | Node::Unsorted(_) => None,
     }
 }
 
@@ -726,32 +759,14 @@ mod tests {
                 keys: Vec::new(),
             }],
             listed: Vec::new(),
+            key_tables: Vec::new(),
+            slot_tables: Default::default(),
+            tables: Vec::new(),
             rooms: Rooms::default(),
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),
             domain_seq_cap: 0,
         }
-    }
-
-    #[test]
-    fn canonical_declines_incomparable_values_without_a_total_order() {
-        let tree = Tree::new(NameTable::new([]));
-        let ints = |ns: &[i32]| -> Vec<CanonValue> { ns.iter().map(|&n| tree.int(n)).collect() };
-        assert_eq!(
-            canonical(ints(&[3, 1, 2, 3, 1]), &tree),
-            Ok(ints(&[1, 2, 3]))
-        );
-        // no third value orders an integer against a set of integers
-        let mixed = (0..64)
-            .map(|i| match i * 7 % 3 {
-                0 => tree.set(ints(&[i])).unwrap(),
-                _ => tree.int(63 - i),
-            })
-            .collect();
-        assert!(matches!(
-            canonical(mixed, &tree),
-            Err(DeclineReason::IdentitySensitive { .. })
-        ));
     }
 
     #[test]

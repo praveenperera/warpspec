@@ -24,23 +24,13 @@
 // their end, so the lowest failing behavior and the counts before it do not depend on
 // scheduling
 
-constant ulong WS_GAMMA = 0x9E3779B97F4A7C15ul;
-/// What separates the retries' seed from the kept-state stream's
-constant ulong WS_RETRY_SEED = 0xA5A55A5A5A5A5A5Aul;
-
-constant uint SIM_RUNNING = 0;
-constant uint SIM_DONE = 1;
-constant uint SIM_FAILED = 2;
-constant uint SIM_ABANDONED = 3;
-
-constant uint SIM_ERR_INVARIANT = 1;
-constant uint SIM_ERR_ENCODING = 4;
-constant uint SIM_ERR_DEADLOCK = 16;
+// WS_WALK_*, WS_ERR_*, WS_GAMMA, WS_RETRY_SEED and the other WS_ constants no line
+// here defines are those of abi/src/kernel.rs, which the host writes ahead of the prelude
 
 /// SplitMix64's output function
 inline ulong ws_mix(ulong z) {
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z = (z ^ (z >> 30)) * WS_MIX_1;
+    z = (z ^ (z >> 27)) * WS_MIX_2;
     return z ^ (z >> 31);
 }
 
@@ -93,9 +83,9 @@ struct Walk {
 /// device can give, so a sequence cut short or a PROPERTY goes to the host
 inline uint ws_sim_pruned_err(uint c) {
     if ((PRUNED_TRUNCATED != 0u && c == PRUNED_TRUNCATED) || (c & PRUNED_PROPERTY) != 0u) {
-        return SIM_ERR_ENCODING;
+        return WS_ERR_ENCODING;
     }
-    return SIM_ERR_INVARIANT;
+    return WS_ERR_INVARIANT;
 }
 
 #if WS_SIM_GENERATE
@@ -135,7 +125,7 @@ struct SimSink {
     }
 };
 
-/// Takes one step of `w` from `s`: SIM_RUNNING once it moved on, else what ended it
+/// Takes one step of `w` from `s`: WS_WALK_RUNNING once it moved on, else what ended it
 inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     SimSink k;
     k.rng = w.rng;
@@ -145,9 +135,9 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     k.lost = false;
     uint n = traced_ordered(s, k);
     w.rng = k.rng;
-    if (k.lost || n == 0xffffffffu || (k.failing && k.other > WS_SIM_RETRIES)) {
-        w.err = SIM_ERR_ENCODING;
-        return SIM_FAILED;
+    if (k.lost || n == WS_SATURATED || (k.failing && k.other > WS_SIM_RETRIES)) {
+        w.err = WS_ERR_ENCODING;
+        return WS_WALK_FAILED;
     }
     while (k.other != 0) {
         if (k.kept != 0 && ws_below(w.retries, k.kept + k.other) < k.kept) {
@@ -161,25 +151,25 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
             if (c != 0) {
                 w.err = ws_sim_pruned_err(c);
                 w.code = c;
-                return SIM_FAILED;
+                return WS_WALK_FAILED;
             }
             k.codes[i] = k.codes[k.other];
         }
     }
     if (k.kept == 0) {
-        w.err = deadlock ? SIM_ERR_DEADLOCK : 0u;
-        return deadlock ? SIM_FAILED : SIM_DONE;
+        w.err = deadlock ? WS_ERR_DEADLOCK : 0u;
+        return deadlock ? WS_WALK_FAILED : WS_WALK_DONE;
     }
     w.generated += 1;
     uint c = invariants_hold(k.pick);
     if (c != 0) {
-        w.err = SIM_ERR_INVARIANT;
+        w.err = WS_ERR_INVARIANT;
         w.code = c;
-        return SIM_FAILED;
+        return WS_WALK_FAILED;
     }
     s = k.pick;
     w.steps += 1;
-    return SIM_RUNNING;
+    return WS_WALK_RUNNING;
 }
 
 #else
@@ -225,7 +215,7 @@ struct SimSink {
         }
         if (o == TRACED_KEPT) {
             code = invariants_hold(t);
-            err = code != 0 ? SIM_ERR_INVARIANT : 0u;
+            err = code != 0 ? WS_ERR_INVARIANT : 0u;
         } else {
             code = c;
             err = ws_sim_pruned_err(c);
@@ -247,7 +237,7 @@ struct SimSink {
     }
 };
 
-/// Takes one step of `w` from `s`: SIM_RUNNING once it moved on, else what ended it
+/// Takes one step of `w` from `s`: WS_WALK_RUNNING once it moved on, else what ended it
 inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     SimSink k;
     uint order[WS_SIM_ACTIONS];
@@ -273,9 +263,9 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     k.lost = false;
     uint n = traced_ordered(s, k);
     // a lone action's earlier failure stands, since the walk stopped there
-    if (k.lost || (n == 0xffffffffu && k.err == 0)) {
-        w.err = SIM_ERR_ENCODING;
-        return SIM_FAILED;
+    if (k.lost || (n == WS_SATURATED && k.err == 0)) {
+        w.err = WS_ERR_ENCODING;
+        return WS_WALK_FAILED;
     }
     for (uint i = 0; i < WS_SIM_ACTIONS && i <= k.best; i++) {
         w.generated += k.count[i];
@@ -284,15 +274,15 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     if (k.err != 0) {
         w.err = k.err;
         w.code = k.code;
-        return SIM_FAILED;
+        return WS_WALK_FAILED;
     }
     if (k.best == WS_SIM_ACTIONS) {
-        w.err = deadlock ? SIM_ERR_DEADLOCK : 0u;
-        return deadlock ? SIM_FAILED : SIM_DONE;
+        w.err = deadlock ? WS_ERR_DEADLOCK : 0u;
+        return deadlock ? WS_WALK_FAILED : WS_WALK_DONE;
     }
     s = k.pick;
     w.steps += 1;
-    return SIM_RUNNING;
+    return WS_WALK_RUNNING;
 }
 
 #endif
@@ -305,7 +295,7 @@ inline Walk ws_sim_seed(ulong seed, ulong id) {
     w.retries = ws_mix(ws_mix(seed ^ WS_RETRY_SEED)) ^ behavior;
     w.generated = 0;
     w.steps = 0;
-    w.status = SIM_RUNNING;
+    w.status = WS_WALK_RUNNING;
     w.err = 0;
     w.code = 0;
     w.pad = 0;
@@ -346,27 +336,27 @@ kernel void ws_sim_walk(
     uint tid [[thread_position_in_grid]])
 {
     uint live = 0;
-    if (ulong(tid) < a.n && walks[tid].status == SIM_RUNNING) {
+    if (ulong(tid) < a.n && walks[tid].status == WS_WALK_RUNNING) {
         Walk w = walks[tid];
         State s = ws_load(cur + ulong(tid) * WS_W);
-        for (uint i = 0; i < a.seg && w.status == SIM_RUNNING; i++) {
+        for (uint i = 0; i < a.seg && w.status == WS_WALK_RUNNING; i++) {
             if (w.steps >= a.depth) {
-                w.status = SIM_DONE;
+                w.status = WS_WALK_DONE;
             } else if (atomic_load_explicit(stop, memory_order_relaxed) < tid) {
-                w.status = SIM_ABANDONED;
+                w.status = WS_WALK_ABANDONED;
             } else {
                 w.status = ws_sim_step(s, w, a.deadlock != 0);
-                if (w.status == SIM_FAILED) {
+                if (w.status == WS_WALK_FAILED) {
                     atomic_fetch_min_explicit(stop, tid, memory_order_relaxed);
                 }
             }
         }
-        if (w.status == SIM_RUNNING && w.steps >= a.depth) {
-            w.status = SIM_DONE;
+        if (w.status == WS_WALK_RUNNING && w.steps >= a.depth) {
+            w.status = WS_WALK_DONE;
         }
         ws_store(cur + ulong(tid) * WS_W, s);
         walks[tid] = w;
-        live = w.status == SIM_RUNNING ? 1u : 0u;
+        live = w.status == WS_WALK_RUNNING ? 1u : 0u;
     }
     uint c = simd_sum(live);
     if (simd_is_first() && c != 0) {
@@ -386,21 +376,21 @@ kernel void ws_sim_replay(
     constant SimArgs& a [[buffer(3)]],
     uint tid [[thread_position_in_grid]])
 {
-    if (tid != 0 || out[0].status != SIM_RUNNING) {
+    if (tid != 0 || out[0].status != WS_WALK_RUNNING) {
         return;
     }
     Walk w = out[0];
     State s = ws_load(cur);
     // the state the walk stands at, which writes the initial one on the first dispatch
     ws_store(path + w.steps * WS_W, s);
-    for (uint i = 0; i < a.seg && w.status == SIM_RUNNING && w.steps < a.depth; i++) {
+    for (uint i = 0; i < a.seg && w.status == WS_WALK_RUNNING && w.steps < a.depth; i++) {
         w.status = ws_sim_step(s, w, a.deadlock != 0);
-        if (w.status == SIM_RUNNING) {
+        if (w.status == WS_WALK_RUNNING) {
             ws_store(path + w.steps * WS_W, s);
         }
     }
-    if (w.status == SIM_RUNNING && w.steps >= a.depth) {
-        w.status = SIM_DONE;
+    if (w.status == WS_WALK_RUNNING && w.steps >= a.depth) {
+        w.status = WS_WALK_DONE;
     }
     ws_store(cur, s);
     out[0] = w;

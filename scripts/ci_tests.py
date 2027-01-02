@@ -35,7 +35,8 @@ fails the job, and refuses libtest arguments that could change which tests run (
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
-  ci_tests.py validate                      checks CI wiring, timings and audit skip policy
+  ci_tests.py validate                      checks CI wiring, timings, audit skip policy
+                                            and the tests workflows name
   ci_tests.py fast-local [--base REF] [--paths PATH ...] [--dry-run] [--force]
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -93,6 +94,8 @@ from typing import NoReturn
 from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Unclaimed, Untested, Workspace
 from ci_slice import Slice, Suite, Tests, join, read_edit, slice_of
 
+import workflow_tests
+
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 PLATFORM_SUITES_PATH = ROOT / "scripts" / "ci_platform_suites.json"
@@ -140,7 +143,7 @@ PLATFORM_SHARDS = {"macos": 2, "windows": 2}
 UNIT_TESTS = "warpspec unit tests"
 # the suites those systems compared with the rustc backend when that left pull requests.
 # nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
-PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress")
+PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress", UNIT_TESTS)
 PLATFORM_RUSTC = {"macos": (*PLATFORM_COMPARED, "tlc"), "windows": PLATFORM_COMPARED}
 
 
@@ -154,7 +157,7 @@ class LinuxOnly:
 
 
 LINUX_ONLY_RUSTC = (
-    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors"), ("macos", "windows"),
+    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
               "only Linux compared them when the comparison left pull requests"),
 )
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator", "rustc")}
@@ -194,12 +197,9 @@ KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "spe
 # what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
 INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
 
-# the workflows that hold a build to the previous release, and how strictly: a release accepts no open loss
-KEPT_SCOPES = {"nightly-soundness.yml": "full", "release.yml": "release"}
-
-# the jobs that do it, and the line each has
+# the jobs that hold a build to the previous release, and the line each has
 KEPT_JOBS = {
-    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: SCOPE$",
+    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: full$",
     "kept-answers-history": r'^ +xtask/target/ci-test/xtask verify kept-answers history --base "\$base"$',
     "kept-tests": r"^ +run: cargo run .*-- verify kept-tests check --release$",
 }
@@ -436,6 +436,12 @@ class Proof:
         return any(owner.name in self.packages for path in changed if (owner := workspace.owner(path)))
 
 
+def validate_test_names(root: Path, workflows: dict[str, str]) -> None:
+    """A workflow may name only tests that exist, as a filter that matches nothing passes"""
+    if wrong := workflow_tests.check(root, workflows):
+        fail("\n".join(wrong))
+
+
 def kani_crates(root: Path) -> list[str]:
     """The directories under crates/ with a Kani harness, each of which kani.yml must cover"""
     harness = re.compile(r"^\s*#\[kani::proof", re.M)
@@ -584,6 +590,7 @@ def validate():
     validate_metal(ci_workflow, releasing, metal_sources())
     validate_cuda(releasing, cuda_sources())
     validate_proofs(workspace_at(ROOT), workflows)
+    validate_test_names(ROOT, workflows)
 
 
 def cli_suites():
@@ -769,7 +776,7 @@ def command_target(suite: str) -> Target:
 
 
 def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
-    """The suites outside the sharded ones that compare with the rustc backend"""
+    """The suites outside the sharded ones, and the unit tests, that compare with the rustc backend"""
     suites = sorted(target.suite or UNIT_TESTS for target in workspace.gated_by(TEST_RUSTC)
                     if target.package == CLI
                     and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
@@ -863,9 +870,8 @@ def validate_caches(workflows: dict[str, str]) -> None:
 
 def validate_kept(workflows: dict[str, str]) -> None:
     """The checks against the previous release run nightly, and a release needs each to succeed"""
-    for name, scope in KEPT_SCOPES.items():
-        for job, line in KEPT_JOBS.items():
-            command = line.replace("SCOPE", scope)
+    for name in ("nightly-soundness.yml", "release.yml"):
+        for job, command in KEPT_JOBS.items():
             text = workflow_job(workflows[name], job)
             if not re.search(command, text, re.M) or "continue-on-error" in text:
                 fail(f"{name} needs a job {job} that can fail and has {command}")
@@ -1462,7 +1468,7 @@ def left_out(suites: Iterable[str]) -> list[str]:
 def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
-        return [name for name in names if "metal" not in name]
+        return [name for name in names if "metal" not in name and "real_rustc" not in name]
     if part == "rustc-cross_product":
         return [name for name in names if not name.endswith(OTHER_CELLS)]
     return names if part in RUSTC_SHARDS else compared(names)
@@ -1614,8 +1620,9 @@ def platform_shards(system: str) -> list[list[str]]:
 
 def platform_commands(system: str, part: str, shard: str | None) -> Iterator[PlatformCommand]:
     """What one macOS or Windows job runs"""
-    # no hosted Mac has a GPU that the Metal tests accept
-    skips = ("--skip", "metal") if system == "macos" else ()
+    # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
+    # these runners, and Linux runs them. No hosted Mac has a GPU that the Metal tests accept
+    skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
     if part == "rustc":
         yield PlatformCommand((CLI,), suite_flags(PLATFORM_RUSTC[system]), skips)
         return

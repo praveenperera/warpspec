@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub use warpspec_abi::CapacityKind;
-use warpspec_lir::meta::{ChecksRefusal, InitError};
+use warpspec_lir::meta::InitError;
 
 use crate::trace::OrderedRecordError;
 
@@ -48,8 +48,6 @@ pub enum SearchError {
     Stopped(String),
     /// The model's initial-state evidence is malformed or incomplete.
     Init(InitError),
-    /// The model's metadata cannot support a verdict search.
-    Checks(ChecksRefusal),
     /// The device's own words contradict each other, so they settle nothing.
     Inconsistent(Inconsistency),
     /// Decoding the device's ordered trace records failed with a typed reason.
@@ -65,7 +63,6 @@ impl fmt::Display for SearchError {
             | Self::CapacityLimit { message: m, .. }
             | Self::Stopped(m) => f.write_str(m),
             Self::Init(e) => write!(f, "{e}"),
-            Self::Checks(r) => write!(f, "{r}"),
             Self::Inconsistent(i) => write!(f, "checker error: {i}"),
             Self::OrderedRecord(e) => write!(f, "{e}"),
         }

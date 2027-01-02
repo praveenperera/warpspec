@@ -273,6 +273,28 @@ fn module_diagnostics_force_the_nested_set_they_print() {
 }
 
 #[test]
+fn module_diagnostics_sort_the_literals_they_print() {
+    let pair = |xs| Value::tuple(B.items(xs).unwrap());
+    let fault = |xs| {
+        let set = Value::enumeration(xs, B).unwrap();
+        assert!(
+            matches!(&set, Value::Lazy(l) if matches!(**l, Lazy::Unreduced(_, _, Origin::Enum))),
+            "{set}"
+        );
+        Value::module_fault(&pair(vec![set]), "sequence")
+    };
+    let short = pair(vec![Value::Int(1)]);
+    assert!(matches!(
+        fault(vec![short.clone(), pair(vec![Value::TRUE, Value::Int(1)])]),
+        Fault::Module(_)
+    ));
+    assert!(matches!(
+        fault(vec![short, pair(vec![Value::TRUE])]),
+        Fault::Eval(_)
+    ));
+}
+
+#[test]
 fn one_non_name_quotes_the_entire_function_domain() {
     let names = Interner::default();
     let function = |key: &str| {
@@ -620,14 +642,14 @@ fn membership_in_a_lazy_set_tests_the_sets_tlc_built_it_from() {
         member(&odd, &xs[0], B),
         Err(Fault::Unsupported(_))
     ));
-    fingerprinted(&state).unwrap();
+    fingerprinted(&state);
     assert!(!member(&odd, &xs[0], B).unwrap());
     // a product held inside a value still tests each component
     let held = Value::seq(vec![square()], B).unwrap();
     let Value::Seq(hs, _) = &held else {
         panic!("a tuple: {held}")
     };
-    fingerprinted(&held).unwrap();
+    fingerprinted(&held);
     assert!(matches!(member(&odd, &hs[0], B), Err(Fault::Sourced(_))));
 }
 

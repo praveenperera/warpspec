@@ -15,8 +15,9 @@
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
-use crate::gen_error_class::{self, Answer, assert_every_run_declined};
+use crate::gen_error_class::Answer;
 use crate::harness::AUTO_COLD;
+use crate::membership_kinds::assert_every_run_answers;
 use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
 };
@@ -123,13 +124,11 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
 
 #[test]
 fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
-    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv. A compiled search asked
-    // for by name declines ToString, whose text comes from a value's Java class
+    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv
     let init = [json!({ "x": 0 })];
-    assert_every_run_declined(
+    assert_every_run_answers(
         "ForceInterval",
         &[],
-        gen_error_class::Decline::ToString,
         Tlc::Violated("Inv", &init),
         &Answer::initial(12, &["x = 0"]),
     );
@@ -202,12 +201,11 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     assert_tier0_only("EnabledPrimedLevel", LEVEL, &Tlc::Violated("Inv", &init));
     assert_tier0_only("EnabledNestedLevel", LEVEL, &Tlc::Passed((1, 2, 1)));
     assert_tier0_only("NextPrimedLevel", LEVEL, &Tlc::Violated("Inv", &step));
-    // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts,
-    // though a compiled search holds no such set as a value
-    assert_tier0_only(
+    // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts
+    assert_every_run(
         "FiniteSingletonRange",
-        Decline::InfiniteSet,
-        &Tlc::Violated("Inv", &init),
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
     );
     assert_every_run(
         "FiniteSingletonRangeCard",
@@ -583,7 +581,7 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
 
     // `~IsFiniteSet(UNION {Nat})` and unused `<<UNION {{}, Nat}>> # <<>>` pass in TLC (exit 0),
     // while `~IsFiniteSet(UNION {{}, Nat})` exits 75 when `UnionValue.isFinite()` normalizes
-    // `{{}, Nat}`. A compiled search holds no infinite set as a value, so it declines all three
+    // `{{}, Nat}`. A compiled search holds no infinite set as a value, so it declines the tuple
     for (name, inv_expr, want_exit, compiles) in [
         (
             "UnionOfEmptyAndMixedDomains",
@@ -595,13 +593,13 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
             "UnionFinSingletonNat",
             "x = 0 /\\ ~IsFiniteSet(UNION {Nat})",
             0,
-            false,
+            true,
         ),
         (
             "UnionFinMixedEmptyNat",
             "x = 0 /\\ ~IsFiniteSet(UNION {{}, Nat})",
             75,
-            false,
+            true,
         ),
         (
             "UnionUnusedMixedEmptyNat",

@@ -10,11 +10,12 @@
 //! - `live.rs`: graph recording, product fixpoints and lassos
 //! - `sim.rs`: random walks
 //! - `trace.rs`: two-pass counterexample reconstruction
-//! - `refusals.rs`: what no search starts on
+//! - `refusals.rs`: what no launch is admitted for, and sizes no engine has
 
 use std::time::Duration;
 
-use warpspec_lir::meta::{ModelMeta, Pruned};
+use warpspec_lir::admission::{Admitted, KernelMode};
+use warpspec_lir::meta::{CheckCoverage, ModelMeta};
 
 use crate::bfs::PlainConfig;
 
@@ -55,9 +56,14 @@ fn plain_cfg(slots: u64, max_slots: u64) -> PlainConfig {
     }
 }
 
+/// A launch of `meta`'s kernels, which a mock device plays
+pub(crate) fn admit<M: KernelMode>(meta: &ModelMeta) -> Admitted<'_, M> {
+    Admitted::check(meta).expect("the mock model is admitted")
+}
+
 pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
     ModelMeta {
-        dropped_checks: false,
+        checks: CheckCoverage::UNPRUNED,
         name: "MockModel".into(),
         words: 1,
         init_generated: init.len() as u64,
@@ -70,7 +76,6 @@ pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         runtime: None,
         uses_intern: false,
         invariant_failed: false,
-        pruned: Pruned::None,
         init_at: Vec::new(),
         tlc_action_ids: Vec::new(),
         cursor_words: 1,

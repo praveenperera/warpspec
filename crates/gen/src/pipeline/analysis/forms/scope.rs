@@ -5,16 +5,20 @@ use std::rc::Rc;
 
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetDef, LetGroup, LocalSlot, VarId};
+use warpspec_sema::hir::{
+    Bind, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, VarId,
+};
 use warpspec_sema::startup::CompilerInput;
+use warpspec_value::canon::Held;
 
 use super::super::recursion::RecursionPlans;
 use super::class::bound;
 use super::frozen::ConstProps;
+use super::sorts::SlotSorts;
 use super::variables::Given;
 use super::{
-    Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, Origin, ShapeFrames, ValueForm, VarForms,
-    WitnessForms,
+    Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, HeldClass, Origin, ShapeFrames, ValueForm,
+    VarForms, WitnessForms,
 };
 
 /// Which assignments a form query reads. Inside a prime, even a plain variable
@@ -25,9 +29,18 @@ pub(crate) struct FormScope<'v> {
     pub(super) recursion: &'v RecursionPlans,
     pub(super) target: FunctionTarget,
     pub(super) slots: Slots<'v>,
+    /// Unprimed variables are read from a state a composition's first action left, in the
+    /// form it assigned each
+    pub(super) walked: Option<&'v dyn WitnessForms>,
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
     /// every function and normalizes every enumeration it stores
     pub(super) fingerprinted: bool,
+    /// What the values of unprimed and of primed variables are known to be
+    pub(super) plain: SlotSorts<'v>,
+    pub(super) next: SlotSorts<'v>,
+    /// Whether the fingerprint also listed every filter in such a state. Comparing the state
+    /// with its permutations stops at the first variable that differs, and reaches no later one
+    pub(super) converted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -48,13 +61,34 @@ impl<'v> FormScope<'v> {
             recursion,
             target,
             slots: Slots::Stored,
+            walked: None,
             fingerprinted: false,
+            plain: SlotSorts::Unknown,
+            next: SlotSorts::Unknown,
+            converted: false,
         }
     }
 
-    pub(crate) fn fingerprinted(self, fingerprinted: bool) -> Self {
+    pub(crate) fn fingerprinted(self, fingerprinted: bool, symmetry: bool) -> Self {
         Self {
             fingerprinted,
+            converted: fingerprinted && !symmetry,
+            ..self
+        }
+    }
+
+    /// With the sorts of the values unprimed and primed variables are read as
+    pub(crate) fn sorted(self, plain: SlotSorts<'v>, next: SlotSorts<'v>) -> Self {
+        Self {
+            plain,
+            next,
+            ..self
+        }
+    }
+
+    pub(crate) fn walked(self, walked: &'v dyn WitnessForms) -> Self {
+        Self {
+            walked: Some(walked),
             ..self
         }
     }
@@ -73,6 +107,13 @@ impl<'v> FormScope<'v> {
         }
     }
 
+    /// Whether an instance's variable names the slot of its own that an ENABLED gives it
+    pub(super) fn reads_apart(self, var: &FreshVar) -> bool {
+        let slot = VarId::from_index(var.slot as usize);
+        matches!(self.slots, Slots::Primed(_))
+            || (self.walked).is_some_and(|walked| walked.assigned_form(slot).is_some())
+    }
+
     pub(super) fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
         if self.fingerprinted
             && !primed
@@ -84,6 +125,22 @@ impl<'v> FormScope<'v> {
         {
             return true;
         }
+        if !primed
+            && !matches!(self.slots, Slots::Primed(_))
+            && let Some(form) = self.walked.and_then(|walked| walked.assigned_form(v))
+        {
+            return *form.of(asked);
+        }
+        let asked = match asked {
+            // the value may not have been in a fingerprinted state yet
+            Asked::Listable
+                if self.fingerprinted
+                    && (primed || !self.converted || matches!(self.slots, Slots::Primed(_))) =>
+            {
+                Asked::Computed
+            }
+            asked => asked,
+        };
         match self.slots {
             Slots::Witness(_) if !primed => self.stored.holds(v, asked),
             Slots::Stored => self.stored.holds(v, asked),
@@ -131,6 +188,28 @@ impl<'v> FormScope<'v> {
         Forms::new(input, self, None, Asked::FewRepeats).settled(e, frames, DEPTH)
     }
 
+    /// Which classes TLC may hold the functions in the value of `e` in,
+    /// and whether it may not have listed a set there
+    pub(crate) fn held<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> Held {
+        let may = |asked| !Forms::new(input, self, None, asked).settled(e, frames, DEPTH);
+        Held {
+            records: may(Asked::Without(HeldClass::Record)),
+            functions_on_strings: may(Asked::Without(HeldClass::OnStrings)),
+            functions_on_intervals: may(Asked::NonInterval),
+            functions_on_indices: may(Asked::Without(HeldClass::OnIndices)),
+            tuples: may(Asked::Without(HeldClass::Tuple)),
+            functions_on_lists: may(Asked::Without(HeldClass::OnList)),
+            unlisted: may(Asked::Keyed),
+            disordered: self.stored.disorders,
+            intervals: true,
+        }
+    }
+
     /// Whether TLC lists `e` and every set in it as an enumeration
     pub(crate) fn enumerated<'a, F: ShapeFrames<'a>>(
         self,
@@ -139,6 +218,38 @@ impl<'v> FormScope<'v> {
         frames: &F,
     ) -> bool {
         Forms::new(input, self, None, Asked::EnumSets).settled(e, frames, DEPTH)
+    }
+
+    /// Whether TLC tests a member against the members of `e`, which it listed when it
+    /// fingerprinted the state `e` is read from
+    pub(super) fn lists_kept<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        self.converted && Forms::new(input, self, None, Asked::Listable).settled(e, frames, DEPTH)
+    }
+
+    /// Whether no function in the value of `e` is one over an interval, so that TLC converts each
+    /// empty one to the empty record
+    pub(crate) fn empties_convert<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::NonInterval).settled(e, frames, DEPTH)
+    }
+
+    /// Whether TLC tests a member of the value of `e`, in any set of it, by no predicate
+    pub(crate) fn unfiltered<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::Unfiltered).settled(e, frames, DEPTH)
     }
 
     pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(
@@ -216,6 +327,15 @@ pub(crate) struct Holders {
 #[derive(Clone)]
 pub(super) struct Scope<'a>(Option<Rc<(Layer<'a>, Scope<'a>)>>);
 
+/// One slot captured in a frame from startup
+#[derive(Clone)]
+pub(super) enum CapturedSlot<'a> {
+    Constant(ConstProps),
+    Argument(&'a Expr, Scope<'a>),
+    /// A LET definition passed as an operator, with the scope of its LET
+    Definition(&'a LetDef, Scope<'a>),
+}
+
 #[derive(Clone)]
 pub(super) enum Layer<'a> {
     Let(&'a LetGroup),
@@ -226,8 +346,8 @@ pub(super) enum Layer<'a> {
     Updated(ExceptUpdate<'a>, Scope<'a>),
     /// The parameters of the definition with this body
     Parameters(ExprId),
-    /// Values startup normalized, with inspected shape properties
-    Constants(ConstProps),
+    /// Startup-captured values and lazy argument expressions
+    Captured(Vec<CapturedSlot<'a>>),
     Values,
 }
 
@@ -254,6 +374,10 @@ impl<'a> Scope<'a> {
 }
 
 impl<'a> ShapeFrames<'a> for Scope<'a> {
+    fn address(&self) -> usize {
+        self.0.as_ref().map_or(0, |f| Rc::as_ptr(f).addr())
+    }
+
     fn global() -> Self {
         Scope(None)
     }
@@ -283,14 +407,14 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
         match &at.0.as_ref()?.0 {
             Layer::Let(g) => {
                 let d = g.defs.get(slot.idx as usize)?;
-                (d.params.is_empty() && !d.recursive).then(|| (&d.body, at.clone()))
+                d.names_one_expression().then(|| (&d.body, at.clone()))
             }
             Layer::Arguments(args, caller) => Some((args.get(slot.idx as usize)?, caller.clone())),
-            Layer::Members(..)
-            | Layer::Updated(..)
-            | Layer::Parameters(_)
-            | Layer::Constants(_)
-            | Layer::Values => None,
+            Layer::Captured(slots) => match slots.get(slot.idx as usize)? {
+                CapturedSlot::Argument(expr, scope) => Some((*expr, scope.clone())),
+                CapturedSlot::Constant(_) | CapturedSlot::Definition(..) => None,
+            },
+            Layer::Members(..) | Layer::Updated(..) | Layer::Parameters(_) | Layer::Values => None,
         }
     }
 
@@ -305,14 +429,18 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Layer::Let(g) => g
                 .defs
                 .get(slot.idx as usize)
+                .filter(|d| d.evaluated_as.is_none())
                 .map_or(Local::Value, |d| Local::Let(d, at.clone())),
             Layer::Arguments(args, caller) => args
                 .get(slot.idx as usize)
                 .map_or(Local::Value, |a| Local::Alias(a, caller.clone())),
+            Layer::Captured(slots) => match slots.get(slot.idx as usize) {
+                Some(CapturedSlot::Argument(expr, scope)) => Local::Alias(expr, scope.clone()),
+                Some(CapturedSlot::Definition(d, scope)) => Local::Let(d, scope.clone()),
+                Some(CapturedSlot::Constant(_)) | None => Local::Value,
+            },
             Layer::Parameters(_) => Local::Argument,
-            Layer::Members(..) | Layer::Updated(..) | Layer::Constants(_) | Layer::Values => {
-                Local::Value
-            }
+            Layer::Members(..) | Layer::Updated(..) | Layer::Values => Local::Value,
         }
     }
 
@@ -321,7 +449,12 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Some((Layer::Members(set, at), _)) => Origin::MemberOf(set, at.clone()),
             Some((Layer::Updated(u, at), _)) => Origin::PartOf(*u, at.clone()),
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
-            Some((Layer::Constants(props), _)) => Origin::Constant(*props),
+            Some((Layer::Captured(slots), _)) => match slots.get(slot.idx as usize) {
+                Some(CapturedSlot::Constant(props)) => Origin::Constant(*props),
+                Some(CapturedSlot::Argument(..) | CapturedSlot::Definition(..)) | None => {
+                    Origin::Unknown
+                }
+            },
             Some((Layer::Let(..) | Layer::Arguments(..) | Layer::Values, _)) | None => {
                 Origin::Unknown
             }

@@ -460,8 +460,8 @@ fn every_engine_steps_as_the_interpreter_does() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Planted {
-    /// A field copied through a mask that leaves out its high bit
-    NarrowMask,
+    /// A store that also clears the high bit of the field after its own
+    WideClear,
     /// A bound of a stored value's range check, below values the field holds
     NarrowRange,
     /// A guard taken as true
@@ -487,7 +487,7 @@ enum Planted {
 }
 
 const PLANTED: [Planted; 12] = [
-    Planted::NarrowMask,
+    Planted::WideClear,
     Planted::NarrowRange,
     Planted::MissingGuard,
     Planted::DroppedSuccessor,
@@ -538,7 +538,7 @@ fn emits(s: &Stmt) -> bool {
 impl Planted {
     fn model(self) -> Model {
         match self {
-            Self::NarrowMask
+            Self::WideClear
             | Self::NarrowRange
             | Self::DroppedSuccessor
             | Self::SwappedActions
@@ -554,8 +554,11 @@ impl Planted {
     /// Plants the fault in every function a faulty pass would lower the same way
     fn plant(self, raw: &VerifiedModule) -> [VerifiedModule; 2] {
         match self {
-            // `y` takes bits 3 and 4 of the state
-            Self::NarrowMask => plant(raw, walks, 2, |n| operand(n, BinOp::BitAnd, 24, 8)),
+            // `x` takes bits 0 to 2 of the state, and `y`, which a step of `x` leaves alone,
+            // bits 3 and 4
+            Self::WideClear => plant(raw, walks, 2, |n| {
+                operand(n, BinOp::BitAnd, i128::from(!7u64), i128::from(!0b10111u64))
+            }),
             Self::NarrowRange => plant(raw, walks, 2, |n| operand(n, BinOp::Le, 6, 3)),
             Self::MissingGuard => plant(raw, walks, 2, |node| {
                 if let Node::Expr(e) = node
@@ -672,7 +675,7 @@ impl Planted {
             found,
         };
         match self {
-            Self::NarrowMask => (
+            Self::WideClear => (
                 at(5, &["0", "2"]),
                 Some("Up"),
                 StepDiff::StateValueMismatch {

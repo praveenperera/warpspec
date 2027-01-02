@@ -129,28 +129,13 @@ impl Dialect {
         })
     }
 
-    /// The parameter by which every function takes the trap flag, in MSL alone
-    pub(super) fn trap_param(self) -> Option<String> {
-        match self {
-            Dialect::Msl => Some(format!("thread uint& {TRAP}")),
-            Dialect::Cuda => None,
-        }
-    }
-
-    /// The argument that passes the trap flag on
-    pub(super) fn trap_arg(self) -> Option<String> {
-        match self {
-            Dialect::Msl => Some(TRAP.into()),
-            Dialect::Cuda => None,
-        }
-    }
-
-    /// The statement that traps. MSL's only marks the trap, so a return follows it
-    pub(super) fn trap(self) -> String {
-        match self {
-            Dialect::Msl => format!("{TRAP} = 1u;"),
-            Dialect::Cuda => format!("{TRAP}();"),
-        }
+    /// The parameter by which every function takes the trap flag
+    pub(super) fn trap_param(self) -> String {
+        let flag = match self {
+            Dialect::Msl => "uint",
+            Dialect::Cuda => "ws_u32",
+        };
+        format!("{}{flag}& {TRAP}", self.thread())
     }
 
     /// Whether `t` is an integer of 64-bit words, whose equality MSL takes by `module.rs`'s `word_equality`

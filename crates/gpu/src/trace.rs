@@ -11,7 +11,8 @@ use std::ops::Range;
 
 use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_abi::{FaultKind, PrunedCodes, SiteRef, TRUNCATED_SITE, classify_site};
-use warpspec_lir::meta::{InitEvidence, InitItem, ModelMeta, PrunedFail};
+use warpspec_lir::admission::{Admitted, Trace};
+use warpspec_lir::meta::{InitEvidence, InitItem, PrunedFail};
 use warpspec_lir::traced::Outcome;
 use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{
@@ -524,8 +525,8 @@ impl<D: TraceDevice> Tracer<D> {
         Ok((uploaded, c))
     }
     /// Build a tracer only after checking model eligibility and parsing the initial state tables
-    pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Result<Self, D::Error> {
-        crate::search_checks(meta).map_err(|e| D::stopped_error(e.to_string()))?;
+    pub fn new(dev: D, admitted: Admitted<'_, Trace>, max_run: usize) -> Result<Self, D::Error> {
+        let meta = admitted.meta();
         let init = meta
             .init_evidence()
             .map_err(|e| D::stopped_error(e.to_string()))?;
@@ -730,7 +731,7 @@ mod kani_trace;
 mod tests {
     use super::*;
     use crate::SearchError;
-    use crate::mock::base_meta;
+    use crate::mock::{admit, base_meta};
     use warpspec_abi::search_counts::WorkerStop;
     use warpspec_trace::{Admission, Edge, OrderedEnd, reconstruct_ordered};
 
@@ -818,13 +819,13 @@ mod tests {
     #[test]
     fn wide_init_requires_full_keys() {
         let meta = base_meta(vec![0], vec![]);
-        let mut tracer = Tracer::new(Device::<true, false>, &meta, 1).unwrap();
+        let mut tracer = Tracer::new(Device::<true, false>, admit(&meta), 1).unwrap();
         assert!(tracer.ordered_init().is_err());
     }
     #[test]
     fn pruned_counts_must_match_each_parent() {
         let meta = base_meta(vec![0, 3], vec!["Inv"]);
-        let mut tracer = Tracer::new(Device::<false, true>, &meta, 2).unwrap();
+        let mut tracer = Tracer::new(Device::<false, true>, admit(&meta), 2).unwrap();
         assert!(tracer.ordered_expand(&[0, 3]).is_err());
     }
     #[test]
@@ -834,7 +835,7 @@ mod tests {
         meta.init_at = vec![2, 1, 0];
         let run = |chunk| {
             reconstruct_ordered(
-                &mut Tracer::new(Device::<false, false>, &meta, chunk).unwrap(),
+                &mut Tracer::new(Device::<false, false>, admit(&meta), chunk).unwrap(),
                 100,
             )
             .unwrap()
@@ -1348,12 +1349,12 @@ mod tests {
     fn unpruned_family_sizes_every_record_for_its_whole_cursor() {
         let mut meta = base_meta(vec![0], vec!["Inv"]);
         meta.cursor_words = 3;
-        assert!(meta.pruned.is_none());
+        assert_eq!(meta.checks, warpspec_lir::CheckCoverage::UNPRUNED);
         let kernel = Kernel {
             fam: 3,
             script: |_| vec![(0, 1, TracedBuild::Kept, 0), (0, 2, TracedBuild::Kept, 0)],
         };
-        let mut tracer = Tracer::new(kernel, &meta, 1).unwrap();
+        let mut tracer = Tracer::new(kernel, admit(&meta), 1).unwrap();
         assert_eq!(tracer.cursor_words, 3);
         let rows = tracer.ordered_expand(&[4]).unwrap().unwrap();
         assert_eq!(
@@ -1374,7 +1375,7 @@ mod tests {
     fn replay(init: Vec<u64>, script: Script) -> warpspec_trace::OrderedPath {
         let mut meta = base_meta(init, vec!["Inv"]);
         meta.tlc_action_ids = vec![0];
-        let mut tracer = Tracer::new(Kernel { fam: 1, script }, &meta, 8).unwrap();
+        let mut tracer = Tracer::new(Kernel { fam: 1, script }, admit(&meta), 8).unwrap();
         reconstruct_ordered(&mut tracer, 100).unwrap()
     }
 
@@ -1500,7 +1501,7 @@ mod tests {
             let mut meta = base_meta(init, vec!["Inv"]);
             meta.check_deadlock = true;
             let kernel = Kernel { fam: 1, script };
-            reconstruct_ordered(&mut Tracer::new(kernel, &meta, 8).unwrap(), 100)
+            reconstruct_ordered(&mut Tracer::new(kernel, admit(&meta), 8).unwrap(), 100)
         };
         let path = run(vec![5, 6]).unwrap();
         assert_eq!((path.initial(), path.end), (0, OrderedEnd::Deadlock));
@@ -1520,7 +1521,7 @@ mod tests {
             fam: 1,
             script: |_| vec![(0, 2, TracedBuild::Pruned, 1), (1, 1, TracedBuild::Kept, 0)],
         };
-        let mut tracer = Tracer::new(kernel, &meta, 1).unwrap();
+        let mut tracer = Tracer::new(kernel, admit(&meta), 1).unwrap();
         let rows = tracer.ordered_expand(&[4]).unwrap().unwrap();
         assert_eq!(
             rows[0]

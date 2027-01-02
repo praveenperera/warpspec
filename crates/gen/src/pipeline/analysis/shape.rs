@@ -25,7 +25,9 @@ mod project;
 mod span;
 mod widen;
 
-use std::collections::HashMap;
+pub use self::project::Seen;
+
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -113,6 +115,9 @@ impl<C: Claim> Row<C> {
     }
 }
 
+/// The shape of a function's value at each of its keys by position, none where all share one
+pub(crate) type OwnShapes<C> = Option<Rc<[ShapeId<C>]>>;
+
 /// What the values of one expression may look like
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Shape<C = Guessed> {
@@ -137,10 +142,12 @@ pub(crate) enum Shape<C = Guessed> {
     Tuple(Rc<[ShapeId<C>]>),
     /// Records of any of these forms
     Records(Rc<[Row<C>]>),
-    /// Functions on exactly these keys, in TLC's order
+    /// Functions on exactly these keys, in TLC's order. `range` holds the value at every key, and
+    /// `own` the value at each by position, where one is narrower than the others
     Fun {
         keys: Rc<[CanonValue]>,
         range: ShapeId<C>,
+        own: OwnShapes<C>,
     },
     /// Functions, sequences and records on any of these keys
     Map {
@@ -243,6 +250,11 @@ impl<'t, C: Claim> Shapes<'t, C> {
         self.add(Shape::Set { elem, card })
     }
 
+    /// The sequences of at most `len` elements of shape `elem`
+    pub fn sequence(&mut self, elem: ShapeId<C>, len: Option<u32>) -> ShapeId<C> {
+        self.add(Shape::Seq { elem, len })
+    }
+
     pub fn known(&self, id: ShapeId<C>) -> Option<&CanonValue> {
         match self.get(id) {
             Shape::Value(v) => Some(v),
@@ -250,8 +262,12 @@ impl<'t, C: Claim> Shapes<'t, C> {
         }
     }
 
-    /// The most members a set of shape `id` has, where its shape bounds them
+    /// The most members a set of shape `id` has, where its shape bounds them. Where a value of
+    /// it may be no set the bound is never zero, which would call that value an empty set
     pub fn most(&mut self, id: ShapeId<C>) -> Option<u32> {
+        if let Some(Node::Set(xs)) = self.known(id).map(CanonValue::node) {
+            return u32::try_from(xs.len()).ok();
+        }
         let id = self.open(id);
         match *self.get(id) {
             Shape::Set { elem, card } => {
@@ -262,6 +278,13 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 }
             }
             Shape::Bottom => Some(0),
+            Shape::Atoms(ref all) => {
+                let sizes = all.iter().filter_map(|c| match c.node() {
+                    Node::Set(xs) => Some(xs.len()),
+                    _ => None,
+                });
+                u32::try_from(sizes.max()?.max(1)).ok()
+            }
             _ => None,
         }
     }
@@ -315,15 +338,22 @@ impl<'t, C: Claim> Shapes<'t, C> {
     /// The values of the functions of `f` at `key`
     pub fn apply(&mut self, f: ShapeId<C>, key: ShapeId<C>) -> ShapeId<C> {
         if let (Some(g), Some(k)) = (self.known(f), self.known(key)) {
-            let at = canon::apply::<_, OpError>(self.tree, g, k);
-            return match at {
-                Ok(v) => self.value(v),
-                Err(_) => Self::BOTTOM,
+            return match canon::applied::<_, OpError>(self.tree, g, k) {
+                Ok(Some(v)) => self.value(v),
+                Ok(None) | Err(_) => Self::BOTTOM,
             };
         }
         let f = self.open(f);
         match self.get(f).clone() {
             Shape::Bottom => Self::BOTTOM,
+            Shape::Fun {
+                keys,
+                own: Some(own),
+                range,
+            } => match self.positions(&keys, key) {
+                Some(at) => self.join_all(at.into_iter().map(|i| own[i])),
+                None => range,
+            },
             Shape::Fun { range, .. } | Shape::Map { range, .. } => range,
             Shape::Seq { elem, .. } => elem,
             Shape::Tuple(xs) => {
@@ -364,7 +394,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
                     match (v.node(), &keys) {
                         (Node::Seq(_) | Node::Rec(_) | Node::Fun(_), Some(ks)) => {
                             for k in ks {
-                                if let Ok(x) = canon::apply::<_, OpError>(self.tree, v, k) {
+                                if let Ok(Some(x)) = canon::applied::<_, OpError>(self.tree, v, k) {
                                     out.push(x);
                                 }
                             }
@@ -420,11 +450,56 @@ impl<'t, C: Claim> Shapes<'t, C> {
             let row = names.into_iter().map(|n| Rc::from(n.as_str())).zip(vals);
             return self.record(row.collect());
         }
-        let range = self.join_all(vals);
-        self.add(Shape::Fun {
-            keys: keys.into(),
+        self.valued(keys.into(), vals)
+    }
+
+    /// The functions whose value at each of `keys` is the shape beside it
+    pub(super) fn valued(&mut self, keys: Rc<[CanonValue]>, vals: Vec<ShapeId<C>>) -> ShapeId<C> {
+        let range = self.join_all(vals.iter().copied());
+        let own = vals.iter().any(|v| *v != range).then(|| vals.into());
+        self.add(Shape::Fun { keys, range, own })
+    }
+
+    /// The functions on `keys` with a value of `range` at each, and of `own` by position
+    pub(super) fn ranged(
+        &self,
+        keys: Rc<[CanonValue]>,
+        range: ShapeId<C>,
+        own: Option<Vec<ShapeId<C>>>,
+    ) -> Shape<C> {
+        let own = own.filter(|own| own.iter().any(|v| *v != range));
+        Shape::Fun {
+            keys,
             range,
-        })
+            own: own.map(Into::into),
+        }
+    }
+
+    /// The shapes two functions on the same keys have at each, put together by `with`, none where
+    /// neither tells its keys apart
+    pub(super) fn paired(
+        &mut self,
+        (x, xs): (ShapeId<C>, OwnShapes<C>),
+        (y, ys): (ShapeId<C>, OwnShapes<C>),
+        mut with: impl FnMut(&mut Self, ShapeId<C>, ShapeId<C>) -> ShapeId<C>,
+    ) -> Option<Vec<ShapeId<C>>> {
+        let count = xs.as_ref().or(ys.as_ref())?.len();
+        let at = |own: &OwnShapes<C>, all, i: usize| match own {
+            Some(own) => own[i],
+            None => all,
+        };
+        Some(
+            (0..count)
+                .map(|i| with(self, at(&xs, x, i), at(&ys, y, i)))
+                .collect(),
+        )
+    }
+
+    /// Where in `keys` a value of `key` may be, none where its shape lists no values
+    pub(super) fn positions(&mut self, keys: &[CanonValue], key: ShapeId<C>) -> Option<Vec<usize>> {
+        let held: HashSet<CanonValue> = self.list(key, MAX_SET_BITS)?.into_iter().collect();
+        let at = (keys.iter().enumerate()).filter(|(_, k)| held.contains(k));
+        Some(at.map(|(i, _)| i).collect())
     }
 
     pub fn empty_seq(&mut self) -> ShapeId<C> {
@@ -446,7 +521,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::types::{Bounds, Sort};
+    use crate::pipeline::types::{Bounds, Size, Sort};
     use warpspec_sema::hir::BuiltinId;
     use warpspec_value::canon::NameTable;
 
@@ -519,6 +594,7 @@ mod tests {
         let fun_s = s.add(Shape::Fun {
             keys: Rc::from([a1, a2]),
             range: i_small,
+            own: None,
         });
 
         let shapes = [
@@ -608,7 +684,7 @@ mod tests {
             assert_eq!(right, first);
         }
         assert!(matches!(s.get(first), Shape::Atoms(vs) if vs.len() == 9));
-        let (sort, bounds) = s.project_with(first, None, Maps::Stored);
+        let (sort, bounds) = s.project_with(first, Seen::NOTHING, Maps::Stored);
         assert_eq!(sort, Sort::Dynamic);
         assert!(matches!(bounds, Bounds::FiniteDomain(vs) if vs.len() == 9));
 
@@ -633,15 +709,45 @@ mod tests {
             assert_eq!(s.join(xy, z), h_first);
             assert_eq!(s.join(x, yz), h_first);
         }
-        let (h_sort, h_bounds) = s.project_with(h_first, None, Maps::Stored);
+        let (h_sort, h_bounds) = s.project_with(h_first, Seen::NOTHING, Maps::Stored);
         assert_eq!(h_sort, Sort::Seq(Box::new(Sort::Int)));
         assert!(matches!(
             h_bounds,
             Bounds::SeqLen {
-                max_len: 2,
+                max_len: Size::Within(2),
+                fixed: false,
                 elem,
-            } if matches!(*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
+            } if matches!(&*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
         ));
+    }
+
+    #[test]
+    fn a_shape_lists_no_set_past_its_most_members() {
+        let tree = test_tree();
+        let mut s: Shapes<'_> = Shapes::new(&tree);
+        for n in 0..7 {
+            let of = s.int(Span::new(1, n));
+            let every = s.set(of, None);
+            let all = s.list(every, 64).unwrap();
+            assert_eq!(all.len(), 1 << n);
+            for most in 0..8 {
+                let some = s.set(of, Some(most));
+                let few: Vec<CanonValue> = (all.iter())
+                    .filter(|v| matches!(v.node(), Node::Set(xs) if xs.len() <= most as usize))
+                    .cloned()
+                    .collect();
+                assert_eq!(s.count(some), Some(1 << n), "{n} {most}");
+                assert_eq!(s.list(some, 64), Some(few), "{n} {most}");
+            }
+        }
+        let pairs = s.int(Span::new(1, 4000));
+        let pairs = s.set(pairs, Some(2));
+        assert_eq!(s.list(pairs, 4096), None);
+        // 9,901 possible sets say nothing of how many a set of them holds
+        let one = s.int(Span::new(1, 9900));
+        let one = s.set(one, Some(1));
+        let many = s.set(one, None);
+        assert_eq!(s.most(many), None);
     }
 
     #[test]
@@ -745,7 +851,7 @@ mod tests {
             "expected 4-element Atoms regardless of join order, got {:?}",
             s.get(joined)
         );
-        let (sort, bounds) = s.project_with(joined, None, Maps::Stored);
+        let (sort, bounds) = s.project_with(joined, Seen::NOTHING, Maps::Stored);
         assert_eq!(sort, Sort::Dynamic);
         assert!(matches!(bounds, Bounds::FiniteDomain(vs) if vs.len() == 4));
 
@@ -983,10 +1089,12 @@ mod tests {
         let old_fun = s.add(Shape::Fun {
             keys: Rc::from([p1.clone()]),
             range: old_seq,
+            own: None,
         });
         let new_fun = s.add(Shape::Fun {
             keys: Rc::from([p1.clone()]),
             range: new_seq,
+            own: None,
         });
         let widened_fun = s.widen(old_fun, new_fun, &[]);
         assert_eq!(
@@ -994,6 +1102,7 @@ mod tests {
             &Shape::Fun {
                 keys: Rc::from([p1]),
                 range: widened_seq,
+                own: None,
             }
         );
     }

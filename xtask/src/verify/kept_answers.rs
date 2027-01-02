@@ -162,7 +162,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
             Ok(true)
         }
         Command::Judge(args) => {
-            let shipped = shipped(root, Record::load(root)?)?;
+            let shipped = shipped(root)?;
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
             let evidence = joined(&args.evidence)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
@@ -235,7 +235,7 @@ fn runs(
 }
 
 fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
-    let shipped = shipped(root, Record::load(root)?)?;
+    let shipped = shipped(root)?;
     args.run.shard().ensure_cases(&shipped.record)?;
     let head = revision(root)?;
     let commit = args.commit.clone().unwrap_or_else(|| head.clone());
@@ -329,8 +329,9 @@ struct Shipped {
     open: OpenLosses,
 }
 
-/// `record` with the lists beside it in `results/kept-answers`. Fails where they do not agree
-fn shipped(root: &Path, record: Record) -> Result<Shipped> {
+/// Reads `results/kept-answers`, and fails where its files do not agree
+fn shipped(root: &Path) -> Result<Shipped> {
+    let record = Record::load(root)?;
     let differences = Differences::load(root)?;
     differences.check(|id| record.rows.contains_key(id) || record.options.contains_key(id))?;
     let open = OpenLosses::load(root)?;

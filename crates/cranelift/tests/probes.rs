@@ -4,6 +4,7 @@ pub mod ir;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use warpspec_cranelift::{CompiledFunctions, compile_functions};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::{
     build::{ModuleBuilder, StagedArg as A, StagedVal as V},
     ir::{Int::*, Intrinsic, Module, Pass, Ty},
@@ -25,7 +26,7 @@ macro_rules! probes {
             (x as $native).$op(b as i64 as $native) as u64
         }),*];
         fn probes()->Module {
-            let mut m=ModuleBuilder::new();
+            let mut m=ModuleBuilder::new(CheckCoverage::UNPRUNED);
             $(m.func(stringify!($name),U,false,|f|{
                 let a=f.param("a",U,Pass::Value)?.get().cast($t)?;
                 let b=f.param("b",U,Pass::Value)?.get().cast(I64)?.cast($t)?;
@@ -139,7 +140,7 @@ fn probes_match_rustc_bit_for_bit() {
 
 #[test]
 fn errors_name_the_item_and_the_reason() {
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     b.declare_func("down", vec![(Pass::RefMut, U)], U, false)
         .unwrap();
     for name in ["down", "p_rec"] {
@@ -179,7 +180,7 @@ fn errors_name_the_item_and_the_reason() {
 
 #[test]
 fn malformed_ir_is_refused() {
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     b.meta_mut().words = 2;
     b.func("poke", Ty::Unit, false, |f| {
         let x = f.param("x", U, Pass::RefMut)?;
@@ -239,7 +240,7 @@ fn malformed_ir_is_refused() {
 
 /// The probe `p_idx` with its `as usize` taken out, so it indexes with a u128
 fn wide_index() -> warpspec_cranelift::CompiledFunctions {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.func("p_idx", U, false, |f| {
         let a = f.param("a", U, Pass::Value)?.get();
         let b = f.param("b", U, Pass::Value)?.get();
@@ -377,7 +378,7 @@ fn overflowing_division_traps() {
 
 #[test]
 fn recursive_calls_keep_large_shared_rows_at_their_offsets() {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let row = Ty::Array(Box::new(U), 600);
     m.func("down", U, false, |f| {
         let a = f.param("a", row.clone(), Pass::Ref)?;

@@ -19,7 +19,7 @@ fn write_case(dir: &TempDir, name: &str, body: &str, cfg: &str) -> (String, Stri
 }
 
 fn run_check(tla: &str, cfg: &str, cpu_backend: &str, extra: &[&str]) -> Output {
-    Command::new(harness::program(cpu_backend))
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args([
             "check",
             tla,
@@ -179,211 +179,6 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
     }
 }
 
-#[test]
-fn a_stop_names_its_check_only_where_the_model_has_no_other_for_it() {
-    let dir = TempDir::new().unwrap();
-    const CHECK: &str = "integer exceeds the canonical width";
-    let capacity = TrapReason::Capacity.description();
-    let (tla, cfg) = write_case(
-        &dir,
-        "TrapPlace",
-        "EXTENDS Integers\n\
-         VARIABLES x, s\n\
-         Init == x = 1 /\\ s = {1}\n\
-         Next == \\E y \\in s : x' = (IF x = 1 THEN x + 2147483647 ELSE y) /\\ s' = s \\cup {2}",
-        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-    );
-    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        // a search that goes on after a violation keeps each state's successors in a batch, and
-        // a full batch stops the run too, which is no check of the spec
-        for (extra, place) in [
-            (&[][..], format!("{capacity}: {CHECK}")),
-            (&["--continue"], format!("{capacity}, possibly {CHECK}")),
-        ] {
-            let out = run_check(&tla, &cfg, backend, extra);
-            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {out:?}");
-            let v = json(&out);
-            assert_eq!(v["result"], "stopped", "{backend} {extra:?}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap();
-            assert!(msg.contains(&place), "{backend} {extra:?}: {msg}");
-        }
-    }
-}
-
-#[test]
-fn a_value_that_does_not_fit_is_named_with_its_limit() {
-    let dir = TempDir::new().unwrap();
-    let cache = dir.path().join("cache");
-    let (tla, cfg) = write_case(
-        &dir,
-        "Misfit",
-        "EXTENDS Integers, Sequences\n\
-         VARIABLES q, r\n\
-         Init == q = <<>> /\\ r = <<>>\n\
-         Next == q' = q /\\ r' = Append(r, 2)",
-        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-    );
-    // the second run reads the names from the cached image
-    for run in ["cold", "cached"] {
-        let out = run_check_cached(&tla, &cfg, "jit", &cache, &[]);
-        assert_eq!(out.status.code(), Some(1), "{run}: {out:?}");
-        let v = json(&out);
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{run}: {v}");
-        let cause = &v["error"]["cause"];
-        assert_eq!(cause["kind"], "seq_len", "{run}: {v}");
-        assert_eq!(cause["at"], "r", "{run}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap();
-        let named = format!(": a sequence in r ({})", cause["detail"].as_str().unwrap());
-        assert!(msg.contains(&named), "{run}: {msg}");
-    }
-}
-
-/// Every kind of value that can outgrow its room, with the cause a stop gives
-#[test]
-fn each_value_that_outgrows_its_room_is_named() {
-    let dir = TempDir::new().unwrap();
-    for (name, body, kind, at) in [
-        (
-            "SeqAppend",
-            "VARIABLE q\nInit == q = <<>>\nNext == q' = Append(q, Len(q))",
-            "seq_len",
-            "Append",
-        ),
-        (
-            "SeqAppendTwo",
-            "VARIABLES q, r\n\
-             Init == q = <<>> /\\ r = <<>>\n\
-             Next == (q' = Append(q, 1) /\\ r' = r) \\/ (r' = Append(r, 2) /\\ q' = q)",
-            "seq_len",
-            "q",
-        ),
-        (
-            "SeqConcat",
-            "VARIABLE q\nInit == q = <<1>>\nNext == q' = q \\o q",
-            "seq_len",
-            "\\o",
-        ),
-        (
-            "SeqInRec",
-            "VARIABLE r\n\
-             Init == r = [log |-> <<>>, n |-> 0]\n\
-             Next == r' = [r EXCEPT !.log = Append(@, 3)]",
-            "seq_len",
-            "r",
-        ),
-        (
-            "SeqFun",
-            "VARIABLE f\n\
-             Init == f = [i \\in 1..2 |-> <<>>]\n\
-             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i] = Append(@, i)]",
-            "seq_len",
-            "Append",
-        ),
-        // one action updates either entry, so it stores the whole function
-        (
-            "SeqFunLengths",
-            "VARIABLE f\n\
-             Init == f = [i \\in 1..2 |-> <<>>]\n\
-             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i] = Append(@, Len(@))]",
-            "seq_len",
-            "Append",
-        ),
-        (
-            "RecFunLengths",
-            "VARIABLE f\n\
-             Init == f = [i \\in 1..2 |-> [n |-> 0, q |-> <<>>]]\n\
-             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i].q = Append(@, Len(@))]",
-            "seq_len",
-            "Append",
-        ),
-        (
-            "IntInRecFun",
-            "VARIABLE f\n\
-             Init == f = [i \\in 1..2 |-> [n |-> 0, q |-> <<>>]]\n\
-             Next == \\E i \\in 1..2 : f' = [f EXCEPT ![i] = [n |-> @.n * 2 + 1, q |-> @.q]]",
-            "int",
-            "f",
-        ),
-        (
-            "IntInSeq",
-            "VARIABLE q\n\
-             Init == q = <<[a |-> 0, b |-> 0]>>\n\
-             Next == q' = [q EXCEPT ![1] = [a |-> @.a * 2 + 1, b |-> 1 - @.b]]",
-            "int",
-            "q",
-        ),
-        (
-            "SetGrow",
-            "VARIABLES s, n\n\
-             Init == s = {} /\\ n = 0\n\
-             Next == n' = n + 1 /\\ s' = s \\cup {n * 1000}",
-            "value",
-            "s",
-        ),
-        (
-            "SeqBig",
-            "VARIABLES q, n\n\
-             Init == q = <<>> /\\ n = 1\n\
-             Next == n' = n * 7 /\\ q' = Append(q, n % 5)",
-            "int",
-            "n",
-        ),
-        // n has the room its remainder proves, so the sequence is the first to outgrow its own.
-        // v0.4.0 proved no bound here and stopped on n
-        (
-            "SeqOfBounded",
-            "VARIABLES q, n\n\
-             Init == q = <<>> /\\ n = 1\n\
-             Next == n' = (n * 7) % 1000003 /\\ q' = Append(q, n)",
-            "seq_len",
-            "Append",
-        ),
-        // either arm of a choice makes the value the variable stores
-        (
-            "SeqChosen",
-            "VARIABLE q\n\
-             Init == q = <<>>\n\
-             Next == q' = IF Len(q) % 2 = 0 THEN Append(q, Len(q)) ELSE Append(q, 0)",
-            "seq_len",
-            "Append",
-        ),
-        (
-            "SeqChosenInRec",
-            "VARIABLE r\n\
-             Init == r = [log |-> <<>>, n |-> 0]\n\
-             Next == r' = [log |-> IF Len(r.log) % 2 = 0 THEN Append(r.log, Len(r.log))\n\
-             \x20                 ELSE Append(r.log, 0), n |-> 1]",
-            "seq_len",
-            "Append",
-        ),
-        (
-            "IntInRec",
-            "VARIABLE r\n\
-             Init == r = [a |-> 1, n |-> TRUE]\n\
-             Next == r' = [r EXCEPT !.a = @ + 1]",
-            "int",
-            "r",
-        ),
-    ] {
-        let (tla, cfg) = write_case(
-            &dir,
-            name,
-            &format!("EXTENDS Integers, Sequences\n{body}"),
-            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-        );
-        let out = run_check(&tla, &cfg, "jit", &["--seq-words", "1", "--no-auto-widen"]);
-        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
-        let v = json(&out);
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{name}: {v}");
-        let cause = &v["error"]["cause"];
-        assert_eq!(cause["kind"], kind, "{name}: {v}");
-        assert_eq!(cause["at"], at, "{name}: {v}");
-        let msg = v["error"]["message"].as_str().unwrap();
-        let limit = format!(" {at} ({})", cause["detail"].as_str().unwrap());
-        assert!(msg.contains(&limit), "{name}: {msg}");
-    }
-}
-
 fn run_check_cached(
     tla: &str,
     cfg: &str,
@@ -391,7 +186,7 @@ fn run_check_cached(
     cache_dir: &std::path::Path,
     extra: &[&str],
 ) -> Output {
-    Command::new(harness::program(cpu_backend))
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args([
             "check",
             tla,

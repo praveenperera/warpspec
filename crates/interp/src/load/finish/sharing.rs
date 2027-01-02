@@ -12,7 +12,7 @@ use warpspec_sema::evaluation::Constructor;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpDef, OpId};
 use warpspec_sema::overrides::BagCheck;
 
-use crate::reach::{ActiveCode, Activity, Reader, ops_reaching_expr};
+use crate::reach::{ActiveCode, Activity, ops_reaching_expr};
 
 /// What a definition does with functions over domains its text does not list
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,39 +24,27 @@ pub(crate) enum Sharing {
     SharedLazy,
 }
 
-/// The [`Sharing`] of every definition, and what reads its value whole
-pub(super) struct SharingPlan {
-    sharing: Vec<Sharing>,
-    uses: Vec<FunctionUse>,
-}
+/// The [`Sharing`] of every definition
+pub(super) struct SharingPlan(Vec<Sharing>);
 
 impl SharingPlan {
     pub(super) fn of(active: &ActiveCode<'_>) -> Self {
         let ops = active.ops();
-        let uses = FunctionUse::of(active);
-        let builders = Builders::of(ops, &uses);
+        let builders = Builders::of(ops, &FunctionUse::of(active));
         let shared = ops_reaching_expr(ops, |e| builders.shares(e, ops));
-        let sharing = shared
-            .into_iter()
-            .map(|shared| match shared {
-                true => Sharing::SharedLazy,
-                false => Sharing::Inline,
-            })
-            .collect();
-        Self { sharing, uses }
+        Self(
+            shared
+                .into_iter()
+                .map(|shared| match shared {
+                    true => Sharing::SharedLazy,
+                    false => Sharing::Inline,
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn sharing(&self, id: OpId) -> Sharing {
-        self.sharing[id.index()]
-    }
-
-    /// The first code found that reads the definition's value whole, so that a function it
-    /// holds is one other code can see. None where every use applies it to keys
-    pub(super) fn whole_reader(&self, id: OpId) -> Option<Reader> {
-        match self.uses[id.index()] {
-            FunctionUse::KeysOnly => None,
-            FunctionUse::Escapes(reader) => Some(reader),
-        }
+        self.0[id.index()]
     }
 }
 
@@ -65,8 +53,8 @@ impl SharingPlan {
 enum FunctionUse {
     /// Applied to keys wherever it is named, or never named
     KeysOnly,
-    /// Read whole by this code, and perhaps by more
-    Escapes(Reader),
+    /// Read whole somewhere
+    Escapes,
 }
 
 impl FunctionUse {
@@ -74,27 +62,25 @@ impl FunctionUse {
     fn of(active: &ActiveCode<'_>) -> Vec<Self> {
         let mut uses: Vec<Self> = (0..active.ops().len())
             .map(|i| match active.activity(OpId::from_index(i)) {
-                Activity::Root => Self::Escapes(Reader::Tlc),
+                Activity::Root => Self::Escapes,
                 Activity::Used | Activity::Unread => Self::KeysOnly,
             })
             .collect();
-        (active.readers()).for_each(|(reader, e)| Self::record(reader, e, &mut uses));
+        active.bodies().for_each(|e| Self::record(e, &mut uses));
         uses
     }
 
-    fn record(reader: Reader, e: &Expr, uses: &mut [Self]) {
+    fn record(e: &Expr, uses: &mut [Self]) {
         match &e.kind {
             ExprKind::App(target, keys) if matches!(&target.kind, ExprKind::Call(_, args) if args.is_empty()) =>
             {
-                (keys.iter()).for_each(|key| Self::record(reader, key, uses));
+                keys.iter().for_each(|key| Self::record(key, uses));
             }
             _ => {
-                if let ExprKind::Call(id, _) | ExprKind::OpRef(id) = e.kind
-                    && let unseen @ Self::KeysOnly = &mut uses[id.index()]
-                {
-                    *unseen = Self::Escapes(reader);
+                if let ExprKind::Call(id, _) | ExprKind::OpRef(id) = e.kind {
+                    uses[id.index()] = Self::Escapes;
                 }
-                e.each_child(&mut |child| Self::record(reader, child, uses));
+                e.each_child(&mut |child| Self::record(child, uses));
             }
         }
     }

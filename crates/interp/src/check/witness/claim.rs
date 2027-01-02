@@ -222,6 +222,8 @@ pub(crate) enum BoundEvidence {
 pub(super) enum AdmissionFault {
     Constraint,
     View(RaisedKind),
+    /// A successor TLC generated holds a set it cannot sort
+    Unsorted(RaisedKind),
 }
 
 /// Parent links were indexed on admission

@@ -22,7 +22,7 @@ fn check(folder: &Path, spec: &str, cfg: &str, expected: Expected) {
         ],
         |row| row.0,
     ) {
-        let mut cmd = std::process::Command::new(harness::program(backend));
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.arg("check")
             .arg(folder.join(format!("{spec}.tla")))
             .arg(folder.join(format!("{cfg}.cfg")))

@@ -275,7 +275,7 @@ pub(super) fn lasso<D: LiveDevice>(
     }
     stem.reverse();
 
-    let fw = flag_words(n_acc, run.live.fair.len() as u32);
+    let fw = flag_words(n_acc as usize, run.live.fair.len())?;
     let flags = run.dev.read_flags(root, fw)?;
     let flag = |b: u32| flags[(b / 32) as usize] >> (b % 32) & 1 != 0;
     let mut needs: Vec<Need> = (0..n_acc).map(Need::Accept).collect();

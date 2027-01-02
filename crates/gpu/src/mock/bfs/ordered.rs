@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use warpspec_lir::meta::{InitCutoff, Stop};
 
-use super::super::{PLAIN, base_meta};
+use super::super::{PLAIN, admit, base_meta};
 use super::MockBfsModel;
 use crate::abi::{ERR_INVARIANT, ERR_TABLE_FULL};
 use crate::bfs::{PlainConfig, run_plain};
@@ -33,7 +33,7 @@ fn plain_bfs_symmetry_dedups_init_and_respects_first_representative() {
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.init, 2);
     assert_eq!(out.totals.distinct, 2);
@@ -84,7 +84,7 @@ fn plain_bfs_view_dup_init_selects_earliest_init_state() {
     let mut meta_a = base_meta(init.clone(), vec!["Inv"]);
     meta_a.check_deadlock = false;
     meta_a.view = true;
-    let out_a = run_plain(&dev_a, &meta_a, &cfg, Instant::now()).unwrap();
+    let out_a = run_plain(&dev_a, admit(&meta_a), &cfg, Instant::now()).unwrap();
     assert_eq!(out_a.stop, Some(Stop::new(ERR_INVARIANT, 1)));
     assert_eq!(out_a.totals.init, 1);
     assert_eq!(out_a.totals.distinct, 3);
@@ -98,7 +98,7 @@ fn plain_bfs_view_dup_init_selects_earliest_init_state() {
         deadlock: false,
         ..MockBfsModel::default()
     };
-    let out_b = run_plain(&dev_b, &meta_a, &cfg, Instant::now()).unwrap();
+    let out_b = run_plain(&dev_b, admit(&meta_a), &cfg, Instant::now()).unwrap();
     assert_eq!(out_b.stop, None);
     assert_eq!(out_b.totals.init, 1);
     assert_eq!(out_b.totals.distinct, 3);
@@ -114,7 +114,7 @@ fn plain_bfs_view_dup_init_selects_earliest_init_state() {
         deadlock: false,
         ..MockBfsModel::default()
     };
-    let out_fail0 = run_plain(&dev_fail0, &meta_a, &cfg, Instant::now()).unwrap();
+    let out_fail0 = run_plain(&dev_fail0, admit(&meta_a), &cfg, Instant::now()).unwrap();
     assert_eq!(
         out_fail0.stop,
         Some(Stop::in_init(
@@ -174,7 +174,7 @@ fn plain_bfs_view_asym_selects_earliest_parent_and_succ_ord() {
         deadlock: false,
         ..MockBfsModel::default()
     };
-    let out_a = run_plain(&dev_a, &meta, &cfg, Instant::now()).unwrap();
+    let out_a = run_plain(&dev_a, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out_a.stop, Some(Stop::new(ERR_INVARIANT, 1)));
     assert_eq!(out_a.totals.distinct, 11);
     assert_eq!(out_a.totals.gen_all, 26);
@@ -187,7 +187,7 @@ fn plain_bfs_view_asym_selects_earliest_parent_and_succ_ord() {
         deadlock: false,
         ..MockBfsModel::default()
     };
-    let out_b = run_plain(&dev_b, &meta, &cfg, Instant::now()).unwrap();
+    let out_b = run_plain(&dev_b, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out_b.stop, None);
     assert_eq!(out_b.totals.distinct, 11);
     assert_eq!(out_b.totals.gen_all, 26);
@@ -222,7 +222,7 @@ fn plain_bfs_view_init_error_stops_after_init_even_with_growth_trigger() {
         log2_grows: true,
         log_post_level: true,
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     let cut = InitCutoff {
         generated: 4,
         distinct: 4,
@@ -254,7 +254,7 @@ fn plain_symmetry_fixed_frontier_one_handles_duplicate_orbit_from_single_parent(
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.distinct, 2);
     assert_eq!(out.totals.gen_all, 4); // 1 init + 2 from 0 + 1 self-loop from 10
@@ -290,7 +290,7 @@ fn plain_symmetry_terminal_table_full_never_masks_with_later_parent_deadlock() {
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     let stop = out
         .stop
         .expect("fixed 2-slot table stops on ERR_TABLE_FULL");
@@ -322,7 +322,7 @@ fn plain_symmetry_terminal_table_full_never_masks_with_later_parent_deadlock() {
         max_slots: 4,
         ..cfg
     };
-    let out2 = run_plain(&dev2, &meta2, &cfg2, Instant::now()).unwrap();
+    let out2 = run_plain(&dev2, admit(&meta2), &cfg2, Instant::now()).unwrap();
     let stop2 = out2
         .stop
         .expect("mixed deadlock + partial commit overflow stops on capacity");

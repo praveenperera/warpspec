@@ -1392,7 +1392,9 @@ mod tests {
 
     /// `e` as the interpreter evaluates it on a thread of 512 KiB
     fn eval(e: Expr) -> Result<Value, Error> {
-        let mut module = ModuleBuilder::new().finish().unwrap();
+        let mut module = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED)
+            .finish()
+            .unwrap();
         module.funcs.push(Func {
             name: "f".into(),
             params: Vec::new(),

@@ -944,7 +944,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
     // the bound is read once, as every behavior's product is small and checked many times
-    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::standalone(None)?) } else { None };
+    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
     let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws, generate };
     let traced = !args.trace.no_trace;
     let start = Instant::now();
@@ -1228,7 +1228,7 @@ mod tests {
 
     /// `simulate`, under `--no-deadlock` when `no_deadlock`
     fn simulate_with(model: &str, threads: usize, sim: SimArgs, no_deadlock: bool) -> SimulationResult {
-        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, fp128: false, installed: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, fp128: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads, sim: &sim }).and_then(|r| r).map_err(|e| {
             let s = e.downcast::<Stopped>().expect("a stopped run");
             (s.cause, s.trace.map(|t| t.shown().json), Box::new(s.summary.expect("a summary")))
@@ -1237,7 +1237,7 @@ mod tests {
 
     /// The error a run under `--refuse-draws` stops with, which is no [`Stopped`]
     fn refused(model: &str, sim: SimArgs) -> String {
-        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, installed: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         let e = crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 2, sim: &sim }).and_then(|r| r).expect_err("a draw is refused");
         assert!(e.downcast_ref::<Stopped>().is_none(), "{e:#}");
         format!("{e:#}")
@@ -1312,7 +1312,7 @@ mod tests {
         // a behavior that passes walks alone to its end, and one past the run is refused
         let passing = simulate("trace_diehard", 1, SimArgs { replay: Some(0), ..sim });
         assert!(id == 0 || passing.is_ok_and(|v| v["simulation"]["traces_completed"] == 1));
-        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, installed: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         let past = crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 1, sim: &SimArgs { replay: Some(2000), ..sim } }).and_then(|r| r);
         assert!(past.is_err_and(|e| e.to_string().contains("--replay 2000")));
     }

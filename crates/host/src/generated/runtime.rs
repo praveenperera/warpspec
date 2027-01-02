@@ -46,10 +46,19 @@ pub(crate) enum InitEffects {
 /// keeps what the ASSUMEs set and Init printed and set, and does it as `fx` says, and gives
 /// the workers the search runs on, one when the model writes TLC's registers or draws with
 /// RandomElement as it searches, as every state's expansion shares the registers and the
-/// random stream
+/// random stream. Refuses a model that leaves out an order the run needs
+/// ([`crate::init_order::unplaced`])
 pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize> {
+    let threads = begin_runtime::<P>(threads, fx);
+    match crate::init_order::unplaced::<P>(fx) {
+        Some(why) => Err(crate::HostStop::untold(format!("model {}: {why}", P::meta().name)).into()),
+        None => Ok(threads),
+    }
+}
+
+fn begin_runtime<P: Spec>(threads: usize, fx: InitEffects) -> usize {
     let Some(rt) = P::meta().runtime else {
-        return Ok(threads);
+        return threads;
     };
     crate::rt::set_level(0);
     // a run in the same process, as the host API's tests make, starts with no register set
@@ -66,9 +75,9 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
     }
     if rt.one_worker && threads > 1 {
         eprintln!("note: the model writes TLC's registers with TLCSet or draws with RandomElement as it searches, so the search runs on one worker, as TLC's does");
-        return Ok(1);
+        return 1;
     }
-    Ok(threads)
+    threads
 }
 
 /// `f` on the thread count it may use, as the search's states are explored again to find a

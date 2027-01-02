@@ -10,12 +10,15 @@ use warpspec_value::{Fault, FaultClass};
 use super::super::{Halt, R, Spec, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
-/// Most integers an interval whose bounds are known only at run time is listed over
+/// How far past its known end an interval may reach where no stored form bounds the other one
 const INTERVAL_ROOM: i64 = 256;
+
+/// Most integers an interval whose ends are known only at run time is listed over
+const TESTED_RUN: i64 = 256;
 
 impl<'a> Spec<'a> {
     pub(in crate::pipeline::specialize) fn static_power(
@@ -49,11 +52,17 @@ impl<'a> Spec<'a> {
             (Some(l), Some(h)) if h < l => {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
-            (Some(l), Some(h)) => (l, h.min(l.saturating_add(INTERVAL_ROOM - 1))),
+            (Some(l), Some(h)) => (l, h),
             (Some(l), None) => (l, l.saturating_add(INTERVAL_ROOM - 1)),
             (None, Some(h)) => (h.saturating_sub(INTERVAL_ROOM - 1), h),
             (None, None) => (0, INTERVAL_ROOM - 1),
         };
+        if (a.lo.is_none() || b.hi.is_none())
+            && self.facts.options().wider.set_whole
+            && self.has_arena()
+        {
+            return self.on_arena_or_trap(ArenaOp::Interval, [lo, hi], id);
+        }
         let int = |s: &Self, i: i64| i32::try_from(i).map(|i| CoreVal::Static(s.tree.int(i)));
         let (Ok(low), Ok(high)) = (int(self, least), int(self, most)) else {
             return super::super::too_large("an interval", None, id);
@@ -78,23 +87,38 @@ impl<'a> Spec<'a> {
                 id,
             )?;
         }
-        let domain = CoreVal::Static(self.span(least, most, id)?);
-        let (bound, x) = self.bound(Domain::Set(domain));
+        if !usize::try_from(most - least).is_ok_and(|n| n < self.max_listed()) {
+            return super::super::too_large("an interval", None, id);
+        }
+        // a few integers are tested against the bounds, and a loop goes over the others
+        let listed = most - least < TESTED_RUN;
+        let domain = match listed {
+            true => Domain::Set(CoreVal::Static(self.span(least, most, id)?)),
+            false => Domain::Interval {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            },
+        };
+        let (bound, x) = self.bound(domain);
         let plan = IterPlan {
             bounds: vec![bound],
         };
+        let kind = if listed {
+            Collect::Filter
+        } else {
+            Collect::Map
+        };
         let body = self.looped(|s| {
+            if !listed {
+                return s.block(|_| Ok(x));
+            }
             s.block(|s| {
                 let from = s.compare(CoreBinOp::Ge, x.clone(), lo, id)?;
                 s.short(true, from, |s| s.compare(CoreBinOp::Le, x, hi, id))
             })
         })?;
         self.produce(
-            SetSource::Comprehension {
-                kind: Collect::Filter,
-                plan,
-                body,
-            },
+            SetSource::Comprehension { kind, plan, body },
             Sort::Set(Box::new(Sort::Int)),
             id,
         )
@@ -109,7 +133,7 @@ impl<'a> Spec<'a> {
     ) -> R<CanonValue> {
         // an empty interval has no members; a length past usize is past the cap too
         match usize::try_from((hi - lo + 1).max(0)) {
-            Ok(n) if n <= super::super::MAX_UNROLL => {}
+            Ok(n) if n <= self.max_listed() => {}
             Ok(n) => return super::super::too_large("an interval", Some(n), id),
             Err(_) => return super::super::too_large("an interval", None, id),
         }
@@ -182,6 +206,7 @@ impl<'a> Spec<'a> {
         let ge = self.bind(CoreExpr::Binary(CoreBinOp::Ge, r.clone(), lo), Sort::Bool);
         let le = self.bind(CoreExpr::Binary(CoreBinOp::Le, r.clone(), hi), Sort::Bool);
         let ok = self.connect(true, ge, le);
+        let first = self.b.sites().len();
         match self.input.config.integers {
             warpspec_sema::IntegerPolicy::Math => self.trap_unless(
                 ok,
@@ -196,12 +221,13 @@ impl<'a> Spec<'a> {
                 id,
             )?,
         }
+        (self.overflows).extend(self.b.sites()[first..].iter().map(|site| site.id));
         Ok(r)
     }
 
     /// `\div` (floor division, an error on 0) or `%` (the floor remainder, an error unless the
     /// divisor is positive)
-    pub(super) fn divide(
+    pub(in crate::pipeline::specialize) fn divide(
         &mut self,
         div: Division,
         x: CoreVal,
@@ -234,10 +260,17 @@ impl<'a> Spec<'a> {
                 "The second argument of % should be a positive number",
             ),
         };
-        let zero = CoreVal::Static(self.tree.int(0));
-        let ok = self.bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
-        self.check(ok, FaultCause::ModuleError, label.into(), id)?;
+        let positive = self.range_of(&y).lo.is_some_and(|lo| lo > 0);
+        if !positive {
+            let zero = CoreVal::Static(self.tree.int(0));
+            let ok = self.bind(CoreExpr::Binary(cmp, y.clone(), zero), Sort::Bool);
+            self.check(ok, FaultCause::ModuleError, label.into(), id)?;
+        }
         match div {
+            // it is no further from 0 than `x`
+            Division::Quotient if positive => {
+                Ok(self.bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int))
+            }
             Division::Quotient => {
                 let r = self.bind(CoreExpr::Binary(CoreBinOp::Div, x, y), Sort::Int);
                 self.in_range(r, id)

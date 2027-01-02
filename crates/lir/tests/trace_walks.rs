@@ -7,6 +7,7 @@ use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{Int, Module, Pass, Ty};
 use warpspec_lir::opt::optimize;
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
+use warpspec_lir::{CheckCoverage, PrunedChecks, PrunedCodes};
 use warpspec_lir::{VerifiedModule, verify};
 
 const U32: Ty = Ty::Int(Int::U32);
@@ -31,14 +32,12 @@ const BUILDS: [u32; 5] = [
 /// Two slots: 0 walks [`BUILDS`] from the offset in the state's word, writing `10 + cursor`, and
 /// 1 fails a check at [`SITE`]
 fn model() -> Module {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::Complete(PrunedChecks::Lowered(
+        PrunedCodes::canonical(Vec::new()),
+    )));
     m.set_init(1, vec![0], 1);
     let meta = m.meta_mut();
     meta.tlc_action_ids = vec![0, 1];
-    meta.pruned_checks = true;
-    meta.pruned_lowered = true;
-    meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
-    meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
     m.add_abi_model_consts().unwrap();
     for (name, n) in [("W", 1), ("SLOTS", 2), ("MASK_WORDS", 1), ("FAM", 1)] {
         m.add_u64_const(name, n).unwrap();

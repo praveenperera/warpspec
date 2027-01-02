@@ -545,8 +545,8 @@ fn an_error_computing_a_later_successor_raises_in_the_replay() {
 
 /// With nothing else in the replay, breadth-first search exits 76 for an invariant's error
 /// on a later state, and `-continue` with the error's own class: 14 for a false `Assert`, 255
-/// for any other. A forced compiled search declines the cardinality of an infinite set and an
-/// invariant that is not a Boolean, which the default backend answers on the interpreter
+/// for any other. A forced compiled search declines an invariant that is not a Boolean, which
+/// the default backend answers on the interpreter
 #[test]
 fn continue_exits_with_the_errors_own_class() {
     let errors = [
@@ -570,7 +570,7 @@ fn continue_exits_with_the_errors_own_class() {
     ];
     for (name, e, tlc) in errors {
         let mut own = case(name, "x' = 1", &[e], tlc);
-        if matches!(name, "OwnInfinite" | "OwnNotBoolean") {
+        if name == "OwnNotBoolean" {
             own.runs = ("TTRRRR", "TTRR");
         }
         assert_case(&own, Some((2, 2)));

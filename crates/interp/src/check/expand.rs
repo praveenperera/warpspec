@@ -613,7 +613,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let derived = match self.derived_key(State::Held(t), depth) {
                 Ok(d) => d,
                 Err(f) => {
-                    if self.prog.plan.view.is_some() {
+                    if !self.evidence.failed_to_sort()? && self.prog.plan.view.is_some() {
                         self.evidence.failed_view(
                             self.m.budget(),
                             State::Held(t),

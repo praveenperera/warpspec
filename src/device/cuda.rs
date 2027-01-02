@@ -30,6 +30,7 @@ use warpspec_cuda::{
 };
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::Admitted;
 
 /// The device every package runs on
 const DEVICE: usize = 0;
@@ -105,10 +106,11 @@ pub fn run(
     {
         cache.written();
     }
+    let trace = Admitted::check(&kernels)?;
     settle_with(
         request,
-        search::verdict(&kernels, opts),
-        || Tracer::open(&kernels, opts.device).map(Box::new),
+        search::verdict(Admitted::check(&kernels)?, opts),
+        || Tracer::open(trace, opts.device).map(Box::new),
         |size| match &live {
             Some(live) => properties(live, size, opts),
             None => Err(DeviceStop::Request(Mismatch::Liveness)),
@@ -142,7 +144,7 @@ fn properties(
         deadlock: opts.deadlock,
         device: opts.device,
     };
-    let ran = live::run_cuda(kernels, &sized).map_err(live_stop)?;
+    let ran = live::run_cuda(Admitted::check(kernels)?, &sized).map_err(live_stop)?;
     Ok(ran.verdict.into())
 }
 
@@ -161,10 +163,11 @@ pub fn walk(
         Ok(kernels)
     };
     let settled = load(Program::Simulate(request.rule())).and_then(|kernels| {
-        let mut sim = Simulator::open(&kernels, DEVICE).map_err(DeviceStop::of_search)?;
+        let mut sim =
+            Simulator::open(Admitted::check(&kernels)?, DEVICE).map_err(DeviceStop::of_search)?;
         settle_walks(request, &mut sim, || {
             let kernels = load(Program::Search)?;
-            Tracer::open(&kernels, DEVICE)
+            Tracer::open(Admitted::check(&kernels)?, DEVICE)
                 .map(Box::new)
                 .map_err(DeviceStop::of_search)
         })
@@ -189,9 +192,6 @@ pub fn build(
             request: request.claim().deadlock,
             model: opts.deadlock,
         }));
-    }
-    if opts.compact.is_some() || opts.spill.is_some() {
-        return Err(DeviceStop::Request(Mismatch::Storage));
     }
     compile(request, model, Program::Search, opts.device, cache)
 }

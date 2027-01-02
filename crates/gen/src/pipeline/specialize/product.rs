@@ -47,10 +47,7 @@ impl<'a> Spec<'a> {
         let ExprKind::And(tests) = &body.kind else {
             return Ok(None);
         };
-        let mut st = St {
-            mode: Mode::Init,
-            primed: vec![None; self.vars()],
-        };
+        let mut st = St::new(Mode::Init, vec![None; self.vars()]);
         let product = self.trial(|s| s.action_root(prefix, &None, st.clone()))?;
         let mut at = &product;
         let mut bounds = Vec::new();

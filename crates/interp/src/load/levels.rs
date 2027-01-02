@@ -48,15 +48,21 @@ impl Loader<'_> {
         .unwrap_or_else(|| level::from_rank(self.sany_level(id.index())))
     }
 
-    /// SANY's level of `a` read in `scope`, a parameter at its argument's, which
-    /// `SpecProcessor.processConfigSpec` sorts a SPECIFICATION's conjuncts by
+    /// SANY's level of `a` read in `scope`, a parameter at its argument's
     pub(super) fn spec_level<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>) -> Level {
-        level::ast_level(
-            SpecLevels(self),
-            a,
-            &LexScope::new(scope.clone()),
-            LevelSemantics::SanyLexical,
-        )
+        self.level_in(a, scope, LevelSemantics::SanyLexical)
+    }
+
+    /// The level `SpecProcessor.processConfigSpec` sorts the part `a` of a SPECIFICATION by,
+    /// read in `scope`: TLC's own bound, which counts every definition of a LET the part keeps
+    /// whole, even one that only an ENABLED uses. A part SANY levels higher keeps that level
+    pub(super) fn conjunct_level<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>) -> Level {
+        self.spec_level(a, scope)
+            .max(self.level_in(a, scope, LevelSemantics::TlcBound))
+    }
+
+    fn level_in<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>, sem: LevelSemantics) -> Level {
+        level::ast_level(SpecLevels(self), a, &LexScope::new(scope.clone()), sem)
     }
 }
 

@@ -40,7 +40,7 @@ impl Value {
             };
             return Err(Fault::eval(format!(
                 "Attempted to compare {detail}\n{}.",
-                crate::formats::ppr(&key.to_tla_string(b)?)
+                crate::formats::ppr(&key.argument_text(b)?)
             )));
         }
         Ok(())

@@ -76,8 +76,8 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> Raised<boo
         if untyped_model(x) {
             Ok(false)
         } else {
-            let value = crate::formats::ppr(&x.to_tla_string(budget)?);
-            let set = s.to_tla_string(budget)?;
+            let value = crate::formats::ppr(&x.argument_text(budget)?);
+            let set = s.argument_text(budget)?;
             raise(Fault::module(format!(
                 "Attempted to check if the value:\n{value}\nis an element of {set}."
             )))
@@ -336,6 +336,9 @@ fn unreduced_member(
                 Ok(false) => Ok(false),
                 Err(f) => Err(f),
             };
+            if listed.known_unlisted() {
+                return tested;
+            }
             match (tested, listing()) {
                 (Ok(a), Ok(b)) if a == b => Ok(a),
                 // TLC raises an evaluation error either way, the test's until it lists the

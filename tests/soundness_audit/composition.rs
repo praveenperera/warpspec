@@ -29,7 +29,7 @@ struct Case {
 
 const COMPOSED: Decline = Decline::Generation("effects during action composition");
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 7] = [
     // A's second branch divides by zero after its first built x = 1: TLC's general error,
     // with A's x = 1 never counted
     Case {
@@ -53,6 +53,31 @@ Next == A \cdot B",
         exit: 255,
         kind: "composed_evaluation",
         totals: (1, 1, 0, 1),
+        trace: &[(0, Some(0))],
+    },
+    // A draws from a set the state decides, and its second member raises after the first built
+    // a successor
+    Case {
+        name: "CdotDrawnFail",
+        decline: None,
+        defs: r"A == \E i \in {x, 1} : x' = x + 1 /\ y' = 2 \div (1 - i)
+B == x' = 0 /\ y' = 0
+Next == A \cdot B",
+        exit: 255,
+        kind: "composed_evaluation",
+        totals: (1, 1, 0, 1),
+        trace: &[(0, Some(0))],
+    },
+    // both successors A draws count before B raises on the first
+    Case {
+        name: "CdotDrawnLateFail",
+        decline: None,
+        defs: r"A == x' \in {x, x + 1} /\ y' = 2
+B == x' = x + 1 /\ y' = 4 \div x
+Next == A \cdot B",
+        exit: 255,
+        kind: "composed_evaluation",
+        totals: (3, 1, 0, 1),
         trace: &[(0, Some(0))],
     },
     // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected
@@ -192,6 +217,30 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// TLC: 43 states generated, 9 distinct, depth 4. The first action draws its successors from sets
+/// the state decides, two of which may be one state
+#[test]
+fn a_composition_drawn_from_the_state_counts_as_tlc_does() {
+    let tla = r"---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y, s
+Init == x = 0 /\ y = 0 /\ s = {0, 1}
+Pick == x' \in {(x + 1) % 2, (x + 1) % 3} /\ y' \in s /\ UNCHANGED s
+Add == x' = x + y /\ y' = 1 - y /\ s' = {x, y}
+Next == x < 3 /\ (Pick \cdot Add)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for b in EVERY_BACKEND {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], b) {
+            let at = format!("{b} {at}: {v}");
+            assert_eq!(code, Some(0), "{at}");
+            let totals = ["generated", "distinct", "depth"].map(|k| v["stats"][k].as_u64());
+            assert_eq!(totals, [Some(43), Some(9), Some(4)], "{at}");
         }
     }
 }

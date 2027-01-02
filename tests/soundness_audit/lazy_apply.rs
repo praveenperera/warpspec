@@ -212,6 +212,141 @@ fn an_empty_graph_does_not_change_the_number_of_arguments() {
     }
 }
 
+/// A function the run chooses, or one another function, a tuple, a record or a set holds, may
+/// have a domain with an empty part that TLC keeps, which fails on a key of another kind though
+/// the keys show none of it
+#[test]
+fn an_except_key_is_tested_against_an_empty_part_of_the_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace: Vec<_> = (0..=2).map(|x| json!({"x":x.to_string()})).collect();
+    let error = Answer::invariant_error(76, "Inv", (3, 3, 3), &trace);
+    let pass = Answer::passed((3, 3, 3));
+    let empty = r"(({1} \X {2}) \ ({1} \X {2}))";
+    let part = format!(r"({{1}} \cup {empty})");
+    let chosen = |domain: &str, body: &str, key: &str| {
+        format!(
+            r"[IF x = 2 THEN [s \in {domain} |-> {body}] ELSE [s \in {{1}} |-> {body}] EXCEPT ![{key}] = 5] # <<99>>"
+        )
+    };
+    let held =
+        |outer: &str, path: &str, other: &str| format!("[{outer} EXCEPT {path} = 5] # {other}");
+    let inner = format!(r"[s \in {part} |-> 0]");
+    let by_function = format!(r"[k \in {{1}} |-> {inner}]");
+    let read = |holder: &str| format!("[{holder} EXCEPT ![1][2] = 5][1][1] = 0");
+    for (name, test, want, decline) in [
+        ("ChosenDiff", chosen(empty, "0", "1"), error, Some(UNBUILT)),
+        (
+            "ChosenDiffRead",
+            chosen(empty, "x", "1"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "ChosenDiffPair",
+            chosen(empty, "0", "<<1,2>>"),
+            pass,
+            Some(UNBUILT),
+        ),
+        ("ChosenEmpty", chosen("{}", "0", "1"), pass, None),
+        ("ChosenPart", chosen(&part, "0", "2"), error, Some(UNBUILT)),
+        (
+            "HeldByFunction",
+            held(&by_function, "![1][2]", "<<<<99>>>>"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByTuple",
+            held(&format!("<<{inner}>>"), "![1][2]", "<<<<99>>>>"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByRecord",
+            held(&format!("[a |-> {inner}]"), "!.a[2]", "[a |-> <<99>>]"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldAndRead",
+            format!("[{by_function} EXCEPT ![1] = [@ EXCEPT ![2] = 5]] # <<<<99>>>>"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByPair",
+            read(&format!("(1 :> {inner})")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByMerge",
+            read(&format!("((1 :> {inner}) @@ (2 :> {inner}))")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByAppend",
+            read(&format!("Append(<<>>, {inner})")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByTail",
+            read(&format!("Tail(<<0, {inner}>>)")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByMember",
+            format!(r"\A g \in {{<<{inner}>>}} : {}", read("g")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "MemberOfUnion",
+            format!(r"\A g \in UNION {{{{{inner}}}}} : [g EXCEPT ![2] = 5][1] = 0"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "MemberChosen",
+            format!(r"[(CHOOSE g \in UNION {{{{{inner}}}}} : TRUE) EXCEPT ![2] = 5][1] = 0"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "MemberPlain",
+            format!(r"\A g \in {{<<[s \in {{1}} |-> 0]>>}} : {}", read("g")),
+            pass,
+            None,
+        ),
+        (
+            "MergePlain",
+            read(r"((1 :> [s \in {1} |-> 0]) @@ (2 :> [s \in {1} |-> 0]))"),
+            pass,
+            None,
+        ),
+        (
+            "HeldPlain",
+            held(
+                r"[k \in {1} |-> [s \in {1} |-> 0]]",
+                "![1][2]",
+                "<<<<99>>>>",
+            ),
+            pass,
+            None,
+        ),
+    ] {
+        let inv = format!(r"x < 2 \/ {test}");
+        let tla = shared_model(name, "", "x = 0", r"x < 2 /\ x' = x + 1", &inv);
+        match decline {
+            Some(why) => check_conversion(dir.path(), name, &tla, SHARED_CFG, why, want),
+            None => check_function(dir.path(), name, &tla, want),
+        }
+    }
+}
+
 #[test]
 fn an_empty_lazy_domain_still_tests_the_except_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -366,6 +501,11 @@ fn function_domains_survive_the_switch_to_compiled_search() {
         (
             "StaticNestedNonEmptyLazy5k",
             format!(r"[[k \in {{1}} |-> [s \in {union} |-> 0]] EXCEPT ![1][2] = 5][1][1] = 0"),
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByAppend5k",
+            format!(r"[Append(<<>>, [s \in {union} |-> 0]) EXCEPT ![1][2] = 5][1][1] = 0"),
             Some(UNBUILT),
         ),
         (
@@ -1488,16 +1628,11 @@ fn cardinality_forces_mixed_literals_in_invariants() {
             assert_eq!(code, Some(75), "{case}");
             assert_eq!(v["result"], "error", "{case}");
             assert!(v["stats"].is_null(), "{case}");
-            if v["cpu_backend"] == "interp" {
-                assert_eq!(v["error"]["kind"], "evaluation", "{case}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{case}");
-                if names_state {
-                    assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
-                } else {
-                    assert!(v["trace"].is_null(), "{case}");
-                }
+            assert_eq!(v["error"]["kind"], "evaluation", "{case}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{case}");
+            if names_state {
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
             } else {
-                assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
                 assert!(v["trace"].is_null(), "{case}");
             }
         }
@@ -1758,11 +1893,7 @@ fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
-            if matches!(name, "ByIf" | "ByCase") && forces_compiled(b) {
-                assert_declined(name, code, &v, UNBUILT);
-            } else {
-                assert_answer(name, code, &v, &Answer::passed(want));
-            }
+            assert_answer(name, code, &v, &Answer::passed(want));
         }
     }
 }
@@ -2530,7 +2661,7 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         let (why, prints): (_, &[&str]) = match name {
             "PrintReturn" => (Decline::SetOrder, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
             "PrintTArgLazy" => (Decline::SetOrder, &["({} :> 0 @@ {1} :> 0)"]),
-            "FuncDomainNorm" | "SubsetFirstHitNorm" => (Decline::SetOrder, &[]),
+            "FuncDomainNorm" => (Decline::SetOrder, &[]),
             _ => (UNBUILT, &[]),
         };
         let trace = [json!({"v":"0"}), json!({"v":"1"})];
@@ -2733,7 +2864,7 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         ("SortFnModelThenTuple", "{f, m, <<1>>}"),
     ] {
         let why = match name {
-            "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
+            "SortFnModelThenTuple" => Refusals {
                 compiled: Decline::SetOrder,
                 ..WRONG_WIDTH
             },
@@ -3309,19 +3440,13 @@ Inv == Len(q) = 0 \/ Push(MkSeq(1), 7)[2] = 7
     }
 }
 
-// the interpreter checks Inv on the initial state. A constant failure during
-// generation precedes the search and cannot carry a trace
+// every engine checks Inv on the initial state and names both
 fn initial_invariant_error(at: &str, v: &Value) {
     assert!(v["stats"].is_null(), "{at}: {v}");
-    if v["cpu_backend"] == "interp" {
-        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
-        assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
-    } else {
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-        assert!(v["trace"].is_null(), "{at}: {v}");
-    }
+    assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+    assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
 }
 
 /// A tuple needs every entry on 1..n, even when the caller reads only the appended value

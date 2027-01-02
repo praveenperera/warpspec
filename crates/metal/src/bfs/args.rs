@@ -1,4 +1,8 @@
-//! The argument structs, control words and stats words bfs.metal's kernels read and write
+//! The argument structs and stats words bfs.metal's kernels read and write
+
+use warpspec_abi::kernel::metal::{ST_ADDED, ST_ERR, ST_GEN_ALL, ST_GEN_IN, ST_INV, ST_WORDS};
+use warpspec_gpu::abi::inv_code;
+use warpspec_gpu::bfs::BfsStats;
 
 use crate::runtime::Buffer;
 
@@ -22,22 +26,6 @@ impl Args {
         bytes_of(self)
     }
 }
-
-/// Words of the stats buffer: three 64-bit counters as uint pairs, error bits, invariant key
-pub(crate) const STATS_WORDS: usize = 8;
-
-/// Words of the level control buffer (msl/bfs.metal `CTL_*`)
-pub(crate) const CTL_WORDS: usize = 8;
-
-pub(crate) const CTL_N: usize = 0;
-
-pub(super) const CTL_STOPPED: usize = 1;
-
-pub(super) const CTL_DEPTH: usize = 2;
-
-pub(super) const CTL_WIDEST: usize = 3;
-
-pub(super) const CTL_SNAP: usize = 4;
 
 /// msl/bfs.metal's `StepArgs`
 #[repr(C)]
@@ -78,24 +66,14 @@ pub(crate) fn bytes_of<T: Copy>(v: &T) -> &[u8] {
 }
 
 /// The counters a run's stats buffer holds
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Stats {
-    pub gen_all: u64,
-    pub gen_in: u64,
-    pub added: u64,
-    pub err: u64,
-    pub inv: u32,
-}
-
-pub(crate) fn read_stats(b: &Buffer) -> Stats {
+pub(crate) fn read_stats(b: &Buffer) -> BfsStats {
     // SAFETY: called only between command buffers
-    let w = unsafe { b.slice::<u32>(STATS_WORDS) };
-    let pair = |i: usize| u64::from(w[i]) | (u64::from(w[i + 1]) << 32);
-    Stats {
-        gen_all: pair(0),
-        gen_in: pair(2),
-        added: pair(4),
-        err: u64::from(w[6]),
-        inv: warpspec_gpu::abi::inv_code(u64::from(w[7])),
+    let w = unsafe { b.slice::<u32>(ST_WORDS) };
+    BfsStats {
+        gen_all: ST_GEN_ALL.pair(w),
+        gen_in: ST_GEN_IN.pair(w),
+        added: ST_ADDED.pair(w),
+        err: u64::from(w[ST_ERR]),
+        inv: inv_code(u64::from(w[ST_INV])),
     }
 }

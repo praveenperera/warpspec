@@ -179,6 +179,21 @@ impl<'a> Answer<'a> {
 
     /// Asserts the check labeled `at`, which exited with `code` and reported `v`, gave it
     pub(crate) fn assert(&self, at: &str, code: Option<i32>, v: &Value) {
+        self.assert_counted(at, code, v, self.totals(v));
+    }
+
+    /// [`Self::assert`] of a run on `backend`, where a compiled search may answer. One that an
+    /// error stopped reports what it counted as `compiled_bfs`, and the default backend reports
+    /// whichever engine answered first
+    pub(crate) fn assert_on(&self, backend: &str, at: &str, code: Option<i32>, v: &Value) {
+        let totals = match self.totals(v) {
+            Value::Null if backend != "interp" => &v["compiled_bfs"],
+            totals => totals,
+        };
+        self.assert_counted(at, code, v, totals);
+    }
+
+    fn assert_counted(&self, at: &str, code: Option<i32>, v: &Value, totals: &Value) {
         assert_eq!(code, Some(self.exit), "{at}: {v}");
         assert_eq!(v["prints"], serde_json::json!(self.prints), "{at}: {v}");
         let trace: Vec<String> = v["trace"]
@@ -199,7 +214,6 @@ impl<'a> Answer<'a> {
         assert_eq!(trace, self.trace, "{at}: {v}");
         // last, so a report that fails here has every other part right
         if let Some((distinct, generated, depth)) = self.counts {
-            let totals = self.totals(v);
             let given = ["distinct", "generated", "depth"].map(|k| totals[k].as_u64());
             let want = [distinct, generated, depth].map(Some);
             assert_eq!(given, want, "distinct, generated, depth: {at}: {v}");
@@ -262,6 +276,16 @@ pub(crate) fn assert_answers(
     for backend in [AUTO_COLD, "interp"] {
         for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
             answer.assert(&format!("{what} on {at}"), code, &v);
+        }
+    }
+}
+
+/// Asserts checking module `M` with `tla` and `cfg` gives `answer` on every engine, in every
+/// storage mode it has
+pub(crate) fn assert_every_answer(what: &str, tla: &str, cfg: &str, answer: &Answer<'_>) {
+    for backend in EVERY_BACKEND {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            answer.assert_on(backend, &format!("{what} on {at}"), code, &v);
         }
     }
 }
@@ -1328,7 +1352,7 @@ fn community_predicate_errors_keep_their_class() {
         (
             "Functions, TLC",
             r#"~IsInjective(1:>x @@ 2:>x @@ 3:>"a")"#,
-            1,
+            75,
             75,
         ),
         ("SequencesExt", "IsPrefix(0, <<1,2>>)", 255, 255),

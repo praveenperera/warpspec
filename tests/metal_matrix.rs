@@ -103,13 +103,16 @@ mod metal {
     use warpspec_abi::{CapacityKind, InvFailure, SiteRef};
     use warpspec_gen::pipeline::CompiledPackage;
     use warpspec_gpu::LevelStop;
-    use warpspec_lir::{Dialect, RunnableGpu, meta::InitCutoff};
+    use warpspec_lir::admission::{Admitted, Compact, Refusal, Simulate};
+    use warpspec_lir::{
+        Dialect, RunnableGpu,
+        meta::{InitCutoff, ViewMode},
+    };
     use warpspec_metal::{
         CacheDir, Model,
         bfs::{self, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL},
         compact,
         runtime::ArchiveUse,
-        sim::Simulator,
         trace::Tracer,
     };
     use warpspec_trace::{Failure, InvKind, Val, pruned_init, reconstruct_first_invariant, render};
@@ -277,7 +280,7 @@ View == Weight[x]
 
     /// The first invariant failure the ordered trace walk finds, as its kept states
     fn first_failure(model: &Model) -> (u32, Vec<Vec<u64>>) {
-        let mut tracer = Tracer::new(model).unwrap();
+        let mut tracer = Tracer::new(Admitted::check(model).unwrap()).unwrap();
         let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10_000).unwrap();
         (first.code, first.path.states)
     }
@@ -426,7 +429,7 @@ View == Weight[x]
         let model = fixture::model(&art);
         let mut opts = growing(64);
         opts.dense = true;
-        let dense = bfs::search(&model, &opts).unwrap();
+        let dense = bfs::search(Admitted::check(&model).unwrap(), &opts).unwrap();
         assert!(dense.dense.is_some());
         assert_eq!(dense.plain.stop, None);
         assert_eq!(totals(&dense.plain.totals), (4, 3, 3));
@@ -434,7 +437,11 @@ View == Weight[x]
         assert_eq!(exit.claim().outcome(), &finished(4, 3, 3));
         let dir = tempfile::tempdir().unwrap();
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.geo.nb, 1024);
             assert_eq!(out.spill.is_some(), spill.is_some());
             assert_eq!(out.stop, None);
@@ -453,7 +460,7 @@ View == Weight[x]
         let model = fixture::model(&art);
         let opts = options(1 << 16, 1 << 16);
         let start = Instant::now();
-        let out = bfs::search(&model, &opts).unwrap();
+        let out = bfs::search(Admitted::check(&model).unwrap(), &opts).unwrap();
         assert!(start.elapsed() < Duration::from_secs(15));
         let stop = out
             .plain
@@ -476,7 +483,9 @@ View == Weight[x]
     fn frontiers_grow_to_tlc_counts() {
         let art = runnable("Grid", &grid(255), GRID_CFG, Some(32));
         let model = fixture::model(&art);
-        let grown = bfs::search(&model, &growing(1)).unwrap().plain;
+        let grown = bfs::search(Admitted::check(&model).unwrap(), &growing(1))
+            .unwrap()
+            .plain;
         assert_eq!(grown.stop, None);
         assert_eq!(totals(&grown.totals), GRID_COUNTS);
         // each level is at most one state wider than the last, so growing at a quarter full
@@ -502,7 +511,9 @@ View == Weight[x]
     fn an_overflowed_level_restarts_before_its_violation_settles() {
         let art = runnable("Fan", FAN, FAN_CFG, None);
         let model = fixture::model(&art);
-        let searched = bfs::search(&model, &growing(64)).unwrap().plain;
+        let searched = bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .unwrap()
+            .plain;
         assert!(!searched.frontier_restarts.is_empty(), "{searched:?}");
         assert_eq!(searched.stop.map(|s| s.err), Some(ERR_INVARIANT));
         let exit = settle(&art, &[], &growing(64)).unwrap();
@@ -542,16 +553,11 @@ View == Weight[x]
         let (pkg, art, x) = fixture::all_pruned();
         assert_eq!(x, 1);
         let model = fixture::model(&art);
-        let codes = Simulator::new(&model, warpspec_metal::StepRule::Successor)
-            .unwrap()
-            .init_codes()
-            .unwrap();
-        assert!(codes.is_empty());
-        let initial = model
-            .meta()
-            .first_init_failure(&codes, &[])
-            .unwrap()
-            .unwrap();
+        assert_eq!(
+            Admitted::<Simulate, _>::check(&model).unwrap_err(),
+            Refusal::NoInitialState
+        );
+        let initial = model.meta().first_init_failure(&[], &[]).unwrap().unwrap();
         assert_eq!(
             initial.stop.init,
             Some(InitCutoff {
@@ -560,14 +566,18 @@ View == Weight[x]
             })
         );
         assert_eq!(initial.stop.err, ERR_INVARIANT);
-        let plain = bfs::search(&model, &growing(64)).unwrap();
+        let plain = bfs::search(Admitted::check(&model).unwrap(), &growing(64)).unwrap();
         assert_eq!(plain.plain.stop, Some(initial.stop));
         let dir = tempfile::tempdir().unwrap();
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.stop, Some(initial.stop));
         }
-        let mut tracer = Tracer::new(&model).unwrap();
+        let mut tracer = Tracer::new(Admitted::check(&model).unwrap()).unwrap();
         let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10).unwrap();
         assert_eq!(first.code, initial.stop.inv);
         assert_eq!(first.path, pruned_init(0));
@@ -653,11 +663,16 @@ Safe == d < 12
         let art = runnable("Steps", STEPS, STEPS_CFG, None);
         assert!(art.meta().view);
         let model = fixture::model(&art);
-        let out = bfs::search(&model, &growing(64)).unwrap().plain;
+        let out = bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .unwrap()
+            .plain;
         assert_eq!(out.stop, None);
         assert_eq!(totals(&out.totals), (25, 16, 7));
         assert_eq!(out.device, gpu().name());
-        assert!(compact::run(&model, &compact_options(1024, None)).is_err());
+        assert_eq!(
+            Admitted::<Compact, _>::check(&model).unwrap_err(),
+            Refusal::View(ViewMode::Compact)
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let spec = write(dir.path(), "Steps", STEPS, STEPS_CFG);
@@ -891,7 +906,9 @@ Inv == h = 0
             None,
         );
         let model = fixture::model(&art);
-        let searched = bfs::search(&model, &growing(64)).unwrap().plain;
+        let searched = bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .unwrap()
+            .plain;
         assert_eq!(searched.stop.map(|s| s.err), Some(ERR_ENCODING));
         assert_eq!(searched.totals.distinct, 4);
 
@@ -979,7 +996,11 @@ Inv == h = 0
         let exit = settle(&lead, &[], &growing(64)).unwrap();
         assert_eq!(exit.claim().outcome(), &finished(9, 6, 5));
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.stop, None, "{spill:?}");
             assert_eq!(totals(&out.totals), (9, 6, 5), "{spill:?}");
         }
@@ -1002,7 +1023,11 @@ Inv == h = 0
             [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2)]
         );
         for spill in [None, Some((dir.path(), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spill)).unwrap();
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spill),
+            )
+            .unwrap();
             assert_eq!(out.stop.map(|s| (s.err, s.inv)), Some((ERR_INVARIANT, 1)));
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);

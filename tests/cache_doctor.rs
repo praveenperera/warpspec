@@ -56,11 +56,13 @@ fn detects_corrupt_images_and_blank_directories() {
     let ok = doctor();
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
     let report: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(report["runtime"]["available"], true);
     assert_eq!(report["ok"], true);
     assert_eq!(report["jit"]["available"], true);
-    for removed in ["rust", "runtime"] {
-        assert!(report.get(removed).is_none(), "{report}");
-    }
+    assert_eq!(report["rust"]["optional"], true);
+    assert_eq!(report["rust"]["available"], false);
+    assert_eq!(report["rust"]["cargo"], Value::Null);
+    assert_eq!(report["rust"]["rustc"], Value::Null);
     assert!(!root.join("cache").exists());
     let code = dir.path().join("cache/v1/code");
     fs::create_dir_all(&code).unwrap();

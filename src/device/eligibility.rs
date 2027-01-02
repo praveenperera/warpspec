@@ -1,7 +1,7 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Fallback, MayInterpret, Path, deadline_from_gpu,
-    execute, interpret, tier0,
+    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
+    deadline_from_gpu, execute, interpret, tier0,
 };
 use crate::{
     device::{
@@ -247,7 +247,7 @@ impl Route {
             Selection::Cpu(cpu) => Self::Cpu(cpu),
             // an explicit non-auto --cpu-backend selects that CPU engine directly
             Selection::Automatic {
-                cpu: cpu @ (Cpu::Interp | Cpu::Jit),
+                cpu: cpu @ (Cpu::Interp | Cpu::Jit | Cpu::Rustc),
                 ..
             } => Self::Cpu(cpu),
             Selection::Automatic {
@@ -466,8 +466,22 @@ pub(super) fn walk_view(input: &CompilerInput<'_>) -> Option<Blocker> {
         .then(|| unsupported(ViewMode::Simulate.why()))
 }
 
-pub(super) fn finalizer_registers() -> Blocker {
+/// A search that sets a register the finalizers read
+pub(super) fn set_registers() -> Blocker {
     unsupported("finalizers need registers")
+}
+
+/// The registers the finalizers read after a GPU search of `package`. The LIR verifier lets only
+/// a module that declares a runtime touch a register, so without one they are startup's
+pub(super) fn finalizer_registers<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &CompilerInput<'_>,
+    package: &CompiledPackage,
+) -> Result<CompiledRegisters<'run>, Blocker> {
+    if package.lir().is_none_or(|m| m.meta.runtime) {
+        return Err(set_registers());
+    }
+    crate::dispatch::startup_registers(ready, input).map_err(unsupported)
 }
 
 pub(super) fn finalizer_seen_states() -> Blocker {
@@ -554,7 +568,7 @@ fn check_warm_cpu_image<'a>(
     let Ok(input) = snap.compiler_input(CPU_REQUEST) else {
         return false;
     };
-    let key = crate::engine::input_key(engines.cache, ready, &input, opts);
+    let key = Engine::Jit.input_key(engines.cache, ready, &input, opts);
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
@@ -623,6 +637,9 @@ pub(super) fn compile_error(error: DeclineReason) -> Blocker {
             return cpu_blocker(Kind::Liveness, &error).about(SubjectKind::Property, name);
         }
         DeclineReason::DeviceLiveness(why) => return why.blocker("GPU"),
+        DeclineReason::Encoding { name, .. } => {
+            return cpu_blocker(Kind::Capacity, &error).about(SubjectKind::Variable, name);
+        }
         DeclineReason::InternedHandle { variable } => {
             let blocker = cpu_blocker(Kind::InternedHandle, &error);
             return match variable {
@@ -728,9 +745,6 @@ fn claim<'a>(
     if plan.options.spills_graph(ready.has_liveness()) {
         return Err(Refusal::Declined(live_spill()).into());
     }
-    let registers = ready
-        .prove_unused()
-        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers()))?;
     let seen = ready
         .prove_unused()
         .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states()))?;
@@ -770,6 +784,8 @@ fn claim<'a>(
     if lir.meta.view_init_error() {
         return Err(Refusal::Uncompiled(unsupported(DeviceStop::InitView)).into());
     }
+    let registers = finalizer_registers(ready, &input, &package).map_err(Refusal::Uncompiled)?;
+    let replay = lir.meta.init_replay;
     let bound = bind(ready, &input)?;
     let request = ready.packed_request(&bound, &package).map_err(damaged)?;
     if let Some(settled) = engines.tier0.look(output) {
@@ -793,15 +809,16 @@ fn claim<'a>(
     if let Some((may, why)) = super::before_decode(ready, &package, may) {
         return Err(Unclaimed::Rerun(may, why));
     }
+    let replays = crate::dispatch::replays_registers(replay, claim.outcome());
+    let seen = CompiledSeenStates::Unused(seen);
     let claim = ready
-        .bind_packed_claim(
-            &bound,
-            &package,
-            claim,
-            CompiledRegisters::Unused(registers),
-            CompiledSeenStates::Unused(seen),
-        )
+        .bind_packed_claim(&bound, &package, claim, registers, seen)
         .map_err(damaged)?;
+    // bound first, so a damaged claim never becomes a search on another engine
+    if replays {
+        let why = unsupported(crate::dispatch::REPLAYS_REGISTERS);
+        return Err(Refusal::Declined(why).into());
+    }
     Ok(claim)
 }
 
@@ -968,7 +985,7 @@ mod tests {
 
     #[test]
     fn generation_and_layout_limits_are_capacity_blockers_before_search() {
-        use warpspec_gen::pipeline::types::{Budget, GenerationLimit};
+        use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit};
         for what in [Budget::CodeBytes, Budget::Temporaries] {
             let blocker = compile_error(DeclineReason::Budget {
                 what,
@@ -980,11 +997,18 @@ mod tests {
         let mut budget = warpspec_lir::budget::NodeBudget::default();
         let err = budget.charge(u64::MAX).unwrap_err();
         assert_eq!(compile_error(err.into()).kind, Kind::Capacity);
-        let blocker = compile_error(DeclineReason::UncompiledTemporal { name: "P".into() });
-        assert_eq!(blocker.kind, Kind::Liveness);
+        let blocker = compile_error(DeclineReason::Encoding {
+            name: "x".into(),
+            limit: EncodingLimit::Integer {
+                source: warpspec_gen::pipeline::types::LimitSource::Requested,
+                bits: 7,
+                available: 6,
+            },
+        });
+        assert_eq!(blocker.kind, Kind::Capacity);
         let subject = blocker.subject.unwrap();
-        assert_eq!(subject.kind, SubjectKind::Property);
-        assert_eq!(subject.name, "P");
+        assert_eq!(subject.kind, SubjectKind::Variable);
+        assert_eq!(subject.name, "x");
         assert_eq!(
             compile_error(DeclineReason::InitialEvaluation).kind,
             Kind::Mode

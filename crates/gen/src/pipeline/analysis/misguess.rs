@@ -1,7 +1,7 @@
 //! Layout hints made wrong on purpose, for the tests that no hint decides an answer
 
 use super::PipelineFacts;
-use super::shape::{Row, Shape, ShapeId, Shapes, Span};
+use super::shape::{Row, Seen, Shape, ShapeId, Shapes, Span};
 
 impl PipelineFacts<'_, '_> {
     /// The same facts with every hint replaced by a wrong one: for `seed` 0 the narrowest of
@@ -12,8 +12,9 @@ impl PipelineFacts<'_, '_> {
         for v in hints.vars.iter_mut().chain(&mut hints.view) {
             *v = draw.wrong(&mut hints.shapes, *v);
         }
-        hints.exact_vars = hints.vars.clone();
-        hints.exact_view = hints.view;
+        let seen = |v| Seen { exact: v, first: v };
+        hints.seen = hints.vars.iter().map(|v| seen(Some(*v))).collect();
+        hints.seen_view = seen(hints.view);
         self
     }
 }
@@ -77,11 +78,16 @@ impl Draw {
                 };
                 Shape::Records(rows.iter().take(kept).map(&mut row).collect())
             }
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range, own } => {
                 let kept = keys.len() - usize::from(keys.len() > 1 && self.below(8) == 7);
+                let own = own.map(|own| {
+                    let own = own.iter().take(kept);
+                    own.map(|x| self.wrong(shapes, *x)).collect()
+                });
                 Shape::Fun {
                     keys: keys.iter().take(kept).cloned().collect(),
                     range: self.wrong(shapes, range),
+                    own,
                 }
             }
             Shape::Map { keys, range } => {

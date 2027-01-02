@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use crate::arena::InternArena;
-use warpspec_value::canon::OpFault;
+use warpspec_value::canon::{Decline, OpFault};
 
 use crate::error::Rt;
 use crate::value::{ArenaVal, Handle, ModelId};
@@ -101,12 +101,19 @@ impl<'a> Permuter<'a> {
         }
         let img = match &node.val {
             ArenaVal::Model(m) => a.intern_model(self.perm.apply(*m))?,
-            ArenaVal::Set(xs) => {
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) => {
                 let xs = xs
                     .iter()
                     .map(|&x| self.permute(x))
                     .collect::<Rt<Vec<_>>>()?;
-                a.intern_set(xs)?
+                let img = a.intern_set(xs)?;
+                if matches!(&node.val, ArenaVal::Set(_))
+                    && matches!(a.get(img), ArenaVal::Unsorted(_))
+                {
+                    let why = "a permutation makes a set whose members do not compare";
+                    return Err(Decline::Layout(why.into()).into());
+                }
+                img
             }
             ArenaVal::Seq(xs) => {
                 let xs = xs

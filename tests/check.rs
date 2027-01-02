@@ -127,30 +127,26 @@ fn fan_fill_spill_to_files_keeps_tlc_counts() {
 /// about 200 MiB past the plain search's peak
 #[test]
 fn a_wide_frontier_spills_within_a_byte_budget() {
-    // no compiled backend takes WideFan's function over 1,024 values, so twelve functions over
-    // 64 hold its states' width, and the interpreter answers WideFan itself
-    declined_then_answered(
-        "tests/specs/WideFan.tla",
-        ("generation", "a function over more than 64 values"),
-        0,
-        (20_001, 20_001, 2),
-    );
-    let vars: Vec<String> = (1..=12).map(|v| format!("v{v}")).collect();
+    // thirteen functions whose entries all vary and need 31 bits. Of WideFan's function of 1,024
+    // keys only the entry that varies is stored
+    let vars: Vec<String> = (1..=13).map(|v| format!("v{v}")).collect();
     let init: String = vars
         .iter()
-        .map(|v| format!("        /\\ {v} = Wide\n"))
+        .map(|v| format!("        /\\ {v} = Wide(0)\n"))
+        .collect();
+    let next: String = vars
+        .iter()
+        .map(|v| format!(" /\\ {v}' = Wide(n)"))
         .collect();
     let tla = format!(
         "---- MODULE WideSpan ----\n\
          EXTENDS Naturals\n\
          VARIABLES x, {}\n\
-         Wide == [i \\in 1..64 |-> 30000001 * i]\n\
+         Wide(n) == [i \\in 1..64 |-> 100000 * n + i]\n\
          Init == /\\ x = 0\n{init}\
          Next == /\\ x = 0\n        \
-         /\\ \\E n \\in 1..20000 : x' = n /\\ v1' = [v1 EXCEPT ![1] = n]\n        \
-         /\\ UNCHANGED <<{}>>\n====\n",
+         /\\ \\E n \\in 1..20000 : x' = n{next}\n====\n",
         vars.join(", "),
-        vars[1..].join(", "),
     );
     let files = tempfile::tempdir().expect("a temporary directory");
     let spec = files.path().join("WideSpan.tla");
@@ -163,7 +159,7 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     let spec = spec.to_str().expect("utf-8");
     let dir = target().join("spill-wide");
     std::fs::create_dir_all(&dir).expect("spill dir");
-    let check = |extra: &[&str]| {
+    let check = |spec: &str, bytes: u64, extra: &[&str]| {
         let base = [
             "check",
             spec,
@@ -182,28 +178,32 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         let words = v["compile"]["state"]["words"]
             .as_u64()
             .expect("the state width");
-        assert!(words >= 384, "a state of 3 KiB: {v}");
+        assert!(8 * words >= bytes, "a state of {bytes} bytes: {v}");
         (v, peak)
     };
-    let (_, plain) = check(&[]);
-    let (spilled, peak) = check(&[
+    let dir_name = dir.to_str().expect("utf-8");
+    let spilling = [
         "--compact",
         "65536",
         "--spill",
-        dir.to_str().expect("utf-8"),
+        dir_name,
         "--spill-ram",
         "64K",
-    ]);
-    let index = &spilled["runner"]["index"];
-    assert_eq!(index["kind"], "spill", "{spilled}");
-    assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
-    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
-    // only Linux's resident set leaves out what the system has compressed or reclaimed late
-    if cfg!(target_os = "linux") {
-        assert!(
-            peak < plain + (160 << 20),
-            "spilled peak RSS {peak} beside the plain search's {plain}"
-        );
+    ];
+    for (spec, bytes) in [(spec, 3 << 10), ("tests/specs/WideFan.tla", 8)] {
+        let (_, plain) = check(spec, bytes, &[]);
+        let (spilled, peak) = check(spec, bytes, &spilling);
+        let index = &spilled["runner"]["index"];
+        assert_eq!(index["kind"], "spill", "{spilled}");
+        assert!(index["flushes"].as_u64().expect("flushes") > 0, "{spilled}");
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+        // only Linux's resident set leaves out what the system has compressed or reclaimed late
+        if cfg!(target_os = "linux") {
+            assert!(
+                peak < plain + (160 << 20),
+                "spilled peak RSS {peak} beside the plain search's {plain}"
+            );
+        }
     }
 }
 
@@ -283,24 +283,31 @@ fn built_runner(spec: &str) -> (PathBuf, String) {
     found
 }
 
-/// With the cache off `--build-only` still compiles the model on the JIT, and the reference
-/// keeps a usable runner
+/// The rustc runner is compiled only into the cache, so with the cache off `--build-only`
+/// says it built nothing, while the JIT compiles without one and a kept runner is usable
 #[test]
-fn a_build_with_the_cache_off_compiles_the_model() {
+fn a_build_with_the_cache_off_never_claims_a_rustc_runner() {
     let spec = "tests/specs/WidenCount.tla";
-    let out = run(&[
-        "check",
-        spec,
-        "--cpu",
-        "--cpu-backend",
-        "jit",
-        "--build-only",
-        "--cache-max",
-        "0",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
+    let build = |backend: &str| {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--build-only",
+            "--cache-max",
+            "0",
+            "--json",
+        ]);
+        (out.status.code(), json(&out))
+    };
+    let (code, v) = build("rustc");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    let (code, v) = build("jit");
+    assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["result"], "built", "{v}");
     let (runner, model) = built_runner(spec);
     assert!(runner.is_file(), "{}", runner.display());
@@ -420,15 +427,8 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     );
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
-            // --auto-ram spills into the cache, and nothing into the temporary directory. Only
-            // the JIT has a cache of its own, as a runner's dependencies take long to compile
+            // --auto-ram spills into the temporary directory
             let dir = spill_dir(&format!("symwrap-spill-{backend}-{threads}"));
-            let own = spill_dir(&format!("symwrap-cache-{backend}-{threads}"));
-            let cache = if backend == "jit" {
-                own.clone()
-            } else {
-                cache_dir()
-            };
             let passes = |cfg: &str, tlc: (u64, u64, u64), extra: &[&str]| {
                 let base = [
                     "check",
@@ -443,7 +443,6 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                 ];
                 let out = warpspec(&[&base[..], extra].concat())
                     .env("TMPDIR", &dir)
-                    .env("WARPSPEC_CACHE_DIR", &cache)
                     .output()
                     .expect("run warpspec");
                 let v = json(&out);
@@ -456,8 +455,6 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                     0,
                     "{at}"
                 );
-                let spilled = std::fs::read_dir(own.join("v1/spill"));
-                assert_eq!(spilled.map_or(0, |left| left.count()), 0, "{at}");
                 v
             };
             for (cfg, tlc) in [(short, (41, 42, 41)), (long, (401, 402, 401))] {
@@ -470,21 +467,21 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                 assert_eq!(index["kind"], "spill", "{v}");
                 assert!(index["flushes"].as_u64().expect("flushes") > 0, "{v}");
             }
-            assert_eq!(own.join("v1/spill").is_dir(), backend == "jit");
         }
     }
 }
 
 /// 80,000 initial states share one VIEW, and the check counts each one generated, as TLC does
-/// (80,001 generated, 1 distinct). A compiled backend declines an Init that lists so many
+/// (80,001 generated, 1 distinct)
 #[test]
 fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
-    declined_then_answered(
-        "tests/specs/ViewPressure.tla",
-        ("capacity", "an interval of 80000 is too large"),
-        0,
-        (1, 80_001, 1),
-    );
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto", "interp"]) {
+        let spec = "tests/specs/ViewPressure.tla";
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 80_001, 1), "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -1244,6 +1241,7 @@ fn device_orbit_checks(dir: &Path) {
     use warpspec_abi::ERR_INVARIANT;
     use warpspec_cuda::{Program, search};
     use warpspec_gpu::LevelStop;
+    use warpspec_lir::admission::Admitted;
 
     let dev = cuda_fixture::device();
     for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
@@ -1253,11 +1251,14 @@ fn device_orbit_checks(dir: &Path) {
                 cuda_fixture::compile(&dev, compiler, &model, Program::Search, None).unwrap();
             for (buckets, spill) in [(128, None), (64, Some(dir))] {
                 let mut opts = cuda_fixture::options(&model);
-                opts.compact = Some(buckets);
-                opts.spill = spill.map(|dir| search::SpillConfig {
-                    dir: dir.into(),
-                    ram: 0,
-                });
+                let tier = search::CompactOptions {
+                    buckets,
+                    spill: spill.map(|dir| search::SpillConfig {
+                        dir: dir.into(),
+                        ram: 0,
+                        threads: 1,
+                    }),
+                };
                 if let Some(states) = c.gpu {
                     (opts.slots, opts.max_slots) = (states, states);
                     // a level under SYMMETRY skips the level table, and the candidate buffer,
@@ -1267,7 +1268,7 @@ fn device_orbit_checks(dir: &Path) {
                     }
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
-                let out = search::run(&kernels, &opts);
+                let out = search::compact(Admitted::check(&kernels).unwrap(), &opts, &tier);
                 match c.compact {
                     Verdict::Passes(want) => {
                         let out = out.unwrap_or_else(|e| panic!("{at}: {e}"));
@@ -1749,6 +1750,85 @@ fn deadlock_exits_11() {
     assert!(stdout(&human).contains("Error: Deadlock reached."));
 }
 
+/// A runtime tree missing some of its files, as a CI cache's cleanup of `target/` can leave
+/// it, is refused rather than built from, and one removed whole is written again safely even
+/// when concurrent checks race on the same pruned cache
+#[test]
+fn a_pruned_runtime_tree_is_rewritten() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let check = |spec: &str, backend: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.env("WARPSPEC_TIER0", "off");
+        cmd.args(["check", spec, "--cpu", "--cpu-backend", backend, "--json"])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .current_dir(repo());
+        json(&cmd.output().expect("run warpspec"))
+    };
+
+    // only a rustc build reads the tree, so a JIT check never writes it
+    let targets = cache.path().join("v1/targets");
+    let jit = check("tests/specs/Jugs.tla", "jit");
+    assert_eq!(jit["result"], "violation", "{jit}");
+    assert!(!targets.exists());
+
+    // another spec builds the tree, so the racing Jugs checks below each build a runner
+    let first = check("tests/specs/Countdown.tla", "rustc");
+    assert_eq!(first["result"], "deadlock", "{first}");
+    // the tree sits beside the target directory of the toolchain that builds it
+    let trees: Vec<PathBuf> = std::fs::read_dir(&targets)
+        .expect("a targets directory")
+        .map(|e| e.expect("an entry").path().join("runtime"))
+        .flat_map(|runtime| std::fs::read_dir(runtime).expect("a runtime directory"))
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    let tree = &trees[0];
+    std::fs::remove_dir_all(tree.join("host")).expect("the host sources");
+    let partial = check("tests/specs/Jugs.tla", "rustc");
+    assert_eq!(partial["result"], "stopped", "{partial}");
+    assert_eq!(partial["exit_code"], 1, "{partial}");
+    assert!(
+        partial["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("holds other files than this warpspec embeds")),
+        "{partial}"
+    );
+    std::fs::remove_dir_all(tree).expect("the whole tree");
+
+    // four concurrent rustc checks race to write the tree again: each invokes cargo against
+    // runtime/<hash>/host, so a second process moving the first's tree aside would fail cargo
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = barrier.clone();
+            let cache_dir = cache.path().to_path_buf();
+            std::thread::spawn(move || {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+                cmd.env("WARPSPEC_TIER0", "off");
+                cmd.args([
+                    "check",
+                    "tests/specs/Jugs.tla",
+                    "--cpu",
+                    "--cpu-backend",
+                    "rustc",
+                    "--json",
+                ])
+                .arg("--cache-dir")
+                .arg(&cache_dir)
+                .current_dir(repo());
+                barrier.wait();
+                json(&cmd.output().expect("run warpspec"))
+            })
+        })
+        .collect();
+    for handle in handles {
+        let v = handle.join().expect("worker panicked");
+        assert_eq!(v["result"], "violation", "{v}");
+    }
+    assert!(tree.join("host/Cargo.toml").is_file());
+}
+
 /// Bag keys holding a token whose q each pass adds a count to, with no TypeOK, settle at the
 /// integer room rather than widen every generation round until the round limit, and the model
 /// matches TLC's counts; a room of 3 keeps the model small
@@ -1826,24 +1906,34 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     // TLC 2026.11.28, one worker: 131072 generated, 131072 distinct, depth 18
     let tlc = (131_072, 131_072, 18);
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        // TLC accepts this spec; with no Cardinality bound the set holds 16 members, so the
-        // 17th must stop the run rather than vanish from the state
-        for extra in [&[][..], &["--no-auto-widen"]] {
-            let (out, v) = check("SparseOverflow", backend, extra);
-            let at = format!("{backend} {extra:?}");
-            assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
-        }
-        // the proven Cardinality bound keeps its room past a smaller selected capacity
-        for extra in [&[][..], &["--no-auto-widen", "--set-cap", "16"]] {
-            let (out, v) = check("SparseOverflowBounded", backend, extra);
-            assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
-            assert_eq!(v["result"], "ok", "{backend} {extra:?}: {v}");
-            assert_eq!(v["cpu_backend"], backend, "{extra:?}: {v}");
-            assert_eq!(counts(&v), tlc, "{backend} {extra:?}: {v}");
-        }
+        // TLC accepts this spec; with no Cardinality bound the set starts at 16 members, so with
+        // no widening the 17th must stop the run rather than vanish from the state
+        let (out, v) = check("SparseOverflow", backend, &["--no-auto-widen"]);
+        assert_stopped(backend, &out, &v, ("encoding_overflow", "a value left the"));
+
+        // and the check that widens finishes with TLC's exact counts
+        let (out, v) = check("SparseOverflow", backend, &[]);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        let steps = v["auto_widen"]["steps"].as_array();
+        assert!(steps.is_some_and(|s| !s.is_empty()), "{backend}: {v}");
+
+        // a limit under the bound's room stops before the search and names the field
+        let extra = ["--no-auto-widen", "--set-cap", "16"];
+        let (out, v) = check("SparseOverflowBounded", backend, &extra);
+        let why = ("encoding_overflow", "s needs 18 set members, has 16");
+        assert_stopped(backend, &out, &v, why);
+
+        let (out, v) = check("SparseOverflowBounded", backend, &[]);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), tlc, "{backend}: {v}");
     }
-    // the default check goes on to the interpreter, which has no such layout
-    let (out, v) = check("SparseOverflow", "auto", &[]);
+    // with no widening the default check goes on to the interpreter, which has no such layout
+    let (out, v) = check("SparseOverflow", "auto", &["--no-auto-widen"]);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), tlc, "{v}");
@@ -4065,21 +4155,40 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         ("CdotNestedConstraint", "Inv", &[0, 1, 2]),
     ];
     // TLC's distinct and generated states at a violation; its depth there is the trace's
-    let stopped: &[(&str, u64, u64)] = &[("LiveActionStops", 2, 2), ("CdotNested", 2, 2)];
+    let stopped: &[(&str, u64, u64)] = &[
+        ("LiveActionStops", 2, 2),
+        ("CdotNested", 2, 2),
+        ("CdotNestedConstraint", 2, 3),
+        ("CdotAssigned", 2, 2),
+        ("CdotAFailEnabled", 1, 1),
+        ("CdotAFailProp", 2, 2),
+        ("CdotPrimeLateEnabled", 1, 1),
+        ("CdotPrunedBad", 1, 3),
+    ];
     // cfgs checked under --compact and --spill too, which store the states another way
-    let stored = ["AliasLevelNext", "CdotAssignedOr"];
+    let stored = [
+        "AliasLevelNext",
+        "CdotAssignedOr",
+        "CdotStateEnabled",
+        "CdotAFailProp",
+        "CdotAFailEnabled",
+        "CdotPruned",
+        "CdotPrunedBad",
+        "CdotPrimeLateEnabled",
+        "CdotAssigned",
+        "LiveCdotFair",
+        "LiveCdotFairOn",
+        "LiveCdotFairOnBad",
+        "CdotNested",
+        "CdotNestedConstraint",
+    ];
     // cfgs only the interpreter answers: each compiled backend stops with no answer
     let interpreted = [
         "SpecPartsInitOnly",
         "SpecPartsInitOnlyStarts",
-        "CdotStateEnabled",
         "CdotStateLevel",
-        "CdotAFailProp",
-        "CdotAFailEnabled",
         "LiveFirst",
         "CdotConstraint",
-        "CdotPruned",
-        "CdotPrunedBad",
         "LiveRuntimeReturn",
         "LiveRuntimeInit",
         "LiveInitProp",
@@ -4087,19 +4196,11 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         "LiveActionStops",
         "CdotConstraintLevel",
         "SpecLevelsEnabled",
-        "PropIgnoreArg",
-        "CdotPrimeLateEnabled",
         "LevelLive",
         "LevelLiveViolated",
-        "CdotAssigned",
-        "LiveCdotFair",
-        "LiveCdotFairOn",
-        "LiveCdotFairOnBad",
         "LiveInitPropOrder",
         "LivePrunedOrder",
         "LiveInitPrint",
-        "CdotNested",
-        "CdotNestedConstraint",
         "ActionFnOrder",
     ];
     // the totals of a finished search, or those where a failure stopped it
@@ -4317,21 +4418,65 @@ fn printt_with_fairness_is_refused() {
 }
 
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
-/// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
+/// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts.
+/// A call nothing bounds reports what fails in its own body before it calls itself
 #[test]
 fn recursion_walking_state_data_matches_tlc() {
-    let out = run(&[
-        "check",
-        "specs/regress/RecDataWalk.tla",
-        "specs/regress/RecDataWalk.cfg",
-        "--cpu",
-        "--json",
-    ]);
-    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(v["result"], "ok");
-    assert_eq!(counts(&v), (36, 469, 3));
+    for (dir, spec, code, totals) in [
+        ("specs/regress", "RecDataWalk", 0, (36, 469, 3)),
+        ("specs/regress", "RecTreeSplit", 0, (27, 38, 16)),
+        ("tests/specs/tlc", "RecFaultOrder", 14, (2, 2, 2)),
+    ] {
+        for backend in ["jit", AUTO_COLD] {
+            let (tla, cfg) = (format!("{dir}/{spec}.tla"), format!("{dir}/{spec}.cfg"));
+            let args = ["check", &tla, &cfg, "--cpu", "--cpu-backend", backend];
+            let out = run(&[&args[..], &["--json"]].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{spec} on {backend}: {v}");
+            assert_eq!(counts(&v), totals, "{spec} on {backend}: {v}");
+        }
+    }
 }
+
+/// A function of thousands of keys is answered by the JIT and by the default check in a table
+/// of fixed size, which has no other engine to turn to, and the error is the one of the first
+/// entry that fails
+#[test]
+fn a_function_of_thousands_of_keys_matches_tlc() {
+    for (spec, cfg, error, totals) in [
+        ("FixedKeys", "FixedKeys", None, (4, 4, 4)),
+        (
+            "FixedKeysFail",
+            "FixedKeysFailAssert",
+            Some(
+                "The first argument of Assert evaluated to FALSE; the second argument was:\n\"asserted\"",
+            ),
+            (3, 3, 3),
+        ),
+        (
+            "FixedKeysFail",
+            "FixedKeysFailDivide",
+            Some("The second argument of \\div is 0."),
+            (3, 3, 3),
+        ),
+    ] {
+        for engine in [&["--cpu-backend", "jit"][..], &["--compact", "1024"]] {
+            let tla = format!("tests/specs/{spec}.tla");
+            let path = format!("tests/specs/{cfg}.cfg");
+            let out = run(&[&["check", &tla, &path, "--cpu", "--json"], engine].concat());
+            let v = json(&out);
+            let code = if error.is_some() { 75 } else { 0 };
+            assert_eq!(out.status.code(), Some(code), "{cfg} with {engine:?}: {v}");
+            assert_eq!(counts(&v), totals, "{cfg} with {engine:?}: {v}");
+            assert_eq!(
+                v["error"]["message"].as_str(),
+                error,
+                "{cfg} with {engine:?}: {v}"
+            );
+        }
+    }
+}
+
 #[test]
 fn initial_errors_show_only_the_state_attached_by_tlc() {
     for (spec, cfg, totals, vars) in [
@@ -4560,10 +4705,13 @@ fn wide_inits_and_runtime_permutations_match_tlc() {
             "{spec} {backend}: {v}"
         );
     }
-    // whether TLC enumerates the sets that repeat turns on how it stores them
+    // the functions from a sequence's domain to itself, whose size the state decides
     declined_then_answered(
         "specs/regress/PermsOfRuntime.tla",
-        ("generation", "identity-sensitive: "),
+        (
+            "generation",
+            "set size: no bound proves a set build stays within TLC's limit of 1000000",
+        ),
         0,
         (120, 588, 1),
     );
@@ -5857,6 +6005,7 @@ mod metal {
     use warpspec_abi::CapacityKind;
     use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop as ClaimStop};
     use warpspec_gpu::LevelStop;
+    use warpspec_lir::admission::Admitted;
     use warpspec_lir::{Dialect, RunnableGpu};
     use warpspec_metal::compact;
 
@@ -5874,7 +6023,7 @@ mod metal {
     /// Runs the compact search `opts` asks for, with the spill tier's report
     pub fn compact_end(art: &RunnableGpu, opts: &compact::Options) -> (End, Option<Value>) {
         let model = metal_fixture::model(art);
-        let out = match compact::run(&model, opts) {
+        let out = match compact::run(Admitted::check(&model).unwrap(), opts) {
             Ok(out) => out,
             Err(e) => match e.downcast_ref::<warpspec_gpu::Limit>() {
                 Some(limit) => return (End::Full(limit.capacity_kind()), None),
@@ -5890,7 +6039,9 @@ mod metal {
             Some(LevelStop::Capacity(kind)) => End::Full(kind),
             Some(LevelStop::Replay(stop)) => {
                 assert_ne!(stop.err & warpspec_abi::ERR_INVARIANT, 0, "{stop:?}");
-                let mut tracer = warpspec_metal::trace::Tracer::new(&model).expect("a tracer");
+                let mut tracer =
+                    warpspec_metal::trace::Tracer::new(Admitted::check(&model).unwrap())
+                        .expect("a tracer");
                 let first = warpspec_trace::reconstruct_first_invariant(
                     &mut tracer,
                     &|code| model.meta().inv_failure(code).is_some(),
@@ -6123,10 +6274,15 @@ mod metal {
             .expect("Init's evidence")
             .expect("Init's failure")
             .stop;
-        let plain = warpspec_metal::bfs::search(&model, &growing(64)).expect("a search");
+        let plain = warpspec_metal::bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .expect("a search");
         assert_eq!(plain.plain.stop, Some(init));
         for spilled in [None, Some((Path::new(spill), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spilled)).expect("a search");
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spilled),
+            )
+            .expect("a search");
             assert_eq!(out.stop, Some(init), "{spilled:?}");
         }
     }
@@ -6204,9 +6360,11 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
         let model = metal_fixture::model(&art);
         let spill = dir.path().join("spill");
         std::fs::create_dir_all(&spill).expect("spill dir");
-        let out =
-            warpspec_metal::compact::run(&model, &compact_options(1024, Some((&spill, 64 << 10))))
-                .expect("a spilled Metal search");
+        let out = warpspec_metal::compact::run(
+            Admitted::check(&model).unwrap(),
+            &compact_options(1024, Some((&spill, 64 << 10))),
+        )
+        .expect("a spilled Metal search");
         assert_eq!(out.device, gpu.name());
         assert_eq!(out.stop, None);
         let t = out.totals;
@@ -6220,8 +6378,11 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
         assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
 
         // without --spill the set too small for the model stops on its typed capacity limit
-        let full = warpspec_metal::compact::run(&model, &compact_options(1024, None))
-            .expect_err("a compact set of 1,024 buckets cannot hold 65,536 states");
+        let full = warpspec_metal::compact::run(
+            Admitted::check(&model).unwrap(),
+            &compact_options(1024, None),
+        )
+        .expect_err("a compact set of 1,024 buckets cannot hold 65,536 states");
         assert!(
             matches!(
                 full.downcast_ref::<warpspec_gpu::Limit>(),
@@ -6648,7 +6809,8 @@ Next == UNCHANGED <<x, y>>
         let art = artifact(spec, cfg);
         assert_eq!(exact_full(&art, &options(2, 2)), CapacityKind::FrontierFull);
         let model = metal_fixture::model(&art);
-        let grown = warpspec_metal::bfs::search(&model, &growing(2)).expect("a search");
+        let grown = warpspec_metal::bfs::search(Admitted::check(&model).unwrap(), &growing(2))
+            .expect("a search");
         assert!(grown.plain.frontier > 2, "{:?}", grown.plain);
         let stop = grown.plain.stop.expect("the violation");
         assert_eq!(stop.err, warpspec_abi::ERR_INVARIANT);
@@ -6800,7 +6962,8 @@ Next == UNCHANGED <<x, y>>
             edges: 320_000,
             group: warpspec_metal::DEFAULT_GROUP,
         };
-        let pass = warpspec_metal::live::run(&model, &sized).expect("a liveness pass");
+        let pass = warpspec_metal::live::run(Admitted::check(&model).unwrap(), &sized)
+            .expect("a liveness pass");
         assert_eq!(pass.totals.distinct, 160_000, "{pass:?}");
         assert!(
             matches!(pass.verdict, warpspec_gpu::live::Verdict::Holds),
@@ -6928,11 +7091,15 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         for frontier in [1 << 31, 1 << 62] {
             let mut opts = compact_options(16, None);
             opts.cands = frontier;
-            let err = compact::run(&model, &opts).expect_err("too many candidates");
+            let err = compact::run(Admitted::check(&model).unwrap(), &opts)
+                .expect_err("too many candidates");
             assert!(format!("{err:#}").contains("2^31 - 1 states"), "{err:#}");
         }
-        let err = warpspec_metal::bfs::search(&model, &options(1 << 32, 1 << 32))
-            .expect_err("a frontier past the count");
+        let err = warpspec_metal::bfs::search(
+            Admitted::check(&model).unwrap(),
+            &options(1 << 32, 1 << 32),
+        )
+        .expect_err("a frontier past the count");
         assert!(err.to_string().contains("frontier"), "{err}");
 
         // the default backend checks it on the CPU instead, which ignores --frontier
@@ -6984,7 +7151,10 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         let mut model = metal_fixture::model(&art);
         model.set_pipeline_cache(Some(CacheDir::root(dir.path())));
         let archive = || {
-            let sim = Simulator::new(&model, warpspec_metal::StepRule::Successor);
+            let sim = Simulator::new(
+                Admitted::check(&model).unwrap(),
+                warpspec_metal::StepRule::Successor,
+            );
             sim.expect("the simulation kernels").archive
         };
         let cold = archive();
@@ -7501,11 +7671,10 @@ fn usage_error_with_json_prints_one_object() {
     );
 }
 
-/// A cargo config's build.target moves the reference's runner under target/<triple>/, which must
-/// not leave it copying a missing or stale binary, nor running one built without the setting
-#[cfg(unix)]
+/// A cargo config's build.target moves the runner under target/<triple>/, which must not
+/// leave warpspec copying a missing or stale binary
 #[test]
-fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
+fn cargo_build_target_config_still_runs_this_spec() {
     let host = Command::new("rustc")
         .arg("-vV")
         .output()
@@ -7514,30 +7683,52 @@ fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
         .lines()
         .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .expect("rustc reports its host");
-    // a cargo home with the packages of this one and a config of its own
-    let own = std::env::var_os("CARGO_HOME").map_or_else(
-        || std::env::home_dir().expect("a home").join(".cargo"),
-        PathBuf::from,
-    );
-    let home = tempfile::tempdir().expect("temp dir");
-    for dir in ["registry", "git"] {
-        std::os::unix::fs::symlink(own.join(dir), home.path().join(dir)).expect("link");
+    let cache = harness::cache_dir().with_file_name("cli-test-cache-build-target");
+    // the cache outlives the test: another warpspec build left its own target directory, and a
+    // runner kept from an earlier run would build nothing
+    match std::fs::remove_dir_all(cache.join("v1")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("clear the cache: {e}"),
+        _ => {}
     }
-    let check = |config: &str| {
-        std::fs::write(home.path().join("config.toml"), config).expect("write the cargo config");
-        let out = Command::new(harness::program("rustc"))
-            .env("CARGO_HOME", home.path())
-            .args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
-            .args(["--cpu-backend", "rustc"])
-            .current_dir(repo())
-            .output()
-            .expect("run the reference");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
-        v["cache"]["key"].clone()
-    };
-    assert_ne!(check(&format!("[build]\ntarget = \"{host}\"\n")), check(""));
+    std::fs::create_dir_all(cache.join(".cargo")).expect("create the cache's .cargo");
+    std::fs::write(
+        cache.join(".cargo/config.toml"),
+        format!("[build]\ntarget = \"{host}\"\n"),
+    )
+    .expect("write the cargo config");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
+        .args([
+            "check",
+            "tests/specs/Jugs.tla",
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--json",
+        ])
+        .arg("--cache-dir")
+        .arg(&cache)
+        .env_remove("WARPSPEC_CACHE_DIR")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+    assert_eq!(json(&out)["violation"]["property"], "NotSolved");
+    // one runtime, so one target directory, keyed by its hash
+    let targets: Vec<PathBuf> = std::fs::read_dir(cache.join("v1/targets"))
+        .expect("read targets/")
+        .map(|e| e.expect("directory entry").path())
+        .collect();
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert!(
+        targets[0]
+            .join("target")
+            .join(&host)
+            .join("release")
+            .is_dir(),
+        "the config moved the build under targets/<hash>/target/{host}"
+    );
 }
 
 #[test]
@@ -8121,37 +8312,42 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
             }
         }
     }
-    // two trips around the view cycle return to the initial concrete state, which a compiled
-    // search's replay, one trip long, does not reach
-    let v = declined_then_answered_with(
-        &[
+    // two trips around the view cycle return to the initial concrete state
+    let compiled = crate::harness::active_backends(&["jit", "rustc"]);
+    for backend in ["interp", "auto"].into_iter().chain(compiled) {
+        let o = run(&[
+            "check",
             "specs/regress/ViewLive.tla",
             "specs/regress/ViewLiveFail.cfg",
-        ],
-        ("runner", "replay of the counterexample to Settles reaches"),
-        13,
-        (2, 3, 2),
-    );
-    let lasso = &v["lasso_trace"];
-    let states: Vec<_> = lasso["cycle"]
-        .as_array()
-        .expect("a cycle")
-        .iter()
-        .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
-        .collect();
-    assert_eq!(
-        states,
-        [
-            (serde_json::json!(0), serde_json::json!(0)),
-            (serde_json::json!(1), serde_json::json!(1)),
-            (serde_json::json!(0), serde_json::json!(2)),
-            (serde_json::json!(1), serde_json::json!(3))
-        ],
-        "{v}"
-    );
-    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
-    assert_eq!(lasso["back_to"]["state"], 1, "{v}");
-    assert_eq!(lasso["back_to"]["action"], "Next", "{v}");
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<_> = lasso["cycle"]
+            .as_array()
+            .expect("a cycle")
+            .iter()
+            .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (serde_json::json!(0), serde_json::json!(0)),
+                (serde_json::json!(1), serde_json::json!(1)),
+                (serde_json::json!(0), serde_json::json!(2)),
+                (serde_json::json!(1), serde_json::json!(3))
+            ],
+            "{backend}: {v}"
+        );
+        assert_eq!(lasso["stem"], serde_json::json!([]), "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["state"], 1, "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "Next", "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -8535,12 +8731,11 @@ mod continue_search {
         // a cache of its own, so no runner an earlier check built with cargo stands in
         let cache = tempfile::tempdir().expect("temp dir");
         let check = |spec: &str, backend: &str| {
-            let out = Command::new(harness::program(backend))
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .env("WARPSPEC_TIER0", "off")
                 .args(["check", spec, "--cpu", "--continue", "--json"])
-                .arg("--cache-dir")
+                .args(["--cpu-backend", backend, "--cache-dir"])
                 .arg(cache.path())
-                .cpu_backend_arg(backend)
                 .env("PATH", &path)
                 .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_CPU_BACKEND")
@@ -9163,7 +9358,8 @@ fn assert_tlc_verdict(
 
 /// `--max-code-mb` and `--max-temps` set the generator's limits and key the cached model: a
 /// set over 400 values packs as a bitset under the default limit and matches TLC, and a limit
-/// the model passes stops generation, naming the flag that raises it
+/// the model passes stops generation, naming the flag that raises it. Over 600 values the code
+/// is more than 1 MB
 #[test]
 fn generator_limits_are_flags_that_key_the_model() {
     let spec = "specs/regress/CodeLimit.tla";
@@ -9192,6 +9388,24 @@ fn generator_limits_are_flags_that_key_the_model() {
 
     // the model the default limit cached is not the one a 1 MB limit gives
     let (out, v) = check(&["--max-code-mb", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let larger = dir.path().join("CodeLimit.tla");
+    let text = std::fs::read_to_string(spec).expect("the spec");
+    std::fs::write(&larger, text.replace("1..400", "1..600")).expect("write the spec");
+    std::fs::copy("specs/regress/CodeLimit.cfg", larger.with_extension("cfg")).expect("the cfg");
+    let check_larger = |extra: &[&str]| {
+        let spec = larger.to_str().expect("a UTF-8 path");
+        let args = ["check", spec, "--cpu", "--cpu-backend", "jit", "--json"];
+        let out = run(&[&args[..], extra].concat());
+        let v = json(&out);
+        (out, v)
+    };
+    let (out, v) = check_larger(&[]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (1002, 1602, 3), "{v}");
+    let (out, v) = check_larger(&["--max-code-mb", "1"]);
     let why = (
         "capacity",
         "generated Rust bytes (--max-code-mb): ",
@@ -9200,9 +9414,9 @@ fn generator_limits_are_flags_that_key_the_model() {
     assert_stopped("--max-code-mb 1", &out, &v, (why.0, why.1));
     assert_stopped("--max-code-mb 1", &out, &v, (why.0, why.2));
     // a higher limit lets it through
-    let (out, v) = check(&["--max-code-mb", "2"]);
+    let (out, v) = check_larger(&["--max-code-mb", "2"]);
     assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+    assert_eq!(counts(&v), (1002, 1602, 3), "{v}");
 
     let (out, v) = check(&["--max-temps", "200"]);
     assert_stopped(
@@ -9316,15 +9530,58 @@ fn interned_action_exists_follows_tlc_on_rustc() {
     }
 }
 
+/// TLC asks whether what a bound ranges over is a set before it takes a member, and no compiled
+/// backend may take an integer for an empty one or for a value without room
+#[test]
+fn a_bound_over_no_set_fails_as_in_tlc() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (i, inv) in [
+        "\\E q \\in m[1] : q = 1",
+        "\\A q \\in m[1] : q < 3",
+        "~ \\E k \\in {}, q \\in m[1] : q = 1",
+        "~ \\E q \\in m[1], k \\in {} : q = 1",
+        "(CHOOSE q \\in m[1] : q >= 1) = 1",
+        "{q \\in m[1] : q > 5} = {}",
+        "{q + 1 : q \\in m[1]} # {}",
+        "m[1] \\subseteq {1, 2}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let spec = tmp.path().join(format!("NoSet{i}.tla"));
+        let body = format!(
+            "---- MODULE NoSet{i} ----\nEXTENDS Integers, Sequences\nVARIABLES m, n\n\
+             Init == m = <<{{1}}, TRUE>> /\\ n = 0\n\
+             Next == n < 2 /\\ n' = n + 1\n\
+             \x20       /\\ m' = IF n = 1 THEN <<7, TRUE, 0>> ELSE <<{{1, 2}}, FALSE>>\n\
+             Inv == {inv}\n====\n"
+        );
+        std::fs::write(&spec, body).unwrap();
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        for backend in ["jit", "interp"] {
+            let path = spec.to_str().unwrap();
+            let out = run(&["check", path, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(76), "{inv} {backend}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{inv} {backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().unwrap().len(),
+                3,
+                "{inv} {backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Regression tests for soundness edge cases in interned `\E` loops and sparse-bitset unions:
 /// an empty later bound does not hide a non-set earlier bound (`InternActionBadDom` and
 /// `InternActionBadDomTup`), an earlier member's invariant violation is reported before a
 /// later member's guard error (`InternActionEarlyInv`), a packed record EXCEPT with an
 /// arena-held key succeeds for strings (`InternActionRecKeyGood`) and stops with TLC's exit
-/// 75 for an untyped model value (`InternActionRecKey`), a compiled search asked for by name
-/// stopping where its layout has no room for the bad value, and neither an invariant union nor a
+/// 75 for an untyped model value (`InternActionRecKey`), and neither an invariant union nor a
 /// set difference dropping out-of-universe members falsely overflows against a wide bitset
-/// variable's universe (`SparseBitsetTransientUnion`)
+/// variable's universe (`SparseBitsetTransientUnion` and `SparseTupleTransientUnion`)
 #[test]
 fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
     for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
@@ -9345,12 +9602,6 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
                 "--json",
             ]);
             let v = json(&out);
-            // the compiled layout of BadDom's `msgs` has no room for the integer
-            if backend != "auto" && cfg.ends_with("BadDom.cfg") {
-                let why = ("encoding_overflow", "a value left the");
-                assert_stopped(&format!("{cfg} {backend}"), &out, &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
             assert_eq!(
                 v["error"]["kind"], "next_evaluation",
@@ -9414,20 +9665,23 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
         assert_eq!(out.status.code(), Some(0), "RecKeyGood {backend}: {v}");
         assert_eq!(counts(&v), (34, 34, 6), "RecKeyGood {backend}: {v}");
 
-        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds
-        let out = run(&[
-            "check",
-            "tests/specs/SparseBitsetTransientUnion.tla",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "TransientUnion {backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "TransientUnion {backend}: {v}");
+        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds, where the
+        // difference leaves a set that never has a member
+        for name in ["SparseBitsetTransientUnion", "SparseTupleTransientUnion"] {
+            let out = run(&[
+                "check",
+                &format!("tests/specs/{name}.tla"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
+        }
     }
 }
 
@@ -9487,26 +9741,22 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
         "InternEnabledMerge",
         "InternEnabledMergeSF",
     ];
-    // the JIT's own refusals, by the kind of error and what it says
-    let unsupported = ("runner", "unsupported construct in compiled model");
+    // the JIT's own refusals, by the kind of error, what it says and its reason. The order of two
+    // strings the search made is asked for only once the run has made them
+    let new_names = ("runner", "compared strings first made during search");
     let left_to_the_interpreter = [
-        ("InternFunDomain", unsupported),
-        ("InternLazyDomain", unsupported),
-        ("InternNewNames", unsupported),
-        ("InternSkippedNames", unsupported),
-        ("InternLoopEffects", ("generation", "unsupported effect: ")),
+        ("InternNewNames", new_names, "unsettled"),
+        ("InternSkippedNames", new_names, "unsettled"),
         (
-            "SetMapCard",
-            (
-                "generation",
-                "a set of functions over a set known only at run time",
-            ),
+            "InternLoopEffects",
+            ("generation", "unsupported effect: "),
+            "unsupported",
         ),
     ];
     for name in models {
         let declined = (left_to_the_interpreter.iter())
-            .find(|(n, _)| *n == name)
-            .map(|(_, why)| *why);
+            .find(|(n, ..)| *n == name)
+            .map(|(_, why, reason)| (*why, *reason));
         let (spec, cfg, result, want) = regress_verdict(name);
         for (backend, threads) in [("cranelift", "1"), ("auto", "4")] {
             let out = run_without_toolchain(&[
@@ -9522,11 +9772,11 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
             ]);
             let v = json(&out);
             let tag = format!("{name} {backend} {threads}");
-            if let Some(why) = declined
+            if let Some((why, reason)) = declined
                 && backend == "cranelift"
             {
                 assert_stopped(&tag, &out, &v, why);
-                assert_eq!(v["error"]["reason"], "unsupported", "{tag}: {v}");
+                assert_eq!(v["error"]["reason"], reason, "{tag}: {v}");
                 continue;
             }
             let ran = if declined.is_some() { "interp" } else { "jit" };
@@ -9803,20 +10053,20 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
 }
 
 /// The corpus models whose variables hold sets of sets (SlidingPuzzles) and sets built from
-/// packed ones (SDP_Verification) check to TLC's verdicts with no Rust toolchain. The JIT
-/// answers SlidingPuzzles. Asked for by name it refuses the SDP models without an answer, as
-/// they expand past the compiler's limit
+/// packed ones (SDP_Verification) check to TLC's verdicts on the JIT, with no Rust toolchain.
+/// The SDP models hold longer sequences than the JIT leaves room for unasked: the default
+/// check then answers them on the interpreter
 #[test]
 fn interned_corpus_models_check_without_a_rust_toolchain() {
     let sdp = "corpus/examples/specifications/SDP_Verification";
-    for (spec, cfg, extra, code, want, declined) in [
+    for (spec, cfg, extra, code, want, room) in [
         (
             "corpus/examples/specifications/SlidingPuzzles/SlidingPuzzles.tla".to_string(),
             "corpus/examples/specifications/SlidingPuzzles/SlidingPuzzles.cfg".to_string(),
             &[][..],
             12,
             "KlotskiGoal",
-            None,
+            &[][..],
         ),
         (
             format!("{sdp}/SDP_Attack_Spec/MC.tla"),
@@ -9824,7 +10074,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &[][..],
             12,
             "DataAccessSafeLaw",
-            Some("expansion needs "),
+            &["--seq-words", "4"][..],
         ),
         (
             format!("{sdp}/SDP_Attack_New_Solution_Spec/MC.tla"),
@@ -9832,13 +10082,14 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &["--int-bits", "16"][..],
             0,
             "",
-            Some("expansion needs "),
+            &["--seq-words", "8"][..],
         ),
     ] {
-        let check = |backend: &str| {
+        let check = |backend: &str, room: &[&str]| {
             let base = ["check", &spec[..], &cfg[..], "--cpu", "--json"];
-            let out =
-                run_without_toolchain(&[&base[..], &["--cpu-backend", backend], extra].concat());
+            let out = run_without_toolchain(
+                &[&base[..], &["--cpu-backend", backend], extra, room].concat(),
+            );
             let v = json(&out);
             (out, v)
         };
@@ -9854,22 +10105,18 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
                 assert_eq!(v["trace"].as_array().map(Vec::len), Some(n), "{spec}: {v}");
             }
         };
-        let (out, v) = check("cranelift");
-        let Some(declined) = declined else {
-            // TLC's counts where it stops at the solved puzzle
-            let met = |v: &Value| {
-                ["generated", "distinct", "depth"].map(|n| v["compiled_bfs"][n].as_u64())
-            };
-            assert_eq!(met(&v), [81_561, 24_005, 117].map(Some), "{spec}: {v}");
-            answers((out, v), "jit");
-            let (out, v) = check("auto");
-            assert_eq!(met(&v), [81_561, 24_005, 117].map(Some), "{spec}: {v}");
-            answers((out, v), "jit");
+        if !room.is_empty() {
+            answers(check("cranelift", room), "jit");
+            answers(check("auto", &[]), "interp");
             continue;
-        };
-        assert_stopped(&spec, &out, &v, ("generation", declined));
-        assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
-        answers(check("auto"), "interp");
+        }
+        for backend in ["cranelift", "auto"] {
+            let (out, v) = check(backend, &[]);
+            // TLC's counts where it stops at the solved puzzle
+            let met = ["generated", "distinct", "depth"].map(|n| v["compiled_bfs"][n].as_u64());
+            assert_eq!(met, [81_561, 24_005, 117].map(Some), "{spec}: {v}");
+            answers((out, v), "jit");
+        }
     }
 }
 
@@ -10273,20 +10520,39 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor's sequence one element past Cap's cap is stored whole, so the check
-/// passes as TLC does, with 1 distinct state of 2 generated. Wide elements leave the default
-/// room too small for the 13th. Its bound is proven, so the check gives it the room it needs,
-/// with and without widening
+/// passes as TLC does, with 1 distinct state of 2 generated. Where its wide elements leave no
+/// room for the 13th, the compiled check without widening stops as an encoding overflow and
+/// names it, and the interpreter answers unless the check asked for a compact set
 #[test]
-fn a_pruned_successor_past_its_cap_passes() {
+fn a_pruned_successor_past_its_cap_passes_or_names_what_overflowed() {
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
-            for widen in [&["--no-auto-widen"][..], &[]] {
-                let path = format!("tests/specs/{spec}.tla");
-                let args = [&["check", path.as_str(), "--cpu", "--json"], mode, widen].concat();
-                let out = run(&args);
-                let v = json(&out);
-                assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{args:?}: {v}");
+        for (spec, widen, compiles) in [
+            ("PrunedTruncated", false, true),
+            ("PrunedTruncated", true, true),
+            ("PrunedTruncatedWide", false, false),
+            ("PrunedTruncatedWide", true, true),
+        ] {
+            // the interpreter has no compact set to answer with
+            let fits = compiles || mode != ["--compact", "1024"];
+            let what = format!("{spec} {mode:?} widen {widen}");
+            let path = format!("tests/specs/{spec}.tla");
+            let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
+            args.extend(mode);
+            if !widen {
+                args.push("--no-auto-widen");
+            }
+            let out = run(&args);
+            let v = json(&out);
+            if fits {
+                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{what}: {v}");
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{what}: {v}");
+                assert_eq!(v["result"], "stopped", "{what}: {v}");
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
+                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{what}: {v}");
+                assert_eq!(v["error"]["cause"]["at"], "s", "{what}: {v}");
+                assert!(v["stats"].is_null(), "{what}: {v}");
             }
         }
     }
@@ -11299,13 +11565,13 @@ fn prints_require_all_values_to_format_before_emitting_a_line() {
                 ],
                 |flags| harness::selected(flags),
             );
-            // an ASSUME is evaluated before a backend is chosen, while no compiled search can
-            // build a set in Next that TLC cannot
+            // an ASSUME is evaluated before a backend is chosen, while no compiled search prints
+            // a set in Next
             let answers = if exit == 10 {
                 &answers[..]
             } else {
-                assert_compiled_declines(&[path], Decline::MixedSet, &[]);
-                assert_compiled_declines(&[path, "--compact", "64"], Decline::MixedSet, &[]);
+                assert_compiled_declines(&[path], Decline::SetPrint, &[]);
+                assert_compiled_declines(&[path, "--compact", "64"], Decline::SetPrint, &[]);
                 &answers[..2]
             };
             for args in answers {
@@ -12521,24 +12787,22 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
     use std::process::Stdio;
 
     let log = target().join("inproc_spill_signal.log");
-    let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-    // in the user's directory, and in the cache where the user names none
-    for (sig, named) in signals.into_iter().zip([true, false].into_iter().cycle()) {
-        let home = fresh_dir(&format!("inproc-spill-sig{sig}"));
-        let spill = if named {
-            home.clone()
-        } else {
-            home.join("v1/spill")
-        };
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
         std::fs::create_dir_all(&spill).expect("spill dir");
-        let home = home.to_str().expect("utf-8");
-        let placed = if named {
-            vec!["--compact", "1024", "--spill", home, "--spill-ram", "0"]
-        } else {
-            vec!["--auto-ram", "64K", "--cache-dir", home]
-        };
-        let base = ["check", "tests/specs/Slow.tla", "--cpu", "--threads", "2"];
-        let mut cmd = warpspec(&[&base[..], &placed].concat());
+        let mut cmd = warpspec(&[
+            "check",
+            "tests/specs/Slow.tla",
+            "--cpu",
+            "--threads",
+            "2",
+            "--compact",
+            "1024",
+            "--spill",
+            spill.to_str().expect("utf-8"),
+            "--spill-ram",
+            "0",
+        ]);
         default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
@@ -12565,38 +12829,16 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 
-        // warpspec removes only what it made: a directory of another process, even one whose
-        // pid this one's begins, and one of its own that holds someone else's file stay
-        let other = spill.join(format!("warpspec-spill-{pid}0-17"));
-        std::fs::create_dir(&other).expect("another process's directory");
-        let mut kept = vec![other.clone()];
-        if sig == libc::SIGTERM {
-            for dir in std::fs::read_dir(&spill).expect("spill dir").flatten() {
-                if dir.file_name().to_string_lossy().starts_with(&ours) {
-                    std::fs::write(dir.path().join("notes.txt"), b"keep").expect("a file");
-                    kept.push(dir.path());
-                }
-            }
-            assert!(kept.len() > 1, "no directory of {pid} is left to write in");
-        }
-
         // SAFETY: kill has no memory-safety preconditions
         assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
         let status = child.wait().expect("wait for warpspec");
         assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
-        let mut left: Vec<_> = std::fs::read_dir(&spill)
+        let left: Vec<_> = std::fs::read_dir(&spill)
             .expect("spill dir")
             .flatten()
-            .map(|e| e.path())
+            .map(|e| e.file_name())
             .collect();
-        left.sort();
-        kept.sort();
-        assert_eq!(left, kept, "signal {sig}");
-        for dir in kept {
-            let notes = std::fs::read_to_string(dir.join("notes.txt")).unwrap_or_default();
-            assert_eq!(notes == "keep", dir != other, "{}", dir.display());
-            std::fs::remove_dir_all(dir).expect("remove it");
-        }
+        assert!(left.is_empty(), "signal {sig} left {left:?}");
     }
 }
 
@@ -12667,10 +12909,10 @@ fn killing_warpspec_kills_its_runner() {
 
 /// A check of a model whose state, at `--int-bits 32`, is wider than the 512 words the model
 /// ABI's drivers take, so only the rustc runner runs it
-const WIDTH: [&str; 7] = [
+const PAST_WIDTH: [&str; 7] = [
     "check",
-    "tests/specs/Width.tla",
-    "tests/specs/Width.cfg",
+    "tests/specs/PastWidth.tla",
+    "tests/specs/PastWidth.cfg",
     "--cpu",
     "--int-bits",
     "32",
@@ -12710,7 +12952,8 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         i32,
         (u64, u64, u64),
     );
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
+        ("ChooseOrderVar", &[], "ok", 0, (216, 494, 6)),
         ("TraceRich", &[], "violation", 12, (131, 167, 6)),
         ("TraceValues", &[], "violation", 12, (70, 71, 2)),
         ("TraceDeadlock", &[], "deadlock", 11, (7, 8, 4)),
@@ -12766,13 +13009,6 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
             assert_eq!(v, rustc, "{name} {flags:?}: {backend} and rustc disagree");
         }
     }
-    // a CHOOSE whose value no compiled layout holds is the interpreter's, with TLC's counts
-    declined_then_answered(
-        "specs/regress/ChooseOrderVar.tla",
-        ("encoding_overflow", "a value left the"),
-        0,
-        (216, 494, 6),
-    );
     let v = json(&run(&[
         "check",
         "specs/regress/TraceRich.tla",
@@ -13336,16 +13572,22 @@ fn cpu_backends_agree_on_liveness() {
     // the temporal failures carry their lassos
     assert!(lassos >= 12, "{lassos} lasso traces");
 
-    // a fairness action that takes its argument unevaluated is left to the interpreter
-    declined_then_answered_with(
-        &[
+    // a fairness action that takes its argument unevaluated
+    for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
+        let out = run(&[
+            "check",
             "specs/regress/FairScope.tla",
             "specs/regress/FairScopeArgs.cfg",
-        ],
-        ("generation", "is a deferred Argument"),
-        0,
-        (1, 2, 1),
-    );
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+    }
     // the products fit 64-bit integers but no compiled register, and the search deadlocks at
     // x = 3 before either property is judged
     for cfg in ["LiveAtomStateOverflow", "LiveAtomStepOverflow"] {
@@ -13375,7 +13617,8 @@ fn path_without_cargo() -> std::ffi::OsString {
     std::env::join_paths(kept).expect("a PATH")
 }
 
-/// With no cargo on PATH a check runs on the JIT
+/// With no cargo on PATH a check runs on the JIT, and a model only rustc can run stops with
+/// what to install, rather than a cargo error
 #[test]
 fn checks_run_without_cargo_on_path() {
     let path = path_without_cargo();
@@ -13427,11 +13670,11 @@ fn checks_run_without_cargo_on_path() {
 
     // both compiled CPU backends share the 512-word packed LIR state ABI, so a wider model
     // stops cleanly during generation on them, and the default backend interprets it
-    let out = check(&WIDTH);
+    let out = check(&PAST_WIDTH);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
-    let out = check(&[&WIDTH[..], &["--cpu-backend", "jit"]].concat());
+    let out = check(&[&PAST_WIDTH[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
@@ -13452,6 +13695,32 @@ fn checks_run_without_cargo_on_path() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
+
+    // asked for, the rustc runner needs cargo
+    let out = check(&[
+        "check",
+        "specs/regress/InternActionNest.tla",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["kind"], "build", "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(msg.contains("cargo is not on PATH"), "{v}");
+    assert!(
+        msg.contains("--cpu-backend rustc"),
+        "says why rustc was needed: {v}"
+    );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("rustup")),
+        "{v}"
+    );
 }
 
 /// `--simulate --replay N` walks one behavior of a simulation again, with no cargo on PATH: the
@@ -13519,8 +13788,8 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert_eq!(v["result"], "ok", "{v}");
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
 
-    let wide = WIDTH;
-    // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
+    let wide = PAST_WIDTH;
+    // both jit and rustc share the single LIR lowering (max 512 state words), so a wider
     // model stops cleanly on each and falls back to the interpreter under auto
     for backend in harness::active_backends(&["rustc", "jit"]) {
         let extra = ["--cpu-backend", backend];
@@ -13544,7 +13813,8 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
-        err.contains("invalid value 'c'") && err.contains("possible values: auto, jit, interp"),
+        err.contains("invalid value 'c'")
+            && err.contains("possible values: auto, jit, rustc, interp"),
         "{err}"
     );
     let out = warpspec(&wide)
@@ -13556,7 +13826,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert!(
         v["error"]["message"]
             .as_str()
-            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"c\": expected auto, jit or interp"),
+            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"c\": expected auto, jit, rustc or interp"),
         "{v}"
     );
 
@@ -13567,9 +13837,9 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"llvm\": expected auto, jit or interp"),
+        v["error"]["message"].as_str().is_some_and(
+            |m| m == "WARPSPEC_CPU_BACKEND=\"llvm\": expected auto, jit, rustc or interp"
+        ),
         "{v}"
     );
     // the variable picks the backend when the flag does not
@@ -13580,7 +13850,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
             "--cpu",
             "--json",
         ])
-        .cpu_backend_env(backend)
+        .env("WARPSPEC_CPU_BACKEND", backend)
         .output()
         .expect("run warpspec");
         let v = json(&out);
@@ -13788,7 +14058,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
 
 /// Writes `name`.tla to `dir` with a cfg of its invariant and one, `name`Ok.cfg, of none: two
 /// counters up to 2 beside functions of `lens` integers that all change with the counters'
-/// sum. Each integer packs in 32 bits, so each two take a word and the counters share one more,
+/// sum. Each integer packs in 28 bits, so each two take a word with room left for the counters,
 /// and the last word decides the invariant. TLC 2026.11.28 fails `Inv` at depth 4 on the
 /// counters' sum 3, after 7 distinct and 8 generated states, and with no invariant finishes with
 /// 9 distinct, 13 generated, depth 5
@@ -13828,7 +14098,7 @@ fn write_wide(dir: &Path, name: &str, lens: &[usize]) -> String {
 
 /// The functions that fill a state to 512 words, the most a compiled search holds
 fn words_512() -> Vec<usize> {
-    [vec![64; 15], vec![62]].concat()
+    vec![64; 16]
 }
 
 /// Models of 70 words, past the 64 the model ABI's drivers and the GPU lowerings once took,
@@ -13839,7 +14109,7 @@ fn words_512() -> Vec<usize> {
 fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
-        ("Wide70", vec![64, 64, 10], 70),
+        ("Wide70", vec![64, 64, 12], 70),
         ("Wide512", words_512(), 512),
     ];
     for (name, lens, words) in cases {
@@ -13888,16 +14158,27 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     }
 }
 
-/// The compiled searches decline a function over more than 64 keys, and one whose state is
-/// past 512 words, with no part of an answer, and the default check gives TLC's
+/// Functions over 140, 1,024 and 1,030 keys, the last of which decides the violation, check on
+/// every CPU backend and by default to TLC's verdict, counts and trace
 #[test]
-fn a_function_too_wide_to_compile_is_answered_as_tlc() {
+fn a_function_over_64_keys_runs_on_every_backend_as_tlc() {
+    for backend in crate::harness::active_backends(&["jit", "rustc", "interp", "auto", AUTO_COLD]) {
+        let spec = ["tests/specs/Width.tla", "tests/specs/Width.cfg"];
+        let flags = [
+            "--int-bits",
+            "32",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        let v = json(&run(&[&["check"], &spec[..], &flags].concat()));
+        assert_eq!(v["result"], "ok", "Width {backend}: {v}");
+        assert_eq!(counts(&v), (3, 3, 3), "Width {backend}: {v}");
+    }
     // TLC: Inv violated with x[1] = 2 and x[last] = 1 after 8 generated, 7 distinct, at depth
     // 4; and with no invariant 13 generated, 9 distinct, depth 5
-    for (spec, why, last) in [
-        ("WideTrace", "a function over more than 64 values", 139),
-        ("WideMax", "past the 512 a search holds", 1023),
-    ] {
+    for (spec, last) in [("WideTrace", 139), ("WideMax", 1023)] {
         let tla = format!("tests/specs/{spec}.tla");
         for (cfg, result, code, want) in [
             (spec.to_owned(), "violation", 12, (7, 8, 4)),
@@ -13905,22 +14186,15 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
         ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", &tla, &cfg, "--int-bits", "32", "--cpu", "--json"];
-            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-                let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
-                let v = json(&out);
-                assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{cfg} {backend}: {v}");
-                let message = v["error"]["message"].as_str().expect("a message");
-                assert!(message.contains(why), "{cfg} {backend}: {v}");
-                for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {cfg} {backend}: {v}");
-                }
-            }
-            for backend in ["auto", AUTO_COLD] {
+            for backend in
+                crate::harness::active_backends(&["jit", "rustc", "interp", "auto", AUTO_COLD])
+            {
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
-                assert_eq!(v["cpu_backend"], "interp", "{cfg} {backend}: {v}");
+                if !matches!(backend, "auto" | AUTO_COLD) {
+                    assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}");
+                }
                 assert_eq!(v["result"], result, "{cfg} {backend}: {v}");
                 assert_eq!(counts(&v), want, "{cfg} {backend}: {v}");
                 let ends: Vec<(i64, i64)> = (v["trace"].as_array().into_iter().flatten())
@@ -13948,7 +14222,11 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     let cfg = spec.replace(".tla", "Ok.cfg");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("utf-8");
-    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+    let wide_max = ("tests/specs/WideMax.tla", "tests/specs/WideMaxOk.cfg");
+    for (backend, (spec, cfg)) in crate::harness::active_backends(&["jit", "rustc"])
+        .into_iter()
+        .flat_map(|backend| [(&*spec, &*cfg), wide_max].map(|model| (backend, model)))
+    {
         for mode in [
             &["--compact", "16", "--slots", "128"][..],
             &[
@@ -13966,8 +14244,8 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
             let args = [
                 &[
                     "check",
-                    &spec,
-                    &cfg,
+                    spec,
+                    cfg,
                     "--cpu",
                     "--cpu-backend",
                     backend,
@@ -13981,10 +14259,13 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
             let out = run(&args);
             let v = json(&out);
             let model = v["model"].as_str().unwrap_or_default();
-            assert!(model.starts_with("512 words, "), "{backend} {mode:?}: {v}");
-            assert_eq!(out.status.code(), Some(0), "{backend} {mode:?}: {v}");
-            assert_eq!(v["cpu_backend"], backend, "{backend} {mode:?}: {v}");
-            assert_eq!(counts(&v), (9, 13, 5), "{backend} {mode:?}: {v}");
+            assert!(
+                spec == wide_max.0 || model.starts_with("512 words, "),
+                "{spec} {backend} {mode:?}: {v}"
+            );
+            assert_eq!(out.status.code(), Some(0), "{spec} {backend} {mode:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{spec} {backend} {mode:?}: {v}");
+            assert_eq!(counts(&v), (9, 13, 5), "{spec} {backend} {mode:?}: {v}");
         }
     }
 }
@@ -13994,7 +14275,7 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
 /// both refuse it before compiling anything
 #[test]
 fn a_model_past_the_abi_width_goes_to_the_interpreter() {
-    let args = WIDTH;
+    let args = PAST_WIDTH;
     let out = tier0(&args)
         .env("WARPSPEC_TIER0_MAX_STATES", "1")
         .output()
@@ -14142,7 +14423,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
     std::fs::write(
         dir.join("Wide18.tla"),
         "---- MODULE Wide18 ----\nEXTENDS Naturals\nVARIABLE x\n\
-         Init == x = [i \\in 1..34 |-> 0]\n\
+         Init == x = [i \\in 1..36 |-> 0]\n\
          Next == \\E i \\in 1..3 : x[i] < 2000000000 /\\\n           \
          x' = [x EXCEPT ![i] = @ + 1000000001]\n====\n",
     )
@@ -14245,7 +14526,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
 
 /// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, or
 /// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
-/// flag needs cargo
+/// flag quietly builds the rustc runner with cargo
 #[test]
 fn auto_runs_every_mode_without_cargo() {
     let dir = tempfile::tempdir_in(target()).expect("temp dir");
@@ -15909,6 +16190,30 @@ fn a_model_value_key_on_an_initial_tuple_is_tlcs_error() {
 /// process run at startup already sees
 #[test]
 fn community_io_and_visualization_match_tlc() {
+    // columns out of TLC's order of their names ("b" comes before "a" in CommunityIO, whose
+    // strings TLC interned in that order) make a record the interpreter does not lay out as
+    // TLC does, so it stops at that read, with what ran before it done. The same reads with the
+    // columns in TLC's order pass on both, below
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let fixture = |f: &str| std::fs::read_to_string(repo().join("tests/specs").join(f)).expect(f);
+    let write = |f: &str, text: &str| std::fs::write(dir.path().join(f), text).expect(f);
+    write("CommunityIO.tla", &fixture("CommunityIO.tla"));
+    write("CommunityIO.cfg", &fixture("CommunityIO.cfg"));
+    let out = warpspec(&["check", "CommunityIO.tla", "--cpu", "--json"])
+        .current_dir(dir.path())
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    let why = (
+        "generation",
+        "CSVRead of 3 lines whose columns are not in TLC's order of their names",
+    );
+    assert_stopped("CommunityIO", &out, &v, why);
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    let csv = std::fs::read_to_string(dir.path().join("out.csv")).expect("out.csv");
+    assert_eq!(csv, "1#\"x\"\nb#a\n{1, 2}#7\n");
+    assert!(!dir.path().join("note.txt").exists());
+
     for spec in [
         "CommunityIO",
         "CommunityViz",
@@ -15928,6 +16233,31 @@ fn community_io_and_visualization_match_tlc() {
             )
             .expect("copy the fixture");
         }
+        if spec == "CommunityIO" {
+            let mut text = fixture("CommunityIO.tla");
+            for (from, to, times) in [
+                (r#"CSVRead(<<"a", "b">>"#, r#"CSVRead(<<"b", "a">>"#, 3),
+                (
+                    r#"r[1].a = "1" /\ r[1].b = "\"x\"""#,
+                    r#"r[1].b = "1" /\ r[1].a = "\"x\"""#,
+                    1,
+                ),
+                (
+                    r#"r[2].a = "b" /\ r[2].b = "a""#,
+                    r#"r[2].b = "b" /\ r[2].a = "a""#,
+                    1,
+                ),
+                (
+                    r#"r[3].a = "{1, 2}" /\ r[3].b = "7""#,
+                    r#"r[3].b = "{1, 2}" /\ r[3].a = "7""#,
+                    1,
+                ),
+            ] {
+                assert_eq!(text.matches(from).count(), times, "{from}");
+                text = text.replace(from, to);
+            }
+            std::fs::write(dir.path().join("CommunityIO.tla"), text).expect("write the fixture");
+        }
         let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
             .current_dir(dir.path())
             .output()
@@ -15944,7 +16274,7 @@ fn community_io_and_visualization_match_tlc() {
             assert_eq!(read("note.txt"), "hello\nmore");
             assert!(
                 text.contains(
-                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
+                    "<<[b |-> \"1\", a |-> \"\\\"x\\\"\"], [b |-> \"b\", a |-> \"a\"], [b |-> \"{1, 2}\", a |-> \"7\"]>>"
                 ),
                 "{text}"
             );
@@ -16025,7 +16355,8 @@ fn community_io_and_visualization_match_tlc() {
 }
 
 /// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
-/// ASSUMEs or invariant hold, 10 when an ASSUME fails
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `ExecShapeBuilt`, which TLC passes, is
+/// refused (1) rather than printed in an order that may not be TLC's
 #[test]
 fn review_fixtures_exit_as_tlc_does() {
     let mut wrong = Vec::new();
@@ -16041,7 +16372,7 @@ fn review_fixtures_exit_as_tlc_does() {
         // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
         ("ChiSquareZero", 10),
         // records Java builds print in its order, records the spec writes in TLC's
-        ("ExecShapeBuilt", 0),
+        ("ExecShapeBuilt", 1),
         ("ExecShapeLiteral", 10),
         ("CounterExampleLiteral", 10),
         // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
@@ -16114,6 +16445,10 @@ fn review_fixtures_exit_as_tlc_does() {
         if out.status.code() != Some(code) {
             let exit = out.status.code();
             wrong.push(format!("{spec}: {exit:?}, want {code}: {}", stdout(&out)));
+        }
+        if spec == "ExecShapeBuilt" {
+            let text = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
+            assert!(text.contains("result record taken whole"), "{text}");
         }
         if spec == "TextErrors" {
             assert_eq!(
@@ -16308,8 +16643,8 @@ enum Decline {
     EffectReached,
     /// It calls an operator TLC computes in Java, with no known order for its operands
     JavaMethod,
-    /// It builds a set whose members TLC cannot all compare
-    MixedSet,
+    /// It prints a value that holds a set
+    SetPrint,
 }
 
 impl Decline {
@@ -16323,9 +16658,9 @@ impl Decline {
             ),
             Self::EffectReached => ("runner", "unsupported construct in compiled model"),
             Self::JavaMethod => ("generation", "a Java method without a proven operand plan"),
-            Self::MixedSet => (
+            Self::SetPrint => (
                 "generation",
-                "TLC's order cannot compare every pair of its members",
+                "a print of a value holding a set, which TLC prints in its Java form",
             ),
         }
     }
@@ -16553,8 +16888,7 @@ Next == x < 2 /\\ x' = x + 1
                 std::fs::write(dir.path().join(&config), cfg).unwrap();
                 let out = warpspec(&["check", &tla, &config, mode])
                     .args(["--num-traces", "1", "--depth", "5", "--seed", "1"])
-                    .args(["--cpu", "--json"])
-                    .cpu_backend_arg(backend)
+                    .args(["--cpu", "--cpu-backend", backend, "--json"])
                     .current_dir(dir.path())
                     .output()
                     .expect("run warpspec");

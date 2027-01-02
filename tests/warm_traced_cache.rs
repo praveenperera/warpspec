@@ -1,6 +1,3 @@
-#[path = "support/live_tlc.rs"]
-mod live_tlc;
-
 use serde_json::Value;
 use std::{
     fs,
@@ -41,6 +38,20 @@ fn run_warpspec(
     (output.status.code(), json)
 }
 
+fn tla2tools_jar() -> Option<PathBuf> {
+    let path = std::env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/tla2tools.jar"));
+    path.is_file().then_some(path)
+}
+
+fn has_java() -> bool {
+    Command::new("java")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 struct TlcResult {
     exit_code: i32,
     generated: u64,
@@ -50,12 +61,15 @@ struct TlcResult {
 }
 
 fn run_tlc(root: &Path, spec: &str, cfg: &str) -> Option<TlcResult> {
-    let jar = live_tlc::jar()?;
+    let jar = tla2tools_jar()?;
+    if !has_java() {
+        return None;
+    }
     let meta = root.join("tlc-meta");
     let _ = fs::remove_dir_all(&meta);
     let mut child = Command::new("java")
         .args(["-XX:+UseParallelGC", "-cp"])
-        .arg(jar)
+        .arg(&jar)
         .args([
             "tlc2.TLC",
             "-cleanup",
@@ -326,7 +340,7 @@ Inv == tag # \"bad\"
     )
     .unwrap();
 
-    // Ground truth from pinned TLC faafd17 (verified live)
+    // Ground truth from pinned TLC faafd17 (verified live when tla2tools.jar + java are present)
     let (expected_code, expected_generated, expected_distinct) =
         if let Some(tlc) = run_tlc(root, "FirstStateArenaViol.tla", "FirstStateArenaViol.cfg") {
             assert_eq!(tlc.exit_code, 12, "{}", tlc.stdout);

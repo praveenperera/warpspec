@@ -361,6 +361,8 @@ struct ConformOps {
     init: fn() -> Vec<State>,
     rt_begin: fn() -> Result<()>,
     ordered_builds: OrderedBuildsFn,
+    /// Each kept build's slot and successor, for a walk that names no slot
+    slots: fn(&[u64]) -> Vec<(u32, State)>,
     invariants_hold: fn(&[u64]) -> u32,
     decode_var: fn(&[u64], usize) -> Result<trace::Val>,
     vars_json: fn(&[u64]) -> Result<(Value, Value)>,
@@ -381,6 +383,14 @@ impl ConformOps {
             ordered_builds: |s, f| {
                 let st = P::load(s);
                 P::ordered_builds(&st, &mut |b| f(b.slot, b.copies, b.outcome, b.state.as_ref()))
+            },
+            slots: |s| {
+                let st = P::load(s);
+                crate::generated::ExpandFrom::now::<P>().again(|| {
+                    let mut built = Vec::new();
+                    P::traced_successors(&st, &mut |slot, t| built.push((slot, t.as_ref().into())));
+                    built
+                })
             },
             invariants_hold: |s| {
                 let st = P::load(s);
@@ -657,6 +667,23 @@ struct Engine<'a> {
     frontier_max: usize,
 }
 
+/// Names the slot of each of `edges` from `slots`, the same builds in the same order, which may
+/// hold a successor of several copies once. Whether they are the same builds
+fn name_edges(edges: &mut [(u32, State)], slots: &[(u32, State)]) -> bool {
+    let mut next = slots.iter().peekable();
+    let mut last: Option<&(u32, State)> = None;
+    for (slot, state) in edges {
+        if let Some(named) = next.next_if(|(_, t)| t == state) {
+            last = Some(named);
+        }
+        match last {
+            Some((named, t)) if t == state => *slot = *named,
+            Some(_) | None => return false,
+        }
+    }
+    next.peek().is_none()
+}
+
 impl Engine<'_> {
     /// A missing branch can change even a matching observation from a violation to a pass
     fn successors(&self, s: &[u64], level: u64) -> Result<Expansion<State>> {
@@ -665,9 +692,11 @@ impl Engine<'_> {
         let mut generated = 0u32;
         let mut failure = None;
         let meta = self.ops.meta;
+        let named = meta.names_builds();
+        let slots = if named { Vec::new() } else { (self.ops.slots)(s) };
         let walk = (self.ops.ordered_builds)(s, &mut |slot, copies, outcome, state| {
             let result = (|| -> Result<()> {
-                if slot as usize >= meta.slot_names.len() || !(1..=MULT_MAX).contains(&copies) {
+                if (named && slot as usize >= meta.slot_names.len()) || !(1..=MULT_MAX).contains(&copies) {
                     bail!("invalid successor slot or copy count");
                 }
                 if copies > 1 && meta.runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
@@ -706,8 +735,12 @@ impl Engine<'_> {
             OrderedWalk::Walked(n) if n != generated || n == u32::MAX => {
                 bail!("incomplete successor count");
             }
-            OrderedWalk::Walked(_) => Ok(Expansion { edges, generated }),
+            OrderedWalk::Walked(_) => {}
         }
+        if !named && !name_edges(&mut edges, &slots) {
+            bail!(MatchStop::Incomplete("the model's walks disagree on the successors of a state".into()));
+        }
+        Ok(Expansion { edges, generated })
     }
 
     /// Count generated copies only when advancing the log, before frontier deduplication

@@ -5164,6 +5164,18 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         );
     }
 
+    // an assignment walks `F \ {}` member by member, and its first is a witness
+    let r = check_temp(
+        "FailedFilterPrefix",
+        prefix_tla,
+        "INIT Init\nNEXT Next\nINVARIANT InvWalkDiff\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+
     // `[0..2147483647 -> {}]` has a domain larger than a 32-bit size only under TLC's integers
     let r = check_temp(
         "FailedFilterPrefix",
@@ -5180,7 +5192,6 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvEnabledRec",
         "InvEnabledFun",
         "InvCapRed",
-        "InvWalkDiff",
     ] {
         let err = check_temp(
             "FailedFilterPrefix",

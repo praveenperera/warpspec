@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/plain_search.rs:7:28
+  |
+7 |     let _ = run_plain(dev, meta, cfg, Instant::now());
+  |             ---------      ^^^^ expected `Admitted<'_, Search>`, found `&ModelMeta`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `Admitted<'_, warpspec_lir::admission::Search>`
+          found reference `&ModelMeta`
+note: function defined here
+ --> src/bfs.rs
+  |
+  | pub fn run_plain<D: BfsDevice>(
+  |        ^^^^^^^^^

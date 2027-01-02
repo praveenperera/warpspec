@@ -1,4 +1,4 @@
-use super::{Form, Join, Kind, decide, masks, ranks};
+use super::{Form, Join, Kind, decide, masks, rank, ranks};
 
 fn scalar() -> Form {
     match kani::any::<u8>() {
@@ -132,15 +132,19 @@ fn rank_conversion() {
     let bits = a.subset();
     let mut allowed = 0;
     let mut moved = 0;
-    ranks(a.values(), b.values(), |i, j| {
-        assert!(i < a.len && j < b.len && a.atoms[i] == b.atoms[j]);
-        assert!(allowed & (1 << i) == 0);
-        allowed |= 1 << i;
-        if bits & (1 << i) != 0 {
-            assert!(moved & (1 << j) == 0);
-            moved |= 1 << j;
-        }
-    });
+    ranks(
+        a.values(),
+        |x| rank(b.values(), x),
+        |i, j| {
+            assert!(i < a.len && j < b.len && a.atoms[i] == b.atoms[j]);
+            assert!(allowed & (1 << i) == 0);
+            allowed |= 1 << i;
+            if bits & (1 << i) != 0 {
+                assert!(moved & (1 << j) == 0);
+                moved |= 1 << j;
+            }
+        },
+    );
     let source = a.decode(bits);
     let domain = b.decode(b.full());
     assert!(b.decode(moved) == source & domain);
@@ -160,9 +164,13 @@ fn check_masks(a: &Universe, b: &Universe) {
         Join::Right => {
             assert!(left & !right == 0);
             let mut converted = 0;
-            ranks(a.values(), b.values(), |i, j| {
-                converted |= ((bits >> i) & 1) << j;
-            });
+            ranks(
+                a.values(),
+                |x| rank(b.values(), x),
+                |i, j| {
+                    converted |= ((bits >> i) & 1) << j;
+                },
+            );
             assert!(b.decode(converted) == value);
         }
         Join::Members(n) => {

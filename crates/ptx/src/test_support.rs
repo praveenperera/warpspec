@@ -17,10 +17,9 @@ use crate::isa::{
     Sreg, Sym,
 };
 
-/// Why a run stopped short: a trap, or something PTX leaves undefined
+/// Why a run stopped short: something PTX leaves undefined, or too many instructions
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
-    Trap,
     Undefined(String),
     OutOfFuel,
 }
@@ -486,12 +485,6 @@ impl<'m, 'h> Machine<'m, 'h> {
                         return undefined(format!("brx.idx {k} of {}", ls.len()));
                     };
                     next = labels[l];
-                }
-                Inst::Trap => return Err(Stop::Trap),
-                Inst::TrapIf { p } => {
-                    if regs.get(*p) != 0 {
-                        return Err(Stop::Trap);
-                    }
                 }
                 Inst::Ret => return Ok(()),
                 Inst::Call { rets, f, args } => {

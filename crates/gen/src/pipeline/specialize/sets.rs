@@ -11,6 +11,9 @@
 //!   union puts its reducible side first (repeats included) or keeps written order; a lazy
 //!   `\cap`, `\` or filter enumerates the set it narrows, repeats included, keeping the members
 //!   its test admits; a quantifier ranges over the normalized set
+//! - TLC tests a member of a lazy set as it reaches it, once the members before it are states.
+//!   Where some test fails or needs the run, the stream carries the test
+//!   ([`Stream::Tested`]) and each member's own path runs it
 //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
 //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
 //!   so a range or a field set with effects runs once. A record set walks the candidate's
@@ -21,43 +24,65 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod binds;
+mod choice;
+mod count;
+mod each;
 mod filter;
+mod finite;
 mod masks;
 mod members;
 mod stream;
 mod structure;
-mod union;
+mod walk;
+
+use std::cmp::Ordering;
+use std::rc::Rc;
 
 use crate::pipeline::DeclineRule;
+use filter::union;
 use stream::UNSIZED_ROOM;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetGroup, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, RankedFields, Reader, ops};
+use warpspec_value::canon::{
+    self, CanonValue, CheckError, Held, Node, OpError, RankedFields, Reader, ops,
+};
 
 use super::builtin::holds_set;
+use super::entries::empty_set;
 use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
-use super::varying::varies;
+use super::undo::Trial;
+use super::value::{all_static, comparable};
+use super::varying::{ModelTypes, varies};
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
-    ExceptUpdate, FuncKind, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, computed,
-    enumerates_distinct, func_kind, func_kind_at, inspect_set, member_func_kind, set_form,
-    unwrap_set,
+    ExceptUpdate, FuncKind, IfSets, LazySet, Origin, SetClass, SetForm, Shape, ShapeFrames,
+    ShapeId, UnionOrder, ValueClass, computed, enumerates_distinct, func_kind, func_kind_at,
+    inspect_set, member_func_kind, unwrap_set, value_class,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetOp, SetSource, Sort,
+    stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
-pub(super) use binds::TupleWidth;
+pub(super) use binds::{BoundMember, BoundWalk, Join, TupleWidth};
+pub(super) use choice::{Arm, Choice};
+pub(super) use each::{RowBody, Rows, run};
+pub(super) use filter::stmts_pure;
 pub(super) use stream::Stream;
 pub(super) use structure::ranked_fields;
+pub(super) use walk::Asked;
 
 /// The frames a membership shape's sets are specialized in: a LET definition of no arguments
 /// and an argument passed unevaluated are aliases the shape follows; a value is not
 impl<'a> ShapeFrames<'a> for Env<'a> {
+    fn address(&self) -> usize {
+        self.as_ref().map_or(0, |f| Rc::as_ptr(f).addr())
+    }
+
     fn global() -> Self {
         None
     }
@@ -125,14 +150,32 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
     }
 
-    fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
-        if let Some((Bound::Val(v), _)) = lookup(self, slot)
-            && functionless(&sorts::of(&v.value))
-        {
-            return Origin::Functionless;
+    fn sort(&self, slot: LocalSlot) -> Option<Sort> {
+        match lookup(self, slot)? {
+            (Bound::Val(v), _) => Some(sorts::of(&v.value)),
+            (Bound::Lazy(_) | Bound::Let(_) | Bound::Op(_), _) => None,
         }
-        self.origin(slot)
     }
+
+    fn functionless(&self, slot: LocalSlot) -> bool {
+        matches!(lookup(self, slot), Some((Bound::Val(v), _)) if functionless(&sorts::of(&v.value)))
+    }
+
+    fn source(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        let mut at = self;
+        for _ in 0..slot.depth {
+            let Some(f) = at else { return Origin::Unknown };
+            at = &f.next;
+        }
+        match at.as_ref().map(|frame| &frame.from) {
+            Some(Source::PartOf(update, outer)) => Origin::PartOf(*update, outer.clone()),
+            Some(Source::MemberOf(scoped)) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Some(Source::ValueOf(scoped)) => Origin::ValueOf(scoped.expr, scoped.env.clone()),
+            Some(Source::Startup) => Origin::Settled,
+            Some(Source::Unknown) | None => Origin::Unknown,
+        }
+    }
+
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         let mut at = self;
         for _ in 0..slot.depth {
@@ -150,6 +193,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
             }
             Source::Startup => Origin::Settled,
             Source::MemberOf(scoped) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            Source::ValueOf(scoped) => Origin::ValueOf(scoped.expr, scoped.env.clone()),
             Source::Unknown => Origin::Unknown,
         }
     }
@@ -174,11 +218,19 @@ pub(super) fn member_frames<'a>(binds: &'a [Bind], env: &Env<'a>) -> Env<'a> {
 }
 
 /// A set as membership tests it, its parts evaluated
+#[derive(Clone)]
 pub(super) enum SetVal<'a> {
     Value(CoreVal),
-    /// A set TLC may hold lazily without a syntactic structure this pass decomposes: testing
-    /// any member against it declines or traps instead of guessing canonical membership
-    Opaque(CoreVal),
+    /// A set the syntax does not tell the form of: TLC tests a member against the members it
+    /// listed or against the parts it built the set from. [`Spec::either_form`] compiles the
+    /// tests both answer alike
+    Untold {
+        set: CoreVal,
+        /// Whether an empty function in the member tested meets no error that the equal member
+        /// does not. An equality with a record fails on one over an interval alone, but without
+        /// a predicate no test meets a record
+        empties_alike: bool,
+    },
     /// A set TLC may test in another order, or compute where this tests it by its parts
     Doubtful(Box<SetVal<'a>>),
     Listed(Vec<CoreVal>),
@@ -198,20 +250,158 @@ pub(super) enum SetVal<'a> {
     /// A lazy difference, testing left then rejecting right
     Difference(Box<SetVal<'a>>, Box<SetVal<'a>>),
     Product(Vec<SetVal<'a>>),
+    /// A set TLC holds in one of two forms, as a Boolean of the run tells
+    Either {
+        test: CoreVal,
+        yes: Box<SetVal<'a>>,
+        no: Box<SetVal<'a>>,
+    },
     /// `{x \in base : pred}` over a proven lazy base, tested one member at a time
     Filter {
         base: Box<SetVal<'a>>,
         pred: &'a Expr,
         env: Env<'a>,
+        /// Where the member its name stands for comes from
+        from: Source<'a>,
     },
     /// A fresh composite set whose inner module and assert errors wrap as core evaluation errors
     Sourced(Box<SetVal<'a>>),
 }
 
+impl SetVal<'_> {
+    /// Whether the sorts show that TLC compares a value of `sort` with each member by value
+    /// alone, however it holds them
+    fn compares_all(&self, sort: &Sort, types: ModelTypes) -> bool {
+        match self {
+            SetVal::Value(set) => {
+                matches!(sorts::of(set), Sort::Set(elem) if comparable(sort, &elem, types))
+            }
+            SetVal::Listed(xs) => xs.iter().all(|x| comparable(sort, &sorts::of(x), types)),
+            SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Interval(..) => true,
+            SetVal::Sequences(set) => {
+                matches!(sort, Sort::Seq(elem) if set.compares_all(elem, types))
+            }
+            SetVal::Subset(set) => {
+                matches!(sort, Sort::Set(elem) if set.compares_all(elem, types))
+            }
+            SetVal::Product(sets) => {
+                matches!(sort, Sort::Tuple(xs) if sets.len() == xs.len()
+                    && sets.iter().zip(xs).all(|(s, x)| s.compares_all(x, types)))
+            }
+            SetVal::FuncSet(domain, range) => {
+                matches!(sort, Sort::Function { dom, range: to }
+                    if domain.compares_all(dom, types) && range.compares_all(to, types))
+            }
+            SetVal::RecordSet(sets) => {
+                let Sort::Record(fields) = sort else {
+                    return false;
+                };
+                sets.iter().all(|(name, set)| {
+                    (fields.iter())
+                        .any(|(n, x)| n.as_str() == name.as_str() && set.compares_all(x, types))
+                })
+            }
+            SetVal::Union(sets) => sets.iter().all(|s| s.compares_all(sort, types)),
+            SetVal::Intersect(a, b) | SetVal::Difference(a, b) => {
+                a.compares_all(sort, types) && b.compares_all(sort, types)
+            }
+            SetVal::Either { yes, no, .. } => {
+                yes.compares_all(sort, types) && no.compares_all(sort, types)
+            }
+            SetVal::Filter { base, .. } => base.compares_all(sort, types),
+            SetVal::Doubtful(set) | SetVal::Sourced(set) => set.compares_all(sort, types),
+            SetVal::Untold { .. } => false,
+        }
+    }
+}
+
 /// The field sets of a record set in their names' rank order
 type SetVals<'a> = RankedFields<SetVal<'a>>;
 
+impl<'a> SetVal<'a> {
+    fn either(
+        test: CoreVal,
+        yes: impl FnOnce() -> SetVal<'a>,
+        no: impl FnOnce() -> SetVal<'a>,
+    ) -> Self {
+        match static_bool(&test) {
+            Some(true) => yes(),
+            Some(false) => no(),
+            None => SetVal::Either {
+                test,
+                yes: Box::new(yes()),
+                no: Box::new(no()),
+            },
+        }
+    }
+
+    /// The set as it tests members known to be `tested`
+    fn testing(self, tested: &Tested<'a>) -> Self {
+        let whole = |s: Box<Self>| Box::new(s.testing(tested));
+        // what holds of every part of the member holds of the parts tested against a part
+        let part = Tested {
+            from: Source::Unknown,
+            ..*tested
+        };
+        let inner = |s: Box<Self>| Box::new(s.testing(&part));
+        match self {
+            Self::Filter {
+                base, pred, env, ..
+            } => Self::Filter {
+                base: whole(base),
+                pred,
+                env,
+                from: tested.from.clone(),
+            },
+            Self::Untold { set, empties_alike } => Self::Untold {
+                set,
+                empties_alike: empties_alike || tested.empties_convert,
+            },
+            Self::Either { test, yes, no } => Self::Either {
+                test,
+                yes: whole(yes),
+                no: whole(no),
+            },
+            Self::Doubtful(s) => Self::Doubtful(whole(s)),
+            Self::Sourced(s) => Self::Sourced(whole(s)),
+            Self::Intersect(a, b) => Self::Intersect(whole(a), whole(b)),
+            Self::Difference(a, b) => Self::Difference(whole(a), whole(b)),
+            Self::Union(parts) => {
+                Self::Union(parts.into_iter().map(|p| p.testing(tested)).collect())
+            }
+            Self::Sequences(s) => Self::Sequences(inner(s)),
+            Self::Subset(s) => Self::Subset(inner(s)),
+            Self::FuncSet(d, r) => Self::FuncSet(inner(d), inner(r)),
+            Self::RecordSet(fields) => Self::RecordSet(fields.map(|s| s.testing(&part))),
+            Self::Product(parts) => {
+                Self::Product(parts.into_iter().map(|p| p.testing(&part)).collect())
+            }
+            Self::Value(_)
+            | Self::Listed(_)
+            | Self::Nat
+            | Self::Int
+            | Self::Strings
+            | Self::Interval(..) => self,
+        }
+    }
+}
+
+/// What the syntax tells of a member tested against a set
+struct Tested<'a> {
+    /// Where it comes from, which the name of a filter keeps
+    from: Source<'a>,
+    /// Whether TLC converts each empty function in it to the empty record
+    empties_convert: bool,
+}
+
 impl<'a> Spec<'a> {
+    /// TLC's error where `v`, which it is about to list, is no set
+    fn enumerated_kind(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<()> {
+        let is_set = self.is_set(v, id)?;
+        let why = "Attempted to enumerate a value that is no set".into();
+        self.check(is_set, FaultCause::EvalError, why, id)
+    }
+
     /// `v` as a domain TLC can enumerate, its error for one it cannot
     pub(super) fn enumerable(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match &v {
@@ -219,8 +409,17 @@ impl<'a> Spec<'a> {
                 self.set_members(c, id)?;
                 Ok(v)
             }
+            CoreVal::Dynamic(_, Sort::Set(elem)) if comparable(elem, elem, self.types) => Ok(v),
+            // TLC sorts the set to list it, which raises its error where two members do not
+            // compare
+            CoreVal::Dynamic(_, sort @ (Sort::Set(_) | Sort::Dynamic)) if self.has_arena() => {
+                if *sort == Sort::Dynamic {
+                    self.enumerated_kind(&v, id)?;
+                }
+                self.on_arena(ArenaOp::SetSize, [v.clone()], id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
             CoreVal::Dynamic(_, Sort::Dynamic) => unsupported(
                 DeclineRule::VaryingShape,
                 "a bound whose domain's shape varies across states",
@@ -246,6 +445,40 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Whether one of `sets` has no member, asked left to right as TLC's `isEmpty` is: it fails
+    /// on a value that is no set, and sorts none of them
+    pub(super) fn any_empty(&mut self, sets: &[CoreVal], id: Option<ExprId>) -> R<CoreVal> {
+        let mut found = self.bool(false);
+        for set in sets {
+            found = self.short(false, found, |s| s.tells_empty(set, id))?;
+        }
+        Ok(found)
+    }
+
+    pub(super) fn tells_empty(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        if let CoreVal::Static(c) = set
+            && let Node::Set(xs) | Node::Unsorted(xs) = c.node()
+        {
+            return Ok(self.bool(xs.is_empty()));
+        }
+        if self.always_sorted(set) {
+            // it is listed without an error exactly where it is a set
+            let set = self.enumerable(set.clone(), id)?;
+            return self.is_empty_set(&set, id);
+        }
+        if !self.has_arena() {
+            return unsupported(
+                DeclineRule::IncomparableOperands,
+                "whether a value that may be no set TLC can sort is empty",
+            );
+        }
+        if !self.always_a_set(set) {
+            self.enumerated_kind(set, id)?;
+        }
+        let none = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        self.on_arena(ArenaOp::IsEmptySet, [set.clone(), none], id)
+    }
+
     pub(super) fn set_members<'v>(
         &mut self,
         set: &'v CanonValue,
@@ -256,9 +489,14 @@ impl<'a> Spec<'a> {
 
     // how TLC holds a set
 
-    /// How TLC holds the set `e` evaluates to
+    /// How TLC holds the value of `e` where it is a set
     pub(super) fn form(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> SetClass {
-        set_form(
+        self.value_class(st, e, env).class
+    }
+
+    /// How TLC holds the value of `e`, and whether that rests on its being a set
+    pub(super) fn value_class(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> ValueClass {
+        value_class(
             self.input,
             self.form_scope(st),
             self.active_frozen(),
@@ -276,6 +514,57 @@ impl<'a> Spec<'a> {
             e,
             env,
         )
+    }
+
+    /// `f` on values of the expressions `es`, which alone it compares. One expression gives
+    /// every value compared, and TLC compares two sets by their parts only where it has listed
+    /// neither
+    pub(super) fn holding<T>(
+        &mut self,
+        es: impl IntoIterator<Item = &'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let each: Vec<Held> = es.into_iter().map(|e| self.held(st, e, env)).collect();
+        self.holding_all(each, f)
+    }
+
+    /// How TLC may hold the value of `e`
+    pub(super) fn held(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> Held {
+        self.form_scope(st).held(self.input, e, env)
+    }
+
+    /// `f` on values held as `each` says, as [`Self::holding`]
+    pub(super) fn holding_all<T>(
+        &mut self,
+        each: impl IntoIterator<Item = Held>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let each: Vec<Held> = each.into_iter().collect();
+        let unlisted = each.iter().filter(|held| held.unlisted).count() >= each.len().min(2);
+        let held = each.into_iter().fold(Held::NONE, Held::join);
+        self.told_of(Held { unlisted, ..held }, f)
+    }
+
+    /// How TLC may hold the key `args` of an application or an update stand for
+    pub(super) fn held_key(&self, st: &St, args: &'a [Expr], env: &Env<'a>) -> Held {
+        let parts = args.iter().map(|arg| self.held(st, arg, env));
+        let key = parts.fold(Held::NONE, Held::join);
+        let tuples = key.tuples || args.len() > 1;
+        Held { tuples, ..key }
+    }
+
+    /// `f` on values of other expressions than those compared now
+    pub(super) fn holding_any<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.told_of(Held::ANY, f)
+    }
+
+    fn told_of<T>(&mut self, held: Held, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.functions, held);
+        let r = f(self);
+        self.functions = outer;
+        r
     }
 
     /// How TLC represents the function `e` evaluates to
@@ -386,6 +675,21 @@ impl<'a> Spec<'a> {
         sort: Sort,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        // members of unlike sorts make a set held whole
+        let source = match source {
+            SetSource::Combine(op, x, y) if sorts::has_dynamic(&sort) => {
+                return self.on_arena(ArenaOp::Combine(op), [x, y], id);
+            }
+            SetSource::Flatten(sets) if sorts::has_dynamic(&sort) => {
+                return self.on_arena(ArenaOp::Flatten, [sets], id);
+            }
+            source @ (SetSource::Listed(_)
+            | SetSource::Combine(..)
+            | SetSource::Flatten(_)
+            | SetSource::Power(_)
+            | SetSource::Image { .. }
+            | SetSource::Comprehension { .. }) => source,
+        };
         let capacity = match &source {
             SetSource::Listed(xs) => u32::try_from(xs.len()).ok(),
             SetSource::Power(_)
@@ -404,10 +708,35 @@ impl<'a> Spec<'a> {
             None if self.has_arena() => UNSIZED_ROOM,
             None => return too_large("a set no stored form bounds", None, id),
         };
-        if capacity as usize > MAX_UNROLL {
+        if capacity as usize > MAX_UNROLL && self.has_arena() {
+            // a search thread's stack has no room for it, and the arena does
+            return match source {
+                SetSource::Combine(op, x, y) => self.on_arena(ArenaOp::Combine(op), [x, y], id),
+                SetSource::Flatten(sets) => self.on_arena(ArenaOp::Flatten, [sets], id),
+                SetSource::Power(_) => too_large("a set temporary", Some(capacity as usize), id),
+                SetSource::Listed(_)
+                | SetSource::Image { .. }
+                | SetSource::Comprehension { .. } => {
+                    let set = SetExpr {
+                        capacity: 0,
+                        source,
+                        held: self.functions,
+                    };
+                    Ok(self.bind(CoreExpr::Set(Box::new(set)), Sort::Dynamic))
+                }
+            };
+        }
+        if capacity as usize > self.max_listed() {
             return too_large("a set temporary", Some(capacity as usize), id);
         }
-        Ok(self.bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))
+        Ok(self.bind(
+            CoreExpr::Set(Box::new(SetExpr {
+                capacity,
+                source,
+                held: self.functions,
+            })),
+            sort,
+        ))
     }
 
     /// Evaluate the comprehension in a fresh scope for each live context
@@ -421,6 +750,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (binds, sets) = domains;
+        let result = body;
         if let ([bind], [base], None) = (binds, sets.as_slice(), &self.regs) {
             let folded = match kind {
                 Collect::Filter => {
@@ -432,20 +762,53 @@ impl<'a> Spec<'a> {
                 return Ok(folded);
             }
         }
+        self.collected(
+            &RowBody {
+                kind,
+                value: &|s, members| {
+                    let inner = s.bind_loop(binds, members, width, env, id)?;
+                    match kind {
+                        Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
+                        Collect::Map => s.value(body, &inner, st),
+                    }
+                },
+            },
+            sets,
+            id,
+            |s, source, sort| {
+                let inner = member_frames(binds, env);
+                s.holding([result], &inner, st, |s| s.produce(source, sort, id))
+            },
+        )
+    }
+
+    /// The set a run collects from the rows `of` the members of `sets`, by a loop
+    pub(super) fn collect_rows(
+        &mut self,
+        of: &RowBody<'_, 'a>,
+        sets: Vec<CoreVal>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.collected(of, sets, id, |s, source, sort| s.produce(source, sort, id))
+    }
+
+    /// [`Self::collect_rows`], a map's set of values held whole made by `hold`
+    fn collected(
+        &mut self,
+        of: &RowBody<'_, 'a>,
+        sets: Vec<CoreVal>,
+        id: Option<ExprId>,
+        hold: impl FnOnce(&mut Self, SetSource, Sort) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let kind = of.kind;
         let filtered = sets.first().cloned();
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let body_in = |s: &mut Self, members: Vec<CoreVal>| {
-            let inner = s.bind_loop(binds, members, width, env, id)?;
-            match kind {
-                Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
-                Collect::Map => {
-                    let v = s.value(body, &inner, st)?;
-                    Ok(match s.needs_arena(&[&v]) {
-                        true => s.whole(v, id),
-                        false => v,
-                    })
-                }
-            }
+            let v = (of.value)(s, members)?;
+            Ok(match kind == Collect::Map && s.needs_arena(&[&v]) {
+                true => s.whole(v, id),
+                false => v,
+            })
         };
         let body = self.looped(|s| s.block(|s| body_in(s, members)))?;
         let elem = match kind {
@@ -453,7 +816,9 @@ impl<'a> Spec<'a> {
             Collect::Map => match &body.end {
                 End::Yield(v) if varies(v) => Sort::Dynamic,
                 End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
-                End::If { .. } | End::Raise(_) => {
+                // no member gets past the body, so the set is empty wherever the loop ends
+                End::Raise(_) => Sort::Bottom,
+                End::If { .. } => {
                     return unsupported(
                         DeclineRule::UnprovenOperation,
                         "a set map without a returning body",
@@ -461,11 +826,12 @@ impl<'a> Spec<'a> {
                 }
             },
         };
-        let set = self.produce(
-            SetSource::Comprehension { kind, plan, body },
-            sorts::set(elem.clone()),
-            id,
-        )?;
+        let source = SetSource::Comprehension { kind, plan, body };
+        let sort = sorts::set(elem.clone());
+        let set = match kind {
+            Collect::Map if elem == Sort::Dynamic => hold(self, source, sort)?,
+            Collect::Map | Collect::Filter => self.produce(source, sort, id)?,
+        };
         if let (Collect::Filter, Some(base), CoreVal::Dynamic(t, _)) = (kind, filtered, &set) {
             let base = self.shape(&base);
             let member = self.shapes.elem(base);
@@ -551,7 +917,12 @@ impl<'a> Spec<'a> {
             SetForm::Nat => Ok(SetVal::Nat),
             SetForm::Int => Ok(SetVal::Int),
             SetForm::Strings => Ok(SetVal::Strings),
-            SetForm::Interval(lo, hi, env) => {
+            SetForm::Interval {
+                lo,
+                hi,
+                frames: env,
+                ..
+            } => {
                 let lo_val = self.value(lo, &env, st)?;
                 let lo_val = self.integer(lo_val, FaultCause::EvalError, Some(lo.id()))?;
                 let hi_val = self.value(hi, &env, st)?;
@@ -610,24 +981,29 @@ impl<'a> Spec<'a> {
                 let mut out = Vec::with_capacity(fields.len());
                 for (n, s) in fields {
                     let name = self.ranked_name(self.input.program.names.text(n))?;
-                    out.push((name, self.form_val(s, st)?));
+                    out.push((name, self.kept_part(s, st)?));
                 }
                 ranked_fields(out).map(SetVal::RecordSet)
             }
             SetForm::Product(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    out.push(self.form_val(p, st)?);
+                    out.push(self.kept_part(p, st)?);
                 }
                 Ok(SetVal::Product(out))
             }
-            SetForm::Union { held, parts } => {
+            SetForm::Union { order, parts } => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    out.push(self.form_val(p, st)?);
+                    out.push(self.kept_part(p, st)?);
                 }
-                self.union_val(held, out, None)
+                Ok(union(order, out))
             }
+            SetForm::BigUnion {
+                sets,
+                parts,
+                frames: env,
+            } => self.union_parts(sets, parts, &env, st),
             SetForm::Intersect(a, b) => {
                 let a = self.form_val(*a, st)?;
                 let b = self.form_val(*b, st)?;
@@ -648,9 +1024,14 @@ impl<'a> Spec<'a> {
                     base: Box::new(base),
                     pred,
                     env,
+                    from: Source::Unknown,
                 })
             }
+            SetForm::IfSets(form) => self.if_sets(*form, st),
             SetForm::Sourced(inner) => Ok(SetVal::Sourced(Box::new(self.form_val(*inner, st)?))),
+            SetForm::Converted { expr, frames: env } => {
+                self.value(expr, &env, st).map(SetVal::Value)
+            }
             SetForm::BigUnionProduct { expr, frames: env } => {
                 let val = self.order_free(false, Some(expr.id()), |s| s.value(expr, &env, st))?;
                 Ok(SetVal::Doubtful(Box::new(SetVal::Value(val))))
@@ -660,15 +1041,26 @@ impl<'a> Spec<'a> {
                 frames: env,
                 class,
             } => {
-                let val = self.value(expr, &env, st)?;
+                let split = class.reduces() != Some(true)
+                    || self.unsettled_choice(expr, &env, st)?.is_some();
+                if split && let Some(chosen) = self.chosen_form(expr, &env, st)? {
+                    return Ok(chosen);
+                }
                 if class.reduces() != Some(true) {
+                    // TLC may list no member here, and a stop is the answer to one that fails
+                    let val =
+                        self.order_free(false, Some(expr.id()), |s| s.value(expr, &env, st))?;
                     // a proven non-set cannot be a lazy TLC set, so let membership raise
                     // TLC's exact non-set evaluation error
                     if !matches!(sorts::of(&val), Sort::Set(_) | Sort::Dynamic | Sort::Bottom) {
                         return Ok(SetVal::Value(val));
                     }
-                    return Ok(SetVal::Opaque(val));
+                    return Ok(SetVal::Untold {
+                        set: val,
+                        empties_alike: self.form_scope(st).unfiltered(self.input, expr, &env),
+                    });
                 }
+                let val = self.value(expr, &env, st)?;
                 let known = self.computed_val(st, expr, &env, &val);
                 let set = SetVal::Value(val);
                 // a set TLC keeps tests a member by its parts, in an order its value loses
@@ -678,5 +1070,452 @@ impl<'a> Spec<'a> {
                 })
             }
         }
+    }
+
+    /// A part of a set TLC keeps, which an earlier one may keep it from testing. Making an
+    /// enumeration compares no two of its members, so those no one value holds are tested one by
+    /// one. They are in written order where TLC cannot have sorted them
+    fn kept_part(&mut self, part: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+        if let SetForm::Value { expr, frames, .. } = &part
+            && let ExprKind::SetEnum(xs) = &expr.kind
+            && !self.facts.effects.at(expr.id()).any()
+            && self.or_declined(|s| s.value(expr, frames, st))?.is_none()
+        {
+            let members = xs.iter().map(|x| self.value(x, frames, st));
+            let members = members.collect::<R<Vec<_>>>()?;
+            let told = members.iter().map(|x| match x {
+                CoreVal::Static(x) => Some(x.clone()),
+                CoreVal::Dynamic(..) => None,
+            });
+            let unsorted = match told.collect::<Option<Vec<_>>>() {
+                Some(told) => self.each_raises(1, |s, _| {
+                    s.sorted_together(&told, None)?;
+                    Ok(s.bool(true))
+                })?,
+                None => false,
+            };
+            let listed = SetVal::Listed(members);
+            return Ok(match unsorted {
+                true => listed,
+                false => SetVal::Doubtful(Box::new(listed)),
+            });
+        }
+        self.form_val(part, st)
+    }
+
+    /// The set an `IF` chooses, each branch in its own form, none where a branch has to run to
+    /// tell it
+    fn chosen_form(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<SetVal<'a>>> {
+        let ExprKind::If(test, yes, no) = &e.kind else {
+            return Ok(None);
+        };
+        if self.facts.effects.at(e.id()).any() {
+            return Ok(None);
+        }
+        let forms = self.probe(|s| {
+            let sites = s.b.sites().len();
+            let mut forms = Vec::with_capacity(2);
+            for set in [yes, no] {
+                match s.set_val(set, env, st) {
+                    Ok(form) => forms.push(form),
+                    Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(Trial::Proof(None)),
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                }
+            }
+            let quiet = s.b.top_stmts().is_empty() && s.b.sites().len() == sites;
+            Ok(Trial::Proof(quiet.then_some(forms)))
+        })?;
+        let Some([yes, no]) = forms.and_then(|forms| <[_; 2]>::try_from(forms).ok()) else {
+            return Ok(None);
+        };
+        let test = self.truth(test, env, st, "an IF condition")?;
+        Ok(Some(SetVal::either(test, || yes, || no)))
+    }
+
+    /// The sets of a union TLC keeps lazily, `parts` their forms, in the order it tests them in
+    /// where their values tell it
+    fn union_parts(
+        &mut self,
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, Env<'a>>>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<SetVal<'a>> {
+        let id = sets.first().map(Expr::id);
+        let values = self.listed_sets(sets, env, st)?;
+        let order = match all_static(&values) {
+            Some(values) => self.set_order(&values, id)?,
+            None => None,
+        };
+        let mut tested = Vec::with_capacity(parts.len());
+        for (form, value) in parts.into_iter().zip(&values) {
+            // comparing the sets lists and normalizes each, and a listed filter tests the
+            // members it kept
+            let listed = match &form {
+                SetForm::Filter { .. } | SetForm::Converted { .. } => Some(true),
+                SetForm::Value { class, .. } => Some(class.reduces() == Some(true)),
+                SetForm::SharedDomain
+                | SetForm::Nat
+                | SetForm::Int
+                | SetForm::Strings
+                | SetForm::Interval { .. }
+                | SetForm::Sequences(_)
+                | SetForm::Subset(_)
+                | SetForm::FuncSet(..)
+                | SetForm::RecordSet(_)
+                | SetForm::Product(_)
+                | SetForm::Union { .. }
+                | SetForm::BigUnion { .. }
+                | SetForm::BigUnionProduct { .. }
+                | SetForm::Intersect(..)
+                | SetForm::Difference(..)
+                | SetForm::IfSets(_)
+                | SetForm::Sourced(_) => None,
+            };
+            tested.push(match listed {
+                Some(true) if empty_set(value) => SetVal::Listed(Vec::new()),
+                Some(_) => SetVal::Value(value.clone()),
+                None => self.form_val(form, st)?,
+            });
+        }
+        let Some(order) = order else {
+            self.set_of_sets(sets, values, env, st, id)?;
+            return Ok(union(None, tested));
+        };
+        let ordered = order.iter().map(|same| match same[..] {
+            [one] => tested[one].clone(),
+            // TLC keeps one of several equal sets, which may be of different forms
+            _ => union(None, same.iter().map(|&i| tested[i].clone()).collect()),
+        });
+        Ok(SetVal::Union(ordered.collect()))
+    }
+
+    /// The order TLC sorts `values` into, equal ones together, or none where the model does not
+    /// tell it. Sets of different sizes compare by size, whatever their members
+    pub(in crate::pipeline::specialize) fn set_order(
+        &mut self,
+        values: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<Option<Vec<Vec<usize>>>> {
+        let size = |v: &CanonValue| super::members(v).map(|xs| xs.len());
+        let mut order: Vec<Vec<usize>> = Vec::with_capacity(values.len());
+        for (i, value) in values.iter().enumerate() {
+            let mut at = 0;
+            while let Some(same) = order.get(at) {
+                let other = &values[same[0]];
+                let sizes = size(other).zip(size(value));
+                let compared = match sizes.map(|(a, b)| a.cmp(&b)) {
+                    Some(by_size @ (Ordering::Less | Ordering::Greater)) => by_size,
+                    Some(Ordering::Equal) | None => match canon::cmp(self.tree, other, value) {
+                        Ok(compared) => compared,
+                        // the only comparison there is fails
+                        Err(CheckError::Tlc(fault)) if values.len() == 2 => {
+                            return self.op(Err(OpError::Tlc(fault)), id);
+                        }
+                        Err(CheckError::Tlc(_) | CheckError::Decline(_)) => return Ok(None),
+                    },
+                };
+                match compared {
+                    Ordering::Less => at += 1,
+                    Ordering::Equal => break,
+                    Ordering::Greater => {
+                        order.insert(at, Vec::new());
+                        break;
+                    }
+                }
+            }
+            match order.get_mut(at) {
+                Some(same) => same.push(i),
+                None => order.push(vec![i]),
+            }
+        }
+        Ok(Some(order))
+    }
+
+    /// Whether TLC computes `op` at once, given which operands implement Reducible
+    pub(super) fn at_once(&mut self, op: SetOp, [a, b]: [CoreVal; 2]) -> R<CoreVal> {
+        match op {
+            SetOp::Union => self.short(true, a, |_| Ok(b)),
+            SetOp::Intersect => self.short(false, a, |_| Ok(b)),
+            SetOp::Difference => Ok(a),
+        }
+    }
+
+    /// Whether TLC computes with the set `s` at once, as its `Reducible` tests find it. The
+    /// syntax settles how TLC holds every part of `s` that is a set
+    pub(super) fn reducible(&mut self, s: &SetVal<'a>, id: Option<ExprId>) -> R<CoreVal> {
+        match s {
+            SetVal::Value(v) => self.is_set(v, id),
+            SetVal::Doubtful(inner) | SetVal::Sourced(inner) => self.reducible(inner, id),
+            SetVal::Either { test, yes, no } => self.cond(
+                test.clone(),
+                |s| s.reducible(yes, id),
+                |s| s.reducible(no, id),
+            ),
+            SetVal::Listed(_) | SetVal::Interval(..) => Ok(self.bool(true)),
+            // the walk of a choice stops here and the value of its expression stands for it
+            SetVal::Untold { .. } => unsupported(
+                DeclineRule::LazyValue,
+                "an operation on a set whose TLC form is unknown",
+            ),
+            SetVal::Nat
+            | SetVal::Int
+            | SetVal::Strings
+            | SetVal::Sequences(_)
+            | SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Product(_)
+            | SetVal::Filter { .. } => Ok(self.bool(false)),
+        }
+    }
+
+    /// Whether `s` implements TLC's `Enumerable`, which decides which operand
+    /// `SetCapValue$Enumerator` opens first
+    pub(super) fn is_enumerable(&mut self, s: &SetVal<'a>, id: Option<ExprId>) -> R<CoreVal> {
+        match s {
+            SetVal::Value(v) => self.is_set(v, id),
+            SetVal::Doubtful(inner) | SetVal::Sourced(inner) => self.is_enumerable(inner, id),
+            SetVal::Either { test, yes, no } => self.cond(
+                test.clone(),
+                |s| s.is_enumerable(yes, id),
+                |s| s.is_enumerable(no, id),
+            ),
+            SetVal::Listed(_)
+            | SetVal::Interval(..)
+            | SetVal::Subset(_)
+            | SetVal::FuncSet(..)
+            | SetVal::RecordSet(_)
+            | SetVal::Union(_)
+            | SetVal::Intersect(..)
+            | SetVal::Difference(..)
+            | SetVal::Product(_)
+            | SetVal::Filter { .. } => Ok(self.bool(true)),
+            SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Sequences(_) => {
+                Ok(self.bool(false))
+            }
+            SetVal::Untold { .. } => unsupported(
+                DeclineRule::LazyValue,
+                "enumerating a set whose TLC form is unknown",
+            ),
+        }
+    }
+
+    /// Whether `e` is a set TLC may keep lazily because an operand may be no set. The operands
+    /// are specialized to find out, and what that emits is dropped
+    pub(super) fn may_stay_lazy(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if let Some((chosen, at)) = self.unwrap_set_tracked(st, e, env)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            for set in choice.sets() {
+                if self.may_stay_lazy(set, &choice.env, st)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let SetForm::IfSets(form) = self.inspected(e, env, st) else {
+            return Ok(false);
+        };
+        match self.trial(|s| s.if_sets(*form, st)) {
+            Ok(SetVal::Value(_)) => Ok(false),
+            Ok(SetVal::Doubtful(set)) => Ok(!matches!(*set, SetVal::Value(_))),
+            Ok(_) => Ok(true),
+            Err(h @ Halt::Halted(_)) => Err(h),
+            // the evaluation that follows fails or declines as this one did
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(false),
+        }
+    }
+
+    /// Whether `e` is a set TLC keeps lazily in every state
+    pub(super) fn stays_lazy(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        let class = self.value_class(st, e, env);
+        if class.class.reduces() == Some(false) {
+            return Ok(true);
+        }
+        if class.always_reduces() || self.facts.effects.at(e.id()).any() {
+            return Ok(false);
+        }
+        if let Some((chosen, at)) = self.unwrap_set_tracked(st, e, env)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            for set in choice.sets() {
+                if !self.stays_lazy(set, &choice.env, st)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let SetForm::IfSets(form) = self.inspected(e, env, st) else {
+            return Ok(false);
+        };
+        let lazy = self.probe(|s| {
+            let set = s.if_sets(*form, st)?;
+            let at_once = s.reducible(&set, Some(e.id()))?;
+            Ok(Trial::Proof(static_bool(&at_once) == Some(false)))
+        });
+        match lazy {
+            Ok(lazy) => Ok(lazy),
+            Err(h @ Halt::Halted(_)) => Err(h),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(false),
+        }
+    }
+
+    /// Whether no state makes `e` a set TLC computes with at once: it keeps it lazily, or `e` is
+    /// no set. What is built of it is then kept lazily too
+    pub(super) fn never_at_once(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        if let Some((chosen, at)) = self.unwrap_set_tracked(st, e, env)
+            && let Some(choice) = Choice::of(chosen, at)
+        {
+            for set in choice.sets() {
+                if !self.never_at_once(set, &choice.env, st)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if self.stays_lazy(e, env, st)? {
+            return Ok(true);
+        }
+        if self.value_class(st, e, env).always_reduces() || self.facts.effects.at(e.id()).any() {
+            return Ok(false);
+        }
+        let set = self.probe(|s| {
+            let v = s.value(e, env, st)?;
+            let set = s.is_set(&v, Some(e.id()))?;
+            Ok(Trial::Proof(static_bool(&set)))
+        });
+        match set {
+            Ok(set) => Ok(set == Some(false)),
+            Err(h @ Halt::Halted(_)) => Err(h),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(false),
+        }
+    }
+
+    /// The set TLC makes of `lazy` where it keeps it lazily, and whether it computes it at once
+    fn lazy_val(
+        &mut self,
+        lazy: LazySet<'a, Env<'a>>,
+        id: Option<ExprId>,
+        st: &St,
+    ) -> R<(SetVal<'a>, CoreVal)> {
+        let (op, a, b) = match lazy {
+            LazySet::Filter { base, pred, frames } => {
+                let base = self.form_val(base, st)?;
+                let at_once = self.reducible(&base, id)?;
+                let set = SetVal::Filter {
+                    base: Box::new(base),
+                    pred,
+                    env: frames,
+                    from: Source::Unknown,
+                };
+                return Ok((set, at_once));
+            }
+            LazySet::BigUnion {
+                sets,
+                parts,
+                frames,
+            } => return self.lazy_big_union(sets, parts, &frames, id, st),
+            LazySet::Operation(op, [a, b]) => (op, self.form_val(a, st)?, b),
+        };
+        let left = self.reducible(&a, id)?;
+        let b = match op {
+            SetOp::Union if static_bool(&left) == Some(false) => self.kept_part(b, st)?,
+            SetOp::Union | SetOp::Intersect | SetOp::Difference => self.form_val(b, st)?,
+        };
+        let right = self.reducible(&b, id)?;
+        let at_once = self.at_once(op, [left.clone(), right.clone()])?;
+        let set = match op {
+            SetOp::Union => {
+                let not_left = self.not(left);
+                let swapped = self.short(true, not_left, |_| Ok(right))?;
+                let parts = vec![a, b];
+                SetVal::either(
+                    swapped,
+                    || SetVal::Union(UnionOrder::Swapped.arrange(parts.clone())),
+                    || SetVal::Union(UnionOrder::Written.arrange(parts.clone())),
+                )
+            }
+            SetOp::Intersect => SetVal::Intersect(Box::new(a), Box::new(b)),
+            SetOp::Difference => SetVal::Difference(Box::new(a), Box::new(b)),
+        };
+        Ok((set, at_once))
+    }
+
+    /// [`Self::lazy_val`] of `UNION sets`, which TLC keeps lazily where one of them is no set
+    fn lazy_big_union(
+        &mut self,
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, Env<'a>>>,
+        env: &Env<'a>,
+        id: Option<ExprId>,
+        st: &St,
+    ) -> R<(SetVal<'a>, CoreVal)> {
+        let mut held = Vec::with_capacity(sets.len());
+        let mut at_once = self.bool(true);
+        for set in sets {
+            let form = self.inspected(set, env, st);
+            let set = self.form_val(form, st)?;
+            let reducible = self.reducible(&set, id)?;
+            at_once = self.connect(true, at_once, reducible);
+            held.push(set);
+        }
+        let set = match static_bool(&at_once) {
+            Some(false) => self.union_parts(sets, parts, env, st)?,
+            Some(true) | None => union(None, held),
+        };
+        Ok((set, at_once))
+    }
+
+    /// Evaluates the operands once and finds which form TLC holds the operation in. Where they
+    /// are known to be sets it is the value of its expression, as for any set TLC computes
+    fn if_sets(&mut self, form: IfSets<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+        let IfSets {
+            lazy,
+            expr,
+            frames: env,
+            class,
+            fresh,
+        } = form;
+        let id = Some(expr.id());
+        let tested = self.probe(|s| {
+            let (lazy, at_once) = s.lazy_val(lazy, id, st)?;
+            Ok(match static_bool(&at_once) {
+                Some(true) => Trial::Proof(None),
+                Some(false) | None => Trial::Kept(Some((lazy, at_once))),
+            })
+        });
+        let (lazy, at_once) = match tested {
+            Ok(Some(tested)) => tested,
+            Err(h @ Halt::Halted(_)) => return Err(h),
+            Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
+                let whole = SetForm::Value {
+                    expr,
+                    frames: env,
+                    class,
+                };
+                return self.form_val(whole, st);
+            }
+        };
+        let lazy = match fresh {
+            true => SetVal::Sourced(Box::new(lazy)),
+            false => lazy,
+        };
+        if class.reduces() != Some(true) || static_bool(&at_once) == Some(false) {
+            return Ok(lazy);
+        }
+        let set = self.cond(
+            at_once.clone(),
+            |s| s.value(expr, &env, st),
+            |s| s.op(s.tree.set(Vec::new()), id).map(CoreVal::Static),
+        )?;
+        let set = match self.computed_val(st, expr, &env, &set) {
+            true => SetVal::Value(set),
+            false => SetVal::Doubtful(Box::new(SetVal::Value(set))),
+        };
+        Ok(SetVal::either(at_once, || set, || lazy))
     }
 }

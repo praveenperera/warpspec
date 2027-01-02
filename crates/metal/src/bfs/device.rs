@@ -4,6 +4,8 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use eyre::{Result, bail, eyre};
+use warpspec_abi::kernel::metal::{CTL_WORDS, ST_ERR, ST_GEN_ALL, ST_GEN_IN, ST_INV, ST_WORDS};
+use warpspec_abi::kernel::{CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST};
 use warpspec_gpu::abi::{ERR_TABLE_FULL, inv_key};
 use warpspec_gpu::bfs::{
     BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, SymCommitResult, SymExpandResult, first_fit,
@@ -14,10 +16,7 @@ use warpspec_gpu::{SearchError, init_pruned_stop};
 use warpspec_lir::meta::ModelMeta;
 
 use crate::MAX_SLOTS_LOG2;
-use crate::bfs::args::{
-    Args, CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS, STATS_WORDS, StepArgs,
-    SymCommitArgs, SymExpandArgs, bytes_of, read_stats,
-};
+use crate::bfs::args::{Args, StepArgs, SymCommitArgs, SymExpandArgs, bytes_of, read_stats};
 use crate::runtime::{AllocError, Arg, Batch, Buffer, Gpu, InFlight, Kernel, Library};
 
 /// Evaluates `fingerprint` and `invariants_hold` on Init's states via `ws_init_eval`.
@@ -169,7 +168,7 @@ impl BfsDevice for MetalBfs<'_> {
                 .buffer(state_bytes(frontier, self.words)?, "frontier")?,
         ];
         let next_len = self.gpu.buffer(4, "frontier length")?;
-        let stats = self.gpu.buffer(STATS_WORDS * 4, "stats")?;
+        let stats = self.gpu.buffer(ST_WORDS * 4, "stats")?;
         let ctl = self.gpu.buffer(CTL_WORDS * 4, "level control")?;
         let grid = self.gpu.buffer(12, "dispatch grid")?;
         // SAFETY: nothing is queued
@@ -178,11 +177,11 @@ impl BfsDevice for MetalBfs<'_> {
                 .slice_mut::<u64>(meta.init.len())
                 .copy_from_slice(&meta.init);
             ctl.slice_mut::<u32>(CTL_WORDS).fill(0);
-            let st = stats.slice_mut::<u32>(STATS_WORDS);
+            let st = stats.slice_mut::<u32>(ST_WORDS);
             st.fill(0);
             let init = init_pruned_stop(meta)?;
-            st[6] = init.err as u32;
-            st[7] = inv_key(init.inv);
+            st[ST_ERR] = init.err as u32;
+            st[ST_INV] = inv_key(init.inv);
         }
         let sym = if meta.needs_ordered_representatives() {
             let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
@@ -197,7 +196,7 @@ impl BfsDevice for MetalBfs<'_> {
                 cand_key: self.gpu.buffer(cap_usize * 8, "ordered candidate keys")?,
                 cand_len: self.gpu.buffer(4, "ordered candidate count")?,
                 winners: self.gpu.buffer(cap_usize.max(1) * 4, "ordered winners")?,
-                span_stats: self.gpu.buffer(STATS_WORDS * 4, "ordered span stats")?,
+                span_stats: self.gpu.buffer(ST_WORDS * 4, "ordered span stats")?,
                 cap,
             })
         } else {
@@ -300,14 +299,7 @@ impl BfsDevice for MetalBfs<'_> {
     }
 
     fn read_stats(&self, state: &MetalBfsState) -> Result<BfsStats> {
-        let st = read_stats(&state.stats);
-        Ok(BfsStats {
-            gen_all: st.gen_all,
-            gen_in: st.gen_in,
-            added: st.added,
-            err: st.err,
-            inv: st.inv,
-        })
+        Ok(read_stats(&state.stats))
     }
 
     fn grow_table(
@@ -417,12 +409,12 @@ impl BfsDevice for MetalBfs<'_> {
         // SAFETY: nothing is queued
         unsafe {
             if refill {
-                let w = state.stats.slice_mut::<u32>(STATS_WORDS);
-                w[0] = ctl.snap_gen_all as u32;
-                w[1] = (ctl.snap_gen_all >> 32) as u32;
-                w[2] = ctl.snap_gen_in as u32;
-                w[3] = (ctl.snap_gen_in >> 32) as u32;
-                w[6] &= !(ERR_TABLE_FULL as u32);
+                let w = state.stats.slice_mut::<u32>(ST_WORDS);
+                w[ST_GEN_ALL] = ctl.snap_gen_all as u32;
+                w[ST_GEN_ALL.after(1)] = (ctl.snap_gen_all >> 32) as u32;
+                w[ST_GEN_IN] = ctl.snap_gen_in as u32;
+                w[ST_GEN_IN.after(1)] = (ctl.snap_gen_in >> 32) as u32;
+                w[ST_ERR] &= !(ERR_TABLE_FULL as u32);
             }
             state.ctl.slice_mut::<u32>(CTL_WORDS)[CTL_STOPPED] = 0;
             state.grid.slice_mut::<u32>(3).copy_from_slice(&[
@@ -456,7 +448,7 @@ impl BfsDevice for MetalBfs<'_> {
         // SAFETY: no command buffer is queued on these buffers
         unsafe {
             sym.cand_len.slice_mut::<u32>(1)[0] = 0;
-            sym.span_stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+            sym.span_stats.slice_mut::<u32>(ST_WORDS).fill(0);
         }
         let args = SymExpandArgs {
             base_in: offset,
@@ -537,7 +529,7 @@ impl BfsDevice for MetalBfs<'_> {
             sym.winners
                 .slice_mut::<u32>(winners.len())
                 .copy_from_slice(winners);
-            sym.span_stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+            sym.span_stats.slice_mut::<u32>(ST_WORDS).fill(0);
         }
         let args = SymCommitArgs {
             n_win: winners.len() as u64,

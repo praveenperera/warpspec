@@ -23,20 +23,11 @@
 // word's permanent value, so every thread holding a key stops at the same slot and exactly
 // one of them wins its lo: no spinning, no fences
 
-constant uint MAX_PROBE = 1u << 16;
-
-constant uint ERR_INVARIANT = 1;
-constant uint ERR_FRONTIER_FULL = 2;
-constant uint ERR_TABLE_FULL = 8;
-constant uint ERR_DEADLOCK = 16;
-
-// stats words: generated (lo, hi), generated in model (lo, hi), added (lo, hi), error bits,
-// max of (0xffffffff - failed invariant code)
-constant uint ST_GEN_ALL = 0;
-constant uint ST_GEN_IN = 2;
-constant uint ST_ADDED = 4;
-constant uint ST_ERR = 6;
-constant uint ST_INV = 7;
+// WS_ERR_*, WS_CTL_*, WS_STOP_* and the other WS_ constants no line
+// here defines are those of abi/src/kernel.rs, which the host writes ahead of the prelude
+//
+// stats words, WS_ST_*: generated (lo, hi), generated in model (lo, hi), added (lo, hi), error
+// bits, max of (WS_INV_KEY_TOP - failed invariant code)
 
 /// A dispatch's scalar arguments
 struct Args {
@@ -65,13 +56,13 @@ inline uint ws_insert_at(device atomic_uint* t, uint k, ulong fp, thread ulong& 
     uint low = (lo32 & 1u) << 31;
     // hi32 relative to slot i at distance d from home: ((P - 1 - d) << sh) + (hi32's low sh
     // bits) + 1, in 1 ..= P << sh <= 2^30 for k >= 18
-    uint enc = ((MAX_PROBE - 1u) << sh) + (hi32 & ((1u << sh) - 1u)) + 1u;
+    uint enc = ((WS_MAX_PROBE - 1u) << sh) + (hi32 & ((1u << sh) - 1u)) + 1u;
     uint step = 1u << sh;
-    for (uint d = 0; d < MAX_PROBE; d++) {
+    for (uint d = 0; d < WS_MAX_PROBE; d++) {
         // near full every probe walks most of the window, so a thread polls the shared bits
         // every 256 probes to stop with the rest; short probes never reach the load
-        if (err_word != nullptr && (d & 255u) == 255u
-            && (atomic_load_explicit(err_word, memory_order_relaxed) & ERR_TABLE_FULL) != 0) {
+        if (err_word != nullptr && (d & WS_POLL_MASK) == WS_POLL_MASK
+            && (atomic_load_explicit(err_word, memory_order_relaxed) & WS_ERR_TABLE_FULL) != 0) {
             return 2;
         }
         uint hw = enc | low;
@@ -124,9 +115,9 @@ inline bool ws_contains(device atomic_uint* t, uint k, ulong fp) {
     uint lo32 = uint(fp);
     uint lw = (lo32 >> 1) | 0x80000000u;
     uint low = (lo32 & 1u) << 31;
-    uint enc = ((MAX_PROBE - 1u) << sh) + (hi32 & ((1u << sh) - 1u)) + 1u;
+    uint enc = ((WS_MAX_PROBE - 1u) << sh) + (hi32 & ((1u << sh) - 1u)) + 1u;
     uint step = 1u << sh;
-    for (uint d = 0; d < MAX_PROBE; d++) {
+    for (uint d = 0; d < WS_MAX_PROBE; d++) {
         uint hw = enc | low;
         uint cur = atomic_load_explicit(t + 2 * i, memory_order_relaxed);
         if (cur == 0) {
@@ -203,16 +194,16 @@ struct DevSink {
     }
 
     void overflow() {
-        err |= ERR_ENCODING;
+        err |= WS_ERR_ENCODING;
     }
 
     // a pruned successor is never inserted, but its failed checks stop the search as a kept
     // state's do; a PROPERTY conjunct is the liveness pass's
     void pruned(uint code) {
         if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
-            err |= ERR_ENCODING;
+            err |= WS_ERR_ENCODING;
         } else if ((code & PRUNED_PROPERTY) == 0u) {
-            err |= ERR_INVARIANT;
+            err |= WS_ERR_INVARIANT;
             inv = inv == 0 ? code : min(inv, code);
         }
     }
@@ -222,7 +213,7 @@ struct DevSink {
         // stop probing a full table because each probe scans the whole window
         // keep checking new states past a full frontier. The level is then incomplete, so
         // the host acts on the full buffer first and reports no failure found beside it
-        if ((err & ERR_TABLE_FULL) != 0) {
+        if ((err & WS_ERR_TABLE_FULL) != 0) {
             return;
         }
         uint r;
@@ -236,12 +227,12 @@ struct DevSink {
             if (!ws_key(s, fp, err)) {
                 return;
             }
-            r = ws_insert(table, k, fp, stats + ST_ERR);
+            r = ws_insert(table, k, fp, stats + WS_ST_ERR);
         }
         if (r == 2) {
-            err |= ERR_TABLE_FULL;
+            err |= WS_ERR_TABLE_FULL;
             // published now rather than at the flush, so every other SIMD group stops probing
-            atomic_fetch_or_explicit(stats + ST_ERR, ERR_TABLE_FULL, memory_order_relaxed);
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, WS_ERR_TABLE_FULL, memory_order_relaxed);
             return;
         }
         if (r == 0) {
@@ -254,7 +245,7 @@ struct DevSink {
 #ifndef WS_DEFER_INV
         uint c = invariants_hold(s);
         if (c != 0) {
-            err |= ERR_INVARIANT;
+            err |= WS_ERR_INVARIANT;
             inv = inv == 0 ? c : min(inv, c);
         }
 #endif
@@ -262,7 +253,7 @@ struct DevSink {
         if (ulong(at) < next_cap) {
             ws_store(next + ulong(at) * WS_W, s);
         } else {
-            err |= ERR_FRONTIER_FULL;
+            err |= WS_ERR_FRONTIER_FULL;
         }
     }
 };
@@ -271,27 +262,27 @@ struct DevSink {
 /// the SIMD group must reach this
 inline void ws_flush(device atomic_uint* stats, thread const DevSink& s) {
     if (simd_any((s.gen_all | s.gen_in | s.added) >= (1ul << 26))) {
-        ws_add64_u64(stats + ST_GEN_ALL, s.gen_all);
-        ws_add64_u64(stats + ST_GEN_IN, s.gen_in);
-        ws_add64_u64(stats + ST_ADDED, s.added);
+        ws_add64_u64(stats + WS_ST_GEN_ALL, s.gen_all);
+        ws_add64_u64(stats + WS_ST_GEN_IN, s.gen_in);
+        ws_add64_u64(stats + WS_ST_ADDED, s.added);
     } else {
         uint a = simd_sum(uint(s.gen_all));
         uint b = simd_sum(uint(s.gen_in));
         uint c = simd_sum(uint(s.added));
         if (simd_is_first()) {
-            ws_add64(stats + ST_GEN_ALL, a);
-            ws_add64(stats + ST_GEN_IN, b);
-            ws_add64(stats + ST_ADDED, c);
+            ws_add64(stats + WS_ST_GEN_ALL, a);
+            ws_add64(stats + WS_ST_GEN_IN, b);
+            ws_add64(stats + WS_ST_ADDED, c);
         }
     }
     uint e = simd_or(s.err);
-    uint m = simd_max(s.inv == 0 ? 0u : 0xffffffffu - s.inv);
+    uint m = simd_max(s.inv == 0 ? 0u : WS_INV_KEY_TOP - s.inv);
     if (simd_is_first()) {
         if (e != 0) {
-            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, e, memory_order_relaxed);
         }
         if (m != 0) {
-            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+            atomic_fetch_max_explicit(stats + WS_ST_INV, m, memory_order_relaxed);
         }
     }
 }
@@ -358,13 +349,6 @@ kernel void ws_seed_ordered(
 // the control words ws_step keeps between levels: the states in `cur`, whether the search
 // has stopped (1) or paused for the host to grow the table (2), the depth and widest level
 // so far, and the generated counters as they stood before the level `cur` holds
-constant uint CTL_N = 0;
-constant uint CTL_STOPPED = 1;
-constant uint CTL_DEPTH = 2;
-constant uint CTL_WIDEST = 3;
-constant uint CTL_SNAP = 4;
-constant uint STOP_DONE = 1;
-constant uint STOP_PAUSE = 2;
 
 /// ws_step's scalar arguments
 struct StepArgs {
@@ -374,7 +358,7 @@ struct StepArgs {
     uint pad;
 };
 
-/// Expands every state of `cur` (one BFS level, `ctl[CTL_N]` states) into `next`
+/// Expands every state of `cur` (one BFS level, `ctl[WS_CTL_N]` states) into `next`
 kernel void ws_expand(
     device const ulong* cur [[buffer(0)]],
     device ulong* next [[buffer(1)]],
@@ -389,11 +373,11 @@ kernel void ws_expand(
     // once the table filled, the level's counts are dropped and it runs again or the search
     // stops, so the sink skips the rest of its probes; the successors still run, since a
     // deadlock or a pruned check found here outranks the full table
-    sink.err = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed) & ERR_TABLE_FULL;
-    if (tid < ctl[CTL_N]) {
+    sink.err = atomic_load_explicit(stats + WS_ST_ERR, memory_order_relaxed) & WS_ERR_TABLE_FULL;
+    if (tid < ctl[WS_CTL_N]) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         if (successors(s, sink) == 0 && a.deadlock != 0) {
-            sink.err |= ERR_DEADLOCK;
+            sink.err |= WS_ERR_DEADLOCK;
         }
     }
     ws_flush(stats, sink);
@@ -404,7 +388,7 @@ kernel void ws_expand(
 /// the next ws_expand dispatches, 0 once stopped. The host's level loop, moved to the GPU so
 /// that one command buffer can hold many levels
 ///
-/// A stop leaves `ctl[CTL_N]` and `next_len` as the last level left them, so that after a
+/// A stop leaves `ctl[WS_CTL_N]` and `next_len` as the last level left them, so that after a
 /// table that filled mid-level the host can grow it and run that level again. Past
 /// `grow_at` table states, or with `front_at` states in the next level, the step still takes
 /// the next level but pauses before it, for the host to grow the table or the frontiers first
@@ -422,32 +406,32 @@ kernel void ws_step(
     grid[1] = 1;
     grid[2] = 1;
     uint n = atomic_load_explicit(next_len, memory_order_relaxed);
-    uint err = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed);
-    if (ctl[CTL_STOPPED] != 0 || err != 0 || n == 0) {
-        if (ctl[CTL_STOPPED] == 0) {
-            ctl[CTL_STOPPED] = STOP_DONE;
+    uint err = atomic_load_explicit(stats + WS_ST_ERR, memory_order_relaxed);
+    if (ctl[WS_CTL_STOPPED] != 0 || err != 0 || n == 0) {
+        if (ctl[WS_CTL_STOPPED] == 0) {
+            ctl[WS_CTL_STOPPED] = WS_STOP_DONE;
         }
         grid[0] = 0;
         return;
     }
-    ctl[CTL_N] = n;
+    ctl[WS_CTL_N] = n;
     // reserve the maximum depth for a capacity stop before another batch can wrap it
-    if (ctl[CTL_DEPTH] >= 0xfffffffeu) {
-        ctl[CTL_DEPTH] = 0xffffffffu;
-        ctl[CTL_STOPPED] = STOP_DONE;
+    if (ctl[WS_CTL_DEPTH] >= WS_DEPTH_OVERFLOW - 1u) {
+        ctl[WS_CTL_DEPTH] = WS_DEPTH_OVERFLOW;
+        ctl[WS_CTL_STOPPED] = WS_STOP_DONE;
         grid[0] = 0;
         return;
     }
-    ctl[CTL_DEPTH] += 1;
-    ctl[CTL_WIDEST] = max(ctl[CTL_WIDEST], n);
+    ctl[WS_CTL_DEPTH] += 1;
+    ctl[WS_CTL_WIDEST] = max(ctl[WS_CTL_WIDEST], n);
     for (uint i = 0; i < 4; i++) {
-        ctl[CTL_SNAP + i] = atomic_load_explicit(stats + i, memory_order_relaxed);
+        ctl[WS_CTL_SNAP + i] = atomic_load_explicit(stats + i, memory_order_relaxed);
     }
     atomic_store_explicit(next_len, 0u, memory_order_relaxed);
-    ulong added = ulong(atomic_load_explicit(stats + ST_ADDED, memory_order_relaxed))
-        | (ulong(atomic_load_explicit(stats + ST_ADDED + 1, memory_order_relaxed)) << 32);
+    ulong added = ulong(atomic_load_explicit(stats + WS_ST_ADDED, memory_order_relaxed))
+        | (ulong(atomic_load_explicit(stats + WS_ST_ADDED + 1, memory_order_relaxed)) << 32);
     if (added >= a.grow_at || ulong(n) >= a.front_at) {
-        ctl[CTL_STOPPED] = STOP_PAUSE;
+        ctl[WS_CTL_STOPPED] = WS_STOP_PAUSE;
         grid[0] = 0;
     } else {
         // in 64 bits, so a count near 2^32 cannot wrap to no threadgroups
@@ -477,7 +461,7 @@ kernel void ws_rehash(
         if (hi != 0) {
             uint sh = 32u - old_k;
             uint enc = (hi & 0x7fffffffu) - 1u;
-            uint d = (MAX_PROBE - 1u) - (enc >> sh);
+            uint d = (WS_MAX_PROBE - 1u) - (enc >> sh);
             ulong home = (i - ulong(d)) & ((1ul << old_k) - 1ul);
             uint hi32 = uint(home << sh) | (enc & ((1u << sh) - 1u));
             uint lo32 = ((lo & 0x7fffffffu) << 1) | (hi >> 31);
@@ -509,7 +493,7 @@ kernel void ws_zero(
 
 /// Evaluates `fingerprint` and `invariants_hold` on each state of `cur`, so the host can
 /// resolve a depth-0 failure to the first failing initial state in Init's order. A trapped
-/// fingerprint gives WS_INV_TRAPPED, which the host refuses before it reads any key
+/// fingerprint gives WS_INV_OVERFLOW, which the host refuses before it reads any key
 kernel void ws_init_eval(
     device const ulong* cur [[buffer(0)]],
     device ulong* fp [[buffer(1)]],
@@ -555,14 +539,14 @@ struct SymSink {
     }
 
     void overflow() {
-        err |= ERR_ENCODING;
+        err |= WS_ERR_ENCODING;
     }
 
     void pruned(uint code) {
         if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
-            err |= ERR_ENCODING;
+            err |= WS_ERR_ENCODING;
         } else if ((code & PRUNED_PROPERTY) == 0u) {
-            err |= ERR_INVARIANT;
+            err |= WS_ERR_INVARIANT;
             inv = inv == 0 ? code : min(inv, code);
         }
     }
@@ -577,12 +561,12 @@ struct SymSink {
             return;
         }
         uint my_ord = ord;
-        if (ord < 0xffffffffu) {
+        if (ord < WS_SATURATED) {
             ord += 1;
         }
-        if ((err & ERR_FRONTIER_FULL) != 0
+        if ((err & WS_ERR_FRONTIER_FULL) != 0
             || ulong(atomic_load_explicit(cand_len, memory_order_relaxed)) >= cand_cap) {
-            err |= ERR_FRONTIER_FULL;
+            err |= WS_ERR_FRONTIER_FULL;
             return;
         }
         uint at = atomic_fetch_add_explicit(cand_len, 1u, memory_order_relaxed);
@@ -591,7 +575,7 @@ struct SymSink {
             cand_fp[at] = fp;
             cand_key[at] = (ulong(parent) << 32) | ulong(my_ord);
         } else {
-            err |= ERR_FRONTIER_FULL;
+            err |= WS_ERR_FRONTIER_FULL;
         }
     }
 };
@@ -626,28 +610,28 @@ kernel void ws_expand_sym(
     if (ulong(tid) < a.n) {
         State s = ws_load(cur + (a.base_in + ulong(tid)) * WS_W);
         if (successors(s, sink) == 0 && a.deadlock != 0) {
-            sink.err |= ERR_DEADLOCK;
+            sink.err |= WS_ERR_DEADLOCK;
         }
     }
     if (simd_any((sink.gen_all | sink.gen_in) >= (1ul << 26))) {
-        ws_add64_u64(stats + ST_GEN_ALL, sink.gen_all);
-        ws_add64_u64(stats + ST_GEN_IN, sink.gen_in);
+        ws_add64_u64(stats + WS_ST_GEN_ALL, sink.gen_all);
+        ws_add64_u64(stats + WS_ST_GEN_IN, sink.gen_in);
     } else {
         uint ga = simd_sum(uint(sink.gen_all));
         uint gi = simd_sum(uint(sink.gen_in));
         if (simd_is_first()) {
-            ws_add64(stats + ST_GEN_ALL, ga);
-            ws_add64(stats + ST_GEN_IN, gi);
+            ws_add64(stats + WS_ST_GEN_ALL, ga);
+            ws_add64(stats + WS_ST_GEN_IN, gi);
         }
     }
     uint e = simd_or(sink.err);
-    uint m = simd_max(sink.inv == 0 ? 0u : 0xffffffffu - sink.inv);
+    uint m = simd_max(sink.inv == 0 ? 0u : WS_INV_KEY_TOP - sink.inv);
     if (simd_is_first()) {
         if (e != 0) {
-            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, e, memory_order_relaxed);
         }
         if (m != 0) {
-            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+            atomic_fetch_max_explicit(stats + WS_ST_INV, m, memory_order_relaxed);
         }
     }
 }
@@ -679,16 +663,16 @@ kernel void ws_sym_commit(
     if (ulong(tid) < a.n_win) {
         uint src = winners[tid];
         State s = ws_load(cand + ulong(src) * WS_W);
-        uint r = ws_insert(table, a.k, cand_fp[src], stats + ST_ERR);
+        uint r = ws_insert(table, a.k, cand_fp[src], stats + WS_ST_ERR);
         if (r == 2) {
-            err |= ERR_TABLE_FULL;
-            atomic_fetch_or_explicit(stats + ST_ERR, ERR_TABLE_FULL, memory_order_relaxed);
+            err |= WS_ERR_TABLE_FULL;
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, WS_ERR_TABLE_FULL, memory_order_relaxed);
         } else if (r == 1) {
             added = 1;
 #ifndef WS_DEFER_INV
             uint c = invariants_hold(s);
             if (c != 0) {
-                err |= ERR_INVARIANT;
+                err |= WS_ERR_INVARIANT;
                 inv = c;
             }
 #endif
@@ -696,20 +680,20 @@ kernel void ws_sym_commit(
             if (dst < a.next_cap) {
                 ws_store(next + dst * WS_W, s);
             } else {
-                err |= ERR_FRONTIER_FULL;
+                err |= WS_ERR_FRONTIER_FULL;
             }
         }
     }
     uint c = simd_sum(added);
     uint e = simd_or(err);
-    uint m = simd_max(inv == 0 ? 0u : 0xffffffffu - inv);
+    uint m = simd_max(inv == 0 ? 0u : WS_INV_KEY_TOP - inv);
     if (simd_is_first()) {
-        ws_add64(stats + ST_ADDED, c);
+        ws_add64(stats + WS_ST_ADDED, c);
         if (e != 0) {
-            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+            atomic_fetch_or_explicit(stats + WS_ST_ERR, e, memory_order_relaxed);
         }
         if (m != 0) {
-            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+            atomic_fetch_max_explicit(stats + WS_ST_INV, m, memory_order_relaxed);
         }
     }
 }
