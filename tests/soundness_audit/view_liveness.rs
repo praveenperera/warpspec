@@ -764,6 +764,9 @@ Init == x = 0 /\ who \in P /\ noise = 0
 Next == x' = (x + 1) % 3 /\ who' \in P /\ noise' \in 0..1
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 Perms == Permutations(P)
+Identity == {[p \in P |-> p]}
+Fixed == CHOOSE p \in P : TRUE
+Identities == Permutations({Fixed}) \cup Identity
 View == <<x, who>>
 Back == []<>(x = 0)
 Stuck == <>[](x = 0)
@@ -778,9 +781,9 @@ struct Reduced {
     counts: Option<(u64, u64, u64)>,
 }
 
-/// TLC (2026.11.28, `-workers 1 -fp 0`) passes Back and violates Stuck under all four. A SYMMETRY
+/// TLC (2026.11.28, `-workers 1 -fp 0`) passes Back and violates Stuck under all six. A SYMMETRY
 /// that moves nothing leaves the graph of views as it is, so a check under it answers
-const REDUCTIONS: [Reduced; 4] = [
+const REDUCTIONS: [Reduced; 6] = [
     Reduced {
         name: "VIEW alone",
         cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View",
@@ -800,6 +803,16 @@ const REDUCTIONS: [Reduced; 4] = [
         name: "VIEW and a SYMMETRY that moves nothing",
         cfg: "CONSTANTS P = {a} a = a\nVIEW View\nSYMMETRY Perms",
         counts: Some((3, 7, 3)),
+    },
+    Reduced {
+        name: "VIEW and the identity of two values",
+        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View\nSYMMETRY Identity",
+        counts: Some((6, 26, 3)),
+    },
+    Reduced {
+        name: "VIEW and two identities",
+        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View\nSYMMETRY Identities",
+        counts: Some((6, 26, 3)),
     },
 ];
 
