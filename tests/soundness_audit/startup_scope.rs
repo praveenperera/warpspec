@@ -1772,28 +1772,28 @@ fn draws_registers_and_paths_match_tlc() {
 
     for backend in ["interp", AUTO_COLD, "jit"] {
         let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("old.json");
-        std::fs::write(&file, "[1]").unwrap();
-        let file_s = file.display().to_string();
+        let old_path = dir.path().join("old.json");
+        std::fs::write(&old_path, "[1]").unwrap();
+        let file = old_path.display().to_string();
         let tla = format!(
-            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nOld == JsonDeserialize({file_s:?})\nNew == JsonSerialize({file_s:?}, <<2>>)\nASSUME Old = <<1>>\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nOld == JsonDeserialize({file:?})\nNew == JsonSerialize({file:?}, <<2>>)\nASSUME Old = <<1>>\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
         );
         let (spec, conf) = write_spec(dir.path(), "Main", &tla, behavior);
         let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
         assert_eq!(code, Some(0), "readfirst on {backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "readfirst on {backend}: {v}");
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            std::fs::read_to_string(&old_path).unwrap(),
             "[2]",
             "readfirst write on {backend}"
         );
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("substituted.json");
-        std::fs::write(&file, "[1]").unwrap();
-        let file_s = file.display().to_string();
+        let sub_path = dir.path().join("substituted.json");
+        std::fs::write(&sub_path, "[1]").unwrap();
+        let file = sub_path.display().to_string();
         let tla = format!(
-            "---- MODULE Main ----\nEXTENDS Naturals, Json\nCONSTANT C\nVARIABLE x\nUpdate == JsonSerialize({file_s:?}, <<2>>)\nGet == JsonDeserialize({file_s:?})\nRep == IF Get = <<1>> THEN 0 ELSE 1\nASSUME Get = <<2>>\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+            "---- MODULE Main ----\nEXTENDS Naturals, Json\nCONSTANT C\nVARIABLE x\nUpdate == JsonSerialize({file:?}, <<2>>)\nGet == JsonDeserialize({file:?})\nRep == IF Get = <<1>> THEN 0 ELSE 1\nASSUME Get = <<2>>\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
         );
         let (spec, conf) = write_spec(
             dir.path(),
@@ -1805,7 +1805,7 @@ fn draws_registers_and_paths_match_tlc() {
         assert_eq!(code, Some(0), "subafter on {backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "subafter on {backend}: {v}");
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            std::fs::read_to_string(&sub_path).unwrap(),
             "[2]",
             "subafter write on {backend}"
         );
@@ -1850,9 +1850,9 @@ fn draws_registers_and_paths_match_tlc() {
         let dir = tempfile::tempdir().expect("temp dir");
         let bin = dir.path().join("bin.json");
         std::fs::write(&bin, [0xffu8, 0xfe]).unwrap();
-        let path = bin.display().to_string();
         let tla = format!(
-            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({path:?}, <<1>>)\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({:?}, <<1>>)\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n",
+            bin.display().to_string()
         );
         let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
         let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
@@ -2050,10 +2050,10 @@ fn failed_startup_assumptions_and_preceding_writes_match_tlc() {
 
     for backend in ["interp", AUTO_COLD, "jit"] {
         let dir = tempfile::tempdir().expect("temp dir");
-        let kept = dir.path().join("kept.json");
-        let kept_s = kept.display().to_string();
+        let kept_path = dir.path().join("kept.json");
+        let kept = kept_path.display().to_string();
         let tla = format!(
-            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({kept_s:?}, <<1>>)\nASSUME FALSE\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({kept:?}, <<1>>)\nASSUME FALSE\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
         );
         let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
         let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
@@ -2065,7 +2065,7 @@ fn failed_startup_assumptions_and_preceding_writes_match_tlc() {
             "falseafter on {backend}: {msg}"
         );
         assert_eq!(
-            std::fs::read_to_string(&kept).unwrap(),
+            std::fs::read_to_string(&kept_path).unwrap(),
             "[1]",
             "preceding write persisted on {backend}"
         );
