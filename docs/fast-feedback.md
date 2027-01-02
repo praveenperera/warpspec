@@ -67,9 +67,9 @@ does not exist.
 | Check | Jobs | On a focused pull request it runs when | Why it can wait | Where it runs instead |
 | --- | --- | --- | --- | --- |
 | Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `cross_product` 1 of 1, `tlc` 1 of 2, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
-| The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4, `tlc` 2 of 2 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
-| macOS suites | `core-fast`, `core-slow`, `metal`, `tlc` 1–2 of 2 | `core-fast` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal` for the Metal crate | Linux runs the same tests, except for Metal | `ci.yml` `macos`: `full-ci` label or push to `master` |
-| Windows suites | `core-fast`, `core-slow`, `tlc` 1–3 of 3 | `core-fast` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
+| The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4, `tlc` 2 of 2 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
+| macOS suites | `cli` 1–2 of 2, `generator`, `metal` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal` for the Metal crate | Linux runs the same tests, except for Metal | `ci.yml` `macos`: `full-ci` label or push to `master` |
+| Windows suites | `cli` 1–3 of 3, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
 | Standalone host and installed action | `action`, `host` | The change reaches the host crate, or what the action installs and checks | The change cannot fail them | `ci.yml` `action`, `ci.yml` `host`: `full-ci` label or push to `master` |
 | `rustc` comparison | `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1 | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
@@ -123,9 +123,9 @@ Measure both on the same kind of machine. Do not add them unless one run shows t
 python3 scripts/ci_tests.py validate
 python3 scripts/ci_skips.py
 python3 scripts/ci_tests.py matrix --include-soundness
-python3 scripts/ci_tests.py windows-matrix
+python3 scripts/ci_tests.py pr-plan --full
 python3 scripts/ci_tests.py plan cli
-python3 scripts/ci_tests.py plan windows-tlc
+python3 scripts/ci_tests.py plan windows-cli
 python3 scripts/ci_tests.py plan soundness_audit
 python3 scripts/ci_tests.py run windows-tlc 2/3
 python3 scripts/ci_tests.py run cli 1/4
@@ -136,10 +136,20 @@ python3 scripts/ci_tests.py run soundness_audit 7/18 --full
 full batch. Preflight fails when one loses its job there, also by moving to another package.
 Give a moved suite a job on both systems, then record its new package.
 
-Preflight runs before the build matrices. Windows separates generator and
-cache-file tests from CLI tests. Full runs balance the shards by the durations in `scripts/ci_test_timings.json`.
+Preflight runs before the build matrices. One Linux job builds every suite of `warpspec`, and
+the jobs that run them share its binaries. Each macOS and Windows `cli` job builds `warpspec`
+for itself and runs a share of the unit tests, CLI suites and `tlc.rs`, because a shared build
+there would end the batch later. A `generator` job on each system runs the tests of
+`warpspec-gen` and `warpspec-cachefile`. Full runs balance the shards by the durations in
+`scripts/ci_test_timings.json`.
 New cases get the suite median weight. Plan totals estimate serial work and
 exclude compilation and runner queues.
+
+macOS and Windows jobs start beside `quick-gate`, not after it, so a commit that fails the gate
+still uses their runners. Waiting would end every full batch about 6 minutes later.
+
+A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
+a branch's caches for that branch alone, except for those of `master`, which every branch reads.
 
 Record durations again from a finished run, naming the timings to replace, the
 libtest threads the jobs used and a pattern for their names:

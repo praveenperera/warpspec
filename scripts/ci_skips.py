@@ -107,11 +107,11 @@ SKIPS = (
          "the shard holds a changed suite, or a changed file that its suite names",
          "shard 1 stands for the rest when a change only links into the command", BATCH),
     Skip("macOS suites", lambda job: job.job == "macos",
-         "`core-fast` for code that differs by system or a changed core suite, with only the unit "
+         "`core` for code that differs by system or a changed core suite, with only the unit "
          "tests of the generator; `metal` for the Metal crate",
          "Linux runs the same tests, except for Metal", BATCH),
     Skip("Windows suites", lambda job: job.job == "windows",
-         "`core-fast` for code that differs by system or a changed core suite",
+         "`core` for code that differs by system or a changed core suite",
          "Linux runs the same tests", BATCH),
     Skip("Standalone host and installed action", lambda job: job.job in {"host", "action"},
          "the change reaches the host crate, or what the action installs and checks",
@@ -160,7 +160,7 @@ def ci_jobs(plan: Mapping) -> set[Job]:
     return {
         *(Job("ci.yml", "tests", j["name"]) for j in plan["direct_matrix"]["include"]),
         *(Job("ci.yml", "tests-prebuilt", j["name"]) for j in plan["prebuilt_matrix"]["include"]),
-        *(Job("ci.yml", "macos", j["part"]) for j in plan["macos_matrix"]),
+        *(Job("ci.yml", "macos", j["name"]) for j in plan["macos_matrix"]),
         *(Job("ci.yml", "windows", j["name"]) for j in plan["windows_matrix"]),
         *(Job("ci.yml", job) for job in ("host", "action") if plan[f"run_{job}"]),
     }
